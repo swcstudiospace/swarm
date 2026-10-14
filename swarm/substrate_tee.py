@@ -15,7 +15,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, TypeGuard
 
 from . import substrate_client, workspace
 from .paths import swarm_dir
@@ -138,7 +138,7 @@ _GRAPH_ID_IN_TEXT = re.compile(r"(?<![0-9A-Za-z-])ut-[0-9a-z]+-[0-9a-f]{8}(?![0-
 _B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
-def is_graph_id(value: object) -> bool:
+def is_graph_id(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and GRAPH_ID_RE.fullmatch(value) is not None
 
 

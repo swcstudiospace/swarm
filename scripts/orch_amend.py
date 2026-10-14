@@ -76,7 +76,7 @@ def _publish(store: TaskStore, ctx, corr: str) -> str:
 
 
 def run(args, ctx) -> dict:
-    if ctx.dry_run and not ctx.correlation_id and not args.changes and not args.changes_json:
+    if ctx.dry_run and not args.changes and not args.changes_json:
         return {"status": "ok", "dry_run": True, "summary": "dry-run: amendment not applied"}
     _controller_guard(ctx)
     if not ctx.correlation_id:
