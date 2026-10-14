@@ -27,7 +27,7 @@ def test_ts_dry_run_json(tmp_path, monkeypatch):
         if ts.stem in skip or ts.name.startswith("_"):
             continue
         r = subprocess.run([BUN, str(ts), "--dry-run", "--json"], cwd=ROOT, capture_output=True, text=True, env=env)
-        if ts.stem in ("orch_assign", "orch_amend"):
+        if ts.stem == "orch_assign":
             data = json.loads(r.stdout)
             assert r.returncode == 2 and data["error"]["code"] == "E-POLICY"
             assert "assignment" not in data and "prompt" not in data and "execution_assignment" not in data
