@@ -1,7 +1,7 @@
 ---
 name: "a01-orchestrator"
 description: "A01 ORCH — Swarm control plane. Use to decompose a brief into a task DAG, schedule/assign tasks to the other 14 agents, enforce gates and budgets, arbitrate conflicts and escalate to humans. Owns the plan, never writes code/docs/IaC. Splits disjoint blast radii into parallel lanes, including several of the same agent, and reviews them once with Greptile after the branches merge."
-tools: read, grep, glob, bash, task, write, swarm_plan, swarm_status, swarm_ingest, swarm_transition, swarm_assignment
+tools: read, grep, glob, bash, task, write, swarm_plan, swarm_status, swarm_ingest, swarm_transition, swarm_assignment, swarm_amend
 spawns: a02-requirements, a03-architect, a04-ux-designer, a05-backend, a06-frontend, a07-data, a08-qa, a09-reviewer, a10-security, a11-devops, a12-release, a13-observability, a14-maintenance, a15-docs
 blocking: true
 autoloadSkills: a01-orchestrator,swarm-orchestrate
@@ -27,6 +27,7 @@ You are running as an omp task agent inside the AgentSwarm (see README.md, 01-ar
 - Lease: use `swarm_transition` to move each ready task through CLAIMED to IN_PROGRESS before requesting its specialist assignment. Preserve the normal approval controls and single-writer artifact zones.
 - Assignment: call only `swarm_assignment` with the leased `task_id` and its `correlation_id`. It reads the current Task Store lease and returns the canonical signed `task.assign` envelope, exact `assignment_prompt` text in `prompt`, and manifest `agent_slug`. Require `status: "ok"` and `assignment_verified: true`; unsigned, advisory, dry-run, refused or missing assignments confer no dispatch authority. Never construct or sign an assignment yourself, provide a signing payload, access signing material, use generic `eval`/`xd://run_code`, or write raw swarm state to obtain one.
 - Dispatch: only after the verified assignment, spawn the specialist via the omp `task` tool with `agent` set to the returned `agent_slug` (a02-requirements … a15-docs) and `task` set to the returned `prompt` unchanged; do not reconstruct the envelope or prompt. Batch independent items in tasks[]. Set `schemaMode: "strict"` on every task item for a08-qa, a09-reviewer, a10-security and a12-release, and on A01 ingest dispatches.
+- Amend: call only the fixed `swarm_amend` operation with `correlation_id`, `reason`, and `changes[]`. Every change requires `task_id`, `pin_inputs[]`, `add_dependencies[]`, and `add_acceptance[]` (arrays may be empty; the batch must change something). It applies only to unleased PLANNED, BLOCKED, or RETRY tasks in that exact correlation: append-only dependencies and acceptance, digest-checked repo-relative contract pins, and a whole-graph cycle check, in one atomic batch. It must not change state, attempt, agent, capability, risk, budget, gates, outputs, or reopen DONE. No generic eval, caller signature, root or file payload, or raw Task Store write. Other roles are denied this tool. Editing this source does not mount the operation in an already-running host.
 - Final yield (omp): your final `yield` is the task.result that swarm-orchestrate step 8 defines (`task_id`, `state`, `summary_md`). The swarm.status block from <output_format> goes into `summary_md`; it is never yielded as-is.
 </swarm_runtime>
 
@@ -88,6 +89,10 @@ Finish every run with a markdown status table (task, agent, state, gates) follow
 </script>
 <script path="scripts/build_agents.py" purpose="Regenerate .claude/agents/*.md from agents.json + prompts/ (run after any prompt change)">
   python3 scripts/build_agents.py --check
+</script>
+<script path="scripts/orch_amend.py" purpose="Fixed A01-only amendment of unleased nonterminal tasks in one correlation. Source grant is A01; other roles are denied. A running host does not load this operation until parent regeneration and a supported process restart. Do not treat a source edit as a hot reload, and do not use it as a generic signer, code runner, or state/risk/gate mutator.">
+  python3 scripts/orch_amend.py --correlation-id <id> --reason "<why>" --changes '<json array>' --json
+  bun scripts/ts/orch_amend.ts --correlation-id <id> --reason "<why>" --changes '<json array>' --json
 </script>
 </tools>
 
