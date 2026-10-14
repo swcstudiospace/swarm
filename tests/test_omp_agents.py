@@ -65,7 +65,15 @@ def test_omp_skill_matches_renderer():
 
 builder = _load("build_agents")
 SCHEMA = ROOT / "swarm" / "schemas" / "task.result.v1.json"
-SWARM_NAMES = {"swarm_plan", "swarm_status", "swarm_ingest", "swarm_transition", "swarm_assignment", "swarm_gate"}
+SWARM_NAMES = {
+    "swarm_plan",
+    "swarm_status",
+    "swarm_ingest",
+    "swarm_transition",
+    "swarm_assignment",
+    "swarm_amend",
+    "swarm_gate",
+}
 OMP_TOOLS = {"read", "grep", "glob", "bash", "write", "edit", "task"} | SWARM_NAMES
 GATE_AGENTS = {"A08", "A09", "A10", "A12"}
 
@@ -92,13 +100,20 @@ def test_omp_tools_follow_manifest_and_authority_ceiling():
 
 
 def test_swarm_tool_grants():
-    """Only A01 leases and requests assignments; gate agents retain only their verdict authority."""
+    """Only A01 leases, requests assignments, and amends; gate agents retain only their verdict authority."""
+    assert builder.SWARM_TOOLS["A01"][-1] == "swarm_amend"
+    assert "swarm_amend" in builder.ORCH_SWARM_TOOLS
+    assert "swarm_amend" not in builder.SWARM_TOOLS["A08"]
+    for aid, grant in builder.SWARM_TOOLS.items():
+        if aid != "A01":
+            assert "swarm_amend" not in grant, aid
     for a in _agents():
         swarm = {t for t in _fm(_omp(a))["tools"].split(", ") if t.startswith("swarm_")}
         if a["id"] == "A01":
             assert "swarm_assignment" in swarm
+            assert "swarm_amend" in swarm
             assert {"swarm_plan", "swarm_status", "swarm_ingest", "swarm_transition"} <= swarm
-            assert swarm <= builder.ORCH_SWARM_TOOLS
+            assert swarm == builder.ORCH_SWARM_TOOLS
             assert "swarm_gate" not in swarm
         elif a["id"] in GATE_AGENTS:
             assert swarm == {"swarm_gate"}, a["id"]
@@ -111,7 +126,9 @@ def test_swarm_tool_grants():
     [
         ("A01", ["swarm_gate"]),
         ("A05", ["swarm_status"]),
+        ("A05", ["swarm_amend"]),
         ("A09", ["swarm_gate", "swarm_transition"]),
+        ("A08", ["swarm_amend"]),
         ("A08", ["swarm_nope"]),
     ],
 )
@@ -124,6 +141,13 @@ def test_swarm_tools_guard(monkeypatch, aid, grant):
 @pytest.mark.parametrize("aid", [a["id"] for a in _agents() if a["id"] != "A01"])
 def test_specialists_cannot_receive_assignment_transport(monkeypatch, aid):
     monkeypatch.setitem(builder.SWARM_TOOLS, aid, ["swarm_assignment"])
+    with pytest.raises(ValueError, match=aid):
+        builder.render_omp(_a(aid), _agents())
+
+
+@pytest.mark.parametrize("aid", [a["id"] for a in _agents() if a["id"] != "A01"])
+def test_non_orchestrators_cannot_receive_amend(monkeypatch, aid):
+    monkeypatch.setitem(builder.SWARM_TOOLS, aid, ["swarm_amend"])
     with pytest.raises(ValueError, match=aid):
         builder.render_omp(_a(aid), _agents())
 
@@ -246,6 +270,12 @@ def test_a01_lease_assignment_dispatch_protocol():
             assert token in lines[assignment], token
         for token in ("verified assignment", "`agent_slug`", "`prompt` unchanged"):
             assert token in lines[dispatch], token
+        amend = _rule(lines, "- Amend:")
+        assert dispatch < amend
+        for token in ("swarm_amend", "correlation_id", "pin_inputs[]", "add_dependencies[]",
+                      "add_acceptance[]", "PLANNED", "BLOCKED", "RETRY", "Other roles are denied",
+                      "already-running host"):
+            assert token in lines[amend], token
 
 
 def _a01_runtime_lines():

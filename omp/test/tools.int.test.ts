@@ -402,6 +402,11 @@ test("plan mode store unchanged", async () => {
     ["swarm_ingest", { task_id: "H-patch", result: RESULT }],
     ["swarm_transition", { task_id: "H-patch", state: "IN_REVIEW", reason: "x" }],
     ["swarm_gate", { gate: "review", task_id: "H-rev", correlation_id: "c-hot", per_target_findings: { "H-patch": [] } }],
+    ["swarm_amend", {
+      correlation_id: "c-hot",
+      reason: "append a criterion",
+      changes: [{ task_id: "H-rca", pin_inputs: [], add_dependencies: [], add_acceptance: ["login audited"] }],
+    }],
   ];
   for (const [name, params] of mutations) {
     for (let i = 0; i < 2; i++) {
@@ -499,6 +504,80 @@ function plan(repo: string, swarmDir: string | undefined) {
   expect(r.code, r.stderr).toBe(0);
   return r.json;
 }
+
+// H-rca is the hotfix root, so any dependency on another H-* task cycles.
+const AMEND = {
+  correlation_id: "c-hot",
+  reason: "append a criterion",
+  changes: [{ task_id: "H-rca", pin_inputs: [], add_dependencies: [], add_acceptance: ["login audited"] }],
+};
+
+test("amend schema admits only the fixed batch and never a path, signature, code, or root", async () => {
+  const { ctx } = tmpStore();
+  const { calls, tool } = swarm();
+  const amend = tool("swarm_amend");
+  expect(amend.hidden).toBe(true);
+  expect(amend.loadMode).toBe("essential");
+  expect(amend.parameters.additionalProperties).toBe(false);
+  expect(amend.parameters.required).toEqual(["correlation_id", "reason", "changes"]);
+  const controller = agentCtx(ctx.cwd, "a01-orchestrator", [], false);
+  for (const extra of ["root", "code", "sql", "signature", "sig", "envelope", "path", "dry_run", "script"]) {
+    expect((await rejection(callTool(amend, { ...AMEND, [extra]: "no" }, controller))).code).toBe("E-INPUT");
+  }
+  const badChanges = [
+    [],
+    [{ task_id: "H-rca", pin_inputs: [], add_dependencies: [], add_acceptance: [] }],
+    [{ task_id: "../x", pin_inputs: [], add_dependencies: [], add_acceptance: ["x"] }],
+    [{ task_id: "H-rca", pin_inputs: [{ kind: "doc", uri: "../secret", version: "1", digest: "sha256:" + "a".repeat(64) }], add_dependencies: [], add_acceptance: [] }],
+    [{ task_id: "H-rca", pin_inputs: [{ kind: "doc", uri: "/etc/passwd", version: "1", digest: "sha256:" + "a".repeat(64) }], add_dependencies: [], add_acceptance: [] }],
+    [{ task_id: "H-rca", pin_inputs: [{ kind: "doc", uri: "local://contract.md", version: "1", digest: "sha256:" + "ab".repeat(32) }], add_dependencies: [], add_acceptance: [] }],
+    [{ task_id: "H-rca", pin_inputs: [{ kind: "doc", uri: "docs/contract.md", version: "1", digest: "sha256:abcd" }], add_dependencies: [], add_acceptance: [] }],
+    [{ task_id: "H-rca", pin_inputs: [], add_dependencies: [], add_acceptance: ["x"], code: "print(1)" }],
+  ];
+  for (const changes of badChanges) {
+    expect((await rejection(callTool(amend, { ...AMEND, changes }, controller))).code).toBe("E-INPUT");
+  }
+  expect(calls).toHaveLength(0);
+});
+
+test("amend denies non-controller callers, plan mode, and restricted children before any bridge call", async () => {
+  const { ctx } = tmpStore();
+  const { calls, tool } = swarm();
+  const contexts = [
+    fakeCtx(ctx.cwd),
+    ...SWARM_SLUGS.filter((slug) => slug !== "a01-orchestrator").map((slug) => agentCtx(ctx.cwd, slug, [], false)),
+    agentCtx(ctx.cwd, "task", [], false),
+    agentCtx(ctx.cwd, "a01-orchestrator", [{ type: "mode_change", mode: "plan" }], false),
+    agentCtx(ctx.cwd, "a01-orchestrator", [], true),
+  ];
+  delete process.env.SWARM_AGENT;
+  for (const caller of contexts) {
+    expect((await rejection(callTool(tool("swarm_amend"), AMEND, caller))).code).toBe("E-POLICY");
+  }
+  expect(calls).toHaveLength(0);
+});
+
+test("amend forwards only the canonical batch to orch_amend and returns the full result text", async () => {
+  const { ctx, sdir } = tmpStore();
+  const { calls, tool } = swarm();
+  await callTool(tool("swarm_plan"), HOTFIX, ctx);
+  const before = await statusRows(tool, ctx, "c-hot");
+  const controller = agentCtx(ctx.cwd, "a01-orchestrator", [], false);
+  const start = calls.length;
+  const res = await callTool(tool("swarm_amend"), AMEND, controller);
+  expect(calls.slice(start).map((req) => req.script)).toEqual(["orch_amend"]);
+  expect(calls[start].args).toEqual([
+    `--root=${ctx.cwd}`,
+    "--correlation-id=c-hot",
+    "--reason=append a criterion",
+    `--changes-json=${JSON.stringify(AMEND.changes)}`,
+  ]);
+  expect(JSON.parse(res.content[0].text)).toEqual(res.details);
+  const after = await statusRows(tool, ctx, "c-hot");
+  expect(after.map((row) => [row.task_id, row.state])).toEqual(before.map((row) => [row.task_id, row.state]));
+  expect(stateOf(after, "H-rca")).toBe("PLANNED");
+  expect(existsSync(join(sdir, "tasks.db"))).toBe(true);
+});
 
 test("status tracer", async () => {
   const repo = gitRepo();

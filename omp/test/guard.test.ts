@@ -226,7 +226,7 @@ describe("fail", () => {
 
 describe("HOOK-03", () => {
   const SWARM_STATE = "BLOCKED needs: human-approval (swarm-state)";
-  const STATE_TOOLS = ["swarm_transition", "swarm_ingest"];
+  const STATE_TOOLS = ["swarm_transition", "swarm_ingest", "swarm_amend"];
   const specialist = agentCtx(CWD, "a05-backend", [], false);
 
   test("SWARM_SLUGS is exactly the agents.json slug list", () => {
@@ -284,6 +284,55 @@ describe("HOOK-03", () => {
     const { run } = guardHandler({ activeTools: ["task"] });
     expect(run(call(toolName, { brief: "x" }), specialist)).toBeUndefined();
     expect(run(call(toolName, { brief: "x" }), fakeCtx(CWD))).toBeUndefined();
+  });
+});
+
+describe("canonical amendment authority", () => {
+  const denied = { block: true, reason: "BLOCKED needs: human-approval (swarm-state)" };
+  const amend = call("swarm_amend", {
+    correlation_id: "c1",
+    reason: "pin the contract",
+    changes: [{ task_id: "T-req", pin_inputs: [], add_dependencies: [], add_acceptance: ["criterion"] }],
+  });
+
+  test.each([...SWARM_SLUGS.filter((slug) => slug !== A01), "task", undefined])(
+    "pure guard denies amendment to %p before the outside-swarm return",
+    (agent) => {
+      expect(guardToolCall(amend, { ...capped, agent, hasTask: true, topLevel: agent === undefined })).toEqual(denied);
+    },
+  );
+
+  test("authenticated A01 outside plan mode may amend; plan mode, a restricted child, and the depth cap may not", () => {
+    expect(guardToolCall(amend, { ...capped, hasTask: true })).toBeUndefined();
+    expect(guardToolCall(amend, { ...capped, hasTask: true, planMode: true })).toEqual(denied);
+    expect(guardToolCall(amend, { ...capped, hasTask: true, restricted: true })).toEqual(denied);
+    expect(guardToolCall(amend, capped)?.reason?.startsWith(DEPTH_PREFIX)).toBe(true);
+  });
+
+  test("registered handler keeps amendment on the controller and off plan mode and other sessions", () => {
+    const { run } = guardHandler({ activeTools: ["task"] });
+    expect(run(amend, fakeCtx(CWD))).toEqual(denied);
+    expect(run(amend, a01Ctx())).toBeUndefined();
+    expect(run(amend, a01Ctx([{ type: "mode_change", mode: "plan" }]))).toEqual(denied);
+    expect(run(amend, agentCtx(CWD, A01, [], true))).toEqual(denied);
+    process.env.SWARM_AGENT = A01;
+    expect(run(amend, fakeCtx(CWD))).toBeUndefined();
+    expect(run(amend, agentCtx(CWD, "task", [], false))).toEqual(denied);
+    expect(run(amend, agentCtx(CWD, "a05-backend", [], false))).toEqual(denied);
+  });
+
+  test("A01 and specialists cannot amend through shell script execution or relocation", () => {
+    for (const agent of SWARM_SLUGS) {
+      for (const command of [
+        "python3 scripts/orch_amend.py --correlation-id c1 --reason pin --changes-json []",
+        "python3 -m scripts.orch_amend --correlation-id c1",
+        "bun scripts/ts/orch_amend.ts",
+        "python3 - --correlation-id c1 < scripts/orch_amend.py",
+        "cp scripts/orch_amend.py /tmp/amend.py && python3 /tmp/amend.py",
+      ]) {
+        expect(guardToolCall(call("bash", { command }), { ...capped, agent, hasTask: true })).toEqual(denied);
+      }
+    }
   });
 });
 

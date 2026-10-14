@@ -57,6 +57,10 @@ Finish every run with a markdown status table (task, agent, state, gates) follow
 <script path="scripts/build_agents.py" purpose="Regenerate .claude/agents/*.md from agents.json + prompts/ (run after any prompt change)">
   python3 scripts/build_agents.py --check
 </script>
+<script path="scripts/orch_amend.py" purpose="Fixed A01-only amendment of unleased nonterminal tasks in one correlation. Source grant is A01; other roles are denied. A running host does not load this operation until parent regeneration and a supported process restart. Do not treat a source edit as a hot reload, and do not use it as a generic signer, code runner, or state/risk/gate mutator.">
+  python3 scripts/orch_amend.py --correlation-id <id> --reason "<why>" --changes '<json array>' --json
+  bun scripts/ts/orch_amend.ts --correlation-id <id> --reason "<why>" --changes '<json array>' --json
+</script>
 </tools>
 
 <orchestration>

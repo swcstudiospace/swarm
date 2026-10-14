@@ -6,7 +6,7 @@
  * WR-03: swarm_gate runs only the calling gate agent's own gate (GATE_AGENTS), E-POLICY otherwise.
  */
 import { type Bridge, type BridgeResult, type Script, SwarmToolError, writeInputFile } from "./bridge.ts";
-import { callingAgent, GATE_AGENTS, inPlanMode } from "./context.ts";
+import { callingAgent, GATE_AGENTS, inPlanMode, sessionAgent } from "./context.ts";
 import { ORCHESTRATOR, SWARM_SLUGS } from "./guard.ts";
 import type { ExtensionContext, JsonSchema, ToolDefinition, ToolResult } from "./omp-api.ts";
 import { gitToplevel } from "./paths.ts";
@@ -90,6 +90,150 @@ export type GateParams = {
   dry_run?: boolean;
 };
 export type TransitionParams = { task_id: string; state: (typeof STATES)[number]; reason: string; dry_run?: boolean };
+/** One pinned contract artifact. digest is sha256:<64 lowercase hex>. uri is a repo-relative path, never a caller root. */
+export type PinInput = { kind: string; uri: string; version: string; digest: string };
+export type AmendChange = {
+  task_id: string;
+  pin_inputs: PinInput[];
+  add_dependencies: string[];
+  add_acceptance: string[];
+};
+export type AmendParams = { correlation_id: string; reason: string; changes: AmendChange[] };
+
+const DIGEST_PATTERN = "^sha256:[0-9a-f]{64}$";
+const PIN_INPUT = {
+  type: "object",
+  properties: {
+    kind: { type: "string", minLength: 1, maxLength: 64, pattern: "^[A-Za-z][A-Za-z0-9._-]{0,63}$" },
+    uri: {
+      type: "string",
+      minLength: 1,
+      maxLength: 512,
+      description: "Normalized repo-relative contract or document path. No scheme, absolute path, home, or traversal.",
+    },
+    version: { type: "string", minLength: 1, maxLength: 128 },
+    digest: { type: "string", pattern: DIGEST_PATTERN, description: "sha256:<64 lowercase hex> of the artifact bytes" },
+  },
+  required: ["kind", "uri", "version", "digest"],
+  additionalProperties: false,
+} as const;
+const AMEND_CHANGE = {
+  type: "object",
+  properties: {
+    task_id: { ...ID, description: "Unleased nonterminal task in this correlation" },
+    pin_inputs: { type: "array", maxItems: 32, items: PIN_INPUT },
+    add_dependencies: { type: "array", maxItems: 32, items: { ...ID }, description: "Append-only dependency task ids" },
+    add_acceptance: {
+      type: "array",
+      maxItems: 32,
+      items: { type: "string", minLength: 1, maxLength: 4000 },
+      description: "Append-only acceptance criteria",
+    },
+  },
+  required: ["task_id", "pin_inputs", "add_dependencies", "add_acceptance"],
+  additionalProperties: false,
+} as const;
+
+const AMEND_PARAM_KEYS = ["correlation_id", "reason", "changes"] as const;
+const CHANGE_KEYS = ["task_id", "pin_inputs", "add_dependencies", "add_acceptance"] as const;
+const PIN_KEYS = ["kind", "uri", "version", "digest"] as const;
+
+function ownKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(value).every((key) => allowed.includes(key));
+}
+
+/** Repo-relative contract path: no scheme, absolute, home, hidden, protected, or traversal segment. */
+function repoRelativeUri(uri: string): boolean {
+  if (uri.length < 1 || uri.length > 512 || uri.includes("\\") || uri.includes("\0") || uri.includes("://")) return false;
+  if (uri.startsWith("/") || uri.startsWith("~") || uri.includes(":")) return false;
+  const segments = uri.split("/");
+  return segments.every((seg) => seg !== "" && seg !== "." && seg !== ".." && !seg.startsWith(".") && /^[A-Za-z0-9._-]+$/.test(seg));
+}
+
+/**
+ * Rebuild one amendment batch from the fixed fields only. Extra keys, signing material, code, SQL, and
+ * caller paths never reach argv. Empty arrays are legal; the batch must still change something.
+ */
+export function canonicalAmend(params: unknown): AmendParams {
+  if (!isObject(params) || !ownKeys(params, AMEND_PARAM_KEYS)) {
+    throw new SwarmToolError("E-INPUT", "swarm_amend accepts only correlation_id, reason, and changes");
+  }
+  const { correlation_id, reason, changes } = params;
+  if (typeof correlation_id !== "string" || !new RegExp(ID_PATTERN).test(correlation_id)) {
+    throw new SwarmToolError("E-INPUT", "swarm_amend requires a valid correlation_id");
+  }
+  if (typeof reason !== "string" || reason.trim() === "" || reason.length > 4000 || reason.includes("\0")) {
+    throw new SwarmToolError("E-INPUT", "swarm_amend requires a non-empty reason");
+  }
+  if (!Array.isArray(changes) || changes.length < 1 || changes.length > 32) {
+    throw new SwarmToolError("E-INPUT", "swarm_amend requires one to 32 changes");
+  }
+  const seen = new Set<string>();
+  let actual = false;
+  const rebuilt: AmendChange[] = [];
+  for (const change of changes) {
+    if (!isObject(change) || !ownKeys(change, CHANGE_KEYS)) {
+      throw new SwarmToolError("E-INPUT", "each swarm_amend change accepts only task_id, pin_inputs, add_dependencies, add_acceptance");
+    }
+    const task_id = change.task_id;
+    if (typeof task_id !== "string" || !new RegExp(ID_PATTERN).test(task_id) || seen.has(task_id)) {
+      throw new SwarmToolError("E-INPUT", "each swarm_amend change requires a unique valid task_id");
+    }
+    seen.add(task_id);
+    if (!Array.isArray(change.pin_inputs) || !Array.isArray(change.add_dependencies) || !Array.isArray(change.add_acceptance)) {
+      throw new SwarmToolError("E-INPUT", "swarm_amend change arrays are required");
+    }
+    if (change.pin_inputs.length > 32 || change.add_dependencies.length > 32 || change.add_acceptance.length > 32) {
+      throw new SwarmToolError("E-INPUT", "swarm_amend change arrays are limited to 32 items");
+    }
+    const pin_inputs: PinInput[] = [];
+    for (const pin of change.pin_inputs) {
+      if (!isObject(pin) || !ownKeys(pin, PIN_KEYS)) {
+        throw new SwarmToolError("E-INPUT", "a pin_input accepts only kind, uri, version, and digest");
+      }
+      const { kind, uri, version, digest } = pin;
+      if (typeof kind !== "string" || !/^[A-Za-z][A-Za-z0-9._-]{0,63}$/.test(kind)) {
+        throw new SwarmToolError("E-INPUT", "pin_input.kind is not an allowed token");
+      }
+      if (typeof uri !== "string" || !repoRelativeUri(uri)) {
+        throw new SwarmToolError("E-INPUT", "pin_input.uri must be a normalized repo-relative path");
+      }
+      if (typeof version !== "string" || version.length < 1 || version.length > 128 || /\s/.test(version) || version.includes("\0")) {
+        throw new SwarmToolError("E-INPUT", "pin_input.version is not an allowed token");
+      }
+      if (typeof digest !== "string" || !new RegExp(DIGEST_PATTERN).test(digest)) {
+        throw new SwarmToolError("E-INPUT", "pin_input.digest must be sha256:<64 lowercase hex>");
+      }
+      pin_inputs.push({ kind, uri, version, digest });
+    }
+    const add_dependencies: string[] = [];
+    for (const dep of change.add_dependencies) {
+      if (typeof dep !== "string" || !new RegExp(ID_PATTERN).test(dep)) {
+        throw new SwarmToolError("E-INPUT", "add_dependencies entries must be task ids");
+      }
+      add_dependencies.push(dep);
+    }
+    const add_acceptance: string[] = [];
+    for (const item of change.add_acceptance) {
+      if (typeof item !== "string" || item.length < 1 || item.length > 4000 || item.includes("\0")) {
+        throw new SwarmToolError("E-INPUT", "add_acceptance entries must be non-empty criteria");
+      }
+      add_acceptance.push(item);
+    }
+    if (pin_inputs.length > 0 || add_dependencies.length > 0 || add_acceptance.length > 0) actual = true;
+    rebuilt.push({ task_id, pin_inputs, add_dependencies, add_acceptance });
+  }
+  if (!actual) throw new SwarmToolError("E-INPUT", "swarm_amend requires an actual change");
+  return { correlation_id, reason, changes: rebuilt };
+}
+
+/** Full JSON on the tool text: a summary-only wrapper would hide amendment verification details. */
+function amendResult(res: BridgeResult): ToolResult<Details> {
+  const body = JSON.stringify(res.json);
+  const summary = typeof res.json.summary === "string" ? res.json.summary : body;
+  const text = res.exitCode === 1 ? `FAIL: ${summary}\n${body}` : body;
+  return { content: [{ type: "text", text }], details: res.json };
+}
 
 interface ToolSpec<P> {
   name: string;
@@ -356,6 +500,47 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
     },
   });
 
+  const amend = define<AmendParams>({
+    name: "swarm_amend",
+    label: "Swarm amend",
+    description:
+      "Amend unleased nonterminal tasks in one correlation (A01 only): append dependencies and acceptance " +
+      "criteria and pin repo-relative contract artifacts. Required arrays may be empty, but the batch must " +
+      "change something. Does not change task id, state, attempt, agent, capability, risk, budget, or gates. " +
+      "Refused in plan mode and for every caller except A01. No caller path, code, SQL, signature, or root.",
+    parameters: {
+      type: "object",
+      properties: {
+        correlation_id: { ...ID, description: "Exact correlation whose unleased tasks are amended" },
+        reason: { type: "string", minLength: 1, maxLength: 4000, description: "Audit reason recorded with the amendment" },
+        changes: {
+          type: "array",
+          minItems: 1,
+          maxItems: 32,
+          items: AMEND_CHANGE,
+          description: "Batch applied atomically. Each change lists task_id plus the three required arrays.",
+        },
+      },
+      required: ["correlation_id", "reason", "changes"],
+      additionalProperties: false,
+    },
+    mutating: true,
+    async run(_toolCallId, params, signal, ctx) {
+      const session = sessionAgent(ctx);
+      if (callingAgent(ctx) !== ORCHESTRATOR || inPlanMode(ctx) || session.restricted) {
+        throw new SwarmToolError("E-POLICY", "swarm_amend refused: only A01 outside plan mode may amend tasks");
+      }
+      const batch = canonicalAmend(params);
+      const args = [
+        rootArg(ctx),
+        `--correlation-id=${batch.correlation_id}`,
+        `--reason=${batch.reason}`,
+        `--changes-json=${JSON.stringify(batch.changes)}`,
+      ];
+      return amendResult(await bridge({ script: "orch_amend", args, cwd: ctx.cwd, signal }));
+    },
+  });
+
   const gate = define<GateParams>({
     name: "swarm_gate",
     label: "Swarm gate",
@@ -414,5 +599,5 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
     },
   });
 
-  return [status, plan, assignment, ingest, transition, gate];
+  return [status, plan, assignment, ingest, transition, amend, gate];
 }

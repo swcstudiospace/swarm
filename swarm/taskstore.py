@@ -5,9 +5,12 @@ other agents call `report_status`,
 which is validated and applied by the orchestrator scripts.
 """
 from __future__ import annotations
+import hashlib
 import json
 import os
+import posixpath
 import sqlite3
+import stat
 import time
 from contextlib import contextmanager
 from enum import Enum
@@ -60,6 +63,16 @@ ACCEPTED_ISSUER_STATES = frozenset({S.IN_REVIEW.value, S.APPROVED.value, S.DONE.
 DEFAULT_MAX_ATTEMPTS = 3
 GATES_BY_RISK = {"low": ["review"], "medium": ["review", "quality"],
                  "high": ["review", "quality", "security", "release"]}
+# Amendment may touch only unleased nonterminal work. Every other state is rejected intact.
+AMENDABLE_STATES = frozenset({S.PLANNED.value, S.BLOCKED.value, S.RETRY.value})
+# A dependency that can no longer produce its output cannot be added.
+UNUSABLE_DEPENDENCY_STATES = frozenset({S.FAILED.value, S.ESCALATED.value, S.CANCELLED.value})
+_PIN_KEYS = ("kind", "uri", "version", "digest")
+_CHANGE_KEYS = ("task_id", "pin_inputs", "add_dependencies", "add_acceptance")
+_PIN_MAX_BYTES = 1_048_576
+_PIN_SUFFIXES = frozenset({".md", ".markdown", ".json", ".txt", ".yaml", ".yml", ".rst"})
+_PIN_FORBIDDEN_PARTS = frozenset({".git", ".swarm", ".omp", ".config", ".ssh"})
+_KIND_RE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -472,3 +485,264 @@ class TaskStore:
             notes.setdefault("feedback", []).append(entry)
             self.update(task_id, notes=json.dumps(notes))
         return self.get(task_id)
+
+    def amend(self, correlation_id: str, reason: str, changes: list, *, root: str | Path) -> dict:
+        """Append inputs, dependencies and acceptance for unleased tasks in one correlation.
+
+        Validates the whole batch, then applies every edit or none under one write lock.
+        Does not write a state transition. An identical repeat does not append another audit row.
+        """
+        root = Path(root).resolve()
+        reason = _amend_reason(reason)
+        parsed = _parse_changes(changes)
+        fingerprint = hashlib.sha256(json.dumps(
+            {"correlation_id": correlation_id, "reason": reason, "changes": parsed},
+            sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        with self.transaction():
+            current = {t["task_id"]: t for t in self.list(correlation_id=correlation_id)}
+            prepared = []
+            for change in parsed:
+                task = current.get(change["task_id"])
+                if task is None:
+                    raise SwarmError(ErrorCode.E_INPUT, "unknown task in correlation")
+                _require_amendable(task)
+                inputs, deps, acceptance, changed = _merge_change(task, change, root, current)
+                prepared.append((task, inputs, deps, acceptance, changed))
+            graph = {tid: list(task["depends_on"]) for tid, task in current.items()}
+            for task, _inputs, deps, _acceptance, _changed in prepared:
+                graph[task["task_id"]] = deps
+            if _graph_has_cycle(graph):
+                raise SwarmError(ErrorCode.E_CONTRACT, "dependency cycle")
+            mutated = []
+            for task, inputs, deps, acceptance, changed in prepared:
+                if not changed:
+                    continue
+                notes = dict(task["notes_json"])
+                notes.setdefault("amendments", []).append({
+                    "reason": reason,
+                    "fingerprint": fingerprint,
+                    "ts": time.time(),
+                    "before": {"inputs": task["inputs"], "depends_on": task["depends_on"],
+                               "acceptance": task["acceptance"]},
+                    "after": {"inputs": inputs, "depends_on": deps, "acceptance": acceptance},
+                })
+                cur = self.conn.execute(
+                    "UPDATE tasks SET inputs=?, acceptance=?, depends_on=?, notes=?, updated_at=? "
+                    "WHERE task_id=? AND state=? AND correlation_id=?",
+                    (json.dumps(inputs), json.dumps(acceptance), json.dumps(deps), json.dumps(notes),
+                     time.time(), task["task_id"], task["state"], correlation_id))
+                if cur.rowcount != 1:
+                    raise SwarmError(ErrorCode.E_CONTRACT, "concurrent amendment conflict", task_id=task["task_id"])
+                mutated.append(task["task_id"])
+            tasks = [self.get(tid) for tid in [c["task_id"] for c in parsed]]
+        return {"idempotent": not mutated, "amended_task_ids": mutated, "fingerprint": fingerprint, "tasks": tasks}
+
+
+def _amend_reason(reason: object) -> str:
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 4000 or any(ord(c) < 32 for c in reason):
+        raise SwarmError(ErrorCode.E_INPUT, "amendment request invalid")
+    return reason.strip()
+
+
+def _parse_changes(changes: object) -> list[dict]:
+    if not isinstance(changes, list) or not changes:
+        raise SwarmError(ErrorCode.E_INPUT, "amendment request invalid")
+    parsed = []
+    seen = set()
+    any_delta = False
+    for change in changes:
+        if not isinstance(change, dict) or set(change) != set(_CHANGE_KEYS):
+            raise SwarmError(ErrorCode.E_INPUT, "amendment request invalid")
+        task_id = change["task_id"]
+        if not isinstance(task_id, str) or task_id in seen:
+            raise SwarmError(ErrorCode.E_INPUT, "amendment request invalid")
+        seen.add(task_id)
+        pins = _parse_pins(change["pin_inputs"])
+        deps = _parse_id_list(change["add_dependencies"], "duplicate dependency")
+        acceptance = _parse_text_list(change["add_acceptance"])
+        if pins or deps or acceptance:
+            any_delta = True
+        parsed.append({"task_id": task_id, "pin_inputs": pins, "add_dependencies": deps,
+                       "add_acceptance": acceptance})
+    if not any_delta:
+        raise SwarmError(ErrorCode.E_INPUT, "amendment request invalid")
+    return parsed
+
+
+def _parse_id_list(value: object, duplicate_message: str) -> list[str]:
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item or len(item) > 128 for item in value):
+        raise SwarmError(ErrorCode.E_INPUT, "amendment request invalid")
+    if len(set(value)) != len(value):
+        raise SwarmError(ErrorCode.E_CONTRACT, duplicate_message)
+    return list(value)
+
+
+def _parse_text_list(value: object) -> list[str]:
+    if not isinstance(value, list):
+        raise SwarmError(ErrorCode.E_INPUT, "amendment request invalid")
+    out = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or len(item) > 4000:
+            raise SwarmError(ErrorCode.E_INPUT, "acceptance rejected")
+        out.append(item.strip())
+    if len(set(out)) != len(out):
+        raise SwarmError(ErrorCode.E_CONTRACT, "acceptance rejected")
+    return out
+
+
+def _parse_pins(value: object) -> list[dict]:
+    if not isinstance(value, list):
+        raise SwarmError(ErrorCode.E_INPUT, "amendment request invalid")
+    pins = []
+    by_uri: dict[str, dict] = {}
+    for item in value:
+        if not isinstance(item, dict) or set(item) != set(_PIN_KEYS):
+            raise SwarmError(ErrorCode.E_INPUT, "amendment request invalid")
+        kind, uri, version, digest = (item[k] for k in _PIN_KEYS)
+        if not isinstance(kind, str) or not 1 <= len(kind) <= 32 or any(c not in _KIND_RE_CHARS for c in kind):
+            raise SwarmError(ErrorCode.E_INPUT, "pin rejected")
+        if (not isinstance(version, str) or not 1 <= len(version) <= 64 or ".." in version
+                or any(c in version for c in "/\\\x00")):
+            raise SwarmError(ErrorCode.E_INPUT, "pin rejected")
+        uri = _normalize_pin_uri(uri)
+        if not isinstance(digest, str) or len(digest) != 71 or not digest.startswith("sha256:"):
+            raise SwarmError(ErrorCode.E_INPUT, "pin rejected")
+        hexpart = digest[7:]
+        if any(c not in "0123456789abcdef" for c in hexpart):
+            raise SwarmError(ErrorCode.E_INPUT, "pin rejected")
+        pin = {"kind": kind, "uri": uri, "version": version, "digest": digest}
+        prior = by_uri.get(uri)
+        if prior is not None and prior != pin:
+            raise SwarmError(ErrorCode.E_CONTRACT, "pin conflict")
+        if prior is None:
+            by_uri[uri] = pin
+            pins.append(pin)
+    return pins
+
+
+def _normalize_pin_uri(uri: object) -> str:
+    if not isinstance(uri, str) or not uri or len(uri) > 240:
+        raise SwarmError(ErrorCode.E_INPUT, "pin rejected")
+    if uri.startswith(("/", "\\", "~")) or "\\" in uri or "\x00" in uri or ":" in uri or "~" in uri:
+        raise SwarmError(ErrorCode.E_INPUT, "pin rejected")
+    if posixpath.normpath(uri) != uri:
+        raise SwarmError(ErrorCode.E_INPUT, "pin rejected")
+    parts = uri.split("/")
+    if any(part in ("", ".", "..") or part in _PIN_FORBIDDEN_PARTS or part.startswith(".") for part in parts):
+        raise SwarmError(ErrorCode.E_INPUT, "pin rejected")
+    suffix = posixpath.splitext(parts[-1])[1].lower()
+    lowered = parts[-1].lower()
+    if suffix not in _PIN_SUFFIXES or any(token in lowered for token in ("signing", "secret", "id_rsa", "passwd")):
+        raise SwarmError(ErrorCode.E_INPUT, "pin rejected")
+    return uri
+
+
+def _read_pin_bytes(root: Path, uri: str) -> bytes:
+    """Read one regular file under root without following links. Errors stay generic."""
+    parts = uri.split("/")
+    directory = None
+    fd = None
+    try:
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent = directory
+        for index, part in enumerate(parts):
+            last = index == len(parts) - 1
+            flags = os.O_RDONLY | os.O_NOFOLLOW | (0 if last else os.O_DIRECTORY)
+            try:
+                opened = os.open(part, flags | (os.O_CLOEXEC if hasattr(os, "O_CLOEXEC") else 0), dir_fd=parent)
+            except OSError:
+                raise SwarmError(ErrorCode.E_INPUT, "pin rejected") from None
+            if last:
+                fd = opened
+            else:
+                os.close(parent)
+                parent = opened
+                directory = opened
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _PIN_MAX_BYTES:
+            raise SwarmError(ErrorCode.E_INPUT, "pin rejected")
+        chunks = []
+        remaining = info.st_size
+        while remaining > 0:
+            piece = os.read(fd, remaining)
+            if not piece:
+                raise SwarmError(ErrorCode.E_INPUT, "pin rejected")
+            chunks.append(piece)
+            remaining -= len(piece)
+        return b"".join(chunks)
+    except SwarmError:
+        raise
+    except OSError:
+        raise SwarmError(ErrorCode.E_INPUT, "pin rejected") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if directory is not None:
+            os.close(directory)
+
+
+def _require_amendable(task: dict) -> None:
+    lease = task["notes_json"].get("lease") if isinstance(task["notes_json"], dict) else None
+    held = isinstance(lease, dict) and lease.get("state") == "held"
+    if held or task["state"] not in AMENDABLE_STATES:
+        raise SwarmError(ErrorCode.E_POLICY, "task is not an unleased amendable task", task_id=task["task_id"])
+
+
+def _merge_change(task: dict, change: dict, root: Path, current: dict[str, dict]) -> tuple[list, list, list, bool]:
+    inputs = list(task["inputs"]) if isinstance(task["inputs"], list) else []
+    by_uri = {}
+    for item in inputs:
+        if isinstance(item, dict) and isinstance(item.get("uri"), str):
+            by_uri[item["uri"]] = {k: item.get(k) for k in _PIN_KEYS}
+    changed = False
+    for pin in change["pin_inputs"]:
+        prior = by_uri.get(pin["uri"])
+        if prior is not None:
+            if {k: prior.get(k) for k in _PIN_KEYS} != pin:
+                raise SwarmError(ErrorCode.E_CONTRACT, "pin conflict")
+            continue
+        data = _read_pin_bytes(root, pin["uri"])
+        actual = "sha256:" + hashlib.sha256(data).hexdigest()
+        if actual != pin["digest"]:
+            raise SwarmError(ErrorCode.E_CONTRACT, "pin digest mismatch")
+        inputs.append(dict(pin))
+        by_uri[pin["uri"]] = pin
+        changed = True
+    deps = list(task["depends_on"])
+    known = set(deps)
+    for dep in change["add_dependencies"]:
+        if dep == task["task_id"]:
+            raise SwarmError(ErrorCode.E_CONTRACT, "self dependency")
+        other = current.get(dep)
+        if other is None:
+            raise SwarmError(ErrorCode.E_INPUT, "unknown dependency")
+        if other["state"] in UNUSABLE_DEPENDENCY_STATES:
+            raise SwarmError(ErrorCode.E_CONTRACT, "terminal dependency")
+        if dep in known:
+            continue
+        deps.append(dep)
+        known.add(dep)
+        changed = True
+    acceptance = list(task["acceptance"])
+    have = set(acceptance)
+    for criterion in change["add_acceptance"]:
+        if criterion in have:
+            continue
+        acceptance.append(criterion)
+        have.add(criterion)
+        changed = True
+    return inputs, deps, acceptance, changed
+
+
+def _graph_has_cycle(graph: dict[str, list]) -> bool:
+    color = {node: 0 for node in graph}
+    def visit(node: str) -> bool:
+        color[node] = 1
+        for dep in graph.get(node, []):
+            if dep not in color:
+                continue
+            if color[dep] == 1 or (color[dep] == 0 and visit(dep)):
+                return True
+        color[node] = 2
+        return False
+    return any(color[node] == 0 and visit(node) for node in graph)

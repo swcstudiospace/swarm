@@ -21,7 +21,7 @@ export const SWARM_SLUGS: readonly string[] = [
 ];
 
 /** Tools that move Task Store state: A01 only, for every caller including the unidentified main session (D-05). */
-const SWARM_STATE_TOOLS: Record<string, true> = { swarm_transition: true, swarm_ingest: true };
+const SWARM_STATE_TOOLS: Record<string, true> = { swarm_transition: true, swarm_ingest: true, swarm_amend: true };
 
 export const DEPTH_REASON =
   `BLOCKED needs: depth — ${ORCHESTRATOR} is at the task depth cap (no \`task\` tool), so it cannot dispatch. ` +
@@ -110,6 +110,11 @@ export function guardToolCall(event: ToolCallEvent, facts: GuardFacts): ToolCall
   }
   // HOOK-03 (D-05): applies everywhere, swarm session or not
   if (Object.hasOwn(SWARM_STATE_TOOLS, event.toolName) && facts.agent !== ORCHESTRATOR) {
+    return { block: true, reason: SWARM_STATE_REASON };
+  }
+  // swarm_amend is the only amendment operation. Plan mode, a restricted child, and any non-A01 caller
+  // are denied before the outside-swarm return, the same way dispatch authority is denied.
+  if (event.toolName === "swarm_amend" && (facts.agent !== ORCHESTRATOR || facts.planMode || facts.restricted)) {
     return { block: true, reason: SWARM_STATE_REASON };
   }
   // A signed assignment grants dispatch authority even though obtaining it does not mutate task state.
@@ -2032,6 +2037,14 @@ const gateScriptRun = (seg: Segment): boolean => {
   return (stem !== undefined && Object.hasOwn(GATE_STEMS, stem)) || relocatesStem(seg, GATE_STEMS);
 };
 
+/** Amendment is available only through the typed swarm_amend tool, never by running or relocating its script. */
+const AMEND_STEMS: Record<string, true> = { orch_amend: true };
+function amendScriptRun(seg: Segment): boolean {
+  const run = executedScript(seg);
+  if (run?.stem === "orch_amend") return true;
+  return stdinScriptStem(seg) === "orch_amend" || relocatesStem(seg, AMEND_STEMS);
+}
+
 /** Assignment authority is available only through the typed tool, never by running or relocating its script. */
 const ASSIGNMENT_STEMS: Record<string, true> = { orch_assign: true };
 function assignmentScriptRun(seg: Segment): boolean {
@@ -2057,6 +2070,19 @@ const nestedAgentCli = (seg: Segment): boolean => /^(?:claude|grok|omp)$/.test(s
 
 /** The ordered table: the first row whose pattern matches any segment decides. */
 export const RULES: readonly Rule[] = [
+  {
+    id: "amend-script-shell",
+    capability: "swarm-state",
+    reason: SWARM_STATE_REASON,
+    pattern: amendScriptRun,
+    samples: [
+      "python3 scripts/orch_amend.py --correlation-id c1 --reason pin --changes-json []",
+      "python3 -m scripts.orch_amend --correlation-id c1",
+      "bun scripts/ts/orch_amend.ts",
+      "python3 - --correlation-id c1 < scripts/orch_amend.py",
+      "cp scripts/orch_amend.py /tmp/amend.py",
+    ],
+  },
   {
     id: "assignment-script-shell",
     capability: "swarm-assignment",

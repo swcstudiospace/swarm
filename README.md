@@ -94,6 +94,13 @@ auto-load private references. OMP uses normal `write` approvals (or `--omp-appro
 Grok headless dispatch currently fails closed because its installed interface does not support
 the old stdin transport. Start a fresh OMP process after updating the extension.
 
+A01's source tool grant also names the fixed `swarm_amend` operation (denied to every other role).
+It is the intended amendment of unleased nonterminal tasks in one correlation via `scripts/orch_amend.py`
+and `scripts/ts/orch_amend.ts`. Generated agent files pick up that grant only when
+`python3 scripts/build_agents.py` is run, and a running host loads it only on a supported process
+start. Until that lifecycle and a parent smoke check, treat the operation as source-declared, not mounted.
+See [Intended A01 amendment operation](docs/operations-runbook.md#intended-a01-amendment-operation).
+
 Or, inside Claude Code, ask for the `a01-orchestrator` subagent: it plans, then delegates each ready task to
 `a02-requirements` … `a15-docs` via the Agent tool. See [CLAUDE.md](CLAUDE.md) for the full layout and rules.
 

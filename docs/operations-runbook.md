@@ -55,6 +55,28 @@ key, or path is accepted. Pass the verified prompt unchanged to the specialist.
 Missing, unleased, child/advisory, mismatched, and dry-run requests fail closed.
 Generic code-execution devices remain forbidden; this operation is not an eval exception.
 
+## Intended A01 amendment operation
+
+`swarm_amend` is a fixed A01-only source grant (`SWARM_TOOLS` / `ORCH_SWARM_TOOLS` in
+`scripts/build_agents.py`). Specialists and gate agents are denied it. It is backed by
+`scripts/orch_amend.py` and the TypeScript passthrough `scripts/ts/orch_amend.ts`. Parameters
+are `correlation_id`, `reason`, and `changes[]`. Each change requires `task_id`, `pin_inputs[]`,
+`add_dependencies[]`, and `add_acceptance[]`. Arrays may be empty, but the batch must change
+something. `pin_inputs` objects are `kind`, `uri`, `version`, and `digest` (`sha256:` plus 64 hex
+digits). There is no caller-supplied signature, envelope, SQL, code, root path, or mutation of
+risk, budget, agent, capability, state, or gates.
+
+The intended effect is limited to unleased `PLANNED`, `BLOCKED`, and `RETRY` tasks in the exact
+correlation. Dependencies and acceptance criteria are append-only. The whole post-amend graph is
+checked for cycles before any write, and one TaskStore transaction applies the batch or none.
+Original task id, state, attempt, agent, capability, risk, budget, gates, and outputs stay put.
+DONE is not reopened.
+
+This section states the source contract only. Generated role files are not hand-edited. Parent
+regeneration (`python3 scripts/build_agents.py`) is what adds the tool name to the A01 omp agent.
+A running host does not load that grant until its supported process start. Do not describe the
+operation as mounted or smoke-verified from these source edits alone.
+
 Use normal OMP `write` approvals or `--omp-approval-mode always-ask`; do not substitute a bypass.
 Grok's unsupported headless transport is rejected before claims. The lexical shell guard protects
 deterministically resolved signer reads, but is not an OS sandbox for opaque code or symlink aliases.
