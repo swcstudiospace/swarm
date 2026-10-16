@@ -6,7 +6,6 @@
  */
 import { createHash } from "node:crypto";
 import type { Bridge, BridgeResult } from "./bridge.ts";
-import { inPlanMode } from "./context.ts";
 import { DISPATCH_MARKER } from "./hooks.ts";
 import type { CommandContext, CommandDefinition, ExtensionAPI, SessionEntry } from "./omp-api.ts";
 import { PATTERNS, type PlanParams, planArgs, RISK_CLASSES } from "./tools.ts";
@@ -182,10 +181,6 @@ export function swarmCommand(pi: Pick<ExtensionAPI, "sendUserMessage">, bridge: 
     async handler(args, ctx) {
       const parsed = parseSwarmArgs(args);
       if ("error" in parsed) return notify(ctx, parsed.error, "warning");
-      // D-03 parity (T-04-16): refused before any bridge call
-      if (inPlanMode(ctx)) {
-        return notify(ctx, "E-POLICY: /swarm refused: omp is in plan mode (read-only), so nothing was planned; leave plan mode first", "warning");
-      }
       let res: BridgeResult;
       try {
         // the same brief → the same correlation id and prefix → orch_plan reuses instead of duplicating (D-11)

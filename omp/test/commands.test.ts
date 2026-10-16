@@ -19,7 +19,6 @@ import {
   isolateEnv,
   type ScriptedTurn,
   tmpDir,
-  withOmpArgv,
 } from "./helpers.ts";
 
 isolateEnv("SWARM_DIR", "SWARM_AGENT", HOLD_ENV);
@@ -294,22 +293,12 @@ test("parseSwarmArgs: flags anywhere are removed from the brief; the last repeat
   expect(parseSwarmArgs("--pattern=custom x")).toHaveProperty("error");
 });
 
-test("plan mode: E-POLICY refusal, no bridge call, no dispatch", async () => {
+test("plan mode: /swarm plans and dispatches; no E-POLICY refusal on the plan-mode check", async () => {
   const repo = gitRepo();
   const { log, swarm } = session();
   await swarm.handler("add a /health endpoint", commandCtx(repo, PLAN_MODE, { log }));
-  expect(calls(log)).toEqual(["notify"]);
-  expect(String(log[0].message)).toContain("E-POLICY");
-  expect(String(log[0].message)).toContain("plan mode");
-});
-
-test("plan-yolo pre-armed: `omp -p --plan-yolo '/swarm …'` refuses with E-POLICY before any bridge call", async () => {
-  const repo = gitRepo();
-  const { log, swarm } = session();
-  // omp runs the first input's slash command before it arms plan-yolo: the branch holds no plan entry yet
-  await withOmpArgv(["-p", "--plan-yolo", `/swarm ${BRIEF}`], () => swarm.handler(BRIEF, commandCtx(repo, [], { log })));
-  expect(calls(log)).toEqual(["notify"]);
-  expect(String(log[0].message)).toContain("E-POLICY");
+  expect(calls(log)).toEqual(["bridge", "sendUserMessage", "waitForIdle", "notify"]);
+  expect(JSON.stringify(log)).not.toContain("E-POLICY");
 });
 
 test.each<[string, BridgeResult | Error]>([
@@ -361,7 +350,6 @@ async function capturedStreams(run: () => Promise<void>): Promise<{ out: string[
 /** WR-11: without a UI every failing path still reports on stderr (never stdout); the success path stays silent. */
 test.each<[string, string, BridgeResult | Error, SessionEntry[], string]>([
   ["usage", "--pattern=bogus x", PLAN, [], "usage:"],
-  ["plan mode", BRIEF, PLAN, PLAN_MODE, "E-POLICY"],
   ["conflict", BRIEF, new SwarmToolError("E-CONTRACT", HINT), [], "pass a new --correlation-id"],
   ["E-DEP", BRIEF, new SwarmToolError("E-DEP", "python3 not found"), [], "python3 not found"],
   ["exit 1", BRIEF, { exitCode: 1, json: { status: "fail", summary: "store locked" }, swarmDir: "" }, [], "orch_plan exit 1: store locked"],
