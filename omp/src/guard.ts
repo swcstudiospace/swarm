@@ -2188,12 +2188,19 @@ const ARGOCD_VERBS: Record<string, { change: RegExp; other: RegExp }> = {
   proj: { change: /^(?:add|rm|create|delete|set|(?:add|remove)-[\w-]+)$/, other: /^(?:get|list|role|windows|rotate-auth|edit)$/ },
 };
 
+/** `--sync-policy` values that turn automated sync on: argocd takes `automated`, or its short form `auto`. */
+const ARGOCD_AUTO_SYNC = /^auto(?:mated)?$/i;
+/** An app create that turns automated sync on: `--sync-policy automated|auto`, `--self-heal` or `--auto-prune` (unless `=false`). */
+const argocdAutoSync = (flags: CliFlag[]): boolean =>
+  flagValues(flags, /^--sync-policy$/).some((v) => ARGOCD_AUTO_SYNC.test(v)) || flagOn(flags, "--self-heal") || flagOn(flags, "--auto-prune");
+
 /**
  * `argocd app sync|rollback|delete|set|patch|terminate-op|delete-resource`, `argocd appset create|delete` and `argocd
  * cluster|repo|proj add|rm|create|delete` (also `cluster set|rotate-auth`, `proj set|add-*|remove-*`) that land in prod
  * (a D-04 marker in an operand or in the value of a destination or selector flag: `--server`, `--dest-namespace`,
- * `--project`, `-l` …) or that prune, force or replace (`--prune`, `--force`, `--replace`, unless `=false`). The verb is
- * the first positional after the group word that is a known verb, so a flag value never stands in for it; `--dry-run` is
+ * `--project`, `-l` …) or that prune, force or replace (`--prune`, `--force`, `--replace`, unless `=false`). `argocd app create`
+ * is the same write when it lands in prod, or turns automated sync on (`argocdAutoSync`). The verb is
+ * the first positional that is a known verb, so a flag value never stands in for it; `--dry-run` is
  * exempt only as argocd's own flag, and `--help` prints usage. get, list, diff, history, logs, wait and manifests never match.
  */
 function argocdChange({ words }: Segment): boolean {
@@ -2206,9 +2213,13 @@ function argocdChange({ words }: Segment): boolean {
     const v = positional.findIndex((w, i) => i > g && (verbs.change.test(w) || verbs.other.test(w)));
     // `--dry-run`, `--dry-run=client|server|true` render only; an exemption counts only as argocd's own flag, not as another flag's value
     const dryRun = flags.some((f) => f.flag === "--dry-run" && (f.value === undefined || /^(?:client|server|true)$/.test(f.value)));
-    if (v === -1 || !verbs.change.test(positional[v]) || dryRun) return false;
+    if (v === -1 || dryRun) return false;
+    const targets = [...positional.slice(v + 1), ...flagValues(flags, ARGOCD_TARGET_FLAG)];
+    // a new app is written too: it needs the approval its prod or automated-sync updates need
+    if (positional[g] === "app" && positional[v] === "create") return targets.some(prodWord) || argocdAutoSync(flags);
+    if (!verbs.change.test(positional[v])) return false;
     if (["--prune", "--force", "--replace"].some((f) => flagOn(flags, f))) return true;
-    return [...positional.slice(v + 1), ...flagValues(flags, ARGOCD_TARGET_FLAG)].some(prodWord);
+    return targets.some(prodWord);
   });
 }
 
@@ -3228,6 +3239,7 @@ export const RULES: readonly Rule[] = [
     pattern: argocdChange,
     samples: [
       "argocd app sync prod-api",
+      "argocd app create prod-api --dest-namespace production --sync-policy automated",
       "argocd app sync api --prune",
       "argocd app rollback api 3 --server argocd.prod.example.com",
       "argocd app delete api --force",

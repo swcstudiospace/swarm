@@ -11,7 +11,7 @@ Terraform and CloudFormation declarations (multi-AZ, backups, encryption, tags, 
 The scan is a heuristic over text: it can miss signals set through modules, Helm values or generated code, and it reads
 IaC with regular expressions, not an HCL parser. Read-only and bounded: files over 1 MiB, binaries, unreadable entries, symlinks and
 symlinked directories are not analysed, and the walk stops after 2000 files. Each such in-scope input, and each Kubernetes manifest
-that is not parsed (PyYAML missing, not valid YAML/JSON, or a malformed workload), is a reason in one major `scan-incomplete` finding,
+that is not parsed (PyYAML missing, not valid YAML/JSON or nested past the parser's recursion limit, or a malformed workload), is a reason in one major `scan-incomplete` finding,
 so `status` is `fail` until every in-scope input is analysed (swarm/scan_status.py). Kubernetes manifests are parsed structurally when
 PyYAML imports (JSON manifests are always parsed natively). No external
 binary (kubectl, helm, terraform, ...) is looked up or required. Findings carry severities info|minor|major|blocker and
@@ -301,7 +301,7 @@ def _k8s_docs(text: str, suffix: str) -> tuple[list[dict], list[tuple[str, str]]
             loaded = [json.loads(text)]
         else:
             loaded = list(yaml.safe_load_all(text))
-    except (ValueError, yaml.YAMLError if yaml else ValueError):
+    except (ValueError, RecursionError, yaml.YAMLError if yaml else ValueError):  # nested past the parser's recursion limit: unparseable
         return None
     docs: list[dict] = []
     odd: list[tuple[str, str]] = []

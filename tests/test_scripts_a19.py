@@ -213,6 +213,28 @@ def test_exactly_2000_files_are_not_truncated(repo):
     assert result["scanned"]["files_visited"] == 2000 and result["scanned"]["truncated"] is False
 
 
+def test_unlistable_directory_fails_the_scan_instead_of_reading_clean(repo, monkeypatch, capsys):
+    put(repo, "ok/asyncapi.json", ASYNCAPI)
+    put(repo, "locked/asyncapi.json", {**ASYNCAPI, "info": {}})  # would be a finding if the directory were listed
+    real_scandir = os.scandir
+
+    def scandir(path="."):  # the sandbox runs as root, so the denial is injected
+        if Path(os.fspath(path)).name == "locked":
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    module = load_module()
+    monkeypatch.setenv("SWARM_DIR", str(repo.parent / "state"))
+    script = module.AgentScript("A19", "event_schema_check", module.run, add_args=module.add_args)
+    code = script.main(["--json", "--root", str(repo)])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1 and result["status"] == "fail"
+    assert rules(result) == [("major", "scan-incomplete", ".")]
+    assert "locked: unreadable directory, not analysed" in result["findings"][0]["summary"]
+    assert result["scanned"]["asyncapi"] == 1
+
+
 # --- compatibility --------------------------------------------------------------------------------------------
 
 

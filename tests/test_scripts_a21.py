@@ -700,3 +700,20 @@ def test_a_read_file_reason_is_listed_first_so_six_malformed_candidates_cannot_h
     summary = result["findings"][0]["summary"]
     assert "read 7 files (Chart.yaml, bad0.yaml, bad1.yaml, bad2.yaml, bad3.yaml and 2 more); none held an inspectable Kubernetes manifest" in summary
     assert summary.index("read 7 files") < summary.index("bad0.yaml: malformed")
+
+
+def test_unlistable_directory_fails_the_scan_instead_of_reading_clean(tmp_path, monkeypatch, capsys):
+    put(tmp_path, "ok/deploy.json", deployment("ok", FULL_RESOURCES))
+    put(tmp_path, "locked/ing.json", {"apiVersion": "extensions/v1beta1", "kind": "Ingress", "metadata": {"name": "site"}})  # would be a finding if listed
+    real_scandir = os.scandir
+
+    def scandir(path="."):  # the sandbox runs as root, so the denial is injected
+        if Path(os.fspath(path)).name == "locked":
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    code, result = run_in_process(load_module(), tmp_path, capsys, "--target-version", "1.22")
+    assert code == 1 and result["status"] == "fail" and result["manifests_scanned"] == 1
+    assert [(f["id"], f["severity"]) for f in result["findings"]] == [("scan/incomplete", "major")]
+    assert "locked: unreadable directory, not analysed" in result["findings"][0]["summary"]

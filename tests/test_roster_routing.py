@@ -18,7 +18,7 @@ GATE_OWNERS = {"quality": "A08", "review": "A09", "security": "A10", "release": 
 
 # pattern -> (task count, implementer suffixes that the gate tasks target, implementer suffixes pinned to risk high)
 PATTERN_SHAPE = {
-    "cloud-native": (15, {"be", "events"}, set()),
+    "cloud-native": (16, {"be", "events"}, set()),
     "cluster": (12, {"gitops"}, {"gitops"}),
     "web3": (14, {"sol", "dapp"}, {"sol", "dapp"}),
 }
@@ -149,7 +149,7 @@ def test_domain_owners_sit_upstream_of_the_rows_that_consume_them(tmp_path):
     cloud = {t["task_id"]: t for t in _plan(tmp_path / "k", "cloud-native")}
     assert cloud["P-be"]["depends_on"] == ["P-arch", "P-cloud", "P-events", "P-plat"]
     assert cloud["P-events"]["depends_on"] == ["P-arch", "P-cloud", "P-plat"]
-    assert cloud["P-rel"]["depends_on"] == ["P-build", "P-plat", "P-cost"]
+    assert cloud["P-rel"]["depends_on"] == ["P-build", "P-plat", "P-cost", "P-img"]
 
 
 def _ancestors(by_id: dict[str, dict], task_id: str) -> set[str]:
@@ -161,6 +161,22 @@ def _ancestors(by_id: dict[str, dict], task_id: str) -> set[str]:
             seen.add(current)
             stack.extend(by_id[current]["depends_on"])
     return seen
+
+
+def test_the_web3_dapp_waits_for_the_chain_policy_and_indexer_spec(tmp_path):
+    web3 = {t["task_id"]: t for t in _plan(tmp_path / "wallet", "web3")}
+    assert web3["P-dapp"]["depends_on"] == ["P-arch", "P-sol", "P-chain"]
+    assert "P-chain" in _ancestors(web3, "P-dapp") and "P-dapp" not in _ancestors(web3, "P-chain")
+
+
+def test_the_cloud_native_image_evidence_is_checked_after_the_build_it_describes(tmp_path):
+    cloud = {t["task_id"]: t for t in _plan(tmp_path / "evidence", "cloud-native")}
+    assert cloud["P-pre"]["depends_on"] == ["P-be"]
+    assert cloud["P-sec"]["depends_on"] == ["P-be", "P-events", "P-pre"]
+    assert cloud["P-build"]["depends_on"] == ["P-qa", "P-rev", "P-sec"]
+    assert cloud["P-img"]["depends_on"] == ["P-build"]
+    assert {"P-pre", "P-be"} <= _ancestors(cloud, "P-build")
+    assert "P-build" in _ancestors(cloud, "P-img") and "P-img" not in _ancestors(cloud, "P-build")
 
 
 @pytest.mark.parametrize("pattern", PATTERN_SHAPE)

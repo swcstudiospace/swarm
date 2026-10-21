@@ -498,6 +498,16 @@ def test_secret_looking_mapping_keys_are_never_echoed_in_finding_locations(tmp_p
     assert "keys.<key 20 chars>.privateKey" in text
 
 
+def test_credentialed_url_used_as_a_mapping_key_is_masked_in_locations(tmp_path):
+    secret = "hunter2Zq8"
+    key_url = f"https://user:{secret}@rpc.example"
+    write(tmp_path, "c.json", json.dumps({"endpoints": {key_url: {"rpcUrl": f"https://rpc.example.com/v3/{INFURA_KEY}"}}}))
+    _, report, text = scan(tmp_path)
+    assert found(report) == {("DAPP-RPC-KEY", "major", f"c.json#endpoints.<key {len(key_url)} chars>.rpcUrl")}
+    for leaked in (secret, key_url, INFURA_KEY):
+        assert leaked not in text
+
+
 def test_yaml_alias_cycle_does_not_stop_the_scan(tmp_path):
     pytest.importorskip("yaml")
     write(tmp_path, "config.yaml", "loop: &x {again: *x}\nrpc_url: https://rpc.example.com/?apikey=abcdef123456\n")

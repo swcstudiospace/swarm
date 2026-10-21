@@ -95,12 +95,20 @@ def _manifest_name(name: str) -> bool:
     return name.lower().endswith(SUFFIXES) or name in WALK_NAMES
 
 
+def _unlistable(root: Path, reasons: list[str]):
+    """os.walk onerror: a directory that cannot be listed is skipped, and its reason recorded so the scan cannot read as clean."""
+
+    def record(error: OSError) -> None:
+        reasons.append(f"{_relative(Path(error.filename), root)}: unreadable directory, not analysed")
+    return record
+
+
 def _candidates(base: Path, root: Path, counters: dict, reasons: list[str]) -> list[Path]:
     """Manifest candidates in sorted order; symlinks are never followed or read, and each one is a skipped input. A file named by --path is a candidate only under the same name rule as the walk."""
     if base.is_file():
         return [base] if _manifest_name(base.name) else []
     found: list[Path] = []
-    for current, dirs, files in os.walk(base, followlinks=False):
+    for current, dirs, files in os.walk(base, followlinks=False, onerror=_unlistable(root, reasons)):
         kept = []
         for d in sorted(dirs):
             if d in SKIP_DIRS:

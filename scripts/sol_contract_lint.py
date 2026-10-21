@@ -806,9 +806,6 @@ def _unconditional_calls(fn: dict) -> list[tuple[str, int, int]]:
     return cached
 
 
-_SENDER_AWARE = re.compile(r"msg\.sender|_msgSender\s*\(|\b_?check\w*\s*\(|\b_only\w*\s*\(|\bhasRole\b|\bisOwner\b|\bowner\s*\(|\bauth\w*\s*\(")
-
-
 _PLACEHOLDER = re.compile(r"(?<![\w$])_\s*;")  # a modifier's placeholder: the function body runs there
 _MODIFIER_UNIT = 1 << 24  # offsets of one applied modifier's own text; the modifiers of a chain occupy consecutive units before the body
 _POST = 1 << 40  # a write after a modifier's `_;`: it runs after the function body, so any guard before the body covers it
@@ -864,8 +861,10 @@ def _per_index(fn: dict, key: str, index: dict[str, list[dict]], compute):
 
 def _modifier_site(name: str, args: str, index: dict[str, list[dict]]) -> tuple[int, str] | None:
     """(offset in the modifier's text, label) of the access check that applied modifier `name` makes, or None. A check counts only
-    when it runs before the modifier's `_;`: the code after it runs after the function body (NEW-4). A modifier this source does not
-    define is taken as access control at offset 0 when its name says so."""
+    when it runs before the modifier's `_;`: the code after it runs after the function body (NEW-4), and only on every path (a
+    check inside `if (check)` is skipped when `check` is false). A modifier whose body this source defines is judged by its
+    path-aware checks alone: a mention of the sender is no proof. A modifier this source does not define is taken as access control
+    at offset 0 when its name says so."""
     defined = [t for t in index.get(name, []) if t["kind"] == "modifier"]
     named = name in _ACCESS_NAMES or (name.startswith("only") and name not in _NON_ACCESS_ONLY)
     label = args.strip() if name == "onlyRole" and args.strip() else name
@@ -877,10 +876,6 @@ def _modifier_site(name: str, args: str, index: dict[str, list[dict]]) -> tuple[
         for pos, _, _ in _guard_labels(t["body"], index, _profile_of(t)):
             if pos < ph and (best is None or pos < best):
                 best = pos
-        if best is None and named:
-            m = _SENDER_AWARE.search(t["body"], 0, ph)
-            if m:
-                best = m.start()
     return None if best is None else (best, label)
 
 
@@ -1634,10 +1629,11 @@ class _CallSites:
             o = self.parent[o]
         return False
 
-    def _first_check(self, flag: str, start: int, limit: int) -> int | None:
-        """Offset of the first read of `flag` after `start`, before `limit` (the end of its scope), that checks the call. A read that
-        only stores, logs or tests something else is passed over (`emit E(ok); require(ok);` checks the call). None when the name is
-        reassigned or redeclared before any check reads it, or when the scope holds no check (D-A)."""
+    def _first_check(self, flag: str, start: int, limit: int, call: int) -> int | None:
+        """Offset of the first read of `flag` after `start`, before `limit` (the end of its scope), that checks the call at `call`. A
+        read that only stores, logs or tests something else is passed over (`emit E(ok); require(ok);` checks the call), and so is a
+        check that may be skipped on a path past the call (`if (check) { require(ok); }`). None when the name is reassigned or
+        redeclared before any check reads it, or when the scope holds no check (D-A)."""
         clean = self.clean
         uses = self.name_uses().get(flag, [])  # sorted offsets of the whole-identifier uses of the flag, indexed once per source
         for i in range(bisect.bisect_left(uses, start), len(uses)):
@@ -1646,9 +1642,43 @@ class _CallSites:
                 break
             if _ASSIGN_AFTER.match(clean, p + len(flag)) or self._is_tuple_target(p) or _DECL_BEFORE.search(clean, max(0, p - 64), p):
                 return None  # the name is overwritten or redeclared before a check reads it
-            if self._is_check_read(flag, p):
+            if self._is_check_read(flag, p) and not self._may_skip_after_call(p, call):
                 return p
         return None
+
+    def _may_skip_after_call(self, p: int, call: int) -> bool:
+        """Whether the read at `p` may not run on a path that continues past the call at `call`: a block or a brace-less branch that
+        holds `p` but not `call` runs only sometimes (the body of an if, else, loop, try or catch). A block that holds both runs in
+        step with the call. Unknown structure counts as skippable."""
+        opens = self.opens
+        i = bisect.bisect_left(opens, p) - 1
+        o = opens[i] if i >= 0 else -1
+        while o >= 0:
+            close = self.brace_close.get(o)
+            if close is None:
+                return True  # an unmatched '{' holds `p`: its extent is unknown
+            if close > p:  # this block holds `p`
+                if o < call < close:
+                    break  # this block and every block around it hold the call too
+                if self._conditional_opener(o):
+                    return True
+            o = self.enclosing[o]
+        k = bisect.bisect_left(self.seps, p)
+        s = self.seps[k - 1] + 1 if k else 0  # the start of `p`'s statement
+        head = _CONTROL_HEAD.match(self.clean, s, p)
+        if head is not None:
+            if not head.group(0).endswith("("):
+                return True  # the statement is the branch of an `else`
+            close = self.paren.get(head.end() - 1)
+            if close is None or close < p:
+                return True  # `p` is in the branch of this if, for or while; a head whose condition holds `p` runs every time
+        return False
+
+    def _conditional_opener(self, o: int) -> bool:
+        """Whether the block whose '{' is at `o` is a conditional body: anything but a bare block, an unchecked or assembly block, or
+        a block after a statement or another block (the bare blocks, which always run)."""
+        tail = self.clean[max(0, o - 200):o].rstrip()
+        return not (tail.endswith((";", "{", "}")) or _BLOCK_KEYWORD.search(tail))
 
     def name_uses(self) -> dict[str, list[int]]:
         """Offsets of every identifier token of the source, by name; built on first use, one pass."""
@@ -1681,7 +1711,7 @@ class _CallSites:
             lhs = clean[max(s, self.assigns[j] - _BINDING_CAP):self.assigns[j]]
             limit = self._scope_close(pos)
             for flag in _bound_flags(lhs):
-                p = self._first_check(flag, pos + 1, limit)
+                p = self._first_check(flag, pos + 1, limit, pos)
                 if p is not None and (nearest_unchecked is None or nearest_unchecked > p):
                     return True
         return False
@@ -1912,9 +1942,17 @@ def lint_source(rel: str, raw: str) -> list[dict]:
     return out
 
 
+def _unlistable(root: Path, reasons: list[str]):
+    """os.walk onerror: a directory that cannot be listed is skipped, and its reason recorded so the scan cannot read as clean."""
+
+    def record(error: OSError) -> None:
+        reasons.append(f"{Path(error.filename).relative_to(root).as_posix()}: unreadable directory, not analysed")
+    return record
+
+
 def _collect(root: Path, start: Path) -> tuple[list[tuple[str, str]], dict, list[str]]:
     """[(relative path, text)] of the .sol files under start, the skip counters, and one reason (a label and a path) per
-    in-scope input that was not analysed: a symlink, a file over the size limit, a binary or unreadable file, the file limit.
+    in-scope input that was not analysed: a symlink, a file over the size limit, a binary or unreadable file, an unlistable directory, the file limit.
     Foundry test and script files are out of scope by design and only counted. Dependency and build directories (SKIP_DIRS, such
     as lib/ and out/) are out of scope by design: they are listed by relative path under `excluded_dirs` and never make the
     status fail. Only in-scope input that was not analysed, or no in-scope input at all, fails closed."""
@@ -1929,7 +1967,7 @@ def _collect(root: Path, start: Path) -> tuple[list[tuple[str, str]], dict, list
         candidates = [start]
     else:
         candidates = []
-        for dirpath, dirnames, filenames in os.walk(start, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(start, followlinks=False, onerror=_unlistable(root, reasons)):
             kept = []
             for name in sorted(dirnames):
                 child = Path(dirpath) / name

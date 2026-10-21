@@ -108,10 +108,18 @@ def _rel(root: Path, path: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
+def _unlistable(root: Path, reasons: list):
+    """os.walk onerror: a directory that cannot be listed is skipped, and its reason recorded so the scan cannot read as clean."""
+
+    def record(error: OSError) -> None:
+        reasons.append(f"{_rel(root, Path(error.filename))}: unreadable directory, not analysed")
+    return record
+
+
 def _walk(root: Path, start: Path, stats: dict, reasons: list):
     """Candidate files under `start` in sorted order, bounded by MAX_FILES visited files. Symlinks are never followed; each
-    skipped symlink and a stopped scan is a reason."""
-    for dirpath, dirnames, filenames in os.walk(start, followlinks=False):
+    skipped symlink, unlistable directory and stopped scan is a reason."""
+    for dirpath, dirnames, filenames in os.walk(start, followlinks=False, onerror=_unlistable(root, reasons)):
         keep = []
         for name in sorted(dirnames):
             if name in SKIP_DIRS:

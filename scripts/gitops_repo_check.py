@@ -93,6 +93,7 @@ class Repo:
         self.examined = 0
         self.findings: list[dict] = []
         self.reasons: list[str] = []  # one label and path per in-scope input or check that was not analysed; never a value
+        self.depth_cuts: set[str] = set()  # kustomizations whose render stopped at RENDER_DEPTH, each named once
 
     def add(self, check: str, file: str, fid: str, severity: str, summary: str) -> None:
         scrub = rules._scrub  # findings never quote a credential-shaped value
@@ -148,9 +149,17 @@ def _parse(text: str, name: str, yaml_mod):
         return [], "templated" if "{{" in text else "error"
 
 
+def _unlistable(root: Path, reasons: list[str]):
+    """os.walk onerror: a directory that cannot be listed is skipped, and its reason recorded so the scan cannot read as clean."""
+
+    def record(error: OSError) -> None:
+        reasons.append(f"{Path(error.filename).relative_to(root).as_posix()}: unreadable directory, not analysed")
+    return record
+
+
 def _scan(repo: Repo, base: Path, yaml_mod) -> None:
     done = False
-    for current, dirnames, filenames in os.walk(base, followlinks=False):
+    for current, dirnames, filenames in os.walk(base, followlinks=False, onerror=_unlistable(repo.root, repo.reasons)):
         kept = []
         for name in sorted(dirnames):
             if name in SKIP_DIRS:
@@ -332,21 +341,33 @@ def _check_references(repo: Repo, kusts: dict) -> dict[str, list[str]]:
             elif not _under(target, directory):
                 repo.add("kustomize", rel, f"load-restrictor:{field}:{entry}", "major",
                          f"{rel}: file {entry} is outside the kustomization directory; kustomize refuses it unless run with --load-restrictor LoadRestrictionsNone")
-    state: dict[str, int] = {}
+    state: dict[str, int] = {}  # 1 while a node is on the walk's path, 2 once all its children are visited
 
-    def visit(node: str, trail: list[str]) -> None:
-        state[node] = 1
-        for child in edges.get(node, []):
-            if state.get(child) == 1:
-                cycle = " -> ".join(trail[trail.index(child):] + [child])
-                repo.add("kustomize", kusts[node][0], f"cycle:{child}", "blocker", f"kustomization cycle: {cycle}")
-            elif child not in state:
-                visit(child, trail + [child])
-        state[node] = 2
+    def visit(start: str) -> None:
+        """Depth-first walk from start with an explicit stack: a chain of directories is as deep as the tree, and recursion would
+        exhaust the interpreter's limit on a long chain. Children are visited in edge order, as the recursive walk visited them."""
+        state[start] = 1
+        trail = [start]
+        cursors = [iter(edges.get(start, []))]
+        while cursors:
+            node = trail[-1]
+            for child in cursors[-1]:
+                if state.get(child) == 1:
+                    cycle = " -> ".join(trail[trail.index(child):] + [child])
+                    repo.add("kustomize", kusts[node][0], f"cycle:{child}", "blocker", f"kustomization cycle: {cycle}")
+                elif child not in state:
+                    state[child] = 1
+                    trail.append(child)
+                    cursors.append(iter(edges.get(child, [])))
+                    break
+            else:
+                state[node] = 2
+                trail.pop()
+                cursors.pop()
 
     for directory in sorted(edges):
         if directory not in state:
-            visit(directory, [directory])
+            visit(directory)
     return edges
 
 
@@ -368,13 +389,23 @@ def _minimal(doc: dict, name: str | None = None, namespace: str | None = None) -
 
 
 
+def _depth_cut(repo: Repo, kusts: dict, target: str) -> None:
+    """Record that a render stopped above target: its objects are neither rendered nor checked, so the scan is incomplete. Named once."""
+    if target not in repo.depth_cuts:
+        repo.depth_cuts.add(target)
+        repo.reasons.append(f"{kusts[target][0]}: nested deeper than {RENDER_DEPTH} kustomization levels below a root, so its objects are not rendered or checked")
+
+
 def _items_of(repo: Repo, kusts: dict, directory: str, memo: dict, active: frozenset = frozenset()) -> list[dict]:
     """Objects this kustomization renders before its own patches; children arrive transformed by their prefix, suffix and namespace.
-    A kustomization that several paths reach is rendered once and memoised, so the work is linear in the graph however many paths lead
-    through it. At most ITEM_LIMIT + 1 objects are kept per kustomization. active holds the kustomizations on the current path: a cycle
-    is cut where it closes."""
-    if directory in memo:
-        return memo[directory]
+    A kustomization that several paths reach is rendered once per depth and memoised, so the work is linear in the graph however many
+    paths lead through it; at most RENDER_DEPTH + 1 renders of one kustomization exist. At most ITEM_LIMIT + 1 objects are kept per
+    kustomization. active holds the kustomizations on the current path: a cycle is cut where it closes, and a child below RENDER_DEPTH
+    is not rendered and is recorded by _depth_cut. The memo is keyed by depth because a render cut by the limit differs from the same
+    kustomization's render at a shallower depth."""
+    key = (directory, len(active))
+    if key in memo:
+        return memo[key]
     rel, kust = kusts[directory]
     path = active | {directory}
     items: list[dict] = []
@@ -383,7 +414,9 @@ def _items_of(repo: Repo, kusts: dict, directory: str, memo: dict, active: froze
             target = None if _remote(entry) else _join(directory, entry)
             if target is None:
                 continue
-            if target in kusts and target not in path and len(active) < RENDER_DEPTH:
+            if target in kusts and target not in path and len(active) >= RENDER_DEPTH:
+                _depth_cut(repo, kusts, target)
+            elif target in kusts and target not in path:
                 child_rel, child = kusts[target]
                 prefix, suffix, namespace = (child.get(k) if isinstance(child.get(k), str) else "" for k in ("namePrefix", "nameSuffix", "namespace"))
                 for item in _items_of(repo, kusts, target, memo, path):
@@ -408,7 +441,7 @@ def _items_of(repo: Repo, kusts: dict, directory: str, memo: dict, active: froze
                 namespace = generator.get("namespace")
                 items.append({"apiVersion": "v1", "kind": kind, "metadata": {"name": generator["name"], **({"namespace": namespace} if isinstance(namespace, str) and namespace else {})}})
     del items[ITEM_LIMIT + 1:]
-    memo[directory] = items
+    memo[key] = items
     return items
 
 
@@ -447,10 +480,11 @@ def _inline_patches(repo: Repo, directory: str, kust: dict) -> dict:
 
 
 def _opaque(kusts: dict, directory: str, memo: dict, active: frozenset = frozenset()) -> bool:
-    """Whether the tree under a kustomization renders objects that are not in the scanned files. Each kustomization is judged once (memo),
-    and a cycle is cut on the current path as in _items_of."""
-    if directory in memo:
-        return memo[directory]
+    """Whether the tree under a kustomization renders objects that are not in the scanned files. Each kustomization is judged once per
+    depth (memo), and a cycle is cut on the current path as in _items_of."""
+    key = (directory, len(active))
+    if key in memo:
+        return memo[key]
     _, kust = kusts[directory]
     result = bool(kust.get("components") or kust.get("helmCharts") or kust.get("generators") or kust.get("transformers"))
     path = active | {directory}
@@ -463,15 +497,15 @@ def _opaque(kusts: dict, directory: str, memo: dict, active: frozenset = frozens
                 continue
             child = _join(directory, entry)
             result = child in kusts and child not in path and len(active) < RENDER_DEPTH and _opaque(kusts, child, memo, path)
-    memo[directory] = result
+    memo[key] = result
     return result
 
 
 def _check_kustomize(repo: Repo) -> dict[str, tuple[str, dict]]:
     kusts = _kustomizations(repo)
     _check_references(repo, kusts)
-    rendered: dict[str, list[dict]] = {}  # memo of _items_of: each kustomization is rendered once
-    opaque: dict[str, bool] = {}  # memo of _opaque
+    rendered: dict[tuple[str, int], list[dict]] = {}  # memo of _items_of, by kustomization and depth: each render is done once
+    opaque: dict[tuple[str, int], bool] = {}  # memo of _opaque, by kustomization and depth
     for directory, (rel, kust) in sorted(kusts.items()):
         every = _items_of(repo, kusts, directory, rendered)
         items = every[:ITEM_LIMIT]
@@ -515,20 +549,34 @@ def _check_apps(repo: Repo) -> None:
                 repo.from_tool("apps", rel, rules.app_sync_policy({"resource": doc, "environment": environment}))
 
 
-def _tree_files(repo: Repo, kusts: dict, directory: str, seen: set, fields: tuple = ("resources", "bases")) -> list[str]:
-    """Files whose objects belong to the Kustomize tree rooted at directory."""
-    if directory in seen:
-        return []
-    seen.add(directory)
-    rel, kust = kusts[directory]
-    files = [rel]
+def _tree_targets(kust: dict, directory: str, fields: tuple):
+    """Repo-relative targets of the local entries that a kustomization lists under fields, in order."""
     for field in fields:
         for entry in _strings(kust.get(field)):
             target = None if _remote(entry) else _join(directory, entry)
-            if target in kusts:
-                files += _tree_files(repo, kusts, target, seen, fields)
-            elif target in repo.docs:
-                files.append(target)
+            if target is not None:
+                yield target
+
+
+def _tree_files(repo: Repo, kusts: dict, directory: str, seen: set, fields: tuple = ("resources", "bases")) -> list[str]:
+    """Files whose objects belong to the Kustomize tree rooted at directory. The walk keeps an explicit stack of entry iterators, so a
+    chain of directories as long as the tree does not exhaust the interpreter's recursion limit; the order of files is the recursive one's."""
+    if directory in seen:
+        return []
+    seen.add(directory)
+    files = [kusts[directory][0]]
+    walks = [_tree_targets(kusts[directory][1], directory, fields)]
+    while walks:
+        target = next(walks[-1], None)
+        if target is None:
+            walks.pop()
+        elif target in kusts:
+            if target not in seen:
+                seen.add(target)
+                files.append(kusts[target][0])
+                walks.append(_tree_targets(kusts[target][1], target, fields))
+        elif target in repo.docs:
+            files.append(target)
     return files
 
 

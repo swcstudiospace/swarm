@@ -513,16 +513,78 @@ def _uses_own_rules(role: dict, cluster_roles: list[dict]) -> bool:
     return has_selectors and not _aggregated_children(role, cluster_roles)
 
 
-def _effective_rules(role: dict, cluster_roles: list[dict], field: str, seen: tuple[str, ...] = ()) -> list[dict]:
-    """Rules of a role. An aggregated ClusterRole (aggregationRule) gets the rules of every ClusterRole whose labels
-    match one of its clusterRoleSelectors; the control plane overwrites its own `rules` (RBAC docs), so they are ignored,
-    except when no supplied role matches (see `_uses_own_rules`)."""
+def _path_rules(role: dict, cluster_roles: list[dict], field: str, seen: tuple[str, ...] = ()) -> list[dict]:
+    """Rules of a role walked path by path: a rule reached through k aggregation paths appears k times. Used only where
+    `_EffectiveRules` cannot prove the one-expansion-per-role shortcut exact."""
     if _uses_own_rules(role, cluster_roles):
         return _rules_of(role, field)
     rules: list[dict] = []
     for child in _aggregated_children(role, cluster_roles, seen):
-        rules.extend(_effective_rules(child, cluster_roles, field, (*seen, str(_meta(role).get("name")))))
+        rules.extend(_path_rules(child, cluster_roles, field, (*seen, str(_meta(role).get("name")))))
     return rules
+
+
+def _plain_aggregation(cluster_roles: list[dict]) -> bool:
+    """True when ClusterRoles have distinct string names and their aggregation graph has no cycle (Kahn's algorithm). Then no
+    ancestor's name can reappear below it, so the ancestor exclusion of `_aggregated_children` never removes a child."""
+    names = [_meta(role).get("name") for role in cluster_roles]
+    if not all(isinstance(name, str) for name in names) or len(set(names)) != len(names):
+        return False
+    children = {
+        name: [_meta(child)["name"] for child in _aggregated_children(role, cluster_roles)] for name, role in zip(names, cluster_roles)
+    }
+    indegree = dict.fromkeys(children, 0)
+    for targets in children.values():
+        for target in targets:
+            indegree[target] += 1
+    ready = [name for name, degree in indegree.items() if degree == 0]
+    removed = 0
+    while ready:
+        name = ready.pop()
+        removed += 1
+        for target in children[name]:
+            indegree[target] -= 1
+            if indegree[target] == 0:
+                ready.append(target)
+    return removed == len(children)
+
+
+class _EffectiveRules:
+    """Effective rules of roles resolved against one set of ClusterRoles, shared by every role of one call. An aggregated
+    ClusterRole (aggregationRule) gets the rules of every ClusterRole whose labels match one of its clusterRoleSelectors; its own
+    `rules` are ignored unless no supplied role matches (see `_uses_own_rules`).
+
+    On a plain aggregation (`_plain_aggregation`) each role is expanded once and memoised, and a rule reached through several
+    aggregated roles is kept once, in first-reached order, so shared descendants cost one copy each rather than one per path.
+    Any other input walks path by path (`_path_rules`), so its results are unchanged.
+    """
+
+    def __init__(self, cluster_roles: list[dict], field: str):
+        self._roles = cluster_roles
+        self._field = field
+        self._plain = _plain_aggregation(cluster_roles)
+        self._by_name = {_meta(role).get("name"): role for role in cluster_roles}
+        self._memo: dict[int, dict[tuple[int, int], dict]] = {}
+
+    def rules(self, role: dict) -> list[dict]:
+        name = _meta(role).get("name")
+        if not self._plain or not isinstance(name, str) or self._by_name.get(name, role) is not role:
+            return _path_rules(role, self._roles, self._field)
+        return list(self._expand(role).values())
+
+    def _expand(self, node: dict) -> dict[tuple[int, int], dict]:
+        """Rules of a node keyed by (id of the role declaring them, index in its rules): one entry per declared rule."""
+        cached = self._memo.get(id(node))
+        if cached is not None:
+            return cached
+        if _uses_own_rules(node, self._roles):
+            found = {(id(node), index): rule for index, rule in enumerate(_rules_of(node, self._field))}
+        else:
+            found = {}
+            for child in _aggregated_children(node, self._roles):
+                found.update(self._expand(child))
+        self._memo[id(node)] = found
+        return found
 
 
 def _role_label(kind: str, namespace: str, name: str) -> str:
@@ -652,6 +714,7 @@ def rbac_risk_scan(payload: dict) -> dict:
         if not roles and not bindings:
             raise _Bad("roles", "supply at least one role or binding")
         cluster_roles = [r for r in roles if r["kind"] == "ClusterRole"]
+        expand = _EffectiveRules(cluster_roles, "roles")
         findings: list[dict] = []
         risk: dict[str, str] = {}
         for role in roles:
@@ -659,7 +722,7 @@ def rbac_risk_scan(payload: dict) -> dict:
                 findings.append(_finding("rbac.api-removed", "blocker", _loc(role), f"{_REMOVED_RBAC_API} is removed since Kubernetes 1.22; use rbac.authorization.k8s.io/v1"))
             meta = _meta(role)
             label = _role_label(role["kind"], str(meta.get("namespace", "")), str(meta.get("name", "")))
-            rules = _effective_rules(role, cluster_roles, "roles")
+            rules = expand.rules(role)
             found = [(index, rule_id, severity, text) for index, rule in enumerate(rules) for rule_id, severity, text in _rule_risks(rule)]
             risk[label] = _worst([severity for _, _, severity, _ in found])
             if not _uses_own_rules(role, cluster_roles):
@@ -790,6 +853,7 @@ def rbac_effective_access(payload: dict) -> dict:
         subject = payload["subject"]
         identity = _identity(subject, _strings(payload.get("groups")))
         cluster_roles = [r for r in roles if r["kind"] == "ClusterRole"]
+        expand = _EffectiveRules(cluster_roles, "roles")
         index = {}
         for role in roles:
             meta = _meta(role)
@@ -813,7 +877,7 @@ def rbac_effective_access(payload: dict) -> dict:
                 continue
             roles_used.add(label)
             scope = "cluster" if binding["kind"] == "ClusterRoleBinding" else f"namespace:{namespace}"
-            for rule in _effective_rules(role, cluster_roles, "roles"):
+            for rule in expand.rules(role):
                 grants.append({"scope": scope, "role": label, "rule": rule})
         if "system:masters" in identity["groups"]:
             # the API server authorizes this group before RBAC runs (Kubernetes authorization docs: it bypasses authorization)

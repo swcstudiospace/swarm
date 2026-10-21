@@ -1332,6 +1332,26 @@ def test_schema_compat_enum_and_const_together_are_intersected():
     assert _backward({"enum": [1]}, {"enum": [1, 2], "const": 1})["backward_compatible"] is True
 
 
+def test_schema_compat_const_is_ignored_under_draft4_and_honoured_from_draft6():
+    draft4, draft7 = "http://json-schema.org/draft-04/schema#", "http://json-schema.org/draft-07/schema#"
+    base, head = {"$schema": draft4, "type": "integer", "const": 1}, {"$schema": draft4, "type": "integer", "enum": [1]}
+    result = _backward(base, head)  # draft 4 ignores const: the source accepts every integer, not only 1
+    assert result["backward_compatible"] is False
+    assert fx(result) == [("major", "[backward] $: target restricts to an enum but the source accepts any value")]
+    assert _backward(head, base)["backward_compatible"] is True  # the target's const is ignored, so it accepts every integer
+    base7, head7 = {**base, "$schema": draft7}, {**head, "$schema": draft7}
+    assert _backward(base7, head7)["backward_compatible"] is True  # draft 7 honours const: the source accepts only 1
+
+
+def test_schema_compat_source_alternatives_keep_the_source_siblings():
+    # the source is type string AND one of its alternatives: each alternative must carry the sibling type
+    base = {"type": "string", "anyOf": [{"minLength": 1}]}
+    assert _backward(base, STR)["backward_compatible"] is True
+    tight = _backward(base, {"type": "string", "minLength": 2})
+    assert tight["backward_compatible"] is False
+    assert fx(tight) == [("major", "[backward] $<alt0>: minLength is below the target minimum 2 (string length)")]
+
+
 def test_schema_compat_unanalysed_keyword_that_differs_in_the_target_is_not_a_pass():
     base, head = {"type": "object"}, {"type": "object", "propertyNames": {"maxLength": 3}}
     narrowed = compat(base, head, "full")

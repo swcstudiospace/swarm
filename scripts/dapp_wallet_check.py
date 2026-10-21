@@ -1159,10 +1159,17 @@ def _scan_env(rel: str, text: str) -> list[dict]:
     return findings
 
 
+# A URL with userinfo (`scheme://user:secret@host`) inside a key: the authority ends at the first `/`, `?`, `#` or whitespace.
+_KEY_USERINFO_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/?#\s]*@")
+
+
 def _path_key(key) -> str:
-    """A mapping key as shown in a finding path. A key that looks like a secret (a map keyed by API key or token) is shown by length only."""
+    """A mapping key as shown in a finding path. A key that looks like a secret (a map keyed by API key or token), or that holds a URL
+    with userinfo (`https://user:secret@host`), is shown by length only."""
     text = str(key)
-    return f"<key {len(text)} chars>" if len(text) > 64 or _segment_is_key(text) else text
+    if len(text) > 64 or _segment_is_key(text) or _KEY_USERINFO_URL.search(text):
+        return f"<key {len(text)} chars>"
+    return text
 
 
 MAX_WALK_VISITS = 1_000_000  # values per file, containers and scalars; a file within the 1 MiB bound has fewer unless it aliases

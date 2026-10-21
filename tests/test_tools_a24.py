@@ -12,6 +12,7 @@ import copy
 import functools
 import importlib
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -652,6 +653,36 @@ def test_effective_access_selector_operators():
     empty = role("empty-selector", [], aggregationRule={"clusterRoleSelectors": [{}]})
     assert access([empty, ok_child], [binding("b", "empty-selector", [USER])], USER)["permission_count"] == 1
     assert access([role("no-selectors", [rule(["*"], ["*"], ["*"])], aggregationRule={}), ok_child], [binding("b", "no-selectors", [USER])], USER)["permission_count"] == 0
+
+
+def _shared_ladder(depth: int) -> list[dict]:
+    """Two aggregated ClusterRoles per level, both selecting both roles of the next level, over a bottom level of two ClusterRoles
+    with rules: 2**depth aggregation paths reach the leaves, which hold two distinct rules."""
+    roles = []
+    for level in range(depth):
+        for side in "ab":
+            agg = role(f"agg{level}-{side}", [], aggregationRule={"clusterRoleSelectors": [{"matchLabels": {"tier": str(level + 1)}}]})
+            agg["metadata"]["labels"] = {"tier": str(level)}
+            roles.append(agg)
+    for side in "ab":
+        leaf = role(f"leaf-{side}", [rule(["*"], [f"res-{side}"])])
+        leaf["metadata"]["labels"] = {"tier": str(depth)}
+        roles.append(leaf)
+    return roles
+
+
+def test_shared_aggregated_descendants_are_expanded_once_not_once_per_path():
+    roles = _shared_ladder(18)
+    bindings = [binding("b", "agg0-a", [USER])]
+    started = time.perf_counter()
+    result = access(roles, bindings, USER)
+    scanned = scan(roles, bindings)
+    assert time.perf_counter() - started < 2.0
+    assert (result["access_level"], result["permission_count"]) == ("cluster-wide", 2)
+    assert [(p["role"], p["resources"]) for p in result["permissions"]] == [
+        ("ClusterRole/agg0-a", ["res-a"]), ("ClusterRole/agg0-a", ["res-b"])]
+    assert sorted(f["id"] for f in scanned["findings"]) == [
+        "rbac.binding-to-risky-role:ClusterRoleBinding/b", "rbac.wildcard-verb:ClusterRole/leaf-a", "rbac.wildcard-verb:ClusterRole/leaf-b"]
 
 
 def test_effective_access_resource_names_and_subresources_follow_the_authorizer():

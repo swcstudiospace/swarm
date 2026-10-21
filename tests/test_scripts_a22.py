@@ -842,3 +842,67 @@ def test_more_than_500_rendered_items_record_a_reason_and_do_not_pass_silently(t
     code, result = scan(tmp_path)
     assert code == 1 and result["status"] == "fail" and ids(result) == {"scan/incomplete"}
     assert "500" in next(f["summary"] for f in result["findings"] if f["id"] == "scan/incomplete")
+
+
+def _ladder_with_a_configmap_per_level(root: Path, levels: int, duplicated: tuple[int, ...]) -> None:
+    """A chain of `levels` kustomizations, each listing its own ConfigMap and the next level. The ConfigMaps at the indexes in
+    `duplicated` share one name, so they collide wherever a render holds both."""
+    for i in range(levels):
+        resources = "  - cm.yaml\n" + (f"  - ../l{i + 1:02d}\n" if i < levels - 1 else "")
+        put(root, f"l{i:02d}/kustomization.yaml", f"resources:\n{resources}")
+        name = "dup" if i in duplicated else f"c{i:02d}"
+        put(root, f"l{i:02d}/cm.yaml", f"apiVersion: v1\nkind: ConfigMap\nmetadata: {{name: {name}}}\n")
+
+
+@needs_yaml
+def test_a_render_stopped_by_the_depth_limit_is_an_incomplete_result_not_a_pass(tmp_path):
+    """The duplicate sits at the root and at level 21, 21 levels below it: the render of the root stops at RENDER_DEPTH, so the scan must
+    record that the render is incomplete instead of passing with no findings."""
+    _ladder_with_a_configmap_per_level(tmp_path, 22, duplicated=(0, 21))
+    code, result = scan(tmp_path)
+    assert code == 1 and result["status"] == "fail"
+    assert ids(result) == {"scan/incomplete"}
+    summary = next(f["summary"] for f in result["findings"] if f["id"] == "scan/incomplete")
+    assert "l21/kustomization.yaml" in summary and "kustomization levels" in summary
+
+
+@needs_yaml
+def test_a_tree_judged_on_its_own_is_not_shortened_by_a_depth_cut_above_it(tmp_path):
+    """The duplicate sits at levels 1 and 21. The root l00 is cut at level 21, but l01 renders level 21 itself and must find the
+    duplicate: a render that the root's cut shortened must not be reused for l01."""
+    _ladder_with_a_configmap_per_level(tmp_path, 22, duplicated=(1, 21))
+    code, result = scan(tmp_path)
+    duplicates = [(f["id"], f["file"]) for f in result["findings"] if f["check"] == "kustomize" and f["id"].startswith("kustomize:duplicate-resource:")]
+    assert len(duplicates) == 1 and duplicates[0][1] == "l01/kustomization.yaml"
+    assert "scan/incomplete" in ids(result)
+
+
+@needs_yaml
+def test_a_1100_directory_chain_completes_instead_of_raising_recursion_error(tmp_path):
+    """Each directory includes the next: 1,100 directories, below MAX_FILES but deeper than the interpreter's recursion limit."""
+    count = 1100
+    for i in range(count):
+        put(tmp_path, f"d{i:04d}/kustomization.yaml", f"resources:\n  - ../d{i + 1:04d}\n" if i < count - 1 else "resources: []\n")
+    code, result = scan(tmp_path)
+    assert result["files_scanned"] == count
+    assert "scan/incomplete" in ids(result)  # each root's render stops at RENDER_DEPTH levels; that is recorded, not raised
+    assert not any(f["id"].startswith("kustomize:cycle") for f in result["findings"])
+
+
+def test_unlistable_directory_fails_the_scan_instead_of_reading_clean(tmp_path, monkeypatch, capsys):
+    put(tmp_path, "ok/app.json", {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "s"}, "data": {"p": "aHVudGVyMg=="}})
+    put(tmp_path, "locked/app.json", {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "l"}, "data": {"p": "aHVudGVyMg=="}})  # would be a finding if listed
+    real_scandir = os.scandir
+
+    def scandir(path="."):  # the sandbox runs as root, so the denial is injected
+        if Path(os.fspath(path)).name == "locked":
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setenv("SWARM_DIR", str(tmp_path.parent / "state"))
+    code, result = run_in_process(load_module(), tmp_path, capsys)
+    assert code == 1 and result["status"] == "fail"
+    summary = next(f["summary"] for f in result["findings"] if f["id"] == "scan/incomplete")
+    assert "locked: unreadable directory, not analysed" in summary
+    assert "ok/app.json" in {f["file"] for f in result["findings"]}  # the readable directory is still scanned

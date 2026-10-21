@@ -356,6 +356,16 @@ class _JsonCompare:
             self.cache[key] = ({k: v for k, v in schema.items() if k != "$ref" and k not in _ANNOTATIONS}, schema)
         return self.cache[key][0]
 
+    def _beside(self, schema: dict, key: str) -> list:
+        """The keywords of a source node beside its anyOf/oneOf `key`, as the one conjunct every alternative carries: the source
+        is the union over its alternatives of (these keywords AND the alternative). Empty when there are none. Cached per node,
+        as _siblings does, so the cycle check sees a stable identity."""
+        cache_key = ("beside", id(schema), key)
+        if cache_key not in self.cache:
+            rest = {k: v for k, v in schema.items() if k != key and k not in _ANNOTATIONS}
+            self.cache[cache_key] = ([rest] if rest else [], schema)
+        return self.cache[cache_key][0]
+
     def _draft(self, side: str) -> str:
         """The draft the root `$schema` declares: "legacy" (draft 3 to 7, where a $ref ignores its siblings), "modern" (2019-09 or
         2020-12, where they apply), "undeclared" (no `$schema`: a validator's default draft decides, so the siblings are not known to
@@ -369,6 +379,13 @@ class _JsonCompare:
         if any(f"draft-0{number}" in declared for number in "3467"):
             return "legacy"
         return "modern" if "draft/2019-09" in declared or "draft/2020-12" in declared else "unknown"
+
+    def _const_applies(self, side: str) -> bool:
+        """`const` is a draft 6 keyword: a side whose root declares draft 3 or 4 ignores it. Every other side keeps it, the
+        undeclared ones included (their default draft is not known, and the keyword is honoured as before)."""
+        root = self.roots[side]
+        declared = root.get("$schema") if isinstance(root, dict) else None
+        return not (isinstance(declared, str) and any(f"draft-0{number}" in declared for number in "34"))
 
     def _merged(self, parts: list):
         """A schema at least as weak as the conjunction of `parts`, so a proof for it proves the conjunction. None when
@@ -424,14 +441,14 @@ class _JsonCompare:
         text = _canon(sub)
         return text == _canon(sup) and "$ref" not in text
 
-    def compare(self, sub, sub_side: str, sup, sup_side: str, path: str, out: list) -> None:
+    def compare(self, sub, sub_side: str, sup, sup_side: str, path: str, out: list, carried=()) -> None:
         """Every instance valid under `sub` is valid under `sup`; findings cover the parts that are not provably valid. Both
         sides are conjunctions (see _conjuncts). The source is accepted against one target part when one of its conjuncts
         alone is, or when their merged superset is; otherwise the findings of the merged superset are reported."""
         self.nodes += 1
         if self.nodes > _NODE_BUDGET:
             raise _Bad(self._field(sub_side), "schema comparison exceeds the node budget; split the schema")
-        sub_all = self._conjuncts(sub, sub_side)
+        sub_all = [*self._conjuncts(sub, sub_side), *carried]
         if any(part is False for part in sub_all):
             return  # the source accepts nothing
         sub_parts = [part for part in sub_all if part is not True]
@@ -484,12 +501,12 @@ class _JsonCompare:
                     self.unanalysed.add((path, keyword))
             elif keyword in sub:
                 self.unanalysed.add((path, keyword))
-        sub_alts = next((sub[k] for k in ("anyOf", "oneOf") if isinstance(sub.get(k), list)), None)
-        if sub_alts is not None:
+        sub_key = next((k for k in ("anyOf", "oneOf") if isinstance(sub.get(k), list)), None)
+        if sub_key is not None:
             if self._same(sub, sup):
                 return
-            for index, alt in enumerate(sub_alts):
-                self.compare(alt, ss, sup, ps, f"{path}<alt{index}>", out)
+            for index, alt in enumerate(sub[sub_key]):
+                self.compare(alt, ss, sup, ps, f"{path}<alt{index}>", out, self._beside(sub, sub_key))
             return
         for key in ("anyOf", "oneOf"):
             if isinstance(sup.get(key), list):
@@ -502,7 +519,7 @@ class _JsonCompare:
             elif not st <= widened:
                 out.append(("blocker", f"{path}: type {sorted(st)} is not accepted by target type {sorted(pt)}"))
         can = (lambda *names: st is None or bool(st & set(names)))  # noqa: E731 - tiny local predicate
-        self._enum(sub, sup, path, out)
+        self._enum(sub, ss, sup, ps, path, out)
         if can("number", "integer"):
             self._range(sub, sup, path, out)
             self._multiple(sub, sup, st, path, out)
@@ -556,7 +573,7 @@ class _JsonCompare:
             widen = lambda t: t | ({"integer"} if "number" in t else set())  # noqa: E731
             if not widen(ta) & widen(tb):
                 return True
-        va, vb = self._values(first), self._values(second)
+        va, vb = self._values(first, fs), self._values(second, ss)
         if va is not None and vb is not None:
             return not {_canon(v) for v in va} & {_canon(v) for v in vb}
         if va is not None and tb is not None and not any(_value_fits(v, tb) for v in va):
@@ -572,21 +589,21 @@ class _JsonCompare:
                     return True
         return False
 
-    @staticmethod
-    def _values(node: dict):
-        """The finite value set of a schema (`enum` and `const` intersected when both are present), or None."""
+    def _values(self, node: dict, side: str):
+        """The finite value set of a schema (`enum` and `const` intersected when both are present), or None. `const` is a draft 6
+        keyword: a side that declares draft 3 or 4 ignores it, so only its `enum` counts."""
         enum = node.get("enum") if isinstance(node.get("enum"), list) else None
-        if "const" in node:
+        if "const" in node and self._const_applies(side):
             if enum is None:
                 return [node["const"]]
             return [node["const"]] if _canon(node["const"]) in {_canon(v) for v in enum} else []
         return enum
 
-    def _enum(self, sub: dict, sup: dict, path: str, out: list) -> None:
-        target = self._values(sup)
+    def _enum(self, sub: dict, ss: str, sup: dict, ps: str, path: str, out: list) -> None:
+        target = self._values(sup, ps)
         if target is None:
             return
-        source = self._values(sub)
+        source = self._values(sub, ss)
         if source is None:
             out.append(("major", f"{path}: target restricts to an enum but the source accepts any value"))
             return

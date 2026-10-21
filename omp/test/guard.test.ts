@@ -884,6 +884,13 @@ describe("HOOK-02 v2.3 lanes: cluster tooling and chain rows", () => {
     // argocd's own `--` only ends its options: the operand after it is the application it syncs
     ["argocd app sync -- prod-api", A22, "argocd-change"],
     ["argocd app sync api --prune --dry-run=none", A22, "argocd-change"],
+    // `app create` is a write when the new app lands in prod or turns automated sync on, as the updates to those do
+    ["argocd app create prod-api --dest-namespace production --sync-policy automated", A22, "argocd-change"],
+    ["argocd app create api --dest-namespace production", A22, "argocd-change"],
+    ["argocd app create api --dest-namespace staging --sync-policy auto", A22, "argocd-change"],
+    ["argocd app create api --dest-namespace staging --self-heal", A22, "argocd-change"],
+    ["argocd app create api --dest-namespace staging --auto-prune", A22, "argocd-change"],
+    ["argocd app create api --sync-policy=automated --server argocd.prod.example.com", A22, "argocd-change"],
     ["flux delete helmrelease api -n apps", A22, "flux-change"],
     ["flux uninstall", A22, "flux-change"],
     ["flux -n flux-system bootstrap git --url=ssh://g/f", A22, "flux-change"],
@@ -958,6 +965,10 @@ describe("HOOK-02 v2.3 lanes: cluster tooling and chain rows", () => {
       "argocd app sync prod-api --dry-run", "argocd app sync prod-api --dry-run=client", "argocd app sync prod-api --prune --dry-run",
       "argocd app sync api --prune=false", "argocd app sync api --server argocd.staging.example.com", "argocd cluster list", "argocd cluster get prod-ctx",
       "argocd repo list", "argocd proj get production", "argocd cluster add staging-ctx", "argocd version", "argocd login argocd.prod.example.com",
+    ].map((c): [string, string] => [c, A22]),
+    ...[
+      "argocd app create staging-api --dest-namespace staging", "argocd app create api --dest-namespace staging --sync-policy none",
+      "argocd app create api --dest-namespace staging --self-heal=false --auto-prune=false",
     ].map((c): [string, string] => [c, A22]),
     ...[
       "flux get kustomizations -n production", "flux check", "flux get helmreleases --context prod", "flux suspend kustomization apps -n flux-system",

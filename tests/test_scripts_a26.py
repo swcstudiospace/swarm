@@ -801,6 +801,20 @@ def test_a_success_flag_is_checked_by_a_later_test_and_never_after_an_overwrite(
     assert bool(rules) is flagged
 
 
+@pytest.mark.parametrize("snippet, flagged", [
+    # a check that runs only on some paths past the call does not check it; one that runs on every path does
+    ("    function f(address t, bool c) external { (bool ok, ) = t.call(\"\"); if (c) { require(ok); } }", True),
+    ("    function f(address t, bool c) external { (bool ok, ) = t.call(\"\"); if (c) require(ok); }", True),
+    ("    function f(address t, bool c) external { (bool ok, ) = t.call(\"\"); if (c) { emit E(); } else { require(ok); } }", True),
+    ("    function f(address t, bool c) external { (bool ok, ) = t.call(\"\"); if (c) { require(ok); } require(ok); }", False),
+    ("    function f(address t, bool c) external { (bool ok, ) = t.call(\"\"); if (!ok) { revert(); } }", False),
+    ("    function f(address t, bool c) external { if (c) { (bool ok, ) = t.call(\"\"); require(ok); } }", False),
+])
+def test_a_check_that_may_be_skipped_past_the_call_does_not_check_it(snippet, flagged):
+    rules = [rule for rule, _, _ in findings(body(snippet)) if rule == "SOL-UNCHECKED-LOW-LEVEL-CALL"]
+    assert bool(rules) is flagged
+
+
 BASE_WITH_EMITTING_OVERLOAD = ("pragma solidity 0.8.28;\ncontract Base {\n    event Logged(address who);\n"
                                "    function _log(address who) internal { emit Logged(who); }\n}\n")
 
@@ -851,3 +865,36 @@ def test_a_check_inside_a_conditional_for_condition_does_not_guard_the_write_aft
     result = access_matrix({"source": text, "contract": "C"})
     assert result["verdict"] == "fail" and result["unprotected"] == 1 and result["guarded"] == 0
     assert [f["id"] for f in result["findings"]] == ["ACCESS-UNPROTECTED-PRIVILEGED"]
+
+
+def test_a_modifier_check_that_is_skipped_gives_no_access_credit():  # a sender mention in a disabled check proves nothing
+    text = ("pragma solidity 0.8.28;\ncontract C {\n    address owner;\n    uint256 public x;\n"
+            "    modifier onlyOwner(bool check) {\n        if (check) require(msg.sender == owner);\n        _;\n    }\n"
+            "    function mint(uint256 v) external onlyOwner(false) {\n        x = v;\n    }\n}\n")
+    access_matrix = importlib.import_module("swarm.tools.a26_tools").access_matrix
+    result = access_matrix({"source": text, "contract": "C"})
+    assert result["verdict"] == "fail" and result["guarded"] == 0 and result["unprotected"] == 1
+    assert [f["id"] for f in result["findings"]] == ["ACCESS-UNPROTECTED-PRIVILEGED"]
+    always = access_matrix({"source": text.replace("if (check) require", "require"), "contract": "C"})
+    assert always["guarded"] == 1 and always["findings"] == []  # the same modifier with an unconditional check still guards
+
+
+def test_unlistable_directory_fails_the_scan_instead_of_reading_clean(tmp_path, monkeypatch, capsys):
+    write(tmp_path, "src/Clean.sol", CLEAN)
+    write(tmp_path, "locked/Vault.sol", VAULT)  # would be a finding if the directory were listed
+    real_scandir = os.scandir
+
+    def scandir(path="."):  # the sandbox runs as root, so the denial is injected
+        if Path(os.fspath(path)).name == "locked":
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    module = load_module()
+    monkeypatch.setenv("SWARM_DIR", str(tmp_path.parent / "state"))
+    code = module.AgentScript("A26", "sol_contract_lint", module.run, description=module.__doc__ or "", add_args=module.add_args).main(
+        ["--root", str(tmp_path), "--json"])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1 and result["status"] == "fail" and result["files_scanned"] == 1
+    summary = next(f["summary"] for f in result["findings"] if f["id"] == "scan/incomplete")
+    assert "locked: unreadable directory, not analysed" in summary

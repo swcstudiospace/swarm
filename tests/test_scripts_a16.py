@@ -582,6 +582,25 @@ def test_json_top_level_array_of_objects_is_an_unparseable_reason_not_a_silent_d
     assert "skipped:unparseable-manifest: arr.json" in next(f for f in result["findings"] if f["id"] == "scan/incomplete")["summary"]
 
 
+def test_a_json_manifest_nested_past_the_parser_limit_is_an_unparseable_reason_and_the_scan_completes(tmp_path):
+    deep = '{"apiVersion": "v1", "kind": "Deployment", "spec": ' + "[" * 50000 + "]" * 50000 + "}"  # json.loads raises RecursionError
+    write(tmp_path, "a_deep.json", deep)
+    write(tmp_path, "b_ok.json", json.dumps({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "ok"},
+                                            "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "c"}]}}}}))
+    result = scan(tmp_path)
+    assert result["status"] == "fail" and result["files_scanned"] == 2
+    assert result["signals"]["kubernetes_workloads"] == 1  # the manifest after the deep one is still judged
+    assert "skipped:unparseable-manifest: a_deep.json" in next(f for f in result["findings"] if f["id"] == "scan/incomplete")["summary"]
+
+
+def test_a_yaml_manifest_nested_past_the_parser_limit_is_an_unparseable_reason_not_a_crash(tmp_path):
+    pytest.importorskip("yaml")
+    write(tmp_path, "deep.yaml", "apiVersion: v1\nkind: Deployment\nspec: " + "[" * 1500 + "]" * 1500 + "\n")  # about 3 KB: PyYAML raises RecursionError
+    result = scan(tmp_path)
+    assert result["status"] == "fail"
+    assert "skipped:unparseable-manifest: deep.yaml" in next(f for f in result["findings"] if f["id"] == "scan/incomplete")["summary"]
+
+
 def test_workload_without_a_spec_mapping_is_a_malformed_reason_naming_path_and_kind(tmp_path):
     pytest.importorskip("yaml")
     write(tmp_path, "nospec.yaml", "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: nospec\n")
