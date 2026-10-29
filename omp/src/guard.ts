@@ -2192,12 +2192,16 @@ const ARGOCD_VERBS: Record<string, { change: RegExp; other: RegExp }> = {
   proj: { change: /^(?:add|rm|create|delete|set|(?:add|remove)-[\w-]+)$/, other: /^(?:get|list|role|windows|rotate-auth|edit)$/ },
 };
 
+/** `--sync-policy` values that turn automated sync on: argocd takes `automated` and its aliases `automatic` and `auto`; `none` and `manual` leave it off. */
+const ARGOCD_AUTO_SYNC = /^auto(?:mated|matic)?$/i;
+
 /**
  * `argocd app sync|create|rollback|delete|set|patch|terminate-op|delete-resource`, `argocd appset create|delete` and `argocd
  * cluster|repo|proj add|rm|create|delete` (also `cluster set|rotate-auth`, `proj set|add-*|remove-*`) that land in prod
  * (a D-04 marker in an operand or in the value of a destination or selector flag: `--server`, `--dest-namespace`,
- * `--project`, `-l` …) or that prune, force or replace (`--prune`, `--force`, `--replace`, unless `=false`). The verb is
- * the first positional after the group word that is a known verb, so a flag value never stands in for it; `--dry-run` is
+ * `--project`, `-l` …) or that prune, force or replace (`--prune`, `--force`, `--replace`, unless `=false`). `argocd app create`
+ * also blocks when it turns automated sync on (`--sync-policy automated|automatic|auto`, `--self-heal`, `--auto-prune`): the cluster
+ * then deploys whatever the repository says without a review. The verb is the first positional after the group word that is a known verb, so a flag value never stands in for it; `--dry-run` is
  * exempt only as argocd's own flag, and `--help` prints usage. `app actions run` takes the production checks like a sync; get, list, diff, history, logs, wait and manifests never match.
  */
 function argocdChange({ words }: Segment): boolean {
@@ -2213,6 +2217,8 @@ function argocdChange({ words }: Segment): boolean {
     // `app actions run APP ACTION` changes the app's workloads, so it takes the production checks; `app actions list` stays read-only
     const actionRun = positional[g] === "app" && positional[v] === "actions" && positional[v + 1] === "run";
     if (v === -1 || dryRun || (!verbs.change.test(positional[v]) && !actionRun)) return false;
+    const autoSync = flagValues(flags, /^--sync-policy$/).some((s) => ARGOCD_AUTO_SYNC.test(s)) || flagOn(flags, "--self-heal") || flagOn(flags, "--auto-prune");
+    if (positional[g] === "app" && positional[v] === "create" && autoSync) return true;
     if (["--prune", "--force", "--replace"].some((f) => flagOn(flags, f))) return true;
     return [...positional.slice(actionRun ? v + 2 : v + 1), ...flagValues(flags, ARGOCD_TARGET_FLAG)].some(prodWord);
   });
@@ -3246,6 +3252,7 @@ export const RULES: readonly Rule[] = [
     samples: [
       "argocd app sync prod-api",
       "argocd app sync api --prune",
+      "argocd app create api --repo https://git.example.com/r --path p --dest-namespace staging --sync-policy automated",
       "argocd app rollback api 3 --server argocd.prod.example.com",
       "argocd app delete api --force",
       "argocd cluster add prod-ctx",
