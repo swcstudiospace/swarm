@@ -390,8 +390,9 @@ The roster is the `agents` array in `agents.json`: 30 entries, A01 to A30. A01 t
 5. Tests: your own `tests/test_tools_aNN.py`, plus `python3 -m pytest tests/generated/test_tool_contracts.py
    tests/test_capability_acceptance.py`. The count rule is `capability_policy.tools` (10 to 15 lane tools per agent;
    `enforce: false` drops only the minimum). `test_capability_acceptance.py` also pins the exact set of WRITE tools
-   (`EXPECTED_SHARED_WRITE`; `EXPECTED_LANE_WRITE` is `orch_reconcile` alone, because its handler reopens tasks, creates
-   gate reruns and moves tasks to DONE): a new WRITE tool changes that set on purpose.
+   (`EXPECTED_SHARED_WRITE`; `EXPECTED_LANE_WRITE` is `orch_reconcile`, because its handler reopens tasks, creates
+   gate reruns and moves tasks to DONE, and `orch_plan_custom`, which persists a typed inline custom DAG as PLANNED rows):
+   a new WRITE tool changes that set on purpose.
 
 I ran this flow in a scratch copy with a throwaway `be_demo_echo` tool: `--check` and `--apply` passed, the
 registry check passed, and the generated contract tests and `test_capability_acceptance.py` passed.
@@ -623,7 +624,7 @@ failure). A write error names the field (`/artifacts/0/digest: ...`). See the ru
 | `tests/test_tools_aNN.py`, A01 to A15 | 15 | 859 | behaviour of the v2.2 tools of agent aNN: output values, boundaries, error paths |
 | `tests/test_tools_aNN.py`, A16 to A30 | 15 | 3264 | behaviour of every lane tool of the v2.3 agents (A16 to A30 have no v2.1 tools, so no `_existing` file) |
 | `tests/test_tools_aNN_existing.py` | 15 | 2900 | behaviour of the v2.1 lane tools of A01 to A15, written against the handler (the generated contract only proves the declared states) |
-| `tests/generated/test_tool_contracts.py` | 1 | 2365 | the generated contract probes of every registry tool: six per tool (394 tools, lane and shared) plus `test_unregistered_name_is_not_callable` |
+| `tests/generated/test_tool_contracts.py` | 1 | 2365 | the generated contract probes of every registry tool: six per tool (395 tools, lane and shared) plus `test_unregistered_name_is_not_callable` |
 
 Isolation: `tests/conftest.py` gives every test its own `SWARM_DIR` when the process has none (autouse
 `_repo_swarm_state_is_untouched`), so a registry call never writes into the checkout's `.swarm/`. The generated

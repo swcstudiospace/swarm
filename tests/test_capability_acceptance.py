@@ -23,7 +23,9 @@ EXPECTED_SHARED_WRITE = frozenset({
     "shared_log_emit",
 })
 # orch_reconcile mutates the Task Store (reopens tasks, creates gate reruns, moves tasks to DONE) and appends run-log events.
-EXPECTED_LANE_WRITE: frozenset[str] = frozenset({"orch_reconcile"})
+# orch_plan_custom persists a typed inline custom DAG through the canonical planner (PLANNED rows and the plan file only;
+# A01-only, never leases, assigns or satisfies a gate).
+EXPECTED_LANE_WRITE: frozenset[str] = frozenset({"orch_reconcile", "orch_plan_custom"})
 REQUIRED_AUTOLOAD = ("swarm-handover-intake", "swarm-handover-emit")
 REQUIRED_OMP_TOOLS = ("swarm_catalog", "swarm_tool_call")
 

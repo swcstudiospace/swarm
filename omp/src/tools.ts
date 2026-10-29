@@ -329,7 +329,7 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
       type: "object",
       properties: {
         task_id: { ...ID, description: "Task the result belongs to" },
-        result: { type: "object", description: "A task.result v1 object (validated by python, not here)" },
+        result: { type: "object", additionalProperties: true, description: "A task.result v1 object (validated by python, not here)" },
       },
       required: ["task_id", "result"],
       additionalProperties: false,
@@ -481,7 +481,7 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
       type: "object",
       properties: {
         name: { type: "string", pattern: TOOL_NAME_PATTERN, description: "Registered tool name, for example be_route_norm" },
-        input: { type: "object", description: "The tool's input object; python validates it against the tool's input schema" },
+        input: { type: "object", additionalProperties: true, description: "The tool's input object; python validates it against the tool's input schema" },
       },
       required: ["name", "input"],
       additionalProperties: false,

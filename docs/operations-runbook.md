@@ -65,6 +65,20 @@ Run only trusted controller code and preserve normal approvals. Restart the OMP 
 updated extension code; changing a separate shell cannot refresh an already-running host.
 
 
+## Custom operational planning
+
+A01 can call `swarm_tool_call` with `name: "orch_plan_custom"` and an `input` containing
+`brief`, `correlation_id`, `risk_class`, and 1–100 `tasks` (optional `prefix`, `priority`, `acceptance`).
+Each task requires `id`, an exact manifest `agent` ID, a `capability` that agent offers, and `title`;
+dependencies must name earlier tasks. The strict contract rejects caller-selected paths, commands,
+gate overrides and risk downgrades: gates are derived from the risk class, as for `orch_plan.py --plan`.
+Persistence uses the canonical planner (`scripts/orch_plan.py`, the same Task Store rows and
+`plans/<correlation_id>.json` as `--pattern custom --plan plan.json`); planning does not lease tasks,
+dispatch work, or satisfy gates. Canonical leasing and a verified signed assignment (`swarm_assignment`)
+remain required before specialist dispatch. It is a WRITE tool, so plan mode refuses it and only A01
+may call it. Registry changes load on the next call; a change to the extension's transport schema
+needs a normal OMP process restart.
+
 ## Add a tool or a skill
 
 Tools and skills are added through intake fragments, never by editing `agents.json` by hand. Full steps with the field list and limits are in [swarm-command-center.md](swarm-command-center.md) (sections 9.2 and 9.3). In short:
