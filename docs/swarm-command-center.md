@@ -551,7 +551,7 @@ failure). A write error names the field (`/artifacts/0/digest: ...`). See the ru
 
   | Row id | Capability | Blocks | Passes |
   |---|---|---|---|
-  | `argocd-change` | `prod_infra` | `argocd app sync\|rollback\|delete\|set\|patch\|terminate-op\|delete-resource`, `appset create\|delete`, and `cluster\|repo\|proj add\|rm\|create\|delete` (also `cluster set\|rotate-auth`, `proj set\|add-*\|remove-*`) that name a production marker (`prod`, `production`, `main`, `master`, a release tag) in an operand or in a destination or selector flag (`--server`, `--dest-namespace`, `--project`, `-l`/`--selector` ...), or carry `--prune`, `--force` or `--replace` | `get`, `list`, `diff`, `history`, `logs`, `wait`, `manifests`; `--dry-run` |
+  | `argocd-change` | `prod_infra` | `argocd app sync\|rollback\|delete\|set\|patch\|terminate-op\|delete-resource`, `appset create\|delete`, and `cluster\|repo\|proj add\|rm\|create\|delete` (also `cluster set\|rotate-auth`, `proj set\|add-*\|remove-*`) that name a production marker (`prod`, `production`, `main`, `master`, a release tag) in an operand or in a destination or selector flag (`--server`, `--dest-namespace`, `--project`, `-l`/`--selector` ...), or carry `--prune`, `--force` or `--replace`; `app create` also blocks when it turns automated sync on (`--sync-policy automated\|automatic\|auto` in any case, `--self-heal`, `--auto-prune`, unless `=false`) | `get`, `list`, `diff`, `history`, `logs`, `wait`, `manifests`; `--sync-policy none\|manual`; `--dry-run` |
   | `flux-change` | `prod_infra` | `flux delete\|uninstall\|bootstrap`; `flux suspend\|resume` with a production marker in an operand or `-n`/`--namespace`/`--context`/`--kubeconfig` | `get`, `check`, `diff`, `export`, `reconcile`, `logs`, a `suspend`/`resume` of a non-production target |
   | `mesh-lifecycle` | `prod_infra` | `istioctl`, `linkerd` or `cilium` `install\|uninstall\|upgrade` (also `istioctl x uninstall`), whatever the cluster | `analyze`, `manifest generate`, `x precheck`, `version`, `check`, `status` |
   | `velero-change` | `prod_infra` | `velero install\|uninstall`, `restore create`, and `delete` of a backup, restore, schedule, backup location or snapshot location | `backup create`, `get`, `describe` |
@@ -563,6 +563,8 @@ failure). A write error names the field (`/artifacts/0/digest: ...`). See the ru
   The `prod_infra` rows sit with the existing A11 rows (`terraform-apply-destroy`, `helm-release-change`,
   `kubectl-prod-change`, `cloud-destructive`). `gcloud container clusters delete` and `az aks delete` stay in
   `cloud-destructive`, not in `managed-cluster-lifecycle`. `guard.test.ts` runs every row's `samples`.
+
+  `argocd app set` takes the same automated-sync check as `app create` in the `argocd-change` row: `--sync-policy automated|automatic|auto` (any case, `=`-joined or separate), `--self-heal` or `--auto-prune` block, while `--sync-policy none|manual`, `=false` and `--dry-run` pass.
 - **Unchanged.** Signing, gates, the rest of the guard in `omp/src/guard.ts` (it also blocks writes into `.swarm/`), and the
   classifier are as before.
 
