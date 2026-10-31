@@ -11,7 +11,9 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -54,6 +56,20 @@ def _count(pattern: str, text: str) -> int:
     return total
 
 
+def _budgeted(cmd, *, root, timeout, deadline, budget_s):
+    """Run one gate command under the gate budget: its own timeout, capped by what the budget leaves. Returns
+    (completed process, None), or (None, reason) when the budget was spent before it started or cut it short."""
+    limit = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+    if limit <= 0:
+        return None, f"not started: the quality gate budget of {budget_s:g}s was spent"
+    try:
+        return sh(cmd, cwd=root, timeout=limit), None
+    except subprocess.TimeoutExpired:
+        if deadline is None:
+            return None, f"timed out after {timeout}s"
+        return None, f"cut short: it ran past the quality gate budget of {budget_s:g}s"
+
+
 def run(args, ctx) -> dict:
     # D-13: a gate task runs at the highest risk class of itself and its targets unless --risk-class overrides it
     risk = args.risk_class or gate_risk_class(ctx.task_id, ctx.root) or "medium"
@@ -66,6 +82,7 @@ def run(args, ctx) -> dict:
         return {"status": "ok", "verdict": "pass", "runs": runs, "findings": [], "dry_run": True,
                 "envelope": verdict_env, "recorded": sorted(recorded), "summary": "dry-run: canned pass verdict"}
 
+    deadline = None if args.budget_s is None else time.monotonic() + args.budget_s
     runners = detect_runners(ctx.root)
     if not runners:
         findings.append(make_finding("QF-000", "major" if risk != "low" else "minor", "coverage",
@@ -75,20 +92,24 @@ def run(args, ctx) -> dict:
             runs[t] = "skipped:infra"
     else:
         for r in runners:
-            proc = sh(r["cmd"], cwd=ctx.root, timeout=args.timeout)
-            out = proc.stdout + proc.stderr
-            passed, failed = _count(r["pass_re"], out), _count(r["fail_re"], out)
-            ok = proc.returncode == 0 and failed == 0
-            executed.append({"runner": r["name"], "returncode": proc.returncode, "passed": passed, "failed": failed,
-                             "tail": out[-1500:]})
+            proc, cut = _budgeted(r["cmd"], root=ctx.root, timeout=args.timeout, deadline=deadline, budget_s=args.budget_s)
+            if cut is None:
+                out = proc.stdout + proc.stderr
+                passed, failed = _count(r["pass_re"], out), _count(r["fail_re"], out)
+                ok = proc.returncode == 0 and failed == 0
+                executed.append({"runner": r["name"], "returncode": proc.returncode, "passed": passed, "failed": failed,
+                                 "tail": out[-1500:]})
+            else:
+                out, passed, failed, ok = cut, 0, 0, False
+                executed.append({"runner": r["name"], "returncode": None, "passed": 0, "failed": 0, "tail": cut})
             if "unit" in tiers:
                 runs["unit"] = "pass" if ok else "fail"
             if "integration" in tiers and runs["integration"].startswith("skipped"):
                 runs["integration"] = "pass" if ok else "fail"
             if not ok:
-                findings.append(make_finding(f"QF-{len(findings)+1:03d}", "major", "functional",
-                                             f"{r['name']} failed ({failed} failing)", evidence=out[-800:],
-                                             owner_suggestion="A05"))
+                summary = f"{r['name']} {cut}" if cut else f"{r['name']} failed ({failed} failing)"
+                findings.append(make_finding(f"QF-{len(findings)+1:03d}", "major", "functional", summary,
+                                             evidence=out[-800:], owner_suggestion="A05"))
         for t in ("e2e", "perf"):
             if t in tiers:
                 runs[t] = "skipped:infra"
@@ -99,8 +120,12 @@ def run(args, ctx) -> dict:
 
     # optional coverage (pytest-cov) threshold
     if args.min_coverage and any(e["runner"] == "pytest" for e in executed):
-        proc = sh([sys.executable, "-m", "pytest", "-q", "--cov", "--cov-report=term", "-p", "no:cacheprovider"], cwd=ctx.root, timeout=args.timeout)
-        m = re.search(r"TOTAL.*?(\d+)%", proc.stdout)
+        proc, cut = _budgeted([sys.executable, "-m", "pytest", "-q", "--cov", "--cov-report=term", "-p", "no:cacheprovider"],
+                              root=ctx.root, timeout=args.timeout, deadline=deadline, budget_s=args.budget_s)
+        if cut is not None:
+            findings.append(make_finding(f"QF-{len(findings)+1:03d}", "major", "coverage", f"coverage run {cut}",
+                                         owner_suggestion="A05"))
+        m = re.search(r"TOTAL.*?(\d+)%", proc.stdout) if cut is None else None
         if m and int(m.group(1)) < args.min_coverage:
             findings.append(make_finding(f"QF-{len(findings)+1:03d}", "major", "coverage",
                                          f"coverage {m.group(1)}% < {args.min_coverage}%", owner_suggestion="A05"))
@@ -124,6 +149,9 @@ def add_args(p):
                    help="tier selection; default: the highest risk class of the gate task and its targets, else medium")
     p.add_argument("--tier", help="comma list overriding risk-based tier selection (unit,integration,e2e,perf)")
     p.add_argument("--timeout", type=int, default=1800)
+    p.add_argument("--budget-s", type=float, default=None,
+                   help="wall budget in seconds shared by the test runners: a runner the budget cuts short, or that starts "
+                        "after it is spent, fails the gate, and the failure names the budget")
     p.add_argument("--min-coverage", type=int, default=0, help="fail if pytest-cov TOTAL below this percent")
     p.add_argument("--per-target-findings",
                    help="JSON object {target task id: [findings]}: the agent's findings; each gate target's verdict "

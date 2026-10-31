@@ -949,6 +949,12 @@ def canned_result(task: dict, agent: dict) -> str:
     return f"dry-run\n```json\n{json.dumps(payload)}\n```"
 
 
+def quality_gate_budget_s(timeout: float) -> float:
+    """The quality gate's own clock: the runner's gate timeout less a margin for the verdict write (the omp --max-time
+    margin, WR-03), so the gate records its verdict before the runner would kill it."""
+    return max(1.0, timeout - min(60, max(5, timeout // 10)))
+
+
 def run_gate_script(task, repo, sdir, *, dry_run, per_target_findings=None, timeout=300, on_process=None) -> None:
     """Run the gate task's real gate script on its own id with the runner's keys (D-12/D-13): with --dry-run in a
     runner dry-run, otherwise after the agent session while the gate task is still leased. The script derives and
@@ -961,6 +967,8 @@ def run_gate_script(task, repo, sdir, *, dry_run, per_target_findings=None, time
            "--correlation-id", task["correlation_id"], "--root", str(repo), "--json"]
     if per_target_findings is not None:
         cmd += ["--per-target-findings", str(per_target_findings)]
+    if gate == "quality":  # its test runners share the budget the runner leaves the gate (D3)
+        cmd += ["--budget-s", f"{quality_gate_budget_s(timeout):g}"]
     # the autonomous hook starts this runner with SWARM_CHILD=1; the runner's own gate run must still record
     env = {k: v for k, v in os.environ.items() if k not in ("SWARM_AGENT_SESSION", "SWARM_CHILD")}
     env["SWARM_DIR"] = str(Path(sdir).resolve())
