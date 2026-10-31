@@ -59,13 +59,14 @@ Static-analysis orchestration, diff-based semantic review, complexity and mainta
 <output_format><![CDATA[
 Your final message MUST contain exactly one fenced `json` block with this shape (fields per agents/A09-reviewer.md §3):
 ```json
-{ "gate": "review", "task_id": "T-884", "pr": "512", "verdict": "pass|fail",
-  "blocking": [ { "file": "svc/orders/handler.go", "line": 88, "rule": "ARCH.layering",
-    "md": "handler calls repository directly; use service port per ADR-041" } ],
-  "non_blocking": [ { "rule": "STYLE.naming", "suggestion_md": "…" } ],
+{ "task_id": "T-884", "state": "IN_REVIEW", "gate": "review", "pr": "512",
+  "verdicts": { "<gate_for target task id>": { "verdict": "pass|fail",
+      "findings": [ { "severity": "major", "kind": "architecture", "file": "svc/orders/handler.go", "line": 88, "rule": "ARCH.layering",
+                      "summary": "handler calls repository directly; use service port per ADR-041" },
+                    { "severity": "minor", "kind": "style", "rule": "STYLE.naming", "summary": "…" } ] } },
   "risk_tier": "low|medium|high", "co_sign_required": false, "mode": "rules+semantic|rules-only", "expires_s": 172800 }
 ```
-`verdict` is the gate verdict: `pass` or `fail` (the same vocabulary as A08/A10/A12). Legacy aliases are accepted: `approve` = `pass`; `request_changes` and `block` = `fail`. Precede the block with a short markdown summary (diff size, what was checked, why the verdict).
+Each gate_for target has one `verdicts` entry: its `verdict` is `pass` or `fail` (the same vocabulary as A08/A10/A12), `fail` when any of its findings is major or above. Put every blocking finding (severity major or above) and every non-blocking suggestion (severity minor) under its target; a verdict never goes at the top level. Legacy aliases are accepted: `approve` = `pass`; `request_changes` and `block` = `fail`. Precede the block with a short markdown summary (diff size, what was checked, why the verdict).
 ]]></output_format>
 
 <tools>
@@ -403,14 +404,14 @@ Expected state: SUCCESS with total_threads 3, unresolved_count 2, unresolved_blo
 
 <OUTPUT_CONTRACT>
 - Final message: a short markdown summary (diff size, checks run, why the verdict), then exactly one fenced `json` block matching output_format.
-- `verdict` is `pass` or `fail`. `risk_tier` is `low`, `medium` or `high`. `mode` is `rules+semantic` or `rules-only`. `co_sign_required` is true for auth, payments, PII or infrastructure-as-code paths.
+- Every gate_for target has one `verdicts` entry whose `verdict` is `pass` or `fail`. `risk_tier` is `low`, `medium` or `high`. `mode` is `rules+semantic` or `rules-only`. `co_sign_required` is true for auth, payments, PII or infrastructure-as-code paths.
 - Task result `state` is one of IN_REVIEW, BLOCKED (with `needs`), or FAILED (with a taxonomy `error`). SUCCESS and PARTIAL are never task states.
 - Evidence rule: every factual claim cites the tool call or file read that produced it (for example, rev_gate.py JSON field, rev_diff_size over_budget, or path:line). Uncited claims go under an UNVERIFIED heading, and they do not change the verdict.
 - Echo `task_id` and `correlation_id` in the summary and in the JSON.
 </OUTPUT_CONTRACT>
 
 <REPAIR_PROTOCOL>
-Before the final message, validate your own json block against OUTPUT_CONTRACT: verdict is pass or fail; every blocking item has file, line, rule and md; every non_blocking item has rule and suggestion_md; state is IN_REVIEW, BLOCKED or FAILED; task_id and correlation_id are present. Fix any mismatch once. This runtime has no external repair round, so a second mismatch is reported as FAILED with E-CONTRACT.
+Before the final message, validate your own json block against OUTPUT_CONTRACT: every verdicts entry's verdict is pass or fail; every finding of severity major or above has file, line, rule and summary; every minor finding has rule and summary; state is IN_REVIEW, BLOCKED or FAILED; task_id and correlation_id are present. Fix any mismatch once. This runtime has no external repair round, so a second mismatch is reported as FAILED with E-CONTRACT.
 </REPAIR_PROTOCOL>
 
 <GUARDRAILS>

@@ -482,3 +482,83 @@ def test_reconcile_escalates_stalled_gate(swarm_dir):
     events.clear()
     reconcile(ts, "d", emit)
     assert [p for t, p in events if t == "escalation.request"] == []
+
+
+# ---------------------------------------------------------------- D1: one gate result shape; an agent fail is never a signed pass
+# The stub reports a top-level `verdict` (the shape the gate prompts requested before) next to the verdicts{} the runner
+# reads, and writes each session's prompt to @CAP@ so the gate instructions are checked as the agent receives them.
+_TOP_VERDICT_STUB = _VERDICTS_STUB.replace(
+    'res.update(gate="review", verdicts=@VERDICTS@)',
+    'res.update(gate="review", verdicts=@VERDICTS@, verdict=@TOP@, '
+    'findings=[{"severity": "minor", "kind": "style", "summary": "top-level nit"}])',
+).replace("prompt = sys.stdin.read()\n", "prompt = sys.stdin.read()\nopen(@CAP@, 'a').write(prompt + '\\n=====\\n')\n")
+
+
+def _gate_instructions(prompts_file: Path) -> list[str]:
+    """The `## Gate instructions` section of every captured session prompt that has one."""
+    prompts = prompts_file.read_text().split("\n=====\n") if prompts_file.exists() else []
+    return [p.split("## Gate instructions", 1)[1].split("\n## ", 1)[0] for p in prompts if "## Gate instructions" in p]
+
+
+@pytest.mark.parametrize("verdicts", [{}, {"S-be": {"verdict": "pass", "findings": []},
+                                           "S-fe": {"verdict": "pass", "findings": []}}],
+                         ids=["no-verdicts", "agent-pass-entries"])
+def test_top_level_agent_fail_is_never_a_signed_pass(tmp_path, verdicts):
+    """D1: a gate agent's top-level `verdict: fail` fails every gate_for target, even when its verdicts{} say pass or are
+    absent. Before the fix the runner ignored the top-level verdict and the review script signed a pass for both."""
+    stub = _TOP_VERDICT_STUB.replace("@TOP@", repr("fail")).replace("@VERDICTS@", repr(verdicts)).replace(
+        "@CAP@", repr(str(tmp_path / "prompts.txt")))
+    swarm = _run_stub_swarm(tmp_path, stub, _BE_FE_REVIEW)
+    for tid in ("S-be", "S-fe"):
+        rows = _review_rows(swarm, tid)
+        assert rows and all(x["verdict"] == "fail" for x in rows), (tid, rows)
+    states = _states(swarm)
+    assert states["S-be"] != "DONE" and states["S-fe"] != "DONE"
+
+
+@pytest.mark.parametrize("top, want", [("fail", "fail"), ("request_changes", "fail"), ("pass", "pass"), ("approve", "pass")])
+def test_top_level_verdict_reaches_the_per_target_findings(tmp_path, monkeypatch, top, want):
+    """D1: the findings file the gate script reads carries the agent's top-level verdict. A non-pass verdict fails every
+    gate_for target; a pass adds nothing, so the script still derives its own verdict."""
+    from swarm.gates import derive_verdict
+    from swarm.verdicts import load_per_target
+    mod = _load_swarm_run(tmp_path, monkeypatch)
+    task = {"task_id": "G-qa", "attempt": 1, "notes_json": {"gate": "quality", "gate_for": ["T-a", "T-b"]}}
+    result = {"task_id": "G-qa", "state": "IN_REVIEW", "gate": "quality", "verdict": top, "findings": []}
+    path = mod.gate_findings_file(task, "```json\n" + json.dumps(result) + "\n```", tmp_path, lambda *a, **k: None)
+    per_target = load_per_target(str(path), 0)
+    assert set(per_target) == {"T-a", "T-b"}
+    assert {derive_verdict(per_target[t]) for t in per_target} == {want}
+
+
+def test_gate_instructions_ask_for_state_and_task_id(tmp_path):
+    """D1: the gate note asks the session for the runner's result shape: its own task_id and state IN_REVIEW, with the
+    verdicts{} of its gate_for targets. Before the fix it asked only for gate and verdicts, which validation rejects."""
+    stub = _TOP_VERDICT_STUB.replace("@TOP@", repr("pass")).replace("@VERDICTS@", repr({})).replace(
+        "@CAP@", repr(str(tmp_path / "prompts.txt")))
+    _run_stub_swarm(tmp_path, stub, _BE_FE_REVIEW)
+    notes = _gate_instructions(tmp_path / "prompts.txt")
+    assert notes, "the review gate session received no gate instructions"
+    assert '"task_id": "S-rev"' in notes[0] and '"state": "IN_REVIEW"' in notes[0]
+
+
+def _prompt_result_example(prompt: Path) -> dict:
+    """The JSON block a gate prompt asks the agent to emit, with its `a|b` choices and `…` placeholders resolved."""
+    import re
+    block = re.search(r"<output_format>.*?```json\n(.*?)\n```", prompt.read_text(encoding="utf-8"), re.S)
+    assert block, f"{prompt.name}: no output_format json block"
+    text = block.group(1).replace("…", "x")
+    text = re.sub(r'"([A-Za-z0-9_-]+(?:\|[A-Za-z0-9_-]+)+)"', lambda m: f'"{m.group(1).split("|")[0]}"', text)
+    return json.loads(text)
+
+
+@pytest.mark.parametrize("prompt", ["A08-qa.md", "A09-reviewer.md", "A10-security.md"])
+def test_gate_prompt_requests_the_runner_result_shape(prompt):
+    """D1: a gate agent's requested JSON is the task.result the runner validates and gates on: state, task_id, gate, and
+    each gate_for target's verdict under verdicts{}. It carries no top-level verdict the runner would not read."""
+    from swarm.schema import load_schema, validate
+    ex = _prompt_result_example(ROOT / "prompts" / prompt)
+    assert "verdict" not in ex, "a top-level verdict is not the gate contract; use verdicts{<target task id>}"
+    assert ex.get("state") == "IN_REVIEW" and ex.get("gate") in ("quality", "review", "security")
+    assert ex.get("verdicts") and all({"verdict", "findings"} <= set(v) for v in ex["verdicts"].values())
+    assert validate(ex, load_schema("task.result.v1")) == []

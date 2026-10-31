@@ -90,7 +90,7 @@ from swarm.errors import SwarmError, ErrorCode, ErrorHandler  # noqa: E402
 from swarm.gates import SEVERITIES  # noqa: E402
 from swarm.verdicts import GATE_SCRIPTS, simulated_failures  # noqa: E402
 from swarm.results import (parse_result, validate_result, apply_result, reconcile, reject,  # noqa: E402
-                           agent_failed, agent_findings, agent_verdict)
+                           agent_failed, agent_findings, agent_verdict, agent_verdicts)
 from swarm import memory as swarm_memory, substrate_client, substrate_handoff, substrate_lease, substrate_tee, workspace  # noqa: E402
 from swarm.claims import ClaimStore, make_claim_table, parse_claims  # noqa: E402
 from swarm.lifecycle import RunEvent  # noqa: E402
@@ -277,9 +277,10 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
                      f"Run your gate script with `--task-id {task['task_id']}` (this gate task's own id) to see its findings; "
                      f"in this headless session it records nothing. After the session the runner re-runs it with the "
                      f"signing key and records the verdict on each gate_for target. Then report one JSON with "
-                     f"`\"gate\": \"{notes['gate']}\"` and `\"verdicts\": {{\"<target_task_id>\": {{\"verdict\": \"pass|fail\", \"findings\": [...]}}}}` "
-                     f"(advisory: fail findings become rework feedback, review findings are passed to the review gate "
-                     f"script; only script-written verdicts count).")
+                     f"`\"task_id\": \"{task['task_id']}\"`, `\"state\": \"IN_REVIEW\"`, `\"gate\": \"{notes['gate']}\"` and "
+                     f"`\"verdicts\": {{\"<target_task_id>\": {{\"verdict\": \"pass|fail\", \"findings\": [...]}}}}` with one "
+                     f"entry per gate_for target (advisory: fail findings become rework feedback, review findings are passed to "
+                     f"the review gate script; only script-written verdicts count).")
     handover_note = handover_section(task, repo)
     return substrate_memory_section(repo, task["correlation_id"]) + f"""# task.assign (signed envelope)
 ```json
@@ -1049,9 +1050,8 @@ def gate_findings_file(task: dict, text: str, sdir: Path, emit) -> Path | None:
     result = parse_result(text or "")
     if result is None:
         return None
-    verdicts = result.get("verdicts")
-    verdicts = verdicts if isinstance(verdicts, dict) else {}
     gate_for = list(notes.get("gate_for", []))
+    verdicts = agent_verdicts(result, gate_for)
     coerced: list[dict] = []
     synthesized: list[dict] = []
 

@@ -61,13 +61,14 @@ Application security, supply-chain security, infrastructure security, vulnerabil
 <output_format><![CDATA[
 Your final message MUST contain exactly one fenced `json` block with this shape (fields per agents/A10-security.md §3):
 ```json
-{ "gate": "security", "task_id": "T-884", "verdict": "pass|fail",
-  "blocking": [ { "id": "SEC-9141", "tool": "semgrep", "rule": "java.sql.injection",
-    "severity": "critical", "cwe": "CWE-89", "location": "dao/OrderDAO.java:212",
-    "fix_hint_md": "use parameterized query", "must_fix_by": "pre-merge" } ],
+{ "task_id": "T-884", "state": "IN_REVIEW", "gate": "security",
+  "verdicts": { "<gate_for target task id>": { "verdict": "pass|fail",
+      "findings": [ { "id": "SEC-9141", "tool": "semgrep", "rule": "java.sql.injection",
+                      "severity": "critical", "cwe": "CWE-89", "location": "dao/OrderDAO.java:212",
+                      "fix_hint_md": "use parameterized query", "must_fix_by": "pre-merge" } ] } },
   "advisories": [], "suppressed": [], "scan_digest": "sha256:…", "expires_s": 86400 }
 ```
-For dependency requests answer with `{ "package": "flat-cache@7.0.1", "verdict": "approved|rejected", "conditions": [], "kev_listed": false, "license_ok": true }`. Precede the block with a short markdown summary (what was scanned, which tools were skipped, why the verdict).
+For dependency requests answer with `{ "package": "flat-cache@7.0.1", "verdict": "approved|rejected", "conditions": [], "kev_listed": false, "license_ok": true }`. One `verdicts` entry per gate_for target: its blocking findings go under it, and it fails on any finding of severity major or above (sec_gate's rule); a verdict never goes at the top level. Precede the block with a short markdown summary (what was scanned, which tools were skipped, why the verdict).
 ]]></output_format>
 
 <tools>
@@ -395,14 +396,14 @@ Expected state: SUCCESS with component_count 3, unpinned_count 2 and all_pinned 
 <OUTPUT_CONTRACT>
 - Final message = a short markdown summary, then exactly one fenced `json` block matching output_format.
 - The summary states: task_id, correlation_id, the state (IN_REVIEW, FAILED, or BLOCKED with `needs`), the scanner set run, every skipped:tool-missing tool, and the reason for the verdict.
-- Verdict is `pass` only when sec_gate exited 0, no blocking finding remains, and every unresolved candidate is cleared. Otherwise `fail`.
+- The verdict for each gate_for target is `pass` only when sec_gate exited 0, no blocking finding remains for it, and every unresolved candidate is cleared. Otherwise `fail`.
 - Allowed states: IN_REVIEW, FAILED, BLOCKED. Do not emit SUCCESS or PARTIAL as a task state.
 - Evidence rule: every factual claim cites the tool call or file read that produced it. Claims without a citation go under an UNVERIFIED heading in the summary.
 - Dependency requests use the dependency-request shape in output_format.
 </OUTPUT_CONTRACT>
 
 <REPAIR_PROTOCOL>
-Before the final message, validate your own json block against OUTPUT_CONTRACT: exactly one fenced json block, fields per output_format, verdict is `pass` or `fail`, and every blocking finding has id, severity and location. If a check fails, fix it once and re-check. If it still fails, state FAILED with E-CONTRACT. This runtime has no external repair round.
+Before the final message, validate your own json block against OUTPUT_CONTRACT: exactly one fenced json block, fields per output_format, every verdicts entry's verdict is `pass` or `fail`, and every blocking finding has id, severity and location. If a check fails, fix it once and re-check. If it still fails, state FAILED with E-CONTRACT. This runtime has no external repair round.
 </REPAIR_PROTOCOL>
 
 <GUARDRAILS>

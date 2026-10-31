@@ -164,14 +164,29 @@ def agent_failed(entry: dict[str, Any]) -> bool:
     return agent_verdict(entry) not in PASS_VERDICTS
 
 
+def agent_verdicts(result: dict[str, Any], gate_for: list[str]) -> dict[str, Any]:
+    """The gate agent's verdicts{}, as the runner reads them: the one gate contract. A top-level `verdict` that is not a
+    pass fails every gate_for target and carries the top-level findings into each target's entry, so an agent's failure
+    always reaches the gate script's findings and is never lost. A top-level pass adds nothing: only the gate script
+    signs verdicts."""
+    raw = result.get("verdicts")
+    verdicts = dict(raw) if isinstance(raw, dict) else {}
+    if "verdict" not in result or not agent_failed({"verdict": result["verdict"]}):
+        return verdicts
+    top = result.get("findings") if isinstance(result.get("findings"), list) else []
+    for target in gate_for:
+        own = verdicts.get(target) if isinstance(verdicts.get(target), dict) else {}
+        verdicts[target] = {"verdict": "fail", "findings": [*(own.get("findings") or []), *top]}
+    return verdicts
+
+
 def _review_verdict_mismatch(store: TaskStore, task: dict[str, Any], result: dict[str, Any]) -> list[str]:
     """Sorted gate_for targets of a review gate task whose agent verdicts{} entry fails (agent_failed) while the review
     row its script issued during the current lease is not `fail`. A failing entry under a key that is not a gate_for
     id applies to every target. Targets without such a row are _gate_script_missing's concern."""
     notes = task["notes_json"]
     targets = list(notes.get("gate_for") or [])
-    verdicts = result.get("verdicts")
-    failing = {k for k, v in (verdicts if isinstance(verdicts, dict) else {}).items() if agent_failed(v)}
+    failing = {k for k, v in agent_verdicts(result, targets).items() if agent_failed(v)}
     since = _lease_start(store, task["task_id"])
     if not failing or since is None:
         return []
@@ -218,8 +233,7 @@ def _agent_verdict_feedback(store: TaskStore, task: dict[str, Any], result: dict
     gate = notes.get("gate")
     if not gate:
         return
-    verdicts = result.get("verdicts")
-    for target, v in (verdicts if isinstance(verdicts, dict) else {}).items():
+    for target, v in agent_verdicts(result, notes.get("gate_for") or []).items():
         if target not in notes.get("gate_for", []) or not agent_failed(v):
             continue
         store.append_feedback(target, {"gate": gate, "source": "agent", "findings": agent_findings(v)[0]})

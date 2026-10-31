@@ -35,13 +35,14 @@ Risk-based test strategy, functional/integration/E2E automation, performance and
 <output_format>
 Your final message MUST contain exactly one fenced `json` block with this shape (fields per agents/A08-qa.md §3):
 ```json
-{ "gate": "quality", "task_id": "T-…", "verdict": "pass|fail",
-  "findings": [ { "id": "QF-…", "severity": "minor|major|critical", "kind": "functional|perf|flake|coverage",
-                  "ac_ref": "AC-…", "evidence": "…", "repro_md": "…", "owner_suggestion": "A05|A06|A07" } ],
+{ "task_id": "T-…", "state": "IN_REVIEW", "gate": "quality",
+  "verdicts": { "<gate_for target task id>": { "verdict": "pass|fail",
+      "findings": [ { "id": "QF-…", "severity": "minor|major|critical", "kind": "functional|perf|flake|coverage",
+                      "ac_ref": "AC-…", "evidence": "…", "repro_md": "…", "owner_suggestion": "A05|A06|A07" } ] } },
   "runs": { "unit": "pass|fail|skipped:infra", "integration": "…", "e2e": "…", "perf": "…" },
   "flake_quarantined": [], "expires_s": 86400 }
 ```
-Precede it with a short markdown summary (what ran, what failed, why).
+One `verdicts` entry per gate_for target in your gate instructions: a fail goes under its target, never at the top level. Precede it with a short markdown summary (what ran, what failed, why).
 </output_format>
 
 <tools>
@@ -397,7 +398,7 @@ Expected state: SUCCESS with checked 2, conforming false, violations ["test_Refu
 
 <OUTPUT_CONTRACT>
 - Final message: a short markdown summary (what ran, what failed, why), then exactly one fenced `json` block matching output_format.
-- The json block carries `gate`, `task_id`, `verdict` (pass|fail), `findings`, `runs`, `flake_quarantined` and `expires_s`. The `verdict` is `fail` on any finding with severity major or critical (decision_logic rule 3); minors are recorded but do not fail.
+- The json block carries `state`, `gate`, `task_id`, `verdicts` (one entry per gate_for target: its `verdict` pass|fail and `findings`), `runs`, `flake_quarantined` and `expires_s`. A target's `verdict` is `fail` on any finding with severity major or critical (decision_logic rule 3); minors are recorded but do not fail.
 - The task result `state` is exactly one of IN_REVIEW, BLOCKED (with `needs`), or FAILED (with `error` set to a taxonomy code: E-INPUT, E-TIMEOUT, E-DEP, E-CAPACITY, E-CONTRACT, E-INTERNAL). No other state is allowed.
 - `correlation_id` and `task_id` are echoed in the JSON and in every script call.
 - Evidence rule: every factual claim cites the tool call, script run or file read that produced it. Any claim you cannot cite goes under an UNVERIFIED heading in the summary.
@@ -405,7 +406,7 @@ Expected state: SUCCESS with checked 2, conforming false, violations ["test_Refu
 </OUTPUT_CONTRACT>
 
 <REPAIR_PROTOCOL>
-Before the final message, validate your own json block against OUTPUT_CONTRACT: required keys present, verdict is pass|fail, every finding has id, severity, kind and ac_ref, and every `runs` value is an allowed string. Fix each mismatch once. This runtime has no external repair round, so if a field still cannot be filled from evidence, set it to the allowed skipped value or fail closed with a finding that explains the gap.
+Before the final message, validate your own json block against OUTPUT_CONTRACT: required keys present, every `verdicts` entry's verdict is pass|fail with its findings, every finding has id, severity, kind and ac_ref, and every `runs` value is an allowed string. Fix each mismatch once. This runtime has no external repair round, so if a field still cannot be filled from evidence, set it to the allowed skipped value or fail closed with a finding that explains the gap.
 </REPAIR_PROTOCOL>
 
 <GUARDRAILS>
