@@ -365,7 +365,7 @@ def test_omp_max_time_below_task_timeout(sr, tmp_path, timeout):
     assert timeout - seconds <= 60
 
 
-@pytest.mark.parametrize(("explicit", "env", "want"), [("omp", None, "omp"), ("auto", "omp", "omp"), ("auto", "grok", "grok"),
+@pytest.mark.parametrize(("explicit", "env", "want"), [("omp", None, "omp"), ("auto", "omp", "omp"),
                                                        ("claude", "omp", "claude")])
 def test_resolve_runtime(sr, monkeypatch, explicit, env, want):
     if env:
@@ -380,6 +380,43 @@ def test_auto_never_picks_omp_from_path(sr, tmp_path, monkeypatch):
     monkeypatch.delenv("SWARM_RUNTIME", raising=False)
     monkeypatch.setenv("PATH", str(stub.parent))
     assert sr.resolve_runtime("auto") == "claude"
+
+
+def test_auto_never_selects_grok_on_a_grok_only_host(sr, tmp_path, monkeypatch):
+    """D2: with only grok on PATH, auto keeps to claude. validate_runtime_approval refuses grok, so selecting it would
+    fail every run before any claim."""
+    bin_dir = tmp_path / "grok-only"
+    bin_dir.mkdir()
+    (bin_dir / "grok").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "grok").chmod(0o755)
+    monkeypatch.delenv("SWARM_RUNTIME", raising=False)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    assert shutil.which("grok") and shutil.which("claude") is None
+    assert sr.resolve_runtime("auto") == "claude"
+
+
+def test_auto_refuses_grok_named_by_swarm_runtime(sr, monkeypatch):
+    from swarm.errors import ErrorCode, SwarmError
+    monkeypatch.setenv("SWARM_RUNTIME", "grok")
+    with pytest.raises(SwarmError) as e:
+        sr.resolve_runtime("auto")
+    assert e.value.code is ErrorCode.E_DEP and "accepted runtimes" in str(e.value)
+
+
+def test_grok_only_host_auto_run_fails_once_naming_accepted_runtimes(tmp_path):
+    """D2: a run on a host where only grok is on PATH fails before any claim, with one E-DEP that names the accepted
+    runtimes rather than the grok refusal."""
+    swarm = tmp_path / ".swarm"
+    env = _env(swarm)
+    work = _plan(tmp_path, env)
+    bin_dir = tmp_path / "grok-only"
+    bin_dir.mkdir()
+    (bin_dir / "grok").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "grok").chmod(0o755)
+    r = run_script("swarm_run.py", "--repo", str(work), "--json", env={**env, "PATH": str(bin_dir)})
+    out = r.stdout + r.stderr
+    assert r.returncode != 0 and "E-DEP" in out and "accepted runtimes" in out, out
+    assert _states(swarm)["T-one"] == "PLANNED"
 
 
 # ---------------------------------------------------------------- (b) --dry-run prints the invocation

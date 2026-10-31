@@ -7,8 +7,8 @@ Each ready task is dispatched to its agent as a headless session, run with the t
     omp -p --mode json --no-title -e <agent-swarm>/omp --cwd <repo>
         --approval-mode write --tools <frontmatter tools>,yield
         --append-system-prompt $SWARM_DIR/agents/<slug>.md --max-time <n>s                   (--runtime omp)
---runtime auto picks grok when SWARM_RUNTIME=grok or grok is on PATH and claude is not, else claude; it never
-picks omp (use --runtime omp or SWARM_RUNTIME=omp). Preflight checks only the selected runtime's binary (and
+--runtime auto picks claude, or omp when SWARM_RUNTIME=omp; it never picks omp from PATH and never picks grok, which
+is refused (use --runtime omp or SWARM_RUNTIME=omp). Preflight checks only the selected runtime's binary (and
 `claude auth status` for claude). The omp result is the `yield` payload of the terminal agent_end, falling back
 to the last fenced json block in the final assistant text.
 Grok dispatch is refused: its documented single-prompt interface does not support this runner's stdin assignment
@@ -346,14 +346,15 @@ FRONTMATTER_TOOLS = re.compile(r"^tools:[ \t]*(.*?)[ \t]*$", re.M)
 
 
 def resolve_runtime(explicit: str) -> str:
-    """claude|grok|omp as given; auto: SWARM_RUNTIME=grok|omp, else grok when grok is on PATH and claude is not,
-    else claude. auto never picks omp from PATH (OPEN-3)."""
+    """claude|grok|omp as given. auto: SWARM_RUNTIME=omp, else claude. auto never picks omp from PATH (OPEN-3) and never
+    picks grok: validate_runtime_approval refuses grok, so auto would select a runtime every run fails on. Under auto,
+    SWARM_RUNTIME=grok fails here, naming the accepted runtimes."""
     if explicit in RUNTIMES:
         return explicit
-    if os.environ.get("SWARM_RUNTIME") in ("grok", "omp"):
-        return os.environ["SWARM_RUNTIME"]
-    if shutil.which("grok") and not shutil.which("claude"):
-        return "grok"
+    if os.environ.get("SWARM_RUNTIME") == "grok":
+        raise SwarmError(ErrorCode.E_DEP, "SWARM_RUNTIME=grok names a runtime this runner refuses; accepted runtimes: claude, omp")
+    if os.environ.get("SWARM_RUNTIME") == "omp":
+        return "omp"
     return "claude"
 
 
@@ -2397,7 +2398,8 @@ def run(args, ctx) -> dict:
         name = runtime_bin(args.runtime, args)
         binary = shutil.which(name)
         if not binary:
-            raise SwarmError(ErrorCode.E_DEP, f"{name} not on PATH (--runtime {args.runtime}; use --dry-run to simulate)")
+            raise SwarmError(ErrorCode.E_DEP, f"{name} not on PATH (--runtime {args.runtime}); accepted runtimes: claude, omp "
+                             "(omp only with --runtime omp or SWARM_RUNTIME=omp; grok is refused); use --dry-run to simulate")
         # absolute: sessions spawn with cwd=repo (omp, grok) or ROOT (claude), where a relative path breaks (WR-05)
         binary = os.path.abspath(binary)
         setattr(args, f"{args.runtime}_bin", binary)
@@ -2510,7 +2512,7 @@ def add_args(p):
     p.add_argument("--omp-bin", default="omp")
     p.add_argument("--runtime", choices=["auto", *RUNTIMES], default="auto",
                    help="headless runner: claude -p --agent, omp -p --mode json, or auto "
-                        "(claude/grok; Grok dispatch is currently refused; omp only when explicit or SWARM_RUNTIME=omp)")
+                        "(claude; omp only when explicit or SWARM_RUNTIME=omp; grok is refused)")
     p.add_argument("--allowed-tools", default="Bash(python3:*),Bash(git diff:*),Bash(git log:*),Bash(git status:*),Bash(ls:*),Read,Grep,Glob",
                    help="comma list passed to claude --allowedTools so headless agents can run their scripts unattended")
 
