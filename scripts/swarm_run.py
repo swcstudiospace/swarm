@@ -274,7 +274,7 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
     gate_note = ""
     if notes.get("gate"):
         gate_note = (f"\n## Gate instructions\nYou are issuing the **{notes['gate']}** gate for tasks {notes['gate_for']}. "
-                     f"Run your gate script with `--task-id {task['task_id']}` (this gate task's own id) to see its findings; "
+                     f"Run your gate script with `--root {repo} --task-id {task['task_id']}` (this gate task's own id) to see its findings; "
                      f"in this headless session it records nothing. After the session the runner re-runs it with the "
                      f"signing key and records the verdict on each gate_for target. Then report one JSON with "
                      f"`\"task_id\": \"{task['task_id']}\"`, `\"state\": \"IN_REVIEW\"`, `\"gate\": \"{notes['gate']}\"` and "

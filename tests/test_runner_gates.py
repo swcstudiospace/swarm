@@ -562,3 +562,44 @@ def test_gate_prompt_requests_the_runner_result_shape(prompt):
     assert ex.get("state") == "IN_REVIEW" and ex.get("gate") in ("quality", "review", "security")
     assert ex.get("verdicts") and all({"verdict", "findings"} <= set(v) for v in ex["verdicts"].values())
     assert validate(ex, load_schema("task.result.v1")) == []
+
+
+# ---------------------------------------------------------------- D4: a claude gate session names the repository root
+def test_claude_gate_instructions_pass_the_repo_root(tmp_path):
+    """D4: a claude session runs in the runtime checkout, where scripts default to --root ".". The gate instructions name
+    the repository, so the gate script the session runs reads this repository's tasks, not the runtime's."""
+    cap = tmp_path / "prompts.txt"
+    stub = _TOP_VERDICT_STUB.replace("@TOP@", repr("pass")).replace("@VERDICTS@", repr({})).replace("@CAP@", repr(str(cap)))
+    _run_stub_swarm(tmp_path, stub, _BE_FE_REVIEW)
+    notes = _gate_instructions(cap)
+    assert notes, "the review gate session received no gate instructions"
+    assert f"--root {(tmp_path / 'work').resolve()} " in notes[0], notes[0]
+
+
+@pytest.mark.parametrize("slug", ["a08-qa", "a09-reviewer"])
+def test_claude_gate_agents_are_told_to_pass_the_repo_root(slug):
+    """D4: the generated claude gate agents tell the session to pass --root <repo> to every script it runs."""
+    text = (ROOT / ".claude" / "agents" / f"{slug}.md").read_text(encoding="utf-8")
+    assert "--root <repo>" in text
+
+
+def test_built_gate_command_carries_the_repo_root(tmp_path, monkeypatch):
+    """D4 guard: the gate command the runner builds for its own gate run names the repository it gates."""
+    mod = _load_swarm_run(tmp_path, monkeypatch)
+    seen = {}
+
+    class GateGroup:
+        stopped = []
+
+        def __init__(self, cmd, **kw):
+            seen["argv"] = cmd
+            self.proc = type("P", (), {"returncode": 0, "communicate": lambda self, timeout: ("", "")})()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mod, "ChildGroup", GateGroup)
+    task = {"task_id": "T-qa", "correlation_id": "c", "notes_json": {"gate": "quality"}}
+    mod.run_gate_script(task, tmp_path, tmp_path / ".swarm", dry_run=False, timeout=60)
+    argv = seen["argv"]
+    assert argv[argv.index("--root") + 1] == str(tmp_path)
