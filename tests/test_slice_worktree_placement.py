@@ -1,5 +1,7 @@
 """Slice worktrees sit outside the checkout's protected state dirs; lane merges stay inside their blast radius."""
+import os
 import re
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -13,9 +15,19 @@ from swarm.taskstore import TaskStore
 from test_blast_radius import _git, _repo, _runner
 
 
+def _out(cwd, *args, text_input=None):
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True,
+                          input=text_input).stdout.strip()
+
+
+def _lane(repo, branch):
+    """A lane worktree of `repo` on `branch`, beside the checkout (never inside it)."""
+    return prepare_slice_worktree(repo, repo.parent / f"lane-{branch.replace('/', '-')}", branch)
+
+
 def _write_on(repo, branch, path, text="x\n"):
-    """Commit `path` on `branch`, a lane worktree of `repo` created for that branch."""
-    lane = prepare_slice_worktree(repo, repo.parent / f"lane-{branch.replace('/', '-')}", branch)
+    """Commit `path` on a lane worktree of `branch`."""
+    lane = _lane(repo, branch)
     target = lane / path
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8")
@@ -113,7 +125,7 @@ def _runner_args(dry_run):
 def _slice_store(repo):
     store = TaskStore(repo / ".swarm" / "tasks.db")
     store.create(task_id="X-api", correlation_id="corr", capability="code.backend", title="api lane", agent_id="A05",
-                 notes={"role": "slice", "blast_radius": ["swarm/"], "branch": "swarm/X/api", "isolate": "worktree",
+                 notes={"role": "slice", "blast_radius": ["swarm"], "branch": "swarm/X/api", "isolate": "worktree",
                         "gates": []})
     store.transition("X-api", "VALIDATED")
     store.transition("X-api", "PLANNED")
@@ -153,8 +165,7 @@ def test_dry_run_creates_no_lane_worktree(tmp_path, monkeypatch):
     assert not slice_worktree_path(repo, "X-api").exists()
 
 
-def test_lane_change_outside_its_radius_is_refused_before_any_merge(tmp_path, monkeypatch):
-    monkeypatch.setenv(SLICE_ROOT_ENV, str(tmp_path / "slices"))
+def test_lane_change_outside_its_radius_is_refused_before_any_merge(tmp_path):
     repo = _repo(tmp_path)
     _write_on(repo, "swarm/X/api", "other.txt")
     with pytest.raises(SwarmError) as outside:
@@ -173,15 +184,43 @@ def test_lane_change_into_a_state_dir_is_refused_even_inside_the_radius(tmp_path
     assert state.value.code == ErrorCode.E_CONTRACT and "protected state directory" in str(state.value)
 
 
+def test_symlink_entry_is_refused_even_inside_the_radius(tmp_path):
+    repo = _repo(tmp_path)
+    lane = _lane(repo, "swarm/X/link")
+    (lane / "docs").mkdir()
+    os.symlink("../.swarm", lane / "docs" / "state")
+    _git(lane, "add", "docs/state")
+    _git(lane, "commit", "-m", "link")
+    with pytest.raises(SwarmError) as link:
+        check_lane_scope(repo, "swarm/X/link", ["docs"])
+    assert link.value.code == ErrorCode.E_CONTRACT and "symlink or submodule" in str(link.value)
+
+
+def test_gitlink_entry_is_refused_even_inside_the_radius(tmp_path):
+    repo = _repo(tmp_path)
+    lane = _lane(repo, "swarm/X/sub")
+    head = _out(lane, "rev-parse", "HEAD")
+    _git(lane, "update-index", "--add", "--cacheinfo", f"160000,{head},vendor/sub")
+    _git(lane, "commit", "-m", "gitlink")
+    with pytest.raises(SwarmError) as gitlink:
+        check_lane_scope(repo, "swarm/X/sub", ["vendor"])
+    assert gitlink.value.code == ErrorCode.E_CONTRACT and "symlink or submodule" in str(gitlink.value)
+
+
 @pytest.mark.parametrize(("path", "refused"), [
     ("docs/guide.md", False),
-    ("tests/test_x.py", False),
     ("README.md", False),
+    ("CHANGELOG.md", False),
+    ("docs/diagram.png", True),
+    ("tests/test_x.py", True),
+    ("tests/conftest.py", True),
+    ("AGENTS.md", True),
     ("scripts/gate.py", True),
     ("swarm/envelope.py", True),
     ("omp/src/guard.ts", True),
 ])
-def test_merge_into_the_runtime_checkout_touches_only_docs_tests_and_markdown(tmp_path, monkeypatch, path, refused):
+def test_merge_into_the_runtime_checkout_touches_only_docs_markdown_and_top_level_docs(tmp_path, monkeypatch, path,
+                                                                                      refused):
     repo = _repo(tmp_path / "runtime")
     monkeypatch.setattr(blast_radius, "RUNTIME_ROOT", repo.resolve())
     _write_on(repo, "swarm/X/s", path)
@@ -192,6 +231,17 @@ def test_merge_into_the_runtime_checkout_touches_only_docs_tests_and_markdown(tm
         assert policy.value.code == ErrorCode.E_POLICY and "human-approval" in str(policy.value)
     else:
         check_lane_scope(repo, "swarm/X/s", radius)
+
+
+def test_runtime_target_is_matched_by_identity_not_by_spelling(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "runtime")
+    alias = tmp_path / "alias"
+    os.symlink(repo, alias)
+    monkeypatch.setattr(blast_radius, "RUNTIME_ROOT", alias)  # the unresolved spelling of the same checkout
+    _write_on(repo, "swarm/X/s", "scripts/gate.py")
+    with pytest.raises(SwarmError) as policy:
+        check_lane_scope(repo, "swarm/X/s", ["scripts"])
+    assert policy.value.code == ErrorCode.E_POLICY
 
 
 def test_join_refuses_a_branch_with_no_recorded_radius(tmp_path):
@@ -213,6 +263,19 @@ def test_lane_radius_reads_each_slice_task_from_the_join_dependencies(tmp_path):
                  notes={"role": "join", "merge_branches": ["swarm/X/api", "swarm/X/cli"]},
                  depends_on=["X-api", "X-cli"])
     assert lane_radius(store, store.get("X-join")) == {"swarm/X/api": ["api.txt"], "swarm/X/cli": ["cli"]}
+
+
+def test_two_slices_naming_one_branch_are_refused(tmp_path):
+    repo = _repo(tmp_path)
+    store = TaskStore(repo / ".swarm" / "tasks.db")
+    for task_id in ("X-a", "X-b"):
+        store.create(task_id=task_id, correlation_id="corr", capability="code.backend", agent_id="A05",
+                     notes={"role": "slice", "branch": "swarm/X/same", "blast_radius": ["x"]})
+    store.create(task_id="X-join", correlation_id="corr", capability="ci.pipeline", agent_id="A11",
+                 notes={"role": "join", "merge_branches": ["swarm/X/same"]}, depends_on=["X-a", "X-b"])
+    with pytest.raises(SwarmError) as dup:
+        lane_radius(store, store.get("X-join"))
+    assert dup.value.code == ErrorCode.E_CONTRACT
 
 
 def test_protected_dirs_match_the_guard():

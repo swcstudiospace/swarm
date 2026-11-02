@@ -284,12 +284,29 @@ SLICE_ROOT_ENV = "SWARM_SLICE_ROOT"
 RUNTIME_ROOT = Path(__file__).resolve().parents[1]
 # State directories the session guard refuses to write (omp/src/guard.ts PROTECTED_DIRS). A lane never edits under one.
 _PROTECTED_STATE_DIRS = frozenset({".swarm", ".omp"})
-# Merged into the runtime checkout itself, a lane may change only these: the runner executes everything else with keys.
-_RUNTIME_FREE_DIRS = frozenset({"docs", "tests"})
+# Git entry modes that are not plain content: a symlink can point a later write into a state dir, a gitlink names another repo.
+_NON_REGULAR_MODES = frozenset({"120000", "160000"})
+
+
+def _same_dir(left: Path, right: Path) -> bool:
+    """True when both paths name one directory. Judged by file identity, so a case-variant or linked spelling still matches."""
+    if left == right:
+        return True
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
 
 
 def _within(path: Path, parent: Path) -> bool:
-    return path == parent or parent in path.parents
+    """True when `path` is `parent` or lies below it, comparing every existing ancestor by identity."""
+    return any(_same_dir(candidate, parent) for candidate in (path, *path.parents))
+
+
+def _runtime_free(path: str) -> bool:
+    """Paths a lane may land in the runtime checkout: markdown under docs/ and the top-level README and CHANGELOG.
+    Nothing the runner executes (code, tests, conftest) and no file agents read as instructions (AGENTS.md, CLAUDE.md)."""
+    return (path.startswith("docs/") and path.endswith(".md")) or path in ("README.md", "CHANGELOG.md")
 
 
 def slice_worktree_path(repo: Path, task_id: str) -> Path:
@@ -339,13 +356,13 @@ def prepare_slice_worktree(repo: Path, dest: Path, branch: str) -> Path:
     if not git_dir.exists():
         raise SwarmError(ErrorCode.E_DEP, f"{repo} is not a git checkout; blast-radius lanes need worktrees")
     dest = dest.resolve()
-    if dest == repo.resolve():
+    if _same_dir(dest, repo.resolve()):
         raise SwarmError(ErrorCode.E_CONTRACT, f"worktree path {dest} is the checkout itself")
     if (dest / ".git").exists():
         mine, theirs = _common_dir(dest), _common_dir(repo)
         if mine is None:
             raise SwarmError(ErrorCode.E_CONTRACT, f"worktree path {dest} is not a readable git worktree")
-        if mine != theirs:
+        if theirs is None or not _same_dir(mine, theirs):
             raise SwarmError(ErrorCode.E_CONTRACT, f"worktree path {dest} belongs to another repository")
         return dest
     if dest.exists():
@@ -366,36 +383,61 @@ def prepare_slice_worktree(repo: Path, dest: Path, branch: str) -> Path:
     raise SwarmError(ErrorCode.E_DEP, f"worktree for {branch} failed: {last[-400:]}")
 
 
-def _changed_paths(repo: Path, branch: str) -> list[str]:
-    """Every path `branch` changes since its merge base with HEAD (renames listed as delete and add)."""
-    base = _git(repo, "merge-base", "HEAD", branch)
+def _branch_sha(repo: Path, branch: str) -> str:
+    """The commit a local branch points to now. The check and the merge both use this one commit."""
+    proc = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
+    sha = proc.stdout.strip()
+    if proc.returncode != 0 or not sha:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"{branch} is not a local branch with commits")
+    return sha
+
+
+def _lane_changes(repo: Path, branch: str, sha: str) -> list[str]:
+    """Every path the lane commit `sha` changes since its merge base with HEAD. Renames are listed as a delete and an add.
+    A symlink or gitlink on either side of a change is refused (E_CONTRACT). Git cannot record a path beneath a
+    symlink, so no change can sit under one."""
+    base = _git(repo, "merge-base", "HEAD", sha)
     if base.returncode != 0 or not base.stdout.strip():
         raise SwarmError(ErrorCode.E_CONTRACT, f"cannot find the base of {branch}: {(base.stderr or '').strip()[-200:]}")
-    diff = _git(repo, "diff", "--name-only", "--no-renames", "-z", base.stdout.strip(), branch)
+    diff = _git(repo, "diff", "--raw", "-z", "--no-renames", base.stdout.strip(), sha)
     if diff.returncode != 0:
         raise SwarmError(ErrorCode.E_CONTRACT, f"cannot list the changes of {branch}: {(diff.stderr or '').strip()[-200:]}")
-    return [path for path in diff.stdout.split("\0") if path]
+    fields = diff.stdout.split("\0")
+    paths: list[str] = []
+    for meta, path in zip(fields[0::2], fields[1::2]):
+        if not meta:
+            break
+        head = meta.split()
+        if len(head) != 5 or not head[0].startswith(":"):
+            raise SwarmError(ErrorCode.E_CONTRACT, f"cannot read the change record of {branch}")
+        if {head[0][1:], head[1]} & _NON_REGULAR_MODES:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"{branch} changes {path} as a symlink or submodule; lanes change regular files only")
+        paths.append(path)
+    return paths
 
 
-def check_lane_scope(repo: Path, branch: str, radius: list[str]) -> None:
-    """Refuse a lane branch whose changes leave its blast radius, reach a state directory, or (merged into the runtime
-    checkout itself) touch a runtime path other than docs/ or tests/. The session guard does not confine a lane to its
-    worktree, so this merge-time check is the enforcement point. Each check fails closed with E_CONTRACT or E_POLICY."""
-    runtime_target = repo.resolve() == RUNTIME_ROOT
-    for path in _changed_paths(repo, branch):
-        parts = path.split("/")
-        if _PROTECTED_STATE_DIRS.intersection(part.lower() for part in parts):
+def check_lane_scope(repo: Path, branch: str, radius: list[str]) -> str:
+    """Refuse a lane branch whose changes leave its blast radius, reach a state dir, or use a link. Merged into the runtime
+    checkout itself, a lane may change only what `_runtime_free` allows (E_POLICY otherwise). Returns the commit it
+    checked, which is the commit the join merges. The session guard does not confine a lane to its worktree, so this
+    merge-time check is the enforcement point. Each check fails closed."""
+    sha = _branch_sha(repo, branch)
+    runtime_target = _same_dir(repo.resolve(), RUNTIME_ROOT)
+    for path in _lane_changes(repo, branch, sha):
+        if _PROTECTED_STATE_DIRS.intersection(part.lower() for part in path.split("/")):
             raise SwarmError(ErrorCode.E_CONTRACT, f"{branch} changes {path}, inside a protected state directory")
         if not any(path == entry or path.startswith(entry + "/") for entry in radius):
             raise SwarmError(ErrorCode.E_CONTRACT, f"{branch} changes {path}, outside its blast radius {radius}")
-        if runtime_target and not (parts[0] in _RUNTIME_FREE_DIRS or (len(parts) == 1 and path.endswith(".md"))):
+        if runtime_target and not _runtime_free(path):
             raise SwarmError(ErrorCode.E_POLICY,
                              f"human-approval: {branch} changes runtime path {path}; lanes merge into the runtime "
-                             "checkout only under docs/, tests/ or top-level markdown")
+                             "checkout only as docs/*.md, README.md or CHANGELOG.md")
+    return sha
 
 
 def merge_branches(repo: Path, branches: list[str], radius: dict[str, list[str]]) -> None:
-    """Merge each slice branch into `repo`. Every branch passes its scope check before any merge starts; a conflict
+    """Merge each slice branch's checked commit into `repo`. Every branch is checked before any merge starts; a conflict
     aborts that merge and leaves the checkout clean."""
     if not branches:
         raise SwarmError(ErrorCode.E_CONTRACT, "join has no slice branches")
@@ -404,11 +446,10 @@ def merge_branches(repo: Path, branches: list[str], radius: dict[str, list[str]]
             raise SwarmError(ErrorCode.E_CONTRACT, f"refusing to merge {branch!r}")
         if branch not in radius:
             raise SwarmError(ErrorCode.E_CONTRACT, f"{branch} has no blast radius; refusing to merge it unchecked")
-    for branch in branches:
-        check_lane_scope(repo, branch, radius[branch])
-    for branch in branches:
+    checked = [(branch, check_lane_scope(repo, branch, radius[branch])) for branch in branches]
+    for branch, sha in checked:
         proc = _git(repo, "-c", "user.name=agent-swarm", "-c", "user.email=swarm@localhost",
-                    "merge", "--no-edit", branch)
+                    "merge", "--no-edit", "-m", f"Merge {branch}", sha)
         if proc.returncode != 0:
             _git(repo, "merge", "--abort")
             detail = (proc.stderr or proc.stdout or "merge failed").strip()
@@ -421,7 +462,10 @@ def lane_radius(store: Any, task: dict[str, Any]) -> dict[str, list[str]]:
     for dep in task.get("depends_on") or []:
         notes = store.get(dep)["notes_json"]
         if notes.get("role") == "slice" and notes.get("branch"):
-            radius[str(notes["branch"])] = [str(path) for path in notes.get("blast_radius") or []]
+            branch = str(notes["branch"])
+            if branch in radius:
+                raise SwarmError(ErrorCode.E_CONTRACT, f"two slices name branch {branch}")
+            radius[branch] = [str(path) for path in notes.get("blast_radius") or []]
     return radius
 
 
