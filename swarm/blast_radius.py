@@ -8,6 +8,7 @@ merged tree, with Greptile as the review source.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -279,10 +280,48 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
 
 
+SLICE_ROOT_ENV = "SWARM_SLICE_ROOT"
+# State directories the session guard refuses to write (omp/src/guard.ts PROTECTED_DIRS). A lane worktree never sits under one.
+_PROTECTED_STATE_DIRS = frozenset({".swarm", ".omp"})
+
+
+def slice_worktree_path(repo: Path, task_id: str) -> Path:
+    """Where the slice worktree of `task_id` goes: `<root>/<repo-name>-slices/<task-id>`.
+
+    `<root>` is `$SWARM_SLICE_ROOT` (an absolute path) when set, else `~/src/worktrees`. The path must sit outside
+    the checkout and outside every state directory (`.swarm`, `.omp`): the runner's own state is under `<repo>/.swarm`,
+    and the session guard refuses writes there, so a lane that edited under it would be refused. Anything else
+    is E_CONTRACT.
+    """
+    if not task_id or task_id in (".", "..") or "/" in task_id or "\\" in task_id:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"refusing slice worktree for task id {task_id!r}")
+    configured = os.environ.get(SLICE_ROOT_ENV, "")
+    root = Path(configured) if configured else Path.home() / "src" / "worktrees"
+    if not root.is_absolute():
+        raise SwarmError(ErrorCode.E_CONTRACT, f"{SLICE_ROOT_ENV} must be an absolute path, got {configured!r}")
+    checkout = repo.resolve()
+    dest = (root / f"{checkout.name}-slices" / task_id).resolve()
+    if checkout in dest.parents:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"slice worktree {dest} would sit inside checkout {checkout}")
+    if _PROTECTED_STATE_DIRS.intersection(dest.parts):
+        raise SwarmError(ErrorCode.E_CONTRACT, f"slice worktree {dest} would sit inside a protected state directory")
+    return dest
+
+
+def _common_dir(path: Path) -> Path | None:
+    """The git common directory of the checkout or worktree at `path`, or None when git does not report one."""
+    proc = _git(path, "rev-parse", "--git-common-dir")
+    out = proc.stdout.strip()
+    if proc.returncode != 0 or not out:
+        return None
+    return (path / out).resolve()
+
+
 def prepare_slice_worktree(repo: Path, dest: Path, branch: str) -> Path:
     """A worktree at `dest` on `branch`, created from HEAD when the branch is new.
 
-    Parallel lanes call this together. Git locks the main checkout, so a lock failure is retried.
+    Parallel lanes call this together. Git locks the main checkout, so a lock failure is retried. A worktree already at
+    `dest` is reused only when it belongs to this repository: a same-named checkout must not share a slice path.
     """
     if not branch or branch.startswith("-") or ".." in branch.split("/"):
         raise SwarmError(ErrorCode.E_CONTRACT, f"refusing blast-radius branch {branch!r}")
@@ -291,6 +330,8 @@ def prepare_slice_worktree(repo: Path, dest: Path, branch: str) -> Path:
         raise SwarmError(ErrorCode.E_DEP, f"{repo} is not a git checkout; blast-radius lanes need worktrees")
     dest = dest.resolve()
     if (dest / ".git").exists():
+        if _common_dir(dest) != _common_dir(repo):
+            raise SwarmError(ErrorCode.E_CONTRACT, f"worktree path {dest} belongs to another repository")
         return dest
     if dest.exists():
         raise SwarmError(ErrorCode.E_CONTRACT, f"worktree path {dest} exists and is not a worktree")

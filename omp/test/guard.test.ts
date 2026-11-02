@@ -1957,6 +1957,18 @@ describe("HOOK-03 shell twin and D-08", () => {
     expect(guardToolCall(call(tool, { path, content: "x" }), facts(undefined))).toBeUndefined();
   });
 
+  test("slice worktrees outside .swarm: a lane writes its own tree; a .swarm path is still refused", () => {
+    // A lane's cwd is its slice worktree, which lives outside the checkout (swarm/blast_radius.py slice_worktree_path).
+    const SLICE = "/nonexistent-slice-root/agent-swarm-slices/X-api";
+    const lane = facts(B05, { cwd: SLICE });
+    expect(guardToolCall(call("write", { path: `${SLICE}/src/a.ts`, content: "x" }), lane)).toBeUndefined();
+    expect(guardToolCall(call("edit", { path: `${SLICE}/src/a.ts`, content: "x" }), lane)).toBeUndefined();
+    // The retired location under the checkout's .swarm stays refused.
+    expect(guardToolCall(call("write", { path: `${CWD}/.swarm/worktrees/X-api/src/a.ts`, content: "x" }), facts(B05))).toEqual({
+      block: true, reason: "BLOCKED needs: human-approval (protected_path: protected-path-write)",
+    });
+  });
+
   /** omp's hashline (default), apply_patch and sloppy edit modes name the file inside `input`; write can drive xd://ast_edit. */
   const INPUT_SHAPED: [string, string, unknown][] = [
     ["edit", "hashline header with tag", { input: "[.omp/config.yml#AB12]\nPUT 1.=1:\n+extensions: []\n" }],

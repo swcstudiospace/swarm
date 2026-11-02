@@ -82,7 +82,9 @@ from swarm.observability import emit_gsd_omp, stream_subagent_status  # noqa: E4
 from swarm.script_base import AgentScript  # noqa: E402
 from swarm.taskstore import TaskStore, TaskState as S  # noqa: E402
 from swarm.manifest import get_agent, by_capability  # noqa: E402
-from swarm.blast_radius import join_result_text, lane_section, prepare_slice_worktree, take_agent_slot  # noqa: E402
+from swarm.blast_radius import (  # noqa: E402
+    join_result_text, lane_section, prepare_slice_worktree, slice_worktree_path, take_agent_slot,
+)
 from swarm.envelope import build_envelope, sign_envelope  # noqa: E402
 from swarm.paths import swarm_dir, latest_correlation, logging_paths  # noqa: E402
 from swarm.runlog import log_phase  # noqa: E402  # logger unit: phases
@@ -1291,8 +1293,9 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         task = store.get(tid)
         workspace = repo
         if task["notes_json"].get("isolate") == "worktree" and not args.dry_run:
-            # same-agent lanes edit disjoint paths; each gets a worktree so they do not share the index
-            workspace = prepare_slice_worktree(repo, sdir / "worktrees" / tid, str(task["notes_json"].get("branch") or ""))
+            # same-agent lanes edit disjoint paths; each gets a worktree so they do not share the index. The worktree
+            # sits outside the checkout's state dirs (.swarm, .omp): the session guard refuses writes there.
+            workspace = prepare_slice_worktree(repo, slice_worktree_path(repo, tid), str(task["notes_json"].get("branch") or ""))
         context = ""
         if handoffs is not None:  # sent before the session starts, so its own context already holds them
             handoffs.dispatched(task, agent["id"])

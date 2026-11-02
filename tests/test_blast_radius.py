@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import ROOT, run_script
 
-from swarm.blast_radius import merge_branches, normalize_slices, parallel_rows, prepare_slice_worktree
+from swarm.blast_radius import SLICE_ROOT_ENV, merge_branches, normalize_slices, parallel_rows, prepare_slice_worktree
 from swarm.errors import SwarmError
 from swarm.taskstore import TaskStore
 
@@ -57,7 +57,7 @@ Ship the API and the CLI as two lanes.
 
 
 def test_parallel_plan_repeats_one_agent_and_reviews_once_after_join(tmp_path):
-    env = {"SWARM_DIR": str(tmp_path / ".swarm")}
+    env = {"SWARM_DIR": str(tmp_path / ".swarm"), SLICE_ROOT_ENV: str(tmp_path / "slices")}
     first = run_script("orch_plan.py", "--brief-text", BRIEF, "--pattern", "feature", "--prefix", "X",
                        "--risk-class", "medium", "--json", env=env)
     assert first.returncode == 0, first.stderr + first.stdout
@@ -94,7 +94,7 @@ def test_parallel_plan_repeats_one_agent_and_reviews_once_after_join(tmp_path):
     assert "swarm/X/api" in text["X-api"] and "swarm/" in text["X-api"]
     assert "Greptile review" in text["X-rev"]
     assert "swarm/X/cli" in text["X-join"]
-    assert not (tmp_path / ".swarm" / "worktrees").exists()
+    assert not (tmp_path / "slices").exists() and not (tmp_path / ".swarm" / "worktrees").exists()
 
 
 def test_high_risk_adds_security_and_release_once():
