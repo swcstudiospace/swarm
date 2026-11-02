@@ -83,7 +83,7 @@ from swarm.script_base import AgentScript  # noqa: E402
 from swarm.taskstore import TaskStore, TaskState as S  # noqa: E402
 from swarm.manifest import get_agent, by_capability  # noqa: E402
 from swarm.blast_radius import (  # noqa: E402
-    join_result_text, lane_section, prepare_slice_worktree, slice_worktree_path, take_agent_slot,
+    join_result_text, lane_radius, lane_section, prepare_slice_worktree, slice_worktree_path, take_agent_slot,
 )
 from swarm.envelope import build_envelope, sign_envelope  # noqa: E402
 from swarm.paths import swarm_dir, latest_correlation, logging_paths  # noqa: E402
@@ -1313,7 +1313,7 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             text = canned_result(task, agent)
         elif task["notes_json"].get("role") == "join":
             # the runner merges the lane branches; a model is not required for the join itself
-            text, meta = join_result_text(repo, task), {"returncode": 0, "joined": True}
+            text, meta = join_result_text(repo, task, lane_radius(store, task)), {"returncode": 0, "joined": True}
             if handle is not None:
                 handle.started("join")
         else:

@@ -176,7 +176,7 @@ def test_lanes_get_worktrees_and_the_join_merges_them(tmp_path):
     assert api != cli
     _commit(api, "api.txt", "api\n")
     _commit(cli, "cli.txt", "cli\n")
-    merge_branches(repo, ["swarm/X/api", "swarm/X/cli"])
+    merge_branches(repo, ["swarm/X/api", "swarm/X/cli"], {"swarm/X/api": ["api.txt"], "swarm/X/cli": ["cli.txt"]})
     assert (repo / "api.txt").read_text(encoding="utf-8") == "api\n"
     assert (repo / "cli.txt").read_text(encoding="utf-8") == "cli\n"
 
@@ -185,9 +185,10 @@ def test_lanes_get_worktrees_and_the_join_merges_them(tmp_path):
     right = prepare_slice_worktree(clash, tmp_path / "clash-b", "swarm/X/b")
     _commit(left, "same.txt", "left\n")
     _commit(right, "same.txt", "right\n")
-    merge_branches(clash, ["swarm/X/a"])
+    radius = {"swarm/X/a": ["same.txt"], "swarm/X/b": ["same.txt"]}
+    merge_branches(clash, ["swarm/X/a"], radius)
     try:
-        merge_branches(clash, ["swarm/X/b"])
+        merge_branches(clash, ["swarm/X/b"], radius)
     except SwarmError as exc:
         assert "cannot merge" in str(exc)
     else:
@@ -204,8 +205,13 @@ def test_runner_join_merges_without_a_model(tmp_path, monkeypatch):
     _commit(api, "api.txt", "api\n")
     _commit(cli, "cli.txt", "cli\n")
     store = TaskStore(tmp_path / "tasks.db")
+    store.create(task_id="X-api", correlation_id="corr", capability="code.backend", title="api", agent_id="A05",
+                 notes={"role": "slice", "branch": "swarm/X/api", "blast_radius": ["api.txt"], "isolate": "worktree"})
+    store.create(task_id="X-cli", correlation_id="corr", capability="code.backend", title="cli", agent_id="A05",
+                 notes={"role": "slice", "branch": "swarm/X/cli", "blast_radius": ["cli.txt"], "isolate": "worktree"})
     store.create(task_id="X-join", correlation_id="corr", capability="ci.pipeline", title="join", agent_id="A11",
-                 notes={"role": "join", "merge_branches": ["swarm/X/api", "swarm/X/cli"], "gates": []})
+                 notes={"role": "join", "merge_branches": ["swarm/X/api", "swarm/X/cli"], "gates": []},
+                 depends_on=["X-api", "X-cli"])
     store.transition("X-join", "VALIDATED")
     store.transition("X-join", "PLANNED")
     runner = _runner()
