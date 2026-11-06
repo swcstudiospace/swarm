@@ -169,7 +169,7 @@ def which(binary: str) -> bool:
 def iter_files(root: Path, *, exts: tuple[str, ...] = (), skip_dirs=(".git", "node_modules", ".venv", "venv",
                                                                      "dist", "build", "__pycache__", ".swarm")):
     for p in root.rglob("*"):
-        if any(part in skip_dirs for part in p.parts):
+        if any(part in skip_dirs for part in p.relative_to(root).parts):
             continue
         if p.is_file() and (not exts or p.suffix in exts):
             yield p

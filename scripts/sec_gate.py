@@ -12,6 +12,7 @@ Writes a signed `gate.verdict` (gate=security) to .swarm/verdicts/<task_id>.secu
 """
 from __future__ import annotations
 from collections import Counter
+import codecs
 import hashlib
 import json
 import math
@@ -56,12 +57,38 @@ AUDITS = [  # (name, manifest globs, binary, command)
     ("govulncheck", ("go.mod",), "govulncheck", ["govulncheck", "-json", "./..."])]
 
 
+MAX_SCAN_BYTES = 2_000_000  # an in-scope text file strictly larger than this is not read; it is scan-incomplete
+PREFIX_BYTES = 8192  # bytes read from a file's head to decide it binary before the size check
+
+
 def _entropy(s: str) -> float:
     return -sum((c / len(s)) * math.log2(c / len(s)) for c in Counter(s).values())
 
 
 def fid(*parts: str) -> str:
     return "SEC-" + hashlib.sha1("|".join(parts).encode()).hexdigest()[:8]
+
+
+def _binary_prefix(path: Path) -> bool:
+    """True when the first PREFIX_BYTES of a file are not UTF-8 with an error that is not an incomplete sequence at the
+    prefix end, which the prefix may have cut. A prefix that cannot be read proves nothing, so the file is not binary."""
+    try:
+        with path.open("rb") as fh:
+            prefix = fh.read(PREFIX_BYTES)
+    except OSError:
+        return False
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(prefix, final=False)
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
+def _incomplete(rel: str, summary: str, evidence: str) -> dict:
+    """One major scan-incomplete finding for an in-scope file the scan could not analyse (fail closed)."""
+    return make_finding(fid("secrets", "scan-incomplete", rel), "major", "secrets",
+                        f"scan-incomplete: scan incomplete, status is fail until every in-scope input is analysed: {rel} {summary}",
+                        evidence=evidence, location=rel)
 
 
 def scan_files(root: Path, self_path: Path) -> tuple[list[dict], dict]:
@@ -73,13 +100,20 @@ def scan_files(root: Path, self_path: Path) -> tuple[list[dict], dict]:
                                      location=loc, ac_ref=cwe, owner_suggestion="A05"))
 
     for p in iter_files(root):
-        if p.resolve() == self_path or p.stat().st_size > 2_000_000:
+        if p.resolve() == self_path or _binary_prefix(p):
+            continue
+        rel, ext = p.relative_to(root).as_posix(), p.suffix
+        size = p.stat().st_size
+        if size > MAX_SCAN_BYTES:
+            findings.append(_incomplete(rel, f"is {size} bytes, over the {MAX_SCAN_BYTES}-byte scan cap",
+                                        f"{size} bytes exceeds the {MAX_SCAN_BYTES}-byte scan cap; not analysed"))
             continue
         try:
             text = p.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
+        except (UnicodeDecodeError, OSError) as err:
+            findings.append(_incomplete(rel, f"could not be read as UTF-8 text ({type(err).__name__})",
+                                        f"{type(err).__name__}; not analysed"))
             continue
-        rel, ext = p.relative_to(root).as_posix(), p.suffix
         for no, line in enumerate(text.splitlines(), 1):
             loc = f"{rel}:{no}"
             for name, rx in SECRET_RULES:
