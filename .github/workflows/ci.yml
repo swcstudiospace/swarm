@@ -17,9 +17,7 @@ jobs:
     # The full suite takes about 65-70 minutes (64 min on GitHub-hosted, 69 min on the old pool). Bound it well
     # above that, so a stuck test fails the job instead of holding a runner for GitHub's 6-hour default.
     timeout-minutes: 120
-    # Tooling and the omp suite import swarm; wheel.yml builds and gates the native extension.
-    env:
-      SWARM_PURE_PYTHON: "1"
+    # The swarm._native step below builds the native extension in-tree, so the native-only modules import and run.
     steps:
       - uses: actions/checkout@v4
       - name: host facts
@@ -42,12 +40,29 @@ jobs:
       # The tests call cargo (cargo metadata --offline). The pool had a populated registry; a hosted runner starts empty.
       - name: cargo registry (locked)
         run: cargo fetch --locked
+      # gsd-proto's build script runs prost-build, which needs protoc; the swarm._native build below depends on it.
+      - name: protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+          protoc --version
+      # The rust job's parity recipe: built in-tree, and only when `import swarm._native` does not already work.
+      - name: swarm._native
+        run: |
+          if ! python3 -c 'import swarm._native' >/dev/null 2>&1; then
+            "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet "maturin==1.15.0"
+            VIRTUAL_ENV="$RUNNER_TEMP/venv" "$RUNNER_TEMP/venv/bin/maturin" develop --locked
+          fi
+      # The binary-dependent tests (the engine selector, orch_status, the write faults and the scheduler rig) run the real
+      # gsd_engine. The rust job builds one too, but a debug binary is about 450 MB and does not travel between jobs.
+      - name: gsd_engine (debug, for the binary-dependent tests)
+        run: cargo build -p gsd-adapter --bin gsd_engine --locked
       - name: ruff
         run: ruff check .
       - name: pytest
-        # Native-only scheduler modules import swarm._native, which this pure-Python job does not build.
-        # Collection errors are reported, not hidden: the job stays red until those modules run in a native job.
-        run: python3 -m pytest --continue-on-collection-errors
+        env:
+          GSD_ENGINE_BIN: ${{ github.workspace }}/target/debug/gsd_engine
+        run: python3 -m pytest
       - name: build_agents check
         run: python3 scripts/build_agents.py --check
       - name: pin hash
