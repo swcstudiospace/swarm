@@ -208,6 +208,21 @@ def rust_timeout_s() -> int:
     return RUST_CALL_TIMEOUT_S
 
 
+def _parent_answers_beside_key_file(env: dict[str, str]) -> bool:
+    """True when the child is isolated and the parent sees the user's conventional key file: Python then answers, because the
+    isolated binary cannot see that file. Raw keys, SWARM_ED25519_KEY_FILE and agent sessions are excluded as envelope excludes them."""
+    from swarm.envelope import _conventional_reference
+
+    if not isolates_home(env):
+        return False
+    if any(os.environ.get(name) for name in ("SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE")):
+        return False
+    if os.environ.get("SWARM_AGENT_SESSION") == "1":
+        return False
+    conventional = _conventional_reference()
+    return conventional is not None and os.path.lexists(conventional)
+
+
 def run_read(selector: Selector, route: Route, argv: list[str], binary: str, *, explicit: bool) -> int | None:
     """Answers the call on the Rust engine at `binary`. None hands the call to the Python body.
 
@@ -215,7 +230,8 @@ def run_read(selector: Selector, route: Route, argv: list[str], binary: str, *, 
     an argument the binary cannot take (the request is not UTF-8 encodable); an exit-2 reply without a typed
     error.code; a reply that is not a JSON object; an exit code other than 0, 1 or 2; a binary that cannot be
     started when the call did not ask for `rust` explicitly (`explicit` False); and a run-log record that cannot be
-    written (AgentScript.record_external_reply raised, so the Python body answers and applies its own failure rules).
+    written (AgentScript.record_external_reply raised, so the Python body answers and applies its own failure rules); and a
+    conventional key file beside an isolated child, explicit or not (`_parent_answers_beside_key_file`).
     A Rust answer is recorded in the run log before it is printed, as the Python path's own `main` does (D1).
     Refused with exit 2 and never a fallback: an identity refusal (`identity_refused`, E-POLICY) and a binary that cannot be started,
     both when `explicit`; and a binary that did not answer within the call deadline (E-TIMEOUT), explicit or not.
@@ -231,6 +247,8 @@ def run_read(selector: Selector, route: Route, argv: list[str], binary: str, *, 
     if refusal is not None:
         # not started: Python answers, or E-POLICY when explicit
         return identity_refused(selector, refusal, explicit=explicit)
+    if _parent_answers_beside_key_file(env):
+        return None  # fallback: Python reads the conventional key file, which the isolated binary cannot see
     try:
         with child_home(env) as child_env:
             done = subprocess.run([binary], input=payload, stdout=subprocess.PIPE, check=False, timeout=rust_timeout_s(),
@@ -290,6 +308,8 @@ def run_write(selector: Selector, route: Route, argv: list[str], binary: str, *,
       binary's own); a hook that finds the effects lost says so itself and nothing is run again. The answer is recorded (D1)
       and printed.
     * exit 2 with `error.details.write_state == "not_started"`: nothing was written; the Python body answers.
+    * no start, because a conventional key file is beside an isolated child (`_parent_answers_beside_key_file`): nothing was written,
+      and the Python body answers.
     * exit 2 with write_state `final`, or absent on any code but E-INTERNAL (E-CONTRACT, E-POLICY, E-INPUT of an unknown task or
       of an invalid id, Python's `max_attempts exceeded` E-TIMEOUT that names its task, ...): the binary's own refusal, with
       Python's text; recorded and printed as it is.
@@ -332,6 +352,8 @@ def _answer_write(selector: Selector, route: Route, argv: list[str], binary: str
     if refusal is not None:
         # not started and nothing written: Python answers, or E-POLICY when explicit
         return identity_refused(selector, refusal, explicit=explicit)
+    if _parent_answers_beside_key_file(env):
+        return None  # fallback: nothing was started; Python reads the conventional key file, which the isolated binary cannot see
     try:
         # A child that holds keys is started with core dumps off (a preexec_fn that fails is a start that did not happen).
         with child_home(env) as child_env:
