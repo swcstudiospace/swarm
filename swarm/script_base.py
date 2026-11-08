@@ -80,6 +80,8 @@ class Ctx:
     correlation_id: str | None
     dry_run: bool
     root: Path = field(default_factory=lambda: Path.cwd())
+    # Set only by gate_source.bind_source after canonical owner/worktree/head validation.
+    gate_source: dict[str, str] | None = None
 
     def emit(self, event_type: str, payload: dict[str, Any], *, task_id: str | None = None) -> dict[str, Any]:
         # a dry run (this record and the script's exit record, which AgentScript.main emits through here) stays local

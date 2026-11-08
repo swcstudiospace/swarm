@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, sh, which, iter_files  # noqa: E402
 from swarm.gates import make_finding  # noqa: E402
 from swarm.verdicts import agent_finding, check_per_target_keys, issue_gate, load_per_target  # noqa: E402
+from swarm.gate_source import add_source_args, bind_source  # noqa: E402
 
 CODE_EXTS = {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h"}
 TEST_RE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(_test|\.test|\.spec|_spec)\.[a-z]+$|(^|/)test_[^/]+\.py$")
@@ -149,6 +150,7 @@ def load_extra(path: str | None, offset: int) -> list[dict]:
 
 
 def run(args, ctx) -> dict:
+    bind_source(args, ctx)
     if ctx.dry_run:
         stats = {"files": 1, "added": 12, "deleted": 3, "per_file": [{"file": "src/example.py", "added": 12, "deleted": 3}]}
         env, recorded = issue_gate(ctx, gate="review", agent_id="A09@dry", findings=[], expires_s=172800,
@@ -187,6 +189,7 @@ def run(args, ctx) -> dict:
 
 
 def add_args(p):
+    add_source_args(p)
     p.add_argument("--diff-base", help="git ref to diff against (default: HEAD~1, then origin/main, else whole tree)")
     p.add_argument("--findings-file", help="JSON list of additional (LLM semantic) findings to merge into every target's verdict")
     p.add_argument("--per-target-findings",
@@ -210,7 +213,9 @@ def _binary_env(route: str) -> dict[str, str]:
 
 
 def _claims_rev(argv: list[str]) -> bool:
-    return "--json" in argv and "--dry-run" not in argv and "--help" not in argv and "-h" not in argv
+    # Source binding is a Python gate contract; native routes do not yet validate these flags.
+    return ("--json" in argv and "--dry-run" not in argv and "--help" not in argv and "-h" not in argv
+            and not any(arg.split("=", 1)[0] in ("--source-root", "--expected-head") for arg in argv))
 
 
 def _rev_commit(call, before, effects_path, reply, stdout):

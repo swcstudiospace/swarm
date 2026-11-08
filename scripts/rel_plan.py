@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, check_task_id  # noqa: E402
 from swarm.gates import make_finding  # noqa: E402
 from swarm.verdicts import issue_gate, resolve_targets  # noqa: E402
+from swarm.gate_source import add_source_args, bind_source  # noqa: E402
 from swarm.taskstore import TaskStore, GATES_BY_RISK  # noqa: E402
 from swarm.paths import swarm_dir  # noqa: E402
 from swarm.errors import SwarmError, ErrorCode  # noqa: E402
@@ -74,6 +75,7 @@ def _gate_state(gate: str, per_task: dict) -> str:
 
 
 def run(args, ctx) -> dict:
+    bind_source(args, ctx)
     swarm_dir(ctx.root, create=True)
     if args.freeze and not ctx.dry_run:
         rec = {"reason": args.freeze, "frozen_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -169,6 +171,7 @@ def run(args, ctx) -> dict:
 
 
 def add_args(p):
+    add_source_args(p)
     p.add_argument("--task-ids", help="comma-separated additional task ids to gate together")
     p.add_argument("--release-id", help="release identifier (default REL-<task_id>)")
     p.add_argument("--freeze", metavar="REASON", help="write .swarm/release.freeze with this reason before evaluating")
@@ -191,7 +194,9 @@ def _binary_env(route: str) -> dict[str, str]:
 
 
 def _claims_rel(argv: list[str]) -> bool:
-    return "--json" in argv and "--dry-run" not in argv and "--help" not in argv and "-h" not in argv
+    # Source binding is a Python gate contract; native routes do not yet validate these flags.
+    return ("--json" in argv and "--dry-run" not in argv and "--help" not in argv and "-h" not in argv
+            and not any(arg.split("=", 1)[0] in ("--source-root", "--expected-head") for arg in argv))
 
 
 def _rel_commit(call, before, effects_path, reply, stdout):

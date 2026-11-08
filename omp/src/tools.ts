@@ -85,7 +85,7 @@ export type PlanParams = {
   /** Disjoint blast radii. Present on a parallel plan; also selects parallel when the pattern is feature. */
   slices?: Array<{ id: string; paths: string[]; agent?: string; capability?: string; title?: string; acceptance?: string[] }>;
 };
-export type IngestParams = { task_id: string; result: Record<string, unknown> };
+export type IngestParams = { task_id: string; result?: Record<string, unknown>; result_json?: string };
 export type AssignmentParams = { task_id: string; correlation_id: string };
 export type Finding = { severity: (typeof SEVERITIES)[number]; summary: string } & Partial<
   Record<"id" | "kind" | "evidence", string> & Record<"ac_ref" | "owner_suggestion" | "location", string | null>
@@ -95,12 +95,18 @@ export type GateParams = {
   task_id: string;
   correlation_id: string;
   per_target_findings?: Record<string, Finding[]>;
+  /** Explicit source worktree of the same repository; the Task Store remains rooted at ctx.cwd. */
+  source_root?: string;
+  /** Full reviewed commit, required with source_root; Python checks it before scanning and signing. */
+  expected_head?: string;
+  /** Lossless transport for hosts that erase dynamic object keys from their tool schemas. */
+  per_target_findings_json?: string;
   /** Quality only: per-invocation runner seconds, integer 1..7200; does not extend the task/session budget. */
   timeout_s?: number;
   dry_run?: boolean;
 };
 export type CatalogParams = { kind?: (typeof CATALOG_KINDS)[number]; query?: string };
-export type ToolCallParams = { name: string; input: Record<string, unknown> };
+export type ToolCallParams = { name: string; input?: Record<string, unknown>; input_json?: string };
 export type TransitionParams = { task_id: string; state: (typeof STATES)[number]; reason: string; dry_run?: boolean };
 
 interface ToolSpec<P> {
@@ -162,6 +168,31 @@ function toolResult(res: BridgeResult, extra: string[] = []): ToolResult<Details
 }
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** JSON text survives hosts that project schema-less objects/maps to {}. Never prefer one of two payloads. */
+function objectPayload(
+  params: Record<string, unknown>, field: string, optional = false,
+): Record<string, unknown> | undefined {
+  const textField = `${field}_json`;
+  const hasObject = Object.hasOwn(params, field);
+  const hasText = Object.hasOwn(params, textField);
+  if (hasObject && hasText) throw new SwarmToolError("E-INPUT", `supply only one of ${field} and ${textField}`);
+  if (!hasObject && !hasText) {
+    if (optional) return undefined;
+    throw new SwarmToolError("E-INPUT", `supply ${textField} (JSON object text) or ${field}`);
+  }
+  let value = params[field];
+  if (hasText) {
+    if (typeof params[textField] !== "string") throw new SwarmToolError("E-INPUT", `${textField} must be JSON object text`);
+    try {
+      value = JSON.parse(params[textField] as string);
+    } catch {
+      throw new SwarmToolError("E-INPUT", `${textField} is not valid JSON`);
+    }
+  }
+  if (!isObject(value)) throw new SwarmToolError("E-INPUT", `${hasText ? textField : field} must contain an object`);
+  return value;
 }
 
 const ASSIGNMENT_HEADING = "# task.assign (signed envelope)\n```json\n";
@@ -327,20 +358,23 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
       "Ingest an agent's task.result v1 object for a leased task (A01): the same result path the headless runner " +
       "uses, so the task moves to the result's state (e.g. IN_REVIEW) and the DAG is reconciled. The result is " +
       "validated by python against the task.result v1 contract: required task_id and state " +
-      "(IN_PROGRESS | IN_REVIEW | FAILED | BLOCKED), optional outputs, metrics, summary_md, needs, error, verdicts, gate.",
+      "(IN_PROGRESS | IN_REVIEW | FAILED | BLOCKED), optional outputs, metrics, summary_md, needs, error, verdicts, gate. " +
+      "Use result_json for lossless nested data on schema-projecting hosts; supply exactly one result encoding.",
     parameters: {
       type: "object",
       properties: {
         task_id: { ...ID, description: "Task the result belongs to" },
-        result: { type: "object", description: "A task.result v1 object (validated by python, not here)" },
+        result: { type: "object", additionalProperties: true, description: "A task.result v1 object; use result_json on hosts that erase dynamic object keys" },
+        result_json: { type: "string", minLength: 2, description: "Lossless JSON text of the entire task.result v1 object, including nested outputs, metrics and findings. Supply this OR result, never both; Python validates the parsed object." },
       },
-      required: ["task_id", "result"],
+      required: ["task_id"],
       additionalProperties: false,
     },
     mutating: true,
     async run(toolCallId, params, signal, ctx) {
       // D-05: --ingest takes a path, so the bridge writes the object under SWARM_DIR/results (never a model path)
-      const file = writeInputFile(ctx.cwd, "ingest", toolCallId, params.result);
+      const result = objectPayload(params, "result");
+      const file = writeInputFile(ctx.cwd, "ingest", toolCallId, result);
       const args = [rootArg(ctx), `--task-id=${params.task_id}`, `--ingest=${file}`];
       return toolResult(await bridge({ script: "orch_status", args, cwd: ctx.cwd, signal }));
     },
@@ -394,12 +428,24 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
         gate: { type: "string", enum: Object.keys(GATE_SCRIPTS), description: "Which gate you run" },
         task_id: { ...ID, description: "Your leased gate task id (its notes name the targets)" },
         correlation_id: { ...ID, description: "The gate task's correlation id" },
+        source_root: {
+          type: "string", minLength: 1,
+          description: "Absolute clean git worktree of the same repository as the session cwd. The existing trusted Task Store (SWARM_DIR or cwd repo .swarm) stays authoritative; requires expected_head.",
+        },
+        expected_head: {
+          type: "string", pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+          description: "Full reviewed source commit; required with source_root. Refuses a different HEAD or dirty source before scanning and before signing.",
+        },
         per_target_findings: {
           type: "object",
           additionalProperties: { type: "array", items: FINDING },
           description:
             "review, quality and security gates: {target task id: [finding]}. To fail a target include at least " +
             "one finding of severity major, critical or blocker; an empty list adds nothing to it.",
+        },
+        per_target_findings_json: {
+          type: "string", minLength: 2,
+          description: "Lossless JSON text of {target task id: [finding objects]}. Use this OR per_target_findings, never both. Preserves dynamic target keys on schema-projecting hosts; canonical Python finding validation is unchanged.",
         },
         timeout_s: {
           type: "integer", minimum: 1, maximum: 7200,
@@ -432,14 +478,22 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
           throw new SwarmToolError("E-INPUT", "timeout_s must be an integer from 1 to 7200 seconds");
         }
       }
-      if (params.per_target_findings !== undefined && params.gate === "release") {
+      const findings = objectPayload(params, "per_target_findings", true);
+      if (findings !== undefined && params.gate === "release") {
         throw new SwarmToolError("E-INPUT", "per_target_findings is not accepted by the release gate");
       }
       // argv from whitelisted fields only: extra model keys (e.g. a forged verdict) never reach python (T-03-06)
       const args = [rootArg(ctx), `--task-id=${params.task_id}`, `--correlation-id=${params.correlation_id}`];
+      if (params.source_root !== undefined || params.expected_head !== undefined) {
+        if (typeof params.source_root !== "string" || !params.source_root ||
+            typeof params.expected_head !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(params.expected_head)) {
+          throw new SwarmToolError("E-INPUT", "source_root and a full expected_head must be supplied together");
+        }
+        args.push(`--source-root=${params.source_root}`, `--expected-head=${params.expected_head}`);
+      }
       if (params.timeout_s !== undefined) args.push(`--timeout=${params.timeout_s}`);
-      if (params.per_target_findings !== undefined) {
-        args.push(`--per-target-findings=${writeInputFile(ctx.cwd, "findings", toolCallId, params.per_target_findings)}`);
+      if (findings !== undefined) {
+        args.push(`--per-target-findings=${writeInputFile(ctx.cwd, "findings", toolCallId, findings)}`);
       }
       if (params.dry_run) args.push("--dry-run");
       const timeoutMs = params.gate === "quality"
@@ -497,24 +551,25 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
       "Call one registry tool you are permitted to use (see swarm_catalog) with a JSON input object. Returns the " +
       "registry result object unchanged: state SUCCESS, INVALID_INPUT, UNAUTHORIZED, DEPENDENCY_UNAVAILABLE, TIMEOUT " +
       "or PARTIAL_SUCCESS plus the tool's fields; read `state` before using any field. READ tools work in plan " +
-      "mode; a WRITE tool is refused there. The caller is your own agent identity and cannot be changed.",
+      "mode; a WRITE tool is refused there. The caller is your own agent identity and cannot be changed. " +
+      "Use input_json for lossless nested data on schema-projecting hosts; supply exactly one input encoding.",
     parameters: {
       type: "object",
       properties: {
         name: { type: "string", pattern: TOOL_NAME_PATTERN, description: "Registered tool name, for example be_route_norm" },
-        input: { type: "object", description: "The tool's input object; python validates it against the tool's input schema" },
+        input: { type: "object", additionalProperties: true, description: "The tool's input object; use input_json on hosts that erase dynamic object keys" },
+        input_json: { type: "string", minLength: 2, description: "Lossless JSON text of the tool input object, including arbitrary nested fields. Supply this OR input, never both; Python validates against the registered schema." },
       },
-      required: ["name", "input"],
+      required: ["name"],
       additionalProperties: false,
     },
     mutating: false,
     async run(_toolCallId, params, signal, ctx) {
       const caller = sessionCaller("swarm_tool_call", ctx);
-      if (!isObject(params) || typeof params.name !== "string" || !new RegExp(TOOL_NAME_PATTERN).test(params.name) ||
-          !isObject(params.input)) {
+      if (!isObject(params) || typeof params.name !== "string" || !new RegExp(TOOL_NAME_PATTERN).test(params.name)) {
         throw new SwarmToolError("E-INPUT", "swarm_tool_call requires a tool name and an input object");
       }
-      const input = JSON.stringify(params.input);
+      const input = JSON.stringify(objectPayload(params, "input"));
       if (Buffer.byteLength(input, "utf8") > MAX_TOOL_INPUT_BYTES) {
         throw new SwarmToolError("E-INPUT", `swarm_tool_call input exceeds ${MAX_TOOL_INPUT_BYTES} bytes`);
       }

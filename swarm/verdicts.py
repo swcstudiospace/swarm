@@ -247,6 +247,10 @@ def issue_gate(ctx: Ctx, *, gate: str, agent_id: str, findings: list[dict[str, A
     import json
     from .paths import swarm_dir
     from .taskstore import TaskStore
+    from .gate_source import source_evidence
+    source = source_evidence(ctx)
+    if source is not None:
+        extra = {**(extra or {}), "source_binding": source}
     store = TaskStore(root=ctx.root) if ctx.task_id else None
     targets = (resolve_targets(store, ctx.task_id, gate=gate, correlation_id=ctx.correlation_id)
                if store else None)  # E-POLICY before any write

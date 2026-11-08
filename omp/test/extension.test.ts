@@ -276,8 +276,8 @@ test("swarm_catalog and swarm_tool_call: registered, one bridge call, caller fro
   const catalog = pi.tool("swarm_catalog");
   const call = pi.tool("swarm_tool_call");
   expect(Object.keys(catalog.parameters.properties ?? {}).sort()).toEqual(["kind", "query"]);
-  expect(Object.keys(call.parameters.properties ?? {}).sort()).toEqual(["input", "name"]);
-  expect(call.parameters.required).toEqual(["name", "input"]);
+  expect(Object.keys(call.parameters.properties ?? {}).sort()).toEqual(["input", "input_json", "name"]);
+  expect(call.parameters.required).toEqual(["name"]);
   for (const tool of [catalog, call]) expect(tool.parameters.additionalProperties).toBe(false);
 
   const ctx = agentCtx(repo, "a05-backend");

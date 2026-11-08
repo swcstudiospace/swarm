@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, sh, which, iter_files  # noqa: E402
 from swarm.gates import make_finding  # noqa: E402
 from swarm.verdicts import check_per_target_keys, gate_verdict, issue_gate, load_per_target  # noqa: E402
+from swarm.gate_source import add_source_args, bind_source  # noqa: E402
 from swarm.errors import SwarmError, ErrorCode  # noqa: E402
 
 CODE_EXTS = {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".vue", ".svelte"}
@@ -205,6 +206,7 @@ def apply_allow_list(findings: list[dict], path: str | None) -> tuple[list[dict]
 
 
 def run(args, ctx) -> dict:
+    bind_source(args, ctx)
     if ctx.dry_run:
         runs = {"secrets": "pass", "sast": "pass", "iac": "skipped:no-iac", "pip-audit": "skipped:dry-run"}
         env, recorded = issue_gate(ctx, gate="security", agent_id="A10@dry", findings=[], runs=runs, simulate=True,
@@ -240,6 +242,7 @@ def run(args, ctx) -> dict:
 
 
 def add_args(p):
+    add_source_args(p)
     p.add_argument("--allow-list", help="JSON file: [{id, justification, expires?}] of finding ids to suppress")
     p.add_argument("--strict", action="store_true", help="fail-closed: missing dependency-audit tools become major findings")
     p.add_argument("--timeout", type=int, default=600, help="per-audit-tool timeout in seconds")
@@ -263,7 +266,9 @@ def _binary_env(route: str) -> dict[str, str]:
 
 
 def _claims_sec(argv: list[str]) -> bool:
-    return "--json" in argv and "--dry-run" not in argv and "--help" not in argv and "-h" not in argv
+    # Source binding is a Python gate contract; native routes do not yet validate these flags.
+    return ("--json" in argv and "--dry-run" not in argv and "--help" not in argv and "-h" not in argv
+            and not any(arg.split("=", 1)[0] in ("--source-root", "--expected-head") for arg in argv))
 
 
 def _sec_commit(call, before, effects_path, reply, stdout):

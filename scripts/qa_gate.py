@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, sh, which  # noqa: E402
 from swarm.gates import make_finding  # noqa: E402
 from swarm.verdicts import check_per_target_keys, gate_risk_class, gate_verdict, issue_gate, load_per_target  # noqa: E402
+from swarm.gate_source import add_source_args, bind_source  # noqa: E402
 from scripts._dotnet_quality import project_files, run_dotnet  # noqa: E402
 
 TIERS_BY_RISK = {"low": ["unit"], "medium": ["unit", "integration"],
@@ -199,6 +200,7 @@ def _count(pattern: str, text: str) -> int:
 
 
 def run(args, ctx) -> dict:
+    bind_source(args, ctx)
     # D-13: a gate task runs at the highest risk class of itself and its targets unless --risk-class overrides it
     risk = args.risk_class or gate_risk_class(ctx.task_id, ctx.root) or "medium"
     tiers = args.tier.split(",") if args.tier else TIERS_BY_RISK[risk]
@@ -300,6 +302,7 @@ def run(args, ctx) -> dict:
 
 
 def add_args(p):
+    add_source_args(p)
     p.add_argument("--risk-class", choices=["low", "medium", "high"],
                    help="tier selection; default: the highest risk class of the gate task and its targets, else medium")
     p.add_argument("--tier", help="comma list overriding risk-based tier selection (unit,integration,e2e,perf)")
@@ -333,7 +336,9 @@ def _binary_env(route: str) -> dict[str, str]:
 
 
 def _claims_qa(argv: list[str]) -> bool:
-    return "--json" in argv and "--dry-run" not in argv and "--help" not in argv and "-h" not in argv
+    # Source binding is a Python gate contract; native routes do not yet validate these flags.
+    return ("--json" in argv and "--dry-run" not in argv and "--help" not in argv and "-h" not in argv
+            and not any(arg.split("=", 1)[0] in ("--source-root", "--expected-head") for arg in argv))
 
 
 def _qa_commit(call, before, effects_path, reply, stdout):
