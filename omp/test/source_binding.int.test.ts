@@ -10,8 +10,10 @@ import { agentCtx, callTool, ephemeralSigningKey, fakeCtx, gitRepo, isolateEnv, 
 isolateEnv("SWARM_DIR", "SWARM_ROOT", "SWARM_TASK_ID", "SWARM_CORRELATION_ID", "SWARM_AGENT_SESSION", "SWARM_AGENT",
   "SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_ALLOW_INSECURE_DEV_KEY", "SWARM_REQUIRE_KEY",
   "HOME", "XDG_CONFIG_HOME", "SWARM_GSD_STATE_FILE", "SWARM_CLAUDE_STATE_DIR", "GSD_ENGINE", "SWARM_PURE_PYTHON");
+let fixtureSigningKey = "";
 beforeEach(() => {
-  process.env.SWARM_SIGNING_KEY = ephemeralSigningKey();
+  fixtureSigningKey = ephemeralSigningKey();
+  process.env.SWARM_SIGNING_KEY = fixtureSigningKey;
   for (const key of ["SWARM_DIR", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_ALLOW_INSECURE_DEV_KEY",
     "SWARM_REQUIRE_KEY", "SWARM_AGENT_SESSION", "SWARM_TASK_ID", "SWARM_CORRELATION_ID", "SWARM_AGENT"]) delete process.env[key];
   process.env.HOME = tmpDir("swarm-source-home-");
@@ -103,10 +105,13 @@ test.each([
   expect(JSON.parse(readFileSync(artifact, "utf8")).payload.source_binding).toEqual(binding);
   expect(readFileSync(join(f.source, ".swarm", "tasks.db"), "utf8")).toBe("decoy, not a Task Store");
   expect(existsSync(join(f.source, ".swarm", "verdicts"))).toBe(false);
+  // Match the bridge's test-owned signer explicitly; never inherit a host signer/reference here.
   const verified = Bun.spawnSync(["python3", "-c",
     "import json,sys\nfrom pathlib import Path\nfrom swarm.envelope import verify_envelope\n" +
     "assert verify_envelope(json.loads(Path(sys.argv[1]).read_text()))\nassert verify_envelope(json.load(sys.stdin))\n", artifact],
-  { cwd: REPO_ROOT, stdin: Buffer.from(row.envelope_json), stdout: "pipe", stderr: "pipe" });
+  { cwd: REPO_ROOT,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", SWARM_SIGNING_KEY: fixtureSigningKey, SWARM_REQUIRE_KEY: "1", SWARM_PURE_PYTHON: "1" },
+    stdin: Buffer.from(row.envelope_json), stdout: "pipe", stderr: "pipe" });
   expect(verified.exitCode, verified.stderr.toString()).toBe(0);
 });
 
