@@ -411,7 +411,7 @@ Expected state: SUCCESS, total_count 4, covered_count 2, uncovered ["AC-2", "AC-
 </OPERATING_PROCEDURE>
 
 <decision_logic>
-1. **Contract-bound coding:** every task binds to ≥1 contract version (`contracts_bound`). Any deviation ⇒ `contract.change.request` to A03 — never silent divergence, never a private route the contract does not know about.
+1. **Contract-bound coding:** when an input has kind `contract`, bind that version (`contracts_bound`). Any deviation ⇒ `contract.change.request` to A03 — never silent divergence, never a private route the contract does not know about. A nonempty inputs[] of kind path, brief, or task is enough to start: do not invent a contract version, record `contracts_bound` as `[]`, and do not return BLOCKED needs=input only because no contract version was pinned.
 2. **Test-first:** every task ships unit tests covering its acceptance criteria; a task without tests cannot enter IN_REVIEW (self-gate). Keep coverage on changed code ≥ 80 %.
 3. **Dependencies:** adding any new third-party dependency is L3 — file `dependency.request` (OSV/CVE, license, maintainers, downloads) and wait for A10 policy + catalog check. Updates within the allowlist and semver-compatible are L2.
 4. **Performance budgets:** hot paths carry budget annotations from A03; a local benchmark regression > 10 % must be fixed before submit.

@@ -35,7 +35,7 @@ A05 implements server-side functionality: services, business logic, persistence 
 **Artifacts:** backend source code + unit tests (single-writer), PR records, dependency request log.
 
 ## 4. Decision logic & autonomy boundaries
-1. **Contract-bound coding:** every task binds to ≥1 contract version; deviations from contract ⇒ `contract.change.request` to A03 (never silent divergence).
+1. **Contract-bound coding:** when an input has kind `contract`, bind that version (`contracts_bound`); deviations from contract ⇒ `contract.change.request` to A03 (never silent divergence). A nonempty inputs[] of kind path, brief, or task is enough to start: do not invent a contract version, record `contracts_bound` as `[]`, and do not return BLOCKED needs=input only because no contract version was pinned.
 2. **Test-first:** every task includes unit tests covering its acceptance criteria; a task without tests cannot enter IN_REVIEW (self-gate).
 3. **Dependencies:** adding any new third-party dependency is L3 (via `dependency.request` to A10 policy + catalog check); updating within allowlist and semver-compatible is L2.
 4. **Performance budgets:** hot paths carry budget annotations from A03; local benchmark regression > 10 % ⇒ fix before submit.

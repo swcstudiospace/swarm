@@ -82,7 +82,16 @@ export type PlanParams = {
   acceptance?: string[];
   dry_run?: boolean;
   /** Disjoint blast radii. Present on a parallel plan; also selects parallel when the pattern is feature. */
-  slices?: Array<{ id: string; paths: string[]; agent?: string; capability?: string; title?: string; acceptance?: string[] }>;
+  slices?: Array<{
+    id: string;
+    paths: string[];
+    agent?: string;
+    capability?: string;
+    title?: string;
+    acceptance?: string[];
+    /** Artifact refs for this lane. A string is a path. Omitted inputs are derived from paths. */
+    inputs?: Array<string | { kind: string; uri: string; version?: string; digest?: string }>;
+  }>;
 };
 export type IngestParams = { task_id: string; result: Record<string, unknown> };
 export type AssignmentParams = { task_id: string; correlation_id: string };
@@ -272,9 +281,11 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
     label: "Swarm plan",
     description:
       "Plan a swarm run from a brief (A01): creates the pattern's task DAG in the Task Store (PLANNED, gates " +
-      "derived from the risk class) under one correlation id. Re-running with the same brief, pattern, risk class, " +
-      "priority, acceptance and correlation_id reuses the existing plan (`reused: true`) instead of duplicating it. " +
-      "dry_run lists the tasks that would be created without writing.",
+      "derived from the risk class) under one correlation id. Every task is stored with a nonempty inputs array: " +
+      "a slice's inputs when sent, otherwise its paths, otherwise the upstream task ids, otherwise one brief ref. " +
+      "Re-running with the same brief, pattern, risk class, priority, acceptance and correlation_id reuses the " +
+      "existing plan (`reused: true`) instead of duplicating it. An older plan whose inputs are still empty is " +
+      "filled on that reuse. dry_run lists the tasks that would be created without writing.",
     parameters: {
       type: "object",
       properties: {
@@ -298,6 +309,28 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
               capability: { type: "string" },
               title: { type: "string" },
               acceptance: { type: "array", items: { type: "string", minLength: 1 } },
+              inputs: {
+                type: "array",
+                minItems: 1,
+                maxItems: 64,
+                description: "Artifact refs for this lane. A string is a repo-relative path. When omitted, the planner uses the slice paths.",
+                items: {
+                  anyOf: [
+                    { type: "string", minLength: 1, maxLength: 2048 },
+                    {
+                      type: "object",
+                      properties: {
+                        kind: { type: "string", minLength: 1, maxLength: 64 },
+                        uri: { type: "string", minLength: 1, maxLength: 2048 },
+                        version: { type: "string", minLength: 1, maxLength: 256 },
+                        digest: { type: "string", minLength: 1, maxLength: 256 },
+                      },
+                      required: ["kind", "uri"],
+                      additionalProperties: false,
+                    },
+                  ],
+                },
+              },
             },
             required: ["id", "paths"],
             additionalProperties: false,

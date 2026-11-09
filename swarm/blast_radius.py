@@ -12,6 +12,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from typing import NoReturn
 
 from .errors import ErrorCode, SwarmError
 from .manifest import by_capability, get_agent
@@ -61,8 +62,55 @@ _GATE_ROWS = {
 _MAX_SLICES = 32
 
 
-def _fail(message: str) -> None:
+def _fail(message: str) -> NoReturn:
     raise SwarmError(ErrorCode.E_INPUT, message)
+
+
+_MAX_INPUTS = 64
+_MAX_URI = 2048
+
+
+def artifact_inputs(raw: object, where: str) -> list[dict]:
+    """Normalize caller-supplied task inputs into artifact refs `{kind, uri, version?, digest?}`.
+
+    A string is a path ref. An object must name kind and uri. Empty and oversized lists are refused.
+    Contract versions are kept only when the caller sent them.
+    """
+    if not isinstance(raw, list) or len(raw) == 0:
+        _fail(f"{where}: inputs must be a non-empty array")
+    if len(raw) > _MAX_INPUTS:
+        _fail(f"{where}: inputs accepts at most {_MAX_INPUTS} artifacts")
+    out: list[dict] = []
+    for index, item in enumerate(raw):
+        if isinstance(item, str):
+            uri = item.strip()
+            if not uri or len(uri) > _MAX_URI:
+                _fail(f"{where}: inputs[{index}] must be a non-empty uri")
+            out.append({"kind": "path", "uri": uri})
+            continue
+        if not isinstance(item, dict):
+            _fail(f"{where}: inputs[{index}] must be a string or an object with kind and uri")
+        kind_raw = item.get("kind")
+        uri_raw = item.get("uri")
+        if not isinstance(kind_raw, str) or not isinstance(uri_raw, str):
+            _fail(f"{where}: inputs[{index}] needs kind and uri")
+        kind = kind_raw.strip()
+        uri = uri_raw.strip()
+        if not kind or not uri or len(kind) > 64 or len(uri) > _MAX_URI:
+            _fail(f"{where}: inputs[{index}] kind or uri is too long")
+        ref = {"kind": kind, "uri": uri}
+        for key in ("version", "digest"):
+            value = item.get(key)
+            if value is None or value == "":
+                continue
+            if not isinstance(value, str):
+                _fail(f"{where}: inputs[{index}].{key} must be a string")
+            text = value.strip()
+            if not text or len(text) > 256:
+                _fail(f"{where}: inputs[{index}].{key} must be a string")
+            ref[key] = text
+        out.append(ref)
+    return out
 
 
 def _path(value: object, slice_id: str) -> str:
@@ -144,8 +192,11 @@ def normalize_slices(raw: object) -> list[dict]:
         acceptance = item.get("acceptance") or [f"edits stay inside {', '.join(cleaned)}"]
         if not isinstance(acceptance, list) or not all(isinstance(line, str) and line for line in acceptance):
             _fail(f"slice {slice_id}: acceptance must be an array of strings")
-        slices.append({"id": slice_id, "paths": cleaned, "agent": agent["id"], "capability": capability,
-                       "title": title.strip(), "acceptance": acceptance})
+        record = {"id": slice_id, "paths": cleaned, "agent": agent["id"], "capability": capability,
+                  "title": title.strip(), "acceptance": acceptance}
+        if "inputs" in item:
+            record["inputs"] = artifact_inputs(item.get("inputs"), f"slice {slice_id}")
+        slices.append(record)
     return slices
 
 

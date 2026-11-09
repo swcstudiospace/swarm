@@ -1,6 +1,8 @@
 """Parallel blast-radius lanes: same agent, disjoint worktrees, one Greptile review after the join."""
+import hashlib
 import importlib.util
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,10 +81,18 @@ def test_parallel_plan_repeats_one_agent_and_reviews_once_after_join(tmp_path):
         assert by_id[gate]["notes"]["gate_for"] == ["X-api", "X-cli"]
     assert by_id["X-rev"]["notes"]["review_source"] == "greptile"
     assert "X-sec" not in by_id and "X-rel" not in by_id
+    assert by_id["X-api"]["inputs"] == [{"kind": "path", "uri": "swarm"}]
+    assert by_id["X-cli"]["inputs"] == [{"kind": "path", "uri": "scripts"}]
+    assert by_id["X-join"]["inputs"] == [{"kind": "task", "uri": "X-api"}, {"kind": "task", "uri": "X-cli"}]
+    assert by_id["X-rev"]["inputs"] == [{"kind": "task", "uri": "X-api"}, {"kind": "task", "uri": "X-cli"}]
+    assert by_id["X-qa"]["inputs"] == by_id["X-rev"]["inputs"]
 
     again = run_script("orch_plan.py", "--brief-text", BRIEF, "--pattern", "feature", "--prefix", "X",
                        "--risk-class", "medium", "--json", env=env)
-    assert json.loads(again.stdout)["reused"] is True
+    reused = json.loads(again.stdout)
+    assert reused["reused"] is True
+    assert {task["task_id"]: task["inputs"] for task in reused["tasks"]} == {
+        task["task_id"]: task["inputs"] for task in plan["tasks"]}
 
     dry = run_script("swarm_run.py", "--dry-run", "--max-parallel", "3", "--json", env=env)
     assert dry.returncode == 0, dry.stdout[-1500:] + dry.stderr[-800:]
@@ -92,6 +102,7 @@ def test_parallel_plan_repeats_one_agent_and_reviews_once_after_join(tmp_path):
     text = {path.name.split(".a")[0]: path.read_text(encoding="utf-8") for path in assignments}
     assert "You are one replica of your agent" in text["X-api"]
     assert "swarm/X/api" in text["X-api"] and "swarm/" in text["X-api"]
+    assert '"kind": "path"' in text["X-api"] and '"uri": "swarm"' in text["X-api"]
     assert "Greptile review" in text["X-rev"]
     assert "swarm/X/cli" in text["X-join"]
     assert not (tmp_path / ".swarm" / "worktrees").exists()
@@ -154,6 +165,88 @@ def test_feature_without_radii_stays_thirteen_tasks(tmp_path):
                         env={"SWARM_DIR": str(tmp_path / ".swarm")})
     body = json.loads(result.stdout)
     assert result.returncode == 0 and body["pattern"] == "feature" and len(body["tasks"]) == 13
+    by_id = {task["task_id"]: task for task in body["tasks"]}
+    assert all(task["inputs"] for task in body["tasks"])
+    digest = hashlib.sha256(b"demo").hexdigest()
+    assert by_id["F-req"]["inputs"] == [{"kind": "brief", "uri": f"brief://{digest}", "digest": digest}]
+    assert by_id["F-be"]["inputs"] == [{"kind": "task", "uri": "F-arch"}, {"kind": "task", "uri": "F-data"}]
+    assert by_id["F-qa"]["inputs"] == [
+        {"kind": "task", "uri": "F-be"}, {"kind": "task", "uri": "F-fe"}, {"kind": "task", "uri": "F-data"}]
+    preview = run_script("orch_plan.py", "--brief-text", "demo", "--pattern", "feature", "--prefix", "D",
+                         "--dry-run", "--json", env={"SWARM_DIR": str(tmp_path / "preview")})
+    dry = json.loads(preview.stdout)
+    assert preview.returncode == 0 and dry["dry_run"] is True
+    assert all(task["inputs"] for task in dry["tasks"])
+    assert dry["tasks"][0]["inputs"][0]["kind"] == "brief"
+
+
+def test_explicit_inputs_replace_slice_paths_and_empty_inputs_are_refused(tmp_path):
+    slices = json.dumps([
+        {"id": "api", "paths": ["swarm/"], "agent": "A05",
+         "inputs": [{"kind": "contract", "uri": "api.yaml", "version": "1.2.3"}]},
+        {"id": "cli", "paths": ["scripts/"], "agent": "A05", "inputs": ["notes/cli.md"]},
+    ])
+    env = {"SWARM_DIR": str(tmp_path / ".swarm")}
+    result = run_script("orch_plan.py", "--brief-text", "lanes", "--slices-json", slices, "--prefix", "E",
+                        "--json", env=env)
+    assert result.returncode == 0, result.stderr + result.stdout
+    by_id = {task["task_id"]: task for task in json.loads(result.stdout)["tasks"]}
+    assert by_id["E-api"]["inputs"] == [{"kind": "contract", "uri": "api.yaml", "version": "1.2.3"}]
+    assert by_id["E-cli"]["inputs"] == [{"kind": "path", "uri": "notes/cli.md"}]
+    again = run_script("orch_plan.py", "--brief-text", "lanes", "--slices-json", slices, "--prefix", "E",
+                       "--json", env=env)
+    reused = json.loads(again.stdout)
+    assert again.returncode == 0 and reused["reused"] is True
+    assert {task["task_id"]: task["inputs"] for task in reused["tasks"]}["E-api"] == by_id["E-api"]["inputs"]
+    empty = json.dumps([
+        {"id": "api", "paths": ["swarm/"], "agent": "A05", "inputs": []},
+        {"id": "cli", "paths": ["scripts/"], "agent": "A05"},
+    ])
+    refused = run_script("orch_plan.py", "--brief-text", "lanes", "--slices-json", empty, "--prefix", "Z",
+                         "--json", env={"SWARM_DIR": str(tmp_path / "empty")})
+    assert refused.returncode == 2 and "inputs must be a non-empty array" in refused.stdout
+
+
+def test_reuse_backfills_an_empty_inputs_list(tmp_path):
+    env = {"SWARM_DIR": str(tmp_path / ".swarm")}
+    first = run_script("orch_plan.py", "--brief-text", BRIEF, "--pattern", "feature", "--prefix", "X",
+                       "--risk-class", "medium", "--json", env=env)
+    plan = json.loads(first.stdout)
+    assert first.returncode == 0 and plan.get("reused") is not True
+    original = {task["task_id"]: task["inputs"] for task in plan["tasks"]}
+    db = tmp_path / ".swarm" / "tasks.db"
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE tasks SET inputs='[]'")
+    conn.commit()
+    conn.close()
+    snapshot = Path(plan["plan_file"])
+    body = json.loads(snapshot.read_text(encoding="utf-8"))
+    for task in body["tasks"]:
+        task["inputs"] = []
+    snapshot.write_text(json.dumps(body, indent=2), encoding="utf-8")
+    again = run_script("orch_plan.py", "--brief-text", BRIEF, "--pattern", "feature", "--prefix", "X",
+                       "--risk-class", "medium", "--json", env=env)
+    reused = json.loads(again.stdout)
+    assert again.returncode == 0, again.stderr + again.stdout
+    assert reused["reused"] is True and reused["correlation_id"] == plan["correlation_id"]
+    assert {task["task_id"]: task["inputs"] for task in reused["tasks"]} == original
+    saved = json.loads(snapshot.read_text(encoding="utf-8"))
+    assert {task["task_id"]: task["inputs"] for task in saved["tasks"]} == original
+
+
+def test_custom_plan_keeps_caller_inputs_and_derives_the_rest(tmp_path):
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps({"tasks": [
+        {"id": "root", "capability": "req.spec", "agent": "A02", "title": "spec", "depends_on": [],
+         "inputs": [{"kind": "brief", "uri": "brief://given", "digest": "abc"}]},
+        {"id": "code", "capability": "code.backend", "agent": "A05", "title": "code", "depends_on": ["root"]},
+    ]}), encoding="utf-8")
+    result = run_script("orch_plan.py", "--plan", str(plan_path), "--prefix", "C", "--json",
+                        env={"SWARM_DIR": str(tmp_path / ".swarm")})
+    assert result.returncode == 0, result.stderr + result.stdout
+    by_id = {task["task_id"]: task for task in json.loads(result.stdout)["tasks"]}
+    assert by_id["C-root"]["inputs"] == [{"kind": "brief", "uri": "brief://given", "digest": "abc"}]
+    assert by_id["C-code"]["inputs"] == [{"kind": "task", "uri": "C-root"}]
 
 
 def test_same_agent_fills_several_slots_until_its_ceiling(tmp_path):

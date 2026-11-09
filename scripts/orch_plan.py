@@ -17,7 +17,13 @@ Patterns encode the reference event flows of 04-integration-plan.md §3:
               branch and worktree) → join merges the branches → one Greptile review of the merged branch,
               plus the rest of the risk-class gates once. Slices come from a ```blast-radii``` block, --slices,
               or --slices-json. A fence or either flag selects this pattern even when --pattern is feature.
-  custom      --plan plan.json  { "tasks": [ {id, capability, agent, title, depends_on[], gates[], risk_class?} ] }
+  custom      --plan plan.json  { "tasks": [ {id, capability, agent, title, depends_on[], gates[], risk_class?, inputs[]?} ] }
+
+Every task is stored with a nonempty inputs[]: the caller's inputs when a slice or custom task
+sends them, otherwise the slice paths, otherwise the upstream task ids, otherwise one brief ref.
+Reuse of the same brief keeps its plan. A stored inputs[] that is still empty is filled then,
+so an older plan can be assigned. The plan hash does not include inputs, so filling them does
+not make the same prefix an E-CONTRACT conflict.
 
 Writes a plan snapshot to .swarm/plans/<correlation_id>.json and emits plan.updated.
 """
@@ -41,7 +47,7 @@ from swarm.manifest import by_capability, get_agent  # noqa: E402
 from swarm.paths import swarm_dir  # noqa: E402
 from swarm.errors import SwarmError, ErrorCode  # noqa: E402
 from swarm import substrate_client, substrate_tee  # noqa: E402
-from swarm.blast_radius import lane_notes, load_slices, parallel_rows  # noqa: E402
+from swarm.blast_radius import artifact_inputs, lane_notes, load_slices, parallel_rows  # noqa: E402
 from swarm.envelope import build_envelope, sign_envelope, verify_envelope, real_key_configured, signing_config_error  # noqa: E402
 
 # (suffix, capability, agent, title, depends_on suffixes, gate spec), or the 8-field row
@@ -174,6 +180,52 @@ def load_custom(path: Path) -> list[tuple]:
     return rows
 
 
+def _custom_explicit_inputs(path: Path) -> dict:
+    """Caller inputs keyed by task id. A task that omits the field is absent. load_custom's rows stay 8-tuples."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    found = {}
+    for task in data["tasks"]:
+        if "inputs" not in task:
+            continue
+        found[task["id"]] = artifact_inputs(task.get("inputs"), f"task {task['id']}")
+    return found
+
+
+def _task_inputs(row: tuple, prefix: str, brief_sha: str, explicit: dict | None = None) -> list[dict]:
+    """Nonempty artifact refs for one plan row.
+
+    Caller inputs replace derivation. Otherwise a slice contributes its paths, a gate contributes
+    its targets, a task with dependencies contributes those task ids, and a root task contributes
+    the brief. A version or digest is recorded only when this run already has it.
+    """
+    suffix, _cap, _agent, _title, deps, gates, _risk, _acceptance, lane = row[:9]
+    if explicit and suffix in explicit:
+        return [dict(item) for item in explicit[suffix]]
+    if isinstance(lane, dict) and lane.get("role") == "slice":
+        paths = [path for path in (lane.get("blast_radius") or []) if isinstance(path, str) and path]
+        if paths:
+            return [{"kind": "path", "uri": path} for path in paths]
+    if isinstance(gates, dict):
+        targets = [item for item in (gates.get("for") or []) if isinstance(item, str) and item]
+        if targets:
+            return [{"kind": "task", "uri": f"{prefix}-{item}"} for item in targets]
+    upstream = [item for item in (deps or []) if isinstance(item, str) and item]
+    if upstream:
+        return [{"kind": "task", "uri": f"{prefix}-{item}"} for item in upstream]
+    return [{"kind": "brief", "uri": f"brief://{brief_sha}", "digest": brief_sha}]
+
+
+def _backfill_empty_inputs(store: TaskStore, existing: list[dict], rows: list[tuple], prefix: str,
+                           brief_sha: str, explicit: dict) -> None:
+    """Fill inputs that are still [] on a reused plan. Nonempty stored inputs are left alone."""
+    for task, row in zip(existing, rows):
+        if task.get("inputs"):
+            continue
+        derived = _task_inputs(row, prefix, brief_sha, explicit)
+        if derived:
+            store.update(task["task_id"], inputs=derived)
+
+
 def _as_row(row: tuple) -> tuple:
     """Pad a pattern or custom row to 9 fields. The last field is the blast-radius lane, or None."""
     row = tuple(row)
@@ -259,6 +311,29 @@ def _read_plan_tasks(plan_file: Path) -> list | None:
     return tasks if isinstance(tasks, list) else None
 
 
+def _sync_plan_inputs(plan_file: Path, tasks: list[dict]) -> None:
+    """Copy store inputs into a snapshot whose task inputs are still empty. Any other file stays byte-for-byte."""
+    try:
+        body = json.loads(plan_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    file_tasks = body.get("tasks") if isinstance(body, dict) else None
+    if not isinstance(file_tasks, list):
+        return
+    by_id = {task["task_id"]: task.get("inputs") or [] for task in tasks}
+    changed = False
+    for item in file_tasks:
+        if not isinstance(item, dict) or item.get("inputs"):
+            continue
+        fresh = by_id.get(item.get("task_id")) or []
+        if not fresh:
+            continue
+        item["inputs"] = [dict(ref) for ref in fresh]
+        changed = True
+    if changed:
+        _write_text_atomic(plan_file, json.dumps(body, indent=2))
+
+
 def _write_text_atomic(path: Path, text: str) -> None:
     """Publish text by rename so a concurrent reader never observes a truncated file."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -277,6 +352,8 @@ def _reuse_result(store: TaskStore, ctx, corr: str, pattern: str) -> dict:
     plan_file = swarm_dir(ctx.root, create=True) / "plans" / f"{check_task_id(corr, 'correlation id')}.json"
     recorded = str(plan_file) if _read_plan_tasks(plan_file) is not None else None
     tasks = _tasks_from_store(store, corr)
+    if recorded is not None:
+        _sync_plan_inputs(plan_file, tasks)
     ctx.correlation_id = corr
     return _execution_result(store, ctx, {
         "status": "ok", "correlation_id": corr, "pattern": pattern, "reused": True, "tasks": tasks,
@@ -386,16 +463,20 @@ def run(args, ctx) -> dict:
         brief = "(dry-run placeholder brief)"
 
     corr = ctx.correlation_id or str(uuid.uuid4())
+    explicit: dict = {}
     if args.plan and (args.slices or args.slices_json or "```blast-radii" in brief):
         raise SwarmError(ErrorCode.E_INPUT, "--plan is a custom DAG; it cannot be combined with blast-radius slices")
     if args.plan:
         args.pattern = "custom"
-        rows = [_as_row(row) for row in load_custom(Path(args.plan))]
+        plan_path = Path(args.plan)
+        rows = [_as_row(row) for row in load_custom(plan_path)]
+        explicit = _custom_explicit_inputs(plan_path)
     else:
         slices = load_slices(brief=brief, slices_json=args.slices_json, slices_path=args.slices)
         if slices is not None:
             args.pattern = "parallel"
             rows = parallel_rows(slices, args.risk_class)
+            explicit = {item["id"]: list(item["inputs"]) for item in slices if "inputs" in item}
         elif args.pattern == "parallel":
             raise SwarmError(ErrorCode.E_INPUT, "pattern parallel needs a ```blast-radii``` block, --slices, or --slices-json")
         else:
@@ -407,7 +488,8 @@ def run(args, ctx) -> dict:
         prefix = args.prefix or _derived_prefix(corr, 4)
         lead = f"parallel blast radii: {lanes} lanes, Greptile review after merge; " if lanes else ""
         return {"status": "ok", "correlation_id": corr, "pattern": args.pattern, "dry_run": True,
-                "tasks": [{"task_id": f"{prefix}-{r[0]}", "capability": r[1], "agent": r[2], "depends_on": r[4]} for r in rows],
+                "tasks": [{"task_id": f"{prefix}-{r[0]}", "capability": r[1], "agent": r[2], "depends_on": r[4],
+                           "inputs": _task_inputs(r, prefix, brief_sha, explicit)} for r in rows],
                 "summary": f"dry-run: {lead}would create {len(rows)} tasks"}
 
     if not any(os.environ.get(name) == "1" for name in ("SWARM_AGENT_SESSION", "SWARM_CHILD")):
@@ -436,9 +518,11 @@ def run(args, ctx) -> dict:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"prefix {prefix} already used by correlation {','.join(owners)} with a different "
                                      f"brief/pattern/plan/risk-class/priority/acceptance; {hint}")
+                _backfill_empty_inputs(store, existing, rows, prefix, brief_sha, explicit)
             else:
                 reused = None
-                for suffix, cap, agent, title, deps, gates, risk_override, acceptance, lane in rows:
+                for row in rows:
+                    suffix, cap, agent, title, deps, gates, risk_override, acceptance, lane = row
                     tid = f"{prefix}-{suffix}"
                     risk = risk_override or args.risk_class
                     depth[suffix] = 1 + max((depth[d] for d in deps), default=-1)
@@ -454,6 +538,7 @@ def run(args, ctx) -> dict:
                         notes.update(lane_notes(lane, prefix, suffix))
                     store.create(task_id=tid, correlation_id=corr, capability=cap, title=title, agent_id=agent,
                                  dag_depth=depth[suffix], depends_on=[f"{prefix}-{d}" for d in deps],
+                                 inputs=_task_inputs(row, prefix, brief_sha, explicit),
                                  acceptance=acceptance or args.acceptance, budget=_budget(risk), risk_class=risk,
                                  priority=args.priority, notes=notes)
                     store.transition(tid, "VALIDATED", reason="brief validated by A01")
