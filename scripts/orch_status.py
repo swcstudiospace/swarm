@@ -13,6 +13,7 @@ import functools
 import json
 import logging
 import os
+import re
 import shlex
 import sqlite3
 import sys
@@ -162,10 +163,39 @@ def _status(ctx) -> dict:
             "summary": "\n".join(lines)}
 
 
+_NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
+
+
+class _TransitionAction(argparse.Action):
+    """`--transition` takes exactly two plain values, on every argparse version.
+
+    Older argparse leaves an option-looking token after `--transition` alone
+    (so `--transition T-1 --json` fails with `expected 2 arguments`); newer
+    argparse consumes it as the second value. The committed
+    `transition_args.json` pins the older verdicts, so the option enforces
+    them itself: any consumed value the old parser would never have treated
+    as a value — starting with `-`, longer than one character, not a negative
+    number (this parser defines no negative-like options, so `-5` was
+    positional) and containing no space (a space made it positional too, e.g.
+    `- DONE`) — is refused with the exact historical message. Values the old
+    parser consumed keep the default store semantics.
+    """
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: Any, option_string: str | None = None) -> None:
+        items = values if isinstance(values, list) else [values]
+        for value in items:
+            if (isinstance(value, str) and value.startswith("-") and len(value) > 1
+                    and " " not in value and _NEGATIVE_NUMBER.match(value) is None):
+                parser.error(f"argument {option_string or '--transition'}: expected 2 arguments")
+        setattr(namespace, self.dest, values)
+
+
 def add_args(p):
     p.add_argument("--repo", dest="root", default=argparse.SUPPRESS,
                    help="alias of --root (same flag as swarm_run.py --repo)")
-    p.add_argument("--transition", nargs=2, metavar=("TASK_ID", "STATE"), help="A01-only legal transition")
+    p.add_argument("--transition", nargs=2, metavar=("TASK_ID", "STATE"), action=_TransitionAction,
+                   help="A01-only legal transition")
     p.add_argument("--reason", default="")
     p.add_argument("--ingest", help="path to a task.result JSON (swarm/schemas/task.result.v1.json) from an agent")
     p.add_argument("--advisory", action="store_true",
