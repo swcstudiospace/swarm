@@ -52,13 +52,41 @@ VALUES = ("x", "", "a b", "-x", "- x", "-5", "-", "--", "--json", "é ü", "a=b"
 
 
 def load_script() -> ModuleType:
-    """`scripts/orch_status.py` as a module (its `SCRIPT` owns the parser)."""
-    spec = importlib.util.spec_from_file_location("orch_status_for_argv_vectors", SCRIPT_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    """`scripts/orch_status.py` as a module (its `SCRIPT` owns the parser).
+
+    Isolated from full-suite order: the suite shares one process, and a test
+    that ran earlier may have left a shadow `swarm` package (or a tampered
+    `swarm.script_base`) in `sys.modules`, or a copied tree ahead of this one
+    on `sys.path`. Either would change what `SCRIPT.parser()` accepts, so the
+    committed vectors would stop matching the live parser depending on which
+    tests ran before this one. Purge this process's `swarm*` modules, pin the
+    real tree first on `sys.path`, exec, then restore both, so the oracle
+    always parses with the tree's own `AgentScript` (the same evict-and-
+    restore the `swarm_dir` fixture performs between tests). The returned
+    module holds direct references to the freshly imported classes, so it
+    stays valid after the restore; nothing else in the process observes a
+    difference.
+    """
+    saved_modules = {name: module for name, module in sys.modules.items()
+                     if name == "swarm" or name.startswith("swarm.")}
+    saved_path = list(sys.path)
+    try:
+        for name in saved_modules:
+            sys.modules.pop(name, None)
+        while str(REPO) in sys.path:
+            sys.path.remove(str(REPO))
+        sys.path.insert(0, str(REPO))
+        spec = importlib.util.spec_from_file_location("orch_status_for_argv_vectors", SCRIPT_PATH)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        for name in [name for name in sys.modules if name == "swarm" or name.startswith("swarm.")]:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved_modules)
+        sys.path[:] = saved_path
 
 
 def argparse_result(script: ModuleType, argv: list[str]) -> dict[str, Any]:

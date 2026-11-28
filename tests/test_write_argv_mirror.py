@@ -13,8 +13,10 @@ held here:
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
+import types
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
@@ -161,3 +163,48 @@ def test_the_selector_serves_exactly_the_grammar_the_route_serves(script: Module
         pytest.skip("scripts/orch_status.py has no rust_serves_write yet (unit U3.2b)")
     disagreements = [case["name"] for case in cases if bool(serves_write(case["argv"])) is not case["rust_serves"]]
     assert disagreements == []
+
+
+def _shadow_script_base(real: ModuleType) -> ModuleType:
+    """A `swarm.script_base` shadow whose parser serves what the real one rejects.
+
+    The full suite shares one process: whatever an earlier test leaves behind
+    in `sys.modules` is what the next `load_script` exec would bind. This
+    shadow stands in for that residue with the exact CI shape (`--transition`
+    eating `--json` as a value, so `transition-one` parses): the oracle must
+    not honor it.
+    """
+    shadow = types.ModuleType("shadow_swarm_script_base")
+    shadow.__dict__.update(real.__dict__)
+
+    class ShadowAgentScript(real.AgentScript):  # type: ignore[misc]
+        def parser(self) -> argparse.ArgumentParser:
+            parser = super().parser()
+            for action in parser._actions:
+                if "--transition" in action.option_strings:
+                    action.nargs = argparse.REMAINDER  # eats `--json` as a value
+            return parser
+
+    shadow.AgentScript = ShadowAgentScript
+    return shadow
+
+
+def test_the_oracle_ignores_a_shadow_swarm_script_base(cases: list[dict[str, Any]]) -> None:
+    """Order-independence: a shadow `swarm.script_base` left by an earlier test
+    must not move the oracle's verdicts (CI: `transition-one` parsed with
+    `transition=['T-1', '--json']` in full-suite order only)."""
+    import swarm.script_base as real_script_base
+
+    committed = next(case["argparse"] for case in cases if case["name"] == "transition-one")
+    assert not committed["ok"]  # the test only has teeth while the corpus rejects this argv
+    shadow = _shadow_script_base(real_script_base)
+    saved = sys.modules.get("swarm.script_base")
+    sys.modules["swarm.script_base"] = shadow
+    try:
+        script = generator.load_script()
+    finally:
+        if saved is None:
+            sys.modules.pop("swarm.script_base", None)
+        else:
+            sys.modules["swarm.script_base"] = saved
+    assert generator.argparse_result(script, ["--transition", "T-1", "--json"]) == committed
