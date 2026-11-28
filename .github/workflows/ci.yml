@@ -59,6 +59,8 @@ jobs:
           fi
           cargo build -p gsd-adapter --bin gsd_engine --release --locked
           target_dir="$(cargo metadata --format-version 1 --no-deps --locked | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+          cargo build -p gsd-taskwriter --example gate_issue_apply --release --locked
+          echo "GATE_ISSUE_APPLY_BIN=$target_dir/release/examples/gate_issue_apply" >> "$GITHUB_ENV"
           echo "GSD_ENGINE_BIN=$target_dir/release/gsd_engine" >> "$GITHUB_ENV"
       - name: ruff
         run: ruff check .
