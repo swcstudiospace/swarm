@@ -50,7 +50,7 @@ use std::fmt;
 
 use crate::gate_facts::{
     check_row, missing_gate_reasons, unaccepted_gates, verified_latest_rows, CheckOutcome,
-    EnvelopeState, GateTask, IssuerState, TaskFacts, Unsupported, VerdictFacts,
+    EnvelopeState, GateTask, IssuerState, TaskColumns, TaskFacts, Unsupported, VerdictFacts,
 };
 use crate::pydumps::to_python_dumps;
 use crate::transition_plan::{decide_transition, ApprovalFacts, Facts, Request, TransitionPlan};
@@ -486,12 +486,13 @@ impl<'a> Sim<'a> {
             _ => None,
         };
         let notes = to_python_dumps(&Json::Obj(task.notes.clone()));
-        Ok(TaskFacts::from_row(
-            task_id,
-            self.correlation_id,
-            risk,
-            Some(&notes),
-        )?)
+        Ok(TaskColumns {
+            task_id: task_id.to_string(),
+            correlation_id: self.correlation_id.to_string(),
+            risk_class: risk.map(str::to_string),
+            notes: Some(notes),
+        }
+        .facts()?)
     }
 
     /// Verdict rows as `missing_gate_reasons` should see them for `task`.

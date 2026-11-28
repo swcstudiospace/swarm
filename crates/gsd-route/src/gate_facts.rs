@@ -252,6 +252,37 @@ pub struct IssuerState {
     pub state: String,
 }
 
+/// The columns of the task row the gate decision reads: the one row shape every caller
+/// holds and every row-to-facts call site routes through [`TaskColumns::facts`]
+/// (`approval_wire` re-exports this type for its wire decode).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskColumns {
+    /// `task_id`.
+    pub task_id: String,
+    /// `correlation_id`.
+    pub correlation_id: String,
+    /// `risk_class` (`NULL` is `None`).
+    pub risk_class: Option<String>,
+    /// `notes`, the stored text (`NULL` is `None`).
+    pub notes: Option<String>,
+}
+
+impl TaskColumns {
+    /// The gate facts of this row: `_gates_of`, `_verdicts_since` and `notes.dry_run`, read by [`TaskFacts::from_row`].
+    ///
+    /// # Errors
+    ///
+    /// [`Unsupported`] when the row is outside what [`TaskFacts::from_row`] reproduces.
+    pub fn facts(&self) -> Result<TaskFacts, Unsupported> {
+        TaskFacts::from_row(
+            &self.task_id,
+            &self.correlation_id,
+            self.risk_class.as_deref(),
+            self.notes.as_deref(),
+        )
+    }
+}
+
 impl TaskFacts {
     /// Builds the facts from the task row columns, reading `notes` the way `TaskStore._row` does (empty, unparsable or non-object
     /// text is an empty object) and `_gates_of` and `_verdicts_since` do.
@@ -824,12 +855,13 @@ mod tests {
 
     fn task_of(case: &Json) -> TaskFacts {
         let task = field(case, "task");
-        TaskFacts::from_row(
-            text(field(task, "task_id")),
-            text(field(task, "correlation_id")),
-            opt_text(field(task, "risk_class")).as_deref(),
-            opt_text(field(task, "notes")).as_deref(),
-        )
+        TaskColumns {
+            task_id: text(field(task, "task_id")).to_string(),
+            correlation_id: text(field(task, "correlation_id")).to_string(),
+            risk_class: opt_text(field(task, "risk_class")),
+            notes: opt_text(field(task, "notes")),
+        }
+        .facts()
         .expect("every vector task is inside the provable subset")
     }
 
@@ -1245,6 +1277,49 @@ mod tests {
             unaccepted_gates(&task(), &rows, &reported, &failed),
             Ok(Vec::new())
         );
+    }
+
+    #[test]
+    fn row_columns_shape_one_representative_row_end_to_end() {
+        // One representative Task-Store row through the single row-shaping constructor: every
+        // TaskFacts field it derives, derived from the stored columns exactly once.
+        let columns = TaskColumns {
+            task_id: "T-1".to_string(),
+            correlation_id: "c".to_string(),
+            risk_class: Some("medium".to_string()),
+            notes: Some(
+                r#"{"gates":["quality"],"verdicts_since":"12.5","dry_run":true,"gate":"review","gate_for":["T-2",""]}"#
+                    .to_string(),
+            ),
+        };
+        let facts = columns
+            .facts()
+            .expect("the representative row is inside the provable subset");
+        assert_eq!(facts.task_id, "T-1");
+        assert_eq!(facts.correlation_id, "c");
+        assert_eq!(facts.verdicts_since, 12.5);
+        assert!(facts.dry_run);
+        assert_eq!(facts.required_gates, vec!["quality".to_string()]);
+        assert_eq!(facts.gate, Some("review".to_string()));
+        assert_eq!(facts.gate_for, Some(vec!["T-2".to_string()]));
+
+        // The risk-class defaults survive the same constructor untouched.
+        let defaulted = TaskColumns {
+            task_id: "T-2".to_string(),
+            correlation_id: "c".to_string(),
+            risk_class: Some("high".to_string()),
+            notes: None,
+        };
+        let facts = defaulted
+            .facts()
+            .expect("a plain high-risk row is inside the provable subset");
+        assert_eq!(
+            facts.required_gates,
+            ["review", "quality", "security", "release"].map(str::to_string)
+        );
+        assert!(!facts.dry_run);
+        assert_eq!(facts.gate, None);
+        assert_eq!(facts.gate_for, None);
     }
 
     #[test]

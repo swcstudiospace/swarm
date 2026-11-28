@@ -183,3 +183,145 @@ impl StateStore {
 }
 
 pub struct StateMetrics;
+
+#[cfg(test)]
+mod tests {
+    //! Characterization tests for the merge/conflict behavior that EXISTS in this crate.
+    //!
+    //! `StateBackend` declares `create_branch` and `merge_branch`, and `StateError` carries
+    //! `MergeConflict` and `Conflict`, but no backend implements the trait and nothing in the
+    //! workspace constructs those variants: the branch/merge path is a declared surface only, so
+    //! it cannot be exercised and no conflict decision is invented here. What this crate actually
+    //! implements is the [`StateStore`] session cache: a put stores one whole snapshot per session
+    //! id, a second put under the same id replaces it last-write-wins (the de facto decision for
+    //! two versions of one session), and distinct session ids are independent. These tests pin
+    //! that behavior. The exercised dedup/merge path of the session join lives in `session_join`
+    //! (`CompletionLedger`), which has its own tests.
+
+    use super::*;
+    use gsd_proto::gsd::v1::{SessionId, SessionState};
+
+    fn session(id: &str, version: &str) -> SessionState {
+        SessionState {
+            session_id: Some(SessionId {
+                value: id.to_string(),
+            }),
+            version: version.to_string(),
+            ..Default::default()
+        }
+    }
+
+    async fn stored_version(store: &StateStore, id: &str) -> String {
+        store
+            .get_session(&SessionId {
+                value: id.to_string(),
+            })
+            .await
+            .expect("session exists")
+            .version
+    }
+
+    #[tokio::test]
+    async fn a_put_snapshot_is_returned_by_get() {
+        let store = StateStore::new(StateConfig::default())
+            .await
+            .expect("store builds");
+        let state = session("s1", "v1");
+
+        store
+            .put_session(&state)
+            .await
+            .expect("put accepts a session");
+        let got = store
+            .get_session(&SessionId {
+                value: "s1".to_string(),
+            })
+            .await
+            .expect("a stored session is returned");
+        assert_eq!(got, state);
+    }
+
+    #[tokio::test]
+    async fn a_second_put_replaces_the_snapshot_last_write_wins() {
+        let store = StateStore::new(StateConfig::default())
+            .await
+            .expect("store builds");
+        store
+            .put_session(&session("s1", "v1"))
+            .await
+            .expect("first put");
+        store
+            .put_session(&session("s1", "v2"))
+            .await
+            .expect("second put");
+
+        // Two versions of one session do not conflict: the later write replaces the earlier one.
+        assert_eq!(stored_version(&store, "s1").await, "v2");
+    }
+
+    #[tokio::test]
+    async fn distinct_session_ids_hold_independent_snapshots() {
+        let store = StateStore::new(StateConfig::default())
+            .await
+            .expect("store builds");
+        store
+            .put_session(&session("s1", "v1"))
+            .await
+            .expect("put s1");
+        store
+            .put_session(&session("s2", "v2"))
+            .await
+            .expect("put s2");
+        store
+            .put_session(&session("s1", "v1b"))
+            .await
+            .expect("put s1 again");
+
+        // Divergent sessions never see each other's writes.
+        assert_eq!(stored_version(&store, "s1").await, "v1b");
+        assert_eq!(stored_version(&store, "s2").await, "v2");
+    }
+
+    #[tokio::test]
+    async fn a_put_without_session_id_is_refused_and_stores_nothing() {
+        let store = StateStore::new(StateConfig::default())
+            .await
+            .expect("store builds");
+        let stateless = SessionState::default();
+
+        match store.put_session(&stateless).await {
+            Err(StateError::Other(message)) => {
+                assert!(message.contains("session_id"), "{message} names the field");
+            }
+            other => panic!("expected Other naming session_id, got {other:?}"),
+        }
+        assert!(
+            store
+                .get_session(&SessionId {
+                    value: String::new(),
+                })
+                .await
+                .is_err(),
+            "the refused put stored nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_of_an_unknown_session_names_the_session() {
+        let store = StateStore::new(StateConfig::default())
+            .await
+            .expect("store builds");
+
+        match store
+            .get_session(&SessionId {
+                value: "never-put".to_string(),
+            })
+            .await
+        {
+            Err(StateError::SessionNotFound(message)) => {
+                assert!(message.contains("never-put"), "{message} names the session");
+            }
+            other => panic!("expected SessionNotFound, got {other:?}"),
+        }
+    }
+}

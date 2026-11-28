@@ -19,7 +19,7 @@
 //!  "issuers": [{"task_id": .., "state": ..}]}
 //! ```
 //!
-//! The gate names are not a field: they are `notes.gates` or `GATES_BY_RISK[risk_class]`, which [`TaskFacts::from_row`] reads from
+//! The gate names are not a field: they are `notes.gates` or `GATES_BY_RISK[risk_class]`, which [`crate::gate_facts::TaskFacts::from_row`] reads from
 //! `task` exactly as the host does. `rows` are the verdict rows of the task at or after `notes.verdicts_since`; a row whose signature
 //! the host did not verify (no current row of a required gate) carries `sig_ok: false`, and no answer depends on such a row. `issuers`
 //! are the states of the gate tasks the passing current rows name.
@@ -46,8 +46,8 @@
 use gsd_codes::ErrorCode;
 
 use crate::gate_facts::{
-    missing_gate_reasons, unaccepted_gates, CheckOutcome, IssuerState, TaskFacts, Unsupported,
-    VerdictFacts, VerdictRow,
+    missing_gate_reasons, unaccepted_gates, CheckOutcome, IssuerState, Unsupported, VerdictFacts,
+    VerdictRow,
 };
 use crate::pydumps::{parse_python_json, to_python_dumps};
 use crate::{jstr, obj_get, Json, SeamError};
@@ -85,34 +85,10 @@ pub struct Policy {
     pub dev_key: bool,
 }
 
-/// The columns of the task row the gate decision reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskColumns {
-    /// `task_id`.
-    pub task_id: String,
-    /// `correlation_id`.
-    pub correlation_id: String,
-    /// `risk_class` (`NULL` is `None`).
-    pub risk_class: Option<String>,
-    /// `notes`, the stored text (`NULL` is `None`).
-    pub notes: Option<String>,
-}
-
-impl TaskColumns {
-    /// The gate facts of this row: `_gates_of`, `_verdicts_since` and `notes.dry_run`, read by [`TaskFacts::from_row`].
-    ///
-    /// # Errors
-    ///
-    /// [`Unsupported`] when the row is outside what [`TaskFacts::from_row`] reproduces.
-    pub fn facts(&self) -> Result<TaskFacts, Unsupported> {
-        TaskFacts::from_row(
-            &self.task_id,
-            &self.correlation_id,
-            self.risk_class.as_deref(),
-            self.notes.as_deref(),
-        )
-    }
-}
+/// The columns of the task row the gate decision reads. Defined once in
+/// [`crate::gate_facts`] next to [`crate::gate_facts::TaskFacts`], so every row-to-facts call
+/// site shapes the row through the same constructor.
+pub use crate::gate_facts::TaskColumns;
 
 /// Everything one APPROVED call reads inside its transaction, as the pure logic takes it.
 #[derive(Debug, Clone, PartialEq)]
