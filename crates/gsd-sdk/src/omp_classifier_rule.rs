@@ -538,4 +538,116 @@ mod tests {
         // U+0085 is not trimmed, so the prompt does not start with "/".
         assert!(is_sdlc_prompt("\u{85}/build the importer"));
     }
+
+    // --- Pin parity (R19): the classifier words against the authority, `omp/src/hooks.ts` ---
+    // The shared fixture pins behaviour; these tests pin the WORDS themselves, parsed from the
+    // source file this module mirrors (which nothing in this crate edits). Parse, don't
+    // duplicate: the regex alternations are split on `|`, and the one optional-last-char form
+    // the Rust lists hold as two entries (`typos?`, `write tests?`) is expanded mechanically.
+
+    fn hooks_source() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../omp/src/hooks.ts");
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    }
+
+    /// The text from `marker` up to, excluding, the first `end` after it.
+    fn window<'a>(text: &'a str, marker: &str, end: &str) -> &'a str {
+        let start = text
+            .find(marker)
+            .unwrap_or_else(|| panic!("{marker} not found in hooks.ts"));
+        let rest = &text[start + marker.len()..];
+        let stop = rest
+            .find(end)
+            .unwrap_or_else(|| panic!("{marker}: no {end:?} after it"));
+        &rest[..stop]
+    }
+
+    /// Every double-quoted literal in `text`, in order.
+    fn quoted(text: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while let Some(open) = rest.find('"') {
+            let after = &rest[open + 1..];
+            let close = after
+                .find('"')
+                .unwrap_or_else(|| panic!("unterminated string literal in hooks.ts"));
+            out.push(&after[..close]);
+            rest = &after[close + 1..];
+        }
+        out
+    }
+
+    /// A `|`-separated alternation, with the optional-last-char form expanded into its two
+    /// literal spellings, shortest first — exactly what the Rust word lists hold.
+    fn alternation(text: &str) -> Vec<&str> {
+        text.split('|')
+            .flat_map(|word| match word.strip_suffix('?') {
+                Some(base) => vec![&base[..base.len() - 1], base],
+                None => vec![word],
+            })
+            .collect()
+    }
+
+    /// The alternation inside the one capture group of an anchored regex: everything after `(`.
+    fn group(text: &str) -> &str {
+        let open = text.find('(').expect("the regex group opens");
+        &text[open + 1..]
+    }
+
+    #[test]
+    fn negative_tokens_and_dispatch_marker_match_hooks_ts() {
+        let hooks = hooks_source();
+        assert_eq!(
+            quoted(window(&hooks, "export const NEGATIVE", "]")),
+            NEGATIVE
+        );
+        assert_eq!(
+            quoted(window(&hooks, "export const DISPATCH_MARKER", ";")),
+            [DISPATCH_MARKER]
+        );
+    }
+
+    #[test]
+    fn question_openers_match_the_question_regex_alternation() {
+        let hooks = hooks_source();
+        assert_eq!(
+            alternation(group(window(&hooks, "const QUESTION", ")"))),
+            QUESTION_OPENERS
+        );
+    }
+
+    #[test]
+    fn trivial_words_match_the_trivial_regex_alternation() {
+        let hooks = hooks_source();
+        let trivial = window(&hooks, "const TRIVIAL", ";");
+        let typo = trivial.find("typos?").expect("the typo alternative");
+        assert_eq!(
+            alternation(&trivial[typo..typo + "typos?".len()]),
+            TYPO_WORDS
+        );
+        let rename = trivial.find("^rename").expect("the rename alternative");
+        assert_eq!(
+            &trivial[rename + 1..rename + 1 + "rename".len()],
+            RENAME_WORD
+        );
+    }
+
+    #[test]
+    fn sdlc_phrases_match_the_sdlc_regex_alternation() {
+        let hooks = hooks_source();
+        assert_eq!(
+            alternation(group(window(&hooks, "const SDLC", ")"))),
+            SDLC_PHRASES
+        );
+    }
+
+    #[test]
+    fn uplift_roots_match_the_uplift_root_regex_alternation() {
+        let hooks = hooks_source();
+        assert_eq!(
+            alternation(group(window(&hooks, "const UPLIFT_ROOT", ")"))),
+            UPLIFT_ROOTS
+        );
+    }
 }

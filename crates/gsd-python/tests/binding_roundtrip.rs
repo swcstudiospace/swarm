@@ -20,11 +20,13 @@
 //! `E-INPUT` error. `cargo test` links libpython, so these tests exercise
 //! the real Python object conversions without needing a wheel build.
 
+use _native::pure;
 use _native::pyo3_conversion::CheckedValue;
-use _native::pyo3_errors::{guard, BridgeError};
+use _native::pyo3_errors::{bridge_from_py_type, guard, BridgeError};
 use _native::pyo3_module::{registry_version, submission_receipt, topo_order};
+use gsd_codes::ErrorCode;
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyString};
+use pyo3::types::{PyDict, PyList, PyString};
 use std::ffi::CString;
 
 /// Extract a Python value to the checked contract.
@@ -330,5 +332,177 @@ fn lists_and_strings_from_rust_are_fresh_copies() {
         owned.push_str("-changed");
         let back: String = obj.extract().unwrap();
         assert_eq!(back, "node");
+    });
+}
+
+/// Loads the repo's `swarm/errors.py` standalone (importlib file load), bypassing the `swarm`
+/// package `__init__`: importing the package would try to load the native extension, and the
+/// test binary must not require a built wheel (maturin's layout is the contract; `cargo test`
+/// links libpython instead). `errors.py` itself is stdlib-only, so the load is self-contained.
+/// Returns the `ErrorCode` enum class and its seven values — the DRY source of the code list.
+fn swarm_error_codes(py: Python<'_>) -> (Bound<'_, PyAny>, Vec<String>) {
+    let util = py.import("importlib.util").expect("importlib.util");
+    let path = format!("{}/../../swarm/errors.py", env!("CARGO_MANIFEST_DIR"));
+    let spec = util
+        .call_method1(
+            "spec_from_file_location",
+            ("_swarm_errors_oracle", path.as_str()),
+        )
+        .expect("a spec for swarm/errors.py");
+    let module = util
+        .call_method1("module_from_spec", (&spec,))
+        .expect("a module object for swarm/errors.py");
+    spec.getattr("loader")
+        .expect("the spec loader")
+        .call_method1("exec_module", (&module,))
+        .expect("swarm/errors.py executes standalone");
+    let enum_cls = module.getattr("ErrorCode").expect("the ErrorCode enum");
+    let locals = PyDict::new(py);
+    locals
+        .set_item("ErrorCode", &enum_cls)
+        .expect("eval locals");
+    let code = CString::new("[e.value for e in ErrorCode]").expect("fixture source has no NUL");
+    let values: Vec<String> = py
+        .eval(&code, None, Some(&locals))
+        .expect("the enum's values")
+        .extract()
+        .expect("a list of strings");
+    (enum_cls, values)
+}
+
+/// R18 (SPE-39179): each of the seven `gsd_codes::ErrorCode` values converts to the
+/// Python-visible representation (the `swarm.errors.ErrorCode` value the wire codes mirror)
+/// and back, with exact round-trip identity both ways. The code list is reused from
+/// `swarm/errors.py` itself, never duplicated here.
+#[test]
+fn every_error_code_round_trips_python_visible_exactly() {
+    Python::initialize();
+    Python::attach(|py| {
+        let (enum_cls, values) = swarm_error_codes(py);
+        assert_eq!(
+            values.len(),
+            7,
+            "swarm.errors.ErrorCode declares seven codes"
+        );
+        // The crate's wire order is swarm/errors.py's declaration order, byte-exact.
+        assert_eq!(
+            pure::wire_codes(),
+            values.iter().map(String::as_str).collect::<Vec<_>>(),
+            "{values:?}"
+        );
+        // Python -> Rust: every swarm/errors.py value is the exact wire string of the variant
+        // it maps to (the crate's parser is exact and case-sensitive; anything else is refused).
+        for value in &values {
+            let code = pure::code_from_wire(value)
+                .unwrap_or_else(|_| panic!("swarm.errors value {value} is unknown to the crate"));
+            assert_eq!(code.as_str(), *value, "exact identity for {value}");
+        }
+        // Rust -> Python: every crate code constructs exactly the swarm.errors member whose
+        // value is its own wire string — the same seven codes in the same order.
+        for code in pure::CODES {
+            let member = enum_cls
+                .call1((code.as_str(),))
+                .expect("every crate code is a swarm.errors value");
+            let value: String = member
+                .getattr("value")
+                .expect("the member's value")
+                .extract()
+                .expect("a string value");
+            assert_eq!(value, code.as_str(), "exact identity for {}", code.as_str());
+        }
+    });
+}
+
+/// R18 (SPE-39179): the extension's error conversion path end to end — Rust `BridgeError` ->
+/// wire message -> Python exception (its Python-visible representation) ->
+/// `bridge_from_py_type` -> typed Rust error with the same code. The four cases whose
+/// exception class is theirs alone round-trip to the identical `ErrorCode`; Capacity is the
+/// one documented non-identity and is pinned separately below.
+#[test]
+fn error_conversion_path_round_trips_through_the_python_exception() {
+    let cases: [(&'static str, BridgeError); 4] = [
+        (
+            "graph_validate",
+            BridgeError::InvalidInput {
+                op: "graph_validate",
+                detail: "duplicate node".to_owned(),
+            },
+        ),
+        (
+            "graph_schedule",
+            BridgeError::Cycle {
+                op: "graph_schedule",
+            },
+        ),
+        (
+            "error_from_py",
+            BridgeError::Unclassified {
+                op: "error_from_py",
+                detail: "unclassified exception SomethingNew: bad".to_owned(),
+            },
+        ),
+        ("tool_invoke", BridgeError::Internal { op: "tool_invoke" }),
+    ];
+    for (op, error) in cases {
+        let code = error.code();
+        assert!(
+            error.wire().starts_with(&format!("{code}: {op} failed:")),
+            "{}",
+            error.wire()
+        );
+        Python::initialize();
+        Python::attach(|py| {
+            let pyerr = error.to_pyerr();
+            let type_name = pyerr
+                .get_type(py)
+                .name()
+                .map(|name| name.to_string())
+                .unwrap_or_else(|_| "<unknown>".to_owned());
+            let message = pyerr
+                .value(py)
+                .str()
+                .map(|text| text.to_string())
+                .unwrap_or_default();
+            // The Python-visible representation carries the wire code exactly.
+            assert!(
+                message.starts_with(&format!("{code}: ")),
+                "{type_name}: {message}"
+            );
+            // Python -> Rust: the exception converts back to the same ErrorCode.
+            let back = bridge_from_py_type(op, &type_name, &message);
+            assert_eq!(back.code(), code, "{type_name}: {message}");
+        });
+    }
+    // Capacity is the one documented non-identity at the class level: the way back re-derives
+    // the class from the exception TYPE (`NativeInputError`), so a forged prefix cannot change
+    // the class — while the wire code stays visible in the message and still parses back to
+    // E-CAPACITY. The code's round trip is exact; only the exception class is re-derived.
+    let capacity = BridgeError::Capacity {
+        op: "conversion",
+        detail: "list cap".to_owned(),
+    };
+    Python::initialize();
+    Python::attach(|py| {
+        let pyerr = capacity.to_pyerr();
+        let type_name = pyerr
+            .get_type(py)
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|_| "<unknown>".to_owned());
+        let message = pyerr
+            .value(py)
+            .str()
+            .map(|text| text.to_string())
+            .unwrap_or_default();
+        assert_eq!(type_name, "NativeInputError", "{message}");
+        assert!(message.starts_with("E-CAPACITY: "), "{message}");
+        let back = bridge_from_py_type("conversion", &type_name, &message);
+        assert_eq!(back.code(), ErrorCode::Input, "the type decides: {message}");
+        let prefix = message.split(':').next().unwrap_or_default();
+        assert_eq!(
+            pure::code_from_wire(prefix),
+            Ok(ErrorCode::Capacity),
+            "{message}"
+        );
     });
 }

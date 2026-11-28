@@ -603,6 +603,78 @@ async fn conditional_update_race_is_e_contract_and_writes_nothing() {
     }
 }
 
+/// R20 regression (SPE-39179): the state-machine guard of the conditional update is the
+/// `AND state = <from>` condition itself, so one precondition decides both outcomes. The
+/// update applies while the row is in `from`; when it is not, the store refuses with a
+/// final `E-CONTRACT` and the previous state stays committed, with no audit row.
+#[tokio::test]
+async fn conditional_update_applies_on_the_guarded_state_and_refuses_with_the_previous_state_kept()
+{
+    let fixture = Fixture::new(false);
+    let store = fixture.open().await;
+
+    // The precondition holds: CREATED -> PLANNED commits, the row moves, the audit row lands.
+    let mut tx = store.begin().await.expect("begin");
+    tx.apply_state(&change("T-1", "CREATED", "PLANNED"))
+        .await
+        .expect("the guarded update applies while the row is in `from`");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        lines(
+            &fixture.path,
+            "SELECT quote(state) FROM tasks WHERE task_id='T-1'"
+        )
+        .await,
+        ["'PLANNED'"]
+    );
+    assert_eq!(
+        lines(
+            &fixture.path,
+            "SELECT quote(from_state)||'->'||quote(to_state) FROM transitions \
+             WHERE task_id='T-1' AND reason='because'"
+        )
+        .await,
+        ["'CREATED'->'PLANNED'"]
+    );
+
+    // The precondition no longer holds: a stale writer still offering CREATED is refused,
+    // and the committed PLANNED row is untouched.
+    let mut tx = store.begin().await.expect("begin");
+    let error = tx
+        .apply_state(&change("T-1", "CREATED", "CLAIMED"))
+        .await
+        .expect_err("the guard refuses a stale `from` state");
+    assert_error(
+        &error,
+        ErrorKind::ConcurrentTransition,
+        WriteState::Final,
+        ErrorCode::Contract,
+    );
+    assert_eq!(
+        error.message(),
+        "concurrent transition on T-1: expected CREATED"
+    );
+    tx.rollback().await.expect("rollback");
+    assert_eq!(
+        lines(
+            &fixture.path,
+            "SELECT quote(state) FROM tasks WHERE task_id='T-1'"
+        )
+        .await,
+        ["'PLANNED'"],
+        "previous state unchanged after the refused update"
+    );
+    assert_eq!(
+        lines(
+            &fixture.path,
+            "SELECT quote(count(*)) FROM transitions WHERE to_state='CLAIMED'"
+        )
+        .await,
+        ["0"],
+        "a refused update writes no audit row"
+    );
+}
+
 #[tokio::test]
 async fn a_duplicate_plan_column_is_refused_before_the_update_runs() {
     let fixture = Fixture::new(false);
