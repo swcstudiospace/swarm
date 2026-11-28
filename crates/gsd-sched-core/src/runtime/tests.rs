@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::fake::{Act, Cleanup, Fake, Inject, Phase, Task, PANIC_TEXT, WAIT};
+use super::fake::{Act, Cleanup, Fake, Inject, Phase, Task, CLOCK_START, PANIC_TEXT, WAIT};
 use super::{run, run_with, Runtime, LOOP_PANICKED, WORKER_PANICKED};
 use super::{WorkerResult, WORKER_NOT_STARTED};
 use crate::pool::Pool;
@@ -586,6 +586,36 @@ fn a_task_waiting_on_its_backoff_is_not_dispatched_until_the_wall_clock_reaches_
     );
     assert_eq!(summary.dispatched, 2);
     assert_eq!(summary.stopped, StopReason::NothingReady);
+}
+
+/// A run the loop has closed never sleeps for a backoff: the idle verdict holds `Sleep` only while the run is open
+/// (`Runtime::idle` tests `!self.closed`), so a `once` run whose only task sits in retry backoff from the start ends as
+/// `Closed` without waiting the hour-long backoff wall. The run finishing within the test's time limit is the proof
+/// that no sleep happened: the fake's wall clock never advances here, so a loop that slept would hang it.
+#[test]
+fn a_closed_run_does_not_sleep_for_a_backoff_and_ends_closed() {
+    let fake = Fake::new(vec![Task::new("T1").retry_after(CLOCK_START + 3600.0)]);
+    let summary = run_to_end(
+        &fake,
+        RunConfig {
+            once: true,
+            ..config(2)
+        },
+    );
+    let state = fake.lock();
+    let pass = state.passes.first().expect("the single pass was observed");
+    assert_eq!(pass.submitted, 0);
+    assert!(
+        pass.skipped
+            .iter()
+            .any(|(task, why)| task == "T1" && why.starts_with("backoff:")),
+        "the pass held T1 back for its backoff: {:?}",
+        pass.skipped
+    );
+    assert_eq!(summary.dispatched, 0);
+    assert_eq!(summary.rounds, 1);
+    assert!(summary.closed);
+    assert_eq!(summary.stopped, StopReason::Closed);
 }
 
 /// Replays `test_a_full_manager_refuses_instead_of_waiting_forever` (tests/test_scheduler_continuous.py:698): a worker that answers

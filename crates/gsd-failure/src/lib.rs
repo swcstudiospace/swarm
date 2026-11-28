@@ -1,6 +1,8 @@
 //! Failure domain isolation for GSD-Core: error taxonomy, circuit breakers, retry policy.
 //!
-//! Declarations only in this phase; behavior lands in later phases.
+//! The retry and circuit-breaker behavior runs behind the declared surfaces
+//! ([`FailureIsolation::retry`], [`CircuitBreaker`]); dead-letter queues and graceful
+//! degradation remain declarations for later phases.
 
 pub mod error_taxonomy_map;
 pub mod isolation;
