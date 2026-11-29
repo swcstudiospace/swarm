@@ -1495,14 +1495,10 @@ class TaskStore:
     def _row(self, row: sqlite3.Row) -> TaskRow:
         d = dict(row)
         for c in _JSON_COLS:
-            try:
-                d[c] = json.loads(d[c] or ("{}" if c == "budget" else "[]"))
-            except (json.JSONDecodeError, TypeError):
-                # Fail closed: a corrupt cell degrades to its empty container instead of
-                # aborting get/list; the row stays readable and the gate ledger treats
-                # the missing data as absent, never as passing.
-                _LOG.warning("corrupt JSON cell in column %r; using empty default", c)
-                d[c] = {} if c == "budget" else []
+            # Parity contract (transition_matrix vec-row-corrupt-*): a corrupt cell
+            # refuses the command instead of degrading. Do not guard this: the
+            # vectors pin refusal-on-corrupt as intended behavior.
+            d[c] = json.loads(d[c] or ("{}" if c == "budget" else "[]"))
         try:
             d["notes_json"] = json.loads(d["notes"]) if d.get("notes") else {}
             if not isinstance(d["notes_json"], dict):
