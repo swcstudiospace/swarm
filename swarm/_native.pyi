@@ -38,6 +38,10 @@ __all__ = [
     "registry_lookup",
     "error_from_py",
     "GraphReport",
+    "be_api_version",
+    "be_route_norm",
+    "be_openapi_path_params",
+    "be_route_collision",
 ]
 
 def wire_codes() -> list[str]: ...
@@ -296,4 +300,20 @@ def registry_lookup(name: str) -> str | None:
 
 def error_from_py(exc: BaseException) -> str:
     """The wire string for a Python exception, mapped via the bridge error table."""
+    ...
+
+def be_api_version() -> str:
+    """The backend route family version (``"be/1"``)."""
+    ...
+
+def be_route_norm(path: str) -> str:
+    """The normalized route shape: placeholders collapsed to ``{}``, query stripped, trailing slash removed."""
+    ...
+
+def be_openapi_path_params(template: str) -> dict[str, object]:
+    """The ``{params, param_count, duplicates}`` report for an OpenAPI path template; ``NativeInputError`` for a bad shape."""
+    ...
+
+def be_route_collision(routes: list[dict[str, str]]) -> dict[str, object]:
+    """The ``{routes_checked, collision_count, collisions}`` report for route entries; ``NativeInputError`` for a bad shape."""
     ...
