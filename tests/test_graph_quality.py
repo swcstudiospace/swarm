@@ -163,6 +163,7 @@ def song_29() -> list[str]:
             "be_api_version",
             "be_openapi_path_params",
             "be_route_collision",
+            "be_route_norm",
             "code_from_wire",
             "decode_reply_wire",
             "error_from_py",
