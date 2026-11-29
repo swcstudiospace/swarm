@@ -2,6 +2,8 @@
 //!
 //! Versioned, branchable, mergeable session state with conflict resolution.
 
+pub mod correlation_ref;
+pub mod handover_link;
 pub mod session_create;
 pub mod session_dispatch;
 pub mod session_join;

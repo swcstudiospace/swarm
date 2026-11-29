@@ -78,6 +78,7 @@ use gsd_route::{is_safe_id, jstr, obj_get, Fields, Json};
 
 use crate::apply::{decision_row, write_validated};
 use crate::approval::{self, gather, ApprovalKeys, ApprovalSource};
+use crate::correlation::{record_debt, set_correlation_id, DebtNote, ValidatedOp};
 use crate::error::{ErrorKind, WriteState, WriterError};
 use crate::plan::{has_non_finite, PlanValidator, PlanViolation, ValidatedPlan};
 use crate::store::{NewArtifact, NewTaskRow, TextColumn, Tx};
@@ -832,7 +833,18 @@ async fn resolve<'a>(sim: &mut Sim<'_>, op: &'a WriterOp, now: f64) -> Result<St
                 text,
             })
         }
-        WriterOp::CreateTask(task) => resolve_create(sim, task, now).await,
+        WriterOp::CreateTask(task) => match set_correlation_id(op) {
+            ValidatedOp::Set { .. } | ValidatedOp::KeepRow { .. } => {
+                resolve_create(sim, task, None, now).await
+            }
+            ValidatedOp::LegacyFlagged { debt, .. } => {
+                resolve_create(sim, task, Some(debt), now).await
+            }
+            ValidatedOp::Refused { reason, .. } => Err(OpsError::unsupported(format!(
+                "create_task: task {}: {reason}",
+                task.task_id
+            ))),
+        },
         WriterOp::SetDependsOn {
             task_id,
             depends_on,
@@ -917,9 +929,16 @@ async fn resolve_set_notes<'a>(
 }
 
 /// `create`: the id and value rules of [`NewTask`], then the row as Python writes it.
+///
+/// The correlation id is validated by `correlation::set_correlation_id` (the `resolve`
+/// caller) before the first write: a legacy empty id is admitted with its debt note recorded
+/// in the row's notes (accepted-but-flagged, never backfilled), an over-long id refuses the
+/// whole list with nothing written. The binding itself is `Tx::insert_task` — the sole writer
+/// of the column.
 async fn resolve_create<'a>(
     sim: &mut Sim<'_>,
     task: &'a NewTask,
+    debt: Option<DebtNote>,
     now: f64,
 ) -> Result<Step<'a>, OpsError> {
     if !is_safe_id(&task.task_id) {
@@ -935,7 +954,11 @@ async fn resolve_create<'a>(
             task.task_id
         )));
     }
-    let notes = Json::Obj(task.notes.clone());
+    let mut initial = task.notes.clone();
+    if let Some(debt) = debt {
+        record_debt(&mut initial, &debt);
+    }
+    let notes = Json::Obj(initial);
     for (what, value) in [
         ("inputs", &task.inputs),
         ("acceptance", &task.acceptance),
