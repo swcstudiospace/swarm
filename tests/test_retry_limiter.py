@@ -200,10 +200,10 @@ def test_limiter_rejects_bad_config(kw):
         AimdLimiter(**kw)
 
 
-# --- W1 review R1 fix-up (P3-9): Retry-After is clamped to SWARM_RETRY_AFTER_CAP_S ------------------------------------------
+# --- W1 review R1 fix-up (P3-9): Retry-After is clamped to SWARM_RETRY_CAP_S ------------------------------------------
 @pytest.mark.parametrize("huge", [86_400, 1e12, float("inf")])
 def test_huge_retry_after_is_clamped_to_the_retry_cap(monkeypatch, huge):
-    monkeypatch.delenv("SWARM_RETRY_AFTER_CAP_S", raising=False)
+    monkeypatch.delenv("SWARM_RETRY_CAP_S", raising=False)
     clock = FakeClock()
     lim = AimdLimiter(4, min_n=1, cooldown_s=10, clock=clock)
     lim.on_rate_limit(retry_after_s=huge)
@@ -217,7 +217,7 @@ def test_huge_retry_after_is_clamped_to_the_retry_cap(monkeypatch, huge):
 
 
 def test_retry_after_clamp_follows_the_env_cap_and_never_shortens_the_cooldown(monkeypatch):
-    monkeypatch.setenv("SWARM_RETRY_AFTER_CAP_S", "30")
+    monkeypatch.setenv("SWARM_RETRY_CAP_S", "30")
     clock = FakeClock()
     lim = AimdLimiter(4, min_n=1, cooldown_s=10, clock=clock)
     lim.on_rate_limit(retry_after_s=9999)

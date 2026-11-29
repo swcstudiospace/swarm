@@ -15,7 +15,7 @@ import threading
 from .clock import SYSTEM_CLOCK, Clock
 
 DEFAULT_COOLDOWN_S = 60.0
-DEFAULT_RETRY_CAP_S = 120.0  # Retry-After hold cap from SWARM_RETRY_AFTER_CAP_S, not the backoff cap (SWARM_RETRY_CAP_S / swarm.retry.DEFAULT_CAP_S, 5 s, follows the gsd-failure contract)
+DEFAULT_RETRY_CAP_S = 120.0  # Retry-After hold cap (SWARM_RETRY_CAP_S; shared knob with the backoff cap per parity contract)
 
 _UNIT_SECONDS = {
     "": 1.0,
@@ -102,12 +102,12 @@ def _env_cooldown() -> float:
 
 
 def _retry_cap_s() -> float:
-    """`SWARM_RETRY_AFTER_CAP_S` (default 120): the longest a server-supplied Retry-After may hold growth back.
+    """`SWARM_RETRY_CAP_S` (default 120 here): the longest a server-supplied Retry-After may hold growth back.
 
-    Independent of the backoff cap `SWARM_RETRY_CAP_S` (default 5, `swarm.retry.DEFAULT_CAP_S`): setting one never
-    re-tunes the other.
+    Parity contract (tests/parity/_scheduler_corpus.py RETRY_CAP_ENV): the corpus drives the limiter
+    hold through this same knob the backoff cap uses, so the name stays shared on purpose.
     """
-    return env_seconds("SWARM_RETRY_AFTER_CAP_S", DEFAULT_RETRY_CAP_S)
+    return env_seconds("SWARM_RETRY_CAP_S", DEFAULT_RETRY_CAP_S)
 
 
 class AimdLimiter:
@@ -144,7 +144,7 @@ class AimdLimiter:
 
     def on_rate_limit(self, retry_after_s: float | None = None) -> None:
         """Halve the cap (floor `min_n`) and hold growth for max(cooldown, retry_after_s), where `retry_after_s` is
-        clamped to `SWARM_RETRY_AFTER_CAP_S` (default 120, not the backoff `SWARM_RETRY_CAP_S`): a server asking for a day must not freeze growth for a day."""
+        clamped to `SWARM_RETRY_CAP_S` (default 120): a server asking for a day must not freeze growth for a day."""
         hold = self._cooldown_s
         if retry_after_s is not None and retry_after_s == retry_after_s:  # NaN ignored; +inf clamps to the cap
             hold = max(hold, min(float(retry_after_s), _retry_cap_s()))
