@@ -95,7 +95,7 @@ fn selector_returns_only_entries_idle_over_30d() {
         record("/wt/future", now + 100),
     ];
 
-    let due = due_worktrees(&snapshot, now);
+    let due = due_worktrees(&snapshot, now, RETENTION_SECS);
     let paths: Vec<&str> = due.iter().map(|r| r.path.as_str()).collect();
 
     // Retention vector: strictly idle > 30d; the exact 30d boundary holds,
@@ -107,7 +107,7 @@ fn selector_returns_only_entries_idle_over_30d() {
 
 #[test]
 fn selector_empty_snapshot_stays_empty() {
-    assert!(due_worktrees(&[], PROBE_NOW).is_empty());
+    assert!(due_worktrees(&[], PROBE_NOW, RETENTION_SECS).is_empty());
 }
 
 #[test]
@@ -122,7 +122,7 @@ fn report_is_dry_run_with_zero_deletions() {
 
     // Report-only vector: the report mirrors the due set exactly, carries
     // dry_run == true, and the snapshot is untouched (pure selector).
-    let due = due_worktrees(&snapshot, now);
+    let due = due_worktrees(&snapshot, now, RETENTION_SECS);
     let report = build_due_report(&due, now);
     assert!(report.dry_run);
     assert_eq!(report.generated_at_epoch_secs, now);
@@ -159,4 +159,42 @@ fn audit_sample_is_bounded_and_mutation_free() {
     assert_eq!(AUDIT_COVERAGE_DAYS, 7);
     let other_day = audit_sample(&snapshot, now + 3 * 86_400, 20);
     assert!(other_day.len() <= 20);
+}
+
+#[test]
+fn selector_honours_schedule_retention_not_the_global() {
+    let now = PROBE_NOW;
+    let snapshot = vec![
+        record("/wt/hold-10d", now - (10 * 86_400)),
+        record("/wt/due-40d", now - (40 * 86_400)),
+    ];
+    // A 7-day schedule retention due-lists the 10-day-idle entry the global
+    // 30-day retention would hold.
+    let custom = 7 * 86_400;
+    let due = due_worktrees(&snapshot, now, custom);
+    let paths: Vec<&str> = due.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, vec!["/wt/due-40d", "/wt/hold-10d"]);
+    // The default schedule agrees with the global constant.
+    assert_eq!(ReaperSchedule::default().retention_secs(), RETENTION_SECS);
+    let due_default = due_worktrees(&snapshot, now, ReaperSchedule::default().retention_secs());
+    let paths: Vec<&str> = due_default.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, vec!["/wt/due-40d"]);
+}
+
+#[test]
+fn audit_sample_early_return_and_top_n_match_full_sort() {
+    assert!(audit_sample(&[], PROBE_NOW, 5).is_empty());
+    let snapshot: Vec<WorktreeRecord> = (0..20u64)
+        .map(|i| record(&format!("/wt/tree-{i:02}"), PROBE_NOW - i * 86_400))
+        .collect();
+    assert!(audit_sample(&snapshot, PROBE_NOW, 0).is_empty());
+    // The kept head is the lexicographically smallest N paths of the shard.
+    for max in [1, 3, 5, 19, 20, 50] {
+        let top = audit_sample(&snapshot, PROBE_NOW, max);
+        assert!(top.len() <= max);
+        let paths: Vec<&str> = top.iter().map(|r| r.path.as_str()).collect();
+        let mut sorted = paths.clone();
+        sorted.sort();
+        assert_eq!(paths, sorted, "kept head is path-sorted (max={max})");
+    }
 }

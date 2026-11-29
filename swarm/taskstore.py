@@ -4,7 +4,9 @@ Only A01 (orchestrator) may call `transition`
 other agents call `report_status`,
 which is validated and applied by the orchestrator scripts.
 """
+
 from __future__ import annotations
+import threading
 import builtins
 import json
 import logging
@@ -62,8 +64,7 @@ SATISFIED_STATES = {S.IN_REVIEW.value, S.APPROVED.value, S.DONE.value}
 # A gate task in one of these states had its result accepted by apply_result (never refused, FAILED or BLOCKED).
 ACCEPTED_ISSUER_STATES = frozenset({S.IN_REVIEW.value, S.APPROVED.value, S.DONE.value})
 DEFAULT_MAX_ATTEMPTS = 3
-GATES_BY_RISK = {"low": ["review"], "medium": ["review", "quality"],
-                 "high": ["review", "quality", "security", "release"]}
+GATES_BY_RISK = {"low": ["review"], "medium": ["review", "quality"], "high": ["review", "quality", "security", "release"]}
 
 _LOG = logging.getLogger(__name__)
 
@@ -198,12 +199,31 @@ _JSON_COLS = ("inputs", "outputs", "acceptance", "budget", "depends_on")
 # Column identifiers cannot be bound parameters, so they are taken only from
 # this allowlist (never from caller input); every value stays a `?` parameter.
 # `task_id` is excluded: it is the row key, never an updatable column.
-_TASK_COLUMNS = frozenset({
-    "correlation_id", "parent_id", "dag_depth", "capability", "agent_id",
-    "title", "inputs", "outputs", "acceptance", "budget", "risk_class",
-    "priority", "state", "attempt", "max_attempts", "rework_loops",
-    "depends_on", "assigned_to", "notes", "created_at", "updated_at",
-})
+_TASK_COLUMNS = frozenset(
+    {
+        "correlation_id",
+        "parent_id",
+        "dag_depth",
+        "capability",
+        "agent_id",
+        "title",
+        "inputs",
+        "outputs",
+        "acceptance",
+        "budget",
+        "risk_class",
+        "priority",
+        "state",
+        "attempt",
+        "max_attempts",
+        "rework_loops",
+        "depends_on",
+        "assigned_to",
+        "notes",
+        "created_at",
+        "updated_at",
+    }
+)
 _APPLY_EXTRA_COLUMNS = frozenset({"rework_loops", "notes", "attempt"})
 
 
@@ -238,27 +258,42 @@ def connect_readonly(path: str | Path, *, timeout: float = 30) -> sqlite3.Connec
     """A read-only connection to the existing Task Store file at `path`, which creates nothing beside it (no -journal,
     -wal or -shm). Only a WAL database makes SQLite create a sidecar on a read-only open, so the open depends on what is
     there: with a -wal file, the existing -shm is used read-only (`readonly_shm`), and a missing -shm is an explicit error;
-    with no -wal, every commit is in the main file, and `immutable` reads it without locks or sidecars. A writer that
-    starts after that check can make the read stale or fail, never create a file. A rollback-journal database needs no
-    sidecar to read. Raises sqlite3.Error when the file is absent, is not a database or cannot be read."""
+    with no -wal, every commit is in the main file, and `immutable` reads it without locks or sidecars. A rollback-journal
+    database needs no sidecar to read. The pre-open check races a writer that starts a WAL between the check and the
+    open, so the open is optimistic: try the checked mode first, then retry the other read-only modes on failure.
+    Every candidate is a read-only mode, so a retry never creates a file; a stale read is still possible when the
+    writer commits after the open. Raises sqlite3.Error when the file is absent, is not a database or cannot be read."""
     db = Path(os.path.abspath(path))
     if Path(f"{db}-wal").exists():
-        params = "mode=ro&readonly_shm=1"
+        primary = "mode=ro&readonly_shm=1"
     elif _is_wal_database(db):
-        params = "mode=ro&immutable=1"
+        primary = "mode=ro&immutable=1"
     else:
-        params = "mode=ro"
-    conn = sqlite3.connect(f"{db.as_uri()}?{params}", uri=True, timeout=timeout)
-    try:
-        conn.execute("PRAGMA query_only=ON")
-    except sqlite3.Error:
-        conn.close()
-        raise
-    return conn
+        primary = "mode=ro"
+    candidates = [primary]
+    for params in ("mode=ro&readonly_shm=1", "mode=ro&immutable=1", "mode=ro"):
+        if params not in candidates:
+            candidates.append(params)
+    last: sqlite3.Error | None = None
+    for params in candidates:
+        try:
+            conn = sqlite3.connect(f"{db.as_uri()}?{params}", uri=True, timeout=timeout)
+            try:
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            except sqlite3.Error:
+                conn.close()
+                raise
+            return conn
+        except sqlite3.Error as exc:
+            last = exc
+            continue
+    raise last  # type: ignore[misc] - candidates is non-empty so last is always set
 
 
 class TaskStore:
     def __init__(self, path: str | Path | None = None, *, root: str | Path | None = None, read_only: bool = False):
+        self._tx_lock = threading.RLock()  # serializes outermost BEGIN..COMMIT and _tx_depth mutation across threads
         if read_only:  # a read route: an existing store, opened without creating anything; no schema, no migration
             self.path = Path(path) if path else swarm_dir(root) / "tasks.db"
             self.conn = connect_readonly(self.path)
@@ -305,8 +340,10 @@ class TaskStore:
         """D-14: in-place, idempotent add of the signed-envelope columns to a v1 verdicts table.
         No backup is taken; legacy rows keep NULL envelope_json and count as missing."""
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(verdicts)")}
-        for col, ddl in (("envelope_json", "ALTER TABLE verdicts ADD COLUMN envelope_json TEXT"),
-                         ("sig", "ALTER TABLE verdicts ADD COLUMN sig TEXT")):
+        for col, ddl in (
+            ("envelope_json", "ALTER TABLE verdicts ADD COLUMN envelope_json TEXT"),
+            ("sig", "ALTER TABLE verdicts ADD COLUMN sig TEXT"),
+        ):
             if col in cols:
                 continue
             try:
@@ -318,54 +355,89 @@ class TaskStore:
 
     def _commit(self) -> None:
         """Commit unless inside transaction(); the outermost transaction() commits."""
-        if self._tx_depth == 0:
-            self.conn.commit()
+        with self._tx_lock:
+            if self._tx_depth == 0:
+                self.conn.commit()
 
     @contextmanager
     def transaction(self) -> Iterator[TaskStore]:
         """All-or-nothing block: BEGIN IMMEDIATE (write lock) on outermost entry,
         commit on success, rollback on exception. Nested entries join the outer one."""
-        if self._tx_depth == 0:
-            if self.conn.in_transaction:
-                self.conn.commit()
-            self.conn.execute("BEGIN IMMEDIATE")
-        self._tx_depth += 1
-        try:
-            yield self
-        except BaseException:
+        with self._tx_lock:
+            if self._tx_depth == 0:
+                if self.conn.in_transaction:
+                    # A stray implicit transaction is unrelated work left open outside any
+                    # transaction() block; rolling back (never committing) keeps it out of
+                    # the new block instead of silently merging it in.
+                    self.conn.rollback()
+                self.conn.execute("BEGIN IMMEDIATE")
+            self._tx_depth += 1
+            try:
+                yield self
+            except BaseException:
+                self._tx_depth -= 1
+                if self._tx_depth == 0:
+                    self._live_dirty = False  # rolled back: nothing to publish
+                    self.conn.rollback()
+                raise
             self._tx_depth -= 1
             if self._tx_depth == 0:
-                self._live_dirty = False  # rolled back: nothing to publish
-                self.conn.rollback()
-            raise
-        self._tx_depth -= 1
-        if self._tx_depth == 0:
-            try:
-                self.conn.commit()
-            except BaseException:
-                self._live_dirty = False  # not committed: nothing to publish
-                self.conn.rollback()
-                raise
-            if self._live_dirty:  # after the write lock is released
-                self._live_dirty = False
-                self._notify_committed()
+                try:
+                    self.conn.commit()
+                except BaseException:
+                    self._live_dirty = False  # not committed: nothing to publish
+                    self.conn.rollback()
+                    raise
+                if self._live_dirty:  # after the write lock is released
+                    self._live_dirty = False
+                    self._notify_committed()
 
     # ---- CRUD -------------------------------------------------------------
-    def create(self, *, task_id: str, correlation_id: str, capability: str, title: str = "",
-               parent_id: str | None = None, dag_depth: int = 0, inputs: object = None, acceptance: object = None,
-               budget: object = None, risk_class: str = "low", priority: str = "P2", depends_on: object = None,
-               agent_id: str | None = None, max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-               notes: dict[str, Any] | None = None) -> TaskRow:
+    def create(
+        self,
+        *,
+        task_id: str,
+        correlation_id: str,
+        capability: str,
+        title: str = "",
+        parent_id: str | None = None,
+        dag_depth: int = 0,
+        inputs: object = None,
+        acceptance: object = None,
+        budget: object = None,
+        risk_class: str = "low",
+        priority: str = "P2",
+        depends_on: object = None,
+        agent_id: str | None = None,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        notes: dict[str, Any] | None = None,
+    ) -> TaskRow:
         now = time.time()
         self.conn.execute(
             "INSERT INTO tasks (task_id, correlation_id, parent_id, dag_depth, capability, agent_id, title,"
             " inputs, acceptance, budget, risk_class, priority, state, depends_on, max_attempts,"
             " notes, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (task_id, correlation_id, parent_id, dag_depth, capability, agent_id, title,
-             json.dumps(inputs or []), json.dumps(acceptance or []),
-             json.dumps(budget or {"max_tokens": 200000, "max_wall_s": 1800, "max_cost_usd": 5}),
-             risk_class, priority, S.CREATED.value, json.dumps(depends_on or []), max_attempts,
-             json.dumps(notes or {}), now, now))
+            (
+                task_id,
+                correlation_id,
+                parent_id,
+                dag_depth,
+                capability,
+                agent_id,
+                title,
+                json.dumps(inputs or []),
+                json.dumps(acceptance or []),
+                json.dumps(budget or {"max_tokens": 200000, "max_wall_s": 1800, "max_cost_usd": 5}),
+                risk_class,
+                priority,
+                S.CREATED.value,
+                json.dumps(depends_on or []),
+                max_attempts,
+                json.dumps(notes or {}),
+                now,
+                now,
+            ),
+        )
         self._log(task_id, None, S.CREATED, "system", "created")
         self._commit()
         return self.get(task_id)
@@ -397,8 +469,7 @@ class TaskStore:
         written = 0
         for node_id, predecessor_id, priority in edges:
             cursor = self.conn.execute(
-                "INSERT OR IGNORE INTO graph_edges (correlation_id, node_id, predecessor_id, priority, ts)"
-                " VALUES (?,?,?,?,?)",
+                "INSERT OR IGNORE INTO graph_edges (correlation_id, node_id, predecessor_id, priority, ts) VALUES (?,?,?,?,?)",
                 (correlation_id, node_id, predecessor_id, float(priority), now),
             )
             written += cursor.rowcount
@@ -419,8 +490,12 @@ class TaskStore:
         ]
 
     def record_capability_binding(
-        self, agent_id: str, capability: str, engine: str,
-        native_symbol: str | None, bound: int,
+        self,
+        agent_id: str,
+        capability: str,
+        engine: str,
+        native_symbol: str | None,
+        bound: int,
     ) -> None:
         """Upsert one capability binding row (one row per agent/capability/engine)."""
         self.conn.execute(
@@ -436,15 +511,24 @@ class TaskStore:
         """All recorded capability bindings, oldest first."""
         return [
             {
-                "agent_id": str(r["agent_id"]), "capability": str(r["capability"]), "engine": str(r["engine"]),
-                "native_symbol": r["native_symbol"], "bound": int(r["bound"] or 0),
+                "agent_id": str(r["agent_id"]),
+                "capability": str(r["capability"]),
+                "engine": str(r["engine"]),
+                "native_symbol": r["native_symbol"],
+                "bound": int(r["bound"] or 0),
             }
             for r in self.conn.execute("SELECT agent_id, capability, engine, native_symbol, bound FROM capability_bindings ORDER BY id")
         ]
 
     def record_parity_coverage(
-        self, entry_id: str, pack_id: str | None, native_outcome: str, python_outcome: str,
-        diverged: int, retry_divergence_ms: int, secret_leak: int,
+        self,
+        entry_id: str,
+        pack_id: str | None,
+        native_outcome: str,
+        python_outcome: str,
+        diverged: int,
+        retry_divergence_ms: int,
+        secret_leak: int,
     ) -> None:
         """Upsert one parity-coverage row (one row per entry/pack)."""
         self.conn.execute(
@@ -454,8 +538,7 @@ class TaskStore:
             " native_outcome=excluded.native_outcome, python_outcome=excluded.python_outcome,"
             " diverged=excluded.diverged, retry_divergence_ms=excluded.retry_divergence_ms,"
             " secret_leak=excluded.secret_leak, ts=excluded.ts",
-            (entry_id, pack_id, native_outcome, python_outcome, int(diverged),
-             int(retry_divergence_ms), int(secret_leak), time.time()),
+            (entry_id, pack_id, native_outcome, python_outcome, int(diverged), int(retry_divergence_ms), int(secret_leak), time.time()),
         )
         self._commit()
 
@@ -463,19 +546,26 @@ class TaskStore:
         """All recorded parity-coverage rows, oldest first."""
         return [
             {
-                "entry_id": str(r["entry_id"]), "pack_id": r["pack_id"],
-                "native_outcome": r["native_outcome"], "python_outcome": r["python_outcome"],
+                "entry_id": str(r["entry_id"]),
+                "pack_id": r["pack_id"],
+                "native_outcome": r["native_outcome"],
+                "python_outcome": r["python_outcome"],
                 "diverged": int(r["diverged"] or 0),
                 "retry_divergence_ms": int(r["retry_divergence_ms"] or 0),
                 "secret_leak": int(r["secret_leak"] or 0),
             }
             for r in self.conn.execute(
                 "SELECT entry_id, pack_id, native_outcome, python_outcome, diverged, retry_divergence_ms, secret_leak"
-                " FROM parity_coverage ORDER BY id")
+                " FROM parity_coverage ORDER BY id"
+            )
         ]
 
     def record_orchestrate_receipt(
-        self, correlation_id: str, task_id: str | None, plan_uri: str | None, result_uri: str | None,
+        self,
+        correlation_id: str,
+        task_id: str | None,
+        plan_uri: str | None,
+        result_uri: str | None,
     ) -> dict[str, Any]:
         """Upsert the one orchestrate receipt per correlation id (AC-45/46)."""
         self.conn.execute(
@@ -499,8 +589,10 @@ class TaskStore:
         if row is None:
             return None
         return {
-            "correlation_id": str(row["correlation_id"]), "task_id": row["task_id"],
-            "plan_uri": row["plan_uri"], "result_uri": row["result_uri"],
+            "correlation_id": str(row["correlation_id"]),
+            "task_id": row["task_id"],
+            "plan_uri": row["plan_uri"],
+            "result_uri": row["result_uri"],
         }
 
     def record_quality_snapshot(self, crate_id: str, language: str, findings: int) -> None:
@@ -521,8 +613,12 @@ class TaskStore:
 
     # ---- self-improving creator facts (M-2026-003, SC-Creator) ----------
     def record_creator_request(
-        self, request_id: str, agent_id: str, creator_entries: int,
-        verdict_records: int, lost_requests: int,
+        self,
+        request_id: str,
+        agent_id: str,
+        creator_entries: int,
+        verdict_records: int,
+        lost_requests: int,
     ) -> None:
         """Upsert one creator request row (one row per request id)."""
         self.conn.execute(
@@ -531,8 +627,7 @@ class TaskStore:
             " ON CONFLICT(request_id) DO UPDATE SET agent_id=excluded.agent_id,"
             " creator_entries=excluded.creator_entries, verdict_records=excluded.verdict_records,"
             " lost_requests=excluded.lost_requests, ts=excluded.ts",
-            (request_id, agent_id, int(creator_entries), int(verdict_records),
-             int(lost_requests), time.time()),
+            (request_id, agent_id, int(creator_entries), int(verdict_records), int(lost_requests), time.time()),
         )
         self._commit()
 
@@ -540,26 +635,28 @@ class TaskStore:
         """All recorded creator requests, oldest first."""
         return [
             {
-                "request_id": str(r["request_id"]), "agent_id": str(r["agent_id"]),
+                "request_id": str(r["request_id"]),
+                "agent_id": str(r["agent_id"]),
                 "creator_entries": int(r["creator_entries"] or 0),
                 "verdict_records": int(r["verdict_records"] or 0),
                 "lost_requests": int(r["lost_requests"] or 0),
             }
             for r in self.conn.execute(
-                "SELECT request_id, agent_id, creator_entries, verdict_records, lost_requests"
-                " FROM creator_requests ORDER BY id")
+                "SELECT request_id, agent_id, creator_entries, verdict_records, lost_requests FROM creator_requests ORDER BY id"
+            )
         ]
 
     def record_creator_gaps(
-        self, sessions_checked: int, gap_records: int,
-        uncounted_gaps: int, dangling_links: int,
+        self,
+        sessions_checked: int,
+        gap_records: int,
+        uncounted_gaps: int,
+        dangling_links: int,
     ) -> None:
         """Append one gap-listing aggregate row (AC-63/64)."""
         self.conn.execute(
-            "INSERT INTO creator_gaps (sessions_checked, gap_records, uncounted_gaps, dangling_links, ts)"
-            " VALUES (?,?,?,?,?)",
-            (int(sessions_checked), int(gap_records), int(uncounted_gaps),
-             int(dangling_links), time.time()),
+            "INSERT INTO creator_gaps (sessions_checked, gap_records, uncounted_gaps, dangling_links, ts) VALUES (?,?,?,?,?)",
+            (int(sessions_checked), int(gap_records), int(uncounted_gaps), int(dangling_links), time.time()),
         )
         self._commit()
 
@@ -572,13 +669,14 @@ class TaskStore:
                 "uncounted_gaps": int(r["uncounted_gaps"] or 0),
                 "dangling_links": int(r["dangling_links"] or 0),
             }
-            for r in self.conn.execute(
-                "SELECT sessions_checked, gap_records, uncounted_gaps, dangling_links"
-                " FROM creator_gaps ORDER BY id")
+            for r in self.conn.execute("SELECT sessions_checked, gap_records, uncounted_gaps, dangling_links FROM creator_gaps ORDER BY id")
         ]
 
     def record_capability_register(
-        self, capability_id: str, owner: str, test_records: int,
+        self,
+        capability_id: str,
+        owner: str,
+        test_records: int,
     ) -> None:
         """Upsert one capability register row (one row per capability id)."""
         self.conn.execute(
@@ -594,11 +692,11 @@ class TaskStore:
         """All recorded capability register rows, oldest first."""
         return [
             {
-                "capability_id": str(r["capability_id"]), "owner": r["owner"],
+                "capability_id": str(r["capability_id"]),
+                "owner": r["owner"],
                 "test_records": int(r["test_records"] or 0),
             }
-            for r in self.conn.execute(
-                "SELECT capability_id, owner, test_records FROM capability_registers ORDER BY id")
+            for r in self.conn.execute("SELECT capability_id, owner, test_records FROM capability_registers ORDER BY id")
         ]
 
     def capability_register(self, capability_id: str) -> dict[str, Any] | None:
@@ -610,20 +708,33 @@ class TaskStore:
         if row is None:
             return None
         return {
-            "capability_id": str(row["capability_id"]), "owner": row["owner"],
+            "capability_id": str(row["capability_id"]),
+            "owner": row["owner"],
             "test_records": int(row["test_records"] or 0),
         }
 
     def record_capability_revision(
-        self, capability_id: str, regressions: int, improvement_records: int,
-        divergence_cases: int, paired_runs: int, wall_clock_parity: int,
+        self,
+        capability_id: str,
+        regressions: int,
+        improvement_records: int,
+        divergence_cases: int,
+        paired_runs: int,
+        wall_clock_parity: int,
     ) -> None:
         """Append one capability revision row (AC-67/68)."""
         self.conn.execute(
             "INSERT INTO capability_revisions (capability_id, regressions, improvement_records,"
             " divergence_cases, paired_runs, wall_clock_parity, ts) VALUES (?,?,?,?,?,?,?)",
-            (capability_id, int(regressions), int(improvement_records),
-             int(divergence_cases), int(paired_runs), int(wall_clock_parity), time.time()),
+            (
+                capability_id,
+                int(regressions),
+                int(improvement_records),
+                int(divergence_cases),
+                int(paired_runs),
+                int(wall_clock_parity),
+                time.time(),
+            ),
         )
         self._commit()
 
@@ -647,8 +758,13 @@ class TaskStore:
         ]
 
     def record_specialist(
-        self, agent_id: str, domain: str, capability_set: int,
-        owner_records: int, active_workers: int, worker_cap: int,
+        self,
+        agent_id: str,
+        domain: str,
+        capability_set: int,
+        owner_records: int,
+        active_workers: int,
+        worker_cap: int,
         spawns_beyond_cap: int,
     ) -> None:
         """Upsert one specialist record (one row per agent id)."""
@@ -659,8 +775,16 @@ class TaskStore:
             " capability_set=excluded.capability_set, owner_records=excluded.owner_records,"
             " active_workers=excluded.active_workers, worker_cap=excluded.worker_cap,"
             " spawns_beyond_cap=excluded.spawns_beyond_cap, ts=excluded.ts",
-            (agent_id, domain, int(capability_set), int(owner_records),
-             int(active_workers), int(worker_cap), int(spawns_beyond_cap), time.time()),
+            (
+                agent_id,
+                domain,
+                int(capability_set),
+                int(owner_records),
+                int(active_workers),
+                int(worker_cap),
+                int(spawns_beyond_cap),
+                time.time(),
+            ),
         )
         self._commit()
 
@@ -668,7 +792,8 @@ class TaskStore:
         """All recorded specialist records, oldest first."""
         return [
             {
-                "agent_id": str(r["agent_id"]), "domain": r["domain"],
+                "agent_id": str(r["agent_id"]),
+                "domain": r["domain"],
                 "capability_set": int(r["capability_set"] or 0),
                 "owner_records": int(r["owner_records"] or 0),
                 "active_workers": int(r["active_workers"] or 0),
@@ -677,13 +802,20 @@ class TaskStore:
             }
             for r in self.conn.execute(
                 "SELECT agent_id, domain, capability_set, owner_records, active_workers,"
-                " worker_cap, spawns_beyond_cap FROM specialists ORDER BY id")
+                " worker_cap, spawns_beyond_cap FROM specialists ORDER BY id"
+            )
         ]
 
     def record_creator_run(
-        self, run_id: str, high_severity_findings: int, promotions: int,
-        refusal_records: int, credential_findings: int, secret_findings: int,
-        high_severity_violations: int, exit_code: int,
+        self,
+        run_id: str,
+        high_severity_findings: int,
+        promotions: int,
+        refusal_records: int,
+        credential_findings: int,
+        secret_findings: int,
+        high_severity_violations: int,
+        exit_code: int,
     ) -> None:
         """Upsert one creator run row (one row per run id)."""
         self.conn.execute(
@@ -695,9 +827,17 @@ class TaskStore:
             " credential_findings=excluded.credential_findings, secret_findings=excluded.secret_findings,"
             " high_severity_violations=excluded.high_severity_violations, exit_code=excluded.exit_code,"
             " ts=excluded.ts",
-            (run_id, int(high_severity_findings), int(promotions), int(refusal_records),
-             int(credential_findings), int(secret_findings), int(high_severity_violations),
-             int(exit_code), time.time()),
+            (
+                run_id,
+                int(high_severity_findings),
+                int(promotions),
+                int(refusal_records),
+                int(credential_findings),
+                int(secret_findings),
+                int(high_severity_violations),
+                int(exit_code),
+                time.time(),
+            ),
         )
         self._commit()
 
@@ -724,8 +864,12 @@ class TaskStore:
 
     # ---- enterprise patterns, GSD mirrors, shelf, governance (M-2026-004) --
     def record_pattern_catalog(
-        self, codebase: str, catalog_entries: int, owners: int,
-        review_records: int, high_severity_violations: int,
+        self,
+        codebase: str,
+        catalog_entries: int,
+        owners: int,
+        review_records: int,
+        high_severity_violations: int,
     ) -> None:
         """Upsert one pattern catalog row (one row per codebase)."""
         self.conn.execute(
@@ -734,8 +878,7 @@ class TaskStore:
             " ON CONFLICT(codebase) DO UPDATE SET catalog_entries=excluded.catalog_entries,"
             " owners=excluded.owners, review_records=excluded.review_records,"
             " high_severity_violations=excluded.high_severity_violations, ts=excluded.ts",
-            (codebase, int(catalog_entries), int(owners), int(review_records),
-             int(high_severity_violations), time.time()),
+            (codebase, int(catalog_entries), int(owners), int(review_records), int(high_severity_violations), time.time()),
         )
         self._commit()
 
@@ -750,22 +893,33 @@ class TaskStore:
                 "high_severity_violations": int(r["high_severity_violations"] or 0),
             }
             for r in self.conn.execute(
-                "SELECT codebase, catalog_entries, owners, review_records,"
-                " high_severity_violations FROM pattern_catalogs ORDER BY id")
+                "SELECT codebase, catalog_entries, owners, review_records, high_severity_violations FROM pattern_catalogs ORDER BY id"
+            )
         ]
 
     def record_gsd_phase_mirrors(
-        self, phases_total: int, linear_issues: int, notion_pages: int,
-        duplicate_titles: int, sub_issues: int, orphaned_sub_issues: int,
+        self,
+        phases_total: int,
+        linear_issues: int,
+        notion_pages: int,
+        duplicate_titles: int,
+        sub_issues: int,
+        orphaned_sub_issues: int,
     ) -> None:
         """Append one GSD phase mirror aggregate row (AC-75/76)."""
         self.conn.execute(
             "INSERT INTO gsd_phase_mirrors (phases_total, linear_issues, notion_pages,"
             " duplicate_titles, sub_issues, orphaned_sub_issues, ts)"
             " VALUES (?,?,?,?,?,?,?)",
-            (int(phases_total), int(linear_issues), int(notion_pages),
-             int(duplicate_titles), int(sub_issues), int(orphaned_sub_issues),
-             time.time()),
+            (
+                int(phases_total),
+                int(linear_issues),
+                int(notion_pages),
+                int(duplicate_titles),
+                int(sub_issues),
+                int(orphaned_sub_issues),
+                time.time(),
+            ),
         )
         self._commit()
 
@@ -782,22 +936,41 @@ class TaskStore:
             }
             for r in self.conn.execute(
                 "SELECT phases_total, linear_issues, notion_pages, duplicate_titles,"
-                " sub_issues, orphaned_sub_issues FROM gsd_phase_mirrors ORDER BY id")
+                " sub_issues, orphaned_sub_issues FROM gsd_phase_mirrors ORDER BY id"
+            )
         ]
 
     def record_graph_status(
-        self, nodes: int, predecessor_links: int, start_node: str,
-        violations: int, stalled_nodes: int, stalled_unreported: int,
-        owners: int, active_workers: int, worker_cap: int, p95_ms: float,
+        self,
+        nodes: int,
+        predecessor_links: int,
+        start_node: str,
+        violations: int,
+        stalled_nodes: int,
+        stalled_unreported: int,
+        owners: int,
+        active_workers: int,
+        worker_cap: int,
+        p95_ms: float,
     ) -> None:
         """Append one graph status snapshot row (AC-77/78, NFR-P6)."""
         self.conn.execute(
             "INSERT INTO graph_statuses (nodes, predecessor_links, start_node, violations,"
             " stalled_nodes, stalled_unreported, owners, active_workers, worker_cap,"
             " p95_ms, ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (int(nodes), int(predecessor_links), start_node, int(violations),
-             int(stalled_nodes), int(stalled_unreported), int(owners),
-             int(active_workers), int(worker_cap), float(p95_ms), time.time()),
+            (
+                int(nodes),
+                int(predecessor_links),
+                start_node,
+                int(violations),
+                int(stalled_nodes),
+                int(stalled_unreported),
+                int(owners),
+                int(active_workers),
+                int(worker_cap),
+                float(p95_ms),
+                time.time(),
+            ),
         )
         self._commit()
 
@@ -819,12 +992,18 @@ class TaskStore:
             for r in self.conn.execute(
                 "SELECT nodes, predecessor_links, start_node, violations, stalled_nodes,"
                 " stalled_unreported, owners, active_workers, worker_cap, p95_ms"
-                " FROM graph_statuses ORDER BY id")
+                " FROM graph_statuses ORDER BY id"
+            )
         ]
 
     def record_tool_shelf_row(
-        self, capability: str, catalog_rows: int, duplicate_rows: int,
-        reuse_records: int, duplicate_requests: int, agents: int,
+        self,
+        capability: str,
+        catalog_rows: int,
+        duplicate_rows: int,
+        reuse_records: int,
+        duplicate_requests: int,
+        agents: int,
     ) -> None:
         """Upsert one shared shelf row (one row per capability)."""
         self.conn.execute(
@@ -834,8 +1013,7 @@ class TaskStore:
             " duplicate_rows=excluded.duplicate_rows, reuse_records=excluded.reuse_records,"
             " duplicate_requests=excluded.duplicate_requests, agents=excluded.agents,"
             " ts=excluded.ts",
-            (capability, int(catalog_rows), int(duplicate_rows),
-             int(reuse_records), int(duplicate_requests), int(agents), time.time()),
+            (capability, int(catalog_rows), int(duplicate_rows), int(reuse_records), int(duplicate_requests), int(agents), time.time()),
         )
         self._commit()
 
@@ -852,7 +1030,8 @@ class TaskStore:
             }
             for r in self.conn.execute(
                 "SELECT capability, catalog_rows, duplicate_rows, reuse_records,"
-                " duplicate_requests, agents FROM tool_shelf_rows ORDER BY id")
+                " duplicate_requests, agents FROM tool_shelf_rows ORDER BY id"
+            )
         ]
 
     def tool_shelf_row(self, capability: str) -> dict[str, Any] | None:
@@ -874,15 +1053,16 @@ class TaskStore:
         }
 
     def record_improvement_proposals(
-        self, sessions_checked: int, proposals: int,
-        uncounted_gaps: int, dangling_links: int,
+        self,
+        sessions_checked: int,
+        proposals: int,
+        uncounted_gaps: int,
+        dangling_links: int,
     ) -> None:
         """Append one improvement proposals aggregate row (AC-81/82)."""
         self.conn.execute(
-            "INSERT INTO improvement_proposals (sessions_checked, proposals, uncounted_gaps,"
-            " dangling_links, ts) VALUES (?,?,?,?,?)",
-            (int(sessions_checked), int(proposals), int(uncounted_gaps),
-             int(dangling_links), time.time()),
+            "INSERT INTO improvement_proposals (sessions_checked, proposals, uncounted_gaps, dangling_links, ts) VALUES (?,?,?,?,?)",
+            (int(sessions_checked), int(proposals), int(uncounted_gaps), int(dangling_links), time.time()),
         )
         self._commit()
 
@@ -896,14 +1076,20 @@ class TaskStore:
                 "dangling_links": int(r["dangling_links"] or 0),
             }
             for r in self.conn.execute(
-                "SELECT sessions_checked, proposals, uncounted_gaps, dangling_links"
-                " FROM improvement_proposals ORDER BY id")
+                "SELECT sessions_checked, proposals, uncounted_gaps, dangling_links FROM improvement_proposals ORDER BY id"
+            )
         ]
 
     def record_promotion_gate(
-        self, proposal_id: str, high_severity_findings: int, promotions: int,
-        refusal_records: int, approval_records: int, test_records: int,
-        credential_findings: int, secret_findings: int,
+        self,
+        proposal_id: str,
+        high_severity_findings: int,
+        promotions: int,
+        refusal_records: int,
+        approval_records: int,
+        test_records: int,
+        credential_findings: int,
+        secret_findings: int,
     ) -> None:
         """Upsert one promotion gate row (one row per proposal id)."""
         self.conn.execute(
@@ -916,9 +1102,17 @@ class TaskStore:
             " approval_records=excluded.approval_records, test_records=excluded.test_records,"
             " credential_findings=excluded.credential_findings,"
             " secret_findings=excluded.secret_findings, ts=excluded.ts",
-            (proposal_id, int(high_severity_findings), int(promotions),
-             int(refusal_records), int(approval_records), int(test_records),
-             int(credential_findings), int(secret_findings), time.time()),
+            (
+                proposal_id,
+                int(high_severity_findings),
+                int(promotions),
+                int(refusal_records),
+                int(approval_records),
+                int(test_records),
+                int(credential_findings),
+                int(secret_findings),
+                time.time(),
+            ),
         )
         self._commit()
 
@@ -938,7 +1132,8 @@ class TaskStore:
             for r in self.conn.execute(
                 "SELECT proposal_id, high_severity_findings, promotions, refusal_records,"
                 " approval_records, test_records, credential_findings, secret_findings"
-                " FROM promotion_gates ORDER BY id")
+                " FROM promotion_gates ORDER BY id"
+            )
         ]
 
     def promotion_gate(self, proposal_id: str) -> dict[str, Any] | None:
@@ -962,7 +1157,6 @@ class TaskStore:
             "secret_findings": int(row["secret_findings"] or 0),
         }
 
-
     def update(self, task_id: str, **fields: object) -> TaskRow:
         cols: list[str] = []
         args: list[Any] = []
@@ -979,8 +1173,7 @@ class TaskStore:
         return self.get(task_id)
 
     # ---- state machine (A01 only) ----------------------------------------
-    def transition(self, task_id: str, to_state: TaskState | str, *, actor: str = "A01",
-                   reason: str = "") -> TaskRow:
+    def transition(self, task_id: str, to_state: TaskState | str, *, actor: str = "A01", reason: str = "") -> TaskRow:
         to_state = TaskState(to_state)
         # WR-02: read, legality/cap checks and every write run under one BEGIN IMMEDIATE write lock, so
         # concurrent callers serialize and a state change never commits without its audit row.
@@ -988,9 +1181,9 @@ class TaskStore:
             task = self.get(task_id)
             from_state = TaskState(task["state"])
             if to_state not in LEGAL_TRANSITIONS[from_state]:
-                raise SwarmError(ErrorCode.E_CONTRACT,
-                                 f"illegal transition {from_state.value} → {to_state.value} for {task_id}",
-                                 task_id=task_id)
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT, f"illegal transition {from_state.value} → {to_state.value} for {task_id}", task_id=task_id
+                )
             extra = {}
             if to_state is S.CHANGES_REQUESTED:
                 loops = task["rework_loops"] + 1
@@ -1006,7 +1199,7 @@ class TaskStore:
                         history = notes["rework_evidence"] = []
                     history.append(prior)
                 if loops > MAX_REWORK_LOOPS:
-                    to_state, reason = S.ESCALATED, f"rework loops exhausted ({loops-1}); {reason}"
+                    to_state, reason = S.ESCALATED, f"rework loops exhausted ({loops - 1}); {reason}"
                     if prior:
                         extra["notes"] = json.dumps(notes)
                     if S.ESCALATED not in LEGAL_TRANSITIONS[from_state]:
@@ -1024,22 +1217,21 @@ class TaskStore:
                 extra["attempt"] = attempt
             if to_state is S.APPROVED:
                 if os.environ.get("SWARM_REQUIRE_KEY") == "1" and not real_key_configured():
-                    raise SwarmError(ErrorCode.E_POLICY,
-                                     "fail-closed: SWARM_REQUIRE_KEY=1 but no signing key configured", task_id=task_id)
+                    raise SwarmError(ErrorCode.E_POLICY, "fail-closed: SWARM_REQUIRE_KEY=1 but no signing key configured", task_id=task_id)
                 if not real_key_configured() and insecure_dev_key() is None:
                     raise SwarmError(ErrorCode.E_POLICY, "fail-closed: no signing key configured", task_id=task_id)
                 # missing_gates includes a gate task's verified fail on an owned target (including itself)
                 # even when notes.gates is []; a non-gate task with gates [] and no fail is unchanged.
                 missing = self.missing_gates(task_id)
                 if missing:
-                    raise SwarmError(ErrorCode.E_POLICY,
-                                     f"fail-closed: {task_id} lacks passing gates {missing}", task_id=task_id)
+                    raise SwarmError(ErrorCode.E_POLICY, f"fail-closed: {task_id} lacks passing gates {missing}", task_id=task_id)
                 # T-05-31: every path (reconcile, `orch_status --transition`, the runner) applies the issuer rule, not
                 # only reconcile: a passing row whose gate task's result was never accepted approves nothing
                 unaccepted = self.unaccepted_gates(task_id)
                 if unaccepted:
-                    raise SwarmError(ErrorCode.E_POLICY,
-                                     f"fail-closed: {task_id} has unaccepted gates {sorted(unaccepted)}", task_id=task_id)
+                    raise SwarmError(
+                        ErrorCode.E_POLICY, f"fail-closed: {task_id} has unaccepted gates {sorted(unaccepted)}", task_id=task_id
+                    )
             self._apply(task_id, from_state, to_state, actor, reason, **extra)
         self._notify_committed()
         return self.get(task_id)
@@ -1047,18 +1239,20 @@ class TaskStore:
     def _notify_committed(self) -> None:
         """Post-commit observer: refresh `live.json` (best effort). Skipped inside an enclosing transaction() (not yet
         committed) and never raises; it runs after the write lock is released."""
-        if self._tx_depth:
-            self._live_dirty = True  # refreshed by the outermost transaction() once it has committed
-            return
+        with self._tx_lock:
+            if self._tx_depth:
+                self._live_dirty = True  # refreshed by the outermost transaction() once it has committed
+                return
         try:
             from . import telemetry  # lazy: keeps taskstore import cost unchanged
+
             telemetry.refresh_live(db_path=self.path, conn=self.conn)  # the commit is visible to the connection that made it
         except Exception:  # noqa: BLE001 - observer must never fail a committed transition
             import logging
+
             logging.getLogger("swarm.telemetry").warning("live.json refresh failed", exc_info=True)
 
-    def _apply(self, task_id: str, from_state: TaskState, to_state: TaskState, actor: str, reason: str,
-               **extra: object) -> None:
+    def _apply(self, task_id: str, from_state: TaskState, to_state: TaskState, actor: str, reason: str, **extra: object) -> None:
         """State write conditional on from_state plus its audit row; the caller's transaction() commits both."""
         bad = [k for k in extra if k not in _APPLY_EXTRA_COLUMNS]
         if bad:
@@ -1067,19 +1261,17 @@ class TaskStore:
         args: list[Any] = [to_state.value, *extra.values(), time.time(), task_id, from_state.value]
         cur = self.conn.execute(f"UPDATE tasks SET {', '.join(cols)} WHERE task_id=? AND state=?", args)
         if cur.rowcount != 1:
-            raise SwarmError(ErrorCode.E_CONTRACT, f"concurrent transition on {task_id}: expected {from_state.value}",
-                             task_id=task_id)
+            raise SwarmError(ErrorCode.E_CONTRACT, f"concurrent transition on {task_id}: expected {from_state.value}", task_id=task_id)
         self._log(task_id, from_state, to_state, actor, reason)
 
     def _log(self, task_id: str, from_state: TaskState | None, to_state: TaskState, actor: str, reason: str) -> None:
-        self.conn.execute("INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts)"
-                          " VALUES (?,?,?,?,?,?)",
-                          (task_id, from_state.value if from_state else None, to_state.value,
-                           actor, reason, time.time()))
+        self.conn.execute(
+            "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) VALUES (?,?,?,?,?,?)",
+            (task_id, from_state.value if from_state else None, to_state.value, actor, reason, time.time()),
+        )
 
     def history(self, task_id: str) -> builtins.list[TaskRow]:
-        return [dict(r) for r in self.conn.execute(
-            "SELECT * FROM transitions WHERE task_id=? ORDER BY id", (task_id,))]
+        return [dict(r) for r in self.conn.execute("SELECT * FROM transitions WHERE task_id=? ORDER BY id", (task_id,))]
 
     # ---- gates ------------------------------------------------------------
     def record_verdict(self, task_id: str, envelope: dict[str, Any]) -> None:
@@ -1089,14 +1281,24 @@ class TaskStore:
             raise SwarmError(ErrorCode.E_CONTRACT, f"verdict names {p['task_id']!r}, recorded on {task_id!r}", task_id=task_id)
         self.get(task_id)
         now = time.time()
-        self.conn.execute("INSERT INTO verdicts (task_id, gate, verdict, agent_id, findings, expires_at, ts,"
-                          " envelope_json, sig) VALUES (?,?,?,?,?,?,?,?,?)",
-                          (task_id, p["gate"], p["verdict"], envelope["source"], json.dumps(p["findings"]),
-                           now + p["expires_s"], now, json.dumps(envelope), envelope["sig"]))
+        self.conn.execute(
+            "INSERT INTO verdicts (task_id, gate, verdict, agent_id, findings, expires_at, ts,"
+            " envelope_json, sig) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                task_id,
+                p["gate"],
+                p["verdict"],
+                envelope["source"],
+                json.dumps(p["findings"]),
+                now + p["expires_s"],
+                now,
+                json.dumps(envelope),
+                envelope["sig"],
+            ),
+        )
         self._commit()
 
-    def latest_verdicts(self, task_id: str, *, include_stale: bool = False,
-                        verified_only: bool = False) -> dict[str, TaskRow]:
+    def latest_verdicts(self, task_id: str, *, include_stale: bool = False, verified_only: bool = False) -> dict[str, TaskRow]:
         """Latest verdict per gate. Verdicts issued before the task's last rework loop are stale
         (the producer changed the artifact) and are ignored unless include_stale=True.
         verified_only=True drops rows whose signed envelope does not verify or disagrees with the row or task."""
@@ -1111,8 +1313,7 @@ class TaskStore:
         """Highest-id row per gate of `task`, inserted at or after its last rework unless include_stale."""
         since = 0.0 if include_stale else _verdicts_since(task)
         out: dict[str, TaskRow] = {}
-        for r in self.conn.execute("SELECT * FROM verdicts WHERE task_id=? AND ts>=? ORDER BY id",
-                                   (task["task_id"], since)):
+        for r in self.conn.execute("SELECT * FROM verdicts WHERE task_id=? AND ts>=? ORDER BY id", (task["task_id"], since)):
             d = dict(r)
             d["findings"] = json.loads(d["findings"])
             out[d["gate"]] = d
@@ -1179,7 +1380,9 @@ class TaskStore:
             try:
                 target = task if target_id == tid else self.get(target_id)
             except SwarmError:
-                continue
+                # Fail closed: an owned target that cannot be retrieved leaves the gate
+                # requirement unresolved, so report the gate as missing rather than skipping it.
+                return gate
             row = self._latest_rows(target).get(gate)
             if row is None or self._check_row(target, gate, row, now) != "fail":
                 continue
@@ -1247,23 +1450,22 @@ class TaskStore:
 
     def gate_verdict_value_since(self, target: str, *, gate: str, gate_task_id: str, since: float) -> str | None:
         """The signed verdict of the latest row gate_verdict_since accepts (same filtering), else None."""
-        for r in self.conn.execute("SELECT envelope_json FROM verdicts WHERE task_id=? AND gate=? ORDER BY id DESC",
-                                   (target, gate)):
+        for r in self.conn.execute("SELECT envelope_json FROM verdicts WHERE task_id=? AND gate=? ORDER BY id DESC", (target, gate)):
             try:
                 p = validate_verdict(json.loads(r["envelope_json"]))
-                if (p["gate"] == gate and p["task_id"] == target and p.get("gate_task") == gate_task_id
-                        and float(p["issued_at"]) >= since):
+                if p["gate"] == gate and p["task_id"] == target and p.get("gate_task") == gate_task_id and float(p["issued_at"]) >= since:
                     return cast(str, p["verdict"])  # validate_verdict only checks that the key exists; a signed verdict is a string
             except Exception:
                 continue
         return None
 
     # ---- artifacts --------------------------------------------------------
-    def add_artifact(self, task_id: str, *, kind: str, uri: str, version: str = "1",
-                     digest: str = "", producer: str = "") -> None:
+    def add_artifact(self, task_id: str, *, kind: str, uri: str, version: str = "1", digest: str = "", producer: str = "") -> None:
         with self.transaction():
-            self.conn.execute("INSERT INTO artifacts (task_id, kind, uri, version, digest, producer, ts)"
-                              " VALUES (?,?,?,?,?,?,?)", (task_id, kind, uri, version, digest, producer, time.time()))
+            self.conn.execute(
+                "INSERT INTO artifacts (task_id, kind, uri, version, digest, producer, ts) VALUES (?,?,?,?,?,?,?)",
+                (task_id, kind, uri, version, digest, producer, time.time()),
+            )
             task = self.get(task_id)
             outputs = task["outputs"] + [{"kind": kind, "uri": uri, "version": version, "digest": digest}]
             self.update(task_id, outputs=outputs)
@@ -1280,14 +1482,23 @@ class TaskStore:
     def ready(self, correlation_id: str | None = None) -> builtins.list[TaskRow]:
         """Schedulable tasks: PLANNED/RETRY (or CREATED/VALIDATED) with all dependencies satisfied."""
         tasks = self.list(correlation_id=correlation_id)
-        return [t for t in tasks
-                if t["state"] in (S.PLANNED.value, S.RETRY.value, S.CREATED.value, S.VALIDATED.value)
-                and self.deps_satisfied(t, tasks)]
+        return [
+            t
+            for t in tasks
+            if t["state"] in (S.PLANNED.value, S.RETRY.value, S.CREATED.value, S.VALIDATED.value) and self.deps_satisfied(t, tasks)
+        ]
 
     def _row(self, row: sqlite3.Row) -> TaskRow:
         d = dict(row)
         for c in _JSON_COLS:
-            d[c] = json.loads(d[c] or ("{}" if c == "budget" else "[]"))
+            try:
+                d[c] = json.loads(d[c] or ("{}" if c == "budget" else "[]"))
+            except (json.JSONDecodeError, TypeError):
+                # Fail closed: a corrupt cell degrades to its empty container instead of
+                # aborting get/list; the row stays readable and the gate ledger treats
+                # the missing data as absent, never as passing.
+                _LOG.warning("corrupt JSON cell in column %r; using empty default", c)
+                d[c] = {} if c == "budget" else []
         try:
             d["notes_json"] = json.loads(d["notes"]) if d.get("notes") else {}
             if not isinstance(d["notes_json"], dict):

@@ -144,8 +144,10 @@ impl std::error::Error for TtlError {}
 /// Parses a raw `SWARM_LEASE_TTL_S` value: `None`/empty means
 /// [`DEFAULT_TTL_S`]; otherwise the text must be ASCII digits only
 /// (no decimals, signs, or whitespace inside) and is then clamped into
-/// [`MIN_TTL_S`]..=[`MAX_TTL_S`]. Anything else is [`TtlError::NotInteger`]
-/// (`E-INPUT`) before any request is sent.
+/// [`MIN_TTL_S`]..=[`MAX_TTL_S`]. An all-digit value too large for `u64`
+/// saturates to [`MAX_TTL_S`] (it is a huge integer, not a non-integer).
+/// Anything else is [`TtlError::NotInteger`] (`E-INPUT`) before any request
+/// is sent.
 pub fn parse_ttl_s(raw: Option<&str>) -> Result<u64, TtlError> {
     match raw {
         None => Ok(DEFAULT_TTL_S),
@@ -159,7 +161,8 @@ pub fn parse_ttl_s(raw: Option<&str>) -> Result<u64, TtlError> {
             }
             match trimmed.parse::<u64>() {
                 Ok(value) => Ok(clamp_ttl_s(value)),
-                Err(_) => Err(TtlError::NotInteger),
+                // All-ASCII-digit input fails `u64` parsing only on overflow.
+                Err(_) => Ok(MAX_TTL_S),
             }
         }
     }
@@ -185,8 +188,11 @@ pub struct KeeperPolicy {
     pub workers: u32,
 }
 
-/// Builds the keeper policy for a clamped TTL.
+/// Builds the keeper policy for a TTL. The TTL is clamped into
+/// [`MIN_TTL_S`]..=[`MAX_TTL_S`] first, so unclamped callers cannot widen
+/// the beat or retry budget past the contract.
 pub fn keeper_policy_for(ttl_s: u64) -> KeeperPolicy {
+    let ttl_s = clamp_ttl_s(ttl_s);
     KeeperPolicy {
         retry_s: heartbeat_due_s(ttl_s).min(KEEPER_RETRY_CAP_S),
         workers: KEEPER_WORKERS,
@@ -420,6 +426,29 @@ mod tests {
             assert_eq!(err, TtlError::NotInteger, "input {bad:?}");
             assert!(err.to_string().starts_with("E-INPUT"), "{err}");
         }
+    }
+    #[test]
+    fn ttl_overflow_saturates_to_max_not_integer_error() {
+        // All-digit input that overflows u64 is a huge integer, not a
+        // non-integer: it saturates to the ceiling instead of E-INPUT.
+        assert_eq!(
+            parse_ttl_s(Some("99999999999999999999999")).unwrap(),
+            MAX_TTL_S
+        );
+        assert_eq!(
+            parse_ttl_s(Some("18446744073709551616")).unwrap(),
+            MAX_TTL_S,
+            "u64::MAX + 1 saturates"
+        );
+    }
+
+    #[test]
+    fn keeper_policy_clamps_its_input_first() {
+        // Unclamped callers cannot widen the beat past the contract: 0 and
+        // huge TTLs behave exactly like the clamp edges.
+        assert_eq!(keeper_policy_for(0), keeper_policy_for(MIN_TTL_S));
+        assert_eq!(keeper_policy_for(u64::MAX), keeper_policy_for(MAX_TTL_S));
+        assert_eq!(keeper_policy_for(5), keeper_policy_for(MIN_TTL_S));
     }
 
     #[test]

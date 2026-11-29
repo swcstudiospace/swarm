@@ -120,14 +120,25 @@ impl WorktreeRegistry {
         Ok(())
     }
 
-    /// Record a heartbeat. A `Done` entry showing activity reactivates to
-    /// `Idle`, since finished work should not still be touched.
+    /// Record a heartbeat. Heartbeats never transition lifecycle: a `Done`
+    /// entry showing activity stays `Done` — a stale heartbeat must not
+    /// resurrect finished work. Use [`Self::reopen`] to reactivate.
     pub fn heartbeat(&self, path: &str, now_epoch_secs: u64) -> Result<(), WorktreeError> {
         let mut entries = self.entries.write();
         let record = entries
             .get_mut(path)
             .ok_or_else(|| WorktreeError::NotRegistered(path.to_string()))?;
         record.last_heartbeat_epoch_secs = now_epoch_secs;
+        Ok(())
+    }
+
+    /// Reactivate a finished worktree (`Done` → `Idle`). Explicit and
+    /// idempotent: entries that are not `Done` are left untouched.
+    pub fn reopen(&self, path: &str) -> Result<(), WorktreeError> {
+        let mut entries = self.entries.write();
+        let record = entries
+            .get_mut(path)
+            .ok_or_else(|| WorktreeError::NotRegistered(path.to_string()))?;
         if record.lifecycle == WorktreeLifecycle::Done {
             record.lifecycle = WorktreeLifecycle::Idle;
         }
@@ -186,8 +197,11 @@ pub trait WorktreeProbe: Send + Sync {
     /// `true` when a build is running in the worktree. The reaper never
     /// touches running-build worktrees, whatever else holds.
     fn running_build(&self, path: &str) -> bool;
-    /// On-disk size in bytes (informational, for the report).
-    fn dir_size_bytes(&self, path: &str) -> u64;
+    /// On-disk size (informational, for the report), plus the count of
+    /// entries skipped after an I/O error. Probes delegating to the free
+    /// [`dir_size_bytes`] helper get both; hand-rolled probes must count
+    /// their own skips — a partial sum reported with `errors: 0` is a lie.
+    fn dir_size_bytes(&self, path: &str) -> DirSizeOutcome;
 }
 
 /// Reaper verdict for one worktree.
@@ -210,6 +224,11 @@ pub struct ReaperEntry {
     pub reasons: Vec<String>,
     /// On-disk size in bytes (informational).
     pub size_bytes: u64,
+    /// I/O errors skipped while measuring `size_bytes` (see
+    /// [`DirSizeOutcome`]). Nonzero means the size is a partial sum.
+    /// `#[serde(default)]` keeps pre-existing serialized reports readable.
+    #[serde(default)]
+    pub size_errors: u64,
     /// Untracked scratch files: listed, then disposable.
     pub untracked_scratch: Vec<String>,
 }
@@ -307,11 +326,20 @@ fn decide(record: &WorktreeRecord, probe: &dyn WorktreeProbe, now_epoch_secs: u6
         ));
     }
 
+    let size = probe.dir_size_bytes(&record.path);
+    if size.errors > 0 {
+        reasons.push(format!(
+            "NOTE: size {} is a partial sum ({} entries skipped after I/O errors)",
+            size.bytes, size.errors
+        ));
+    }
+
     ReaperEntry {
         path: record.path.clone(),
         decision,
         reasons,
-        size_bytes: probe.dir_size_bytes(&record.path),
+        size_bytes: size.bytes,
+        size_errors: size.errors,
         untracked_scratch: scratch,
     }
 }
@@ -339,31 +367,61 @@ pub fn dry_run_worktree_reaper(
     }
 }
 
+/// Outcome of [`dir_size_bytes`]: summed file bytes plus the number of
+/// entries skipped after an I/O error. A nonzero `errors` marks `bytes`
+/// as a partial sum — surface it (see [`ReaperEntry::size_errors`]),
+/// never present `bytes` alone as the whole tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirSizeOutcome {
+    /// Summed `metadata.len()` of the files successfully read.
+    pub bytes: u64,
+    /// Directory reads, entry reads, and metadata reads skipped after
+    /// an I/O error.
+    pub errors: u64,
+}
+
 /// On-disk size of a directory tree in bytes, without following symlinks.
 ///
 /// A std-only helper probes may delegate to for [`WorktreeProbe::dir_size_bytes`].
-pub fn dir_size_bytes(path: &Path) -> u64 {
-    let mut total = 0u64;
+/// Every I/O failure (unreadable directory, unreadable entry, unreadable
+/// metadata) is counted in [`DirSizeOutcome::errors`] instead of being
+/// swallowed: a nonzero count marks `bytes` as a partial sum.
+pub fn dir_size_bytes(path: &Path) -> DirSizeOutcome {
+    let mut bytes = 0u64;
+    let mut errors = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let read = match std::fs::read_dir(&dir) {
             Ok(read) => read,
-            Err(_) => continue,
+            Err(_) => {
+                errors = errors.saturating_add(1);
+                continue;
+            }
         };
-        for entry in read.flatten() {
+        for entry in read {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    errors = errors.saturating_add(1);
+                    continue;
+                }
+            };
             let candidate = entry.path();
             let meta = match std::fs::symlink_metadata(&candidate) {
                 Ok(meta) => meta,
-                Err(_) => continue,
+                Err(_) => {
+                    errors = errors.saturating_add(1);
+                    continue;
+                }
             };
             if meta.is_dir() && !meta.is_symlink() {
                 stack.push(candidate);
             } else if meta.is_file() {
-                total = total.saturating_add(meta.len());
+                bytes = bytes.saturating_add(meta.len());
             }
         }
     }
-    total
+    DirSizeOutcome { bytes, errors }
 }
 
 /// Build the [`crate::StateBackend`] event carrying a [`ReaperReport`].
@@ -394,9 +452,10 @@ pub fn reaper_report_event(report: &ReaperReport) -> gsd_proto::gsd::v1::StateEv
                 ReaperDecision::Hold => "hold",
             };
             format!(
-                "{}={verdict} size={} reasons=[{}]",
+                "{}={verdict} size={} size_errors={} reasons=[{}]",
                 entry.path,
                 entry.size_bytes,
+                entry.size_errors,
                 entry.reasons.join(" | ")
             )
         })
@@ -423,7 +482,7 @@ mod tests {
         pushed: HashMap<String, bool>,
         live_cwd: HashMap<String, bool>,
         running: HashMap<String, bool>,
-        sizes: HashMap<String, u64>,
+        sizes: HashMap<String, DirSizeOutcome>,
         scratch: HashMap<String, Vec<String>>,
     }
 
@@ -457,10 +516,44 @@ mod tests {
             self.pushed.insert(path.to_string(), pushed);
             self.live_cwd.insert(path.to_string(), live_cwd);
             self.running.insert(path.to_string(), running);
-            self.sizes.insert(path.to_string(), size);
+            self.sizes.insert(
+                path.to_string(),
+                DirSizeOutcome {
+                    bytes: size,
+                    errors: 0,
+                },
+            );
             self.scratch.insert(
                 path.to_string(),
                 scratch.iter().map(|s| s.to_string()).collect(),
+            );
+            self
+        }
+
+        /// Same as [`Self::with`], but the canned size carries `errors`
+        /// skipped I/O errors (a partial sum).
+        #[allow(clippy::too_many_arguments)]
+        fn with_size_errors(
+            mut self,
+            path: &str,
+            dirty: bool,
+            merged: bool,
+            pushed: bool,
+            live_cwd: bool,
+            running: bool,
+            size: u64,
+            errors: u64,
+            scratch: &[&str],
+        ) -> Self {
+            self = self.with(
+                path, dirty, merged, pushed, live_cwd, running, size, scratch,
+            );
+            self.sizes.insert(
+                path.to_string(),
+                DirSizeOutcome {
+                    bytes: size,
+                    errors,
+                },
             );
             self
         }
@@ -491,8 +584,11 @@ mod tests {
             *self.running.get(path).unwrap_or(&false)
         }
 
-        fn dir_size_bytes(&self, path: &str) -> u64 {
-            *self.sizes.get(path).unwrap_or(&0)
+        fn dir_size_bytes(&self, path: &str) -> DirSizeOutcome {
+            self.sizes.get(path).copied().unwrap_or(DirSizeOutcome {
+                bytes: 0,
+                errors: 0,
+            })
         }
     }
 
@@ -586,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_refreshes_the_idle_clock_and_reactivates_done() {
+    fn heartbeat_refreshes_the_idle_clock_but_never_resurrects_done() {
         let registry = WorktreeRegistry::new();
         let dir = fixture_tree();
         registry
@@ -607,12 +703,71 @@ mod tests {
         assert_eq!(after.last_heartbeat_epoch_secs, NOW);
         assert_eq!(
             after.lifecycle,
-            WorktreeLifecycle::Idle,
-            "a Done entry showing activity reactivates"
+            WorktreeLifecycle::Done,
+            "a stale heartbeat must not resurrect finished work"
         );
 
         assert_eq!(
             registry.heartbeat("/never/registered", NOW),
+            Err(WorktreeError::NotRegistered(
+                "/never/registered".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn reopen_reactivates_done_and_leaves_other_states_alone() {
+        let registry = WorktreeRegistry::new();
+        let done_dir = fixture_tree();
+        let idle_dir = fixture_tree();
+        registry
+            .register(record(done_dir.path(), 8))
+            .expect("register works");
+        registry
+            .register(record(idle_dir.path(), 8))
+            .expect("register works");
+        registry
+            .mark_done(&key(done_dir.path()))
+            .expect("mark_done works");
+
+        registry
+            .reopen(&key(done_dir.path()))
+            .expect("reopen works");
+        assert_eq!(
+            registry
+                .get(&key(done_dir.path()))
+                .expect("present")
+                .lifecycle,
+            WorktreeLifecycle::Idle,
+            "explicit reopen reactivates Done"
+        );
+
+        // Idempotent: reopening a non-Done entry is a no-op success.
+        registry
+            .reopen(&key(idle_dir.path()))
+            .expect("reopen works");
+        registry
+            .reopen(&key(done_dir.path()))
+            .expect("reopen works");
+        assert_eq!(
+            registry
+                .get(&key(idle_dir.path()))
+                .expect("present")
+                .lifecycle,
+            WorktreeLifecycle::Active,
+            "reopen leaves Active entries alone"
+        );
+        assert_eq!(
+            registry
+                .get(&key(done_dir.path()))
+                .expect("present")
+                .lifecycle,
+            WorktreeLifecycle::Idle,
+            "reopen is idempotent"
+        );
+
+        assert_eq!(
+            registry.reopen("/never/registered"),
             Err(WorktreeError::NotRegistered(
                 "/never/registered".to_string()
             ))
@@ -898,8 +1053,62 @@ mod tests {
     #[test]
     fn dir_size_bytes_sums_files_and_skips_symlinks() {
         let dir = fixture_tree();
-        // tracked.txt (18 B) + scratch.log (9 B) = 27 B.
-        assert_eq!(dir_size_bytes(dir.path()), 27);
-        assert_eq!(dir_size_bytes(&dir.path().join("missing")), 0);
+        // tracked.txt (18 B) + scratch.log (9 B) = 27 B, zero skips.
+        assert_eq!(
+            dir_size_bytes(dir.path()),
+            DirSizeOutcome {
+                bytes: 27,
+                errors: 0
+            }
+        );
+        // A missing root is one counted skip, not a silent zero.
+        assert_eq!(
+            dir_size_bytes(&dir.path().join("missing")),
+            DirSizeOutcome {
+                bytes: 0,
+                errors: 1
+            }
+        );
+    }
+
+    #[test]
+    fn partial_size_surfaces_error_count_in_entry_and_event() {
+        let registry = WorktreeRegistry::new();
+        let dir = fixture_tree();
+        registry
+            .register(record(dir.path(), 30))
+            .expect("register works");
+        // Every gate passes, but the size walk skipped 2 entries.
+        let probe = FakeProbe::new().with_size_errors(
+            &key(dir.path()),
+            false,
+            true,
+            false,
+            false,
+            false,
+            27,
+            2,
+            &[],
+        );
+
+        let report = dry_run_worktree_reaper(&registry, &probe, NOW);
+        let entry = &report.entries[0];
+        assert_eq!(entry.size_bytes, 27);
+        assert_eq!(entry.size_errors, 2);
+        assert!(
+            entry
+                .reasons
+                .iter()
+                .any(|r| r.contains("partial sum") && r.contains('2')),
+            "partial sums are labelled, never reported as fact: {entry:?}"
+        );
+        let event = reaper_report_event(&report);
+        assert!(
+            event
+                .metadata
+                .get("entries")
+                .is_some_and(|s| s.contains("size_errors=2")),
+            "the event carries the skip count"
+        );
     }
 }

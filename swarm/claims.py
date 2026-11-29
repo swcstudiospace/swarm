@@ -10,6 +10,7 @@ Overlap is decided conservatively: when in doubt (character classes) two pattern
 `make_claim_table()` is the one place the scheduler obtains its table. `SWARM_CLAIMS_ENGINE=rust` opts in to `NativeClaimTable`, the same
 interface over `swarm._native.ClaimTable` (crate gsd-sched-core); the default stays this module's Python `ClaimTable`, the oracle.
 """
+
 from __future__ import annotations
 
 import logging
@@ -216,8 +217,15 @@ class ClaimTable:
         """Take every claim for `owner`, or none if any conflicts with another owner's claim.
 
         An owner never conflicts with itself, and re-acquiring a claim it already holds is a no-op.
+        `owner` must be a non-empty string and every item of `claims` must be a `Claim`; violations raise
+        immediately instead of surfacing later as an `AttributeError` inside conflict detection.
         """
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError(f"owner must be a non-empty string, got {owner!r}")
         requested = list(claims)
+        for index, want in enumerate(requested):
+            if not isinstance(want, Claim):
+                raise TypeError(f"claims[{index}] must be a Claim, got {type(want).__name__}: {want!r}")
         with self._lock:
             conflicts = [
                 ClaimConflict(other, held, want)

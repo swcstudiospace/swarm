@@ -357,13 +357,24 @@ pub fn intake_ref_check(text: &str, fuzzy_hit: bool) -> Result<(), IntakeFinding
 /// `max_attempts` is the task row's own column (per-task override path);
 /// callers pass [`DEFAULT_MAX_ATTEMPTS`] only when the row carries no
 /// override — the default is never raised silently.
-pub fn escalate_after(attained: i64, max_attempts: i64) -> bool {
-    attained > max_attempts
+///
+/// A negative `max_attempts` is rejected as `E-CONTRACT` (explicit reject,
+/// never a silent clamp): without the check every attempt would escalate
+/// (`attained > negative` is always true for `attained >= 0`), turning a
+/// corrupt row into an escalation storm.
+pub fn escalate_after(attained: i64, max_attempts: i64) -> Result<bool, IntakeError> {
+    if max_attempts < 0 {
+        return Err(IntakeError {
+            code: "E-CONTRACT",
+            message: format!("negative max_attempts for escalation: {max_attempts}"),
+        });
+    }
+    Ok(attained > max_attempts)
 }
 
 /// [`escalate_after`] with the schema default (`tasks.max_attempts INTEGER
 /// DEFAULT 3`).
-pub fn escalate_after_default(attained: i64) -> bool {
+pub fn escalate_after_default(attained: i64) -> Result<bool, IntakeError> {
     escalate_after(attained, DEFAULT_MAX_ATTEMPTS)
 }
 
@@ -395,7 +406,9 @@ pub enum ValidatedIntake<'a> {
 }
 
 /// Validates the U08 record shape without touching the store: the task id must
-/// match the writer's id rule and the correlation id must fit the opaque
+/// match the writer's id rule, the row's `max_attempts` override must be
+/// `>= 0` (a negative row would escalate every attempt — see
+/// [`escalate_after`]), and the correlation id must fit the opaque
 /// bound (non-empty, `<= 128` chars, the `CorrelationId` newtype bound U08
 /// shares with gsd-observability); an empty correlation id is the legacy
 /// accepted-but-flagged path, not a refusal. Pure: no I/O, no transaction —
@@ -407,6 +420,15 @@ pub fn validate_intake_record<'a>(
         return Err(IntakeError {
             code: "E-CONTRACT",
             message: format!("bad task id for intake {}", record.task_id),
+        });
+    }
+    if record.max_attempts < 0 {
+        return Err(IntakeError {
+            code: "E-CONTRACT",
+            message: format!(
+                "negative max_attempts for intake {}: {}",
+                record.task_id, record.max_attempts
+            ),
         });
     }
     if record.correlation_id.is_empty() {
@@ -552,13 +574,29 @@ mod tests {
     #[test]
     fn escalation_defaults_to_3_with_override_path() {
         assert_eq!(DEFAULT_MAX_ATTEMPTS, 3);
-        assert!(!escalate_after_default(3));
-        assert!(escalate_after_default(4));
+        assert_eq!(escalate_after_default(3), Ok(false));
+        assert_eq!(escalate_after_default(4), Ok(true));
         // Per-task override via the max_attempts column: a higher row value
         // holds longer, a lower one escalates sooner.
-        assert!(!escalate_after(4, 5));
-        assert!(escalate_after(6, 5));
-        assert!(escalate_after(2, 1));
+        assert_eq!(escalate_after(4, 5), Ok(false));
+        assert_eq!(escalate_after(6, 5), Ok(true));
+        assert_eq!(escalate_after(2, 1), Ok(true));
+    }
+
+    #[test]
+    fn escalation_rejects_negative_max_attempts() {
+        // A negative row would escalate every attempt (attained > negative
+        // is always true), so it is an explicit E-CONTRACT reject — never
+        // a silent clamp to the default.
+        for attained in [0, 1, 3] {
+            let err = escalate_after(attained, -1).expect_err("negative rejects");
+            assert_eq!(err.code, "E-CONTRACT");
+            let err = escalate_after(attained, i64::MIN).expect_err("negative rejects");
+            assert_eq!(err.code, "E-CONTRACT");
+        }
+        // Zero is valid (any attempt escalates) and stays a plain bool.
+        assert_eq!(escalate_after(0, 0), Ok(false));
+        assert_eq!(escalate_after(1, 0), Ok(true));
     }
 
     #[test]
@@ -613,6 +651,19 @@ mod tests {
         };
         assert_eq!(
             validate_intake_record(&long).expect_err("long id").code,
+            "E-CONTRACT"
+        );
+        // Negative max_attempts refuses as E-CONTRACT: the row would
+        // escalate every attempt (see escalate_after).
+        let negative = IntakeRecord {
+            task_id: "T-887",
+            correlation_id: "x",
+            max_attempts: -1,
+        };
+        assert_eq!(
+            validate_intake_record(&negative)
+                .expect_err("negative max_attempts")
+                .code,
             "E-CONTRACT"
         );
     }
