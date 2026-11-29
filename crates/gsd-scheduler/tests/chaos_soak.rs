@@ -127,6 +127,7 @@ fn ceiling_input_at<'a>(
 ) -> CeilingInput<'a> {
     CeilingInput {
         free_bytes,
+        total_bytes: 100 * GIB,
         free_pct: 1.0,
         guard_held: false,
         is_running_holder: running_holder,
@@ -297,7 +298,7 @@ fn reaper_selector_returns_only_idle_over_30d_with_zero_deletions() {
     ];
     let before = snapshot.clone();
 
-    let due_set = reaper::due_worktrees(&snapshot, PROBE_NOW);
+    let due_set = reaper::due_worktrees(&snapshot, PROBE_NOW, reaper::RETENTION_SECS);
     let paths: Vec<&str> = due_set.iter().map(|r| r.path.as_str()).collect();
     assert_eq!(paths, vec!["/wt/due-a", "/wt/due-b"]);
 
@@ -509,7 +510,7 @@ async fn nightly_soak_matrix() {
         ));
     }
     let before_len = snapshot.len();
-    let due_set = reaper::due_worktrees(&snapshot, PROBE_NOW);
+    let due_set = reaper::due_worktrees(&snapshot, PROBE_NOW, reaper::RETENTION_SECS);
     assert_eq!(due_set.len(), 500, "only idle>30d entries are due");
     assert_eq!(snapshot.len(), before_len, "scan mutates nothing");
     let report = reaper::build_due_report(&due_set, PROBE_NOW);

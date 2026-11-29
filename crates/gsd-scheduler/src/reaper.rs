@@ -179,7 +179,11 @@ pub fn idle_secs(record: &WorktreeRecord, now_epoch_secs: u64) -> u64 {
     now_epoch_secs.saturating_sub(record.last_heartbeat_epoch_secs)
 }
 
-/// Pure due selector: entries idle strictly longer than 30 days.
+/// Pure due selector: entries idle strictly longer than `retention_secs`.
+///
+/// The retention comes from the caller (normally
+/// [`ReaperSchedule::retention_secs`]); this function never reads the global
+/// [`RETENTION_SECS`] so schedule retention is honoured, not hardcoded.
 ///
 /// Read-only over the snapshot (sorted by path for deterministic output).
 /// Performs zero deletions by construction: no IO, no mutation — the
@@ -187,10 +191,11 @@ pub fn idle_secs(record: &WorktreeRecord, now_epoch_secs: u64) -> u64 {
 pub fn due_worktrees(
     registry_snapshot: &[WorktreeRecord],
     now_epoch_secs: u64,
+    retention_secs: u64,
 ) -> Vec<WorktreeRecord> {
     let mut due: Vec<WorktreeRecord> = registry_snapshot
         .iter()
-        .filter(|record| idle_secs(record, now_epoch_secs) > RETENTION_SECS)
+        .filter(|record| idle_secs(record, now_epoch_secs) > retention_secs)
         .cloned()
         .collect();
     due.sort_by(|a, b| a.path.cmp(&b.path));
@@ -281,13 +286,26 @@ pub fn audit_sample(
     now_epoch_secs: u64,
     max_entries: usize,
 ) -> Vec<WorktreeRecord> {
+    if max_entries == 0 || registry_snapshot.is_empty() {
+        return Vec::new();
+    }
     let shard = (now_epoch_secs / 86_400) % AUDIT_COVERAGE_DAYS;
     let mut sample: Vec<WorktreeRecord> = registry_snapshot
         .iter()
         .filter(|record| fnv1a_64(record.path.as_bytes()) % AUDIT_COVERAGE_DAYS == shard)
         .cloned()
         .collect();
-    sample.sort_by(|a, b| a.path.cmp(&b.path));
+    if sample.is_empty() {
+        return Vec::new();
+    }
+    if sample.len() <= max_entries {
+        sample.sort_by(|a, b| a.path.cmp(&b.path));
+        return sample;
+    }
+    // Top-N without a full sort: partition the `max_entries` smallest paths
+    // to the front, drop the rest, then sort only the kept head.
+    sample.select_nth_unstable_by(max_entries, |a, b| a.path.cmp(&b.path));
     sample.truncate(max_entries);
+    sample.sort_by(|a, b| a.path.cmp(&b.path));
     sample
 }

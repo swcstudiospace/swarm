@@ -4,6 +4,7 @@
 starts a cooldown; once the cooldown has elapsed each success adds one slot back, never above `max_n`. Time comes
 from an injected `Clock`, so tests drive the cooldown with `FakeClock` instead of sleeping.
 """
+
 from __future__ import annotations
 
 import math
@@ -14,12 +15,32 @@ import threading
 from .clock import SYSTEM_CLOCK, Clock
 
 DEFAULT_COOLDOWN_S = 60.0
-DEFAULT_RETRY_CAP_S = 120.0  # Retry-After hold cap, not the backoff cap (swarm.retry.DEFAULT_CAP_S, 5 s, follows the gsd-failure contract)
+DEFAULT_RETRY_CAP_S = 120.0  # Retry-After hold cap (SWARM_RETRY_CAP_S; shared knob with the backoff cap per parity contract)
 
 _UNIT_SECONDS = {
-    "": 1.0, "s": 1.0, "sec": 1.0, "secs": 1.0, "second": 1.0, "seconds": 1.0,
-    "ms": 0.001, "msec": 0.001, "millisecond": 0.001, "milliseconds": 0.001,
-    "m": 60.0, "min": 60.0, "mins": 60.0, "minute": 60.0, "minutes": 60.0,
+    "": 1.0,
+    "s": 1.0,
+    "sec": 1.0,
+    "secs": 1.0,
+    "second": 1.0,
+    "seconds": 1.0,
+    "ms": 0.001,
+    "msec": 0.001,
+    "millisecond": 0.001,
+    "milliseconds": 0.001,
+    "m": 60.0,
+    "min": 60.0,
+    "mins": 60.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "hrs": 3600.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+    "d": 86400.0,
+    "day": 86400.0,
+    "days": 86400.0,
 }
 _NUM = r"(\d+(?:\.\d+)?)"
 _RETRY_AFTER_HEADER = re.compile(r"retry-after\s*[:=]\s*" + _NUM, re.IGNORECASE)
@@ -81,7 +102,11 @@ def _env_cooldown() -> float:
 
 
 def _retry_cap_s() -> float:
-    """`SWARM_RETRY_CAP_S` (default 120): the longest a server-supplied Retry-After may hold growth back."""
+    """`SWARM_RETRY_CAP_S` (default 120 here): the longest a server-supplied Retry-After may hold growth back.
+
+    Parity contract (tests/parity/_scheduler_corpus.py RETRY_CAP_ENV): the corpus drives the limiter
+    hold through this same knob the backoff cap uses, so the name stays shared on purpose.
+    """
     return env_seconds("SWARM_RETRY_CAP_S", DEFAULT_RETRY_CAP_S)
 
 

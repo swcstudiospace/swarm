@@ -61,6 +61,7 @@ fn input_at<'a>(
 ) -> CeilingInput<'a> {
     CeilingInput {
         free_bytes,
+        total_bytes: 100 * GIB,
         free_pct: 25.0,
         guard_held: false,
         is_running_holder: false,
@@ -208,6 +209,10 @@ fn running_builds_are_always_exempt_and_never_killed() {
     );
     assert!(!decision.would_refuse);
     assert!(
+        decision.advisory.is_none(),
+        "holder-exempt fast path builds no LRU advisory"
+    );
+    assert!(
         decision.reason.contains("holder-exempt"),
         "exemption is explicit: {}",
         decision.reason
@@ -264,4 +269,36 @@ fn throttle_halves_but_never_below_one() {
     assert_eq!(apply_throttle(8, CeilingLevel::Refuse), 4);
     assert_eq!(apply_throttle(1, CeilingLevel::Warn), 1);
     assert_eq!(apply_throttle(0, CeilingLevel::Refuse), 1);
+}
+
+#[test]
+fn non_finite_free_pct_falls_back_to_computed() {
+    let config = test_config();
+    let registry = test_registry();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut input = input_at(20 * GIB, &config, &registry);
+        input.free_pct = bad;
+        let decision = decide(&input);
+        // 20 GiB free of 100 GiB total computes to 20.0 — never NaN/inf.
+        assert!(
+            decision.reason.contains("free_pct=20.0"),
+            "non-finite pct falls back to computed 100*free/total: {}",
+            decision.reason
+        );
+        assert!(
+            !decision.reason.contains("NaN") && !decision.reason.contains("inf"),
+            "no non-finite text leaks into reasons: {}",
+            decision.reason
+        );
+    }
+    // Unknown total degrades to 0.0 rather than leaking NaN.
+    let mut input = input_at(20 * GIB, &config, &registry);
+    input.free_pct = f64::NAN;
+    input.total_bytes = 0;
+    let decision = decide(&input);
+    assert!(
+        decision.reason.contains("free_pct=0.0"),
+        "unknown total falls back to 0.0: {}",
+        decision.reason
+    );
 }

@@ -98,6 +98,40 @@ impl AdmissionConfig {
         Ok(())
     }
 }
+/// Canonical at-the-line boundary shared by the admission gate and the P3
+/// build ceiling (`gsd-scheduler::build_ceiling::level_for`): a disk band
+/// trips when free space is at *or below* its threshold. Both gates
+/// delegate here so the warn and refuse lines agree exactly (previously the
+/// ceiling tripped at `<=` while this gate used `<`, diverging by one byte
+/// at the line).
+#[inline]
+pub fn trips_at_or_below(free_bytes: u64, threshold_bytes: u64) -> bool {
+    free_bytes <= threshold_bytes
+}
+
+/// Canonical disk-pressure band over one free-space reading, shared by the
+/// admission gate and the P3 build ceiling. Trips at `<=` (at the line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskBand {
+    /// Above warn: admit normally.
+    Normal,
+    /// At/below warn: warn path (advisory + halved parallelism).
+    Warn,
+    /// At/below critical/refuse: refuse path armed.
+    Critical,
+}
+
+/// Classifies one free-space reading into its [`DiskBand`]: critical first
+/// (it is covered by the warn range), then warn, else normal.
+pub fn disk_band_for(free_bytes: u64, warn_free_bytes: u64, critical_free_bytes: u64) -> DiskBand {
+    if trips_at_or_below(free_bytes, critical_free_bytes) {
+        DiskBand::Critical
+    } else if trips_at_or_below(free_bytes, warn_free_bytes) {
+        DiskBand::Warn
+    } else {
+        DiskBand::Normal
+    }
+}
 
 /// One host-health measurement, as the governor probe reported it. Mirrors
 /// `gsd-governor::host_health::HostHealthSnapshot` field for field; the host
@@ -195,7 +229,7 @@ pub fn evaluate(
             ),
         });
     }
-    if is_build && snapshot.root_free_bytes < config.disk_critical_free_bytes {
+    if is_build && trips_at_or_below(snapshot.root_free_bytes, config.disk_critical_free_bytes) {
         return Some(AdmissionRefusal {
             class: CLASS_DISK_CRITICAL,
             reason: format!(
@@ -219,7 +253,7 @@ pub fn evaluate(
     // above stays the enforcement point. `gsd-scheduler/build_ceiling.rs`
     // only adds an LRU eviction *advisory* + halved parallelism here; its
     // refuse-at-10 path ships behind `EnforcementMode::WarnOnly` (off).
-    if is_build && snapshot.root_free_bytes < config.disk_warn_free_bytes {
+    if is_build && trips_at_or_below(snapshot.root_free_bytes, config.disk_warn_free_bytes) {
         return Some(AdmissionRefusal {
             class: CLASS_DISK_WARN,
             reason: format!(
@@ -231,13 +265,17 @@ pub fn evaluate(
     None
 }
 
-/// The concurrency divisor of a pass: 2 while free disk is below the warn
-/// threshold (which covers the critical range), else 1.
+/// The concurrency divisor of a pass: 2 while free disk is at/below the warn
+/// threshold (which covers the critical range), else 1. Delegates to the
+/// canonical [`disk_band_for`] helper shared with the P3 build ceiling.
 pub fn throttle_divisor(snapshot: &HostSnapshot, config: &AdmissionConfig) -> u32 {
-    if snapshot.root_free_bytes < config.disk_warn_free_bytes {
-        2
-    } else {
-        1
+    match disk_band_for(
+        snapshot.root_free_bytes,
+        config.disk_warn_free_bytes,
+        config.disk_critical_free_bytes,
+    ) {
+        DiskBand::Normal => 1,
+        DiskBand::Warn | DiskBand::Critical => 2,
     }
 }
 
@@ -564,6 +602,70 @@ mod tests {
             skipped[0].reason
         );
         assert_eq!(throttle_divisor(&snapshot, &config), 2);
+    }
+    #[test]
+    fn at_the_line_trips_warn_and_critical_with_shared_helper() {
+        // Parity pin: the shared helper and this gate agree exactly at the
+        // warn and refuse lines (both trip at `<=`), matching the P3 build
+        // ceiling's `level_for`, which delegates to the same helper.
+        let config = AdmissionConfig::default();
+        assert_eq!(
+            disk_band_for(
+                config.disk_warn_free_bytes,
+                config.disk_warn_free_bytes,
+                config.disk_critical_free_bytes
+            ),
+            DiskBand::Warn,
+            "warn line trips (<=)"
+        );
+        assert_eq!(
+            disk_band_for(
+                config.disk_critical_free_bytes,
+                config.disk_warn_free_bytes,
+                config.disk_critical_free_bytes
+            ),
+            DiskBand::Critical,
+            "refuse line trips (<=)"
+        );
+        assert_eq!(
+            disk_band_for(
+                config.disk_warn_free_bytes + 1,
+                config.disk_warn_free_bytes,
+                config.disk_critical_free_bytes
+            ),
+            DiskBand::Normal,
+            "one byte above warn admits"
+        );
+        // The gate refuses builds at the exact lines, with numbers embedded.
+        let at_warn = HostSnapshot {
+            root_free_bytes: config.disk_warn_free_bytes,
+            ..HostSnapshot::healthy()
+        };
+        let warn_refusal = evaluate(&at_warn, &config, true).expect("warn line refuses builds");
+        assert!(
+            warn_refusal.reason.starts_with("host-health:disk-warn:"),
+            "warn class at the line: {}",
+            warn_refusal.reason
+        );
+        assert_eq!(throttle_divisor(&at_warn, &config), 2);
+        assert!(
+            evaluate(&at_warn, &config, false).is_none(),
+            "non-build work still admitted at the warn line"
+        );
+        let at_critical = HostSnapshot {
+            root_free_bytes: config.disk_critical_free_bytes,
+            ..HostSnapshot::healthy()
+        };
+        let critical_refusal =
+            evaluate(&at_critical, &config, true).expect("refuse line refuses builds");
+        assert!(
+            critical_refusal
+                .reason
+                .starts_with("host-health:disk-critical:"),
+            "critical class at the line: {}",
+            critical_refusal.reason
+        );
+        assert_eq!(throttle_divisor(&at_critical, &config), 2);
     }
 
     #[test]

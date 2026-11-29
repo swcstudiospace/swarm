@@ -1,6 +1,8 @@
 """Retry policy: capped exponential backoff with bounded jitter, and the transient-error classifier."""
+
 from __future__ import annotations
 
+import math
 import random
 import re
 from typing import Protocol
@@ -30,10 +32,10 @@ def backoff_s(attempt: int, *, base: float | None = None, cap: float | None = No
         raise ValueError(f"jitter must be within [0, 1], got {jitter!r}")
     base_s = env_seconds("SWARM_RETRY_BASE_S", DEFAULT_BASE_S) if base is None else float(base)
     cap_s = env_seconds("SWARM_RETRY_CAP_S", DEFAULT_CAP_S) if cap is None else float(cap)
-    if base_s <= 0 or cap_s <= 0:
-        raise ValueError("base and cap must be > 0")
+    if not (math.isfinite(base_s) and math.isfinite(cap_s)) or base_s <= 0 or cap_s <= 0:
+        raise ValueError(f"base and cap must be finite numbers > 0, got base={base_s!r} cap={cap_s!r}")
     exponent = min(max(int(attempt), 1) - 1, 62)
-    nominal = min(cap_s, base_s * 2.0 ** exponent)
+    nominal = min(cap_s, base_s * 2.0**exponent)
     if jitter == 0:
         return nominal
     return max(0.0, min(cap_s, nominal * (1.0 + rng.uniform(-jitter, jitter))))

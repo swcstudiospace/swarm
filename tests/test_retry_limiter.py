@@ -1,4 +1,5 @@
 """Backoff, transient-error classification and the AIMD limiter (swarm/retry.py, swarm/limiter.py)."""
+
 import os
 import random
 
@@ -86,33 +87,46 @@ def test_code_read_from_message_prefix():
     assert not is_transient(None, "E-POLICY: blocked, rate limit")
 
 
-@pytest.mark.parametrize("text,expected", [
-    ("Retry-After: 30", 30.0),
-    ("retry-after: 2.5", 2.5),
-    ("please retry after 12 s", 12.0),
-    ("Retry after 7 seconds", 7.0),
-    ("retry after 500 ms", 0.5),
-    ("retry after 2 minutes", 120.0),
-    ("HTTP 429 Too Many Requests", 0.0),
-    ("HTTP/1.1 429", 0.0),
-    ("status code: 429", 0.0),
-    ("429 Too Many Requests", 0.0),
-    ("You hit the RATE LIMIT", 0.0),
-    ("rate_limit_error", 0.0),
-    ("API Error: overloaded_error", 0.0),
-    ("The server is Overloaded", 0.0),
-    ("monthly QUOTA exceeded", 0.0),
-    ("Retry-After header present", 0.0),
-    ("HTTP 429, Retry-After: 9", 9.0),
-])
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Retry-After: 30", 30.0),
+        ("retry-after: 2.5", 2.5),
+        ("please retry after 12 s", 12.0),
+        ("Retry after 7 seconds", 7.0),
+        ("retry after 500 ms", 0.5),
+        ("retry after 2 minutes", 120.0),
+        ("HTTP 429 Too Many Requests", 0.0),
+        ("HTTP/1.1 429", 0.0),
+        ("status code: 429", 0.0),
+        ("429 Too Many Requests", 0.0),
+        ("You hit the RATE LIMIT", 0.0),
+        ("rate_limit_error", 0.0),
+        ("API Error: overloaded_error", 0.0),
+        ("The server is Overloaded", 0.0),
+        ("monthly QUOTA exceeded", 0.0),
+        ("Retry-After header present", 0.0),
+        ("HTTP 429, Retry-After: 9", 9.0),
+    ],
+)
 def test_detect_rate_limit_positive(text, expected):
     assert detect_rate_limit(text) == expected
 
 
-@pytest.mark.parametrize("text", [
-    "", None, "all tests passed", "line 429 of foo.py", "processed 4290 items", "ran 429 tests",
-    "retry after the build", "quotation marks", "limit the rate of change of ... ",
-])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        None,
+        "all tests passed",
+        "line 429 of foo.py",
+        "processed 4290 items",
+        "ran 429 tests",
+        "retry after the build",
+        "quotation marks",
+        "limit the rate of change of ... ",
+    ],
+)
 def test_detect_rate_limit_negative(text):
     assert detect_rate_limit(text) is None
 

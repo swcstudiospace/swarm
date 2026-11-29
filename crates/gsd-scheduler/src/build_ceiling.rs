@@ -1,4 +1,3 @@
-//! Build-artifact disk ceiling for the matrix scheduler (P3, N3 §4 + N6 §3).
 //!
 //! Playbook: poteto-mode **investigation**
 //! (`skills/poteto-mode/playbooks/investigation.md`) — the same read-only
@@ -36,9 +35,10 @@
 //! - Guard backstop: a non-empty freeze-guard state file (consumed here as
 //!   [`CeilingInput::guard_held`]; the file read itself stays in the P1 probe)
 //!   refuses all new builds until empty, regardless of enforcement mode.
-//! - Boundary convention: the ceiling trips at `<=` (at the line, per q3).
-//!   The P1 admission gate trips at `<`; the one-byte band between the two is
-//!   warn-consistent (both sides throttle) and is pinned by tests.
+//! - Boundary convention: every disk band trips at `<=` (at the line, per
+//!   q3). The ceiling and the P1 admission gate share the canonical helper
+//!   [`gsd_sched_core::admission::disk_band_for`], so the warn and refuse
+//!   lines agree exactly in both gates; parity at the line is pinned by tests.
 //! - [`CeilingConfig::validate`] enforces the refuse ≤ warn invariant at
 //!   startup with `E-INPUT` on misconfiguration.
 //!
@@ -54,6 +54,7 @@ use gsd_governor::host_health::{
     DEFAULT_DISK_CRITICAL_FREE_BYTES as P1_REFUSE_FREE_BYTES,
     DEFAULT_DISK_WARN_FREE_BYTES as P1_WARN_FREE_BYTES,
 };
+use gsd_sched_core::admission::{disk_band_for, DiskBand};
 
 /// How the ≤ 10 GiB refuse band is enforced. Phase A ships [`EnforcementMode::WarnOnly`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -241,14 +242,14 @@ pub enum CeilingLevel {
     Refuse,
 }
 
-/// Classifies one free-space reading against the config bands.
+/// Classifies one free-space reading against the config bands. Delegates to
+/// the canonical [`disk_band_for`] helper shared with the P1 admission gate,
+/// so the warn and refuse lines agree exactly in both gates.
 pub fn level_for(free_bytes: u64, config: &CeilingConfig) -> CeilingLevel {
-    if free_bytes <= config.refuse_free_bytes {
-        CeilingLevel::Refuse
-    } else if free_bytes <= config.warn_free_bytes {
-        CeilingLevel::Warn
-    } else {
-        CeilingLevel::Normal
+    match disk_band_for(free_bytes, config.warn_free_bytes, config.refuse_free_bytes) {
+        DiskBand::Critical => CeilingLevel::Refuse,
+        DiskBand::Warn => CeilingLevel::Warn,
+        DiskBand::Normal => CeilingLevel::Normal,
     }
 }
 
@@ -273,7 +274,12 @@ pub fn apply_throttle(parallel: u32, level: CeilingLevel) -> u32 {
 pub struct CeilingInput<'a> {
     /// Root filesystem available bytes (P1 probe reading).
     pub free_bytes: u64,
-    /// `100 * free / total`, for reason lines (P1 probe reading).
+    /// Root filesystem size in bytes (P1 probe reading): the denominator
+    /// for the computed `free_pct` fallback when [`Self::free_pct`] is
+    /// non-finite.
+    pub total_bytes: u64,
+    /// `100 * free / total`, for reason lines (P1 probe reading). Must be
+    /// finite: [`decide`] substitutes the computed value when it is not.
     pub free_pct: f64,
     /// P1 freeze-guard state file non-empty: backstop, admit nothing new.
     pub guard_held: bool,
@@ -284,6 +290,18 @@ pub struct CeilingInput<'a> {
     pub config: &'a CeilingConfig,
     /// The polled registry (entries + shared caches counted once).
     pub registry: &'a RegistrySnapshot,
+}
+/// Finite `free_pct` for reason lines: a non-finite input (NaN/±inf) can
+/// never reach a reason string — it falls back to the computed
+/// `100 * free / total`, or `0.0` when the total is unknown.
+fn sane_free_pct(free_pct: f64, free_bytes: u64, total_bytes: u64) -> f64 {
+    if free_pct.is_finite() {
+        free_pct
+    } else if total_bytes > 0 {
+        100.0 * free_bytes as f64 / total_bytes as f64
+    } else {
+        0.0
+    }
 }
 
 /// One ceiling verdict for a candidate: warn/advisory/throttle are live;
@@ -316,6 +334,24 @@ pub struct CeilingDecision {
 /// only — it never stops, kills, or evicts a running build.
 pub fn decide(input: &CeilingInput<'_>) -> CeilingDecision {
     let level = level_for(input.free_bytes, input.config);
+    let free_pct = sane_free_pct(input.free_pct, input.free_bytes, input.total_bytes);
+    // Running holders are always exempt: admit-path verdict first, with no
+    // LRU advisory built (no wasted work on the admit path) and none
+    // attached (nothing is evictable for a holder).
+    if input.is_running_holder {
+        return CeilingDecision {
+            level,
+            warn_active: level != CeilingLevel::Normal,
+            throttle_divisor: throttle_divisor(level),
+            advisory: None,
+            refuse_new_builds: false,
+            would_refuse: false,
+            reason: format!(
+                "ceiling:holder-exempt:free_bytes={}:free_pct={:.1}",
+                input.free_bytes, free_pct,
+            ),
+        };
+    }
     let warn_active = level != CeilingLevel::Normal;
     let divisor = throttle_divisor(level);
     let advisory = if warn_active {
@@ -328,21 +364,6 @@ pub fn decide(input: &CeilingInput<'_>) -> CeilingDecision {
         None
     };
 
-    if input.is_running_holder {
-        return CeilingDecision {
-            level,
-            warn_active,
-            throttle_divisor: divisor,
-            advisory,
-            refuse_new_builds: false,
-            would_refuse: false,
-            reason: format!(
-                "ceiling:holder-exempt:free_bytes={}:free_pct={:.1}",
-                input.free_bytes, input.free_pct,
-            ),
-        };
-    }
-
     if input.guard_held {
         return CeilingDecision {
             level,
@@ -353,7 +374,7 @@ pub fn decide(input: &CeilingInput<'_>) -> CeilingDecision {
             would_refuse: false,
             reason: format!(
                 "ceiling:freeze-guard:builds_held=true:free_bytes={}:free_pct={:.1}",
-                input.free_bytes, input.free_pct,
+                input.free_bytes, free_pct,
             ),
         };
     }
@@ -369,7 +390,7 @@ pub fn decide(input: &CeilingInput<'_>) -> CeilingDecision {
                 would_refuse: false,
                 reason: format!(
                     "ceiling:refuse:free_bytes={}:free_pct={:.1}:refuse_bytes={}",
-                    input.free_bytes, input.free_pct, input.config.refuse_free_bytes,
+                    input.free_bytes, free_pct, input.config.refuse_free_bytes,
                 ),
             };
         }
@@ -382,7 +403,7 @@ pub fn decide(input: &CeilingInput<'_>) -> CeilingDecision {
             would_refuse: true,
             reason: format!(
                 "ceiling:would-refuse:free_bytes={}:free_pct={:.1}:refuse_bytes={}:enforcement=warn-only",
-                input.free_bytes, input.free_pct, input.config.refuse_free_bytes,
+                input.free_bytes, free_pct, input.config.refuse_free_bytes,
             ),
         };
     }
@@ -397,7 +418,7 @@ pub fn decide(input: &CeilingInput<'_>) -> CeilingDecision {
             would_refuse: false,
             reason: format!(
                 "ceiling:warn:free_bytes={}:free_pct={:.1}:warn_bytes={}",
-                input.free_bytes, input.free_pct, input.config.warn_free_bytes,
+                input.free_bytes, free_pct, input.config.warn_free_bytes,
             ),
         };
     }
@@ -411,7 +432,7 @@ pub fn decide(input: &CeilingInput<'_>) -> CeilingDecision {
         would_refuse: false,
         reason: format!(
             "ceiling:normal:free_bytes={}:free_pct={:.1}",
-            input.free_bytes, input.free_pct,
+            input.free_bytes, free_pct,
         ),
     }
 }
