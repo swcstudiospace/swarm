@@ -5,6 +5,7 @@
 //!
 //! See `docs/assumptions.md` for n6 ambiguity resolutions with defaults (GSD-Core contracts, decomposition rules=generic keyword based for independent/ordered, execution model, result aggregation=q2 flat list of per-subtask results, q1=structured (id, description, phase?, priority?, deps list), q3 goal=inline only no separate doc; pool 30). Refs SPE-33068 n6.8 etc; n7 synthesize; plans; Notion from graph.
 pub mod aimd_limiter;
+pub mod build_ceiling;
 pub mod clock;
 pub mod dag;
 pub mod dag_build;
@@ -19,6 +20,9 @@ mod panic_text;
 pub mod policy;
 pub mod policy_config;
 pub mod ready_frontier;
+pub mod reaper;
+#[cfg(test)]
+mod reaper_tests;
 pub mod scheduler;
 mod semaphore;
 

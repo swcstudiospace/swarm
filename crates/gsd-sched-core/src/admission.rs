@@ -215,6 +215,10 @@ pub fn evaluate(
             ),
         });
     }
+    // P3 build ceiling (Phase A, warn-only — N3 §4, N6 §3): the warn refusal
+    // above stays the enforcement point. `gsd-scheduler/build_ceiling.rs`
+    // only adds an LRU eviction *advisory* + halved parallelism here; its
+    // refuse-at-10 path ships behind `EnforcementMode::WarnOnly` (off).
     if is_build && snapshot.root_free_bytes < config.disk_warn_free_bytes {
         return Some(AdmissionRefusal {
             class: CLASS_DISK_WARN,

@@ -31,6 +31,7 @@
 
 mod apply;
 pub mod approval;
+pub mod correlation;
 pub mod create_plan;
 mod error;
 pub mod gate_issue;
@@ -44,6 +45,10 @@ pub use apply::{
 };
 pub use approval::{
     ApprovalKeys, ApprovalSource, ApprovalVerifier, EnvApprovalSource, FixedApprovalSource,
+};
+pub use correlation::{
+    flag_legacy, set_correlation_id, CorrelationError, DebtNote, ValidatedOp,
+    MAX_CORRELATION_ID_LEN,
 };
 pub use error::{ErrorKind, WriteState, WriterError};
 pub use gate_issue::{

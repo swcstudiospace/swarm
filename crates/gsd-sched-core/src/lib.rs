@@ -15,6 +15,7 @@ pub mod claim_pattern;
 pub mod claims;
 pub mod drain;
 pub mod graph;
+pub mod lease_contract;
 pub mod panic_guard;
 pub mod pool;
 pub mod ports;

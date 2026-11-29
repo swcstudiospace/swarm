@@ -200,3 +200,40 @@ completions are not re-emitted: the substrate writes its own `claim`, `warning` 
   before it reconciles (`LeaseBridge.resume`).
 - The in-session path (`orch_status --ingest`) does not lease in this phase. `coord_handoff` packets at
   accountable-agent boundaries are in [substrate-handoffs.md](substrate-handoffs.md).
+
+## Graph lease contract (N4 D2, six clauses)
+
+Extension section owned by the graph program (N2 U10; N5 U5 single-doc home,
+A15 to confirm; editorial only, zero behavior). The Rust form lives in
+`crates/gsd-sched-core/src/lease_contract.rs` (pure arithmetic, std-only).
+Playbook: poteto-mode **investigation**
+(`skills/poteto-mode/playbooks/investigation.md`).
+
+| Clause | Rule | Evidence |
+|---|---|---|
+| Acquire | `graph_claim {graph_id, node_id, session_id, ttl_seconds}`; TTL requested = `SWARM_LEASE_TTL_S`, default **900**, clamped **[30, 86400]**; non-integer ⇒ `E-INPUT` before any request | `substrate_lease.py:74-85`; §Lifecycle |
+| Renew | Keeper beats every held lease at **TTL/3** (`heartbeat_due`); two beats may be missed before lapse. Floor: beats never more often than every **10 s** | `substrate_lease.py:88-90`; §"Heartbeats and refusals" |
+| Keeper budget | `KeeperPolicy { retry: min(TTL/3, 30 s), workers: 3 }` — 3 slots renew ~30 leases per TTL/3 at 1 s/reply; wider waves are capacity input for the n6 soak (U12), not a design blocker (N5 U4) | §"Heartbeats and refusals"; N6 §5 audit cadence |
+| Fail-closed acquire | No answer / server error / unbound Graph ID ⇒ NOT dispatched (`waiting on leases`), recorded, retried next round | N6 §2 reversal of `unleased` fail-open |
+| Release fencing | `graph_release` fenced on the held `lease_id`; `graph_complete` on DONE; CHANGES_REQUESTED releases then re-claims (trail `released` then `claim`) | §Lifecycle table |
+| Takeover + cooperative cancel | Takeover only via fresh `graph_claim` once free; `force` never sent (operator-only). Stop = SIGTERM the agent session / gate-script process group, SIGKILL after `STOP_GRACE_S` (**10 s**); partial output kept in `results/`; result **never applied** after a stop; FAILED (not RETRY) so the ladder → ESCALATED path bounds slips | §Identity; §§"Heartbeats and refusals", "Stopping a dispatch" |
+
+Heartbeat disambiguation: the **manifest 10 s default is not the lease
+heartbeat.** `SWARM_HEARTBEAT_S` default **10.0** (`telemetry.py:55,152`)
+drives the run/telemetry heartbeat (`swarm.run.heartbeat`); the lease keeper
+uses TTL/3 (default 900/3 = 300 s). Same word, unrelated clocks.
+
+Fail-closed ships behind a reversal flag defaulting to current fail-open
+behavior, with a `lease.would-refuse` warn event emitted for every acquire
+that *would* have been refused under fail-closed while still dispatching
+fail-open (N6 warn-first). Enforcement (flag-on) requires all three N6 §2
+gates, in order: **A01 acknowledgement** of the behavior change (`unleased`
+dispatch true → false on the graph path) and its availability cost (a
+lease-service outage now pauses graph dispatch instead of running unleased);
+**this migration note** (what changed, graph-path acquires only —
+`OFF`/non-graph paths keep current semantics — how `waiting on leases`
+surfaces, the keeper retry rule holders rely on); and **one full Nightly+30d
+reaper cycle (q2) of warn data** showing zero unexpected `would-refuse`
+volume (or A01 explicitly shortening the window on the data). Rollback is
+one line: flip the flag back; the warn event stays on so the next attempt
+re-measures instead of re-arguing.
