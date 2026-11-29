@@ -36,6 +36,7 @@ pub mod create_plan;
 mod error;
 pub mod gate_issue;
 pub mod ingest;
+pub mod intake_gates;
 mod ops;
 mod plan;
 mod store;
