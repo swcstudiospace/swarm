@@ -69,6 +69,77 @@ pub const REDACTED: &str = "[REDACTED]";
 /// Maximum characters kept of an event detail after redaction.
 const MAX_DETAIL_CHARS: usize = 256;
 
+/// Maximum correlation-id length in characters.
+///
+/// Bound convention mirrors `MAX_DETAIL_CHARS`: measured in `char`s (not
+/// bytes) so multi-byte input cannot split a code point. A settled
+/// `correlationId` is UUID-shaped (36 chars), so 128 leaves ample headroom
+/// while keeping a wounded-bird payload out of the span pipeline. Oversized
+/// ids are *rejected* (treated as absent), not truncated: a truncated id
+/// would join the wrong request, while an absent field joins none.
+pub const MAX_CORRELATION_ID_LEN: usize = 128;
+
+/// Opaque end-to-end correlation id.
+///
+/// Consumer-side only: this crate threads the id through spans and log
+/// records but never mints, parses, or validates its internals (no UUID
+/// shape check, no version nibble, nothing). The settled cross-component
+/// usage is `correlationId` as an opaque UUID string (non-PII, established
+/// in `claude-ultrathink` `contracts/*.json`); the final ultrathink
+/// contract refinement is a tracked dependency, and until it lands the
+/// format stays an opaque string. Keep it that way: any format check here
+/// would couple this crate to a contract that is still open.
+///
+/// Validation is deliberately shallow: non-empty and at most
+/// [`MAX_CORRELATION_ID_LEN`] characters. Use [`CorrelationId::new`]; it
+/// returns `None` for empty or oversized input so call sites emit no
+/// `correlation_id` field at all instead of an empty-string placeholder.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CorrelationId(String);
+
+impl CorrelationId {
+    /// Returns `false` for empty or over-long text (the single validity
+    /// rule, shared by [`CorrelationId::new`] and
+    /// [`CorrelationContext::correlation_id_opt`] so the `String`-based
+    /// context and the validated newtype can never disagree).
+    fn valid_len(s: &str) -> bool {
+        !s.is_empty() && s.chars().count() <= MAX_CORRELATION_ID_LEN
+    }
+
+    /// Builds an id from caller-supplied text without inspecting its shape.
+    /// Returns `None` when `id` is empty or longer than
+    /// [`MAX_CORRELATION_ID_LEN`] characters.
+    pub fn new(id: impl AsRef<str>) -> Option<Self> {
+        let s = id.as_ref();
+        if !Self::valid_len(s) {
+            return None;
+        }
+        Some(Self(s.to_string()))
+    }
+
+    /// Borrows the id text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Moves the id text out.
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for CorrelationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for CorrelationId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Correlation context
 // ---------------------------------------------------------------------------
@@ -97,6 +168,27 @@ impl CorrelationContext {
         Self {
             correlation_id: correlation_id.into(),
             ..Self::default()
+        }
+    }
+
+    /// Sets the correlation id from a validated [`CorrelationId`], or
+    /// clears it (`None`) so spans and events carry no `correlation_id`
+    /// field at all.
+    pub fn with_correlation_id(mut self, id: Option<CorrelationId>) -> Self {
+        self.correlation_id = id.map(CorrelationId::into_string).unwrap_or_default();
+        self
+    }
+
+    /// The validated correlation id, or `None` when no id was supplied
+    /// (empty) or the stored text is oversized. This is the single choke
+    /// point behind [`CorrelationContext::span`], [`GraphEvent::emit`],
+    /// [`GraphEvent::summary`], and [`GraphEvent::to_json`]: `None` means
+    /// the field is omitted, never emitted as `""`.
+    pub fn correlation_id_opt(&self) -> Option<&str> {
+        if CorrelationId::valid_len(&self.correlation_id) {
+            Some(self.correlation_id.as_str())
+        } else {
+            None
         }
     }
 
@@ -141,32 +233,57 @@ impl CorrelationContext {
     }
 
     /// Opens a `tracing` span carrying the correlation fields, so any
-    /// log line emitted inside the span is automatically correlated.
+    /// log line emitted inside the span is automatically correlated. The
+    /// `correlation_id` travels as a span attribute on the crate's
+    /// existing tracing-span path (the otel 0.33 pipeline in `lib.rs`
+    /// exports tracing spans; no direct otel attribute API is added here).
+    /// When no valid id is present the field is omitted entirely rather
+    /// than recorded as `""`, so downstream queries can distinguish
+    /// "uncorrelated" from "correlated".
     pub fn span(&self) -> tracing::Span {
-        tracing::info_span!(
-            "graph.operation",
-            correlation_id = %self.correlation_id,
-            graph_id = %self.graph_id,
-            node_id = %self.node_id,
-            subagent_id = %self.subagent_id,
-            tool_name = %self.tool_name,
-        )
+        match self.correlation_id_opt() {
+            Some(correlation_id) => tracing::info_span!(
+                "graph.operation",
+                correlation_id = %correlation_id,
+                graph_id = %self.graph_id,
+                node_id = %self.node_id,
+                subagent_id = %self.subagent_id,
+                tool_name = %self.tool_name,
+            ),
+            None => tracing::info_span!(
+                "graph.operation",
+                graph_id = %self.graph_id,
+                node_id = %self.node_id,
+                subagent_id = %self.subagent_id,
+                tool_name = %self.tool_name,
+            ),
+        }
     }
 
-    /// Stable `key=value` rendering used in summaries and tests.
+    /// Stable `key=value` rendering used in summaries and tests. The
+    /// `correlation_id` pair is present only when a valid id was supplied;
+    /// an absent id renders no pair (never `correlation_id=`).
     pub fn render(&self) -> String {
-        let mut out = format!("correlation_id={}", self.correlation_id);
-        if !self.graph_id.is_empty() {
-            out.push_str(&format!(" graph_id={}", self.graph_id));
+        let mut out = String::new();
+        if let Some(id) = self.correlation_id_opt() {
+            out.push_str("correlation_id=");
+            out.push_str(id);
         }
-        if !self.node_id.is_empty() {
-            out.push_str(&format!(" node_id={}", self.node_id));
-        }
-        if !self.subagent_id.is_empty() {
-            out.push_str(&format!(" subagent_id={}", self.subagent_id));
-        }
-        if !self.tool_name.is_empty() {
-            out.push_str(&format!(" tool={}", self.tool_name));
+        for (key, value) in [
+            ("graph_id", self.graph_id.as_str()),
+            ("node_id", self.node_id.as_str()),
+            ("subagent_id", self.subagent_id.as_str()),
+            ("tool", self.tool_name.as_str()),
+        ] {
+            if value.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(key);
+            out.push('=');
+            out.push_str(value);
         }
         out
     }
@@ -324,9 +441,15 @@ impl GraphEvent {
     }
 
     /// Stable one-line rendering: kind, correlation ids, transition
-    /// endpoints, attempt, error code, and the redacted detail.
+    /// endpoints, attempt, error code, and the redacted detail. Renders no
+    /// `correlation_id` pair when no valid id is present.
     pub fn summary(&self) -> String {
-        let mut out = format!("{} {}", self.kind, self.correlation.render());
+        let mut out = self.kind.to_string();
+        let correlation = self.correlation.render();
+        if !correlation.is_empty() {
+            out.push(' ');
+            out.push_str(&correlation);
+        }
         if let Some(from) = &self.from_state {
             out.push_str(&format!(" from={from}"));
         }
@@ -354,35 +477,58 @@ impl GraphEvent {
     /// Emits the event as one structured `tracing` record carrying the
     /// correlation fields. Never fails and never does I/O beyond the
     /// subscriber's own handling, so it is safe on the dispatch path.
+    /// Like [`CorrelationContext::span`], the `correlation_id` field is
+    /// omitted (not `""`) when no valid id is present.
     pub fn emit(&self) {
-        tracing::info!(
-            event = %self.kind,
-            correlation_id = %self.correlation.correlation_id,
-            graph_id = %self.correlation.graph_id,
-            node_id = %self.correlation.node_id,
-            subagent_id = %self.correlation.subagent_id,
-            tool_name = %self.correlation.tool_name,
-            from_state = ?self.from_state,
-            to_state = ?self.to_state,
-            attempt = ?self.attempt,
-            duration_ms = ?self.duration_ms,
-            outcome = ?self.outcome,
-            error_code = ?self.error_code,
-            detail = %self.detail,
-            "graph event"
-        );
+        match self.correlation.correlation_id_opt() {
+            Some(correlation_id) => tracing::info!(
+                event = %self.kind,
+                correlation_id = %correlation_id,
+                graph_id = %self.correlation.graph_id,
+                node_id = %self.correlation.node_id,
+                subagent_id = %self.correlation.subagent_id,
+                tool_name = %self.correlation.tool_name,
+                from_state = ?self.from_state,
+                to_state = ?self.to_state,
+                attempt = ?self.attempt,
+                duration_ms = ?self.duration_ms,
+                outcome = ?self.outcome,
+                error_code = ?self.error_code,
+                detail = %self.detail,
+                "graph event"
+            ),
+            None => tracing::info!(
+                event = %self.kind,
+                graph_id = %self.correlation.graph_id,
+                node_id = %self.correlation.node_id,
+                subagent_id = %self.correlation.subagent_id,
+                tool_name = %self.correlation.tool_name,
+                from_state = ?self.from_state,
+                to_state = ?self.to_state,
+                attempt = ?self.attempt,
+                duration_ms = ?self.duration_ms,
+                outcome = ?self.outcome,
+                error_code = ?self.error_code,
+                detail = %self.detail,
+                "graph event"
+            ),
+        }
     }
 
     /// Structured JSON for one event (root/node/subagent/tool/attempt/duration/outcome).
+    /// The `"root"` key is present only when a valid correlation id was
+    /// supplied; an absent id omits the key (never `"root":""`).
     pub fn to_json(&self) -> String {
-        let mut out = format!(
-            "{{\"event\":\"{}\",\"root\":\"{}\",\"node\":\"{}\",\"subagent\":\"{}\",\"tool\":\"{}\"",
-            self.kind,
-            json_escape(&self.correlation.correlation_id),
+        let mut out = format!("{{\"event\":\"{}\"", self.kind);
+        if let Some(id) = self.correlation.correlation_id_opt() {
+            out.push_str(&format!(",\"root\":\"{}\"", json_escape(id)));
+        }
+        out.push_str(&format!(
+            ",\"node\":\"{}\",\"subagent\":\"{}\",\"tool\":\"{}\"",
             json_escape(&self.correlation.node_id),
             json_escape(&self.correlation.subagent_id),
             json_escape(&self.correlation.tool_name)
-        );
+        ));
         if let Some(v) = &self.from_state {
             out.push_str(&format!(",\"from_state\":\"{}\"", json_escape(v)));
         }
@@ -1242,5 +1388,190 @@ mod tests {
         assert!(dump.contains("\"total\":1"), "{dump}");
         assert!(dump.contains("\"root\":\"root-1\""), "{dump}");
         assert!(!dump.contains("supersecret1"), "{dump}");
+    }
+
+    // -- CorrelationId ---------------------------------------------------
+    //
+    // Playbook: poteto-mode `feature` (new capability, tests first in
+    // spirit: each behavior below pins the settled contract before any
+    // caller depends on it).
+
+    #[test]
+    fn correlation_id_accepts_opaque_text_without_parsing() {
+        // Opaque means no shape check: UUID-shaped, legacy, and arbitrary
+        // text all pass. Nothing is parsed, so there is no shape to reject.
+        for id in [
+            "3b18f741-390c-4422-bdd2-4b18499c4490",
+            "corr-1",
+            "not-a-uuid!!!",
+        ] {
+            let parsed = CorrelationId::new(id);
+            assert_eq!(parsed.as_ref().map(CorrelationId::as_str), Some(id));
+        }
+    }
+
+    #[test]
+    fn correlation_id_rejects_empty_and_oversized() {
+        assert!(CorrelationId::new("").is_none());
+        assert!(CorrelationId::new("x".repeat(MAX_CORRELATION_ID_LEN + 1)).is_none());
+        // Boundary: exactly the max is accepted.
+        let max = "x".repeat(MAX_CORRELATION_ID_LEN);
+        assert_eq!(
+            CorrelationId::new(&max).map(CorrelationId::into_string),
+            Some(max)
+        );
+        // Length is measured in chars, not bytes (mirrors `truncate`).
+        let wide = "\u{e9}".repeat(MAX_CORRELATION_ID_LEN);
+        assert!(CorrelationId::new(&wide).is_some());
+        assert!(CorrelationId::new(format!("{wide}\u{e9}")).is_none());
+    }
+
+    #[test]
+    fn with_correlation_id_sets_and_clears() {
+        let id = CorrelationId::new("corr-9").expect("valid id");
+        let ctx = CorrelationContext::default().with_correlation_id(Some(id));
+        assert_eq!(ctx.correlation_id_opt(), Some("corr-9"));
+        assert_eq!(ctx.correlation_id, "corr-9");
+        let cleared = ctx.with_correlation_id(None);
+        assert_eq!(cleared.correlation_id_opt(), None);
+        assert!(cleared.correlation_id.is_empty());
+    }
+
+    /// Records every field of every span/event the subscriber sees, so
+    /// tests can prove a field is *absent* (never recorded) rather than
+    /// merely empty.
+    type CapturedFields = Vec<Vec<(String, String)>>;
+    #[derive(Clone, Default)]
+    struct FieldCapture {
+        spans: std::sync::Arc<std::sync::Mutex<CapturedFields>>,
+        events: std::sync::Arc<std::sync::Mutex<CapturedFields>>,
+    }
+
+    struct FieldVisitor(Vec<(String, String)>);
+
+    impl tracing::field::Visit for FieldVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push((field.name().to_string(), value.to_string()));
+        }
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+            self.0
+                .push((field.name().to_string(), format!("{value:?}")));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for FieldCapture {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _id: &tracing::span::Id,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut visitor = FieldVisitor(Vec::new());
+            attrs.record(&mut visitor);
+            self.spans
+                .lock()
+                .expect("span capture lock")
+                .push(visitor.0);
+        }
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut visitor = FieldVisitor(Vec::new());
+            event.record(&mut visitor);
+            self.events
+                .lock()
+                .expect("event capture lock")
+                .push(visitor.0);
+        }
+    }
+
+    impl FieldCapture {
+        fn span_fields(&self) -> Vec<Vec<(String, String)>> {
+            self.spans.lock().expect("span capture lock").clone()
+        }
+        fn event_fields(&self) -> Vec<Vec<(String, String)>> {
+            self.events.lock().expect("event capture lock").clone()
+        }
+        fn find<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
+            fields
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    #[test]
+    fn span_and_emit_carry_the_id_when_supplied() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let capture = FieldCapture::default();
+        let subscriber = tracing_subscriber::Registry::default().with(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let ctx = CorrelationContext::new("corr-1").with_node("n-1");
+            let _entered = ctx.span().entered();
+            GraphEvent::new(EventKind::Dispatch, ctx).emit();
+        });
+        let spans = capture.span_fields();
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(
+            FieldCapture::find(&spans[0], "correlation_id"),
+            Some("corr-1")
+        );
+        let events = capture.event_fields();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(
+            FieldCapture::find(&events[0], "correlation_id"),
+            Some("corr-1")
+        );
+    }
+
+    #[test]
+    fn span_and_emit_omit_the_id_when_not_supplied() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let capture = FieldCapture::default();
+        let subscriber = tracing_subscriber::Registry::default().with(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            // Legacy empty-string context: must not pollute with `""`.
+            let ctx = CorrelationContext::new("");
+            let _entered = ctx.span().entered();
+            GraphEvent::new(EventKind::Submit, ctx).emit();
+        });
+        let spans = capture.span_fields();
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert!(
+            FieldCapture::find(&spans[0], "correlation_id").is_none(),
+            "span must omit the field, got {spans:?}"
+        );
+        let events = capture.event_fields();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            FieldCapture::find(&events[0], "correlation_id").is_none(),
+            "event must omit the field, got {events:?}"
+        );
+        // Structured renderings omit too, never `""`-polluted.
+        let event = GraphEvent::new(EventKind::Submit, CorrelationContext::default());
+        assert!(
+            !event.summary().contains("correlation_id"),
+            "{}",
+            event.summary()
+        );
+        assert!(!event.to_json().contains("\"root\""), "{}", event.to_json());
+    }
+
+    #[test]
+    fn oversized_id_is_rejected_never_truncated_or_emptied() {
+        let huge = "c".repeat(MAX_CORRELATION_ID_LEN + 1);
+        assert!(CorrelationId::new(&huge).is_none());
+        let ctx = CorrelationContext::new(&huge);
+        assert_eq!(ctx.correlation_id_opt(), None);
+        let event = GraphEvent::new(EventKind::Submit, ctx);
+        // Rejected: no truncated prefix leaks into any rendering.
+        assert!(
+            !event.summary().contains("correlation_id"),
+            "{}",
+            event.summary()
+        );
+        assert!(!event.to_json().contains("\"root\""), "{}", event.to_json());
     }
 }

@@ -46,6 +46,7 @@
 
 use std::collections::HashMap;
 
+use crate::admission::AdmissionGate;
 use crate::claim_pattern::ClaimMode;
 use crate::claims::{AcquireError, ClaimTable};
 use crate::ports::{
@@ -177,6 +178,38 @@ pub fn plan_pass(
     plan_pass_controlled(ports, rows, state, claims, None).map(|pass| pass.plan)
 }
 
+/// [`plan_pass`] with the host-health admission gate: the fresh probe in
+/// `admission` is evaluated for every candidate before any port call for it
+/// (see [`crate::admission`]), and the effective parallelism is halved while
+/// the disk-warn throttle holds. A refused unit is skipped with a
+/// `host-health:*` reason that embeds the measured numbers: it consumes no
+/// slot, takes no lease, and is never blocked or counted as a failure. The
+/// next pass re-evaluates a fresh snapshot, so recovery re-offers refused
+/// units on its own while leased units stay out of `begin_pass` as before.
+///
+/// # Errors
+///
+/// The first failing port call ends the pass and its [`PortError`] is returned unchanged.
+pub fn plan_pass_with_admission(
+    ports: &dyn SchedulerPorts,
+    rows: &[ReadyRow],
+    state: &PassState<'_>,
+    claims: &mut ClaimTable,
+    admission: &AdmissionGate,
+) -> Result<PassPlan, PortError> {
+    let mut progress = PassProgress::default();
+    plan_pass_recorded(
+        ports,
+        rows,
+        state,
+        claims,
+        None,
+        Some(admission),
+        &mut progress,
+    )
+    .map(|pass| pass.plan)
+}
+
 /// [`plan_pass`] with the optional checkpoint of the runtime path. Without one it makes exactly the calls of [`plan_pass`]. Python:
 /// the middle of `Scheduler._schedule`.
 pub(crate) fn plan_pass_controlled(
@@ -192,6 +225,7 @@ pub(crate) fn plan_pass_controlled(
         state,
         claims,
         checkpoint,
+        None,
         &mut PassProgress::default(),
     )
 }
@@ -204,6 +238,7 @@ pub(crate) fn plan_pass_recorded(
     state: &PassState<'_>,
     claims: &mut ClaimTable,
     mut checkpoint: Option<Checkpoint<'_>>,
+    admission: Option<&AdmissionGate>,
     progress: &mut PassProgress,
 ) -> Result<ControlledPass, PortError> {
     let order = priority::order_ready(
@@ -237,11 +272,16 @@ pub(crate) fn plan_pass_recorded(
             _ => eligible.push(row.task_id.as_str()),
         }
     }
-    let effective_parallel = state
+    let mut effective_parallel = state
         .config
         .max_concurrent
         .min(state.limiter_current)
         .max(1);
+    if let Some(gate) = admission {
+        // Disk-warn throttle: halve the pool concurrency while free disk is low.
+        effective_parallel =
+            crate::admission::apply_throttle(effective_parallel, gate.snapshot, gate.config);
+    }
     let mut free = usize::try_from(effective_parallel)
         .unwrap_or(usize::MAX)
         .saturating_sub(state.in_flight);
@@ -262,6 +302,7 @@ pub(crate) fn plan_pass_recorded(
         &mut leases_off,
         &mut progress.skipped,
         &mut progress.granted,
+        admission,
         &mut checkpoint,
     )?;
     Ok(ControlledPass {
@@ -309,6 +350,57 @@ pub fn select_batch(
         leases_off,
         skipped,
         &mut Vec::new(),
+        None,
+        &mut None,
+    )
+    .map(|(batch, _)| batch)
+}
+
+/// The admission-side inputs of [`select_batch_with_admission`], bundled so the
+/// entry stays within the workspace clippy argument limit: the in-flight
+/// per-class counts, the run's claim table, the lease-port latch, the skip
+/// sink, and the host-health gate. `ports`, `ready` and `free` stay positional;
+/// everything else travels here. Signature shape only: the selection order,
+/// skip reasons and lease semantics are unchanged.
+pub struct AdmissionSelect<'a> {
+    /// In-flight dispatches per agent id, as in [`select_batch`].
+    pub running: &'a HashMap<String, u32>,
+    /// The run's claim table, filled with the claims of the selected tasks.
+    pub claims: &'a mut ClaimTable,
+    /// The lease-port latch: set when the port answers `None`, then the port
+    /// is not called again.
+    pub leases_off: &'a mut bool,
+    /// Every task left out is appended here with its reason, in decision order.
+    pub skipped: &'a mut Vec<SkippedTask>,
+    /// The host-health gate evaluated for every candidate before any port call.
+    pub admission: &'a AdmissionGate<'a>,
+}
+
+/// [`select_batch`] with the host-health admission gate: the fresh probe in
+/// `select.admission` is evaluated for every candidate before any port call for
+/// it (see [`crate::admission`]). A refused unit is skipped with a
+/// `host-health:*` reason that embeds the measured numbers: it consumes no
+/// slot, takes no lease, and is never blocked or counted as a failure.
+///
+/// # Errors
+///
+/// The first failing port call ends the selection; its [`PortError`] is returned unchanged.
+pub fn select_batch_with_admission(
+    ports: &dyn SchedulerPorts,
+    ready: &[&str],
+    free: usize,
+    select: AdmissionSelect<'_>,
+) -> Result<Batch, PortError> {
+    select_controlled(
+        ports,
+        ready,
+        free,
+        select.running,
+        select.claims,
+        select.leases_off,
+        select.skipped,
+        &mut Vec::new(),
+        Some(select.admission),
         &mut None,
     )
     .map(|(batch, _)| batch)
@@ -329,6 +421,7 @@ fn select_controlled(
     leases_off: &mut bool,
     skipped: &mut Vec<SkippedTask>,
     granted: &mut Vec<(String, String)>,
+    admission: Option<&AdmissionGate>,
     checkpoint: &mut Option<Checkpoint<'_>>,
 ) -> Result<(Batch, bool), PortError> {
     let mut batch = Batch::default();
@@ -339,6 +432,21 @@ fn select_controlled(
         // asked before anything about the candidate, the slot test included, as Python's `select_batch` asks at the top of its loop
         if stop_requested(checkpoint)? {
             return Ok((batch, true));
+        }
+        // Host-health gate: before a work unit is offered, and before any port
+        // call for it. A refusal queues the unit with a `host-health:*` reason
+        // that embeds the measured numbers: no slot is consumed, no lease is
+        // taken, nothing is blocked, and no attempt history is incremented.
+        if let Some(gate) = admission {
+            if let Some(refusal) =
+                crate::admission::evaluate(gate.snapshot, gate.config, (gate.is_build)(tid))
+            {
+                skipped.push(SkippedTask {
+                    task_id: tid.to_owned(),
+                    reason: refusal.reason,
+                });
+                continue;
+            }
         }
         if slots == 0 {
             skipped.push(SkippedTask {

@@ -1,6 +1,4 @@
-//! Resource Governor for GSD-Core
-//!
-//! Token budgets, rate limits, concurrency caps, cost controls per thread and globally.
+pub mod host_health;
 
 use dashmap::DashMap;
 use gsd_proto::gsd::v1::{Budget, BudgetSnapshot};
@@ -132,6 +130,10 @@ pub struct Governor {
     global_usage: Arc<GlobalUsage>,
     rate_limiters: Arc<RateLimiterRegistry>,
     metrics: Arc<GovernorMetrics>,
+    /// Thresholds of the host-health gate (config, never constants).
+    host_health_config: parking_lot::RwLock<host_health::HostHealthConfig>,
+    /// The last probe the host recorded with [`Governor::record_host_snapshot`].
+    last_host_snapshot: parking_lot::Mutex<Option<host_health::HostHealthSnapshot>>,
     /// Serializes reservations, so a missing budget entry is created by exactly one granted reservation.
     reserve_gate: parking_lot::Mutex<()>,
 }
@@ -147,6 +149,8 @@ impl Governor {
             global_usage: Arc::new(global_usage),
             rate_limiters: Arc::new(RateLimiterRegistry::new()),
             metrics: Arc::new(GovernorMetrics::default()),
+            host_health_config: parking_lot::RwLock::new(host_health::HostHealthConfig::default()),
+            last_host_snapshot: parking_lot::Mutex::new(None),
             reserve_gate: parking_lot::Mutex::new(()),
         }
     }
@@ -383,6 +387,69 @@ impl Governor {
     pub fn metrics(&self) -> &GovernorMetrics {
         &self.metrics
     }
+
+    /// Replaces the host-health thresholds. Thresholds are config, never constants.
+    ///
+    /// # Errors
+    ///
+    /// Refuses with `InvalidBudget` when the warn threshold is below the critical one.
+    pub fn set_host_health_config(
+        &self,
+        config: host_health::HostHealthConfig,
+    ) -> GovernorResult<()> {
+        config.validate().map_err(GovernorError::InvalidBudget)?;
+        *self.host_health_config.write() = config;
+        Ok(())
+    }
+
+    /// Returns the host-health thresholds in force.
+    pub fn host_health_config(&self) -> host_health::HostHealthConfig {
+        self.host_health_config.read().clone()
+    }
+
+    /// Records one host probe: stores the snapshot for [`Governor::host_health_status`] and counts the probe in the metrics.
+    pub fn record_host_snapshot(&self, snapshot: host_health::HostHealthSnapshot) {
+        *self.last_host_snapshot.lock() = Some(snapshot);
+        self.metrics.inc_host_probe();
+    }
+
+    /// Returns the last recorded host probe, if any.
+    pub fn last_host_snapshot(&self) -> Option<host_health::HostHealthSnapshot> {
+        *self.last_host_snapshot.lock()
+    }
+
+    /// Status report of the host-health probe: probe/refusal counters plus the last snapshot with every measured number.
+    /// Returns a `no probe recorded` line when nothing was recorded yet.
+    pub fn host_health_status(&self) -> String {
+        let metrics = format!(
+            "host-health: probes={} refusals={}",
+            self.metrics.host_probes(),
+            self.metrics.host_refusals(),
+        );
+        match self.last_host_snapshot() {
+            Some(snapshot) => format!(
+                "{metrics} {}",
+                snapshot.status_line(&self.host_health_config())
+            ),
+            None => format!("{metrics} no probe recorded"),
+        }
+    }
+
+    /// Logs one admission refusal with the measured numbers and counts it in the metrics.
+    /// Call this for every work unit the host-health gate turns away so no refusal is silent.
+    pub fn note_host_refusal(&self, class: &str, snapshot: &host_health::HostHealthSnapshot) {
+        tracing::warn!(
+            class,
+            root_free_bytes = snapshot.root_free_bytes,
+            root_free_pct = snapshot.root_free_pct,
+            swap_used_kib = snapshot.swap_used_kib(),
+            load_1min = snapshot.load_1min,
+            num_cpus = snapshot.num_cpus,
+            freeze_guard_stopped = snapshot.freeze_guard_stopped,
+            "host-health admission refused work"
+        );
+        self.metrics.inc_host_refusal();
+    }
 }
 
 /// Tokens and cost reserved across every session and thread.
@@ -579,6 +646,10 @@ impl RateLimiterRegistry {
 pub struct GovernorMetrics {
     reservations: AtomicU64,
     releases: AtomicU64,
+    /// Host-health probes recorded with [`Governor::record_host_snapshot`].
+    host_probes: AtomicU64,
+    /// Admission refusals logged with [`Governor::note_host_refusal`].
+    host_refusals: AtomicU64,
 }
 
 impl Default for GovernorMetrics {
@@ -586,6 +657,8 @@ impl Default for GovernorMetrics {
         Self {
             reservations: AtomicU64::new(0),
             releases: AtomicU64::new(0),
+            host_probes: AtomicU64::new(0),
+            host_refusals: AtomicU64::new(0),
         }
     }
 }
@@ -597,8 +670,21 @@ impl GovernorMetrics {
     fn inc_releases(&self) {
         self.releases.fetch_add(1, Ordering::Relaxed);
     }
+    fn inc_host_probe(&self) {
+        self.host_probes.fetch_add(1, Ordering::Relaxed);
+    }
+    fn inc_host_refusal(&self) {
+        self.host_refusals.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Host-health probes recorded so far.
+    pub fn host_probes(&self) -> u64 {
+        self.host_probes.load(Ordering::Relaxed)
+    }
+    /// Host-health admission refusals logged so far.
+    pub fn host_refusals(&self) -> u64 {
+        self.host_refusals.load(Ordering::Relaxed)
+    }
 }
-
 /// Checks every reservation or release amount. Negative or non-finite values would mint or corrupt budget.
 fn validate_amounts(
     tokens: i64,
