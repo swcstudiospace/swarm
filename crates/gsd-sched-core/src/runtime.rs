@@ -465,6 +465,7 @@ impl Runtime {
                 &state,
                 &mut self.claims,
                 observe.then_some(hook),
+                None,
                 &mut progress,
             )
         };

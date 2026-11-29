@@ -6,6 +6,7 @@ pub mod session_create;
 pub mod session_dispatch;
 pub mod session_join;
 pub mod session_teardown;
+pub mod worktree_registry;
 
 pub use session_create::{
     bind_thread, create_session, initial_snapshot, CreateError, CreateResult, ThreadBinding,
@@ -25,6 +26,11 @@ pub use session_teardown::{
     TeardownResult,
 };
 use std::sync::Arc;
+pub use worktree_registry::{
+    dry_run_worktree_reaper, reaper_report_event, ReaperDecision, ReaperEntry, ReaperReport,
+    WorktreeError, WorktreeLifecycle, WorktreeProbe, WorktreeRecord, WorktreeRegistry,
+    DELETION_FOLLOW_UP, DRY_RUN_ONLY, IDLE_THRESHOLD_SECS,
+};
 
 /// Result type for state store operations
 pub type StateResult<T> = std::result::Result<T, StateError>;
@@ -145,6 +151,13 @@ pub struct StateStore {
     cache:
         Arc<dashmap::DashMap<String, Arc<parking_lot::RwLock<gsd_proto::gsd::v1::SessionState>>>>,
     metrics: Arc<StateMetrics>,
+    /// Status surface for the worktree reaper: the latest dry-run [`ReaperReport`].
+    ///
+    /// Written by [`StateStore::publish_reaper_report`], read by
+    /// [`StateStore::last_reaper_report`]. The per-entry verdicts also travel
+    /// on the crate's event hook ([`StateBackend::append_event`]) via
+    /// [`reaper_report_event`].
+    last_reaper_report: Arc<parking_lot::RwLock<Option<Arc<ReaperReport>>>>,
 }
 
 impl StateStore {
@@ -152,6 +165,7 @@ impl StateStore {
         Ok(Self {
             cache: Arc::new(dashmap::DashMap::new()),
             metrics: Arc::new(StateMetrics),
+            last_reaper_report: Arc::new(parking_lot::RwLock::new(None)),
         })
     }
 
@@ -180,8 +194,17 @@ impl StateStore {
     pub fn metrics(&self) -> &StateMetrics {
         &self.metrics
     }
-}
 
+    /// Publish a dry-run [`ReaperReport`] to the status surface.
+    pub fn publish_reaper_report(&self, report: ReaperReport) {
+        *self.last_reaper_report.write() = Some(Arc::new(report));
+    }
+
+    /// The latest published dry-run [`ReaperReport`], if any.
+    pub fn last_reaper_report(&self) -> Option<Arc<ReaperReport>> {
+        self.last_reaper_report.read().clone()
+    }
+}
 pub struct StateMetrics;
 
 #[cfg(test)]
