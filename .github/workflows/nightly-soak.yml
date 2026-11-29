@@ -1,0 +1,58 @@
+# Nightly chaos soak for gsd-scheduler (N2 U12 + N6 §§2-5).
+#
+# Playbook: poteto-mode **investigation**
+# (`skills/poteto-mode/playbooks/investigation.md`) — bounded fake-clock
+# vectors in PR-CI, full matrix + report here. This workflow is the ONLY place
+# that sets `GSD_NIGHTLY_SOAK=1`; plain `cargo test -p gsd-scheduler` (PR-CI)
+# leaves it unset and runs only the bounded vectors in
+# `crates/gsd-scheduler/tests/chaos_soak.rs` (seconds, zero deletions).
+
+name: nightly-soak
+
+on:
+  schedule:
+    # 03:30 UTC daily: after the 02:00-03:00 UTC reaper window the soak models.
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+env:
+  # Absolute so the test binary (cwd = crates/gsd-scheduler) and the upload
+  # step (cwd = repo root) agree on the report location.
+  GSD_SOAK_OUT: ${{ github.workspace }}/target/soak
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: host facts
+        run: scripts/ci_host_facts.sh
+      - name: pinned Rust toolchain
+        run: scripts/ci_rust_toolchain.sh
+      - name: protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+          protoc --version
+      - name: cargo registry (locked)
+        run: cargo fetch --locked
+      # PR-CI parity path: flag unset, only the bounded vectors run (fast,
+      # zero deletions/mutations asserted in-test).
+      - name: bounded vectors (PR-CI parity, flag unset)
+        run: cargo test -p gsd-scheduler --test chaos_soak --locked
+      # Nightly matrix: this step alone sets GSD_NIGHTLY_SOAK=1 and writes
+      # $GSD_SOAK_OUT/chaos-soak-report.json for the artifact upload below.
+      - name: nightly soak matrix
+        env:
+          GSD_NIGHTLY_SOAK: "1"
+        run: cargo test -p gsd-scheduler --test chaos_soak --locked -- --nocapture
+      - name: upload the soak report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-soak-report
+          path: ${{ env.GSD_SOAK_OUT }}/chaos-soak-report.json
+          if-no-files-found: error
