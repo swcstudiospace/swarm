@@ -39,3 +39,64 @@ fn wit_code(code: gsd_codes::ErrorCode) -> ErrorCode {
 }
 
 export!(GsdCore);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R15 (SPE-39176): one invoke-error test per feature flag. The bad call is text that is not
+    /// JSON: on the read-only default build `orch_status_invoke` refuses it, on the `write-routes`
+    /// build `core_invoke` hands every request that does not parse to the same read route, so the
+    /// refusal is identical on both. The guest must return the error reply — an `InvokeError` with
+    /// the route's `E-INPUT` code — and never trap (a trap here would panic or abort, which is
+    /// itself the never-trap assertion this test encodes).
+    #[test]
+    fn a_bad_call_returns_an_invoke_error_reply_never_a_trap() {
+        for bad_call in [
+            // not JSON at all
+            &b"{"[..],
+            // not UTF-8
+            &b"\xff\xfe"[..],
+        ] {
+            match <GsdCore as Guest>::invoke(bad_call.to_vec()) {
+                Ok(reply) => panic!(
+                    "a bad call must be refused, got {} reply bytes",
+                    reply.len()
+                ),
+                Err(error) => {
+                    assert_eq!(
+                        error.code,
+                        ErrorCode::Input,
+                        "a bad call must carry the route's E-INPUT, got {:?}: {}",
+                        error.code,
+                        error.message
+                    );
+                    assert!(
+                        !error.message.is_empty(),
+                        "the error reply carries a message"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The same never-trap contract for a call that parses but asks for nothing the route knows:
+    /// still an error reply, still `E-INPUT`, on both feature builds.
+    #[test]
+    fn an_unknown_request_is_an_invoke_error_reply_never_a_trap() {
+        let unknown = br#"{"mode":"no-such-mode","agent":"A01"}"#;
+        match <GsdCore as Guest>::invoke(unknown.to_vec()) {
+            Ok(reply) => panic!(
+                "an unknown request must be refused, got {} reply bytes",
+                reply.len()
+            ),
+            Err(error) => assert_eq!(
+                error.code,
+                ErrorCode::Input,
+                "an unknown request must carry E-INPUT, got {:?}: {}",
+                error.code,
+                error.message
+            ),
+        }
+    }
+}

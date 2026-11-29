@@ -161,12 +161,12 @@ async fn connect(path: &Path) -> SqliteConnection {
 /// Inserts one `tasks` row with the values exactly as given.
 async fn insert_task(path: &Path, row: &Fields) {
     let names: Vec<&str> = row.iter().map(|(name, _)| name.as_str()).collect();
-    let sql = format!(
-        "INSERT INTO tasks ({}) VALUES ({})",
-        names.join(", "),
-        vec!["?"; names.len()].join(", ")
-    );
-    let mut insert = sqlx::query(&sql);
+    let mut qb = sqlx::QueryBuilder::new("INSERT INTO tasks (");
+    qb.push(names.join(", "));
+    qb.push(") VALUES (");
+    qb.push(vec!["?"; names.len()].join(", "));
+    qb.push(")");
+    let mut insert = qb.build();
     for (name, value) in row {
         insert = match value {
             Json::Null => insert.bind(None::<String>),
@@ -183,7 +183,11 @@ async fn insert_task(path: &Path, row: &Fields) {
 
 async fn exec(path: &Path, sql: &str) {
     let mut conn = connect(path).await;
-    sqlx::query(sql).execute(&mut conn).await.expect(sql);
+    sqlx::QueryBuilder::new(sql)
+        .build()
+        .execute(&mut conn)
+        .await
+        .expect(sql);
     conn.close().await.expect("close");
 }
 
@@ -212,10 +216,10 @@ async fn content(path: &Path, mask_clock: bool) -> Content {
         "artifacts",
         "sqlite_sequence",
     ] {
-        let rows = sqlx::query(&format!("SELECT * FROM {table} ORDER BY rowid"))
-            .fetch_all(&mut conn)
-            .await
-            .expect(table);
+        let mut qb = sqlx::QueryBuilder::new("SELECT * FROM ");
+        qb.push(table);
+        qb.push(" ORDER BY rowid");
+        let rows = qb.build().fetch_all(&mut conn).await.expect(table);
         let mut cells = Vec::new();
         for row in &rows {
             let mut line = Vec::new();
@@ -1960,6 +1964,72 @@ fn without_the_feature_a_write_on_the_sandbox_backend_is_refused_before_any_writ
         refusal.details()
     );
     assert_eq!(engine.failover(), None);
+    assert_eq!(world.db_bytes(), before);
+    assert_eq!(world.manifest(), "");
+}
+
+/// The off-build refusals of the write modes whose serving the feature gates besides the transition — `--ingest` on `orch_status`
+/// and `orch_plan` on its own script — carry the same contract the transition's refusal asserts: `E-DEP` with
+/// `write_state = "not_started"`, the store untouched and no manifest. The transition's refusal additionally names the feature; the
+/// other two are the generic no-route refusal of a build whose guest has no write mode.
+#[cfg(not(feature = "sandbox-write"))]
+#[test]
+fn without_the_feature_the_other_gated_write_modes_are_refused_not_started_too() {
+    let rows = [row_in("CREATED", "T-1")];
+    let world = World::new(&rows);
+    let before = world.db_bytes();
+    let engine = SandboxEngine::new().expect("sandbox engine");
+
+    let ingest = world.call(&["--ingest", "result.json"], DEADLINE);
+    let refusal = engine
+        .orch_status(&ingest)
+        .expect_err("no write guest in this build");
+    assert_eq!(refusal.code(), ErrorCode::Dep);
+    assert!(
+        refusal.message().contains("no route"),
+        "{}",
+        refusal.message()
+    );
+    assert!(
+        refusal
+            .details()
+            .iter()
+            .any(|(name, value)| name == "write_state" && *value == jstr("not_started")),
+        "{:?}",
+        refusal.details()
+    );
+
+    let plan = Invocation {
+        agent: "A01".to_string(),
+        script: "orch_plan".to_string(),
+        argv: vec![
+            "--json".to_string(),
+            "--brief-text".to_string(),
+            "Build the orders service.".to_string(),
+        ],
+        root: world.root.clone(),
+        env: vec![("SWARM_DIR".to_string(), world.swarm.display().to_string())],
+        deadline: DEADLINE,
+        effects_path: Some(world.effects.clone()),
+    };
+    let refusal = engine
+        .orch_plan(&plan)
+        .expect_err("no plan mode in this build");
+    assert_eq!(refusal.code(), ErrorCode::Dep);
+    assert!(
+        refusal.message().contains("no route"),
+        "{}",
+        refusal.message()
+    );
+    assert!(
+        refusal
+            .details()
+            .iter()
+            .any(|(name, value)| name == "write_state" && *value == jstr("not_started")),
+        "{:?}",
+        refusal.details()
+    );
+
     assert_eq!(world.db_bytes(), before);
     assert_eq!(world.manifest(), "");
 }

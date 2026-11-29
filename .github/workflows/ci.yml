@@ -42,10 +42,30 @@ jobs:
       # The tests call cargo (cargo metadata --offline). The pool had a populated registry; a hosted runner starts empty.
       - name: cargo registry (locked)
         run: cargo fetch --locked
+      # gsd-proto's build script runs prost-build, which needs protoc (same as the scheduler job).
+      - name: protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      # The parity, graph, engine-selection and envelope tests run the Rust legs: they need the
+      # native extension importable and the gsd_engine binary present, like the scheduler job builds.
+      # Without them those tests fail (pre-existing main red); the full suite cannot go green.
+      - name: native extension and engine binary
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet --upgrade pip
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet "maturin==1.15.0"
+          if ! python3 -c 'import swarm._native' >/dev/null 2>&1; then
+            VIRTUAL_ENV="$RUNNER_TEMP/venv" "$RUNNER_TEMP/venv/bin/maturin" develop --locked
+          fi
+          cargo build -p gsd-adapter --bin gsd_engine --release --locked
+          target_dir="$(cargo metadata --format-version 1 --no-deps --locked | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+          cargo build -p gsd-taskwriter --example gate_issue_apply --release --locked
+          echo "GATE_ISSUE_APPLY_BIN=$target_dir/release/examples/gate_issue_apply" >> "$GITHUB_ENV"
+          echo "GSD_ENGINE_BIN=$target_dir/release/gsd_engine" >> "$GITHUB_ENV"
       - name: ruff
         run: ruff check .
       - name: pytest
-        run: python3 -m pytest
+        run: env -u SWARM_REQUIRE_KEY -u SWARM_ED25519_KEY -u SWARM_ED25519_KEY_FILE -u SWARM_SIGNING_KEY -u SWARM_ALLOW_INSECURE_DEV_KEY -u SWARM_TASK_ID -u SWARM_CORRELATION_ID -u SWARM_AGENT python3 -m pytest
       - name: build_agents check
         run: python3 scripts/build_agents.py --check
       - name: pin hash
@@ -107,6 +127,7 @@ jobs:
       - name: parity cells - swarm._native
         run: |
           if ! python3 -c 'import swarm._native' >/dev/null 2>&1; then
+            "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet --upgrade pip
             "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet "maturin==1.15.0"
             VIRTUAL_ENV="$RUNNER_TEMP/venv" "$RUNNER_TEMP/venv/bin/maturin" develop --locked
           fi
@@ -271,6 +292,7 @@ jobs:
         env:
           SCHEDULER_CONTINUOUS_SHA256: ${{ vars.SCHEDULER_CONTINUOUS_SHA256 }}
         run: |
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet --upgrade pip
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet "maturin==1.15.0" "mypy==1.18.2"
           if ! python3 -c 'import swarm._native' >/dev/null 2>&1; then
             VIRTUAL_ENV="$RUNNER_TEMP/venv" "$RUNNER_TEMP/venv/bin/maturin" develop --release --locked

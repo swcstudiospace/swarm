@@ -16,7 +16,6 @@ Private references must be absolute; a relative one fails closed instead of reso
 """
 from __future__ import annotations
 import base64
-import binascii
 import hashlib
 import hmac
 import json
@@ -216,7 +215,8 @@ def _ed25519_material() -> tuple[_Ed25519Signer | None, str | None]:
         try:
             from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
             return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(raw)), None
-        except Exception:
+        except Exception as exc:
+            _LOG.debug("SWARM_ED25519_KEY could not be loaded (%s)", type(exc).__name__)
             return None, ("fail-closed: SWARM_ED25519_KEY is set but cannot be loaded "
                           "(cryptography missing or seed is not 32-byte hex)")
     # Both raw signer variables take precedence over private references, even a dev HMAC.
@@ -244,7 +244,8 @@ def _ed25519_material() -> tuple[_Ed25519Signer | None, str | None]:
             return None, None
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         return Ed25519PrivateKey.from_private_bytes(seed), None
-    except Exception:
+    except Exception as exc:
+        _LOG.debug("private Ed25519 signing reference could not be loaded (%s)", type(exc).__name__)
         return None, "fail-closed: private Ed25519 signing reference cannot be loaded safely"
 
 
@@ -418,10 +419,53 @@ def sign_envelope(env: dict[str, object], *, root: str | Path | None = None, aud
 
 
 def _b64(data: str) -> bytes | None:
-    try:
-        return base64.b64decode(data, validate=True)
-    except (ValueError, binascii.Error):
+    # Strict, version-independent base64 rule (mirrors crates/gsd-envelope/src/base64.rs,
+    # which documents Python's `base64.b64decode(data, validate=True)` /
+    # `binascii.a2b_base64(strict_mode=True)`): leading `=` fails; only A-Za-z0-9+/ and `=`
+    # are allowed (no whitespace, alt alphabets, or non-ASCII); any data char after `=` fails;
+    # a `=` that completes a 4-group (quad + pads >= 4) must be the last byte, else fail; a `=`
+    # after a complete group (quad == 0) or after a single data char (quad == 1) is ignored, so
+    # `AAAA=` / `Zm9v=` decode (trailing pad ignored) and `AAAA=====` likewise; the data chars
+    # must end on a whole 4-group (quad == 0) unless such a completing pad was seen. These
+    # explicit length/padding checks run before any stdlib decode, so 3.12.3 and newer 3.12.x
+    # (stricter `validate=True`) agree without calling into the version-dependent path.
+    _alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    _values = {c: i for i, c in enumerate(_alphabet)}
+    if data.startswith("="):
         return None
+    out = bytearray()
+    acc = 0
+    bits = 0
+    quad = 0
+    pads = 0
+    padding_started = False
+    padded = False
+    n = len(data)
+    for at, ch in enumerate(data):
+        if ch == "=":
+            padding_started = True
+            if quad >= 2:
+                pads += 1
+                if quad + pads >= 4:
+                    if at + 1 < n:
+                        return None
+                    padded = True
+                    break
+            continue
+        if padding_started:
+            return None
+        value = _values.get(ch)
+        if value is None:
+            return None
+        acc = ((acc << 6) | value) & 0x1FFF
+        bits += 6
+        if bits >= 8:
+            bits -= 8
+            out.append((acc >> bits) & 0xFF)
+        quad = (quad + 1) % 4
+    if padded or quad == 0:
+        return bytes(out)
+    return None
 
 
 def verify_envelope(env: dict[str, object]) -> bool:

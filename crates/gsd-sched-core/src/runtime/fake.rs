@@ -18,6 +18,9 @@ use crate::ports::{
 /// The longest a test waits for anything before it fails.
 pub(super) const WAIT: Duration = Duration::from_secs(10);
 
+/// The wall clock the fake starts at, in seconds since the epoch.
+pub(super) const CLOCK_START: f64 = 1000.0;
+
 /// A wall clock the test advances: seconds since the epoch as the bits of an `f64`.
 pub(super) struct Clock(AtomicU64);
 
@@ -178,6 +181,12 @@ impl Task {
     /// The worker returns only once this many completions were handled by the loop, which orders completions deterministically.
     pub(super) fn after(mut self, completions: usize) -> Self {
         self.after = completions;
+        self
+    }
+
+    /// The wall time the task is held back until before its first dispatch (`notes.retry_after` of the ready row).
+    pub(super) fn retry_after(mut self, at: f64) -> Self {
+        self.retry_after = Some(at);
         self
     }
 }
@@ -344,7 +353,7 @@ impl Fake {
                 callback_advance: HashMap::new(),
             }),
             changed: Condvar::new(),
-            clock: Arc::new(Clock::new(1000.0)),
+            clock: Arc::new(Clock::new(CLOCK_START)),
             drain_clock: Arc::new(DrainClock::new()),
         })
     }
