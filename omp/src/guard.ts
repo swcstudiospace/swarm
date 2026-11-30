@@ -101,20 +101,24 @@ export function inSwarm(facts: Pick<GuardFacts, "agent" | "topLevel" | "env">): 
   return facts.topLevel && Boolean(facts.env.SWARM_AGENT?.trim() || facts.env.SWARM_TASK_ID?.trim());
 }
 
-/** `needs` names depth: a string equal to `depth` after trim + lower-case, an array holding one, or an object with own key `depth`. */
+/** `needs` names depth: a string equal to `depth` after trim + lower-case, an array holding one, or an object with own key `depth`. Pinned contract (guard.test.ts:93-102): key presence with exact key; `{depth: "cap"}` is allowed, `{Depth: 1}` is not. */
+/** Narrow an unknown trust-boundary value to a string-keyed object before destructuring. */
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
 function needsDepth(needs: unknown): boolean {
   const isDepth = (v: unknown) => typeof v === "string" && v.trim().toLowerCase() === "depth";
   if (Array.isArray(needs)) return needs.some(isDepth);
-  if (typeof needs === "object" && needs !== null) return Object.hasOwn(needs, "depth");
+  if (isObject(needs)) return Object.hasOwn(needs, "depth");
   return isDepth(needs);
 }
 
 /** The one call A01 may make at the depth cap: yield data {state: "BLOCKED", needs: depth}. task_id is never required (Pitfall 4). */
 function isDepthYield(event: ToolCallEvent): boolean {
-  if (event.toolName !== "yield" || typeof event.input !== "object" || event.input === null) return false;
-  const { data } = event.input as { data?: unknown };
-  if (typeof data !== "object" || data === null) return false;
-  const { state, needs } = data as { state?: unknown; needs?: unknown };
+  if (event.toolName !== "yield" || !isObject(event.input)) return false;
+  const { data } = event.input;
+  if (!isObject(data)) return false;
+  const { state, needs } = data;
   return state === "BLOCKED" && needsDepth(needs);
 }
 
@@ -124,8 +128,8 @@ const RAW_CODE_DEVICE = /^xd:\/\/(?:run_code|debug)(?:[/?#]|$)/i;
 const MCP_TOOL = /^(?:xd:\/\/)?mcp__/i;
 /** T-06-07: write path is an MCP tool's `xd://mcp__…` device, any case, optional query or subpath. */
 const MCP_DEVICE = /^xd:\/\/mcp__/i;
-/** S4: only the known substrate API, never a similarly prefixed operator server or an arbitrary device suffix. */
-const SUBSTRATE_TOOL = /^(?:xd:\/\/)?mcp__substrate_(?:memory_(?:brief|write|search|pending)|events_(?:emit|query|verify)|graph_(?:get|register|bind|claim|heartbeat|release|complete)|coord_(?:handoff(?:_verify|_list)?|drift_scan|reap_leases))$/;
+/** S4: only the known substrate API, never a similarly prefixed operator server or an arbitrary device suffix. Case-insensitive like MCP_TOOL/MCP_DEVICE (T-06-07). */
+const SUBSTRATE_TOOL = /^(?:xd:\/\/)?mcp__substrate_(?:memory_(?:brief|write|search|pending)|events_(?:emit|query|verify)|graph_(?:get|register|bind|claim|heartbeat|release|complete)|coord_(?:handoff(?:_verify|_list)?|drift_scan|reap_leases))$/i;
 
 function ownSubstrateTool(name: string, facts: GuardFacts): boolean {
   // The runner replaces this marker only after resolving this agent's token and the exact projected MCP entry.
@@ -254,6 +258,10 @@ export function editTargets(input: unknown): string[] {
     try {
       args = JSON.parse(content);
     } catch {
+      // Pinned contract (guard.test.ts D-08): `edit` with unparsable ast_edit content
+      // passes (the edit tool cannot act on what it cannot parse; the `write` shape
+      // is refused separately via astEditUnjudgeable). Do not throw: guardToolCall
+      // has no throw path here, and an exception escapes the verdict contract.
       return out;
     }
     const paths = (args as { paths?: unknown } | null)?.paths;
@@ -293,7 +301,7 @@ function astEditUnjudgeable(input: unknown): boolean {
 export const PROD_MARKERS: readonly string[] = ["prod", "production", "--prod", "main", "master"];
 const RELEASE_TAG = /^v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]*)?$/;
 
-/** A token names prod: itself, or any `=:/,_-`-separated part of it, is a marker or a release tag. */
+/** A token names prod: itself, or any `=:/,_-`-separated part of it, is a marker or a release tag. Pinned contract (guard.test.ts HOOK-02/cluster rows): kubeconfig paths, URL hosts and URL path segments count as prod signals; narrowing this silently unblocks prod-targeting commands. */
 function isProdMarker(token: string): boolean {
   const t = token.toLowerCase();
   if (PROD_MARKERS.includes(t) || RELEASE_TAG.test(t)) return true;
@@ -723,129 +731,154 @@ interface Piece {
  * stays inside its word. Heredoc bodies and `#` comments are data, not commands: they are skipped without quote
  * tracking (an apostrophe in them must not swallow the commands after them), and a body is kept on its piece. An
  * unbalanced quote at the end re-splits its tail with quotes off.
+ * Tokenized by stepSplitQuoted/stepSplitUnquoted sharing one quote-state machine (SplitScan.quote); parsed into
+ * pieces by splitPushBoundary/repairSplitUnbalancedQuote. No behavior change from the single-loop form.
  */
-function splitTopLevel(text: string, quotesOn = true): Piece[] {
-  const out: Piece[] = [];
-  // Preserve literal spans by index instead of allocating a string node for every character.
-  let from = 0;
-  let to = 0;
-  let blank = true; // the segment holds only whitespace
-  let quote: string | undefined;
-  let quoteAt = 0;
-  let quoteOut = 0;
-  let quoteFrom = 0;
-  let heredoc: string | undefined;
-  let redirect = false; // the previous character is an unquoted, unescaped `<` or `>`
-  let plain = ""; // the previous character when it was a plain one (not quoted, escaped or an operator)
-  let extglob = 0; // open extglob groups, whose `|` and parentheses belong to the word
-  const boundary = (end: Op, next: number) => {
-    out.push({ text: text.slice(from, to), end });
-    from = to = next;
-    blank = true;
-  };
-  /** The index of the newline that ends the heredoc delimiter line at or after `from` (text.length when absent). */
-  const heredocEnd = (from: number, delimiter: string): number => {
-    for (let j = from; j < text.length; ) {
-      // the line matches once its leading tabs (`<<-`) are skipped; compared in place, so no line is copied
-      let start = j;
-      while (text[start] === "\t") start++;
-      const nl = text.indexOf("\n", start);
-      const end = nl === -1 ? text.length : nl;
-      if (end - start === delimiter.length && text.startsWith(delimiter, start)) return end;
-      j = end + 1;
+/** Mutable scan state for splitTopLevel: bounds plus the single quote-state machine. */
+interface SplitScan {
+  from: number; to: number; blank: boolean;
+  quote: string | undefined; quoteAt: number; quoteOut: number; quoteFrom: number;
+  heredoc: string | undefined; redirect: boolean; plain: string; extglob: number;
+  out: Piece[];
+}
+/** Push the current span as a piece ending in `end`; the next span starts at `next`. */
+function splitPushBoundary(scan: SplitScan, text: string, end: Op, next: number): void {
+  scan.out.push({ text: text.slice(scan.from, scan.to), end });
+  scan.from = scan.to = next;
+  scan.blank = true;
+}
+/** The index of the newline that ends the heredoc delimiter line at or after `from` (text.length when absent). */
+function splitHeredocEnd(text: string, from: number, delimiter: string): number {
+  for (let j = from; j < text.length; ) {
+    // the line matches once its leading tabs (`<<-`) are skipped; compared in place, so no line is copied
+    let start = j;
+    while (text[start] === "\t") start++;
+    const nl = text.indexOf("\n", start);
+    const end = nl === -1 ? text.length : nl;
+    if (end - start === delimiter.length && text.startsWith(delimiter, start)) return end;
+    j = end + 1;
+  }
+  return text.length;
+}
+/** A heredoc operator and delimiter at `at`, if any. */
+function splitHeredocAt(text: string, at: number): RegExpExecArray | null {
+  HEREDOC.lastIndex = at;
+  return HEREDOC.exec(text);
+}
+/** One quoted-character step of the single quote-state machine; returns the (possibly advanced) index. */
+function stepSplitQuoted(scan: SplitScan, text: string, i: number): number {
+  const c = text[i];
+  // an escaped character never closes the quote, and stays in the text as written
+  if (c === "\\" && scan.quote !== "'" && i + 1 < text.length) i++;
+  else if (c === (scan.quote === "$'" ? "'" : scan.quote)) scan.quote = undefined;
+  scan.to = i + 1;
+  return i;
+}
+/** One unquoted-character tokenize step; returns the (possibly advanced) index. */
+function stepSplitUnquoted(scan: SplitScan, text: string, i: number, quotesOn: boolean, before: string, afterRedirect: boolean): number {
+  const c = text[i];
+  if (quotesOn && (c === "'" || c === '"')) {
+    // `$'…'` (ANSI-C quoting) lets `\'` escape its closing quote
+    scan.quote = c === "'" && before === "$" ? "$'" : c;
+    scan.quoteAt = i;
+    scan.quoteOut = scan.out.length;
+    scan.quoteFrom = scan.from;
+    scan.to = i + 1;
+  } else if (c === "\\" && i + 1 < text.length) {
+    i++;
+    scan.to = i + 1;
+    scan.blank = false;
+  } else if (c === "#" && (scan.blank || SPLIT_SPACE.test(text[i - 1]))) {
+    // a comment runs to the end of the line; the newline itself is the segment boundary
+    const nl = text.indexOf("\n", i);
+    i = (nl === -1 ? text.length : nl) - 1;
+  } else if (c === "<" && text[i + 1] === "<" && text[i + 2] !== "<") {
+    const hm = splitHeredocAt(text, i);
+    if (hm !== null) {
+      scan.heredoc = hm[1] ?? hm[2] ?? hm[3];
+      scan.blank = false;
+      i += hm[0].length - 1;
+      scan.to = i + 1;
+    } else {
+      // `<` with no heredoc delimiter: a plain word character (later operator branches cannot match `<`).
+      scan.to = i + 1;
+      if (scan.blank && !SPLIT_SPACE.test(c)) scan.blank = false;
+      scan.redirect = true;
+      scan.plain = c;
     }
-    return text.length;
+  } else if (c === "\n") {
+    splitPushBoundary(scan, text, ";", i + 1);
+    if (scan.heredoc !== undefined) {
+      const end = splitHeredocEnd(text, i + 1, scan.heredoc);
+      scan.out[scan.out.length - 1].body = text.slice(i + 1, end);
+      i = end;
+      scan.heredoc = undefined;
+      scan.from = scan.to = i + 1;
+    }
+  } else if (scan.extglob > 0 && (c === "(" || c === ")" || c === "|")) {
+    scan.to = i + 1;
+    if (c !== "|") scan.extglob += c === "(" ? 1 : -1;
+  } else if (c === "(" && SPLIT_EXTGLOB_OPEN.test(before) && !(before === "!" && text.slice(scan.from, scan.to).trim() === "!")) {
+    // an extglob group `@(…)`, `x!(…)`, `*(…)`: part of the word, not a subshell (`! (…)` negates one)
+    scan.extglob = 1;
+    scan.to = i + 1;
+  } else if (c === "|" && afterRedirect && text[i - 1] === ">") {
+    // `>|`, `2>|`, `&>|`: a noclobber-override redirection, not a pipe
+    scan.to = i + 1;
+  } else if (c === ";" || c === "|" || (c === "&" && text[i + 1] === "&")) {
+    const double = c !== ";" && text[i + 1] === c;
+    if (double) i++;
+    // `|&` pipes stderr too: one pipe
+    else if (c === "|" && text[i + 1] === "&") i++;
+    splitPushBoundary(scan, text, c === ";" ? ";" : c === "&" ? "&&" : double ? "||" : "|", i + 1);
+  } else if (c === "&" && text[i + 1] !== ">" && !afterRedirect) {
+    // a lone `&` runs what precedes it in the background (`>&`, `&>`, `2>&1` are redirections)
+    splitPushBoundary(scan, text, "&", i + 1);
+  } else if (c === "(" || c === ")") {
+    // a subshell `( … )`: its body is its own segment list (`$(…)` was cut out before the split)
+    splitPushBoundary(scan, text, c, i + 1);
+  } else if (c === "{" && scan.blank && (i + 1 === text.length || SPLIT_SPACE.test(text[i + 1]))) {
+    // a brace group `{ …; }` opener as a word of its own (`${VAR}` and `{a,b}` are glued, never split)
+    splitPushBoundary(scan, text, "{", i + 1);
+  } else if (c === "}" && (i === 0 || SPLIT_BRACE_BEFORE.test(text[i - 1])) && (i + 1 === text.length || SPLIT_BRACE_AFTER.test(text[i + 1]))) {
+    splitPushBoundary(scan, text, "}", i + 1);
+  } else {
+    scan.to = i + 1;
+    if (scan.blank && !SPLIT_SPACE.test(c)) scan.blank = false;
+    scan.redirect = c === "<" || c === ">";
+    scan.plain = c;
+  }
+  return i;
+}
+/** Re-split the tail after an unbalanced quote with quotes off; mutates `scan.out` in place. */
+function repairSplitUnbalancedQuote(text: string, scan: SplitScan): void {
+  // bash would reject an unterminated quote; a heredoc or comment the scan missed is the likelier reading
+  const tail = splitTopLevel(text.slice(scan.quoteAt + 1), false);
+  scan.out.length = scan.quoteOut;
+  tail[0] = { ...tail[0], text: `${text.slice(scan.quoteFrom, scan.quoteAt)}${scan.quote}${tail[0].text}` };
+  scan.out.push(...tail);
+}
+function splitTopLevel(text: string, quotesOn = true): Piece[] {
+  // Preserve literal spans by index instead of allocating a string node for every character.
+  const scan: SplitScan = {
+    from: 0, to: 0, blank: true,
+    quote: undefined, quoteAt: 0, quoteOut: 0, quoteFrom: 0,
+    heredoc: undefined, redirect: false, plain: "", extglob: 0, out: [],
   };
-  const heredocAt = (at: number): RegExpExecArray | null => {
-    HEREDOC.lastIndex = at;
-    return HEREDOC.exec(text);
-  };
-  let m: RegExpExecArray | null;
   for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    const afterRedirect = redirect;
-    const before = plain;
-    redirect = false;
-    plain = "";
-    if (quote !== undefined) {
-      // an escaped character never closes the quote, and stays in the text as written
-      if (c === "\\" && quote !== "'" && i + 1 < text.length) i++;
-      else if (c === (quote === "$'" ? "'" : quote)) quote = undefined;
-      to = i + 1;
+    const afterRedirect = scan.redirect;
+    const before = scan.plain;
+    scan.redirect = false;
+    scan.plain = "";
+    if (scan.quote !== undefined) {
+      i = stepSplitQuoted(scan, text, i);
       continue;
     }
-    if (quotesOn && (c === "'" || c === '"')) {
-      // `$'…'` (ANSI-C quoting) lets `\'` escape its closing quote
-      quote = c === "'" && before === "$" ? "$'" : c;
-      quoteAt = i;
-      quoteOut = out.length;
-      quoteFrom = from;
-      to = i + 1;
-    } else if (c === "\\" && i + 1 < text.length) {
-      i++;
-      to = i + 1;
-      blank = false;
-    } else if (c === "#" && (blank || SPLIT_SPACE.test(text[i - 1]))) {
-      // a comment runs to the end of the line; the newline itself is the segment boundary
-      const nl = text.indexOf("\n", i);
-      i = (nl === -1 ? text.length : nl) - 1;
-    } else if (c === "<" && text[i + 1] === "<" && text[i + 2] !== "<" && (m = heredocAt(i)) !== null) {
-      heredoc = m[1] ?? m[2] ?? m[3];
-      blank = false;
-      i += m[0].length - 1;
-      to = i + 1;
-    } else if (c === "\n") {
-      boundary(";", i + 1);
-      if (heredoc !== undefined) {
-        const end = heredocEnd(i + 1, heredoc);
-        out[out.length - 1].body = text.slice(i + 1, end);
-        i = end;
-        heredoc = undefined;
-        from = to = i + 1;
-      }
-    } else if (extglob > 0 && (c === "(" || c === ")" || c === "|")) {
-      to = i + 1;
-      if (c !== "|") extglob += c === "(" ? 1 : -1;
-    } else if (c === "(" && SPLIT_EXTGLOB_OPEN.test(before) && !(before === "!" && text.slice(from, to).trim() === "!")) {
-      // an extglob group `@(…)`, `x!(…)`, `*(…)`: part of the word, not a subshell (`! (…)` negates one)
-      extglob = 1;
-      to = i + 1;
-    } else if (c === "|" && afterRedirect && text[i - 1] === ">") {
-      // `>|`, `2>|`, `&>|`: a noclobber-override redirection, not a pipe
-      to = i + 1;
-    } else if (c === ";" || c === "|" || (c === "&" && text[i + 1] === "&")) {
-      const double = c !== ";" && text[i + 1] === c;
-      if (double) i++;
-      // `|&` pipes stderr too: one pipe
-      else if (c === "|" && text[i + 1] === "&") i++;
-      boundary(c === ";" ? ";" : c === "&" ? "&&" : double ? "||" : "|", i + 1);
-    } else if (c === "&" && text[i + 1] !== ">" && !afterRedirect) {
-      // a lone `&` runs what precedes it in the background (`>&`, `&>`, `2>&1` are redirections)
-      boundary("&", i + 1);
-    } else if (c === "(" || c === ")") {
-      // a subshell `( … )`: its body is its own segment list (`$(…)` was cut out before the split)
-      boundary(c, i + 1);
-    } else if (c === "{" && blank && (i + 1 === text.length || SPLIT_SPACE.test(text[i + 1]))) {
-      // a brace group `{ …; }` opener as a word of its own (`${VAR}` and `{a,b}` are glued, never split)
-      boundary("{", i + 1);
-    } else if (c === "}" && (i === 0 || SPLIT_BRACE_BEFORE.test(text[i - 1])) && (i + 1 === text.length || SPLIT_BRACE_AFTER.test(text[i + 1]))) {
-      boundary("}", i + 1);
-    } else {
-      to = i + 1;
-      if (blank && !SPLIT_SPACE.test(c)) blank = false;
-      redirect = c === "<" || c === ">";
-      plain = c;
-    }
+    i = stepSplitUnquoted(scan, text, i, quotesOn, before, afterRedirect);
   }
-  boundary("", text.length);
-  if (quote !== undefined) {
-    // bash would reject an unterminated quote; a heredoc or comment the scan missed is the likelier reading
-    const tail = splitTopLevel(text.slice(quoteAt + 1), false);
-    out.length = quoteOut;
-    tail[0] = { ...tail[0], text: `${text.slice(quoteFrom, quoteAt)}${quote}${tail[0].text}` };
-    out.push(...tail);
-  }
-  return out;
+  splitPushBoundary(scan, text, "", text.length);
+  if (scan.quote !== undefined) repairSplitUnbalancedQuote(text, scan);
+  return scan.out;
 }
 
 /** Operands a wrapper supplies at run time: `xargs`/`parallel` append them, `-I R`/`{}` put them into words holding R. */
@@ -981,85 +1014,118 @@ function cutSubstitutions(text: string, cuts: string[]): { rest: string; count: 
  * index of its body in its place; the body becomes a payload (a subshell) of the piece that holds it, so it runs in
  * the directory of that piece and a `cd` inside it moves nothing outside. A body whose place no piece holds (a
  * heredoc body is its piece's; a comment is none) runs in an unknown directory.
+ * Cut out by cutInput/cutSubstitutions, classified by classifySegment, expanded by buildSegmentPayload, attached by
+ * attachCutPayload, with orphans from collectOrphanCuts. No behavior change from the single-function form.
  */
-function normalizeSegments(command: string, depth: number, cuts: string[]): Normalized[] {
+/** Backslash-newline joins and `${IFS}`/`$IFS` blanks, as written. */
+function cutInput(command: string): string {
   // a backslash-newline continues the line: `git \` ⏎ `push --force` is one command
   // `${IFS}` / `$IFS` separate words exactly like a blank
-  const input = command.replace(/\\\r?\n/g, " ").replace(/\$\{IFS\}|\$IFS(?!\w)/g, " ");
+  return command.replace(/\\\r?\n/g, " ").replace(/\$\{IFS\}|\$IFS(?!\w)/g, " ");
+}
+/** The bodies of the substitutions `text` holds, normalized, as payload of `item`. */
+function attachCutPayload(item: Normalized, text: string, depth: number, cuts: string[], attached: Set<number>): void {
+  for (const m of text.matchAll(CUT_TOKEN)) {
+    const n = m[1].charCodeAt(0) - 0xe000;
+    attached.add(n);
+    if (n < cuts.length) {
+      item.payload.push(...normalizeSegments(cuts[n], depth, cuts).map((sub) => ({ ...sub, substitution: true })));
+    }
+  }
+}
+/** Prefix info for one stripped piece (chdirs, runtime operands, sudoedit flag). */
+interface SegmentPrefixInfo {
+  chdirs: string[]; runtime: RuntimeArgs | undefined; edit: boolean;
+}
+/** A split piece after prefix stripping: the stripped body, its prefix, prefix info, joined eval line and compound kind. */
+interface ClassifiedSegment {
+  seg: string; prefix: string; info: SegmentPrefixInfo | undefined;
+  joined: string | undefined; compound: Compound | undefined; at: number;
+}
+/** Simplify, classify the compound keyword, strip `NAME=v`/wrapper prefixes and join eval-like arguments. */
+function classifySegment(pieceText: string): ClassifiedSegment {
+  let seg = simplifyWords(pieceText.trim());
+  // a compound keyword after `do`/`then`/`else`/`!` (`do if …`, `then fi`) opens or closes its group like one at the start
+  const keyword = COMPOUND_WORD.exec(seg.replace(COMPOUND_LEAD, ""));
+  const compound = keyword === null ? undefined : keyword[1] ? "loop" : keyword[2] ? "if" : keyword[3] ? "case" : "close";
+  // sticky: each match starts where the last one ended, so k prefixes cost O(n), not O(k·n) (WR-09)
+  let at = 0;
+  let joinFrom = -1;
+  for (PREFIX.lastIndex = 0; PREFIX.test(seg); at = PREFIX.lastIndex) {
+    if (joinFrom === -1 && JOINS_ARGS.test(seg.slice(at, PREFIX.lastIndex))) joinFrom = PREFIX.lastIndex;
+  }
+  // eval (and kin) joins every argument after it, each unquoted (a leading `--` aside), and runs the result as a new command line
+  const joinedWords = joinFrom === -1 ? [] : shellWords(seg.slice(joinFrom)).map(unquote);
+  const joined = joinFrom === -1 ? undefined : (joinedWords[0] === "--" ? joinedWords.slice(1) : joinedWords).join(" ");
+  const prefix = seg.slice(0, at);
+  const info = at === 0 ? undefined : prefixInfo(prefix);
+  seg = seg.slice(at);
+  // `sudo -e FILE` edits FILE
+  if (info?.edit === true && seg !== "") seg = `sudoedit ${seg}`;
+  return { seg, prefix, info, joined, compound, at };
+}
+/** The subshell payloads of one stripped segment body, plus whether it is refused as unjudged (TS-04). */
+function buildSegmentPayload(seg: string, prefix: string, joined: string | undefined, depth: number, cuts: string[], pipeIn: boolean): { payload: Normalized[]; unjudged: boolean } {
+  let payload: Normalized[] = [];
+  // TS-04: past the depth cap a shell body is not unwrapped; the segment is marked unjudged and refused, never passed on
+  const shellLines = seg === "" ? undefined : shellDashC(seg);
+  const unjudged = seg !== "" && depth >= MAX_LITERAL_DEPTH && (shellLines !== undefined || otherCommandLines(seg).length > 0);
+  if (seg !== "" && depth < MAX_LITERAL_DEPTH) {
+    if (shellLines !== undefined) {
+      // a literal `-c` body runs with the shell's stdin: the pipe, and `< file` / `0<file` (not `bash -c "$VAR"`)
+      const suffix = stdinFileSuffix(`${prefix} ${seg}`);
+      for (const line of shellLines) {
+        if (!literalShellLine(line)) {
+          payload.push(...normalizeSegments(line, depth + 1, cuts));
+          continue;
+        }
+        const text = suffix === "" ? line : `${line}${suffix}`;
+        const inner = normalizeSegments(text, depth + 1, cuts);
+        payload.push(...(pipeIn ? inheritPipe(inner) : inner));
+      }
+    } else {
+      for (const line of otherCommandLines(seg)) payload.push(...normalizeSegments(line, depth + 1, cuts));
+    }
+    if (joined !== undefined) payload.push(...normalizeSegments(joined, depth + 1, cuts));
+    if (/^(?:\S*\/)?find\s/.test(seg)) payload.push(...findCommands(seg, depth, cuts));
+  }
+  return { payload, unjudged };
+}
+/** Normalized bodies no piece holds (heredoc bodies are their piece's; comments are none): they run unknown. */
+function collectOrphanCuts(cuts: string[], first: number, depth: number, attached: Set<number>): Normalized[] {
+  const extra: Normalized[] = [];
+  for (let n = first; n < cuts.length; n++) {
+    if (attached.has(n) || (cutHolders.get(cuts)?.get(n) ?? -1) >= first) continue;
+    for (const item of normalizeSegments(cuts[n], depth, cuts)) extra.push({ ...item, chdirs: [CUT, ...item.chdirs] });
+  }
+  return extra;
+}
+function normalizeSegments(command: string, depth: number, cuts: string[]): Normalized[] {
+  const input = cutInput(command);
   const first = cuts.length;
   const { rest, count: n } = cutSubstitutions(input, cuts);
   // OSA-01: past the cut cap a substitution left in the text is unjudged: every item of this level is refused.
   // The cut loop ends on no match (none left) or on a cap, so the cap state alone says whether one was left. Exactly
   // 256 cuts also refuse, which is fail-closed (a 257th may follow unseen). Constant time per level.
   const uncut = n >= 256 || cuts.length >= MAX_CUTS;
-  const items: Normalized[] = [], extra: Normalized[] = [];
+  const items: Normalized[] = [];
   const attached = new Set<number>();
-  /** The bodies of the substitutions `text` holds, normalized, as payload of `item`. */
-  const attach = (item: Normalized, text: string) => {
-    for (const m of text.matchAll(CUT_TOKEN)) {
-      const n = m[1].charCodeAt(0) - 0xe000;
-      attached.add(n);
-      if (n < cuts.length) {
-        item.payload.push(...normalizeSegments(cuts[n], depth, cuts).map((sub) => ({ ...sub, substitution: true })));
-      }
-    }
-  };
   // stdin of the current piece is a pipe: the previous piece ended in `|`/`|&` (a `(`/`{` opener in between keeps it)
   let pipeIn = false;
   for (const piece of splitTopLevel(rest)) {
-    let seg = simplifyWords(piece.text.trim());
-    // a compound keyword after `do`/`then`/`else`/`!` (`do if …`, `then fi`) opens or closes its group like one at the start
-    const keyword = COMPOUND_WORD.exec(seg.replace(COMPOUND_LEAD, ""));
-    const compound = keyword === null ? undefined : keyword[1] ? "loop" : keyword[2] ? "if" : keyword[3] ? "case" : "close";
-    // sticky: each match starts where the last one ended, so k prefixes cost O(n), not O(k·n) (WR-09)
-    let at = 0;
-    let joinFrom = -1;
-    for (PREFIX.lastIndex = 0; PREFIX.test(seg); at = PREFIX.lastIndex) {
-      if (joinFrom === -1 && JOINS_ARGS.test(seg.slice(at, PREFIX.lastIndex))) joinFrom = PREFIX.lastIndex;
-    }
-    // eval (and kin) joins every argument after it, each unquoted (a leading `--` aside), and runs the result as a new command line
-    const joinedWords = joinFrom === -1 ? [] : shellWords(seg.slice(joinFrom)).map(unquote);
-    const joined = joinFrom === -1 ? undefined : (joinedWords[0] === "--" ? joinedWords.slice(1) : joinedWords).join(" ");
-    const prefix = seg.slice(0, at);
-    const info = at === 0 ? undefined : prefixInfo(prefix);
-    seg = seg.slice(at);
-    // `sudo -e FILE` edits FILE
-    if (info?.edit === true && seg !== "") seg = `sudoedit ${seg}`;
-    let payload: Normalized[] = [];
-    // TS-04: past the depth cap a shell body is not unwrapped; the segment is marked unjudged and refused, never passed on
-    const shellLines = seg === "" ? undefined : shellDashC(seg);
-    const unjudged = seg !== "" && depth >= MAX_LITERAL_DEPTH && (shellLines !== undefined || otherCommandLines(seg).length > 0);
-    if (seg !== "" && depth < MAX_LITERAL_DEPTH) {
-      if (shellLines !== undefined) {
-        // a literal `-c` body runs with the shell's stdin: the pipe, and `< file` / `0<file` (not `bash -c "$VAR"`)
-        const suffix = stdinFileSuffix(`${prefix} ${seg}`);
-        for (const line of shellLines) {
-          if (!literalShellLine(line)) {
-            payload.push(...normalizeSegments(line, depth + 1, cuts));
-            continue;
-          }
-          const text = suffix === "" ? line : `${line}${suffix}`;
-          const inner = normalizeSegments(text, depth + 1, cuts);
-          payload.push(...(pipeIn ? inheritPipe(inner) : inner));
-        }
-      } else {
-        for (const line of otherCommandLines(seg)) payload.push(...normalizeSegments(line, depth + 1, cuts));
-      }
-      if (joined !== undefined) payload.push(...normalizeSegments(joined, depth + 1, cuts));
-      if (/^(?:\S*\/)?find\s/.test(seg)) payload.push(...findCommands(seg, depth, cuts));
-    }
+    const { seg, prefix, info, joined, compound, at } = classifySegment(piece.text);
+    const built = buildSegmentPayload(seg, prefix, joined, depth, cuts, pipeIn);
+    let payload = built.payload;
+    const unjudged = built.unjudged;
     const runtime = info?.runtime;
     if (runtime !== undefined) payload = withReplace(payload, runtime.replace);
     const opaque = /(?:^|\s)(?:\u0001[\uE000-\uF8FF])+(?:\s|$)/.test(prefix);
     const item: Normalized = { text: seg, end: piece.end, chdirs: info?.chdirs ?? [], prefixed: at > 0, compound, payload, runtime, prefix, opaque, piped: pipeIn, ...(unjudged ? { unjudged: true as const } : {}), ...(uncut ? { uncut: true as const } : {}) };
-    attach(item, `${prefix} ${seg} ${piece.body ?? ""}`);
+    attachCutPayload(item, `${prefix} ${seg} ${piece.body ?? ""}`, depth, cuts, attached);
     items.push(item);
     pipeIn = piece.end === "|" || (pipeIn && seg === "" && (piece.end === "(" || piece.end === "{"));
   }
-  for (let n = first; n < cuts.length; n++) {
-    if (attached.has(n) || (cutHolders.get(cuts)?.get(n) ?? -1) >= first) continue;
-    for (const item of normalizeSegments(cuts[n], depth, cuts)) extra.push({ ...item, chdirs: [CUT, ...item.chdirs] });
-  }
+  const extra = collectOrphanCuts(cuts, first, depth, attached);
   return [...extra.reverse(), ...items];
 }
 

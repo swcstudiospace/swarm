@@ -2737,16 +2737,19 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
     liveStamp = { mtime: stat.mtimeMs, size: stat.size, changedMono: now - age };
     if (age > model.failLingerMs) return; // history: a swarm that ended (or died) long before this session says nothing about it
     let doc: unknown;
+    let malformed: string | undefined;
     try {
       if (stat.size > LIVE_MAX_BYTES) throw new Error("live.json too large");
       doc = JSON.parse(readFileSync(path, "utf8"));
-    } catch {
+    } catch (error) {
       doc = undefined;
+      // JSON.parse reports the offset ("... in JSON at position N"); keep it so the bar says why, not just that.
+      malformed = error instanceof Error ? error.message : String(error);
     }
     if (!isLiveSnapshot(doc)) {
       liveDerived = false;
       dropLive(model, now);
-      model.error = "live.json malformed";
+      model.error = malformed ? `live.json malformed: ${malformed}` : "live.json malformed";
       return;
     }
     model.error = undefined;

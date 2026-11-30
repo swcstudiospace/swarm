@@ -131,6 +131,17 @@ export interface HookLog {
 const NO_LOG: HookLog = { debug: () => {} };
 
 /**
+ * The default when the caller passes no logger: the swallowed failure is traced on stderr, never
+ * silently dropped. Pass NO_LOG explicitly to opt out. The hook stays fail-open (index.ts HOOK-01
+ * wraps the handler in try/catch returning undefined), so a throw here would be swallowed anyway.
+ */
+const DEFAULT_LOG: HookLog = {
+  debug: (message: string, detail?: unknown) => {
+    console.debug(`[swarm-hook] ${message}`, detail);
+  },
+};
+
+/**
  * The systemPrompt with SWARM_CONTEXT appended, or undefined in subagents, swarm children, repeats and non-SDLC prompts.
  * An uplift XML prompt is classified by its <ORIGINAL>, so HOOK-01 agrees with the headless kickoff (WR-01).
  */
@@ -139,7 +150,7 @@ export function swarmContext(
   ctx: Pick<ExtensionContext, "sessionManager">,
   env: Record<string, string | undefined>,
   classify: (prompt: string) => boolean = classifyPrompt,
-  log: HookLog = NO_LOG,
+  log: HookLog = DEFAULT_LOG,
 ): BeforeAgentStartResult | undefined {
   const { agent, restricted } = sessionAgent(ctx);
   if (agent !== undefined || restricted) return undefined;
