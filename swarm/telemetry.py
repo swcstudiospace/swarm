@@ -52,6 +52,7 @@ CLIP = 120  # characters kept of every free-text field in live.json
 ACTIVITY_EMIT_INTERVAL_S = 1.0
 LIVE_FLUSH_INTERVAL_S = 1.0
 DEFAULT_STALL_AFTER_S = 180.0
+DEFAULT_POOL_STALL_S = 600.0
 DEFAULT_HEARTBEAT_S = 10.0
 DEFAULT_MAX_PARALLEL = 4
 TAIL_BYTES = 256 * 1024  # events.jsonl tail read by the stateless path
@@ -146,6 +147,21 @@ def _env_int(name: str, default: int) -> int:
 def stall_after_default() -> float:
     """Seconds without activity before a `running` run is `stalled` (`SWARM_STALL_AFTER_S`, default 180)."""
     return _env_float("SWARM_STALL_AFTER_S", DEFAULT_STALL_AFTER_S)
+
+
+def _pool_stall_after() -> float:
+    """Seconds the longest `waiting` run may wait before the pool is stalled (`SWARM_POOL_STALL_S`, default 600).
+
+    Unlike the strict numeric env helpers, an invalid value falls back to the default: a display projection
+    must not fail because its stall threshold is misconfigured."""
+    raw = os.environ.get("SWARM_POOL_STALL_S")
+    if raw is None or raw.strip() == "":
+        return DEFAULT_POOL_STALL_S
+    try:
+        val = float(raw)
+    except ValueError:
+        return DEFAULT_POOL_STALL_S
+    return val if val > 0 and val != float("inf") else DEFAULT_POOL_STALL_S
 
 
 def heartbeat_default() -> float:
@@ -354,10 +370,27 @@ _COUNTER = {state.value: counter for state, counter in _COUNTER_OF.items()}
 _RANK_OF = {state.value: rank for state, rank in _RANK.items()}
 
 
+def _longest_waiting_s(runs: list[dict[str, Any]]) -> float:
+    longest = 0.0
+    for r in runs:
+        run_state = r.get("state")
+        run_state = run_state.value if isinstance(run_state, RunState) else run_state
+        if run_state == "waiting":
+            elapsed = r.get("state_elapsed_s")
+            if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+                longest = max(longest, float(elapsed))
+    return longest
+
+
 def _document(counts: dict[str, int], stalled: int, runs: list[dict[str, Any]], *, empty: bool, correlation_id: str | None, seq: int,
               updated_wall: float, elapsed_s: float, max_parallel: int, effective_parallel: int,
-              degraded: dict[str, Any] | None) -> dict[str, Any]:
-    """The `swarm.live.v1` document for counted runs: `runs` is the already ordered and capped list, `empty` says there are no runs."""
+              degraded: dict[str, Any] | None, longest_waiting_s: float | None = None) -> dict[str, Any]:
+    """The `swarm.live.v1` document for counted runs: `runs` is the already ordered and capped list, `empty` says there are no runs.
+
+    Migration: existing runs are projected as the single pool in `pool` — one record whose `pool_id` is the
+    correlation id, whose capacity mirrors the swarm parallelism and whose `lanes` are the capped, ordered
+    `runs`. `claims` is reserved (`[]`) for a future multi-pool scheduler; consumers must not infer claims
+    from lanes yet."""
     if empty:
         state = "idle"
     elif counts["running"] or counts["queued"] or counts["waiting"]:
@@ -368,10 +401,26 @@ def _document(counts: dict[str, int], stalled: int, runs: list[dict[str, Any]], 
         state = "cancelled"  # a cancelled swarm must not read as a clean finish (the bar would paint a green check)
     else:
         state = "completed"
+    lanes: list[dict[str, Any]] = []
+    for r in runs:
+        run_state = r.get("state")
+        run_state = run_state.value if isinstance(run_state, RunState) else run_state
+        lanes.append({"run_id": r.get("run_id"), "task_id": r.get("task_id"), "agent": r.get("agent"),
+                      "state": run_state, "stalled": bool(r.get("stalled"))})
+    if longest_waiting_s is None:
+        longest_waiting_s = _longest_waiting_s(runs)
+    pool_stalled = bool(counts["waiting"] > 0 and counts["running"] == 0 and counts["queued"] == 0
+                        and longest_waiting_s > _pool_stall_after())
+    pool: dict[str, Any] = {"pool_id": correlation_id, "correlation_id": correlation_id, "capacity": max_parallel,
+                            "effective_parallel": effective_parallel, "state": state, "lanes": lanes, "claims": [],
+                            "stalled": pool_stalled}
+    if pool_stalled:
+        pool["stall_reason"] = "waiting_no_running"
     return {
         "schema": LIVE_SCHEMA, "correlation_id": correlation_id, "seq": seq, "updated_wall": updated_wall,
         "swarm": {"state": state, "elapsed_s": round(max(0.0, elapsed_s), 3), "max_parallel": max_parallel,
                   "effective_parallel": effective_parallel, **counts, "stalled": stalled, "degraded": degraded},
+        "pool": pool,
         "runs": runs,
     }
 
@@ -394,7 +443,8 @@ def build_snapshot(rows: list[dict[str, Any]], *, correlation_id: str | None, se
         ranks.append(rank)
     ordered = [rows[i] for i in sorted(range(len(rows)), key=ranks.__getitem__)]  # stable: ties keep their row order
     return _document(counts, stalled, ordered[:MAX_RUNS], empty=not rows, correlation_id=correlation_id, seq=seq, updated_wall=updated_wall,
-                     elapsed_s=elapsed_s, max_parallel=max_parallel, effective_parallel=effective_parallel, degraded=degraded)
+                     elapsed_s=elapsed_s, max_parallel=max_parallel, effective_parallel=effective_parallel, degraded=degraded,
+                     longest_waiting_s=_longest_waiting_s(rows))
 
 
 #: live-target path -> weakref of the Telemetry that owns it in this process (so refresh_live never clobbers its richer file)
@@ -1119,7 +1169,9 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
     effective = int((tick or {}).get("effective_parallel") or max_parallel)
     elapsed = (max(ends) - min(starts)) if tasks else 0.0
     return _document(counts, stalled_count, runs, empty=not tasks, correlation_id=corr, seq=0, updated_wall=now_wall, elapsed_s=elapsed,
-                     max_parallel=max_parallel, effective_parallel=effective, degraded=degraded)
+                     max_parallel=max_parallel, effective_parallel=effective, degraded=degraded,
+                     longest_waiting_s=max((max(0.0, item[6] - item[4]) for item in light if item[2] is RunState.WAITING),
+                                           default=0.0))
 
 
 def refresh_live(root: str | Path | None = None, *, db_path: str | Path | None = None, clock: Clock = SYSTEM_CLOCK,

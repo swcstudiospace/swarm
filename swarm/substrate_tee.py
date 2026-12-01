@@ -87,6 +87,7 @@ TYPE_KINDS: dict[str, str] = {
     "task.transition": "note",           # A01 moved a task between states (orch_status --transition)
     "task.approval.skipped": "note",     # advisory ingest saved a result and did not attempt APPROVED
     "task.result.raw": "note",           # runner captured a raw agent result before validation
+    "engine.route": "note",              # engine selector telemetry: default-route fallback answered by Python (engine_select, tee=False local only)
     # a task changing hands -> claim
     "task.claimed": "claim",             # an agent took a task (ingest of a task.result that skipped the claim)
     # gate verdict / findings housekeeping and rejected or escalated work -> warning

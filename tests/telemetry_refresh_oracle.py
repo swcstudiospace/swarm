@@ -138,11 +138,34 @@ def build_snapshot(rows: list[dict[str, Any]], *, correlation_id: str | None, se
     else:
         state = "completed"
     ordered = [r for _, r in sorted(((_sort_key(r, i), r) for i, r in enumerate(rows)), key=lambda p: p[0])]
+    capped = ordered[:MAX_RUNS]
+    lanes: list[dict[str, Any]] = []
+    for r in capped:
+        run_state = r.get("state")
+        run_state = run_state.value if isinstance(run_state, RunState) else run_state
+        lanes.append({"run_id": r.get("run_id"), "task_id": r.get("task_id"), "agent": r.get("agent"),
+                      "state": run_state, "stalled": bool(r.get("stalled"))})
+    longest_waiting_s = 0.0
+    for r in rows:
+        run_state = r.get("state")
+        run_state = run_state.value if isinstance(run_state, RunState) else run_state
+        if run_state == "waiting":
+            elapsed = r.get("state_elapsed_s")
+            if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+                longest_waiting_s = max(longest_waiting_s, float(elapsed))
+    pool_stalled = bool(counts["waiting"] > 0 and counts["running"] == 0 and counts["queued"] == 0
+                        and longest_waiting_s > _pool_stall_after())
+    pool: dict[str, Any] = {"pool_id": correlation_id, "correlation_id": correlation_id, "capacity": max_parallel,
+                            "effective_parallel": effective_parallel, "state": state, "lanes": lanes, "claims": [],
+                            "stalled": pool_stalled}
+    if pool_stalled:
+        pool["stall_reason"] = "waiting_no_running"
     return {
         "schema": LIVE_SCHEMA, "correlation_id": correlation_id, "seq": seq, "updated_wall": updated_wall,
         "swarm": {"state": state, "elapsed_s": round(max(0.0, elapsed_s), 3), "max_parallel": max_parallel,
                   "effective_parallel": effective_parallel, **counts, "stalled": stalled, "degraded": degraded},
-        "runs": ordered[:MAX_RUNS],
+        "pool": pool,
+        "runs": capped,
     }
 
 

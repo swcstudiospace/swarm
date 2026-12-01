@@ -100,3 +100,46 @@ def test_nothing_secret_shaped_is_in_the_sample():
 
     text = FIXTURE.read_text()
     assert redact_text(text) == text
+
+
+def _row(run_id, state, *, state_elapsed_s=0.0):
+    return {"run_id": run_id, "task_id": run_id.rsplit(".a", 1)[0], "agent": "a05-backend", "state": state,
+            "attempt": 1, "elapsed_s": state_elapsed_s, "state_elapsed_s": state_elapsed_s,
+            "since_activity_s": None, "stalled": False, "activity": None, "tool_calls": 0, "last_tool": None,
+            "parent": None, "handover_in": None, "handover_out": None, "error": None}
+
+
+def _snapshot(rows):
+    from swarm.telemetry import build_snapshot
+
+    return build_snapshot(rows, correlation_id="corr-pool", seq=1, updated_wall=1_700_000_000.0, elapsed_s=10.0,
+                          max_parallel=4, effective_parallel=2, degraded=None)
+
+
+def test_pool_projection_is_an_additive_swarm_live_v1_field():
+    doc = _snapshot([_row("T1.a1", "running"), _row("T2.a1", "waiting", state_elapsed_s=12.0)])
+    assert validate(doc, load_schema("swarm.live.v1")) == [] and doc["schema"] == "swarm.live.v1"
+    pool = doc["pool"]
+    assert pool["pool_id"] == pool["correlation_id"] == "corr-pool"
+    assert pool["capacity"] == doc["swarm"]["max_parallel"] and pool["effective_parallel"] == doc["swarm"]["effective_parallel"]
+    assert pool["state"] == doc["swarm"]["state"] and pool["claims"] == []
+    assert pool["lanes"] == [{"run_id": r["run_id"], "task_id": r["task_id"], "agent": r["agent"],
+                              "state": r["state"], "stalled": r["stalled"]} for r in doc["runs"]]
+    assert pool["stalled"] is False and "stall_reason" not in pool
+
+
+def test_pool_stall_fires_on_the_2026_12_01_shape(monkeypatch):
+    monkeypatch.delenv("SWARM_POOL_STALL_S", raising=False)
+    doc = _snapshot([_row(f"T{i}.a1", "waiting", state_elapsed_s=3600.0) for i in range(11)])
+    assert (doc["swarm"]["waiting"], doc["swarm"]["running"], doc["swarm"]["queued"]) == (11, 0, 0)
+    assert doc["pool"]["stalled"] is True and doc["pool"]["stall_reason"] == "waiting_no_running"
+
+
+@pytest.mark.parametrize("rows", [
+    [_row(f"T{i}.a1", "waiting", state_elapsed_s=30.0) for i in range(11)],  # recent waiting: waiting on a lease
+    [_row(f"T{i}.a1", "waiting", state_elapsed_s=3600.0) for i in range(11)] + [_row("T-run.a1", "running")],
+])
+def test_pool_stall_does_not_fire_on_a_healthy_waiting_fixture(monkeypatch, rows):
+    monkeypatch.delenv("SWARM_POOL_STALL_S", raising=False)
+    doc = _snapshot(rows)
+    assert doc["pool"]["stalled"] is False and "stall_reason" not in doc["pool"]

@@ -13,6 +13,7 @@ def env(tmp_path, monkeypatch):
     """Fresh imports per test (other suites purge sys.modules) plus an isolated SWARM_DIR."""
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
     monkeypatch.delenv("SWARM_STALL_AFTER_S", raising=False)
+    monkeypatch.delenv("SWARM_POOL_STALL_S", raising=False)
     monkeypatch.delenv("SWARM_MAX_PARALLEL", raising=False)
 
     class E:
@@ -394,6 +395,84 @@ def test_degraded_marker_is_in_the_snapshot(env):
     t, _ = _running(env)
     t.degraded("substrate unreachable", mode="local-only")
     assert t.snapshot()["swarm"]["degraded"] == {"reason": "substrate unreachable", "mode": "local-only"}
+
+
+def _pool_row(run_id, state, *, state_elapsed_s=0.0, stalled=False):
+    task_id = run_id.rsplit(".a", 1)[0]
+    return {"run_id": run_id, "task_id": task_id, "agent": "a05-backend", "state": state, "attempt": 1,
+            "elapsed_s": state_elapsed_s, "state_elapsed_s": state_elapsed_s,
+            "since_activity_s": None, "stalled": stalled, "activity": None, "tool_calls": 0, "last_tool": None,
+            "parent": None, "handover_in": None, "handover_out": None, "error": None}
+
+
+def _pool_snapshot(env, rows, **kw):
+    kw.setdefault("correlation_id", "corr-1")
+    kw.setdefault("seq", 1)
+    kw.setdefault("updated_wall", 1_700_000_000.0)
+    kw.setdefault("elapsed_s", 10.0)
+    kw.setdefault("max_parallel", 4)
+    kw.setdefault("effective_parallel", 2)
+    kw.setdefault("degraded", None)
+    return env.tel.build_snapshot(rows, **kw)
+
+
+def test_pool_projection_shape_and_lanes(env):
+    rows = [_pool_row("T1.a1", "running"), _pool_row("T2.a1", "waiting", state_elapsed_s=12.0),
+            _pool_row("T3.a1", "completed")]
+    snap = _pool_snapshot(env, rows)
+    _assert_valid(env, snap)
+    assert snap["schema"] == "swarm.live.v1"
+    pool = snap["pool"]
+    assert pool["pool_id"] == "corr-1" and pool["correlation_id"] == "corr-1"
+    assert pool["capacity"] == 4 and pool["effective_parallel"] == 2
+    assert pool["state"] == snap["swarm"]["state"] == "running"
+    assert pool["claims"] == [] and pool["stalled"] is False and "stall_reason" not in pool
+    assert pool["lanes"] == [{"run_id": r["run_id"], "task_id": r["task_id"], "agent": r["agent"],
+                              "state": r["state"], "stalled": r["stalled"]} for r in snap["runs"]]
+    assert [lane["run_id"] for lane in pool["lanes"]] == [r["run_id"] for r in snap["runs"]]
+
+
+def test_pool_stall_fires_on_the_2026_12_01_shape(env):
+    # 2026-12-01-shaped fixture: eleven waiting, none running or queued, the longest waiting far past the threshold.
+    rows = [_pool_row(f"T{i}.a1", "waiting", state_elapsed_s=3600.0) for i in range(11)]
+    snap = _pool_snapshot(env, rows)
+    _assert_valid(env, snap)
+    assert (snap["swarm"]["waiting"], snap["swarm"]["running"], snap["swarm"]["queued"]) == (11, 0, 0)
+    assert snap["pool"]["stalled"] is True and snap["pool"]["stall_reason"] == "waiting_no_running"
+    assert len(snap["pool"]["lanes"]) == 11 and all(lane["state"] == "waiting" for lane in snap["pool"]["lanes"])
+
+
+def test_pool_stall_does_not_fire_on_recent_waiting(env):
+    rows = [_pool_row(f"T{i}.a1", "waiting", state_elapsed_s=30.0) for i in range(11)]
+    snap = _pool_snapshot(env, rows)
+    assert snap["pool"]["stalled"] is False and "stall_reason" not in snap["pool"]
+
+
+def test_pool_stall_does_not_fire_while_a_run_is_running(env):
+    rows = [_pool_row(f"T{i}.a1", "waiting", state_elapsed_s=3600.0) for i in range(11)]
+    rows.append(_pool_row("T-run.a1", "running", state_elapsed_s=3600.0))
+    snap = _pool_snapshot(env, rows)
+    assert snap["swarm"]["running"] == 1
+    assert snap["pool"]["stalled"] is False and "stall_reason" not in snap["pool"]
+
+
+def test_pool_stall_does_not_fire_while_a_run_is_queued(env):
+    rows = [_pool_row(f"T{i}.a1", "waiting", state_elapsed_s=3600.0) for i in range(11)]
+    rows.append(_pool_row("T-q.a1", "queued", state_elapsed_s=3600.0))
+    snap = _pool_snapshot(env, rows)
+    assert snap["pool"]["stalled"] is False and "stall_reason" not in snap["pool"]
+
+
+def test_pool_stall_threshold_env_and_invalid_value_falls_back(env, monkeypatch):
+    old = [_pool_row("T1.a1", "waiting", state_elapsed_s=30.0)]
+    monkeypatch.setenv("SWARM_POOL_STALL_S", "10")
+    assert _pool_snapshot(env, old)["pool"]["stalled"] is True
+    monkeypatch.setenv("SWARM_POOL_STALL_S", "not-a-number")
+    assert _pool_snapshot(env, old)["pool"]["stalled"] is False  # invalid falls back to the 600s default
+    monkeypatch.delenv("SWARM_POOL_STALL_S")
+    missing = _pool_row("T1.a1", "waiting")
+    del missing["state_elapsed_s"]
+    assert _pool_snapshot(env, [missing])["pool"]["stalled"] is False  # a missing state_elapsed_s counts as 0
 
 
 # ---- redaction ---------------------------------------------------------------------------------------------------------------------
