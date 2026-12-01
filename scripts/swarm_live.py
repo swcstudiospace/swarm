@@ -60,6 +60,37 @@ def _current(root: Path, correlation_id: str | None) -> tuple[dict, str]:
             return doc, "live.json"
     return telemetry.derive_snapshot(root, clock=SYSTEM_CLOCK, correlation_id=correlation_id), "task-store"
 
+def _host_section() -> dict:
+    """Read-only host snapshot + admission thresholds, computed fail-open (never raises).
+
+    The import is local: ``swarm.host_admission`` is owned by a parallel slice and must never
+    create an import cycle at module load. Any failure yields ``{"available": False, ...}`` so
+    the live view keeps working on hosts where probing is impossible.
+    """
+    try:
+        from swarm.host_admission import AdmissionConfig, probe_host
+        config = AdmissionConfig.from_env()
+        health = probe_host(config)
+        health_doc = {name: getattr(health, name, None) for name in
+                      ("disk_free_bytes", "disk_total_bytes", "swap_used_bytes", "load1", "cores", "freeze_guard_held")}
+        config_doc = {name: getattr(config, name, None) for name in
+                      ("disk_critical_bytes", "disk_warn_bytes", "freeze_guard_path")}
+        return {"available": True, "health": health_doc, "config": config_doc, "thresholds": dict(config_doc),
+                **health_doc, **config_doc}
+    except Exception as exc:  # noqa: BLE001 - fail-open: the live view must not die with the probe
+        return {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _host_line(host: dict) -> str:
+    """The single host line appended to the plain (text) output."""
+    if not host.get("available"):
+        return f"host: unavailable ({host.get('error') or 'unknown error'})"
+    return (f"host: disk_free={host.get('disk_free_bytes')}B disk_total={host.get('disk_total_bytes')}B "
+            f"swap_used={host.get('swap_used_bytes')}B load1={host.get('load1')} cores={host.get('cores')} "
+            f"freeze_guard_held={host.get('freeze_guard_held')} disk_warn={host.get('disk_warn_bytes')}B "
+            f"disk_critical={host.get('disk_critical_bytes')}B")
+
+
 
 def _table(doc: dict) -> str:
     s = doc["swarm"]
@@ -100,20 +131,25 @@ def run(args, ctx) -> dict:
         doc, source = _sample(), "dry-run"
     else:
         doc, source = _current(ctx.root, ctx.correlation_id)
+    host = _host_section()
     if args.watch is not None and not ctx.dry_run:
         frames = 0
         try:
             while True:
                 doc, source = _current(ctx.root, ctx.correlation_id)
-                print(json.dumps(doc, separators=(",", ":")) if args.json else "\x1b[2J\x1b[H" + _table(doc), flush=True)
+                host = _host_section()
+                print(json.dumps({**doc, "host": host}, separators=(",", ":")) if args.json
+                      else "\x1b[2J\x1b[H" + _table(doc) + "\n" + _host_line(host), flush=True)
                 frames += 1
                 if args.ticks is not None and frames >= args.ticks:
                     break
                 time.sleep(args.watch)
         except KeyboardInterrupt:
             pass
-        return {"status": "ok", "source": source, "frames": frames, "summary": f"watched {frames} frame(s)"}
-    return {"status": "ok", "source": source, "live": doc, "summary": _table(doc)}
+        return {"status": "ok", "source": source, "frames": frames, "host": host,
+                "summary": f"watched {frames} frame(s)"}
+    return {"status": "ok", "source": source, "live": doc, "host": host,
+            "summary": _table(doc) + "\n" + _host_line(host)}
 
 
 if __name__ == "__main__":
