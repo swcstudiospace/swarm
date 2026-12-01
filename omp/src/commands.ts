@@ -17,24 +17,40 @@ export const USAGE = `usage: /swarm <brief> [--pattern=${PATTERNS.join("|")}] [-
 
 export type SwarmArgs = Pick<PlanParams, "brief" | "pattern" | "risk_class">;
 
-/** A `--pattern=` or `--risk=` token standing on its own (start/whitespace before, whitespace/end after). */
-const FLAG = /(^|\s)--(pattern|risk)=(\S*)(?=\s|$)/g;
+/** A `--pattern=`/`--risk=` token standing on its own (start/whitespace before, whitespace/end after); the value is bare, single-quoted or double-quoted. */
+const FLAG = /(^|\s)--(pattern|risk)=("[^"]*"|'[^']*'|\S*)(?=\s|$)/g;
+
+function isPattern(value: string): value is SwarmArgs["pattern"] {
+  return (PATTERNS as readonly string[]).includes(value);
+}
+
+function isRiskClass(value: string): value is SwarmArgs["risk_class"] {
+  return (RISK_CLASSES as readonly string[]).includes(value);
+}
+
+/** Strip one pair of surrounding single/double quotes; the inner text is used verbatim. */
+function unquote(value: string): string {
+  return value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+    ? value.slice(1, -1)
+    : value;
+}
 
 /** The brief with `--pattern=`/`--risk=` removed and validated; an empty brief or a bad value is a usage error. */
 export function parseSwarmArgs(args: string): SwarmArgs | { error: string } {
-  let pattern: string = "feature";
-  let risk: string = "medium";
+  let patternRaw = "feature";
+  let riskRaw = "medium";
   const brief = args
     .replace(FLAG, (_m, lead: string, name: string, value: string) => {
-      if (name === "pattern") pattern = value;
-      else risk = value;
+      if (name === "pattern") patternRaw = unquote(value);
+      else riskRaw = unquote(value);
       return lead;
     })
     .trim();
-  if (!PATTERNS.includes(pattern as SwarmArgs["pattern"])) return { error: `unknown --pattern=${pattern}\n${USAGE}` };
-  if (!RISK_CLASSES.includes(risk as SwarmArgs["risk_class"])) return { error: `unknown --risk=${risk}\n${USAGE}` };
+  if (!isPattern(patternRaw)) return { error: `unknown --pattern=${patternRaw}\n${USAGE}` };
+  if (!isRiskClass(riskRaw)) return { error: `unknown --risk=${riskRaw}\n${USAGE}` };
   if (!brief) return { error: USAGE };
-  return { brief, pattern: pattern as SwarmArgs["pattern"], risk_class: risk as SwarmArgs["risk_class"] };
+  return { brief, pattern: patternRaw, risk_class: riskRaw };
 }
 
 /** A fixed RFC 4122 namespace for /swarm correlation ids (any change re-keys every plan). */

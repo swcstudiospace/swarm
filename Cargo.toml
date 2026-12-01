@@ -78,7 +78,7 @@ sha2 = "0.10"
 hmac = "0.12"
 aes-gcm = "0.10"
 x25519-dalek = "2.0"
-ed25519-dalek = "2.2"
+ed25519-dalek = "3.0.0"
 rand = { version = "0.9", features = ["std", "small_rng"] }
 getrandom = "0.2"
 zeroize = "1.8"
