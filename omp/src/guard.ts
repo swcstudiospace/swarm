@@ -140,10 +140,23 @@ function ownSubstrateTool(name: string, facts: GuardFacts): boolean {
     Boolean(facts.env.SUBSTRATE_TOKEN) && SUBSTRATE_TOOL.test(name);
 }
 
-export function guardToolCall(event: ToolCallEvent, facts: GuardFacts): ToolCallResult | undefined {
-  // HOOK-04 (D-06): A01 without `task`, not a restricted child and not in plan mode, can only report BLOCKED/depth.
-  // The advisor review surface is balanced-budget review (modelRoles.advisor stays). It must not block the session
-  // or work-pool creation. A real cap still holds orchestrator tools after `task` is stripped; a lone `read` stays capped.
+/**
+ * The guard decision as a small FSM of pure stage functions: each stage returns a
+ * block or `undefined` to run the next stage; the first match decides. Precedence is
+ * stable — HOOK-04 depth-cap → HOOK-03 swarm-state → D-08 protected → HOOK-02
+ * bash-rules — and every BLOCKED string and rule id is unchanged (the A01 dispatcher
+ * reads them). Outside a swarm session no later stage applies. `guardToolCall` stays
+ * the single entry point and just runs the stages; commands.ts reuses
+ * `swarmDispatchGate` for the /swarm pre-dispatch order.
+ */
+export type GuardStageId = "depth-cap" | "swarm-state" | "protected" | "bash-rules" | "allow";
+
+/**
+ * HOOK-04 (D-06): A01 without `task`, not a restricted child and not in plan mode, can only report BLOCKED/depth.
+ * The advisor review surface is balanced-budget review (modelRoles.advisor stays). It must not block the session
+ * or work-pool creation. A real cap still holds orchestrator tools after `task` is stripped; a lone `read` stays capped.
+ */
+export function guardDepthCap(event: ToolCallEvent, facts: GuardFacts): ToolCallResult | undefined {
   if (
     facts.agent === ORCHESTRATOR &&
     !facts.hasTask &&
@@ -154,7 +167,11 @@ export function guardToolCall(event: ToolCallEvent, facts: GuardFacts): ToolCall
   ) {
     return { block: true, reason: DEPTH_REASON };
   }
-  // HOOK-03 (D-05): applies everywhere, swarm session or not
+  return undefined;
+}
+
+/** HOOK-03 (D-05): applies everywhere, swarm session or not. */
+export function guardSwarmState(event: ToolCallEvent, facts: GuardFacts): ToolCallResult | undefined {
   if (Object.hasOwn(SWARM_STATE_TOOLS, event.toolName) && facts.agent !== ORCHESTRATOR) {
     return { block: true, reason: SWARM_STATE_REASON };
   }
@@ -163,8 +180,16 @@ export function guardToolCall(event: ToolCallEvent, facts: GuardFacts): ToolCall
   if (event.toolName === "swarm_assignment" && (facts.agent !== ORCHESTRATOR || facts.planMode)) {
     return { block: true, reason: SWARM_ASSIGNMENT_REASON };
   }
-  // Outside a swarm session nothing else applies (D-01)
-  if (!inSwarm(facts)) return undefined;
+  return undefined;
+}
+
+/**
+ * D-08 device and read blocks (never terminal on their own): eval and the raw-code
+ * devices run code past tool_call, so they are closed outright.
+ * Operator-credential MCP stays closed. S4's projected substrate entry uses this process's own agent token.
+ * TS-02: an ast_edit write whose content names no `paths` array would act on files the guard cannot see: refused.
+ */
+export function guardProtectedDevices(event: ToolCallEvent, facts: GuardFacts): ToolCallResult | undefined {
   // D-08: eval and the raw-code devices run code past tool_call, so they are closed outright; config/state paths are not writable
   if (event.toolName === "eval") return { block: true, reason: reason("eval", "eval-in-swarm") };
   // Operator-credential MCP stays closed. S4's projected substrate entry uses this process's own agent token.
@@ -183,19 +208,26 @@ export function guardToolCall(event: ToolCallEvent, facts: GuardFacts): ToolCall
   if ((event.toolName === "read" || event.toolName === "grep") && signerToolRead(event, facts)) {
     return { block: true, reason: reason("signer_credential", "signer-file-read") };
   }
-  if (event.toolName === "write" || event.toolName === "edit") {
-    const targets = editTargets(event.input);
-    // signer material is the controller's: a write or edit that overwrites a source (or a file in its directory) is refused
-    if (targets.some((p) => isProtectedPath(p, facts) || signerMutated(p, facts, facts.cwd))) {
-      return { block: true, reason: reason("protected_path", "protected-path-write") };
-    }
-    // Overwriting a 0600 seed keeps its owner and mode, so a signer file is protected against writes too.
-    if (targets.some((p) => signerReadTarget(p, facts, facts.cwd))) {
-      return { block: true, reason: reason("signer_credential", "signer-file-write") };
-    }
-    return undefined;
+  return undefined;
+}
+
+/** D-08 write/edit targets (terminal when the tool is write/edit): refused targets block, a clean write/edit allows and never reaches the bash rules. */
+export function guardWriteEdit(event: ToolCallEvent, facts: GuardFacts): ToolCallResult | undefined {
+  if (event.toolName !== "write" && event.toolName !== "edit") return undefined;
+  const targets = editTargets(event.input);
+  // signer material is the controller's: a write or edit that overwrites a source (or a file in its directory) is refused
+  if (targets.some((p) => isProtectedPath(p, facts) || signerMutated(p, facts, facts.cwd))) {
+    return { block: true, reason: reason("protected_path", "protected-path-write") };
   }
-  // HOOK-02 (D-03): bash only; normalize, then the first matching row in table order decides
+  // Overwriting a 0600 seed keeps its owner and mode, so a signer file is protected against writes too.
+  if (targets.some((p) => signerReadTarget(p, facts, facts.cwd))) {
+    return { block: true, reason: reason("signer_credential", "signer-file-write") };
+  }
+  return undefined;
+}
+
+/** HOOK-02 (D-03): bash only; normalize, then the first matching row in table order decides. */
+export function guardBashRules(event: ToolCallEvent, facts: GuardFacts): ToolCallResult | undefined {
   if (event.toolName !== "bash") return undefined;
   const input: object = typeof event.input === "object" && event.input !== null ? event.input : {};
   const command = "command" in input ? input.command : undefined;
@@ -225,6 +257,45 @@ export function guardToolCall(event: ToolCallEvent, facts: GuardFacts): ToolCall
   const start = cwd === "" ? facts.cwd : /^[a-z][\w+.-]*:\/\//i.test(cwd) ? undefined : resolvePath(cwd, shellFacts);
   const hit = matchRule(command, shellFacts, start);
   return hit === undefined ? undefined : { block: true, reason: ruleReason(hit) };
+}
+
+/**
+ * Run the stages in precedence order and name the stage that decided. A clean
+ * write/edit stops at "protected" (it never reaches the bash rules); anything else
+ * without a block falls to "bash-rules" for bash and "allow" otherwise.
+ */
+export function runGuardStages(event: ToolCallEvent, facts: GuardFacts): { stage: GuardStageId; result: ToolCallResult | undefined } {
+  const depth = guardDepthCap(event, facts);
+  if (depth !== undefined) return { stage: "depth-cap", result: depth };
+  const state = guardSwarmState(event, facts);
+  if (state !== undefined) return { stage: "swarm-state", result: state };
+  // Outside a swarm session nothing else applies (D-01)
+  if (!inSwarm(facts)) return { stage: "allow", result: undefined };
+  const devices = guardProtectedDevices(event, facts);
+  if (devices !== undefined) return { stage: "protected", result: devices };
+  if (event.toolName === "write" || event.toolName === "edit") {
+    return { stage: "protected", result: guardWriteEdit(event, facts) };
+  }
+  if (event.toolName !== "bash") return { stage: "allow", result: undefined };
+  return { stage: "bash-rules", result: guardBashRules(event, facts) };
+}
+
+/**
+ * `/swarm` pre-dispatch gate (commands.ts reuses this ordering): only the top-level
+ * controller session may dispatch A01, and never in plan mode. Returns the gate that
+ * fires, or `undefined` when dispatch may proceed. The notify strings stay in
+ * commands.ts, unchanged.
+ */
+export type SwarmDispatchGate = "top-level" | "plan-mode";
+export function swarmDispatchGate(topLevel: boolean, planMode: boolean): SwarmDispatchGate | undefined {
+  if (!topLevel) return "top-level";
+  if (planMode) return "plan-mode";
+  return undefined;
+}
+
+export function guardToolCall(event: ToolCallEvent, facts: GuardFacts): ToolCallResult | undefined {
+  // Precedence lives in runGuardStages (HOOK-04 → HOOK-03 → D-08 → HOOK-02); this stays the single entry point.
+  return runGuardStages(event, facts).result;
 }
 
 /** A hashline section header `[path]` / `[path#TAG]` (the path may hold spaces; the trailing tag is 4 hex digits). */
