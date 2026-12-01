@@ -37,6 +37,7 @@ from __future__ import annotations
 import os
 import shutil
 from dataclasses import dataclass
+from typing import Iterable
 
 __all__ = [
     "BYTES_PER_GIB",
@@ -327,7 +328,7 @@ def apply_throttle(effective_parallel: int, health: HostHealth, config: Admissio
     return max(effective_parallel // throttle_divisor(health, config), 1)
 
 
-def queue_depth_by_reason(decisions) -> dict[str, int]:
+def queue_depth_by_reason(decisions: Iterable[AdmissionDecision | str]) -> dict[str, int]:
     """Group refused decisions by reason class, for the status report.
 
     Accepts :class:`AdmissionDecision` items (refused ones, i.e.
