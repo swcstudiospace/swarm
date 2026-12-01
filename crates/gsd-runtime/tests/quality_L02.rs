@@ -103,15 +103,42 @@ struct DispatchOutcome {
 fn guard_dispatch_step(current: GuardDispatchState, block: bool) -> DispatchOutcome {
     use GuardDispatchState::*;
     match current {
-        Allow | Blocked => DispatchOutcome { state: current, reason: "terminal" },
-        Hook04 if block => DispatchOutcome { state: Blocked, reason: "depth" },
-        Hook04 => DispatchOutcome { state: Hook03, reason: "depth" },
-        Hook03 if block => DispatchOutcome { state: Blocked, reason: "swarm-state" },
-        Hook03 => DispatchOutcome { state: D08, reason: "swarm-state" },
-        D08 if block => DispatchOutcome { state: Blocked, reason: "protected-device" },
-        D08 => DispatchOutcome { state: Hook02, reason: "protected-device" },
-        Hook02 if block => DispatchOutcome { state: Blocked, reason: "bash-rule" },
-        Hook02 => DispatchOutcome { state: Allow, reason: "bash-rule" },
+        Allow | Blocked => DispatchOutcome {
+            state: current,
+            reason: "terminal",
+        },
+        Hook04 if block => DispatchOutcome {
+            state: Blocked,
+            reason: "depth",
+        },
+        Hook04 => DispatchOutcome {
+            state: Hook03,
+            reason: "depth",
+        },
+        Hook03 if block => DispatchOutcome {
+            state: Blocked,
+            reason: "swarm-state",
+        },
+        Hook03 => DispatchOutcome {
+            state: D08,
+            reason: "swarm-state",
+        },
+        D08 if block => DispatchOutcome {
+            state: Blocked,
+            reason: "protected-device",
+        },
+        D08 => DispatchOutcome {
+            state: Hook02,
+            reason: "protected-device",
+        },
+        Hook02 if block => DispatchOutcome {
+            state: Blocked,
+            reason: "bash-rule",
+        },
+        Hook02 => DispatchOutcome {
+            state: Allow,
+            reason: "bash-rule",
+        },
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,14 +156,38 @@ struct PipelineOutcome {
 fn pipeline_step(current: PipelineState, event: &'static str) -> PipelineOutcome {
     use PipelineState::*;
     match (current, event) {
-        (Merge, _) => PipelineOutcome { state: Merge, reason: "terminal" },
-        (Branch, "open-pr") => PipelineOutcome { state: Pr, reason: "open-pr" },
-        (Pr, "ci-run") => PipelineOutcome { state: Ci, reason: "ci-run" },
-        (Ci, "ci-green") => PipelineOutcome { state: Merge, reason: "ci-green" },
-        (Ci, "ci-red") => PipelineOutcome { state: Branch, reason: "ci-red" },
-        (Pr, "conflict") => PipelineOutcome { state: Branch, reason: "conflict" },
-        (_, "merge") => PipelineOutcome { state: current, reason: "conflict" },
-        _ => PipelineOutcome { state: current, reason: "terminal" },
+        (Merge, _) => PipelineOutcome {
+            state: Merge,
+            reason: "terminal",
+        },
+        (Branch, "open-pr") => PipelineOutcome {
+            state: Pr,
+            reason: "open-pr",
+        },
+        (Pr, "ci-run") => PipelineOutcome {
+            state: Ci,
+            reason: "ci-run",
+        },
+        (Ci, "ci-green") => PipelineOutcome {
+            state: Merge,
+            reason: "ci-green",
+        },
+        (Ci, "ci-red") => PipelineOutcome {
+            state: Branch,
+            reason: "ci-red",
+        },
+        (Pr, "conflict") => PipelineOutcome {
+            state: Branch,
+            reason: "conflict",
+        },
+        (_, "merge") => PipelineOutcome {
+            state: current,
+            reason: "conflict",
+        },
+        _ => PipelineOutcome {
+            state: current,
+            reason: "terminal",
+        },
     }
 }
 // Allowed transition: the full guard dispatch chain reaches ALLOW with reason codes.
@@ -174,11 +225,17 @@ fn spe41933_pr_pipeline_rejects_merge_on_red() {
     // Observability: current-state + reason codes name the rejecting gate.
     assert_eq!(
         pipeline_step(Ci, "ci-red"),
-        PipelineOutcome { state: Branch, reason: "ci-red" }
+        PipelineOutcome {
+            state: Branch,
+            reason: "ci-red"
+        }
     );
     assert_eq!(
         pipeline_step(Pr, "conflict"),
-        PipelineOutcome { state: Branch, reason: "conflict" }
+        PipelineOutcome {
+            state: Branch,
+            reason: "conflict"
+        }
     );
     let direct = pipeline_step(Ci, "merge");
     assert_eq!(direct.reason, "conflict");
