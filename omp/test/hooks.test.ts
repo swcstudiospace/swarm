@@ -4,16 +4,33 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { Bridge } from "../src/bridge.ts";
 import { SWARM_SLUGS } from "../src/guard.ts";
-import { classifiedText, classifyPrompt, GSD_HANDOFF, RUNTIME_HEADING, runtimeContext, runtimePart, shellQuote, SWARM_CONTEXT, swarmContext } from "../src/hooks.ts";
+import {
+  appendEngagement,
+  classifiedText,
+  classifyEngagement,
+  classifyPrompt,
+  engagementRecord,
+  estimateScope,
+  GSD_HANDOFF,
+  RUNTIME_HEADING,
+  runtimeContext,
+  runtimePart,
+  shellQuote,
+  SWARM_CONTEXT,
+  SWARM_CONTEXT_PREFLIGHT,
+  SWARM_CONTEXT_SOFT,
+  swarmContext,
+} from "../src/hooks.ts";
 import { createSwarmExtension } from "../src/index.ts";
 import type { CommandContext, ExtensionContext } from "../src/omp-api.ts";
 import { agentCtx, fakeCtx, fakePi, isolateEnv, REPO_ROOT, tmpDir } from "./helpers.ts";
 
-isolateEnv("SWARM_CHILD", "SWARM_AGENT", "SWARM_ROOT");
+isolateEnv("SWARM_CHILD", "SWARM_AGENT", "SWARM_ROOT", "SWARM_DIR");
 
 const FIXTURE = JSON.parse(readFileSync(join(REPO_ROOT, "tests", "fixtures", "classifier_prompts.json"), "utf8")) as {
   positive: string[];
   negative: string[];
+  engagement: Array<{ prompt: string; reason: string }>;
 };
 const SDLC = FIXTURE.positive[0];
 const PRIOR = ["base prompt", "project rules"];
@@ -29,6 +46,7 @@ beforeEach(() => {
   delete process.env.SWARM_CHILD;
   delete process.env.SWARM_AGENT;
   delete process.env.SWARM_ROOT;
+  delete process.env.SWARM_DIR;
 });
 
 /** The before_agent_start handler the real factory registers; the bridge throws if ever reached. */
@@ -52,7 +70,9 @@ describe("fixture positives inject once, after the prior parts", () => {
       const out = hook()({ prompt, systemPrompt: PRIOR }, top()) as { systemPrompt: string[] };
       expect(out.systemPrompt.slice(0, -1)).toEqual(PRIOR);
       const added = out.systemPrompt.at(-1) ?? "";
+      expect(added).toBe(SWARM_CONTEXT_SOFT);
       expect(added.startsWith("## AgentSwarm")).toBe(true);
+      expect(added).toContain("finish inline");
       expect(added).toContain('agent: "a01-orchestrator"');
       expect(added).toContain("swarm_plan");
       expect(added).toContain("execution_assignment_verified");
@@ -136,7 +156,10 @@ describe("uplift XML: HOOK-01 classifies the user's ORIGINAL (WR-01)", () => {
   for (const prompt of FIXTURE.positive) {
     test(`fallback uplift of a positive injects: ${JSON.stringify(prompt.slice(0, 50))}`, () => {
       const out = hook()({ prompt: fallbackUplift(prompt), systemPrompt: PRIOR }, top());
-      expect(parts(out)).toEqual([...PRIOR, SWARM_CONTEXT]);
+      expect(parts(out)).toEqual([...PRIOR, SWARM_CONTEXT_SOFT]);
+      const added = parts(out).at(-1) ?? "";
+      expect(added.startsWith("## AgentSwarm")).toBe(true);
+      expect(added).toContain("finish inline");
     });
   }
   for (const prompt of FIXTURE.negative) {
@@ -151,7 +174,7 @@ describe("uplift XML: HOOK-01 classifies the user's ORIGINAL (WR-01)", () => {
   }
   test("an uplift root without an ORIGINAL is classified whole", () => {
     const build = "<BUILD_PROMPT>\n<TASK>implement the billing module</TASK>\n</BUILD_PROMPT>";
-    expect(parts(hook()({ prompt: build, systemPrompt: PRIOR }, top()))).toEqual([...PRIOR, SWARM_CONTEXT]);
+    expect(parts(hook()({ prompt: build, systemPrompt: PRIOR }, top()))).toEqual([...PRIOR, SWARM_CONTEXT_SOFT]);
     const bare = "<UPLIFTED_PROMPT>\n<TASK>implement the billing module</TASK>\n</UPLIFTED_PROMPT>";
     expect(hook()({ prompt: bare, systemPrompt: PRIOR }, top())).toBeUndefined();
   });
@@ -180,7 +203,7 @@ describe("uplift XML: HOOK-01 classifies the user's ORIGINAL (WR-01)", () => {
   });
   test("a plain prompt that quotes an ORIGINAL element is classified whole", () => {
     const prompt = "implement a parser for <ORIGINAL>what is a monad</ORIGINAL> tags";
-    expect(parts(hook()({ prompt, systemPrompt: PRIOR }, top()))).toEqual([...PRIOR, SWARM_CONTEXT]);
+    expect(parts(hook()({ prompt, systemPrompt: PRIOR }, top()))).toEqual([...PRIOR, SWARM_CONTEXT_SOFT]);
   });
   test("SWARM_CHILD and an existing SWARM_CONTEXT part still silence an SDLC uplift", () => {
     const prompt = fallbackUplift(SDLC);
@@ -223,13 +246,13 @@ const LIVE_POSITIVE = FIXTURE.positive[1];
 
 test("repo-like base prompt: prior parts mentioning the heading do not count as the injected part", () => {
   const out = hook()({ prompt: LIVE_POSITIVE, systemPrompt: REPO_LIKE_CONTEXT }, top()) as { systemPrompt: string[] };
-  expect(out.systemPrompt).toEqual([...REPO_LIKE_CONTEXT, SWARM_CONTEXT]);
+  expect(out.systemPrompt).toEqual([...REPO_LIKE_CONTEXT, SWARM_CONTEXT_SOFT]);
 });
 
 test("neutral base prompt that merely mentions the heading still gets the context", () => {
   const prior = ["see ## AgentSwarm below"];
   const out = hook()({ prompt: LIVE_POSITIVE, systemPrompt: prior }, top()) as { systemPrompt: string[] };
-  expect(out.systemPrompt).toEqual([...prior, SWARM_CONTEXT]);
+  expect(out.systemPrompt).toEqual([...prior, SWARM_CONTEXT_SOFT]);
 });
 
 test("idempotent: an existing SWARM_CONTEXT part is not duplicated", () => {
@@ -241,7 +264,7 @@ test("idempotent: an existing SWARM_CONTEXT part is not duplicated", () => {
 test("idempotent: a prior part that only contains SWARM_CONTEXT as a substring is not the injected part", () => {
   const wrapped = [`preamble\n${SWARM_CONTEXT}\npostamble`];
   const out = hook()({ prompt: SDLC, systemPrompt: wrapped }, top()) as { systemPrompt: string[] };
-  expect(out.systemPrompt).toEqual([...wrapped, SWARM_CONTEXT]);
+  expect(out.systemPrompt).toEqual([...wrapped, SWARM_CONTEXT_SOFT]);
 });
 
 test("fail-open: a throwing classifier leaves the prompt untouched", () => {
@@ -289,7 +312,7 @@ describe("runtime part", () => {
   });
 
   test("the top-level main session never gets it", () => {
-    expect(parts(hook()({ prompt: SDLC, systemPrompt: PRIOR }, top()))).toEqual([...PRIOR, SWARM_CONTEXT]);
+    expect(parts(hook()({ prompt: SDLC, systemPrompt: PRIOR }, top()))).toEqual([...PRIOR, SWARM_CONTEXT_SOFT]);
     expect(hook()({ prompt: "what is this repo?", systemPrompt: PRIOR }, top())).toBeUndefined();
   });
 
@@ -396,6 +419,95 @@ describe("guard fail-closed paths", () => {
     });
     expect(run({ toolName: "bash", input: { command: three } }, SWARM_CALLER)).toBeUndefined();
   });
+});
+
+// ── Phase 1 deterministic engagement ─────────────────────────────────────────
+
+describe("fixture engagement reasons", () => {
+  for (const { prompt, reason } of FIXTURE.engagement) {
+    test(`engagement reason ${reason}: ${JSON.stringify(prompt.slice(0, 50))}`, () => {
+      expect(classifyEngagement(prompt).reason).toBe(reason);
+      const record = engagementRecord({ prompt, systemPrompt: PRIOR }, top(), {});
+      expect(record.reason).toBe(reason);
+      expect(record.schema).toBe("swarm.engagement.v1");
+      expect(record.event).toBe("engagement.decision");
+      expect(record.prompt_hash).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(record.ts).toMatch(/^\d{4}-\d{2}-\d{2}T.*Z$/);
+      expect(JSON.stringify(record)).not.toContain(prompt);
+      if (reason === "sdlc_match") {
+        expect(record.decision).toBe("engage_soft");
+        expect(record.scope).toEqual(classifyEngagement(prompt).scope);
+      } else if (reason === "gsd_autonomous") {
+        expect(record.decision).toBe("gsd_handoff");
+        expect(record.scope).toBeUndefined();
+      } else {
+        expect(record.decision).toBe("pass");
+        expect(record.scope).toBeUndefined();
+      }
+    });
+  }
+  test("suppressed session/env/repeat branches are recorded as suppressed", () => {
+    expect(engagementRecord({ prompt: SDLC }, top(), { SWARM_CHILD: "1" })).toMatchObject({
+      decision: "pass",
+      reason: "suppressed",
+      pattern: "SESSION_SUPPRESSED",
+    });
+    expect(engagementRecord({ prompt: SDLC, systemPrompt: [...PRIOR, SWARM_CONTEXT] }, top(), {}).reason).toBe("suppressed");
+    expect(engagementRecord({ prompt: SDLC }, agentCtx("/x", "a05-backend"), {}).reason).toBe("suppressed");
+  });
+});
+
+describe("scope hard/soft boundary", () => {
+  test("3 files is soft, 4 files is hard; duplicates count once", () => {
+    expect(estimateScope("implement a.ts b.ts c.ts")).toEqual({ files: 3, lines: 0 });
+    expect(classifyEngagement("implement a.ts b.ts c.ts").decision).toBe("engage_soft");
+    expect(estimateScope("implement a.ts b.ts c.ts d.ts")).toEqual({ files: 4, lines: 0 });
+    expect(classifyEngagement("implement a.ts b.ts c.ts d.ts").decision).toBe("engage_hard");
+    expect(estimateScope("fix `src/a.ts` and src/a.ts and src/b.ts").files).toBe(2);
+  });
+  test("50 lines is soft, 51 lines is hard", () => {
+    expect(estimateScope("implement the change in a.ts over 50 lines")).toEqual({ files: 1, lines: 50 });
+    expect(classifyEngagement("implement the change in a.ts over 50 lines").decision).toBe("engage_soft");
+    expect(estimateScope("implement the change in a.ts over 51 lines").lines).toBe(51);
+    expect(classifyEngagement("implement the change in a.ts over 51 lines").decision).toBe("engage_hard");
+  });
+});
+
+describe("swarmContext soft vs hard and preflight", () => {
+  const noLog = { debug: () => {} };
+  test("at/below threshold returns SWARM_CONTEXT_SOFT, above returns SWARM_CONTEXT", () => {
+    const soft = swarmContext({ prompt: SDLC, systemPrompt: PRIOR }, top(), {}, classifyPrompt, noLog);
+    expect(parts(soft)).toEqual([...PRIOR, SWARM_CONTEXT_SOFT]);
+    expect(SWARM_CONTEXT_SOFT).toContain("finish inline");
+    expect(SWARM_CONTEXT_SOFT).toContain('agent: "a01-orchestrator"');
+    const hard = swarmContext(
+      { prompt: "implement a.ts b.ts c.ts d.ts", systemPrompt: PRIOR },
+      top(),
+      {},
+      classifyPrompt,
+      noLog,
+    );
+    expect(parts(hard)).toEqual([...PRIOR, SWARM_CONTEXT]);
+  });
+  test("hasTask false returns the preflight depth context instead of a task route", () => {
+    const out = swarmContext({ prompt: SDLC, systemPrompt: PRIOR }, top(), {}, classifyPrompt, noLog, { hasTask: false });
+    expect(parts(out)).toEqual([...PRIOR, SWARM_CONTEXT_PREFLIGHT]);
+    expect(SWARM_CONTEXT_PREFLIGHT).toContain("BLOCKED");
+    expect(SWARM_CONTEXT_PREFLIGHT).toContain("needs: depth");
+    expect(SWARM_CONTEXT_PREFLIGHT).toContain("Do not call `task`");
+    expect(SWARM_CONTEXT_PREFLIGHT).toContain("read, grep, and glob");
+    const withTask = swarmContext({ prompt: SDLC, systemPrompt: PRIOR }, top(), {}, classifyPrompt, noLog, { hasTask: true });
+    expect(parts(withTask)).toEqual([...PRIOR, SWARM_CONTEXT_SOFT]);
+  });
+});
+
+test("appendEngagement writes one JSONL line to a tmp dir", () => {
+  const dir = join(tmpDir(), "nested", "events");
+  const record = engagementRecord({ prompt: SDLC, systemPrompt: PRIOR }, top(), {});
+  appendEngagement(record, dir);
+  const lines = readFileSync(join(dir, "events.jsonl"), "utf8").split("\n").filter(Boolean);
+  expect(lines).toHaveLength(1);
+  expect(JSON.parse(lines[0] ?? "")).toEqual(record);
 });
 
 test("no spawn: Bun.spawn and Bun.spawnSync were never called by any hook test above", () => {
