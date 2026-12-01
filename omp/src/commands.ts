@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { swarmRoot } from "./bridge.ts";
 import type { Bridge, BridgeResult } from "./bridge.ts";
 import { inPlanMode, sessionAgent } from "./context.ts";
+import { swarmDispatchGate } from "./guard.ts";
 import { DISPATCH_MARKER } from "./hooks.ts";
 import type { CommandContext, CommandDefinition, ExtensionAPI, SessionEntry } from "./omp-api.ts";
 import { PATTERNS, type PlanParams, planArgs, RISK_CLASSES } from "./tools.ts";
@@ -333,8 +334,10 @@ export function swarmCommand(pi: Pick<ExtensionAPI, "sendUserMessage">, bridge: 
     async handler(args, ctx) {
       const parsed = parseSwarmArgs(args);
       if ("error" in parsed) return notify(ctx, parsed.error, "warning");
-      if (!sessionAgent(ctx).topLevel) return notify(ctx, "/swarm refused: only the top-level controller session may dispatch A01", "warning");
-      if (inPlanMode(ctx)) return notify(ctx, "/swarm refused: omp is in plan mode (read-only), so nothing was planned; leave plan mode first", "warning");
+      const topLevel = sessionAgent(ctx).topLevel;
+      const dispatchGate = swarmDispatchGate(topLevel, topLevel && inPlanMode(ctx));
+      if (dispatchGate === "top-level") return notify(ctx, "/swarm refused: only the top-level controller session may dispatch A01", "warning");
+      if (dispatchGate === "plan-mode") return notify(ctx, "/swarm refused: omp is in plan mode (read-only), so nothing was planned; leave plan mode first", "warning");
       const earlyCorr = swarmCorrelationId(parsed);
       // Startup record: signing-key lifecycle, then LOADING/INITIALIZING state writes. Runs after argument parsing (a
       // usage error writes nothing) and before planning. Paths and the correlation id travel as argv, never as source.
