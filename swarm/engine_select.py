@@ -16,12 +16,14 @@ A script describes what it serves as DATA plus small hooks (`Route`, `WriteFlow`
    (see its docstring) lets Python answer only when the binary says that nothing was written, and refuses every other doubtful
    outcome with a typed E-INTERNAL. After the binary's COMMIT the script's `commit` hook replays the effects it owns.
 
-Telemetry (fail-open, never a routing input): a default (non-explicit) call that falls back to Python at binary
+Telemetry (fail-open, never a routing input): only a default (non-explicit) call that falls back to Python at binary
 resolution in `select_engine` (binary missing or not executable), or at the start-failure fallback in `run_read` /
-`_answer_write` (binary unusable), emits one `engine.route` event via `swarm.runlog.emit`; a Rust answer that stands
-in `run_read` / `_answer_write` emits the `rust` counterpart. Emission is rate-limited per process by
-`_ENGINE_ROUTE_EMITTED` (one event per route/engine/reason) and any telemetry failure is swallowed, so the return
-values above are byte-identical with or without it. Explicit `rust` refusals emit nothing.
+`_answer_write` (binary unusable), emits one `engine.route` event via `swarm.runlog.emit`, with `tee=False` so it stays
+local to `events.jsonl` and is never sent to the substrate tee. An accepted Rust answer emits no `engine.route` record:
+`tests/parity` compares run-log effects across the Python and Rust legs, so a leg-dependent record can never match
+across legs (and would skew substrate tee counts). Emission is rate-limited per process by `_ENGINE_ROUTE_EMITTED`
+(one event per route/engine/reason) and any telemetry failure is swallowed, so the return values above are
+byte-identical with or without it. Explicit `rust`/`python` calls emit nothing.
 
 
 What is generic and what a script supplies (the inventory the code was cut along):
@@ -134,7 +136,7 @@ def _emit_engine_route(selector: Selector, *, engine: str, fallback: bool, reaso
         payload: dict[str, object] = {"route": route, "engine": engine, "fallback": fallback}
         if reason is not None:
             payload["reason"] = reason
-        runlog.emit("engine.route", payload, source="engine_select")
+        runlog.emit("engine.route", payload, source="engine_select", tee=False)
     except Exception:  # noqa: BLE001 - fail-open: telemetry exceptions never reach the routing decision
         pass
 
@@ -316,7 +318,6 @@ def run_read(selector: Selector, route: Route, argv: list[str], binary: str, *, 
     except Exception as exc:  # noqa: BLE001 - any failure to record hands the call to the Python body, which answers on its own rules
         warn(selector, f"recording the Rust answer failed ({type(exc).__name__}); the Python body answers")
         return None
-    _emit_engine_route(selector, engine="rust", fallback=False)
     sys.stdout.buffer.write(done.stdout)
     sys.stdout.flush()
     return done.returncode
@@ -442,7 +443,6 @@ def _answer_write(selector: Selector, route: Route, argv: list[str], binary: str
         selector.script.record_external_reply(argv, reply, code)
     except Exception as exc:  # noqa: BLE001 - a write is never handed to Python once the binary has answered
         warn(selector, f"the run-log record of the binary's answer failed ({type(exc).__name__}); the answer stands and was not repeated")
-    _emit_engine_route(selector, engine="rust", fallback=False)
     sys.stdout.buffer.write(stdout)
     sys.stdout.flush()
     return code

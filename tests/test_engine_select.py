@@ -361,13 +361,13 @@ def test_repeated_default_fallbacks_do_not_duplicate_the_engine_route_event(tmp_
     assert _engine_route_payloads(tmp_path) == [{"route": "demo", "engine": "python", "fallback": True, "reason": "binary-missing"}]
 
 
-def test_a_binary_that_answers_emits_one_rust_engine_route_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_binary_that_answers_emits_no_engine_route_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     engine_select._ENGINE_ROUTE_EMITTED.clear()
     fake = build_fake(tmp_path / "fake", stdout=_rendered(OK_REPLY))
     monkeypatch.setenv("GSD_ENGINE_BIN", str(fake.path))
     demo = Demo(engine_select)
     assert demo.select(SERVED)[0] == 0 and demo.select(SERVED)[0] == 0 and fake.starts == 2
-    assert _engine_route_payloads(tmp_path) == [{"route": "demo", "engine": "rust", "fallback": False}]
+    assert _engine_route_payloads(tmp_path) == []
 
 
 def test_engine_route_telemetry_is_fail_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
