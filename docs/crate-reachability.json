@@ -1,0 +1,129 @@
+{
+  "crates": [
+    {
+      "crate": "gsd-adapter",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-codes",
+      "door": "library",
+      "via": "gsd-envelope"
+    },
+    {
+      "crate": "gsd-envelope",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-failure",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-governor",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-guest",
+      "door": "none",
+      "via": ""
+    },
+    {
+      "crate": "gsd-nexus",
+      "door": "library",
+      "via": "gsd-scheduler"
+    },
+    {
+      "crate": "gsd-observability",
+      "door": "library",
+      "via": "gsd-governor"
+    },
+    {
+      "crate": "gsd-pool",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-proto",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-python",
+      "door": "native",
+      "via": "swarm/_native.pyi"
+    },
+    {
+      "crate": "gsd-redact",
+      "door": "library",
+      "via": "gsd-python"
+    },
+    {
+      "crate": "gsd-route",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-runtime",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-sandbox",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-sched-core",
+      "door": "native",
+      "via": "swarm/_native.pyi"
+    },
+    {
+      "crate": "gsd-scheduler",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-sdk",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-security",
+      "door": "library",
+      "via": "gsd-governor"
+    },
+    {
+      "crate": "gsd-serde",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-state",
+      "door": "engine",
+      "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd-taskwriter",
+      "door": "engine",
+      "via": "gsd_engine"
+    }
+  ],
+  "excluded": [
+    {
+      "crate": "gsd-cli",
+      "door": "excluded",
+      "via": "Cargo.toml workspace.exclude"
+    },
+    {
+      "crate": "gsd-ipc",
+      "door": "excluded",
+      "via": "Cargo.toml workspace.exclude"
+    }
+  ],
+  "unwired": [
+    "gsd-guest"
+  ]
+}

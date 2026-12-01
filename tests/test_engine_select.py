@@ -147,6 +147,15 @@ def _records(folder: Path) -> list[str]:
     return [json.loads(line)["type"] for line in log.read_text(encoding="utf-8").splitlines() if line.strip()] if log.exists() else []
 
 
+def _engine_route_payloads(folder: Path) -> list[dict[str, Any]]:
+    """The `engine.route` payloads in folder's events.jsonl (the tmp SWARM_DIR), in file order."""
+    log = folder / ".swarm" / "events.jsonl"
+    if not log.exists():
+        return []
+    return [record["payload"] for line in log.read_text(encoding="utf-8").splitlines() if line.strip()
+            for record in [json.loads(line)] if record["type"] == "engine.route"]
+
+
 def _body(out: bytes) -> dict[str, Any]:
     return json.loads(out.decode("utf-8"))  # type: ignore[no-any-return]
 
@@ -317,6 +326,61 @@ def test_an_argument_the_binary_cannot_take_is_python_s_in_every_mode(tmp_path: 
         assert Demo(engine_select).select([*lone_surrogate, "--write"]) == (None, b"")
     assert fake.starts == 0
 
+# --- engine.route telemetry: fail-open, rate-limited, never a routing input -------------------------------------------------------
+
+def test_a_default_fallback_without_a_binary_emits_exactly_one_engine_route_event(tmp_path: Path) -> None:
+    engine_select._ENGINE_ROUTE_EMITTED.clear()
+    # No GSD_ENGINE_BIN (fixture) and RELEASE_BINARY patched to a nonexistent path: the rust-default route falls back.
+    assert Demo(engine_select).select(SERVED) == (None, b"")
+    assert _engine_route_payloads(tmp_path) == [{"route": "demo", "engine": "python", "fallback": True, "reason": "binary-missing"}]
+
+
+def test_an_unstartable_binary_under_the_default_engine_emits_binary_unusable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine_select._ENGINE_ROUTE_EMITTED.clear()
+    broken = tmp_path / "broken"
+    broken.write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
+    broken.chmod(0o755)
+    monkeypatch.setenv("GSD_ENGINE_BIN", str(broken))
+    assert Demo(engine_select).select(SERVED) == (None, b"")
+    assert _engine_route_payloads(tmp_path) == [{"route": "demo", "engine": "python", "fallback": True, "reason": "binary-unusable"}]
+
+
+def test_an_explicit_rust_refusal_without_a_binary_emits_no_engine_route_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine_select._ENGINE_ROUTE_EMITTED.clear()
+    monkeypatch.setenv("GSD_ENGINE", "rust")
+    code, out = Demo(engine_select).select(SERVED)
+    assert (code, _body(out)["error"]["code"]) == (2, "E-DEP")
+    assert _engine_route_payloads(tmp_path) == []
+
+
+def test_repeated_default_fallbacks_do_not_duplicate_the_engine_route_event(tmp_path: Path) -> None:
+    engine_select._ENGINE_ROUTE_EMITTED.clear()
+    demo = Demo(engine_select)
+    for _ in range(3):
+        assert demo.select(SERVED) == (None, b"")
+    assert _engine_route_payloads(tmp_path) == [{"route": "demo", "engine": "python", "fallback": True, "reason": "binary-missing"}]
+
+
+def test_a_binary_that_answers_emits_one_rust_engine_route_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine_select._ENGINE_ROUTE_EMITTED.clear()
+    fake = build_fake(tmp_path / "fake", stdout=_rendered(OK_REPLY))
+    monkeypatch.setenv("GSD_ENGINE_BIN", str(fake.path))
+    demo = Demo(engine_select)
+    assert demo.select(SERVED)[0] == 0 and demo.select(SERVED)[0] == 0 and fake.starts == 2
+    assert _engine_route_payloads(tmp_path) == [{"route": "demo", "engine": "rust", "fallback": False}]
+
+
+def test_engine_route_telemetry_is_fail_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine_select._ENGINE_ROUTE_EMITTED.clear()
+
+    def _boom(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("telemetry down")
+
+    monkeypatch.setattr(engine_select.runlog, "emit", _boom)
+    # The missing-binary fallback and the routing return are exactly as without telemetry.
+    assert Demo(engine_select).select(SERVED) == (None, b"")
+    assert _engine_route_payloads(tmp_path) == []
+
 
 # --- the environment and the child guard, by route --------------------------------------------------------------------------------
 
@@ -450,7 +514,7 @@ def check_write_case(module: ModuleType, case: Case, explicit: bool, folder: Pat
         monkeypatch.delenv("GSD_ENGINE", raising=False)
     demo = Demo(module)
     code, out = demo.select(WRITE_ARGV)
-    records = _records(folder)
+    records = [record for record in _records(folder) if record != "engine.route"]  # telemetry is asserted separately
     wrong: list[str] = []
     if fake.starts != 1:
         wrong.append(f"the binary started {fake.starts} times")
@@ -485,7 +549,7 @@ def check_read_case(module: ModuleType, case: Case, explicit: bool, folder: Path
     else:
         monkeypatch.delenv("GSD_ENGINE", raising=False)
     code, out = Demo(module).select(SERVED)
-    records = _records(folder)
+    records = [record for record in _records(folder) if record != "engine.route"]  # telemetry is asserted separately
     wrong: list[str] = []
     if fake.starts != 1:
         wrong.append(f"the binary started {fake.starts} times")

@@ -16,6 +16,14 @@ A script describes what it serves as DATA plus small hooks (`Route`, `WriteFlow`
    (see its docstring) lets Python answer only when the binary says that nothing was written, and refuses every other doubtful
    outcome with a typed E-INTERNAL. After the binary's COMMIT the script's `commit` hook replays the effects it owns.
 
+Telemetry (fail-open, never a routing input): a default (non-explicit) call that falls back to Python at binary
+resolution in `select_engine` (binary missing or not executable), or at the start-failure fallback in `run_read` /
+`_answer_write` (binary unusable), emits one `engine.route` event via `swarm.runlog.emit`; a Rust answer that stands
+in `run_read` / `_answer_write` emits the `rust` counterpart. Emission is rate-limited per process by
+`_ENGINE_ROUTE_EMITTED` (one event per route/engine/reason) and any telemetry failure is swallowed, so the return
+values above are byte-identical with or without it. Explicit `rust` refusals emit nothing.
+
+
 What is generic and what a script supplies (the inventory the code was cut along):
 
 * generic, here: engine value parsing, binary resolution, the outer timeout, `BINARY_ENV_NAMES` (what any child needs), the core
@@ -48,7 +56,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from swarm import _native_loader
+from swarm import _native_loader, runlog
 from swarm.errors import ErrorCode, SwarmError
 from swarm.script_base import AgentScript
 
@@ -103,6 +111,38 @@ class Selector:
     routes: tuple[Route, ...] = ()
     env_keys: tuple[str, ...] = ()  # variables of this process forwarded in the request's `env`
     binary_env: Callable[[str], dict[str, str]] = no_route_env
+
+_ENGINE_ROUTE_EMITTED: set[tuple[str, str, str]] = set()
+
+
+def _emit_engine_route(selector: Selector, *, engine: str, fallback: bool, reason: str | None = None) -> None:
+    """One fail-open `engine.route` telemetry event, at most once per (route, engine, reason) in this process.
+
+    `route` is the script name (`selector.script.name`) when known, else `"unknown"`; a route has no name of its own.
+    The key is recorded before emitting so a failing or hot emitter cannot flood `events.jsonl` or retry-storm.
+    """
+    try:
+        name = selector.script.name
+        route = name if isinstance(name, str) and name else "unknown"
+    except Exception:  # noqa: BLE001 - telemetry must never propagate, even for a malformed selector
+        route = "unknown"
+    try:
+        key = (route, engine, reason or "")
+        if key in _ENGINE_ROUTE_EMITTED:
+            return
+        _ENGINE_ROUTE_EMITTED.add(key)
+        payload: dict[str, object] = {"route": route, "engine": engine, "fallback": fallback}
+        if reason is not None:
+            payload["reason"] = reason
+        runlog.emit("engine.route", payload, source="engine_select")
+    except Exception:  # noqa: BLE001 - fail-open: telemetry exceptions never reach the routing decision
+        pass
+
+
+def _emit_binary_unusable(selector: Selector, *, explicit: bool) -> None:
+    """The start-failure fallback event: only a default call falls back, so an explicit call emits nothing."""
+    if not explicit:
+        _emit_engine_route(selector, engine="python", fallback=True, reason="binary-unusable")
 
 
 def no_core_dumps() -> None:
@@ -257,6 +297,7 @@ def run_read(selector: Selector, route: Route, argv: list[str], binary: str, *, 
     except subprocess.TimeoutExpired:
         return refuse(selector, ErrorCode.E_TIMEOUT, "the gsd_engine binary did not answer within the call deadline")
     except (OSError, subprocess.SubprocessError):
+        _emit_binary_unusable(selector, explicit=explicit)
         if not explicit:
             return None  # fallback: the default engine never turns an unusable binary into an error
         return refuse(selector, ErrorCode.E_DEP, "the gsd_engine binary named by GSD_ENGINE_BIN could not be started")
@@ -275,6 +316,7 @@ def run_read(selector: Selector, route: Route, argv: list[str], binary: str, *, 
     except Exception as exc:  # noqa: BLE001 - any failure to record hands the call to the Python body, which answers on its own rules
         warn(selector, f"recording the Rust answer failed ({type(exc).__name__}); the Python body answers")
         return None
+    _emit_engine_route(selector, engine="rust", fallback=False)
     sys.stdout.buffer.write(done.stdout)
     sys.stdout.flush()
     return done.returncode
@@ -370,6 +412,7 @@ def _answer_write(selector: Selector, route: Route, argv: list[str], binary: str
     except subprocess.TimeoutExpired:
         return unknown_outcome(selector, route, argv, call, "the gsd_engine binary did not answer within the call deadline")
     except (OSError, subprocess.SubprocessError):
+        _emit_binary_unusable(selector, explicit=explicit)
         if not explicit:
             return None  # fallback: nothing was started
         return refuse(selector, ErrorCode.E_DEP, "the gsd_engine binary named by GSD_ENGINE_BIN could not be started")
@@ -399,6 +442,7 @@ def _answer_write(selector: Selector, route: Route, argv: list[str], binary: str
         selector.script.record_external_reply(argv, reply, code)
     except Exception as exc:  # noqa: BLE001 - a write is never handed to Python once the binary has answered
         warn(selector, f"the run-log record of the binary's answer failed ({type(exc).__name__}); the answer stands and was not repeated")
+    _emit_engine_route(selector, engine="rust", fallback=False)
     sys.stdout.buffer.write(stdout)
     sys.stdout.flush()
     return code
@@ -425,7 +469,14 @@ def select_engine(selector: Selector, argv: list[str], *, release_binary: Path |
     if not binary and release.is_file() and os.access(release, os.X_OK):
         binary = str(release)
     if not explicit:
-        if route is None or route.parse(argv) is None or not binary or not Path(binary).is_file() or not os.access(binary, os.X_OK):
+        # Telemetry emission point for a missing/unusable binary: this resolution check is the one place every
+        # default route passes before run_read/run_write, so the fallback is reported here, once per key above.
+        served = route is not None and route.parse(argv) is not None
+        binary_file = bool(binary) and Path(binary).is_file()
+        if not served or not binary_file or not os.access(binary, os.X_OK):
+            if served:
+                _emit_engine_route(selector, engine="python", fallback=True,
+                                   reason="binary-missing" if not binary_file else "binary-unusable")
             return None
     if os.environ.get("GSD_RUST_BACKEND", "") not in ("", "host", "sandbox"):
         return refuse(selector, ErrorCode.E_INPUT, "GSD_RUST_BACKEND must be 'host' or 'sandbox' when set")

@@ -19,6 +19,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.clock import SYSTEM_CLOCK, format_elapsed  # noqa: E402
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
+from swarm.paths import swarm_dir  # noqa: E402
+from swarm.runlog import digest_events  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 from swarm import telemetry  # noqa: E402
 
@@ -80,6 +82,7 @@ def _table(doc: dict) -> str:
 def add_args(p):
     p.add_argument("--repo", dest="root", default=argparse.SUPPRESS, help="alias of --root")
     p.add_argument("--watch", type=float, metavar="SECONDS", help="redraw every SECONDS until interrupted")
+    p.add_argument("--digest", action="store_true", help="print digest_events() for the resolved swarm dir's events.jsonl (with --json)")
     p.add_argument("--ticks", type=int, metavar="N", help="with --watch, stop after N frames")
 
 
@@ -88,6 +91,11 @@ def run(args, ctx) -> dict:
         raise SwarmError(ErrorCode.E_INPUT, f"--watch must be a number of seconds > 0, got {args.watch!r}")
     if args.ticks is not None and args.ticks < 1:
         raise SwarmError(ErrorCode.E_INPUT, f"--ticks must be >= 1, got {args.ticks!r}")
+    if getattr(args, "digest", False):
+        directory = swarm_dir(ctx.root, create=False)
+        digest = digest_events(directory / "events.jsonl")
+        return {"status": "ok", "source": "events.jsonl", "swarm_dir": str(directory), "digest": digest,
+                **digest, "summary": f"events digest: {digest['records']} record(s), {len(digest['days'])} day(s)"}
     if ctx.dry_run:
         doc, source = _sample(), "dry-run"
     else:

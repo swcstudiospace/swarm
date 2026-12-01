@@ -6,9 +6,12 @@ end-of-run summary reports (via log_summary).
 Every agent script + swarm_run + hooks + subagent_lifecycle use it for causal audit by correlation_id.
 Logging paths spec lives in swarm.paths.logging_paths().
 """
+import gzip
 import json
 import logging
+import os
 import re
+import shutil
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -60,6 +63,102 @@ def _redact_payload(payload: Mapping[str, object]) -> object:
                 clean[key] = value
     return clean
 
+DEFAULT_EVENTS_MAX_BYTES = 67108864
+_RUN_DIGEST_TYPES = ("swarm.run.completed", "swarm.run.escalated", "swarm.run.stalled", "swarm.run.started")
+
+
+def _events_max_bytes() -> int:
+    raw = os.environ.get("SWARM_EVENTS_MAX_BYTES")
+    if raw is None:
+        return DEFAULT_EVENTS_MAX_BYTES
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_EVENTS_MAX_BYTES
+    return value if value > 0 else DEFAULT_EVENTS_MAX_BYTES
+
+
+def _rotate_events_file(log_file: Path) -> None:
+    """Gzip `log_file` to events-<UTC YYYYMMDD-HHMMSS>-<seq>.jsonl.gz beside it, then remove the original.
+
+    Nothing is deleted until the compressed copy is complete and in place; `seq` starts at 1 and increments
+    while the name already exists (two rotations in one second). Raises on failure: the caller falls back
+    to a plain append with the original still intact.
+    """
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    seq = 1
+    while True:
+        dest = log_file.with_name(f"events-{stamp}-{seq}.jsonl.gz")
+        if not dest.exists():
+            break
+        seq += 1
+    tmp = log_file.with_name(f".{dest.name}.tmp-{os.getpid()}")
+    try:
+        with log_file.open("rb") as src, gzip.open(tmp, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    log_file.unlink()
+
+
+def _maybe_rotate(log_file: Path) -> None:
+    """Fail-open rotation: any error leaves the plain append to proceed against the existing file."""
+    try:
+        if log_file.stat().st_size > _events_max_bytes():
+            _rotate_events_file(log_file)
+    except Exception:  # noqa: BLE001 - rotation must never lose or block the record being emitted
+        pass
+
+
+def digest_events(path: str | Path) -> dict[str, Any]:
+    """Tolerant JSONL digest of an events file (a directory means its events.jsonl); a missing file is empty.
+
+    Returns {"records", "by_type", "engine", "days"}: `by_type` counts swarm.run.started/completed/
+    escalated/stalled when present, `engine` counts `payload.engine` (falling back to `engine.*` record
+    types, counted under the suffix), and `days` counts records per UTC date from their `ts`. Torn or
+    non-object lines are skipped, as in `read_events`.
+    """
+    log_file = Path(path)
+    if log_file.is_dir():
+        log_file = log_file / "events.jsonl"
+    by_type: dict[str, int] = {}
+    engine: dict[str, int] = {}
+    days: dict[str, int] = {}
+    records = 0
+    if log_file.exists():
+        for line in log_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:  # torn trailing line: skip, never fail the digest
+                continue
+            if not isinstance(rec, dict):
+                continue
+            records += 1
+            rtype = rec.get("type")
+            if rtype in _RUN_DIGEST_TYPES:
+                by_type[rtype] = by_type.get(rtype, 0) + 1
+            payload = rec.get("payload")
+            engine_name: object = payload.get("engine") if isinstance(payload, dict) else None
+            if not (isinstance(engine_name, str) and engine_name):
+                engine_name = rtype[len("engine."):] if isinstance(rtype, str) and rtype.startswith("engine.") else None
+            if isinstance(engine_name, str) and engine_name:
+                engine[engine_name] = engine.get(engine_name, 0) + 1
+            ts = rec.get("ts")
+            if isinstance(ts, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", ts[:10]):
+                day = ts[:10]
+                days[day] = days.get(day, 0) + 1
+    return {"records": records,
+            "by_type": {k: by_type[k] for k in sorted(by_type)},
+            "engine": {k: engine[k] for k in sorted(engine)},
+            "days": {k: days[k] for k in sorted(days)}}
+
 
 def emit(event_type: str, payload: Mapping[str, object], *, source: str, correlation_id: str | None = None,
          task_id: str | None = None, root: str | Path | None = None, tee: bool = True) -> dict[str, Any]:
@@ -76,6 +175,7 @@ def emit(event_type: str, payload: Mapping[str, object], *, source: str, correla
         "payload": _redact_payload(payload),
         "msg_id": uuid.uuid4().hex,
     }
+    _maybe_rotate(log_file)
     append_text(log_file, json.dumps(record, ensure_ascii=False) + "\n")
     if not tee:
         return record
