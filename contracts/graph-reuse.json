@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm:reuse:GraphReuse:1.0.0",
+  "title": "GraphReuse",
+  "version": "1.0.0",
+  "description": "Node/edge reuse inventory for the task-graph, orchestration-trace and parity-verification web screens. The three screens render (read-only) the node/edge vocabulary owned by the single-writer core (swarm/graph_planner.py); they never re-implement waves, ready order or cycle detection. Ownership is file-disjoint: this inventory plus the two graph-engineering component tests are owned by GraphEngSlice; web/src/*.mjs renderers by WebQualitySlice; swarm/graph_planner.py, swarm/fsm.py, omp/* and tests/test_graph_reuse.py by the backend/FSM slice. docs/* is out of scope for this slice.",
+  "single_writer_core": {
+    "module": "swarm/graph_planner.py",
+    "exports": ["TaskNode", "plan_graph", "topological_waves", "CycleError"],
+    "rule": "Only the core owns topological waves, ready order and cycle detection (docs/omp-reuse.md section 2; pinned by tests/test_graph_reuse.py). Screens receive server-supplied node/edge payloads and fail closed on unknown screen/state; no wave, ordering or cycle logic lives in web/."
+  },
+  "ownership": {
+    "contracts/graph-reuse.json": "GraphEngSlice (this inventory; docs+tests slice)",
+    "web/graph-engineering.test.mjs": "GraphEngSlice (contract reference only; no renderer edits)",
+    "web/graph-engineering-t74c2.test.mjs": "GraphEngSlice (contract reference only; no renderer edits)",
+    "web/src/screens.mjs": "WebQualitySlice (renderers; do not edit from this slice)",
+    "web/src/api.mjs": "WebQualitySlice (contract client; do not edit from this slice)",
+    "web/src/stories.mjs": "WebQualitySlice (catalog; do not edit from this slice)",
+    "swarm/graph_planner.py": "backend/FSM slice (single-writer core; do not edit from this slice)",
+    "swarm/fsm.py": "backend/FSM slice (guard helper; do not edit from this slice)",
+    "swarm/fake_tracker.py": "backend/FSM slice (idempotency oracle; do not edit from this slice)",
+    "omp/*": "backend/FSM slice (plugin; do not edit from this slice)",
+    "docs/*": "docs owner (out of scope for this slice)"
+  },
+  "screens": [
+    {
+      "screen_id": "SCR-task-graph",
+      "page": "web/screens/task-graph.html",
+      "renderer": "renderTaskGraph",
+      "props": ["state", "graph", "nodes"],
+      "node_fields": ["graph.nodes", "graph.start_node", "nodes[].node", "nodes[].owner", "nodes[].ready_position", "nodes[].status"],
+      "edge_fields": ["graph.predecessor_links", "nodes[].predecessors"],
+      "data_contract": "contracts/sc-enterprise.json",
+      "reuse_rule": "Render-only reuse of the core node/edge vocabulary (GraphStatus/GraphNodeRow). Ready order arrives server-side from topological_waves; the renderer never recomputes waves or detects cycles."
+    },
+    {
+      "screen_id": "SCR-orchestration-trace",
+      "page": "web/screens/orchestration-trace.html",
+      "renderer": "renderOrchestrationTrace",
+      "props": ["state", "receipt", "records"],
+      "node_fields": ["receipt.correlation_id", "receipt.task_id", "records[].record", "records[].kind", "records[].status"],
+      "edge_fields": ["receipt.record_count", "records[] shared correlation_id (task -> plan -> result chain)"],
+      "data_contract": "contracts/sc-graph-engine.json",
+      "reuse_rule": "Render-only reuse: the trace chain (task/plan/result records for one correlation) mirrors core node linkage by correlation_id. Correlation and task ids pass through unchanged; no completion is implied before the result record exists."
+    },
+    {
+      "screen_id": "SCR-parity-verification",
+      "page": "web/screens/parity-verification.html",
+      "renderer": "renderParityVerification",
+      "props": ["state", "coverage", "rows"],
+      "node_fields": ["coverage.entries", "coverage.divergence_cases", "rows[].capability", "rows[].python", "rows[].rust", "rows[].match"],
+      "edge_fields": ["coverage.retry_samples", "coverage.retry_median_divergence_ms", "coverage.secret_leaks (count only; values never rendered)"],
+      "data_contract": "contracts/sc-graph-engine.json",
+      "reuse_rule": "Render-only reuse of parity node outcomes (native vs python per capability). Divergence budget 0 and retry-timing medians are displayed, never recomputed; secret span values are never rendered (counts only, NFR-S3)."
+    }
+  ],
+  "oracles": [
+    "swarm/graph_planner.py: TaskNode, plan_graph, topological_waves, CycleError (single-writer core)",
+    "swarm/fsm.py: table-driven guard helper (backend/FSM slice)",
+    "tests/test_graph_reuse.py: contract pins for cycle detection, wave ordering, idempotent replay, bounded fan-out",
+    "docs/omp-reuse.md section 2: graph reuse guidance (read-only reference, not duplicated here)",
+    "contracts/sc-graph-engine.json: node/edge entity fields for the graph-engineering specialization (AC-39..AC-48)",
+    "contracts/sc-enterprise.json: graph status fields for the enterprise surface (AC-77..AC-78)",
+    "web/src/screens.mjs: renderTaskGraph, renderOrchestrationTrace, renderParityVerification (WebQualitySlice; render-only)"
+  ],
+  "constraints": [
+    "web/ never re-implements waves, ready order or cycle detection; ready order arrives server-side",
+    "unknown screen and unknown state throw (fail closed)",
+    "secret span values are never rendered; counts only",
+    "no new web dependencies; tokens.css owns colour/spacing literals",
+    "this slice edits only contracts/graph-reuse.json and the two graph-engineering component tests"
+  ]
+}
