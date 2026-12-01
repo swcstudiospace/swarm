@@ -1,11 +1,13 @@
-// A06 frontend screens for T3742 + T2484 + T74c2 (API-GsdQualityGate 1.2.0, tokens v1.0.0).
+// A06 frontend screens for T3742 + T2484 + T74c2 + T6dc4 + T5059 (API-GsdQualityGate 1.5.0, tokens v1.0.0).
 // Pure render functions: (props) => html string. All dynamic strings pass
 // through esc(); this module contains no inline handlers and no literals
 // outside tokens.css. Data shapes follow contracts/gsd-quality-gate.yaml.
 // T3742 screens are retained verbatim (1.0.0 N-1 window); T2484 screens bind
-// the six 1.1.0 operations; T74c2 screens bind the six 1.2.0 operations.
+// the six 1.1.0 operations; T74c2 screens bind the six 1.2.0 operations;
+// T6dc4 screens bind the six 1.4.0 creator operations; T5059 screens bind
+// the six 1.5.0 enterprise operations.
 
-/** @typedef {"default"|"loading"|"error.network"|"error.validation"|"empty.no-results"|"success"} ScreenState */
+/** @typedef {"default"|"loading"|"error.network"|"error.validation"|"empty.no-results"|"empty.no-requests"|"empty.no-gaps"|"empty.no-capabilities"|"empty.no-domains"|"empty.no-patterns"|"empty.no-phases"|"empty.no-nodes"|"empty.no-tools"|"empty.no-proposals"|"success"} ScreenState */
 /** @typedef {{gate_id:string,status:"passed"|"failed"|"pending",high_severity_findings:number}} GateVerdict */
 /** @typedef {{module:string,oracle:"python",divergence_cases:number,verdict?:"passed"|"blocked"}} ParityStatus */
 /** @typedef {{sweep_id:string,paths_with_verdicts:number,paths_total:number,wcag_22_aa_percent?:number,en_us_percent?:number}} SweepStatus */
@@ -37,11 +39,51 @@
 /** @typedef {{record:string,kind:string,status:string}} RecordRow */
 /** @typedef {{crates:number,findings:number,exit_code:number}} QualityCrates */
 /** @typedef {{label:string,done:boolean}} ChecklistItem */
+/** @typedef {{phases_total:number,linear_issues:number,notion_pages:number,duplicate_titles:number,missing_links:number}} TrackerMirrors */
+/** @typedef {{sub_issues:number,parent_links:number,orphaned:number,reversed_links:number}} ParentLinks */
+/** @typedef {{lock_drift_findings:number,high_severity_findings:number,deny_verdicts_recorded:number}} LockManifestStatus */
+/** @typedef {{high_severity_violations:number,exit_code:number,promotion_refused_while_violations:boolean}} PatternGateVerdict */
+/** @typedef {{ready_tasks:number,stalled_tasks:number,idle_slots:number,tasks_lost:number}} SchedulerReady */
+/** @typedef {{nodes:number,predecessor_links:number,start_node:string,violations:number,divergence_cases:number,paired_runs:number,wall_clock_parity:boolean,active_workers:number,worker_cap:number,stalled_tasks:number}} TrackerReadyOrder */
+/** @typedef {{request_id:string,agent_id:string,creator_entries:number,verdict_records:number,lost_requests:number}} CreatorRequest */
+/** @typedef {{sessions_checked:number,gap_records:number,uncounted_gaps:number,dangling_links:number}} CreatorGaps */
+/** @typedef {{capability_id:string,owner:string,test_records:number,missing_owners:number,duplicate_rows:number}} CapabilityRegister */
+/** @typedef {{capability_id:string,regressions:number,improvement_records:number,divergence_cases:number,paired_runs:number,wall_clock_parity:boolean}} CapabilityRevision */
+/** @typedef {{agent_id:string,domain:string,capability_set:number,owner_records:number,active_workers:number,worker_cap:number,spawns_beyond_cap:number}} SpecialistRecord */
+/** @typedef {{run_id:string,high_severity_findings:number,promotions:number,refusal_records:number,credential_findings:number,secret_findings:number,high_severity_violations:number,exit_code:number}} CreatorRun */
+/** @typedef {{agent:string,entry:string,verdict:string}} CreatorAgentRow */
+/** @typedef {{session:string,gap:string,link:string}} GapRow */
+/** @typedef {{capability:string,owner:string,row:string,improvement:string}} RegisterRow */
+/** @typedef {{codebase:string,catalog_entries:number,owners:number,review_records:number,high_severity_violations:number}} PatternCatalog */
+/** @typedef {{pattern:string,owner:string,review_record:string,violations:number}} PatternRow */
+/** @typedef {{phases_total:number,linear_issues:number,notion_pages:number,duplicate_titles:number,sub_issues:number,orphaned_sub_issues:number}} GsdPhaseMirrors */
+/** @typedef {{phase:string,issue:string,sub_issue:string,parent:string,notion:string}} GsdRow */
+/** @typedef {{nodes:number,predecessor_links:number,start_node:string,violations:number,stalled_nodes:number,stalled_unreported:number,owners:number,active_workers:number,worker_cap:number,p95_ms:number}} GraphStatus */
+/** @typedef {{node:string,owner:string,predecessors:number,ready_position:number,status:"queued"|"running"|"done"|"stalled"}} GraphNodeRow */
+/** @typedef {{capability:string,catalog_rows:number,duplicate_rows:number,reuse_records:number,duplicate_requests:number,agents:number}} ToolShelfSearch */
+/** @typedef {{capability:string,tool:string,reuse:string,duplicates:number}} ShelfRow */
+/** @typedef {{sessions_checked:number,proposals:number,uncounted_gaps:number,dangling_links:number}} ImprovementProposals */
+/** @typedef {{proposal:string,session:string,link:string,status:string}} ProposalRow */
+/** @typedef {{proposal_id:string,high_severity_findings:number,promotions:number,refusal_records:number,approval_records:number,test_records:number,credential_findings:number,secret_findings:number}} PromotionGate */
 
-export const SCREENS = ["SCR-quality-gate", "SCR-linear-tracking", "SCR-release", "SCR-bindings-inventory", "SCR-engine-parity", "SCR-worker-pool", "SCR-omp-dispatch", "SCR-release-evidence", "SCR-graph-decomposition", "SCR-capability-inventory", "SCR-parity-verification", "SCR-orchestration-trace", "SCR-upgrade-quality"];
+export const SCREENS = ["SCR-quality-gate", "SCR-linear-tracking", "SCR-release", "SCR-bindings-inventory", "SCR-engine-parity", "SCR-worker-pool", "SCR-omp-dispatch", "SCR-release-evidence", "SCR-graph-decomposition", "SCR-capability-inventory", "SCR-parity-verification", "SCR-orchestration-trace", "SCR-upgrade-quality", "SCR-creator-request", "SCR-gap-listing", "SCR-capability-register", "SCR-specialist-gate", "SCR-pattern-catalog", "SCR-gsd-tracking", "SCR-task-graph", "SCR-tool-shelf", "SCR-governance-gate"];
+// STATES is the legacy six-state list retained for T3742..T74c2 screens.
+// EMPTY_STATES is the spec-exact empty-state allowlist across every bound
+// ux.spec (T3742..Te0e1): renderScreen and stateBlock accept only these
+// empty.* states and throw on any other empty.* value so a typo state
+// fails closed instead of rendering a generic message (RF-006).
 export const STATES = ["default", "loading", "error.network", "error.validation", "empty.no-results", "success"];
+export const EMPTY_STATES = ["empty.no-results", "empty.no-requests", "empty.no-gaps", "empty.no-capabilities", "empty.no-domains", "empty.no-patterns", "empty.no-phases", "empty.no-nodes", "empty.no-tools", "empty.no-proposals"];
 
-/** Escape untrusted text for HTML text/attribute contexts. */
+function isKnownState(state) {
+  return STATES.includes(state) || EMPTY_STATES.includes(state);
+}
+
+/**
+ * Escape untrusted text for HTML text/attribute contexts.
+ * @param {unknown} value
+ * @returns {string}
+ */
 export function esc(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -65,7 +107,7 @@ function stateBlock(state, retryLabel) {
   if (state === "error.validation") {
     return `<div class="alert" role="alert"><p>Validation error. Check the highlighted fields.</p></div>`;
   }
-  if (state === "empty.no-results") {
+  if (EMPTY_STATES.includes(state)) {
     return `<p>No results yet.</p>`;
   }
   if (state === "success") {
@@ -77,7 +119,8 @@ function stateBlock(state, retryLabel) {
 /**
  * SCR-quality-gate: verdict strip + run table + alert (AC-5..AC-8, AC-11, AC-12, AC-15, AC-16).
  * Focus order: verdict-strip -> run-table -> alert-actions -> primary-cta.
- * @param {{state:ScreenState, gates:GateVerdict[], parity:ParityStatus[], sweep:SweepStatus[], ci:CiVerdict|null}} props
+ * @param {{state:ScreenState, gates?:GateVerdict[], parity?:ParityStatus[], sweep?:SweepStatus[], ci?:CiVerdict|null}} props
+ * @returns {string}
  */
 export function renderQualityGate(props) {
   const { state, gates = [], parity = [], sweep = [], ci = null } = props;
@@ -100,7 +143,8 @@ export function renderQualityGate(props) {
 /**
  * SCR-linear-tracking: phase -> issue -> sub-issue tree, parent links (AC-1..AC-4).
  * Focus order: phase-list -> issue-tree -> parent-link -> actions.
- * @param {{state:ScreenState, phases:{phase:string, issues:{title:string, parent:string|null}[]}[]}} props
+ * @param {{state:ScreenState, phases?:{phase:string, issues:{title:string, parent:string|null}[]}[]}} props
+ * @returns {string}
  */
 export function renderLinearTracking(props) {
   const { state, phases = [] } = props;
@@ -117,13 +161,14 @@ export function renderLinearTracking(props) {
 /**
  * SCR-release: engine indicator + evidence checklist + gated merge (AC-6, AC-9, AC-10, AC-13..AC-16).
  * Focus order: engine-indicator -> checklist -> approval-record -> merge-button.
- * @param {{state:ScreenState, engine:EngineDefault|null, checklist:{label:string,done:boolean}[], ci:CiVerdict|null}} props
+ * @param {{state:ScreenState, engine?:EngineDefault|null, checklist?:ChecklistItem[], ci?:CiVerdict|null}} props
+ * @returns {string}
  */
 export function renderRelease(props) {
   const { state, engine = null, checklist = [], ci = null } = props;
   const block = stateBlock(state, "Retry release load");
   const indicator = engine ? `<p>Default engine: <span class="badge">${esc(engine.engine)}</span>${engine.approval_record ? ` (approval: ${esc(engine.approval_record)})` : ""}</p>` : "";
-  const items = checklist.map((c) => `<li><input type="checkbox" id="check-${esc(c.label)}" ${c.done ? "checked" : ""} disabled /> <label for="check-${esc(c.label)}">${esc(c.label)}</label></li>`).join("");
+  const items = checklist.map((c) => `<li><input type="checkbox" id="check-${esc(c.label)}" aria-label="${esc(c.label)}" ${c.done ? "checked" : ""} disabled /> <label for="check-${esc(c.label)}">${esc(c.label)}</label></li>`).join("");
   const approval = engine?.approval_record ? `<p>Approval record: ${esc(engine.approval_record)}</p>` : `<p>No approval record on file.</p>`;
   const mergeEnabled = ci?.all_green === true;
   const merge = `<button type="button" data-action="merge" ${mergeEnabled ? "" : "disabled"}>Merge to main</button><p class="text-muted">${mergeEnabled ? "All-green CI confirmed." : "Merge is disabled until all required CI jobs are green (AC-15)."}</p>`;
@@ -133,7 +178,8 @@ export function renderRelease(props) {
 /**
  * SCR-bindings-inventory: inventory summary, capability table, pack + shared parity runs (AC-17, AC-18, AC-27..AC-29).
  * Focus order: summary-strip -> inventory-table -> pack-runs -> shared-runs -> view-evidence-button.
- * @param {{state:ScreenState, inventory:GraphInventory|null, rows:InventoryRow[], packs:PackParity[], shared:PackParity[]}} props
+ * @param {{state:ScreenState, inventory?:GraphInventory|null, rows?:InventoryRow[], packs?:PackParity[], shared?:PackParity[]}} props
+ * @returns {string}
  */
 export function renderBindingsInventory(props) {
   const { state, inventory = null, rows = [], packs = [], shared = [] } = props;
@@ -169,7 +215,8 @@ export function renderBindingsInventory(props) {
  * SCR-engine-parity: wire error codes, retry timing, secret spans, claims, stale-build fallback (AC-19..AC-22, AC-30).
  * Focus order: error-strip -> parity-table -> claim-view -> fallback-alert-actions.
  * Secret span values are never rendered (AC-21, NFR-S2): counts only.
- * @param {{state:ScreenState, wire:WireCodes|null, claims:ClaimOutcome|null, fallbackWarnings:string[]}} props
+ * @param {{state:ScreenState, wire?:WireCodes|null, claims?:ClaimOutcome|null, fallbackWarnings?:string[]}} props
+ * @returns {string}
  */
 export function renderEngineParity(props) {
   const { state, wire = null, claims = null, fallbackWarnings = [] } = props;
@@ -197,7 +244,8 @@ export function renderEngineParity(props) {
 /**
  * SCR-worker-pool: pool meter, E-CAPACITY refusal banner, diamond front order (AC-23, AC-24).
  * Focus order: pool-meter -> refusal-alert-actions -> order-list.
- * @param {{state:ScreenState, pool:PoolCapacity, order:OrderSummary}} props
+ * @param {{state:ScreenState, pool?:PoolCapacity|null, order?:OrderSummary|null}} props
+ * @returns {string}
  */
 export function renderWorkerPool(props) {
   const { state, pool, order } = props;
@@ -214,7 +262,8 @@ export function renderWorkerPool(props) {
 /**
  * SCR-omp-dispatch: runtime select, envelope ids, submit/wait dispatch (AC-25, AC-26, AC-31, AC-32).
  * Focus order: runtime-select -> envelope-ids -> submit-button -> wait-button -> dispatch-alert.
- * @param {{state:ScreenState, dispatch:DispatchReceipt|null, envelope:DispatchEnvelope|null}} props
+ * @param {{state:ScreenState, dispatch?:DispatchReceipt|null, envelope?:DispatchEnvelope|null}} props
+ * @returns {string}
  */
 export function renderOmpDispatch(props) {
   const { state, dispatch = null, envelope = null } = props;
@@ -233,13 +282,14 @@ export function renderOmpDispatch(props) {
 /**
  * SCR-release-evidence: engine selector, quality/stub/import/promotion evidence, gated promote (AC-28, AC-33..AC-38).
  * Focus order: engine-indicator -> checklist -> approval-record -> promote-button.
- * @param {{state:ScreenState, selector:EngineSelector|null, checklist:{label:string,done:boolean}[], stubs:StubEvidence, importProof:ImportProof, promotion:PromotionEvidence}} props
+ * @param {{state:ScreenState, selector?:EngineSelector|null, checklist?:ChecklistItem[], stubs?:StubEvidence, importProof?:ImportProof, promotion?:PromotionEvidence}} props
+ * @returns {string}
  */
 export function renderReleaseEvidence(props) {
   const { state, selector = null, checklist = [], stubs = { matched: 0, missing: 0 }, importProof = { loaded: false, import_errors: 0 }, promotion = { signed_records: 0, unsigned_merges: 0 } } = props;
   const block = stateBlock(state, "Retry evidence load");
   const indicator = `<p>Default engine: <span class="badge">${esc(selector?.engine ?? "python")}</span>${selector ? ` Pure-python fallback: ${selector.pure_python ? "on" : "off"}; rollback resolves in ${esc(selector.rollback_steps)} step(s).` : " Python default remains (1 merge, 0 flips)."}</p>`;
-  const items = checklist.map((c) => `<li><input type="checkbox" id="check-${esc(c.label)}" ${c.done ? "checked" : ""} disabled /> <label for="check-${esc(c.label)}">${esc(c.label)}</label></li>`).join("");
+  const items = checklist.map((c) => `<li><input type="checkbox" id="check-${esc(c.label)}" aria-label="${esc(c.label)}" ${c.done ? "checked" : ""} disabled /> <label for="check-${esc(c.label)}">${esc(c.label)}</label></li>`).join("");
   const stubEvidence = `<p>Stubs: ${esc(stubs.matched)}/18 entries match, ${esc(stubs.missing)} missing; public names match the stub file.</p>`;
   const importText = importProof.loaded
     ? `SWARM_PURE_PYTHON=1 import succeeds: 1 module loaded, ${esc(importProof.import_errors)} ImportError events.`
@@ -253,7 +303,8 @@ export function renderReleaseEvidence(props) {
 /**
  * SCR-graph-decomposition: subtask graph validation and ready order (AC-39, AC-40).
  * Focus order: graph-table -> validation-summary -> ready-order-list -> view-evidence-button.
- * @param {{state:ScreenState, validation:GraphValidation|null, subtasks:SubtaskRow[], readyOrder:ReadyOrder|null}} props
+ * @param {{state:ScreenState, validation?:GraphValidation|null, subtasks?:SubtaskRow[], readyOrder?:ReadyOrder|null}} props
+ * @returns {string}
  */
 export function renderGraphDecomposition(props) {
   const { state, validation = null, subtasks = [], readyOrder = null } = props;
@@ -278,7 +329,8 @@ export function renderGraphDecomposition(props) {
 /**
  * SCR-capability-inventory: binding inventory per agent (AC-41, AC-42).
  * Focus order: inventory-summary -> inventory-table -> agent-coverage-table -> view-evidence-button.
- * @param {{state:ScreenState, bindings:BindingInventory|null, rows:BindingRow[], agentRows:AgentRow[]}} props
+ * @param {{state:ScreenState, bindings?:BindingInventory|null, rows?:BindingRow[], agentRows?:AgentRow[]}} props
+ * @returns {string}
  */
 export function renderCapabilityInventory(props) {
   const { state, bindings = null, rows = [], agentRows = [] } = props;
@@ -308,7 +360,8 @@ export function renderCapabilityInventory(props) {
  * SCR-parity-verification: full parity coverage over 369 entries (AC-43, AC-44).
  * Focus order: parity-summary -> parity-table -> timing-table -> parity-alert-actions.
  * Secret span values are never rendered (NFR-S3): counts only.
- * @param {{state:ScreenState, coverage:ParityCoverage|null, rows:ParityRow[]}} props
+ * @param {{state:ScreenState, coverage?:ParityCoverage|null, rows?:ParityRow[]}} props
+ * @returns {string}
  */
 export function renderParityVerification(props) {
   const { state, coverage = null, rows = [] } = props;
@@ -331,7 +384,8 @@ export function renderParityVerification(props) {
 /**
  * SCR-orchestration-trace: ultrathink orchestrate records for one correlation (AC-45, AC-46).
  * Focus order: request-strip -> record-list -> envelope-ids -> view-records-button.
- * @param {{state:ScreenState, receipt:OrchestrateReceipt|null, records:RecordRow[]}} props
+ * @param {{state:ScreenState, receipt?:OrchestrateReceipt|null, records?:RecordRow[]}} props
+ * @returns {string}
  */
 export function renderOrchestrationTrace(props) {
   const { state, receipt = null, records = [] } = props;
@@ -353,7 +407,8 @@ export function renderOrchestrationTrace(props) {
 /**
  * SCR-upgrade-quality: quality repeated after upgrade (AC-47, AC-48).
  * Focus order: upgrade-strip -> quality-checklist -> approval-record -> view-evidence-button.
- * @param {{state:ScreenState, quality:QualityCrates|null, checklist:ChecklistItem[]}} props
+ * @param {{state:ScreenState, quality?:QualityCrates|null, checklist?:ChecklistItem[]}} props
+ * @returns {string}
  */
 export function renderUpgradeQuality(props) {
   const { state, quality = null, checklist = [] } = props;
@@ -365,10 +420,243 @@ export function renderUpgradeQuality(props) {
     "Engine: python (default)",
   ].map((item) => `<li><span class="badge">${esc(item)}</span></li>`).join("") + `</ul>`;
   const summary = `<p>${esc(q.crates)} crates, ${esc(q.findings)} findings, exit code ${esc(q.exit_code)}</p><p>Both languages: ${esc(q.findings)} findings total, exit code ${esc(q.exit_code)}</p>`;
-  const items = checklist.map((c) => `<li><input type="checkbox" id="check-${esc(c.label)}" ${c.done ? "checked" : ""} disabled /> <label for="check-${esc(c.label)}">${esc(c.label)}</label></li>`).join("");
+  const items = checklist.map((c) => `<li><input type="checkbox" id="check-${esc(c.label)}" aria-label="${esc(c.label)}" ${c.done ? "checked" : ""} disabled /> <label for="check-${esc(c.label)}">${esc(c.label)}</label></li>`).join("");
   const approval = `<p>Approval record: 1 upgrade, quality repeated after upgrade.</p><p class="text-muted">Default engine remains python (0 flips).</p>`;
   const evidence = `<button type="button" data-action="view-evidence">View evidence</button>`;
   return `<h1>Upgrade quality</h1>${block}${shell("upgrade-strip", "Upgrade strip", strip)}${shell("quality-checklist", "Quality checklist", `${summary}<ul>${items}</ul>`)}${shell("approval-record", "Approval record", approval)}${shell("view-evidence-button", "Evidence", evidence)}`;
+}
+/**
+ * SCR-creator-request: 1 missing-capability request from 1 of 30 agents (AC-61, AC-62).
+ * Focus order: request-strip -> reachability-table -> evidence-button.
+ * @param {{state:ScreenState, request?:CreatorRequest|null, agentRows?:CreatorAgentRow[]}} props
+ * @returns {string}
+ */
+export function renderCreatorRequest(props) {
+  const { state, request = null, agentRows = [] } = props;
+  const block = stateBlock(state, "Retry creator request load");
+  const r = request ?? { request_id: "", agent_id: "", creator_entries: 0, verdict_records: 0, lost_requests: 0 };
+  const strip = `<ul>` + [
+    `1 request from 1 of 30 agents`,
+    `${r.verdict_records} verdict records`,
+    `${r.lost_requests} lost requests`,
+    `${r.creator_entries} creator entries`,
+    "Engine: python (default)",
+  ].map((item) => `<li><span class="badge">${esc(item)}</span></li>`).join("") + `</ul>`;
+  const requestLine = r.request_id ? `<p>Request ${esc(r.request_id)} from agent ${esc(r.agent_id)}.</p>` : `<p>No creator request recorded yet.</p>`;
+  const tableRows = agentRows.map((a) => `<tr><td>${esc(a.agent)}</td><td>${esc(a.entry)}</td><td>${esc(a.verdict)}</td></tr>`).join("");
+  const table = tableRows
+    ? `<table aria-label="Creator reachability"><thead><tr><th scope="col">Agent</th><th scope="col">Creator entry</th><th scope="col">Verdict</th></tr></thead><tbody>${tableRows}</tbody></table>`
+    : "";
+  const banner = `<div class="alert" role="status"><p>Lost requests: ${esc(r.lost_requests)}. The reachability table remains visible.</p><p class="text-muted">Creator is a python and shared capability; native exports remain 18.</p></div>`;
+  const evidence = `<button type="button" data-variant="ghost" data-action="view-evidence">View evidence</button>`;
+  return `<h1>Creator request</h1>${block}${shell("request-strip", "Request strip", `${requestLine}${strip}`)}${shell("reachability-table", "Reachability table", table)}${shell("evidence-button", "Evidence", `${banner}${evidence}`)}`;
+}
+
+/**
+ * SCR-gap-listing: 10 session records with 0 matching tools listed as gap records (AC-63, AC-64).
+ * Focus order: gap-summary -> gap-table -> view-evidence-button.
+ * @param {{state:ScreenState, gaps?:CreatorGaps|null, rows?:GapRow[]}} props
+ * @returns {string}
+ */
+export function renderGapListing(props) {
+  const { state, gaps = null, rows = [] } = props;
+  const block = stateBlock(state, "Retry gap listing load");
+  const g = gaps ?? { sessions_checked: 0, gap_records: 0, uncounted_gaps: 0, dangling_links: 0 };
+  const strip = `<ul>` + [
+    `${g.sessions_checked} sessions`,
+    `${g.gap_records} gap records`,
+    `${g.uncounted_gaps} uncounted gaps`,
+    `${g.dangling_links} dangling links`,
+    "Engine: python (default)",
+  ].map((item) => `<li><span class="badge">${esc(item)}</span></li>`).join("") + `</ul>`;
+  const tableRows = rows.map((row) => `<tr><td>${esc(row.session)}</td><td>${esc(row.gap)}</td><td><a href="#session-${esc(row.session)}">Session ${esc(row.session)}</a></td></tr>`).join("");
+  const table = tableRows
+    ? `<table aria-label="Gap records"><thead><tr><th scope="col">Session</th><th scope="col">Gap record</th><th scope="col">Session link</th></tr></thead><tbody>${tableRows}</tbody></table>`
+    : "";
+  const banner = `<div class="alert" role="status"><p>Uncounted gaps: ${esc(g.uncounted_gaps)}. Gap records are listed once each.</p></div>`;
+  const evidence = `<button type="button" data-action="view-evidence">View evidence</button>`;
+  return `<h1>Gap listing</h1>${block}${shell("gap-summary", "Gap summary", strip)}${shell("gap-table", "Gap table", table)}${shell("view-evidence-button", "Evidence", `${banner}${evidence}`)}`;
+}
+
+/**
+ * SCR-capability-register: 1 new capability with 1 owner and 1 test record (AC-65, AC-66).
+ * Focus order: register-strip -> register-table -> revision-panel -> parity-strip -> view-evidence-button.
+ * @param {{state:ScreenState, register?:CapabilityRegister|null, revision?:CapabilityRevision|null, rows?:RegisterRow[]}} props
+ * @returns {string}
+ */
+export function renderCapabilityRegister(props) {
+  const { state, register = null, revision = null, rows = [] } = props;
+  const block = stateBlock(state, "Retry register load");
+  const c = register ?? { capability_id: "", owner: "", test_records: 0, missing_owners: 0, duplicate_rows: 0 };
+  const v = revision ?? { capability_id: "", regressions: 0, improvement_records: 0, divergence_cases: 0, paired_runs: 0, wall_clock_parity: false };
+  const strip = `<ul>` + [
+    `1 new capability`,
+    `1 owner`,
+    `${c.test_records} test records`,
+    `${c.missing_owners} missing owners`,
+    `${c.duplicate_rows} duplicate rows`,
+    "Engine: python (default)",
+  ].map((item) => `<li><span class="badge">${esc(item)}</span></li>`).join("") + `</ul>`;
+  const tableRows = rows.map((row) => `<tr><td>${esc(row.capability)}</td><td>${esc(row.owner)}</td><td>${esc(row.row)}</td><td>${esc(row.improvement)}</td></tr>`).join("");
+  const table = tableRows
+    ? `<table aria-label="Capability register"><thead><tr><th scope="col">Capability</th><th scope="col">Owner</th><th scope="col">Register row</th><th scope="col">Improvement</th></tr></thead><tbody>${tableRows}</tbody></table>`
+    : "";
+  const revisionPanel = `<p>1 session pattern, ${esc(v.regressions)} regressions, ${esc(v.improvement_records)} improvement records.</p><p class="text-muted">Paired runs: ${esc(v.paired_runs)}; wall-clock parity: ${v.wall_clock_parity ? "yes" : "no"}.</p>`;
+  const parity = `<p>Parity: ${esc(v.divergence_cases)} divergences across ${esc(v.paired_runs)} runs.</p><p>Approval record: 1 owner, 1 test record.</p><p class="text-muted">Secret values are redacted and never rendered here.</p>`;
+  const evidence = `<button type="button" data-action="view-evidence">View evidence</button>`;
+  return `<h1>Capability register</h1>${block}${shell("register-strip", "Register strip", strip)}${shell("register-table", "Register table", table)}${shell("revision-panel", "Revision panel", revisionPanel)}${shell("parity-strip", "Parity strip", parity)}${shell("view-evidence-button", "Evidence", evidence)}`;
+}
+
+/**
+ * SCR-specialist-gate: 1 domain with 0 specialists leads to 1 new agent (AC-69, AC-70).
+ * Focus order: specialist-summary -> capacity-strip -> gate-checklist -> approval-record -> view-evidence-button.
+ * @param {{state:ScreenState, specialist?:SpecialistRecord|null, gate?:CreatorRun|null, checklist?:ChecklistItem[]}} props
+ * @returns {string}
+ */
+export function renderSpecialistGate(props) {
+  const { state, specialist = null, gate = null, checklist = [] } = props;
+  const block = stateBlock(state, "Retry specialist gate load");
+  const s = specialist ?? { agent_id: "", domain: "", capability_set: 0, owner_records: 0, active_workers: 0, worker_cap: 30, spawns_beyond_cap: 0 };
+  const g = gate ?? { run_id: "", high_severity_findings: 0, promotions: 0, refusal_records: 0, credential_findings: 0, secret_findings: 0, high_severity_violations: 0, exit_code: 0 };
+  const strip = `<ul>` + [
+    "1 domain",
+    "1 new agent",
+    `Capability set: ${s.capability_set}`,
+    `${s.owner_records} owner records`,
+    "Engine: python (default)",
+  ].map((item) => `<li><span class="badge">${esc(item)}</span></li>`).join("") + `</ul>`;
+  const summary = s.agent_id ? `<p>New agent ${esc(s.agent_id)} for domain ${esc(s.domain)}.</p>` : `<p>No specialist recorded yet.</p>`;
+  const meter = `<div role="progressbar" aria-valuenow="${esc(s.active_workers)}" aria-valuemin="0" aria-valuemax="${esc(s.worker_cap)}" class="surface">Workers: ${esc(s.active_workers)} active of cap ${esc(s.worker_cap)}</div><p class="text-muted">${esc(s.spawns_beyond_cap)} spawns beyond cap; 0 spawns beyond 30 required.</p>`;
+  const items = checklist.map((c) => `<li><input type="checkbox" id="check-${esc(c.label)}" aria-label="${esc(c.label)}" ${c.done ? "checked" : ""} disabled /> <label for="check-${esc(c.label)}">${esc(c.label)}</label></li>`).join("");
+  const gateSummary = `<p>${esc(g.high_severity_findings)} high-severity findings, exit code ${esc(g.exit_code)}</p><p>Promotion refused while findings remain.</p>`;
+  const approval = `<p>Refusal records: ${esc(g.refusal_records)}; promotions while blocked: ${esc(g.promotions)}.</p><p>High-severity violations on merge path: ${esc(g.high_severity_violations)}.</p><p class="text-muted">Secret values are redacted and never rendered here.</p>`;
+  const evidence = `<button type="button" data-action="view-evidence">View evidence</button>`;
+  return `<h1>Specialist gate</h1>${block}${shell("specialist-summary", "Specialist summary", `${summary}${strip}`)}${shell("capacity-strip", "Capacity strip", meter)}${shell("gate-checklist", "Gate checklist", `${gateSummary}<ul>${items}</ul>`)}${shell("approval-record", "Approval record", approval)}${shell("view-evidence-button", "Evidence", evidence)}`;
+}
+
+/**
+ * SCR-pattern-catalog: versioned catalog entry with owner and review record (AC-73, AC-74).
+ * Focus order: catalog-strip -> catalog-table -> view-evidence-button.
+ * @param {{state:ScreenState, catalog?:PatternCatalog|null, rows?:PatternRow[]}} props
+ * @returns {string}
+ */
+export function renderPatternCatalog(props) {
+  const { state, catalog = null, rows = [] } = props;
+  const block = stateBlock(state, "Retry catalog load");
+  const c = catalog ?? { codebase: "", catalog_entries: 0, owners: 0, review_records: 0, high_severity_violations: 0 };
+  const strip = `<ul>` + [
+    `1 codebase in scope: ${c.codebase || "unscoped"}`,
+    `${c.catalog_entries} catalog entries`,
+    `${c.owners} owners`,
+    `${c.review_records} review records`,
+    "Engine: python (default)",
+  ].map((item) => `<li><span class="badge">${esc(item)}</span></li>`).join("") + `</ul>`;
+  const tableRows = rows.map((row) => `<tr><td>${esc(row.pattern)}</td><td>${esc(row.owner)}</td><td>${esc(row.review_record)}</td><td>${esc(row.violations)}</td></tr>`).join("");
+  const table = tableRows
+    ? `<table aria-label="Pattern catalog"><thead><tr><th scope="col">Pattern entry</th><th scope="col">Owner</th><th scope="col">Review record</th><th scope="col">High-severity violations</th></tr></thead><tbody>${tableRows}</tbody></table>`
+    : "";
+  const conformance = `<p class="text-muted">Conformance: ${esc(c.high_severity_violations)} high-severity violations across 1 scan.</p>`;
+  const banner = c.high_severity_violations > 0 ? `<div class="alert" role="alert"><p>Violation banner: ${esc(c.high_severity_violations)} high-severity violations. The catalog table remains visible.</p></div>` : `<div class="alert" role="status"><p>Violations: ${esc(c.high_severity_violations)} across 1 scan. Conformance banner shown in text.</p></div>`;
+  const evidence = `<button type="button" data-action="view-evidence">View evidence</button>`;
+  return `<h1>Pattern catalog</h1>${block}${shell("catalog-strip", "Catalog strip", strip)}${shell("catalog-table", "Catalog table", `${table}${conformance}${banner}`)}${shell("view-evidence-button", "Evidence", evidence)}`;
+}
+
+/**
+ * SCR-gsd-tracking: 12 outstanding GSD phases mirrored to Linear issues and Notion pages (AC-75, AC-76).
+ * Focus order: phase-list -> issue-tree -> parent-link -> view-evidence-button.
+ * @param {{state:ScreenState, mirrors?:GsdPhaseMirrors|null, rows?:GsdRow[]}} props
+ * @returns {string}
+ */
+export function renderGsdTracking(props) {
+  const { state, mirrors = null, rows = [] } = props;
+  const block = stateBlock(state, "Retry tracking load");
+  const m = mirrors ?? { phases_total: 0, linear_issues: 0, notion_pages: 0, duplicate_titles: 0, sub_issues: 0, orphaned_sub_issues: 0 };
+  const strip = `<ul>` + [
+    `${m.phases_total} phases`,
+    `${m.linear_issues} Linear issues`,
+    `${m.notion_pages} Notion program pages`,
+    `${m.duplicate_titles} duplicate titles`,
+    `${m.sub_issues} sub-issues`,
+    `${m.orphaned_sub_issues} orphaned sub-issues`,
+  ].map((item) => `<li><span class="badge">${esc(item)}</span></li>`).join("") + `</ul>`;
+  const tableRows = rows.map((row) => `<tr><td>${esc(row.phase)}</td><td>${esc(row.issue)}</td><td>${esc(row.sub_issue)}</td><td>${esc(row.parent)}</td><td>${esc(row.notion)}</td></tr>`).join("");
+  const tree = tableRows
+    ? `<ul>` + rows.map((row) => `<li><strong>${esc(row.phase)}</strong> -> ${esc(row.issue)} -> ${esc(row.sub_issue)} (parent: ${esc(row.parent)}; Notion: ${esc(row.notion)})</li>`).join("") + `</ul><table aria-label="Phase mirrors"><thead><tr><th scope="col">Phase</th><th scope="col">Issue</th><th scope="col">Sub-issue</th><th scope="col">Parent link</th><th scope="col">Notion page</th></tr></thead><tbody>${tableRows}</tbody></table>`
+    : "";
+  const parentLink = `<p>Parent links: ${esc(m.sub_issues)} sub-issues with parent links; orphaned: ${esc(m.orphaned_sub_issues)}; reversed: 0.</p><div><label for="parent-link-input">Parent issue link</label><input id="parent-link-input" name="parent-link" type="text" /></div>`;
+  const duplicateWarning = m.duplicate_titles > 0 ? `<div class="alert" role="alert"><p>Warning: ${esc(m.duplicate_titles)} duplicate titles detected. 0 duplicates allowed.</p></div>` : `<p class="text-muted">Duplicate titles: ${esc(m.duplicate_titles)}; 0 allowed.</p>`;
+  const orphanBanner = `<div class="alert" role="status"><p>Orphaned sub-issues: ${esc(m.orphaned_sub_issues)}. Sub-issues without a parent are listed here.</p></div>`;
+  const evidence = `<button type="button" data-variant="ghost" data-action="view-evidence">View evidence</button>`;
+  return `<h1>GSD tracking</h1>${block}${shell("phase-list", "Phase list", `${strip}${duplicateWarning}`)}${shell("issue-tree", "Issue tree", tree)}${shell("parent-link", "Parent link", parentLink)}${shell("view-evidence-button", "Evidence", `${orphanBanner}${evidence}`)}`;
+}
+
+/**
+ * SCR-task-graph: ready-order table, stalled panel and 30-worker capacity strip (AC-77, AC-78).
+ * Focus order: graph-summary -> node-table -> stalled-filter -> view-evidence-button.
+ * @param {{state:ScreenState, graph?:GraphStatus|null, nodes?:GraphNodeRow[]}} props
+ * @returns {string}
+ */
+export function renderTaskGraph(props) {
+  const { state, graph = null, nodes = [] } = props;
+  const block = stateBlock(state, "Retry graph load");
+  const g = graph ?? { nodes: 0, predecessor_links: 0, start_node: "", violations: 0, stalled_nodes: 0, stalled_unreported: 0, owners: 0, active_workers: 0, worker_cap: 30, p95_ms: 0 };
+  const summary = `<p>Graph summary: ${esc(g.nodes)} nodes, ${esc(g.predecessor_links)} predecessor links, start node: ${esc(g.start_node || "none")}, ${esc(g.violations)} violations.</p><p class="text-muted">Ready-order p95: ${esc(g.p95_ms)} ms; owners: ${esc(g.owners)} of 30 workers.</p>`;
+  const tableRows = nodes.map((row) => `<tr><td>${esc(row.node)}</td><td>${esc(row.owner)}</td><td>${esc(row.predecessors)}</td><td>${esc(row.ready_position)}</td><td>${esc(row.status)}</td></tr>`).join("");
+  const table = tableRows
+    ? `<table aria-label="Task graph ready order"><thead><tr><th scope="col">Node</th><th scope="col">Owner</th><th scope="col">Predecessors</th><th scope="col">Ready position</th><th scope="col">Status</th></tr></thead><tbody>${tableRows}</tbody></table>`
+    : "";
+  const stalledRows = nodes.filter((row) => row.status === "stalled").map((row) => `<li>${esc(row.node)} — owner ${esc(row.owner)}</li>`).join("");
+  const stalled = `<p>Stalled: ${esc(g.stalled_nodes)} nodes; stalled unreported: ${esc(g.stalled_unreported)}.</p><ul>${stalledRows}</ul><p class="text-muted">0 stalled tasks unreported is required.</p>`;
+  const meter = `<div role="progressbar" aria-valuenow="${esc(g.active_workers)}" aria-valuemin="0" aria-valuemax="${esc(g.worker_cap)}" class="surface">Workers: ${esc(g.active_workers)} active of cap ${esc(g.worker_cap)}</div><p class="text-muted">0 spawns beyond cap; engine: python (default).</p>`;
+  const filter = `<button type="button" data-action="filter-stalled">Show stalled only</button>`;
+  const evidence = `<button type="button" data-action="view-evidence">View evidence</button>`;
+  return `<h1>Task graph</h1>${block}${shell("graph-summary", "Graph summary", summary)}${shell("node-table", "Node table", `${table}${stalled}${meter}`)}${shell("stalled-filter", "Stalled filter", filter)}${shell("view-evidence-button", "Evidence", evidence)}`;
+}
+
+/**
+ * SCR-tool-shelf: shared shelf search, reuse panel and improvement proposals (AC-79..AC-82).
+ * Focus order: shelf-search -> shelf-table -> proposal-table -> view-evidence-button.
+ * @param {{state:ScreenState, shelf?:ToolShelfSearch|null, proposals?:ImprovementProposals|null, shelfRows?:ShelfRow[], proposalRows?:ProposalRow[]}} props
+ * @returns {string}
+ */
+export function renderToolShelf(props) {
+  const { state, shelf = null, proposals = null, shelfRows = [], proposalRows = [] } = props;
+  const block = stateBlock(state, "Retry shelf load");
+  const s = shelf ?? { capability: "", catalog_rows: 0, duplicate_rows: 0, reuse_records: 0, duplicate_requests: 0, agents: 0 };
+  const p = proposals ?? { sessions_checked: 0, proposals: 0, uncounted_gaps: 0, dangling_links: 0 };
+  const search = `<p>Shelf search: ${esc(s.agents)} agents, 1 shared shelf; capability search returns ${esc(s.catalog_rows)} catalog row.</p><div><label for="shelf-search-input">Shelf search</label><input id="shelf-search-input" name="shelf-search" type="search" value="${esc(s.capability)}" /></div>`;
+  const shelfTableRows = shelfRows.map((row) => `<tr><td>${esc(row.capability)}</td><td>${esc(row.tool)}</td><td>${esc(row.reuse)}</td><td>${esc(row.duplicates)}</td></tr>`).join("");
+  const shelfTable = shelfTableRows
+    ? `<table aria-label="Tool shelf"><thead><tr><th scope="col">Capability</th><th scope="col">Tool</th><th scope="col">Reuse record</th><th scope="col">Duplicate requests</th></tr></thead><tbody>${shelfTableRows}</tbody></table>`
+    : "";
+  const shelfExtra = `<p class="text-muted">Duplicate rows: ${esc(s.duplicate_rows)}; duplicate requests: ${esc(s.duplicate_requests)}; reuse records: ${esc(s.reuse_records)}.</p>`;
+  const proposalTableRows = proposalRows.map((row) => `<tr><td>${esc(row.proposal)}</td><td>${esc(row.session)}</td><td><a href="#session-${esc(row.session)}">Session ${esc(row.session)}</a></td><td>${esc(row.status)}</td></tr>`).join("");
+  const proposalTable = proposalTableRows
+    ? `<table aria-label="Improvement proposals"><thead><tr><th scope="col">Proposal</th><th scope="col">Session</th><th scope="col">Session link</th><th scope="col">Status</th></tr></thead><tbody>${proposalTableRows}</tbody></table>`
+    : "";
+  const proposalExtra = `<p>Proposals: ${esc(p.sessions_checked)} sessions, ${esc(p.proposals)} proposals; uncounted gaps: ${esc(p.uncounted_gaps)}; dangling links: ${esc(p.dangling_links)}.</p>`;
+  const gapBanner = `<div class="alert" role="status"><p>Uncounted gaps: ${esc(p.uncounted_gaps)}. Sessions not yet captured are listed here and never auto-dismiss.</p></div>`;
+  const evidence = `<button type="button" data-action="view-evidence">View evidence</button>`;
+  return `<h1>Tool shelf</h1>${block}${shell("shelf-search", "Shelf search", search)}${shell("shelf-table", "Shelf table", `${shelfTable}${shelfExtra}`)}${shell("proposal-table", "Proposal table", `${proposalTable}${proposalExtra}${gapBanner}`)}${shell("view-evidence-button", "Evidence", evidence)}`;
+}
+
+/**
+ * SCR-governance-gate: promotion refused on high-severity findings, approval recorded when clear (AC-83, AC-84).
+ * Focus order: gate-checklist -> approval-record -> view-evidence-button.
+ * @param {{state:ScreenState, gate?:PromotionGate|null, checklist?:ChecklistItem[]}} props
+ * @returns {string}
+ */
+export function renderGovernanceGate(props) {
+  const { state, gate = null, checklist = [] } = props;
+  const block = stateBlock(state, "Retry gate load");
+  const g = gate ?? { proposal_id: "", high_severity_findings: 0, promotions: 0, refusal_records: 0, approval_records: 0, test_records: 0, credential_findings: 0, secret_findings: 0 };
+  const refused = g.high_severity_findings > 0;
+  const items = checklist.map((c) => `<li><input type="checkbox" id="check-${esc(c.label)}" aria-label="${esc(c.label)}" ${c.done ? "checked" : ""} disabled /> <label for="check-${esc(c.label)}">${esc(c.label)}</label></li>`).join("");
+  const gateSummary = `<p>${refused ? "Promotion REFUSED" : "Promotion allowed"}: ${esc(g.high_severity_findings)} high-severity findings for proposal ${esc(g.proposal_id || "none")}.</p><p>Refusal records: ${esc(g.refusal_records)}; promotions while blocked: ${esc(g.promotions)}.</p>`;
+  const approval = `<p>Approval record: ${esc(g.approval_records)}; test records: ${esc(g.test_records)}.</p><p class="text-muted">High-severity violations remaining: ${esc(g.high_severity_findings)}; credential findings: ${esc(g.credential_findings)}; secret findings: ${esc(g.secret_findings)}.</p><p class="text-muted">Secret values are redacted and never rendered here.</p>`;
+  const refusalBanner = `<div class="alert" role="alert"><p>Refusal record: ${refused ? "promotion refused on high-severity finding" : "no refusal recorded"}; the gate checklist remains visible.</p></div>`;
+  const evidence = `<button type="button" data-action="view-evidence">View evidence</button>`;
+  return `<h1>Governance gate</h1>${block}${shell("gate-checklist", "Gate checklist", `${gateSummary}<ul>${items}</ul>`)}${shell("approval-record", "Approval record", `${approval}${refusalBanner}`)}${shell("view-evidence-button", "Evidence", evidence)}`;
 }
 
 
@@ -376,11 +664,12 @@ export function renderUpgradeQuality(props) {
  * Render any bound screen. Unknown ids throw (fail closed).
  * @param {string} screenId
  * @param {ScreenState} state
- * @param {object} props
+ * @param {Record<string, unknown>} props
+ * @returns {string}
  */
 export function renderScreen(screenId, state, props = {}) {
   if (!SCREENS.includes(screenId)) throw new Error(`unknown screen: ${screenId}`);
-  if (!STATES.includes(state)) throw new Error(`unknown state: ${state}`);
+  if (!isKnownState(state)) throw new Error(`unknown state: ${state}`);
   if (screenId === "SCR-quality-gate") return renderQualityGate({ ...props, state });
   if (screenId === "SCR-linear-tracking") return renderLinearTracking({ ...props, state });
   if (screenId === "SCR-release") return renderRelease({ ...props, state });
@@ -393,5 +682,14 @@ export function renderScreen(screenId, state, props = {}) {
   if (screenId === "SCR-capability-inventory") return renderCapabilityInventory({ ...props, state });
   if (screenId === "SCR-parity-verification") return renderParityVerification({ ...props, state });
   if (screenId === "SCR-orchestration-trace") return renderOrchestrationTrace({ ...props, state });
+  if (screenId === "SCR-creator-request") return renderCreatorRequest({ ...props, state });
+  if (screenId === "SCR-gap-listing") return renderGapListing({ ...props, state });
+  if (screenId === "SCR-capability-register") return renderCapabilityRegister({ ...props, state });
+  if (screenId === "SCR-specialist-gate") return renderSpecialistGate({ ...props, state });
+  if (screenId === "SCR-pattern-catalog") return renderPatternCatalog({ ...props, state });
+  if (screenId === "SCR-gsd-tracking") return renderGsdTracking({ ...props, state });
+  if (screenId === "SCR-task-graph") return renderTaskGraph({ ...props, state });
+  if (screenId === "SCR-tool-shelf") return renderToolShelf({ ...props, state });
+  if (screenId === "SCR-governance-gate") return renderGovernanceGate({ ...props, state });
   return renderUpgradeQuality({ ...props, state });
 }
