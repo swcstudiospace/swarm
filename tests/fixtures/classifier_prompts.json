@@ -37,5 +37,14 @@
     "[agent-swarm:dispatch] Use task with agent a01-orchestrator to implement the plan",
     "",
     "   \n\t "
+  ],
+  "engagement": [
+    {"prompt": "implement rate limiting for the login endpoint and update the two route handlers", "reason": "sdlc_match"},
+    {"prompt": "the quarterly report is on the shared drive", "reason": "no_sdlc_match"},
+    {"prompt": "can you refactor the payment module?", "reason": "question_or_trivial"},
+    {"prompt": "explain only: migrate the orders table", "reason": "opt_out_or_dispatch"},
+    {"prompt": "<system-reminder>implement the billing feature</system-reminder>", "reason": "suppressed"},
+    {"prompt": "/gsd-autonomous", "reason": "gsd_autonomous"},
+    {"prompt": "<BUILD_PROMPT><ORIGINAL>implement the audit log exporter</ORIGINAL></BUILD_PROMPT>", "reason": "sdlc_match"}
   ]
 }

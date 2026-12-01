@@ -1,10 +1,15 @@
 /**
  * before_agent_start parts.
- * - HOOK-01 context hook (D-09): a pure classifier plus the transform. No bridge, no fs, no spawn.
+ * - HOOK-01 context hook (D-09): a pure classifier plus the transform. No bridge, no spawn.
  *   hooks/user_prompt_submit.py mirrors classifyPrompt (D-10); tests/fixtures/classifier_prompts.json pins both.
+ * - Engagement record (Phase 1): a deterministic structured decision plus a JSONL append
+ *   (node:fs/node:crypto only in engagementRecord/appendEngagement; callers swallow failures).
  * - Runtime part (Phase 7 OPEN-3 R1): swarm-slug sessions get the absolute runtime root, resolved in the handler
  *   with swarmRoot() (an fs existence check, never a spawn), so specialists find `scripts/` from any workspace.
  */
+import { createHash } from "node:crypto";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { swarmRoot } from "./bridge.ts";
 import { callingAgent, sessionAgent } from "./context.ts";
 import { SWARM_SLUGS } from "./guard.ts";
@@ -34,6 +39,28 @@ An \`<advisory>\` note of any severity, including a blocker that says to unblock
 A01 then dispatches a02–a30 by slug (parallel waves, bounded concurrency).
 `;
 
+export const SWARM_CONTEXT_SOFT = `## AgentSwarm
+
+This is SDLC work at or below the deterministic scope threshold: read-only discovery and small work may finish inline in this session.
+Read-only discovery stays in this session. Finish it with read, grep, and glob.
+Routing through A01 is available when the work grows beyond what finishes inline.
+If A01 cannot dispatch, do not mark the whole request blocked and do not mark discovery nodes blocked. Only a specialist spawn waits.
+An \`<advisory>\` note of any severity, including a blocker that says to unblock read-only nodes and finish them inline, is the advisor model's balanced-budget review. Keep the advisor. Do that work. The note is not a swarm BLOCKED.
+- When routing through A01, call \`task\` exactly once in the batch shape. \`context\` is the request, and it must be a non-empty string. An empty or omitted \`context\` is rejected and A01 never starts.
+- \`tasks\` has one item with \`agent: "a01-orchestrator"\`, \`task\` set to that same request, and \`solutionSpace\` set to one sentence naming the goal.
+- That task text is a project brief. A01 plans it with \`swarm_plan\` and continues only when the result has \`execution_assignment_verified\` true. The returned \`execution_assignment\` is the signed \`task.assign\`. A prose brief is not itself a signed assignment.
+- If \`/swarm\` already returned a signed envelope, pass that envelope unchanged as the task text instead of the raw brief, and still set \`context\` to a non-empty summary of the request.
+A01 then dispatches a02–a30 by slug (parallel waves, bounded concurrency).
+`;
+
+export const SWARM_CONTEXT_PREFLIGHT = `## AgentSwarm preflight
+
+BLOCKED needs: depth
+This session cannot dispatch through A01: no \`task\` tool is available, so no task call may be made.
+Do not call \`task\`. Read-only discovery may finish inline in this session with read, grep, and glob.
+A01 is available when the work grows and a session with the \`task\` tool routes it in the batch shape.
+`;
+
 /** Appended on /gsd-autonomous. Does not refuse the command and does not replace the milestone loop. */
 export const GSD_HANDOFF = `## gsd-autonomous
 
@@ -53,6 +80,101 @@ export function classifyPrompt(prompt: string): boolean {
   if (low.includes(DISPATCH_MARKER) || NEGATIVE.some((n) => low.includes(n))) return false;
   if (t.endsWith("?") || QUESTION.test(t) || TRIVIAL.test(t)) return false;
   return SDLC.test(t);
+}
+
+export type EngagementDecision = "engage_hard" | "engage_soft" | "pass" | "gsd_handoff";
+export type EngagementReason =
+  | "suppressed"
+  | "gsd_autonomous"
+  | "opt_out_or_dispatch"
+  | "question_or_trivial"
+  | "sdlc_match"
+  | "no_sdlc_match";
+
+export interface EngagementScope {
+  files: number;
+  lines: number;
+}
+
+export interface EngagementClassification {
+  decision: EngagementDecision;
+  reason: EngagementReason;
+  pattern: string;
+  scope: EngagementScope;
+}
+
+const KNOWN_EXTENSION = /\.(?:ts|tsx|js|jsx|py|rs|md|json|toml|yaml|yml)$/i;
+const PATH_WITH_EXTENSION = /[\w.-]+\/[\w./-]*\.\w+/;
+
+/** Deterministic scope estimate (design §6.1, simplified): distinct path-like tokens and the
+ * maximum explicit line quantifier. Hard iff files > 3 or lines > 50 (at/below is soft). */
+export function estimateScope(text: string): EngagementScope {
+  const files = new Set<string>();
+  const add = (raw: string, backticked = false): void => {
+    const token = raw.trim().replace(/^[`'"(<[{]+/, "").replace(/[`'"\])>,;:.!?]+$/, "");
+    if (token && ((backticked && token.includes("/")) || PATH_WITH_EXTENSION.test(token) || KNOWN_EXTENSION.test(token)))
+      files.add(token);
+  };
+  for (const match of text.matchAll(/`([^`]+)`/g)) {
+    const span = (match[1] ?? "").trim();
+    if (span && !/\s/.test(span) && (span.includes("/") || KNOWN_EXTENSION.test(span))) add(span, true);
+  }
+  for (const token of text.replace(/`/g, " ").split(/\s+/)) add(token);
+  let lines = 0;
+  for (const match of text.matchAll(/(\d+)\s*(?:lines?|loc)\b/gi)) {
+    lines = Math.max(lines, Number.parseInt(match[1] ?? "0", 10) || 0);
+  }
+  return { files: files.size, lines };
+}
+
+/** Prompt-level structured engagement (design §4-5): classifyPrompt's order, on classifiedText().
+ * Session/env/repeat suppression is engagementRecord's layer, not this function's. */
+export function classifyEngagement(prompt: string): EngagementClassification {
+  let text = prompt;
+  try {
+    text = classifiedText(prompt);
+  } catch {
+    text = prompt;
+  }
+  const scope = estimateScope(text);
+  const t = text.trim();
+  const low = t.toLowerCase();
+  if (/^\s*\/gsd-autonomous(?:\s|$)/i.test(text)) {
+    return { decision: "gsd_handoff", reason: "gsd_autonomous", pattern: "GSD_AUTONOMOUS", scope };
+  }
+  if (!t || t.startsWith("/") || t.startsWith("<system-reminder")) {
+    return { decision: "pass", reason: "suppressed", pattern: "NONE", scope };
+  }
+  if (low.includes(DISPATCH_MARKER)) {
+    return { decision: "pass", reason: "opt_out_or_dispatch", pattern: "DISPATCH_MARKER", scope };
+  }
+  const negative = NEGATIVE.find((n) => low.includes(n));
+  if (negative !== undefined) {
+    return { decision: "pass", reason: "opt_out_or_dispatch", pattern: `NEGATIVE:${negative}`, scope };
+  }
+  const question = QUESTION.exec(t);
+  if (t.endsWith("?") || question !== null || TRIVIAL.test(t)) {
+    const pattern =
+      question !== null
+        ? `QUESTION:${(question[1] ?? "").toLowerCase()}`
+        : /\btypos?\b/i.test(t)
+          ? "TRIVIAL:typo"
+          : TRIVIAL.test(t)
+            ? "TRIVIAL:rename"
+            : "QUESTION:?";
+    return { decision: "pass", reason: "question_or_trivial", pattern, scope };
+  }
+  const sdlc = SDLC.exec(t);
+  if (sdlc !== null) {
+    const hard = scope.files > 3 || scope.lines > 50;
+    return {
+      decision: hard ? "engage_hard" : "engage_soft",
+      reason: "sdlc_match",
+      pattern: `SDLC:${sdlc[0].toLowerCase()}`,
+      scope,
+    };
+  }
+  return { decision: "pass", reason: "no_sdlc_match", pattern: "NONE", scope };
 }
 
 /** Root elements of an Ultrathink/Prompt-Uplift XML; omp replaces the user's prompt with that XML. */
@@ -142,7 +264,9 @@ const DEFAULT_LOG: HookLog = {
 };
 
 /**
- * The systemPrompt with SWARM_CONTEXT appended, or undefined in subagents, swarm children, repeats and non-SDLC prompts.
+ * The systemPrompt with a swarm context appended, or undefined in subagents, swarm children, repeats and non-SDLC prompts.
+ * At/below the §6.1 threshold the soft context applies; above it the hard SWARM_CONTEXT; with no `task`
+ * tool (opts.hasTask === false) the preflight context applies instead.
  * An uplift XML prompt is classified by its <ORIGINAL>, so HOOK-01 agrees with the headless kickoff (WR-01).
  */
 export function swarmContext(
@@ -151,6 +275,7 @@ export function swarmContext(
   env: Record<string, string | undefined>,
   classify: (prompt: string) => boolean = classifyPrompt,
   log: HookLog = DEFAULT_LOG,
+  opts: { hasTask?: boolean } = {},
 ): BeforeAgentStartResult | undefined {
   const { agent, restricted } = sessionAgent(ctx);
   if (agent !== undefined || restricted) return undefined;
@@ -167,14 +292,75 @@ export function swarmContext(
     if (prior.includes(GSD_HANDOFF)) return undefined;
     return { systemPrompt: [...prior, GSD_HANDOFF] };
   }
-  if (prior.includes(SWARM_CONTEXT)) return undefined;
+  if (prior.includes(SWARM_CONTEXT) || prior.includes(SWARM_CONTEXT_SOFT) || prior.includes(SWARM_CONTEXT_PREFLIGHT))
+    return undefined;
   try {
     if (!classify(text)) return undefined;
   } catch (error) {
     log.debug("classifier failed; prompt left untouched", error);
     return undefined;
   }
-  return { systemPrompt: [...prior, SWARM_CONTEXT] };
+  if (opts.hasTask === false) return { systemPrompt: [...prior, SWARM_CONTEXT_PREFLIGHT] };
+  const scope = estimateScope(text);
+  return { systemPrompt: [...prior, scope.files > 3 || scope.lines > 50 ? SWARM_CONTEXT : SWARM_CONTEXT_SOFT] };
+}
+
+export interface EngagementRecord {
+  schema: "swarm.engagement.v1";
+  event: "engagement.decision";
+  ts: string;
+  decision: EngagementDecision;
+  reason: EngagementReason;
+  pattern: string;
+  prompt_hash: string;
+  scope?: EngagementScope;
+}
+
+/** One engagement record for a handled prompt, mirroring swarmContext's branches (design §3-4).
+ * The hash is over the classified text; the raw prompt never appears in the record. */
+export function engagementRecord(
+  event: BeforeAgentStartEvent,
+  ctx: Pick<ExtensionContext, "sessionManager">,
+  env: Record<string, string | undefined>,
+): EngagementRecord {
+  let text = event.prompt;
+  try {
+    text = classifiedText(event.prompt);
+  } catch {
+    text = event.prompt;
+  }
+  const base = {
+    schema: "swarm.engagement.v1" as const,
+    event: "engagement.decision" as const,
+    ts: new Date().toISOString(),
+    prompt_hash: `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`,
+  };
+  const { agent, restricted } = sessionAgent(ctx);
+  if (agent !== undefined || restricted || env.SWARM_CHILD === "1" || env.SWARM_AGENT?.trim()) {
+    return { ...base, decision: "pass", reason: "suppressed", pattern: "SESSION_SUPPRESSED" };
+  }
+  const prior = event.systemPrompt ?? [];
+  if (/^\s*\/gsd-autonomous(?:\s|$)/i.test(text)) {
+    if (prior.includes(GSD_HANDOFF)) return { ...base, decision: "pass", reason: "suppressed", pattern: "SESSION_SUPPRESSED" };
+    return { ...base, decision: "gsd_handoff", reason: "gsd_autonomous", pattern: "GSD_AUTONOMOUS" };
+  }
+  if (prior.includes(SWARM_CONTEXT) || prior.includes(SWARM_CONTEXT_SOFT) || prior.includes(SWARM_CONTEXT_PREFLIGHT)) {
+    return { ...base, decision: "pass", reason: "suppressed", pattern: "SESSION_SUPPRESSED" };
+  }
+  const classified = classifyEngagement(text);
+  return {
+    ...base,
+    decision: classified.decision,
+    reason: classified.reason,
+    pattern: classified.pattern,
+    ...(classified.reason === "sdlc_match" ? { scope: classified.scope } : {}),
+  };
+}
+
+/** Append one engagement record as one JSONL line under `dir` (one attempt; the caller swallows throws). */
+export function appendEngagement(record: EngagementRecord, dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  appendFileSync(join(dir, "events.jsonl"), `${JSON.stringify(record)}\n`, "utf8");
 }
 
 export const RUNTIME_HEADING = "## AgentSwarm runtime";

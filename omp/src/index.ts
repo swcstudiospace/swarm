@@ -4,14 +4,15 @@
  * no fs calls, no spawns, no `pi` action calls, no module-scope state (TOOL-01). Runtime actions such as
  * getActiveTools run only inside handlers.
  */
+import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { type Bridge, type Inflight, killInflight, runPy } from "./bridge.ts";
 import { swarmCommand } from "./commands.ts";
 import { callingAgent, inPlanMode, sessionAgent } from "./context.ts";
 import { GUARD_ERROR_PREFIX, type GuardFacts, guardToolCall, inSwarm, ORCHESTRATOR, parseSignerDenyPaths } from "./guard.ts";
-import { runtimeContext, swarmContext } from "./hooks.ts";
-import type { ExtensionContext, ExtensionFactory } from "./omp-api.ts";
+import { appendEngagement, engagementRecord, runtimeContext, swarmContext } from "./hooks.ts";
+import type { BeforeAgentStartResult, ExtensionContext, ExtensionFactory } from "./omp-api.ts";
 import { type BarEvent, createSwarmBar, type SwarmBarOptions } from "./swarm_bar.ts";
 import { swarmStatusCommand } from "./swarm_status.ts";
 import { buildTools } from "./tools.ts";
@@ -76,11 +77,28 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
     // OPEN-3 R1: swarm-slug sessions get the runtime part instead (the two never apply to the same session).
     pi.on("before_agent_start", (event, ctx) => {
       barEvent(ctx, "before_agent_start");
+      let result: BeforeAgentStartResult | undefined;
       try {
-        return swarmContext(event, ctx, process.env) ?? runtimeContext(event, ctx);
+        let hasTask: boolean | undefined;
+        try {
+          hasTask = pi.getActiveTools().includes("task");
+        } catch {
+          hasTask = undefined;
+        }
+        result = swarmContext(event, ctx, process.env, undefined, undefined, { hasTask }) ?? runtimeContext(event, ctx);
       } catch {
         return undefined;
       }
+      try {
+        // a nonexistent cwd has no swarm dir: skip the event rather than create one; never spawn to resolve it
+        if (existsSync(ctx.cwd)) {
+          const dir = process.env.SWARM_DIR ? resolve(process.env.SWARM_DIR) : join(ctx.cwd, ".swarm");
+          appendEngagement(engagementRecord(event, ctx, process.env), dir);
+        }
+      } catch {
+        // fail-open: engagement eventing never blocks or rewrites the prompt
+      }
+      return result;
     });
     // HOOK-03/04 guard. omp turns a throwing handler into a block (D-02): an error blocks inside a swarm
     // session and returns undefined outside one, so the operator's own tools never break.
