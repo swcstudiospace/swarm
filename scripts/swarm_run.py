@@ -2038,6 +2038,44 @@ class WorkerPool:
                 thread.join()
 
 
+def _host_admission_enabled() -> bool:
+    """Host admission is opt-in only: exactly ``SWARM_HOST_ADMISSION=1`` (unset/0/other = off, no probe)."""
+    return os.environ.get("SWARM_HOST_ADMISSION", "").strip() == "1"
+
+
+def is_build_task(task: dict) -> bool:
+    """Deterministic build classification for host admission (no I/O, no heuristics beyond these rules).
+
+    A task is a build task when either:
+    - any ``notes.claims`` pattern (string form, or ``{"pattern": ...}`` form) is ``crates`` or under
+      ``crates/`` (i.e. it matches ``crates/**``), or its final path segment is ``Cargo.toml``/``Cargo.lock``; or
+    - its ``capability`` or ``title`` (case-insensitive) contains ``cargo``, ``rust`` or ``build``.
+    """
+    notes = task.get("notes_json") or {}
+    raw = notes.get("claims") if isinstance(notes, dict) else None
+    if isinstance(raw, str):
+        raw = [raw]
+    patterns: list[str] = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, str):
+                patterns.append(item)
+            elif isinstance(item, dict) and item.get("pattern"):
+                patterns.append(str(item["pattern"]))
+            elif getattr(item, "pattern", None):
+                patterns.append(str(item.pattern))
+    for pattern in patterns:
+        pat = pattern.replace("\\", "/").strip()
+        while pat.startswith("./"):
+            pat = pat[2:]
+        if pat == "crates" or pat.startswith("crates/"):
+            return True
+        if pat.rsplit("/", 1)[-1] in ("Cargo.toml", "Cargo.lock"):
+            return True
+    haystack = f"{task.get('capability') or ''} {task.get('title') or ''}".lower()
+    return any(term in haystack for term in ("cargo", "rust", "build"))
+
+
 class Scheduler:
     """Runs a plan's tasks on a persistent pool. `barrier=False` (continuous, default): reconcile + dispatchable +
     select_batch run after every completion and refill free slots at once, so a slow task never holds back newly ready
@@ -2065,6 +2103,10 @@ class Scheduler:
         self.dispatched = 0
         self.closed = False  # no further passes: the run only drains what is in flight
         self.extension_down = False
+        # Host admission (SWARM_HOST_ADMISSION=1 only): per-cycle refusal counts as
+        # {reason_class: count, ..., "detail": last refused detail}; {} when off / nothing refused.
+        self.host_admission_status: dict = {}
+        self._host_admission_throttle = False
         self.once = bool(getattr(args, "once", False))
         self.max_rounds = max(1, int(getattr(args, "max_rounds", 50)))
         # continuous mode keeps `--max-rounds` meaningful: a round was a batch of at most max_parallel tasks
@@ -2153,6 +2195,57 @@ class Scheduler:
         cap = self.mgr.max_concurrent
         return max(1, min(cap, self.limiter.current(), self.error_handler.effective_parallel(cap)))
 
+    def _apply_host_admission(self, ready: list[dict]) -> tuple[list[dict], dict[str, str]]:
+        """One probe per scheduling cycle, only when ``SWARM_HOST_ADMISSION=1``.
+
+        Returns ``(admitted, skipped)``: refused tasks are simply excluded (they stay ready — no
+        lease/claim is taken for them here, no attempt/failure is marked, no state transition is made),
+        ``skipped`` maps them to ``host-admission:<reason_class>`` for the scheduler tick, refusal counts
+        by reason class land on ``self.host_admission_status`` and on the existing telemetry degraded
+        channel, and any admitted throttled decision halves this cycle's effective parallelism via
+        ``self._host_admission_throttle``. When the env flag is off this is a pure pass-through and
+        ``probe_host`` is never called. Fail-open on probe/config errors (logged, nothing refused),
+        mirroring ``probe_host``'s own never-raises contract. The import is local: ``swarm.host_admission``
+        must never create an import cycle at module load.
+        """
+        self._host_admission_throttle = False
+        if not _host_admission_enabled():
+            self.host_admission_status = {}
+            return ready, {}
+        try:
+            from swarm.host_admission import AdmissionConfig, evaluate, probe_host, queue_depth_by_reason
+            config = AdmissionConfig.from_env()
+            health = probe_host(config)
+            decisions = [(t, evaluate(health, config, is_build=is_build_task(t))) for t in ready]
+        except Exception:  # noqa: BLE001 - admission is fail-open: a broken probe must not stall the swarm
+            _LOG.warning("host admission probe failed; admitting all tasks this cycle", exc_info=True)
+            self.host_admission_status = {}
+            return ready, {}
+        refused = [(t, d) for t, d in decisions if not d.admit]
+        try:
+            counts = dict(queue_depth_by_reason([d for _t, d in decisions]))
+        except Exception:  # noqa: BLE001 - fall back to counting the refused decisions directly
+            counts = {}
+            for _t, d in refused:
+                if d.reason_class:
+                    counts[d.reason_class] = counts.get(d.reason_class, 0) + 1
+        status: dict = dict(counts)
+        if refused:
+            status["detail"] = refused[-1][1].detail
+        self.host_admission_status = status
+        self._host_admission_throttle = any(d.throttle and d.admit for _t, d in decisions)
+        if refused:
+            detail = "; ".join(f"{k}={v}" for k, v in counts.items()) or "refused"
+            if status.get("detail"):
+                detail = f"{detail}; {status['detail']}"
+            _safe(self.tel.degraded, "host_admission", mode="host_admission", detail=detail)
+            self.log.append(f"host admission: refused {len(refused)} task(s) this cycle: {detail}")
+        elif not self._host_admission_throttle:
+            _safe(self.tel.clear_degraded, "host_admission")
+        admitted = [t for t, d in decisions if d.admit]
+        skipped = {t["task_id"]: f"host-admission:{d.reason_class or 'refused'}" for t, d in refused}
+        return admitted, skipped
+
     # ---- one scheduling pass -----------------------------------------------------------------------------------
     def _schedule(self) -> Pass:
         self.rounds += 1
@@ -2167,11 +2260,14 @@ class Scheduler:
             return Pass(0, 0, [], None)
         ready = dispatchable(store, corr, ctx.emit, handoffs=self.handoffs, skip=frozenset(self.inflight),
                              stop_requested=stop)
+        # Host admission (opt-in): probe once for this whole cycle and drop refused tasks before any
+        # claim/lease is taken for them; off = `ready` unchanged and no probe call at all.
+        admitted, admission_skipped = self._apply_host_admission(ready)
         now = time.time()
-        skipped: dict[str, str] = {}
+        skipped: dict[str, str] = dict(admission_skipped)
         eligible: list[dict] = []
         backoff_wall: float | None = None
-        for t in order_ready(ready):
+        for t in order_ready(admitted):
             until = t["notes_json"].get("retry_after")
             if isinstance(until, (int, float)) and not isinstance(until, bool) and until > now:
                 skipped[t["task_id"]] = f"backoff:{until - now:.1f}s"
@@ -2195,6 +2291,8 @@ class Scheduler:
         if stop():
             return Pass(len(ready), 0, [], None)
         eff = self.effective_parallel()
+        if self._host_admission_throttle:  # an admitted throttled decision halves this cycle's parallelism
+            eff = max(1, eff // 2)
         free = max(0, eff - len(self.inflight))
         if not self.barrier:  # `--max-rounds` is a total: never start more than what is left of it in one pass
             free = min(free, max(0, self.budget - self.dispatched))
