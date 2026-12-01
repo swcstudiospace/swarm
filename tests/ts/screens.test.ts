@@ -75,11 +75,11 @@ test("no hard-coded colours or spacing in screen modules (token binding)", () =>
   }
 });
 
-test("contract client exposes all eighteen API-GsdQualityGate operations", () => {
+test("contract client exposes all thirty-six API-GsdQualityGate operations", () => {
   const client = createQualityGateClient({ baseUrl: "http://localhost:0/v1" });
   for (const op of OPERATIONS) expect(typeof client[op]).toBe("function");
   expect([...OPERATIONS].sort()).toEqual(
-    ["computeReadyOrder", "getBindings", "getCiVerdict", "getEngineDefault", "getEngineSelector", "getGraphInventory", "getPackParity", "getParityCoverage", "getParityStatus", "getQualityCrates", "getQualityGate", "getSweepStatus", "getWipInventory", "getWireCodes", "submitDispatch", "submitOrchestrate", "validateGraph", "waitDispatch"].sort(),
+    ["computeReadyOrder", "createSpecialist", "getBindings", "getCiVerdict", "getCreatorGate", "getEngineDefault", "getEngineSelector", "getGraphInventory", "getGraphStatus", "getLockManifestStatus", "getPackParity", "getParentLinks", "getParityCoverage", "getParityStatus", "getPatternCatalog", "getPatternGateVerdict", "getPromotionGate", "getQualityCrates", "getQualityGate", "getSchedulerReady", "getSweepStatus", "getWipInventory", "getWireCodes", "listCreatorGaps", "listGsdPhaseMirrors", "listImprovementProposals", "listTrackerMirrors", "recomputeReadyOrder", "registerCapability", "reviseCapability", "searchToolShelf", "submitCreatorRequest", "submitDispatch", "submitOrchestrate", "validateGraph", "waitDispatch"].sort(),
   );
 });
 
