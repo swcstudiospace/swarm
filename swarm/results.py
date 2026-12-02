@@ -48,8 +48,9 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from . import intake_gate
 from .errors import SwarmError, ErrorCode
-from .gates import BLOCKING_SEVERITY, SEVERITIES
+from .gates import BLOCKING_SEVERITY, SEVERITIES, derive_verdict
 from .schema import load_schema, validate
 from .taskstore import LEGAL_TRANSITIONS, TaskStore, TaskState as S
 
@@ -360,6 +361,35 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
         target, reason = None, ""
         if current != S.IN_PROGRESS.value:
             raise SwarmError(ErrorCode.E_CONTRACT, f"illegal transition {current} → IN_PROGRESS for {tid}", task_id=tid)
+    # Intake gate (U32-U34): a non-gate IN_REVIEW result carrying a code.patch output must carry
+    # artifact/test/deslop evidence in the result itself (see swarm.intake_gate). The findings are
+    # computed from the result (pure) before the IN_REVIEW transition; a failing intake is rejected:
+    # it is moved on to CHANGES_REQUESTED with no outputs/artifacts and no replay key written, so the
+    # identical result resubmitted after rework is evaluated (and counted) again.
+    if target is S.IN_REVIEW and not task["notes_json"].get("gate"):
+        intake_findings = intake_gate.evaluate(result)
+        if derive_verdict(intake_findings) == "fail":
+            kinds = [f["kind"] for f in intake_findings]
+            sig = intake_gate.signature(intake_findings)
+            with store.transaction():
+                store.append_feedback(tid, {"gate": "intake", "source": "intake", "findings": intake_findings})
+                prior = store.get(tid)["notes_json"].get("intake_failures")
+                failures = dict(prior) if isinstance(prior, dict) else {}
+                try:
+                    count = int(failures.get(sig, 0)) + 1
+                except (TypeError, ValueError):
+                    count = 1
+                failures[sig] = count
+                store.set_notes(tid, intake_failures=failures)
+                store.transition(tid, S.IN_REVIEW, actor=agent_id, reason=reason)
+                after = store.transition(tid, S.CHANGES_REQUESTED, actor=agent_id,
+                                         reason=f"intake gate failed: {', '.join(kinds)}")
+                if count >= intake_gate.ESCALATE_AFTER and after["state"] == S.CHANGES_REQUESTED.value:
+                    after = store.transition(tid, S.ESCALATED, actor=agent_id,
+                                             reason="intake gate: identical failure x3")
+            if count >= intake_gate.ESCALATE_AFTER and after["state"] == S.ESCALATED.value:
+                emit("escalation.request", {"task_id": tid, "signature": sig, "findings": kinds})
+            return str(after["state"])
     # The transition and its provenance (notes, artifact rows, gate-target feedback) commit in one
     # transaction: transition/set_notes/append_feedback join the outer block (TaskStore.transaction
     # nests) and add_artifact's INSERT + outputs UPDATE ride along, so a crash at any point leaves a

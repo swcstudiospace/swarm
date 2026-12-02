@@ -1043,6 +1043,10 @@ def canned_result(task: dict, agent: dict) -> str:
         payload = {"task_id": task["task_id"], "state": "IN_REVIEW",
                    "outputs": [{"kind": task["capability"], "uri": f"dry://{task['task_id']}", "version": "1", "digest": ""}],
                    "metrics": {}, "summary_md": f"dry-run output of {agent['id']} for {task['title']}"}
+        if task["capability"] == "code.patch":
+            payload["outputs"][0]["digest"] = "sha256:dry-run"
+            payload["evidence"] = {"tests": {"command": "dry-run", "exit_code": 0, "passed": 1, "failed": 0},
+                                   "deslop": {"performed": True, "tool": "dry-run"}}
     workbooks = notes.get("required_workbooks") or []
     if workbooks:
         digests = {}
