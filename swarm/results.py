@@ -45,6 +45,7 @@ import hashlib
 import json
 import re
 from contextlib import nullcontext
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .errors import SwarmError, ErrorCode
@@ -262,6 +263,25 @@ def _refuse_gate(store: TaskStore, tid: str, err: SwarmError, mode: str, emit: E
     raise err
 
 
+def _workbook_proof_error(task: dict[str, Any], result: dict[str, Any]) -> SwarmError | None:
+    """Why this IN_REVIEW result lacks mechanical proof that every required workbook was read, or None."""
+    workbooks = task["notes_json"].get("required_workbooks")
+    if not workbooks or result.get("state") != S.IN_REVIEW.value:
+        return None
+    digests = result.get("workbook_digests")
+    for path in workbooks:
+        try:
+            computed = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except OSError:
+            return SwarmError(ErrorCode.E_DEP, f"required workbook missing or unreadable: {path}",
+                              task_id=task["task_id"])
+        if not isinstance(digests, dict) or digests.get(path) != computed:
+            return SwarmError(ErrorCode.E_CONTRACT,
+                              f"workbook read proof missing or mismatched for {path}",
+                              task_id=task["task_id"])
+    return None
+
+
 # Replay keys: the newest INGEST_KEYS_BOUND entries of `notes.ingest_keys` are kept. A replay is a retry of one delivery
 # (a lost reply, a re-run of the same command), which comes within a few ingests of the original; 32 distinct results
 # for one task is far beyond a task's heartbeats plus its rework loops (MAX_REWORK_LOOPS = 2). A replay older than the
@@ -312,6 +332,12 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
                          task_id=tid)
     # Before a PLANNED/RETRY ingest claims a new lease: a refusal must leave that task unclaimed. The same check runs
     # again under the write lock at the transition, which is what closes the race below.
+    if state == S.IN_REVIEW.value:
+        workbook_err = _workbook_proof_error(task, result)
+        if workbook_err is not None:
+            if mode == "headless":
+                return reject(store, tid, attempt=task["attempt"], reason=str(workbook_err), mode=mode, emit=emit)
+            raise workbook_err
     if state == S.IN_REVIEW.value and task["notes_json"].get("gate"):
         err = _gate_result_error(store, task, result)  # D-12: only script rows satisfy a gate
         if err is not None:
