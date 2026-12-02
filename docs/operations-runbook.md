@@ -249,6 +249,44 @@ python3 scripts/swarm_run.py --repo /path/to/codebase --swarm-timeout 3600   # c
 4. A task that keeps hitting limits: lower the global cap (`--max-parallel 2` or `SWARM_MAX_PARALLEL=2`) rather than raising the cooldown. One failed task does not reduce parallelism (it follows the retry ladder). `SWARM_FAIL_STREAK` (default 3, `0` off) consecutive failures of distinct tasks with no success in between halve it once (`swarm.degraded` with `reason: consecutive_failures`, `mode: reduced_parallelism`); a success resets the streak and recovers one slot after `SWARM_RATE_COOLDOWN_S`.
 5. `SWARM_SCHEDULER=rounds` runs the old per-round barrier if you suspect the continuous scheduler; report what you saw.
 
+## Build artifact policy
+
+The winner is **per-worktree `target/` dirs with a hard ceiling and LRU eviction of idle build output**. Each worktree keeps its own target dir; the ceiling is enforced before a new build is admitted, and idle output is reclaimed coldest-first. This is the policy measured and recommended in `.planning/graph-module/N3-BUILD-POLICY.md` (the Phase 5 prototype record); the numbers below are cited as recorded there, on that host (8 cores, cargo 1.98.1), not re-measured here:
+
+- Cold `cargo check -p gsd-sched-core`: 1.02 s, 7.1 MiB fresh `target/`; warm after a touch: 0.45 s. Cold `cargo check -p gsd-scheduler` (the representative heavy crate): 39.76 s, 630 MiB; warm: 0.80 s. A real warm worktree therefore costs about 0.63 GiB, so 10 worktrees are about 6.3 GiB of disjoint, evictable output.
+- **Shared target dir — rejected.** Two concurrent builds on one shared target dir took 1.52 s combined and serialized on the build-directory lock (`Blocking waiting for file lock on build directory`); the same builds on separate dirs took 1.05 s with no such lock. Sharing also risks cross-branch fingerprint churn and makes one corrupted `target/` stall every agent. It saves disk (the plentiful resource) by taxing parallel throughput.
+- **sccache — challenger, not the bound.** `sccache` was absent on the host (`which sccache` empty), so it was evaluated analytically, not measured: it bounds nothing by itself (its own cache dir would need the same quota and eviction), and adds a daemon and cache-correctness surface. Revisit only if it is installed and a hit rate on `check`-heavy swarm traffic is measured; if layered in later, it goes *under* this policy (per-worktree targets stay, the sccache dir gets a quota and the same LRU/report rules, and it is counted once as a shared cache).
+
+### Ceiling configuration and bands
+
+- `SWARM_BUILD_CEILING_GIB`: the build-output ceiling, in GiB. The free-space bands below are the recorded 10/20 defaults (warn 20, refuse 10); a misconfiguration with refuse above warn is refused at startup.
+- `SWARM_BUILD_ENFORCE`: arms the refuse band. With enforcement off (warn-only), the ≤10 GiB band reports what it *would* refuse instead of refusing; turn enforcement on only after reviewing the warn-only reports.
+
+Bands are on free disk space and trip at the line (`<=`):
+
+| Free space | Build ceiling | cargo-freeze-guard (existing host guard) |
+| --- | --- | --- |
+| > 20 GiB | Admit normally | — |
+| <= 20 GiB | Warn, halve effective build parallelism (floor 1), and start LRU eviction of idle output back toward above-warn | Resume line (unfreezes) |
+| <= 10 GiB | Refuse *new* build admissions, but only behind `SWARM_BUILD_ENFORCE`; running builds are untouched | SIGSTOPs cargo mid-build below 10 GiB |
+
+The ceiling trips **before** the cargo-freeze-guard's 10 GiB floor in the only sense that matters: it refuses at admission, so no new build is ever alive to be frozen. The guard is a host safety net, not the quota system — it stays the backstop that should never fire while the ceiling is live. If the guard's state file (`/var/lib/cargo-freeze-guard/stopped.txt`) is non-empty, treat that as an escalation: admit nothing new until it is empty.
+
+### Eviction rules
+
+- Evict only idle build output: never source, and never a worktree with a running build (a held target-dir lock or an active registry claim/lease exempts it). The ceiling gates new admissions only; it never stops, kills or evicts a running build.
+- Order: `target/debug/incremental` contents first, then whole coldest `target/` dirs, LRU by last use. The goal at the warn line is back above warn, never down to the refuse line.
+- Every eviction is reported — what (path), how many bytes (and entry count), and why — through `scripts/swarm_build.py` (below), in the same shape as the worktree-registry reaper report. Eviction is the only path that deletes build output.
+- Accounting has no double-count: per-worktree `target/` dirs are disjoint by construction, and shared caches (`~/.cargo` registry, any future sccache dir) are counted **once globally**, never attributed per worktree.
+- Cold-rebuild cost, stated honestly: an evicted worktree pays a cold rebuild next time (on the recorded numbers, about 39.76 s cold versus 0.80 s warm for `gsd-scheduler`). When an eviction happens, record its cost in the phase SUMMARY — what was evicted, the bytes reclaimed, and the cold-rebuild cost paid afterwards — instead of presenting eviction as free.
+
+### Commands
+
+```bash
+python3 scripts/swarm_build.py --json   # report: accounted bytes per worktree, shared caches counted once, current band, eviction candidates
+python3 scripts/swarm_build.py --evict  # evict idle output per the rules above; prints what/bytes/why for every eviction
+```
+
 ## Select the scheduler engine
 
 The continuous scheduler in `scripts/swarm_run.py` (`Scheduler`) has two engines. The Python `Scheduler` is the default and the oracle. The native runtime is opt-in: `run_scheduler` in the `swarm._native` extension (crates `gsd-sched-core` and `gsd-python`). This section changes no default.
