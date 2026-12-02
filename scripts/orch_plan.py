@@ -478,7 +478,11 @@ def run(args, ctx) -> dict:
                     risk = risk_override or args.risk_class
                     depth[suffix] = 1 + max((depth[d] for d in deps), default=-1)
                     notes = {"pattern": args.pattern, "brief_excerpt": brief[:2000], "brief_sha256": brief_sha,
-                             "plan_sha256": plan_sha, "required_workbooks": required_workbooks(brief)}
+                             "plan_sha256": plan_sha}
+                    # Python-planner extension for prompt rendering; the Rust engine never renders prompts,
+                    # and parity cases carry no workbook block, so only emit it when non-empty.
+                    if workbooks := required_workbooks(brief):
+                        notes["required_workbooks"] = workbooks
                     if isinstance(gates, dict):
                         notes["gate"] = gates["gate"]
                         notes["gate_for"] = [f"{prefix}-{s}" for s in gates["for"]]

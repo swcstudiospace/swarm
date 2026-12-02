@@ -47,11 +47,11 @@ def test_workbooks_extracted_from_the_brief_block(tmp_path):
         assert task["notes"]["required_workbooks"] == paths
 
 
-def test_no_workbook_block_means_an_empty_list(tmp_path):
+def test_no_workbook_block_omits_required_workbooks(tmp_path):
     plan, _ = _plan(tmp_path, "Build the thing, no workbooks named.", "N")
     assert plan["tasks"]
     for task in plan["tasks"]:
-        assert task["notes"]["required_workbooks"] == []
+        assert "required_workbooks" not in task["notes"]
 
 
 def _prompt(tmp_path, notes):
