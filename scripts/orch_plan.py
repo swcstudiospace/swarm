@@ -63,6 +63,25 @@ def _subject_paths(gates: dict) -> list[str]:
         raise SwarmError(ErrorCode.E_INPUT, "gates.paths is only valid on a review or security gate")
     return paths
 
+WORKBOOK_HEADER = "Required workbooks - read these before anything else:"
+_WORKBOOK_LINE = re.compile(r"^-\s+.+?:\s+(/\S.*)$")
+
+
+def required_workbooks(brief: str) -> list[str]:
+    """Absolute paths listed after the exact workbook header, until the first blank line."""
+    lines = brief.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip() == WORKBOOK_HEADER:
+            paths = []
+            for entry in lines[index + 1:]:
+                if not entry.strip():
+                    break
+                match = _WORKBOOK_LINE.match(entry.strip())
+                if match:
+                    paths.append(match.group(1).strip())
+            return paths
+    return []
+
 PATTERNS: dict[str, list[tuple]] = {
     "feature": [
         ("req", "req.spec", "A02", "Requirements spec + acceptance criteria", [], []),
@@ -459,7 +478,7 @@ def run(args, ctx) -> dict:
                     risk = risk_override or args.risk_class
                     depth[suffix] = 1 + max((depth[d] for d in deps), default=-1)
                     notes = {"pattern": args.pattern, "brief_excerpt": brief[:2000], "brief_sha256": brief_sha,
-                             "plan_sha256": plan_sha}
+                             "plan_sha256": plan_sha, "required_workbooks": required_workbooks(brief)}
                     if isinstance(gates, dict):
                         notes["gate"] = gates["gate"]
                         notes["gate_for"] = [f"{prefix}-{s}" for s in gates["for"]]
