@@ -436,6 +436,27 @@ def test_attempt_history_shows_transitions_attempts_and_last_error(env):
     assert empty["task_known"] is False and empty["transitions"] == [] and empty["attempt"] == 0
 
 
+def test_attempt_history_and_handover_write_carry_correlation_context(env):
+    # Direct handler calls: the registry output schemas do not yet declare the additive id keys.
+    store = make_world(env)
+    store.set_notes("T-be", node_id="node-7")
+    with env.support.caller_scope("A05"):
+        written = env.sh.handover_write(handover_payload())
+        history = env.sh.attempt_history({"task_id": "T-be"})
+        missing = env.sh.attempt_history({"task_id": "T-none"})
+    assert (written["correlation_id"], written["node_id"], written["id_less"]) == ("corr-1", "node-7", False)
+    assert (history["correlation_id"], history["node_id"], history["id_less"]) == ("corr-1", "node-7", False)
+    assert (missing["correlation_id"], missing["node_id"], missing["id_less"]) == ("", "", True)
+
+
+def test_handover_write_explicit_node_id_wins_over_task_context(env):
+    store = make_world(env)
+    store.set_notes("T-be", node_id="node-7")
+    with env.support.caller_scope("A05"):
+        written = env.sh.handover_write(handover_payload(node_id="node-explicit"))
+    assert written["node_id"] == "node-explicit" and written["correlation_id"] == "corr-1"
+
+
 def test_open_questions_are_the_unresolved_needs_of_upstream_and_the_handover(env):
     store = make_world(env)
     env.call("shared_handover_write", "A05", handover_payload())

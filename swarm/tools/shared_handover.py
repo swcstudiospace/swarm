@@ -196,6 +196,27 @@ def _task_view(row: Report) -> Report:
             "risk_class": row.get("risk_class") or "", "depends_on": [d for d in row.get("depends_on") or [] if isinstance(d, str)]}
 
 
+def _task_context(row: Report | None) -> Report:
+    """`swarm.correlation.context_for_task(row)` lazily imported; absent ids are None and `id_less` flags them."""
+    if row is None:
+        return {"correlation_id": None, "node_id": None, "id_less": True}
+    try:
+        from swarm.correlation import context_for_task  # lazy: parallel slice owns this module; avoid import cycles
+
+        ctx = context_for_task(row)
+        try:
+            correlation, node, id_less = ctx["correlation_id"], ctx["node_id"], ctx["id_less"]
+        except Exception:  # noqa: BLE001 - attribute-shaped context
+            correlation, node, id_less = getattr(ctx, "correlation_id", None), getattr(ctx, "node_id", None), getattr(ctx, "id_less", None)
+        correlation = correlation if isinstance(correlation, str) and correlation else None
+        node = node if isinstance(node, str) and node else None
+        return {"correlation_id": correlation, "node_id": node,
+                "id_less": bool(id_less) if isinstance(id_less, bool) else correlation is None}
+    except Exception:  # noqa: BLE001 - correlation module unavailable: fall back to the row's own correlation id
+        correlation = row.get("correlation_id")
+        correlation = correlation if isinstance(correlation, str) and correlation else None
+        return {"correlation_id": correlation, "node_id": None, "id_less": correlation is None}
+
 # ---- handover_write --------------------------------------------------------------------------------------------
 def _correlation(payload: Report, task_id: str) -> str:
     row = ho.read_task(task_id)
@@ -222,6 +243,10 @@ def handover_write(payload: Report) -> Report:
         if sender != caller:
             return _invalid("from_agent", f"from_agent {sender!r} must be the calling agent id {caller}; identity cannot be set by payload")
         task_id = _task_id(payload)
+        ctx = _task_context(ho.read_task(task_id))
+        explicit_node = payload.get("node_id")
+        # An explicit document node_id wins and is never overwritten; otherwise the task context supplies it.
+        node_id = explicit_node if isinstance(explicit_node, str) and explicit_node else ctx["node_id"]
         doc = {
             "task_id": task_id, "correlation_id": _correlation(payload, task_id), "from_agent": caller,
             "to_agent": payload["to_agent"], "goal": payload["goal"],
@@ -231,12 +256,16 @@ def handover_write(payload: Report) -> Report:
             "constraints": payload.get("constraints", []),
             "verification": payload.get("verification", {"status": "unverified", "confidence": 0.0, "checks": []}),
         }
+        if node_id is not None and "node_id" in (ho._schema().get("properties") or {}):
+            # Stamp the stored document only where the handover schema declares node_id; the ids always
+            # surface in the SUCCESS result below, so a schema without node_id never makes the write invalid.
+            doc["node_id"] = node_id
         written = ho.write_handover(doc)
         status = ho.handover_status(task_id, correlation_id=doc["correlation_id"], seq=written["seq"])
         return {"state": "SUCCESS", "handover_id": written["handover_id"], "ref": written["ref"], "seq": written["seq"],
                 "digest": written["digest"], "bytes": written["bytes"], "summarized": written["summarized"],
-                "duplicate": written["duplicate"], "redacted": written["redacted"], "status": status["status"]}
-
+                "duplicate": written["duplicate"], "redacted": written["redacted"], "status": status["status"],
+                "correlation_id": doc["correlation_id"] or "", "node_id": node_id or "", "id_less": not bool(doc["correlation_id"])}
     return _reply(payload, lambda: _guarded(work))
 
 
@@ -856,16 +885,19 @@ def attempt_history(payload: Report) -> Report:
         with ho.StoreReader() as store:
             row = store.task(task_id)
             view = _history_view(store, task_id, row) if row else {}
+        ctx = _task_context(row)
         base = {"state": "SUCCESS", "task_known": row is not None, "task_state": "", "attempt": 0, "max_attempts": 0,
                 "rework_loops": 0, "max_rework_loops": MAX_REWORK_LOOPS, "retries_left": 0, "transition_count": 0,
-                "transitions": [], "last_error": ""}
+                "transitions": [], "last_error": "",
+                "correlation_id": ctx["correlation_id"] or "", "node_id": ctx["node_id"] or "", "id_less": ctx["id_less"]}
         if view:
             view["task_state"] = view.pop("state")
             base.update(view)
+            # `view` has no id fields, but keep the context authoritative if that ever changes.
+            base.update({"correlation_id": ctx["correlation_id"] or "", "node_id": ctx["node_id"] or "", "id_less": ctx["id_less"]})
         return _scrub(base, _lease_ids(row))
 
     return _reply(payload, lambda: _guarded(work))
-
 
 def lease_state(payload: Report) -> Report:
     def work() -> Report:

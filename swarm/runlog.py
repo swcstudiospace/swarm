@@ -161,18 +161,26 @@ def digest_events(path: str | Path) -> dict[str, Any]:
 
 
 def emit(event_type: str, payload: Mapping[str, object], *, source: str, correlation_id: str | None = None,
-         task_id: str | None = None, root: str | Path | None = None, tee: bool = True) -> dict[str, Any]:
+         task_id: str | None = None, node_id: str | None = None, root: str | Path | None = None, tee: bool = True) -> dict[str, Any]:
     """Append one record to the run log; `tee=False` (dry runs) keeps it local and never sends it to substrate. Lease ids
     are dropped from the payload (`redact_leases`), then secrets are replaced (`redact.redact`) in everything but the identifier
-    fields `_ID_KEYS`; the caller's own payload object is left as it is."""
+    fields `_ID_KEYS`; the caller's own payload object is left as it is. A validated `node_id` is stamped onto the
+    record payload (never a new top-level record key, so the record shape stays stable); an invalid one is dropped."""
     log_file = _log_file(root, create=True)
+    valid_node_id: str | None = None
+    if node_id is not None:
+        from .correlation import validate_id  # lazy: correlation is dependency-free, this keeps the cycle impossible
+        valid_node_id = validate_id(node_id, "node_id")
+    clean_payload = _redact_payload(payload)
+    if valid_node_id is not None and isinstance(clean_payload, dict):
+        clean_payload["node_id"] = valid_node_id
     record: dict[str, Any] = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "type": event_type,
         "source": source,
         "correlation_id": correlation_id,
         "task_id": task_id,
-        "payload": _redact_payload(payload),
+        "payload": clean_payload,
         "msg_id": uuid.uuid4().hex,
     }
     _maybe_rotate(log_file)
