@@ -63,7 +63,7 @@ use crate::{obj_get, Json, SeamError};
 pub const JSON_BLOCK_PATTERN: &str = r"```json\s*(\{.*?\})\s*```";
 
 /// SHA-256 of `swarm/schemas/task.result.v1.json`, the file `TASK_RESULT` was written from.
-pub const SCHEMA_SHA256: &str = "56c5bf8677406a651e3b32724d71ff3bf9362ea26e0552f8e754f380f2fa7638";
+pub const SCHEMA_SHA256: &str = "79d768b2c5e4a07ca1b6adb6e10317d20cfa481425030be41b4035818babe67c";
 
 /// The `state` values the schema allows, in the schema's order.
 pub const STATES: [&str; 4] = ["IN_PROGRESS", "IN_REVIEW", "FAILED", "BLOCKED"];
