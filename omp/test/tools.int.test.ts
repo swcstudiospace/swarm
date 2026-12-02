@@ -80,7 +80,11 @@ async function lease(tool: FakePi["tool"], ctx: ExtensionContext, id: string): P
 const RESULT = {
   task_id: "H-patch",
   state: "IN_REVIEW",
-  outputs: [{ kind: "code.patch", uri: "file://patch.diff", version: "1", digest: "" }],
+  outputs: [{ kind: "code.patch", uri: "file://patch.diff", version: "1", digest: "sha256:fixture" }],
+  evidence: {
+    tests: { command: "bun test", exit_code: 0, passed: 1, failed: 0 },
+    deslop: { performed: true, tool: "fixture" },
+  },
   summary_md: "patched",
 };
 
