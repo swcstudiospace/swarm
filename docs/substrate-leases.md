@@ -237,3 +237,142 @@ reaper cycle (q2) of warn data** showing zero unexpected `would-refuse`
 volume (or A01 explicitly shortening the window on the data). Rollback is
 one line: flip the flag back; the warn event stays on so the next attempt
 re-measures instead of re-arguing.
+
+## Lease contract for external consumers (swarm-lease-contract.v1)
+
+This section publishes the lease semantics above as a frozen external
+contract, **swarm-lease-contract.v1**. It extends — and never forks — the
+behaviour documented in the sections above and implemented in
+`swarm/substrate_lease.py` and `crates/gsd-sched-core/src/lease_contract.rs`.
+It is the contract an external consumer may code against without reading the
+runner's internals; publishing it unblocks **claude-ultrathink Phase 3**,
+which consumes these semantics from outside the swarm runner.
+
+### Versioning
+
+- The version string is exactly `swarm-lease-contract.v1`. A consumer pins
+  that string; it does not pin a runner release.
+- Within v1, changes are **additive only**: new fields in replies, new
+  trail or run-log events, and new refusal reasons may appear, and v1
+  consumers must ignore ones they do not recognise. Additive fields never
+  break v1.
+- Any change to the meaning, required fields, timing or fencing of an
+  existing operation is breaking and therefore ships under a **new version
+  string** (for example `swarm-lease-contract.v2`), never as a silent edit
+  to v1. The semantics below do not change under the v1 string.
+- The `swarm.tool` contract is unchanged by this publication, because no
+  tool surface changes: no tool is added, removed, renamed or given new or
+  changed parameters. This section only names and freezes semantics that
+  the existing substrate calls (`graph_claim`, `graph_heartbeat`,
+  `graph_release`, `graph_complete`) already implement, so existing tool
+  callers and the substrate wire calls they make are unaffected.
+
+### Semantics a consumer may rely on
+
+**Acquire.** A consumer acquires a node with
+`graph_claim {graph_id, node_id, session_id, ttl_seconds}` (§Lifecycle,
+§"Graph lease contract"). The requested TTL is `SWARM_LEASE_TTL_S`, default
+**900** seconds, clamped to **[30, 86400]**. A value that is not a whole
+number is rejected with `E-INPUT` before any request is sent. Only a
+`claimed: true` reply carrying a `lease_id` authorises work on the node; a
+denial means another session holds a live lease and the work is not
+dispatched (§"Outcomes of a claim").
+
+**Renew.** While a lease is held, the keeper beats it every **TTL/3**
+(§"Heartbeats and refusals"), so two beats can be missed before the lease
+lapses. This lease heartbeat is **not** the 10 s telemetry heartbeat: the
+manifest's `SWARM_HEARTBEAT_S` default of 10.0 drives the run/telemetry
+heartbeat (`swarm.run.heartbeat`), while the lease keeper uses TTL/3
+(default 900/3 = 300 s). Same word, unrelated clocks (see the heartbeat
+disambiguation in §"Graph lease contract").
+
+**Expire.** A lease whose beats stop lapses one TTL after the last beat,
+and the node frees itself with no reaper on the path (§"A dead replica").
+Until the lapse, every other claim on the node is denied, so two holders
+never hold the node at once. A holder that finds its own lease expired may
+re-claim as the same session; the node comes back under a new `lease_id`
+(`reclaimed` in the trail) only if nobody else took it in the meantime.
+
+**Release.** `graph_release` is **fenced on the held `lease_id`**: only the
+holder, presenting the `lease_id` it was granted, can release the node
+(§Lifecycle). A process with no lease in memory claims first as the
+producer and only then settles — it never settles on an empty fence.
+
+**Complete.** Completion on DONE is `graph_complete`, likewise **fenced on
+the held `lease_id`** (§Lifecycle). The producer's lease is held through
+review precisely so this fencing holds when review ends; CHANGES_REQUESTED
+instead releases and then re-claims, so the trail reads `released` then
+`claim`.
+
+**Takeover.** A node changes hands **only via a fresh `graph_claim` once
+the node is free** — after release, completion or expiry (§"A dead
+replica"; the next claimant's grant is recorded as `stolen`). `force` is
+never sent: taking a node off another holder is an operator action, and no
+swarm token is an operator (§Identity). A consumer must never try to seize
+a live lease; it waits, and claims again once the node is free.
+
+**Cooperative cancel.** Stopping a dispatch SIGTERMs the agent session's
+(or gate script's) **process group** and SIGKILLs whatever remains after
+`STOP_GRACE_S` (**10 s**) (§"Heartbeats and refusals"). The stop is
+cooperative but bounded: partial output is kept in `results/`, the result
+of a stopped dispatch is **never applied**, and the task ends FAILED rather
+than RETRY, so the existing ladder to ESCALATED bounds repeated stops.
+
+**Evidence left behind.** Every transition is observable without trusting
+the holder's word. The substrate trail records the lease events —
+`claim`, `renewed` (a same-holder re-claim of a live lease), `reclaimed`
+(a re-claim after expiry), `stolen` (the first grant after a lapse),
+`released` and `complete` — and the Task Store mirror `notes.lease` holds
+the latest lease state (`held`, `denied`, `refused`, `unleased`,
+`released`, `completed`, `lost`, `unsettled`, with holder and expiry as
+they apply) (§"The mirror in the Task Store"). The runner additionally
+emits the run-log types `lease.denied`, `lease.unleased`, `lease.refused`,
+`lease.lost` and `lease.unsettled` (§"Run-log types"). No `lease_id` ever
+appears in a run-log event (`redact_leases`); the mirror and the substrate
+trail are where a lease id may be read.
+
+### Failure semantics: an unreachable lease service
+
+Two statements are both true, and a consumer must hold them apart:
+
+- **Under swarm-lease-contract.v1, new acquires fail closed.** When the
+  lease service gives no answer, a server error, or no Graph ID bound to
+  the run, a *new* acquire does not dispatch the work unleased: the task
+  stays where it was, is recorded as waiting, and is retried on the next
+  round (`waiting on leases`, §"Outcomes of a claim" and §"Graph lease
+  contract").
+- **The current runner still ships warn-first.** That fail-closed
+  behaviour sits behind the `FailClosedReversal` flag, which defaults to
+  the current fail-open behaviour: today an unreachable lease service
+  still dispatches, recorded as `unleased` with a warning, and every
+  acquire that *would* have been refused under fail-closed emits a warn
+  event while dispatching anyway (§"Graph lease contract"). Enforcement
+  follows the gates named there; until the flag flips, a consumer that
+  needs the v1 guarantee must treat an `unleased` record as exactly what
+  it says — work ran without a lease — not as a v1 acquire.
+
+Either way, an outage does not disturb existing holders: a holder keeps its
+lease until expiry, the keeper retries a beat that gets no answer after
+`min(TTL/3, 30 s)` rather than on the normal beat, and no other consumer
+can take the node while that lease is live. When the service returns there
+is no thundering reclaim: held leases simply resume beating on their own
+due times, waiting acquires are retried round by round, and a node is
+handed over only by the ordinary fresh-claim path above.
+
+### Conformance
+
+The conformance suite for this contract is
+`tests/test_lease_conformance.py`. An external implementation runs it by
+implementing the suite's factory — the one seam the suite requires, which
+constructs the implementation under test (its lease client and keeper, or
+an adapter onto them) against an ephemeral lease service — and then
+running the suite's named cases, one per guarantee above: acquire and the
+TTL default and clamp, `E-INPUT` on a non-integer TTL, renew at TTL/3 with
+two missed beats before lapse, expiry freeing the node, release and
+complete fenced on `lease_id`, takeover only by fresh claim with `force`
+never sent, cooperative cancel (SIGTERM the group, SIGKILL after 10 s, and
+the result never applied), the evidence trail each transition leaves, and
+fail-closed behaviour for new acquires while existing holders keep their
+leases. An implementation conforms to swarm-lease-contract.v1 when every
+named case passes unmodified; a case an implementation cannot run is a
+failed case, not a skipped guarantee.
