@@ -28,7 +28,12 @@ def _counts(tmp_path):
 
 
 def _corrs(tmp_path, like):
-    con = sqlite3.connect(tmp_path / ".swarm" / "tasks.db")
+    db = tmp_path / ".swarm" / "tasks.db"
+    if not db.exists():
+        # Plan validation can refuse before the store is ever created:
+        # a missing db means no correlations were recorded.
+        return set()
+    con = sqlite3.connect(db)
     try:
         return {r[0] for r in con.execute("SELECT correlation_id FROM tasks WHERE task_id LIKE ?", (like,))}
     finally:
