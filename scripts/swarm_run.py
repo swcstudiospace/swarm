@@ -61,6 +61,7 @@ siblings.
 from __future__ import annotations
 import codecs
 import queue
+import hashlib
 import importlib
 import json
 import logging
@@ -288,6 +289,9 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
             f"{listed}\n"
             "If any listed file is missing or unreadable, finish FAILED with error code E-DEP, "
             "naming the missing or unreadable path, and do no domain work.\n"
+            "Include in your result JSON a \"workbook_digests\" object mapping each listed absolute path to the "
+            "lowercase hex sha256 of that file's bytes, computed after reading it. An IN_REVIEW result without a "
+            "matching digest for every listed workbook is refused mechanically.\n"
         )
     gate_note = ""
     if notes.get("gate"):
@@ -1039,6 +1043,15 @@ def canned_result(task: dict, agent: dict) -> str:
         payload = {"task_id": task["task_id"], "state": "IN_REVIEW",
                    "outputs": [{"kind": task["capability"], "uri": f"dry://{task['task_id']}", "version": "1", "digest": ""}],
                    "metrics": {}, "summary_md": f"dry-run output of {agent['id']} for {task['title']}"}
+    workbooks = notes.get("required_workbooks") or []
+    if workbooks:
+        digests = {}
+        for path in workbooks:
+            try:
+                digests[path] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            except OSError:
+                continue
+        payload["workbook_digests"] = digests
     return f"dry-run\n```json\n{json.dumps(payload)}\n```"
 
 

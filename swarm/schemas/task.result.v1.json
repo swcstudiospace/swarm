@@ -33,7 +33,8 @@
         "properties": {"verdict": {"type": "string"}, "findings": {"type": "array"}}
       }
     },
-    "gate": {"type": "string"}
+    "gate": {"type": "string"},
+    "workbook_digests": {"type": "object", "additionalProperties": {"type": "string"}}
   },
   "additionalProperties": true
 }
