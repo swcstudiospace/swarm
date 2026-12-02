@@ -195,6 +195,46 @@ def _require_assigned(task: dict[str, Any], caller: str) -> None:
                         "reason": f"caller is not the agent assigned to the task (assigned: {assigned or 'none'})"})
 
 
+def _ctx_field(ctx: Any, key: str) -> Any:
+    try:
+        return ctx[key]  # CorrelationContext supports mapping access; plain dicts too
+    except Exception:  # noqa: BLE001 - fall back to attribute access for dataclass-shaped contexts
+        return getattr(ctx, key, None)
+
+
+def _context_dict(ctx: Any) -> dict[str, Any]:
+    correlation = _ctx_field(ctx, "correlation_id")
+    node = _ctx_field(ctx, "node_id")
+    correlation = correlation if isinstance(correlation, str) and correlation else None
+    node = node if isinstance(node, str) and node else None
+    id_less = _ctx_field(ctx, "id_less")
+    return {"correlation_id": correlation, "node_id": node,
+            "id_less": bool(id_less) if isinstance(id_less, bool) else correlation is None}
+
+
+def _task_context(task: dict[str, Any] | None) -> dict[str, Any]:
+    """`swarm.correlation.context_for_task(row)` lazily imported; absent ids are None and `id_less` flags them."""
+    if task is None:
+        return {"correlation_id": None, "node_id": None, "id_less": True}
+    try:
+        from swarm.correlation import context_for_task  # lazy: parallel slice owns this module; avoid import cycles
+
+        return _context_dict(context_for_task(task))
+    except Exception:  # noqa: BLE001 - correlation module unavailable: fall back to the row's own correlation id
+        correlation = task.get("correlation_id")
+        correlation = correlation if isinstance(correlation, str) and correlation else None
+        return {"correlation_id": correlation, "node_id": None, "id_less": correlation is None}
+
+
+def _env_context() -> dict[str, Any]:
+    try:
+        from swarm.correlation import context_from_env  # lazy, as above
+
+        return _context_dict(context_from_env())
+    except Exception:  # noqa: BLE001 - no env context available
+        return {"correlation_id": None, "node_id": None, "id_less": True}
+
+
 def _run_id(task: dict[str, Any]) -> str:
     return f"{task['task_id']}.a{max(int(task.get('attempt') or 0), 1)}"
 
@@ -218,12 +258,17 @@ def _carried_calls(run_id: str) -> int:
 def _emit_activity(task: dict[str, Any], caller: str, text: str) -> None:
     from swarm.telemetry import Telemetry, refresh_live
 
+    ctx = _task_context(task)
     run_id = _run_id(task)
     calls = _carried_calls(run_id)
     telemetry = Telemetry(correlation_id=task["correlation_id"], clock=CLOCK, tee=False, live=False)
-    telemetry.emit("swarm.run.activity", {"run_id": run_id, "agent": caller, "tool": "shared_status_report", "text": text,
-                                          "tool_calls": calls, "turns": 0, "tokens": 0},
-                   task_id=task["task_id"], local_only=True)
+    payload: dict[str, Any] = {"run_id": run_id, "agent": caller, "tool": "shared_status_report", "text": text,
+                               "tool_calls": calls, "turns": 0, "tokens": 0,
+                               "correlation_id": ctx["correlation_id"] or task.get("correlation_id") or "",
+                               "node_id": ctx["node_id"]}
+    if ctx["id_less"]:
+        payload["id_less"] = True
+    telemetry.emit("swarm.run.activity", payload, task_id=task["task_id"], local_only=True)
     # Fail-open. With no scheduler this derives live.json from the event above. During `swarm_run` the refresh refuses to
     # replace the scheduler's fresh file; that producer reads the status file written by `status_report` itself
     # (`Telemetry._fold_external`), so the report still reaches the bar.
@@ -249,17 +294,25 @@ def status_report(payload: dict[str, Any]) -> dict[str, Any]:
         caller = _caller()
         task = _require_task(task_id)
         _require_assigned(task, caller)
+        ctx = _task_context(task)
 
         record = {"kind": kind, "step": _text(step), "percent": percent, "note": _text(note) if note else None}
         path = _status_path(task_id)
         previous = _read_json(path)
         now = CLOCK.wall()
-        base = {"state": "SUCCESS", "task_id": task_id, "kind": kind, "step": record["step"]}
+        base: dict[str, Any] = {"state": "SUCCESS", "task_id": task_id, "kind": kind, "step": record["step"],
+                                "correlation_id": ctx["correlation_id"] or task.get("correlation_id") or "",
+                                "node_id": ctx["node_id"] or ""}
+        if ctx["id_less"]:
+            base["id_less"] = True
         if previous is not None and all(previous.get(key) == value for key, value in record.items()):
             return {**base, "recorded": False, "emitted": False, "seq": int(previous.get("seq") or 1)}
         seq = int(previous.get("seq") or 0) + 1 if previous else 1
-        _atomic_json(path, {"task_id": task_id, "correlation_id": task["correlation_id"], "agent": caller,
-                            **record, "updated_wall": now, "seq": seq})
+        file_record: dict[str, Any] = {"task_id": task_id, "correlation_id": task["correlation_id"], "agent": caller,
+                                       "node_id": ctx["node_id"], **record, "updated_wall": now, "seq": seq}
+        if ctx["id_less"]:
+            file_record["id_less"] = True
+        _atomic_json(path, file_record)
         since = now - float(previous["updated_wall"]) if previous and isinstance(previous.get("updated_wall"), (int, float)) else None
         # a burst of progress reports is one event per second; a state change (blocked/done) is always worth an event
         throttled = (since is not None and 0 <= since < STATUS_EMIT_INTERVAL_S
@@ -543,21 +596,30 @@ def log_emit(payload: dict[str, Any]) -> dict[str, Any]:
         if task_id is not None:
             task_id = _name(payload, "task_id")
         caller = _caller()
+        explicit_node = payload.get("node_id")
+        if explicit_node is not None:
+            explicit_node = _name(payload, "node_id")  # validated; an explicit payload node_id wins over the task's
+        task = _load_task(task_id) if task_id is not None else None
+        ctx = _task_context(task) if task is not None else _env_context()
         correlation_id = payload.get("correlation_id")
         if correlation_id is not None:
             correlation_id = _name(payload, "correlation_id")
-        elif task_id is not None:
-            task = _load_task(task_id)
-            correlation_id = task["correlation_id"] if task else None
+        elif ctx["correlation_id"] is not None:
+            correlation_id = ctx["correlation_id"]
+        elif task is not None and isinstance(task.get("correlation_id"), str) and task.get("correlation_id"):
+            correlation_id = task["correlation_id"]
         if correlation_id is None:
             correlation_id = latest_correlation()
-        body = {"level": level, "message": _text(message, LOG_MESSAGE_MAX), "agent": caller,
-                "fields": {name: (_text(v, LOG_FIELD_VALUE_CLIP) if isinstance(v, str) else v)
-                           for name, v in cast(dict[str, Any], redact(fields)).items()}}  # redact() copies a dict; its annotation is object
+        node_id = explicit_node if explicit_node is not None else ctx["node_id"]
+        body: dict[str, Any] = {"level": level, "message": _text(message, LOG_MESSAGE_MAX), "agent": caller,
+                                "fields": {name: (_text(v, LOG_FIELD_VALUE_CLIP) if isinstance(v, str) else v)
+                                           for name, v in cast(dict[str, Any], redact(fields)).items()}}  # redact() copies a dict; its annotation is object
+        if node_id is not None:
+            body["node_id"] = node_id
         record = runlog.emit("agent.log", body, source=f"agent.{caller}", correlation_id=correlation_id, task_id=task_id,
                              tee=False)
         return {"state": "SUCCESS", "msg_id": record["msg_id"], "level": level, "correlation_id": correlation_id or "",
-                "task_id": task_id or ""}
+                "task_id": task_id or "", "node_id": node_id or "", "id_less": correlation_id is None}
 
     return _guarded(payload, run)
 

@@ -595,6 +595,15 @@
               "stale",
               "malformed"
             ]
+          },
+          "correlation_id": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "id_less": {
+            "type": "boolean"
           }
         }
       },
@@ -2292,6 +2301,15 @@
           },
           "last_error": {
             "type": "string"
+          },
+          "correlation_id": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "id_less": {
+            "type": "boolean"
           }
         }
       },
@@ -2679,6 +2697,15 @@
           "seq": {
             "type": "integer",
             "minimum": 1
+          },
+          "correlation_id": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "id_less": {
+            "type": "boolean"
           }
         }
       },
@@ -3465,6 +3492,12 @@
           },
           "task_id": {
             "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "id_less": {
+            "type": "boolean"
           }
         }
       },

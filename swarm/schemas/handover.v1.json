@@ -35,6 +35,10 @@
       "type": "string",
       "minLength": 1
     },
+    "node_id": {
+      "type": "string",
+      "minLength": 1
+    },
     "task_id": {
       "type": "string",
       "minLength": 1

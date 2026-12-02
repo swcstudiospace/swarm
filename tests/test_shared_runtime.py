@@ -89,13 +89,23 @@ def test_status_report_validates_every_field(store, field, bad):
 def test_status_report_records_latest_status_and_emits_a_schema_valid_activity_event(store, clock):
     out = report(store, percent=40, note="halfway")
     assert out == {"state": "SUCCESS", "task_id": "T-be", "kind": "progress", "step": "reading",
-                   "recorded": True, "emitted": True, "seq": 1}
+                   "recorded": True, "emitted": True, "seq": 1, "correlation_id": "C1", "node_id": ""}
     doc = json.loads((swarm_dir() / "status" / "T-be.json").read_text())
     assert (doc["agent"], doc["percent"], doc["note"], doc["correlation_id"], doc["updated_wall"]) == ("A05", 40, "halfway", "C1", clock.wall())
     [event] = events("swarm.run.activity")
     assert event["task_id"] == "T-be" and event["correlation_id"] == "C1" and event["payload"]["run_id"] == "T-be.a1"
     assert event["payload"]["agent"] == "A05" and "reading" in event["payload"]["text"] and "40%" in event["payload"]["text"]
     assert validate(event, load_schema("swarm.event.v1")) == []
+
+
+def test_status_report_carries_task_correlation_context_in_file_event_and_result(store):
+    store.set_notes("T-be", node_id="node-7")
+    out = report(store)
+    assert (out["correlation_id"], out["node_id"]) == ("C1", "node-7") and "id_less" not in out
+    doc = json.loads((swarm_dir() / "status" / "T-be.json").read_text())
+    assert (doc["correlation_id"], doc["node_id"]) == ("C1", "node-7")
+    [event] = events("swarm.run.activity")
+    assert (event["payload"]["correlation_id"], event["payload"]["node_id"]) == ("C1", "node-7")
 
 
 def test_status_report_is_idempotent_and_throttles_progress_bursts(store, clock):
@@ -474,13 +484,27 @@ def test_log_emit_writes_one_agent_log_event_with_ids(store):
                                 "fields": {"files": 3, "ok": True, "name": "x", "ratio": 0.5, "none": None}}
 
 
-def test_log_emit_correlation_precedence(store, tmp_path):
-    (tmp_path / ".swarm" / "latest_correlation").write_text("C-latest\n")
-    assert log()["correlation_id"] == "C-latest"
-    assert log(task_id="T-be")["correlation_id"] == "C1"
-    assert log(task_id="T-be", correlation_id="C-explicit")["correlation_id"] == "C-explicit"
-    assert log(task_id="T-unknown")["correlation_id"] == "C-latest"  # a log line never fails on an unknown task
+def test_log_emit_carries_task_node_id_and_explicit_node_id_wins(store):
+    store.set_notes("T-be", node_id="node-7")
+    out = log(task_id="T-be")
+    assert (out["correlation_id"], out["node_id"], out["id_less"]) == ("C1", "node-7", False)
+    assert log(task_id="T-be", node_id="node-explicit")["node_id"] == "node-explicit"
+    first, second = events("agent.log")
+    assert first["payload"]["node_id"] == "node-7" and second["payload"]["node_id"] == "node-explicit"
 
+
+def test_log_emit_flags_id_less_when_no_id_resolves(monkeypatch):
+    monkeypatch.delenv("SWARM_CORRELATION_ID", raising=False)
+    monkeypatch.delenv("SWARM_NODE_ID", raising=False)
+    out = log()
+    assert (out["correlation_id"], out["node_id"], out["id_less"]) == ("", "", True)
+    [event] = events("agent.log")
+    assert "node_id" not in event["payload"]
+
+
+def test_log_emit_validates_payload_node_id(store):
+    out = log(task_id="T-be", node_id="../x")
+    assert out["state"] == "INVALID_INPUT" and out["field"] == "node_id" and events("agent.log") == []
 
 @pytest.mark.parametrize("kw", [{"level": "loud"}, {"message": ""}, {"message": "x" * 501}, {"fields": {f"f{i}": i for i in range(21)}},
                                 {"fields": {"nested": {"a": 1}}}, {"fields": {"list": [1]}}, {"fields": []}, {"task_id": "../x"}])

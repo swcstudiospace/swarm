@@ -278,6 +278,17 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
         rework = "\n## Rework feedback (CHANGES_REQUESTED)\nAddress every finding below before reporting IN_REVIEW:\n" \
                  + json.dumps(notes["feedback"], indent=2)
     lane_note = lane_section(notes)
+    workbook_note = ""
+    workbooks = notes.get("required_workbooks") or []
+    if workbooks:
+        listed = "\n".join(f"- {path}" for path in workbooks)
+        workbook_note = (
+            "## Required workbooks - read these before anything else\n"
+            "Read every file listed below in full before any other work:\n"
+            f"{listed}\n"
+            "If any listed file is missing or unreadable, finish FAILED with error code E-DEP, "
+            "naming the missing or unreadable path, and do no domain work.\n"
+        )
     gate_note = ""
     if notes.get("gate"):
         gate_note = (f"\n## Gate instructions\nYou are issuing the **{notes['gate']}** gate for tasks {notes['gate_for']}. "
@@ -295,7 +306,7 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
 
 ## Brief
 {notes.get('brief_excerpt', '')}
-{lane_note}
+{lane_note}{workbook_note}
 ## Working repository
 {repo}
 Swarm runtime lives at {ROOT} (scripts: `python3 {ROOT}/scripts/<script>.py --root {repo} --task-id {task['task_id']} --correlation-id {task['correlation_id']} --json`).
