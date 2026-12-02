@@ -413,7 +413,7 @@ def _document(counts: dict[str, int], stalled: int, runs: list[dict[str, Any]], 
                         and longest_waiting_s > _pool_stall_after())
     pool: dict[str, Any] = {"pool_id": correlation_id, "correlation_id": correlation_id, "capacity": max_parallel,
                             "effective_parallel": effective_parallel, "state": state, "lanes": lanes, "claims": [],
-                            "stalled": pool_stalled}
+                            "stalled": pool_stalled, "workflow_stage_projection": None}
     if pool_stalled:
         pool["stall_reason"] = "waiting_no_running"
     return {

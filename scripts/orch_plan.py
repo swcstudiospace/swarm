@@ -44,6 +44,7 @@ from swarm.paths import swarm_dir  # noqa: E402
 from swarm.errors import SwarmError, ErrorCode  # noqa: E402
 from swarm import atomic_file, substrate_client, substrate_tee  # noqa: E402
 from swarm.blast_radius import lane_notes, load_slices, parallel_rows  # noqa: E402
+from swarm.graph_intake import schedule_waves, validate_graph  # noqa: E402
 from swarm.envelope import build_envelope, sign_envelope, verify_envelope, real_key_configured, signing_config_error  # noqa: E402
 
 _LOG = logging.getLogger("swarm.orch_plan")
@@ -185,6 +186,7 @@ def _budget(risk: str) -> dict:
 
 def load_custom(path: Path) -> list[tuple]:
     data = json.loads(path.read_text(encoding="utf-8"))
+    validate_graph(data["tasks"])  # refuse invalid graphs before any row (or store write) is built
     rows = []
     for t in data["tasks"]:
         if re.search(r"\.r\d+$", str(t["id"])):  # rework reruns take <task>.rN; a planned task must not claim that name
@@ -206,6 +208,24 @@ def load_custom(path: Path) -> list[tuple]:
         gates = t.get("gates")  # None → derived; [] → none; {"gate":..,"for":[..]} → gate task
         rows.append((t["id"], t["capability"], agent, t.get("title", t["id"]), t.get("depends_on", []), gates,
                      t.get("risk_class"), t.get("acceptance", [])))
+    # Synthesize gate tasks for gate kinds plain rows require via their gates list (e.g. orch_from_graph
+    # medium tasks carry ["review", "quality"]): without a gate row for a kind, the plan can never reach DONE.
+    gate_map = {"quality": ("gate.quality", "A08"), "review": ("gate.review", "A09"),
+                "security": ("gate.security", "A10"), "release": ("release.plan", "A12")}
+    synthesized: list[str] = []
+    for kind, (gate_capability, gate_agent) in gate_map.items():
+        requiring = [r[0] for r in rows if isinstance(r[5], list) and kind in r[5]]
+        if not requiring:
+            continue
+        if any(isinstance(r[5], dict) and r[5].get("gate") == kind for r in rows):
+            continue
+        deps = list(requiring)
+        if kind == "release":  # the release gate runs after every other synthesized gate present
+            deps += [gate_id for gate_id in synthesized if gate_id not in deps]
+        gate_id = f"gate-{kind}"
+        rows.append((gate_id, gate_capability, gate_agent, f"{kind} gate (synthesized for custom plan)",
+                     deps, {"gate": kind, "for": list(requiring)}, None, []))
+        synthesized.append(gate_id)
     return rows
 
 
@@ -307,16 +327,19 @@ def _write_text_atomic(path: Path, text: str) -> None:
         raise
 
 
-def _reuse_result(store: TaskStore, ctx, corr: str, pattern: str) -> dict:
+def _reuse_result(store: TaskStore, ctx, corr: str, pattern: str, waves: list | None = None) -> dict:
     # corr comes from the Task Store here, not argv: re-check it before it names a file (WR-05)
     plan_file = swarm_dir(ctx.root, create=True) / "plans" / f"{check_task_id(corr, 'correlation id')}.json"
     recorded = str(plan_file) if _read_plan_tasks(plan_file) is not None else None
     tasks = _tasks_from_store(store, corr)
     ctx.correlation_id = corr
-    return _execution_result(store, ctx, {
+    result = {
         "status": "ok", "correlation_id": corr, "pattern": pattern, "reused": True, "tasks": tasks,
         "plan_file": recorded,
-        "summary": f"reused existing plan for correlation {corr} ({len(tasks)} tasks, no changes)"})
+        "summary": f"reused existing plan for correlation {corr} ({len(tasks)} tasks, no changes)"}
+    if waves is not None:
+        result["waves"] = waves
+    return _execution_result(store, ctx, result)
 
 
 _JS_SAFE_INT = 2 ** 53 - 1
@@ -423,9 +446,11 @@ def run(args, ctx) -> dict:
     corr = ctx.correlation_id or str(uuid.uuid4())
     if args.plan and (args.slices or args.slices_json or "```blast-radii" in brief):
         raise SwarmError(ErrorCode.E_INPUT, "--plan is a custom DAG; it cannot be combined with blast-radius slices")
+    waves: list | None = None
     if args.plan:
         args.pattern = "custom"
         rows = [_as_row(row) for row in load_custom(Path(args.plan))]
+        waves = schedule_waves([{"id": r[0], "depends_on": list(r[4])} for r in rows])
     else:
         slices = load_slices(brief=brief, slices_json=args.slices_json, slices_path=args.slices)
         if slices is not None:
@@ -441,9 +466,12 @@ def run(args, ctx) -> dict:
     if ctx.dry_run:
         prefix = args.prefix or _derived_prefix(corr, 4)
         lead = f"parallel blast radii: {lanes} lanes, Greptile review after merge; " if lanes else ""
-        return {"status": "ok", "correlation_id": corr, "pattern": args.pattern, "dry_run": True,
+        dry = {"status": "ok", "correlation_id": corr, "pattern": args.pattern, "dry_run": True,
                 "tasks": [{"task_id": f"{prefix}-{r[0]}", "capability": r[1], "agent": r[2], "depends_on": r[4]} for r in rows],
                 "summary": f"dry-run: {lead}would create {len(rows)} tasks"}
+        if waves is not None:
+            dry["waves"] = waves
+        return dry
 
     if not any(os.environ.get(name) == "1" for name in ("SWARM_AGENT_SESSION", "SWARM_CHILD")):
         error = signing_config_error()
@@ -479,6 +507,9 @@ def run(args, ctx) -> dict:
                     depth[suffix] = 1 + max((depth[d] for d in deps), default=-1)
                     notes = {"pattern": args.pattern, "brief_excerpt": brief[:2000], "brief_sha256": brief_sha,
                              "plan_sha256": plan_sha}
+                    # Custom graph node id (S6); plan_sha hashes rows, not notes, so this does not disturb reuse.
+                    if args.pattern == "custom":
+                        notes["graph_node"] = suffix
                     # Python-planner extension for prompt rendering; the Rust engine never renders prompts,
                     # and parity cases carry no workbook block, so only emit it when non-empty.
                     if workbooks := required_workbooks(brief):
@@ -505,10 +536,12 @@ def run(args, ctx) -> dict:
         raise SwarmError(ErrorCode.E_CONTRACT, f"prefix {prefix} already in use; pass a new --prefix") from e
 
     if reused is not None:
-        return _reuse_result(store, ctx, reused, args.pattern)
+        return _reuse_result(store, ctx, reused, args.pattern, waves=waves)
 
     plan = {"correlation_id": corr, "pattern": args.pattern, "risk_class": args.risk_class, "brief": brief,
             "tasks": _tasks_from_store(store, corr)}
+    if waves is not None:
+        plan["waves"] = waves
     sdir = swarm_dir(ctx.root, create=True)
     plans = sdir / "plans"
     plans.mkdir(parents=True, exist_ok=True)
@@ -520,10 +553,13 @@ def run(args, ctx) -> dict:
     ctx.emit("plan.updated", {"pattern": args.pattern, "task_count": len(created)})
     lines = [f"{t['task_id']:<14} {t['agent_id']:<4} d={t['dag_depth']} ← {','.join(t['depends_on']) or '-'}" for t in created]
     lead = f"parallel blast radii: {lanes} lanes, Greptile review after merge\n" if lanes else ""
-    return _execution_result(store, ctx, {
+    result = {
         "status": "ok", "correlation_id": corr, "pattern": args.pattern, "tasks": plan["tasks"],
         "plan_file": str(plans / f"{corr}.json"),
-        "summary": lead + f"created {len(created)} tasks for correlation {corr}\n" + "\n".join(lines)})
+        "summary": lead + f"created {len(created)} tasks for correlation {corr}\n" + "\n".join(lines)}
+    if waves is not None:
+        result["waves"] = waves
+    return _execution_result(store, ctx, result)
 
 
 def add_args(p):
