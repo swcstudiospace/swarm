@@ -363,7 +363,7 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
                                              reason="intake gate: identical failure x3")
             if count >= intake_gate.ESCALATE_AFTER and after["state"] == S.ESCALATED.value:
                 emit("escalation.request", {"task_id": tid, "signature": sig, "findings": kinds})
-            return after["state"]
+            return str(after["state"])
     # The transition and its provenance (notes, artifact rows, gate-target feedback) commit in one
     # transaction: transition/set_notes/append_feedback join the outer block (TaskStore.transaction
     # nests) and add_artifact's INSERT + outputs UPDATE ride along, so a crash at any point leaves a
