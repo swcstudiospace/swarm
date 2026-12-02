@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "surfaces": {
+    "python": {
+      "baseline": null,
+      "floor": null,
+      "report": "coverage.json"
+    },
+    "rust": {
+      "baseline": null,
+      "floor": null,
+      "report": "lcov.info"
+    },
+    "ts": {
+      "baseline": null,
+      "floor": null,
+      "report": "coverage/lcov.info"
+    }
+  }
+}
