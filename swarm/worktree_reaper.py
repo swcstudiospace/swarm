@@ -78,11 +78,11 @@ def classify(entry: Mapping[str, Any], now: float, idle_threshold_secs: int = ID
     live = _effective_live(entry, live_cwd_paths)
 
     if entry.get("last_activity_epoch") is not None:
-        idle_secs = int(now - float(entry["last_activity_epoch"]))  # type: ignore[arg-type]
+        idle_secs = int(now - float(entry["last_activity_epoch"]))
     elif entry.get("last_activity") is not None:
-        idle_secs = int(now - float(entry["last_activity"]))  # type: ignore[arg-type]
+        idle_secs = int(now - float(entry["last_activity"]))
     elif entry.get("idle_secs") is not None:
-        idle_secs = int(entry["idle_secs"])  # type: ignore[arg-type]
+        idle_secs = int(entry["idle_secs"])
     else:
         idle_secs = 0
 
@@ -106,7 +106,7 @@ def classify(entry: Mapping[str, Any], now: float, idle_threshold_secs: int = ID
         "reasons": reasons,
     })
     if out.get("untracked") is None:
-        out["untracked"] = list(entry.get("untracked_scratch") or [])  # type: ignore[arg-type]
+        out["untracked"] = list(entry.get("untracked_scratch") or [])
     return out
 
 
