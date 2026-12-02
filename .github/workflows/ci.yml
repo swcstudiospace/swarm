@@ -66,6 +66,10 @@ jobs:
         run: ruff check .
       - name: pytest
         run: env -u SWARM_REQUIRE_KEY -u SWARM_ED25519_KEY -u SWARM_ED25519_KEY_FILE -u SWARM_SIGNING_KEY -u SWARM_ALLOW_INSECURE_DEV_KEY -u SWARM_TASK_ID -u SWARM_CORRELATION_ID -u SWARM_AGENT python3 -m pytest
+      # Visibility only while every floor is null (not-yet-baselined): the script exits 1
+      # only on a baselined below-floor breach, which is when this step starts failing the job.
+      - name: coverage floors
+        run: python3 scripts/coverage_floors.py --json
       - name: build_agents check
         run: python3 scripts/build_agents.py --check
       - name: pin hash
