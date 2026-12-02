@@ -89,6 +89,8 @@ TYPE_KINDS: dict[str, str] = {
     "task.result.raw": "note",           # runner captured a raw agent result before validation
     "engine.route": "note",              # engine selector telemetry: default-route fallback answered by Python (engine_select, tee=False local only)
     "worktree.reaper.report": "note",    # Phase 4 dry-run reaper report (scripts/swarm_reaper.py, tee=False local only)
+    "build.report": "note",              # Phase 5 build-artifact policy report (scripts/swarm_build.py, tee=False local only)
+    "build.eviction": "note",            # Phase 5 build-output eviction of one idle worktree target dir (scripts/swarm_build.py, tee=False local only)
     # a task changing hands -> claim
     "task.claimed": "claim",             # an agent took a task (ingest of a task.result that skipped the claim)
     # gate verdict / findings housekeeping and rejected or escalated work -> warning
