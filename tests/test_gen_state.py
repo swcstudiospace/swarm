@@ -54,8 +54,25 @@ def test_projection_matches_this_repos_merged_pr_record():
         assert state == ("merged" if item in merged else "open"), item
 
 
-def test_phases_1_to_10_all_merged_in_this_repo():
-    states = gen_state.render_state(ROOT)["states"]
+def _fixture_repo(tmp_path):
+    """A tiny git history whose merge titles name every Phase 1..10 (hermetic: CI checkouts are shallow)."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=tmp_path, check=True)
+    (tmp_path / "f").write_text("x", encoding="utf-8")
+    subprocess.run(["git", "add", "f"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path, check=True)
+    for n in range(1, 11):
+        subprocess.run(["git", "checkout", "-qb", f"p{n}"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "--allow-empty", "-qm", f"work {n}"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "checkout", "-q", "master"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "merge", "--no-ff", "-q", "-m",
+                        f"Merge pull request #{60 + n} from x/Phase{n}-work", f"p{n}"], cwd=tmp_path, check=True)
+    return tmp_path
+
+
+def test_phases_1_to_10_all_merged_in_fixture_history(tmp_path):
+    states = gen_state.render_state(_fixture_repo(tmp_path))["states"]
     for n in range(1, 11):
         assert states[f"Phase {n}"] == "merged", n
 
