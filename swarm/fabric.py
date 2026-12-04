@@ -22,7 +22,7 @@ from typing import Any, Iterable, Mapping
 
 from swarm import runlog, substrate_client
 
-__all__ = ["check_frontier", "order_wave", "claim_via_fabric", "estimate_for", "DEFAULT_ESTIMATE_S"]
+__all__ = ["check_frontier", "frontier_check_line", "frontier_line_for", "order_wave", "claim_via_fabric", "estimate_for", "DEFAULT_ESTIMATE_S"]
 
 _ORCH_SURFACE = "swarm-a01-orch"
 DEFAULT_ESTIMATE_S = 300
@@ -115,6 +115,39 @@ def check_frontier(graph_id: str, local_ready_ids: Iterable[str], env: Mapping[s
         pass
     return {"status": "drift", "fabric_ready": fabric_ready, "local_ready": local_ready,
             "drift": drift, "health": health}
+
+
+def frontier_line_for(check: Mapping[str, Any] | None) -> str:
+    """One-line brief text for a :func:`check_frontier` result (or a recorded ``fabric`` dict of the same shape).
+
+    ``fabric frontier: agree``, ``fabric frontier: drift (n local, m fabric)`` or ``fabric frontier: absent``.
+    Pure formatting: it never calls the fabric, so a caller that already ran
+    ``check_frontier`` (which lodges the single drift event) renders its line
+    without a second check and a second event.
+    """
+    if not isinstance(check, Mapping):
+        return "fabric frontier: absent"
+    status = check.get("status")
+    if status == "agree":
+        return "fabric frontier: agree"
+    if status == "drift":
+        local = check.get("local_ready") or []
+        fabric_ready = check.get("fabric_ready") or []
+        return f"fabric frontier: drift ({len(local)} local, {len(fabric_ready)} fabric)"
+    return "fabric frontier: absent"
+
+
+def frontier_check_line(graph_id: str, local_ready_ids: Iterable[str], env: Mapping[str, str] | None = None) -> str:
+    """Cross-check the frontier and return the one-line brief text; never raises.
+
+    Absent or unreachable fabric (or no graph id) yields ``fabric frontier: absent``.
+    """
+    try:
+        if not graph_id:
+            return "fabric frontier: absent"
+        return frontier_line_for(check_frontier(graph_id, local_ready_ids, env))
+    except Exception:  # noqa: BLE001 - a brief line must never halt its caller
+        return "fabric frontier: absent"
 
 
 def estimate_for(node_id: str, estimates: Mapping[str, Any] | None) -> dict[str, Any]:
