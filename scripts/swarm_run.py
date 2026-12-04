@@ -96,7 +96,7 @@ from swarm.gates import SEVERITIES  # noqa: E402
 from swarm.verdicts import GATE_SCRIPTS, simulated_failures  # noqa: E402
 from swarm.results import (parse_result, validate_result, apply_result, reconcile, reject,  # noqa: E402
                            agent_failed, agent_findings, agent_verdict)
-from swarm import memory as swarm_memory, substrate_client, substrate_handoff, substrate_lease, substrate_tee, workspace  # noqa: E402
+from swarm import memory as swarm_memory, realm, substrate_client, substrate_handoff, substrate_lease, substrate_tee, workspace  # noqa: E402
 from swarm.claims import ClaimStore, make_claim_table, parse_claims  # noqa: E402
 from swarm.lifecycle import RunEvent  # noqa: E402
 from swarm.limiter import AimdLimiter, detect_rate_limit, env_seconds  # noqa: E402
@@ -297,6 +297,16 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
         rework = "\n## Rework feedback (CHANGES_REQUESTED)\nAddress every finding below before reporting IN_REVIEW:\n" \
                  + json.dumps(notes["feedback"], indent=2)
     lane_note = lane_section(notes)
+    sandbox_note = ""
+    _sb_binding = notes.get("sandbox_binding")
+    if isinstance(_sb_binding, dict) and _sb_binding.get("sandbox_id"):
+        # Realm sandbox lane (W3): this task is bound to an active Realm sandbox. In this slice the session itself
+        # runs on the host; sandboxed commands run through swarm.realm.exec_in_sandbox (best-effort helper).
+        sandbox_note = (f"\n## Realm sandbox lane\nThis task is bound to Realm sandbox `{_sb_binding['sandbox_id']}`"
+                        f" (project `{_sb_binding.get('project') or ''}`, profile `{_sb_binding.get('profile') or ''}`"
+                        + (f", Realm session `{_sb_binding['session_id']}`" if _sb_binding.get("session_id") else "")
+                        + "). The session runs on the host in this slice; to run a command inside the sandbox, use "
+                          "`swarm.realm.exec_in_sandbox(sandbox_id, argv)` (argv list, never a shell string).\n")
     workbook_note = ""
     workbook_ref = notes.get("workbook_ref")
     if workbook_ref:
@@ -349,7 +359,7 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
 
 ## Brief
 {notes.get('brief_excerpt', '')}
-{lane_note}{workbook_note}{bundle_note}
+{lane_note}{sandbox_note}{workbook_note}{bundle_note}
 ## Working repository
 {repo}
 Swarm runtime lives at {ROOT} (scripts: `python3 {ROOT}/scripts/<script>.py --root {repo} --task-id {task['task_id']} --correlation-id {task['correlation_id']} --json`).
@@ -1404,6 +1414,27 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
     store = TaskStore(store_path)  # sqlite: one connection per thread
     sdir = store.path.parent
     tid = task["task_id"]
+    # Realm sandbox lane (W3): resolve BEFORE the claim. Inactive or unreachable => typed lane
+    # failure before any claim, claim note, or session spawn: no host side effects, no retry
+    # loop on policy; the FAILED row only re-enters resolution on the scheduler's ladder.
+    _sandbox_binding: realm.SandboxBinding | None = None
+    _sandbox_req = realm.requirement_from_notes(task["notes_json"])
+    if _sandbox_req is not None:
+        try:
+            _sandbox_transport = getattr(args, "sandbox_transport", None)
+            _sandbox_binding = realm.Resolver(transport=_sandbox_transport or realm.default_transport).resolve(_sandbox_req)
+        except SwarmError as e:
+            ctx.emit("sandbox.refused", {"task_id": tid, "reason": str(e)[:500],
+                                         **{k: v for k, v in e.details.items() if isinstance(v, str)}})
+            # reach FAILED legally (CREATED/VALIDATED/RETRY cannot enter FAILED directly)
+            state = task["state"]
+            if state == S.CREATED.value:
+                store.transition(tid, S.VALIDATED, reason=f"sandbox lane pre-check: {e}"[:500])
+                state = S.VALIDATED.value
+            if state in (S.VALIDATED.value, S.RETRY.value):
+                store.transition(tid, S.PLANNED, reason=f"sandbox lane pre-check: {e}"[:500])
+            store.transition(tid, S.FAILED, reason=str(e)[:500])
+            return tid, agent["id"], "FAILED"
     if task["state"] != S.IN_PROGRESS.value:
         store.transition(tid, S.CLAIMED, reason=f"awarded to {agent['id']}")
         store.transition(tid, S.IN_PROGRESS, reason="lease started")
@@ -1419,6 +1450,10 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
     store.set_notes(tid, running=started,
                     running_deadline=started + timeouts * args.task_timeout + RUNNING_DEADLINE_GRACE_S,
                     dry_run=bool(args.dry_run), retry_after=None)
+    if _sandbox_binding is not None:
+        # claim record gains sandbox provenance; the session-id event lets substrate S2 join graph -> Realm audit root
+        store.set_notes(tid, sandbox_binding=_sandbox_binding.to_record())
+        ctx.emit("sandbox.session", {"task_id": tid, "agent": agent["id"], **_sandbox_binding.to_record()})
     # LEASE-06: the keeper watches the whole dispatch, from before the session spawns until its result is written, so
     # a lease lost (or a task moved on elsewhere) at any point stops the session or gate script and rejects the result
     watch = DispatchWatch()

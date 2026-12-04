@@ -175,22 +175,39 @@ class Boundary:
     blockers: list[str]
     notes: str
     to_session: bool = True  # the receiver works the node under this runner, so its session is known
+    provenance: str = ""  # sandbox provenance (sandbox_id, Realm session id) carried into the packet body
     lease: substrate_lease.Lease | None = None  # the sender's lease on node_id, handed over with the packet
 
 
 def boundary(*, round_: str, part: str, sender: str, receiver: str, node_id: str, goal: str, dod: list[str],
              files: list[str], blockers: list[str], body: str, occurred_at: float, to_session: bool = True,
-             lease: substrate_lease.Lease | None = None) -> Boundary:
+             lease: substrate_lease.Lease | None = None, provenance: str = "") -> Boundary:
     """A stable key and signed transition time; retries never rewrite when this boundary happened."""
     def key_part(value: str) -> str:
         encoded = value.encode("utf-8")
         return "sha256-" + hashlib.sha256(encoded).hexdigest() if len(encoded) > MAX_KEY_PART_BYTES else value
 
     key = f"{key_part(round_)}/{key_part(part)}"
+    notes_body = body.strip()[:MAX_BODY]
+    if provenance:
+        # Sandbox provenance (W3): which Realm sandbox/session this work ran under, inside the signed packet.
+        notes_body = (notes_body + f"\nsandbox provenance: {provenance.strip()[:MAX_LINE]}")[:MAX_BODY]
     return Boundary(key, sender, receiver, node_id, goal.strip()[:MAX_GOAL] or node_id[:MAX_GOAL],
                     dod[:MAX_DOD], files[:MAX_FILES], blockers[:MAX_BLOCKERS],
-                    f"{BOUNDARY_PREFIX}{key}\n{BOUNDARY_TIME_PREFIX}{occurred_at:.9f}\n\n{body.strip()[:MAX_BODY]}",
-                    to_session, lease)
+                    f"{BOUNDARY_PREFIX}{key}\n{BOUNDARY_TIME_PREFIX}{occurred_at:.9f}\n\n{notes_body}",
+                    to_session, provenance, lease)
+
+
+def sandbox_provenance_of(task: Mapping[str, Any]) -> str:
+    """Sandbox provenance for a task's handoff packets: `sandbox_id` + Realm session id, '' when unbounded."""
+    notes = task.get("notes_json") if isinstance(task, Mapping) else None
+    rec = notes.get("sandbox_binding") if isinstance(notes, Mapping) else None
+    if not isinstance(rec, Mapping) or not isinstance(rec.get("sandbox_id"), str):
+        return ""
+    parts = [f"sandbox_id={rec['sandbox_id']}"]
+    if isinstance(rec.get("session_id"), str) and rec["session_id"]:
+        parts.append(f"session_id={rec['session_id']}")
+    return " ".join(parts)
 
 
 def _fit_packet(args: dict[str, Any]) -> bool:
@@ -450,6 +467,7 @@ class HandoffBridge:
                     goal=f"{task['title'] or task['capability']} ({task['capability']}), building on {dep_id} "
                          f"({dep['title'] or dep['capability']}) from {sender}",
                     dod=dod_of(task), files=files_of(dep), blockers=[],
+                    provenance=sandbox_provenance_of(task),
                     body=f"{sender} produced {dep_id} ({dep['state']}): " + (summary or "no summary was reported"))))
             return out
         except Exception as exc:  # noqa: BLE001
@@ -477,6 +495,7 @@ class HandoffBridge:
                          f"{MAX_REWORK_LOOPS})",
                     dod=dod_of(task), files=_merge(files_of(task), _finding_files(findings)),
                     blockers=[_finding_line(gate, f) for f in findings] or [f"{gate} gate failed with no findings"],
+                    provenance=sandbox_provenance_of(task),
                     body=f"{sender} failed the {gate} gate on {task_id}. Address every blocker, then report IN_REVIEW.")))
             return out
         except Exception as exc:  # noqa: BLE001
