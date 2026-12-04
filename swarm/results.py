@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import intake_gate
+from . import workbook as _workbook
 from .errors import SwarmError, ErrorCode
 from .gates import BLOCKING_SEVERITY, SEVERITIES, derive_verdict
 from .schema import load_schema, validate
@@ -339,6 +340,21 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
             if mode == "headless":
                 return reject(store, tid, attempt=task["attempt"], reason=str(workbook_err), mode=mode, emit=emit)
             raise workbook_err
+    # Workbook step protocol: a result may carry workbook_steps keyed by (digest, step id);
+    # passing steps need evidence and steps are worked sequentially. Validated before any
+    # claim/transition so a refusal leaves the task unclaimed, like the proofs above.
+    workbook_steps_state: dict[str, Any] | None = None
+    if result.get("workbook_steps"):
+        ref = task["notes_json"].get("workbook_ref") or {}
+        digest = ref.get("digest") if isinstance(ref, dict) else None
+        try:
+            workbook_steps_state = _workbook.validate_workbook_steps(
+                result["workbook_steps"], task["notes_json"].get("workbook_steps"), digest or None,
+                expected_order=task["notes_json"].get("workbook_step_ids"))
+        except SwarmError as step_err:
+            if mode == "headless":
+                return reject(store, tid, attempt=task["attempt"], reason=str(step_err), mode=mode, emit=emit)
+            raise
     if state == S.IN_REVIEW.value and task["notes_json"].get("gate"):
         err = _gate_result_error(store, task, result)  # D-12: only script rows satisfy a gate
         if err is not None:
@@ -419,6 +435,8 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
                             raise err
                     store.transition(tid, target, actor=agent_id, reason=reason)
                     store.set_notes(tid, result=result, meta=meta)
+                    if workbook_steps_state is not None:
+                        store.set_notes(tid, workbook_steps=workbook_steps_state)
                     for o in result.get("outputs", []) or []:
                         store.add_artifact(tid, kind=o.get("kind", "artifact"), uri=o.get("uri", ""),
                                            version=str(o.get("version", "1")),
@@ -442,6 +460,8 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
                 replayed = (hit, fresh["attempt"], digest)
             else:
                 store.set_notes(tid, result=result, meta=meta)
+                if workbook_steps_state is not None:
+                    store.set_notes(tid, workbook_steps=workbook_steps_state)
                 for o in result.get("outputs", []) or []:
                     store.add_artifact(tid, kind=o.get("kind", "artifact"), uri=o.get("uri", ""),
                                        version=str(o.get("version", "1")),
@@ -518,6 +538,8 @@ def reconcile(store: TaskStore, corr: str, emit: Emit, leases: LeaseBridge | Non
                     nt = store.transition(tid, S.CHANGES_REQUESTED, reason=f"gates failed: {failing}")
                     if nt["state"] != S.ESCALATED.value:
                         store.transition(tid, S.IN_PROGRESS, reason="rework loop")
+                    if nt["state"] != S.ESCALATED.value:
+                        store.set_notes(tid, workbook_steps=_workbook.rework_delta(store.get(tid)["notes_json"].get("workbook_steps")))
                 if nt["state"] == S.ESCALATED.value:
                     emit("escalation.request", {"task_id": tid, "reason_code": "E-CONTRACT", "evidence": failing,
                                                 "options": ["human review", "cancel", "waive gate (L3)"]})

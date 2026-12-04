@@ -280,19 +280,35 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
                  + json.dumps(notes["feedback"], indent=2)
     lane_note = lane_section(notes)
     workbook_note = ""
-    workbooks = notes.get("required_workbooks") or []
-    if workbooks:
-        listed = "\n".join(f"- {path}" for path in workbooks)
-        workbook_note = (
-            "## Required workbooks - read these before anything else\n"
-            "Read every file listed below in full before any other work:\n"
-            f"{listed}\n"
-            "If any listed file is missing or unreadable, finish FAILED with error code E-DEP, "
-            "naming the missing or unreadable path, and do no domain work.\n"
-            "Include in your result JSON a \"workbook_digests\" object mapping each listed absolute path to the "
-            "lowercase hex sha256 of that file's bytes, computed after reading it. An IN_REVIEW result without a "
-            "matching digest for every listed workbook is refused mechanically.\n"
-        )
+    workbook_ref = notes.get("workbook_ref")
+    if workbook_ref:
+        from swarm.workbook import render_brief, verify_workbook
+        from swarm.manifest import load_manifest
+        verified = verify_workbook(workbook_ref)
+        if verified is not None:
+            # A workbook_ref supersedes the path-list form: the verified steps are the brief.
+            workbook_note = (
+                "## Workbook steps - work these in order, evidence for every check\n"
+                f"{render_brief(verified, load_manifest())}\n"
+                "Report each step in your result JSON as \"workbook_steps\": "
+                "[{\"step_id\": \"<id>\", \"state\": \"started|check-passed|check-failed|evidence-attached\", "
+                "\"evidence\": \"...\"}]. A check-passed or evidence-attached step must carry evidence, and steps "
+                "are sequential: a passing step requires every prior step already passing.\n"
+            )
+    if not workbook_note:
+        workbooks = notes.get("required_workbooks") or []
+        if workbooks:
+            listed = "\n".join(f"- {path}" for path in workbooks)
+            workbook_note = (
+                "## Required workbooks - read these before anything else\n"
+                "Read every file listed below in full before any other work:\n"
+                f"{listed}\n"
+                "If any listed file is missing or unreadable, finish FAILED with error code E-DEP, "
+                "naming the missing or unreadable path, and do no domain work.\n"
+                "Include in your result JSON a \"workbook_digests\" object mapping each listed absolute path to the "
+                "lowercase hex sha256 of that file's bytes, computed after reading it. An IN_REVIEW result without a "
+                "matching digest for every listed workbook is refused mechanically.\n"
+            )
     gate_note = ""
     if notes.get("gate"):
         gate_note = (f"\n## Gate instructions\nYou are issuing the **{notes['gate']}** gate for tasks {notes['gate_for']}. "
