@@ -68,6 +68,9 @@ class FakeSubstrate:
         rpc = {"jsonrpc": "2.0", "id": call["body"]["id"], "result": {"content": [{"type": "text", "text": json.dumps(out)}]}}
         return _Resp(f"event: message\ndata: {json.dumps(rpc)}\n\n" if self.sse else json.dumps(rpc))
 
+    def tool_memory_search(self, a, caller=None):
+        return {"entries": []}
+
     def tool_graph_bind(self, a):
         corr, gid = a.get("correlation_id"), a.get("graph_id")
         if corr and gid:
