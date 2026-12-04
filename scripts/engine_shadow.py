@@ -243,6 +243,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.dry_run:
         report = {
+            "agent": "A01",
+            "script": "engine_shadow",
             "status": "ok",
             "dry_run": True,
             "routes": [route["route"] for route in ROUTES],
