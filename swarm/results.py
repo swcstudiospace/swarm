@@ -539,7 +539,10 @@ def reconcile(store: TaskStore, corr: str, emit: Emit, leases: LeaseBridge | Non
                     if nt["state"] != S.ESCALATED.value:
                         store.transition(tid, S.IN_PROGRESS, reason="rework loop")
                     if nt["state"] != S.ESCALATED.value:
-                        store.set_notes(tid, workbook_steps=_workbook.rework_delta(store.get(tid)["notes_json"].get("workbook_steps")))
+                        notes_now = store.get(tid)["notes_json"]
+                        # Rust oracle parity: write no key for tasks outside the workbook protocol.
+                        if notes_now.get("workbook_steps") is not None or notes_now.get("workbook_ref"):
+                            store.set_notes(tid, workbook_steps=_workbook.rework_delta(notes_now.get("workbook_steps")))
                 if nt["state"] == S.ESCALATED.value:
                     emit("escalation.request", {"task_id": tid, "reason_code": "E-CONTRACT", "evidence": failing,
                                                 "options": ["human review", "cancel", "waive gate (L3)"]})

@@ -160,3 +160,20 @@ def test_brief_render_contains_steps_in_order(tmp_path):
     i1, i2, i3 = prompt.index("Step s1"), prompt.index("Step s2"), prompt.index("Step s3")
     assert i1 < i2 < i3
     assert "## Required workbooks" not in prompt
+
+
+def test_rework_without_workbook_writes_no_workbook_steps_key(swarm_dir):
+    """Rust-oracle parity: a rework outside the workbook protocol inserts no notes key."""
+    from swarm.results import reconcile
+    from swarm.taskstore import TaskState as S
+    ts = TaskStore()
+    ts.create(task_id="R-ok", correlation_id="rw", capability="code.backend", notes={})
+    for step in ("VALIDATED", "PLANNED", "CLAIMED", "IN_PROGRESS", "IN_REVIEW"):
+        ts.transition("R-ok", step)
+    ts.required_gates = lambda task_id: ["review"]
+    ts.latest_verdicts = lambda task_id, **k: {"review": {"verdict": "fail"}}
+    log = reconcile(ts, "rw", lambda *_a, **_k: None)
+    assert any("rework #1" in line for line in log)
+    task = ts.get("R-ok")
+    assert task["state"] == S.IN_PROGRESS.value
+    assert "workbook_steps" not in task["notes_json"]
