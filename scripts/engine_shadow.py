@@ -235,10 +235,23 @@ def build_report(rows: list[dict[str, Any]], *, native_available: bool) -> dict[
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True, help="write the JSON report here")
+    parser.add_argument("--out", type=Path, help="write the JSON report here")
     parser.add_argument("--repeats", type=int, default=5, help="timing repeats per leg")
     parser.add_argument("--route", action="append", default=None, help="only this route (repeatable)")
+    parser.add_argument("--dry-run", action="store_true", help="print a canned ok report and exit without measuring")
+    parser.add_argument("--json", action="store_true", dest="json_output", help="emit the report as JSON")
     args = parser.parse_args(argv)
+    if args.dry_run:
+        report = {
+            "status": "ok",
+            "dry_run": True,
+            "routes": [route["route"] for route in ROUTES],
+            "summary": "dry-run: engine_shadow would measure Python oracle vs swarm._native over the listed routes",
+        }
+        print(json.dumps(report))
+        return 0
+    if not args.out:
+        parser.error("--out is required")
     report = run_both(repeats=args.repeats, include=set(args.route) if args.route else None)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
