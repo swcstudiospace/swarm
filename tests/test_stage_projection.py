@@ -1,9 +1,11 @@
-"""swarm.stage_projection: provisional FSM-wins projection onto the live pool.
+"""swarm.stage_projection: FSM-wins projection onto the live pool.
 
-The FSM format is external/unknown; these tests pin only the adapter shape
-``{'stage': str}``, the FSM-wins correction, the single drift event, the
-E_INPUT refusal on a missing/blank stage, and the nullable default in the
-``swarm.live.v1`` pool doc (built the way tests/test_telemetry.py builds it).
+Source: claude-ultrathink ``src/workflow/phase-loop.ts`` ``deriveLifecycle``
+(``FSM_SCHEMA_VERSION=2``). These tests pin the ``{'stage': str}`` seam, the
+``PhaseLoopState`` lifecycle derivation (``derive_lifecycle``), the FSM-wins
+correction, the single drift event, the E_INPUT refusals, and the nullable
+default in the ``swarm.live.v1`` pool doc (built the way
+tests/test_telemetry.py builds it).
 """
 import pytest
 
@@ -80,3 +82,99 @@ def test_live_doc_pool_has_null_workflow_stage_projection_by_default():
     assert doc["schema"] == "swarm.live.v1"
     assert "workflow_stage_projection" in doc["pool"]
     assert doc["pool"]["workflow_stage_projection"] is None
+
+
+def _record(**overrides):
+    record = {"runtimeId": "deadbeef", "phaseOrder": [], "executeStarts": 0,
+              "shipStarts": 0, "operatorConfirmations": 0, "humanItems": []}
+    record.update(overrides)
+    return record
+
+
+@pytest.mark.parametrize("phase_order, expected", [
+    ([], "ready"),
+    (["Discuss"], "discussing"),
+    (["Discuss", "Plan"], "planning"),
+    (["Discuss", "Plan", "Execute"], "executing"),
+    (["Discuss", "Plan", "Execute", "Verify"], "verifying"),
+    (["Discuss", "Plan", "Execute", "Verify", "Ship"], "completed"),
+    (["Discuss", "Mystery"], "blocked"),
+])
+def test_derive_lifecycle_by_last_phase(phase_order, expected):
+    assert stage_projection.derive_lifecycle(_record(phaseOrder=phase_order)) == expected
+
+
+def test_derive_lifecycle_verify_blocked_only_when_audits_are_fail_only():
+    verify = ["Discuss", "Plan", "Execute", "Verify"]
+    fail_only = _record(phaseOrder=verify, audits=[{"id": "a1", "result": "fail"}])
+    assert stage_projection.derive_lifecycle(fail_only) == "blocked"
+    fail_and_pass = _record(phaseOrder=verify, audits=[{"id": "a1", "result": "fail"},
+                                                      {"id": "a2", "result": "pass"}])
+    assert stage_projection.derive_lifecycle(fail_and_pass) == "verifying"
+    pass_only = _record(phaseOrder=verify, audits=[{"id": "a1", "result": "pass"}])
+    assert stage_projection.derive_lifecycle(pass_only) == "verifying"
+    no_audits = _record(phaseOrder=verify)  # no 'audits' key at all
+    assert stage_projection.derive_lifecycle(no_audits) == "verifying"
+
+
+def test_derive_lifecycle_open_human_item_awaits_decision():
+    record = _record(phaseOrder=["Discuss"], humanItems=[{"id": "h1", "state": "open"}])
+    assert stage_projection.derive_lifecycle(record) == "awaiting-decision"
+    resolved = _record(phaseOrder=["Discuss"], humanItems=[{"id": "h1", "state": "resolved"}])
+    assert stage_projection.derive_lifecycle(resolved) == "discussing"
+
+
+def test_derive_lifecycle_cleaned_up_wins_over_ship_and_checkpoint():
+    record = _record(phaseOrder=["Discuss", "Plan", "Execute", "Verify", "Ship"],
+                     cleanedUpAt="2026-01-01T00:00:00Z")
+    assert stage_projection.derive_lifecycle(record, checkpoint={"reason": "x", "at": "2026-01-02"}) == "cleaned-up"
+
+
+def test_derive_lifecycle_paused_by_explicit_checkpoint():
+    record = _record(phaseOrder=["Discuss", "Plan"])
+    assert stage_projection.derive_lifecycle(record, checkpoint={"reason": "x", "at": "2026-01-01"}) == "paused"
+    assert stage_projection.stage_of_record(record, checkpoint={"reason": "x", "at": "2026-01-01"}) == "paused"
+    assert stage_projection.derive_lifecycle(record) == "planning"
+
+
+def test_stage_of_record_reads_checkpoint_from_the_record():
+    record = _record(phaseOrder=["Discuss", "Plan"], checkpoint={"reason": "x", "at": "2026-01-01"})
+    assert stage_projection.stage_of_record(record) == "paused"
+    assert stage_projection.stage_of_record(record, checkpoint=None) == "planning"
+
+
+def test_project_with_full_record_set():
+    pool = _pool(workflow_stage_projection="plan")
+    record = _record(phaseOrder=["Discuss", "Plan", "Execute"])
+    result, drift = stage_projection.project(pool, record)
+    assert result is pool
+    assert pool["workflow_stage_projection"] == "executing"
+    assert drift == {"from": "plan", "to": "executing"}
+
+
+def test_project_with_record_checkpoint_inside_record_is_paused():
+    pool = _pool()
+    record = _record(phaseOrder=["Discuss"], checkpoint={"reason": "x", "at": "2026-01-01"})
+    _, drift = stage_projection.project(pool, record)
+    assert pool["workflow_stage_projection"] == "paused"
+    assert drift == {"from": None, "to": "paused"}
+
+
+def test_project_with_json_file_record(tmp_path):
+    path = tmp_path / "fsm.json"
+    path.write_text('{"runtimeId": "deadbeef", "phaseOrder": ["Discuss", "Plan"], '
+                    '"executeStarts": 0, "shipStarts": 0, "operatorConfirmations": 0, '
+                    '"humanItems": []}', encoding="utf-8")
+    pool = _pool()
+    _, drift = stage_projection.project(pool, path)
+    assert pool["workflow_stage_projection"] == "planning"
+    assert drift == {"from": None, "to": "planning"}
+
+
+@pytest.mark.parametrize("record", [{"phaseOrder": "Plan"}, {"phaseOrder": 123}, {"phaseOrder": None}])
+def test_non_list_phase_order_raises_e_input_and_leaves_pool_unchanged(record):
+    pool = _pool(workflow_stage_projection="plan")
+    with pytest.raises(SwarmError) as ei:
+        stage_projection.project(pool, record)
+    assert ei.value.code is ErrorCode.E_INPUT
+    assert pool["workflow_stage_projection"] == "plan"

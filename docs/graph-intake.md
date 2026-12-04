@@ -8,14 +8,14 @@ and edges, with **no A01 prose re-decomposition** — plus a stage projection
 that mirrors an external workflow FSM onto the pool, and a mechanical proof
 that the two syntaxes are one intake, not two.
 
-> **Honest state (read this first).** The Ultrathink FSM's landed format is
-> **external and unknown**. Nothing in this repo invents it, guesses it, or
-> parses a guessed version of it. U39 therefore ships a *provisional adapter*
-> — the seam where the real format lands when its owner publishes it — and
-> **no live Ultrathink FSM feed is wired**. The projection moves only when an
-> adapter supplies stages; with no adapter supplying stages, it does not move
-> at all, and that stillness is the correct state, not a gap to paper over.
-> The open FSM question is named under U39 and in “Not done”.
+> **Honest state (read this first).** The Ultrathink FSM record is the
+> `PhaseLoopState` JSON written by `claude-ultrathink`
+> `src/workflow/phase-loop.ts` (`FSM_SCHEMA_VERSION=2`, one file per
+> `runtimeId`), and `swarm/stage_projection.py` is wired to it: the adapter
+> reads that record and derives the lifecycle with a faithful port of
+> `deriveLifecycle`. The projection moves only when the adapter supplies a
+> stage; with no record supplied, it does not move at all, and that
+> stillness is the correct state, not a gap to paper over.
 
 | Unit | Artifact | Truth it serves | Blocking behaviour |
 | --- | --- | --- | --- |
@@ -104,30 +104,42 @@ maintained by `swarm/stage_projection.py`:
   own, and is never a second source of truth that a consumer may prefer
   over the FSM.
 
-### The provisional adapter (the open question)
+### The adapter: reading the phase-loop record
 
-The FSM's landed format is **external and unknown** (recorded as an open
-question for the FSM's owner — the Ultrathink side, not this repo). U39
-therefore does **not** define, guess, or parse that format. Instead,
-`swarm/stage_projection.py` consumes stages through a provisional adapter
-whose supplied shape is only:
+`swarm/stage_projection.py` reads the Ultrathink phase-loop record: a
+`PhaseLoopState` JSON document as written by `claude-ultrathink`
+`src/workflow/phase-loop.ts` (`FSM_SCHEMA_VERSION=2`), one file per
+`runtimeId`. The adapter derives the lifecycle with a faithful port of
+`deriveLifecycle(row, checkpoint?)` from that module — the same ordered
+rules, applied in the same order. The eleven `PhaseLifecycle` values and
+their derivation rules are:
 
-```python
-{"stage": str}
-```
+| Lifecycle | Derivation rule |
+| --- | --- |
+| `ready` | `phaseOrder` is empty (no phase attempted yet) |
+| `discussing` | the last `phaseOrder` entry is `Discuss` |
+| `planning` | the last `phaseOrder` entry is `Plan` |
+| `executing` | the last `phaseOrder` entry is `Execute` |
+| `verifying` | the last `phaseOrder` entry is `Verify`, and the audits are not fail-without-pass |
+| `awaiting-decision` | any `humanItems` entry has `state` `open` |
+| `blocked` | the last `phaseOrder` entry is `Verify` with a failing audit and no pass, or is any other phase not matched above |
+| `paused` | a stored `checkpoint` is present |
+| `completed` | the loop is closed: the last `phaseOrder` entry is `Ship` |
+| `cleaned-up` | `cleanedUpAt` is set |
+| `failed` | never derived (see below) |
 
-That adapter is a **seam, not a format**:
+Order matters: `cleaned-up` first, then `completed`, then `paused`, then
+`awaiting-decision`, then the phase-based rules (`ready` … `blocked`).
 
-- It is the one place the real landed FSM format will be translated into,
-  when its owner publishes it. When that happens, the adapter changes and
-  the projection logic does not.
-- Until it happens, any stage string a test or fixture supplies through the
-  adapter is fixture data, not a claim about the FSM's actual states,
-  names, or transition rules. No stage vocabulary is specified here,
-  because none is known.
-- Code that needs the real FSM contract today has exactly one correct
-  answer: it is unknown, it belongs to the owner, and the adapter is where
-  it lands.
+The `{'stage': str}` minimal form remains accepted alongside the record:
+a mapping or JSON object carrying a `stage` string is projected directly,
+for fixtures and callers that already hold a stage value.
+
+> **Honest note.** Swarm never writes the phase-loop record — it only
+> reads it. `failed` is never derived from a readable record either: it is
+> the quarantined/corrupt path upstream (`PhaseLoopCorruptError` / restore),
+> and the adapter cannot read it off the record it holds.
+
 
 ### Drift: disagreement corrects to the FSM, once per disagreement
 
@@ -148,16 +160,17 @@ been reconciled, not at a choice it gets to make.
 
 ### What is not wired
 
-- **No live Ultrathink FSM feed is wired.** There is no subscription,
-  poller, socket, or file watcher carrying real FSM state into this repo,
-  and none is implied by the adapter's existence.
-- **The projection moves only when an adapter supplies stages.** No
-  adapter supplying a stage ⇒ the projection keeps its last supplied
-  value, verbatim. Stillness is not staleness by itself; it is the absence
-  of input.
-- The adapter shape (`{"stage": str}`) is provisional and may be replaced
-  wholesale by the landed format; nothing downstream of the projection may
-  depend on the adapter shape, only on the projection itself.
+- **Swarm never writes the phase-loop record.** The adapter only reads the
+  `PhaseLoopState` JSON; the record is written by the Ultrathink side, and
+  the projection never writes back, advances, or corrects it.
+- **No push feed exists.** There is no subscription, poller, socket, or
+  file watcher: the adapter reads the record when a projection runs, and
+  nothing else carries FSM state into this repo.
+- **The projection moves only when the adapter supplies a stage.** No
+  record (or `{'stage': str}` mapping) supplied ⇒ the projection keeps its
+  last supplied value, verbatim. Stillness is not staleness by itself; it
+  is the absence of input.
+
 
 ## U40 — One intake, two syntaxes
 
@@ -205,26 +218,24 @@ run, whichever syntax wrote it.
 
 Phase 10 is done when a real uplifted Graph of Thought runs as a workpool
 with **no A01 re-decomposition**: the graph enters through U38, its tasks
-are indistinguishable downstream per U40, and — once a real adapter lands —
-its stage projection tracks the FSM per U39. Until the adapter lands, the
-third leg of that sentence is fixture-proven (drift drill through the
-provisional adapter), not feed-proven, and the record must say so.
+are indistinguishable downstream per U40, and its stage projection tracks
+the FSM per U39 — the adapter reading the phase-loop record (and, in
+tests, exercising the FSM-wins drift drill through the `{'stage': str}`
+minimal form).
 
 ## Not done
 
 Named plainly, with return paths — these are open items, not footnotes:
 
-- **FSM landed format: unknown.** The Ultrathink FSM state format is
-  external (owned on the Ultrathink side). It remains an **open question
-  for the owner**. This repo records the dependency and builds on the
-  provisional adapter; it does not invent, pin, or parse a guessed format.
-- **No live Ultrathink FSM feed is wired.** No real FSM state reaches
-  `swarm/stage_projection.py` today. The projection moves **only when an
-  adapter supplies stages**; wiring a live feed is future work that lands
-  in the U39 adapter seam, and nothing else changes when it does.
-- **No stage vocabulary is defined.** Because the format is unknown, no
-  stage names, ordering, or transition rules are specified anywhere in this
-  repo; any stage string in a fixture is fixture data only.
+- **Swarm never writes the phase-loop record.** The Ultrathink side owns
+  the `PhaseLoopState` JSON (`FSM_SCHEMA_VERSION=2`, one file per
+  `runtimeId`); this repo only reads it through the U39 adapter, and the
+  projection never writes back.
+- **No push feed is wired.** There is no subscription, poller, socket, or
+  file watcher: the adapter reads the record when a projection runs.
+- **`failed` is never derived.** It is the quarantined/corrupt path
+  upstream (`PhaseLoopCorruptError` / restore), not a lifecycle the
+  adapter can read off a record.
 - Brief form is **not** deprecated by any of this: it stays the ad-hoc
   intake, and U40 exists precisely so that keeping both costs downstream
   nothing.
