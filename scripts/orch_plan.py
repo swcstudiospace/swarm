@@ -39,7 +39,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm.script_base import AgentScript, Ctx, check_task_id  # noqa: E402
 from swarm.taskstore import TaskStore, GATES_BY_RISK  # noqa: E402
-from swarm.manifest import by_capability, get_agent  # noqa: E402
+from swarm.manifest import by_capability, get_agent, load_manifest  # noqa: E402
+from swarm.workbook import parse_workbook_ref, render_brief, verify_workbook  # noqa: E402
 from swarm.paths import swarm_dir  # noqa: E402
 from swarm.errors import SwarmError, ErrorCode  # noqa: E402
 from swarm import atomic_file, substrate_client, substrate_tee  # noqa: E402
@@ -82,6 +83,41 @@ def required_workbooks(brief: str) -> list[str]:
                     paths.append(match.group(1).strip())
             return paths
     return []
+
+
+def custom_workbook_ref(plan_path: Path) -> Any:
+    """The ``workbook_ref`` a custom plan's JSON carries (a 'digest:handle' string or {digest, handle}), or None."""
+    data = json.loads(plan_path.read_text(encoding="utf-8"))
+    return data.get("workbook_ref") if isinstance(data, dict) else None
+
+
+def resolve_workbook_ref(args) -> Any:
+    """--workbook wins; else the custom plan's workbook_ref; else None."""
+    if getattr(args, "workbook", None):
+        return parse_workbook_ref(args.workbook)
+    if getattr(args, "plan", None):
+        raw = custom_workbook_ref(Path(args.plan))
+        if raw is not None:
+            return parse_workbook_ref(raw)
+    return None
+
+
+def verify_plan_workbook(args) -> tuple[Any, list[str]]:
+    """Fetch+verify (and policy-render) the plan workbook BEFORE any row is written.
+
+    A digest mismatch or an out-of-policy step is a typed refusal; an absent
+    workbook (fail-open) returns (ref, []) and the plan proceeds with the ref
+    stamped but no steps. Returns (ref, ordered step ids) for stamping.
+    """
+    ref = resolve_workbook_ref(args)
+    if ref is None:
+        return None, []
+    verified = verify_workbook(ref)
+    step_ids: list[str] = []
+    if verified is not None:
+        render_brief(verified, load_manifest())
+        step_ids = [s.id for s in verified.steps]
+    return ref, step_ids
 
 PATTERNS: dict[str, list[tuple]] = {
     "feature": [
@@ -463,6 +499,9 @@ def run(args, ctx) -> dict:
     lanes = sum(1 for row in rows if row[8] and row[8].get("role") == "slice")
     brief_sha = hashlib.sha256(brief.encode("utf-8")).hexdigest()
     plan_sha = hashlib.sha256(json.dumps(_plan_sha_rows(rows), sort_keys=True).encode("utf-8")).hexdigest()
+    # Workbook: fetch+verify before creating any task (mismatch = refusal, no rows written).
+    workbook_ref, workbook_step_ids = verify_plan_workbook(args)
+    workbook_stamp = {"digest": workbook_ref.digest, "handle": workbook_ref.handle} if workbook_ref is not None else None
     if ctx.dry_run:
         prefix = args.prefix or _derived_prefix(corr, 4)
         lead = f"parallel blast radii: {lanes} lanes, Greptile review after merge; " if lanes else ""
@@ -514,6 +553,10 @@ def run(args, ctx) -> dict:
                     # and parity cases carry no workbook block, so only emit it when non-empty.
                     if workbooks := required_workbooks(brief):
                         notes["required_workbooks"] = workbooks
+                    if workbook_stamp is not None:
+                        notes["workbook_ref"] = workbook_stamp
+                    if workbook_step_ids:
+                        notes["workbook_step_ids"] = workbook_step_ids
                     if isinstance(gates, dict):
                         notes["gate"] = gates["gate"]
                         notes["gate_for"] = [f"{prefix}-{s}" for s in gates["for"]]
@@ -580,6 +623,7 @@ def add_args(p):
     p.add_argument("--acceptance", action="append", default=[], help="acceptance criterion (repeatable)")
     p.add_argument("--graph-id", default=None, help="substrate Graph ID to bind this correlation to (ut-<base36>-<8 hex>); "
                                                     "default: env SUBSTRATE_GRAPH_ID, a Graph ID in the brief, else minted")
+    p.add_argument("--workbook", help="workbook ref 'digest:handle' to fetch, verify and stamp on every task")
 
 
 # Engine selector. The default row stays Python. `GSD_ENGINE=rust` hands the call to the host plan route (`write_route::plan`),
@@ -587,7 +631,8 @@ def add_args(p):
 # this script registers and stays empty: the plan route is the one route, wired in this block.
 _PLAN_NO_VALUE = frozenset({"--json", "--dry-run"})
 _PLAN_VALUE = frozenset({"--root", "--repo", "--brief", "--brief-text", "--pattern", "--slices", "--slices-json", "--plan",
-                         "--risk-class", "--priority", "--prefix", "--acceptance", "--graph-id", "--correlation-id", "--task-id"})
+                         "--risk-class", "--priority", "--prefix", "--acceptance", "--graph-id", "--correlation-id", "--task-id",
+                         "--workbook"})
 _PLAN_EVENTS = frozenset({"plan.updated"})
 
 
