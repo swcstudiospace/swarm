@@ -806,6 +806,10 @@ def _custom(clock: base._Clock) -> Iterator[Row]:
         "unknown-agent-before-missing-capability": {"tasks": [{"id": "a", "agent": "nobody"}]},
         "duplicate-id": {"tasks": [task, {"id": "a", "capability": "design.blueprint"}]},
         "duplicate-id-after-bad-dependency-order": {"tasks": [task, {"id": "a", "capability": "req.spec", "depends_on": ["a"]}]},
+        "dangling-ref": {"tasks": [{"id": "a", "capability": "req.spec", "depends_on": ["missing"]}]},
+        "cycle": {"tasks": [{"id": "a", "capability": "req.spec", "depends_on": ["b"]},
+                            {"id": "b", "capability": "req.spec", "depends_on": ["a"]}]},
+        "self-loop": {"tasks": [{"id": "a", "capability": "req.spec", "depends_on": ["a"]}]},
     }
     for label, plan in refusals.items():
         with world(clock) as w:
@@ -822,11 +826,7 @@ def _custom(clock: base._Clock) -> Iterator[Row]:
         "id-is-null": ({"tasks": [{"id": None, "capability": "req.spec"}]}, "python-trace"),
         "capability-missing": ({"tasks": [{"id": "a"}]}, "python-trace"),
         "capability-missing-with-agent": ({"tasks": [{"id": "a", "agent": "A05"}]}, "python-trace"),
-        "depends-on-unknown": ({"tasks": [{"id": "a", "capability": "req.spec", "depends_on": ["zzz"]}]}, "python-trace"),
         "depends-on-forward": ({"tasks": [{"id": "a", "capability": "req.spec", "depends_on": ["b"]}, {"id": "b", "capability": "req.spec"}]}, "python-trace"),
-        "depends-on-cycle": ({"tasks": [{"id": "a", "capability": "req.spec", "depends_on": ["b"]},
-                                         {"id": "b", "capability": "req.spec", "depends_on": ["a"]}]}, "python-trace"),
-        "depends-on-self": ({"tasks": [{"id": "a", "capability": "req.spec", "depends_on": ["a"]}]}, "python-trace"),
         "depends-on-string": ({"tasks": [task, {"id": "b", "capability": "req.spec", "depends_on": "a"}]}, "value-shape"),
         "depends-on-null": ({"tasks": [{"id": "a", "capability": "req.spec", "depends_on": None}]}, "value-shape"),
         "depends-on-number-element": ({"tasks": [{"id": "a", "capability": "req.spec", "depends_on": [1]}]}, "python-trace"),

@@ -222,13 +222,25 @@ def test_orch_plan_accepts_the_fixture_plan(tmp_path):
     body = json.loads(planned.stdout)
     assert body["status"] == "ok"
     assert body["pattern"] == "custom"
-    assert len(body["tasks"]) == 11
+    # 11 graph tasks + gate-quality / gate-review synthesized by orch_plan.load_custom.
+    assert len(body["tasks"]) == 13
     agents = {task["task_id"]: task["agent_id"] for task in body["tasks"]}
     assert agents["G-n1"] == "A02"
     assert agents["G-n8"] == "A01"
     assert agents["G-n7-a09"] == "A09"
     assert agents["G-n7-a10"] == "A10"
     assert agents["G-n5-a11"] == "A11"
+    by_id = {task["task_id"]: task for task in body["tasks"]}
+    # Synthesized gates: quality for the medium tasks only, review for every task.
+    assert by_id["G-gate-quality"]["capability"] == "gate.quality"
+    assert by_id["G-gate-quality"]["agent_id"] == "A08"
+    assert sorted(by_id["G-gate-quality"]["depends_on"]) == [
+        "G-n2", "G-n3", "G-n4", "G-n5-a05", "G-n5-a11", "G-n6-a11"]
+    assert by_id["G-gate-review"]["capability"] == "gate.review"
+    assert by_id["G-gate-review"]["agent_id"] == "A09"
+    assert sorted(by_id["G-gate-review"]["depends_on"]) == [
+        "G-n1", "G-n2", "G-n3", "G-n4", "G-n5-a05", "G-n5-a11",
+        "G-n6-a11", "G-n6-a15", "G-n7-a09", "G-n7-a10", "G-n8"]
     stored = json.loads(out.read_text(encoding="utf-8"))
     assert stored["summary_sha256"] == hashlib.sha256(SUMMARY.read_bytes()).hexdigest()
 
@@ -300,7 +312,16 @@ def test_out_of_order_dependencies_load_in_orch_plan(tmp_path):
         cwd=repo, capture_output=True, text=True, env=env,
     )
     assert planned.returncode == 0, planned.stdout + planned.stderr
-    assert len(json.loads(planned.stdout)["tasks"]) == 2
+    tasks = json.loads(planned.stdout)["tasks"]
+    # 2 graph tasks + gate-quality / gate-review synthesized by orch_plan.load_custom.
+    assert len(tasks) == 4
+    by_id = {task["task_id"]: task for task in tasks}
+    assert by_id["G-gate-quality"]["capability"] == "gate.quality"
+    assert by_id["G-gate-quality"]["agent_id"] == "A08"
+    assert sorted(by_id["G-gate-quality"]["depends_on"]) == ["G-n2"]
+    assert by_id["G-gate-review"]["capability"] == "gate.review"
+    assert by_id["G-gate-review"]["agent_id"] == "A09"
+    assert sorted(by_id["G-gate-review"]["depends_on"]) == ["G-n1", "G-n2"]
 
 
 def test_mixed_owner_step_names_only_that_agents_files(tmp_path):

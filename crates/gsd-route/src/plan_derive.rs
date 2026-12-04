@@ -98,8 +98,9 @@
 //!
 //! * `python-trace`: Python raises an exception that is not a `SwarmError`, so its generic handler prints a `trace`: a custom plan that is not
 //!   `{"tasks": [..]}` of objects, a task without a text `id` or without `capability`, a `depends_on` element that is not a task id or names a
-//!   task defined later or not at all (a cycle included), a `risk_class` outside `low`, `medium`, `high` at creation, a gate task without `gate`
-//!   or `for`, `--pattern custom` without `--plan`.
+//!   task defined later, a `risk_class` outside `low`, `medium`, `high` at creation, a gate task without `gate`
+//!   or `for`, `--pattern custom` without `--plan`. (Graph errors Python refuses itself — duplicate, dangling, cycle and
+//!   self-loop over text ids — are [`PlanError::Refused`], not declines.)
 //! * `value-shape`: a custom plan value Python iterates, coerces or fails on after the commit, which Rust does not reproduce: a `depends_on`
 //!   that is not a list, `gates` that is neither a list nor an object, a gate task whose `for` is not a list of ids, a `title` that is not
 //!   text or `null` (SQLite binds or coerces it).
@@ -1056,8 +1057,252 @@ fn read_text<'a>(file: &'a FileRead, what: &str) -> Planned<&'a str> {
     }
 }
 
+/// One graph error Python's `validate_graph` raises, with whether Rust can print its message itself.
+struct GraphIssue {
+    message: String,
+    refuse_ok: bool,
+    decline: &'static str,
+}
+
+fn graph_failure(issue: GraphIssue) -> PlanError {
+    if issue.refuse_ok {
+        PlanError::Refused(SeamError::new(ErrorCode::Input, issue.message))
+    } else {
+        PlanError::NotStarted(format!("{}: {}", issue.decline, issue.message))
+    }
+}
+
+/// The graph a cycle walk reads: ids in input order, their deps and text-ness.
+struct GraphWalk<'a> {
+    deps_by_id: &'a [Vec<String>],
+    index: &'a HashMap<String, usize>,
+    id_text: &'a [bool],
+    nonlist: &'a [bool],
+    ids: &'a [String],
+}
+
+fn visit_graph(
+    walk: &GraphWalk<'_>,
+    node: usize,
+    color: &mut [u8],
+    stack: &mut Vec<usize>,
+) -> Result<(), GraphIssue> {
+    color[node] = 1;
+    stack.push(node);
+    for dep in &walk.deps_by_id[node] {
+        let dep_at = walk.index[dep];
+        if color[dep_at] == 1 {
+            let start = stack.iter().position(|at| *at == dep_at).unwrap_or(0);
+            let mut cycle: Vec<String> = stack[start..]
+                .iter()
+                .map(|at| walk.ids[*at].clone())
+                .collect();
+            let refuse_ok =
+                stack[start..].iter().all(|at| walk.id_text[*at]) && walk.id_text[dep_at];
+            cycle.push(dep.clone());
+            return Err(GraphIssue {
+                message: format!("graph-cycle: {}", cycle.join(" -> ")),
+                refuse_ok,
+                decline: if walk.nonlist.iter().any(|flag| *flag) {
+                    "value-shape"
+                } else {
+                    "python-trace"
+                },
+            });
+        }
+        if color[dep_at] == 0 {
+            visit_graph(walk, dep_at, color, stack)?;
+        }
+    }
+    stack.pop();
+    color[node] = 2;
+    Ok(())
+}
+
+/// `validate_graph` of `swarm/graph_intake.py`, in Python's order: duplicates, then self-loops while
+/// building deps, then dangling refs, then cycles (input-order DFS, task -> dependency edges).
+/// Refused only where Rust can print Python's typed message itself; otherwise declined so Python answers.
+fn validate_custom_graph(tasks: &[Json], dry_run: bool) -> Planned<()> {
+    let mut ids: Vec<String> = Vec::with_capacity(tasks.len());
+    let mut id_text: Vec<bool> = Vec::with_capacity(tasks.len());
+    let mut seen: HashMap<String, bool> = HashMap::new();
+    for task in tasks {
+        let Json::Obj(task) = task else {
+            return not_started("python-trace: a custom task is not an object");
+        };
+        let (tid, is_text) = match obj_get(task, "id") {
+            Some(Json::Str(text)) => (text.clone(), true),
+            Some(other) => (str_text(other)?, false),
+            None => ("None".to_string(), false),
+        };
+        if let Some(first_text) = seen.get(&tid) {
+            return Err(graph_failure(GraphIssue {
+                message: format!("graph-duplicate-id: {tid}"),
+                refuse_ok: is_text && *first_text,
+                decline: "python-trace",
+            }));
+        }
+        seen.insert(tid.clone(), is_text);
+        ids.push(tid);
+        id_text.push(is_text);
+    }
+    let mut deps_by_id: Vec<Vec<String>> = Vec::with_capacity(tasks.len());
+    let mut deps_text: Vec<Vec<bool>> = Vec::with_capacity(tasks.len());
+    let mut nonlist: Vec<bool> = Vec::with_capacity(tasks.len());
+    for (at, task) in tasks.iter().enumerate() {
+        let Json::Obj(task) = task else {
+            return not_started("python-trace: a custom task is not an object");
+        };
+        let raw = obj_get(task, "depends_on").unwrap_or(&NULL);
+        let mut deps: Vec<String> = Vec::new();
+        let mut texts: Vec<bool> = Vec::new();
+        let mut is_nonlist = false;
+        if truthy(raw) {
+            match raw {
+                Json::Arr(items) => {
+                    for item in items {
+                        match item {
+                            Json::Str(text) => {
+                                deps.push(text.clone());
+                                texts.push(true);
+                            }
+                            other => {
+                                deps.push(str_text(other)?);
+                                texts.push(false);
+                            }
+                        }
+                    }
+                }
+                Json::Str(text) => {
+                    is_nonlist = true;
+                    for ch in text.chars() {
+                        deps.push(ch.to_string());
+                        texts.push(true);
+                    }
+                }
+                Json::Obj(fields) => {
+                    is_nonlist = true;
+                    for (key, _) in fields {
+                        deps.push(key.clone());
+                        texts.push(true);
+                    }
+                }
+                _ => {
+                    return if dry_run {
+                        not_started("python-trace: depends_on is not iterable")
+                    } else {
+                        not_started("value-shape: depends_on is not a list")
+                    };
+                }
+            }
+        }
+        if let Some(pos) = deps.iter().position(|dep| dep == &ids[at]) {
+            return Err(graph_failure(GraphIssue {
+                message: format!("graph-self-loop: {}", ids[at]),
+                refuse_ok: id_text[at] && texts[pos],
+                decline: if is_nonlist {
+                    "value-shape"
+                } else {
+                    "python-trace"
+                },
+            }));
+        }
+        deps_by_id.push(deps);
+        deps_text.push(texts);
+        nonlist.push(is_nonlist);
+    }
+    for (at, deps) in deps_by_id.iter().enumerate() {
+        for (pos, dep) in deps.iter().enumerate() {
+            if !seen.contains_key(dep) {
+                return Err(graph_failure(GraphIssue {
+                    message: format!("graph-dangling-ref: {} depends on missing {dep}", ids[at]),
+                    refuse_ok: id_text[at] && deps_text[at][pos],
+                    decline: if nonlist[at] {
+                        "value-shape"
+                    } else {
+                        "python-trace"
+                    },
+                }));
+            }
+        }
+    }
+    let index: HashMap<String, usize> = ids
+        .iter()
+        .enumerate()
+        .map(|(at, tid)| (tid.clone(), at))
+        .collect();
+    let walk = GraphWalk {
+        deps_by_id: &deps_by_id,
+        index: &index,
+        id_text: &id_text,
+        nonlist: &nonlist,
+        ids: &ids,
+    };
+    let mut color = vec![0u8; ids.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for at in 0..ids.len() {
+        if color[at] == 0 {
+            visit_graph(&walk, at, &mut color, &mut stack).map_err(graph_failure)?;
+        }
+    }
+    Ok(())
+}
+
+/// `schedule_waves` over the final rows, or `None` where a row's deps are not a plain string list
+/// Rust schedules exactly (the existing declines then answer, as Python would after scheduling).
+fn schedule_waves(rows: &[PlanRow]) -> Option<Json> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (at, row) in rows.iter().enumerate() {
+        if index.insert(row.suffix.clone(), at).is_some() {
+            return None;
+        }
+    }
+    let mut deps_by_id: Vec<Vec<usize>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let raw_deps: Vec<String> = match &row.deps {
+            Json::Arr(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Json::Str(text) => out.push(text.clone()),
+                        other => out.push(str_text(other).ok()?),
+                    }
+                }
+                out
+            }
+            Json::Str(text) => text.chars().map(|ch| ch.to_string()).collect(),
+            Json::Obj(fields) => fields.iter().map(|(key, _)| key.clone()).collect(),
+            _ => return None,
+        };
+        let mut deps = Vec::with_capacity(raw_deps.len());
+        for dep in &raw_deps {
+            deps.push(*index.get(dep)?);
+        }
+        deps_by_id.push(deps);
+    }
+    let mut done = vec![false; rows.len()];
+    let mut left = rows.len();
+    let mut waves: Vec<Json> = Vec::new();
+    while left > 0 {
+        let wave: Vec<usize> = (0..rows.len())
+            .filter(|at| !done[*at] && deps_by_id[*at].iter().all(|dep| done[*dep]))
+            .collect();
+        if wave.is_empty() {
+            return None;
+        }
+        left -= wave.len();
+        for at in &wave {
+            done[*at] = true;
+        }
+        waves.push(Json::Arr(
+            wave.iter().map(|at| jstr(&rows[*at].suffix)).collect(),
+        ));
+    }
+    Some(Json::Arr(waves))
+}
+
 /// `load_custom`: the rows of a custom plan file, with Python's checks in Python's order.
-fn load_custom(file: &FileRead, agents: &[Agent]) -> Planned<Vec<PlanRow>> {
+fn load_custom(file: &FileRead, agents: &[Agent], dry_run: bool) -> Planned<Vec<PlanRow>> {
     let data = parse_text(read_text(file, "the plan file")?, "the plan file")?;
     let Json::Obj(document) = &data else {
         return not_started(
@@ -1067,6 +1312,7 @@ fn load_custom(file: &FileRead, agents: &[Agent]) -> Planned<Vec<PlanRow>> {
     let Some(Json::Arr(tasks)) = obj_get(document, "tasks") else {
         return not_started("python-trace: the plan file has no list `tasks`");
     };
+    validate_custom_graph(tasks, dry_run)?;
     let mut rows = Vec::with_capacity(tasks.len());
     for task in tasks {
         let Json::Obj(task) = task else {
@@ -1142,6 +1388,55 @@ fn load_custom(file: &FileRead, agents: &[Agent]) -> Planned<Vec<PlanRow>> {
                 .unwrap_or_else(|| Json::Arr(Vec::new())),
             lane: None,
         });
+    }
+    // Gate synthesis (Python `load_custom`): a gate row for each kind a plain row's gates list
+    // requires, in quality, review, security, release order, unless a gates-dict row already is one.
+    let mut synthesized: Vec<String> = Vec::new();
+    for (kind, capability, agent) in [
+        ("quality", "gate.quality", "A08"),
+        ("review", "gate.review", "A09"),
+        ("security", "gate.security", "A10"),
+        ("release", "release.plan", "A12"),
+    ] {
+        let requiring: Vec<String> = rows
+            .iter()
+            .filter(|row| {
+                matches!(&row.gates, Json::Arr(items) if items.iter().any(|item| py_eq(item, &jstr(kind))))
+            })
+            .map(|row| row.suffix.clone())
+            .collect();
+        if requiring.is_empty() {
+            continue;
+        }
+        if rows.iter().any(|row| {
+            matches!(&row.gates, Json::Obj(spec) if obj_get(spec, "gate").is_some_and(|gate| py_eq(gate, &jstr(kind))))
+        }) {
+            continue;
+        }
+        let mut deps = requiring.clone();
+        if kind == "release" {
+            for gate_id in &synthesized {
+                if !deps.contains(gate_id) {
+                    deps.push(gate_id.clone());
+                }
+            }
+        }
+        let gate_id = format!("gate-{kind}");
+        rows.push(PlanRow {
+            suffix: gate_id.clone(),
+            capability: capability.to_string(),
+            agent: agent.to_string(),
+            title: jstr(&format!("{kind} gate (synthesized for custom plan)")),
+            deps: strings(&deps),
+            gates: Json::Obj(vec![
+                ("gate".to_string(), jstr(kind)),
+                ("for".to_string(), strings(&requiring)),
+            ]),
+            risk: Json::Null,
+            acceptance: Json::Arr(Vec::new()),
+            lane: None,
+        });
+        synthesized.push(gate_id);
     }
     Ok(rows)
 }
@@ -1931,6 +2226,8 @@ struct Prepared {
     correlation_id: String,
     brief_sha: String,
     plan_sha: String,
+    /// `schedule_waves` over the final rows for a custom plan; `None` for pattern plans.
+    waves: Option<Json>,
 }
 
 /// Steps 1 to 6 of `run()`: validation, the rows and the two hashes.
@@ -1978,7 +2275,10 @@ fn prepare(facts: &PlanFacts, request: &PlanRequest) -> Planned<Prepared> {
         );
     }
     let (pattern, rows) = if let Some(file) = &request.plan_file {
-        ("custom".to_string(), load_custom(file, &facts.agents)?)
+        (
+            "custom".to_string(),
+            load_custom(file, &facts.agents, request.dry_run)?,
+        )
     } else if let Some(slices) = load_slices(&brief, request, &facts.agents)? {
         (
             "parallel".to_string(),
@@ -1996,6 +2296,11 @@ fn prepare(facts: &PlanFacts, request: &PlanRequest) -> Planned<Prepared> {
             "python-trace: `PATTERNS[args.pattern]` raises KeyError for this pattern",
         );
     };
+    let waves = if pattern == "custom" {
+        schedule_waves(&rows)
+    } else {
+        None
+    };
     let brief_sha = sha256_hex(brief.as_bytes());
     let hashed = Json::Arr(rows.iter().map(PlanRow::hashed).collect());
     let plan_sha = sha256_hex(to_python_dumps_sorted(&hashed).as_bytes());
@@ -2006,6 +2311,7 @@ fn prepare(facts: &PlanFacts, request: &PlanRequest) -> Planned<Prepared> {
         correlation_id,
         brief_sha,
         plan_sha,
+        waves,
     })
 }
 
@@ -2043,16 +2349,20 @@ fn dry_run_reply(prepared: &Prepared, request: &PlanRequest) -> Planned<PlanDeri
         lanes_lead(&prepared.rows, "; "),
         prepared.rows.len()
     );
+    let mut reply: Fields = vec![
+        ("status".to_string(), jstr("ok")),
+        ("correlation_id".to_string(), jstr(&prepared.correlation_id)),
+        ("pattern".to_string(), jstr(&prepared.pattern)),
+        ("dry_run".to_string(), Json::Bool(true)),
+        ("tasks".to_string(), Json::Arr(tasks)),
+        ("summary".to_string(), jstr(&summary)),
+    ];
+    if let Some(waves) = &prepared.waves {
+        reply.push(("waves".to_string(), waves.clone()));
+    }
     Ok(PlanDerived {
         outcome: Outcome::DryRun,
-        reply: vec![
-            ("status".to_string(), jstr("ok")),
-            ("correlation_id".to_string(), jstr(&prepared.correlation_id)),
-            ("pattern".to_string(), jstr(&prepared.pattern)),
-            ("dry_run".to_string(), Json::Bool(true)),
-            ("tasks".to_string(), Json::Arr(tasks)),
-            ("summary".to_string(), jstr(&summary)),
-        ],
+        reply,
         ctx_correlation_id: request.correlation_id.clone().filter(|id| !id.is_empty()),
         ops: Vec::new(),
         files: None,
@@ -2105,6 +2415,9 @@ fn creation_ops(
             ("brief_sha256".to_string(), jstr(&prepared.brief_sha)),
             ("plan_sha256".to_string(), jstr(&prepared.plan_sha)),
         ];
+        if prepared.pattern == "custom" {
+            notes.push(("graph_node".to_string(), jstr(&row.suffix)));
+        }
         match &row.gates {
             Json::Null => {}
             Json::Obj(spec) => {
@@ -2405,7 +2718,12 @@ fn execution_step(
 }
 
 /// The reply and operations of a call that found the prefix already holding this plan.
-fn reuse_reply(facts: &PlanFacts, corr: &str, pattern: &str) -> Planned<PlanDerived> {
+fn reuse_reply(
+    facts: &PlanFacts,
+    corr: &str,
+    pattern: &str,
+    waves: Option<&Json>,
+) -> Planned<PlanDerived> {
     check_safe_id(corr, "correlation id").map_err(PlanError::Refused)?;
     let plan_text = stored_plan_file(facts, corr)?;
     let recorded = plan_file_is_recorded(plan_text)?;
@@ -2434,6 +2752,9 @@ fn reuse_reply(facts: &PlanFacts, corr: &str, pattern: &str) -> Planned<PlanDeri
         ),
         ("summary".to_string(), jstr(&summary)),
     ];
+    if let Some(waves) = waves {
+        reply.push(("waves".to_string(), waves.clone()));
+    }
     let kickoff = execution_step(
         &facts.signing,
         corr,
@@ -2505,7 +2826,7 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
             request,
         };
         if let Some(reused) = reusable(&existing, &compare)? {
-            return reuse_reply(facts, &reused, &prepared.pattern);
+            return reuse_reply(facts, &reused, &prepared.pattern, prepared.waves.as_ref());
         }
         let mut owners: Vec<String> = Vec::new();
         for task in &existing {
@@ -2540,13 +2861,16 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
         .into_iter()
         .map(task_view)
         .collect::<Planned<_>>()?;
-    let plan = vec![
+    let mut plan = vec![
         ("correlation_id".to_string(), jstr(corr)),
         ("pattern".to_string(), jstr(&prepared.pattern)),
         ("risk_class".to_string(), jstr(&request.risk_class)),
         ("brief".to_string(), jstr(&prepared.brief)),
         ("tasks".to_string(), Json::Arr(plan_tasks.clone())),
     ];
+    if let Some(waves) = &prepared.waves {
+        plan.push(("waves".to_string(), waves.clone()));
+    }
     let plan_text = to_python_json(&Json::Obj(plan));
     let task_ids: Vec<String> = plan_tasks
         .iter()
@@ -2576,6 +2900,9 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
         ),
         ("summary".to_string(), jstr(&summary)),
     ];
+    if let Some(waves) = &prepared.waves {
+        reply.push(("waves".to_string(), waves.clone()));
+    }
     let kickoff = execution_step(
         &facts.signing,
         corr,
@@ -3192,7 +3519,10 @@ mod tests {
             "no agent matches",
             "no agent offers capability",
             "does not offer",
-            "already in use; pass a new --prefix",
+            "graph-duplicate-id",
+            "graph-dangling-ref",
+            "graph-cycle",
+            "graph-self-loop",
             "provide --brief FILE",
             "cannot be combined with blast-radius slices",
             "pattern parallel needs",
