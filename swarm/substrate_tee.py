@@ -155,6 +155,9 @@ TYPE_KINDS: dict[str, str] = {
     # registry audit (tool_registry.call_tool, v2.2 SEC-03): one row per registry call, source="registry" (no agent surface, so
     # build_event/tee never forward it) and written with tee=False: names, states and durations stay on this machine.
     "swarm.tool.call": "tool.call",
+    # Realm sandbox lanes (swarm/realm.py + scripts/swarm_run.py): a bound sandbox session, or a refusal before claim
+    "sandbox.session": "note",              # a task resolved to an active Realm sandbox; carries sandbox_id + Realm session id so S2 can join graph -> Realm audit root
+    "sandbox.refused": "warning",           # REALM_NOT_ACTIVE: no sandbox, no claim, no host side effects
 }
 # `script.<name>` and `script.<name>.error` are the exit record of one agent script run -> tool.call.
 # `phase.<name>` is a run-phase marker written by runlog.log_phase (init, reconcile, hook.main, ...) -> note.

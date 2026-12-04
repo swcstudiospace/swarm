@@ -1,0 +1,238 @@
+"""Realm sandbox lanes: bind a swarm task to an active Realm sandbox, or fail closed (Enhancement W3).
+
+Consume, never modify Realm (agent-realm). The brief names `RealmAcpTransport` /
+`OpenShellProvider`, but those symbols do not exist; the real seams are:
+
+- Realm MCP (`src/mcp/server.ts`): tools `exec`, `read`, `write`, `list`, `status`,
+  `retry`, newline-delimited JSON-RPC over stdio. The `status` tool returns the
+  lifecycle state.
+- The `realm` CLI (`dist/src/cli/main.js`, `src/cli/main.ts`): `realm status` dials the
+  control socket with method `status`. With no daemon it exits 0, prints
+  `disconnected` on stdout and `realm status: daemon absent (REALM_NOT_ACTIVE)` on
+  stderr (fail-open local report, OQ-P6-02).
+- `runSandboxExec` (`src/runtime/session-execution.ts`): the in-Realm exec engine.
+- `REALM_NOT_ACTIVE` (`src/core/policy.ts`): `MutationDenyCode` for non-active
+  lifecycle states under fail-closed policy.
+
+Fail-open by default: no sandbox requirement means host execution exactly as today.
+Fail-closed only when a requirement is present: an inactive or unreachable Realm
+raises `SwarmError(E_DEP, REALM_NOT_ACTIVE)`, and the runner records a typed lane
+failure without claiming the task, writing claim notes, or spawning a session.
+
+Honest limit: a live end-to-end in-sandbox lane proof needs a Realm daemon plus
+podman/OpenShell on the UAT host. Fixtures with an injectable transport prove the
+contract. The live proof is UAT, not a claim. `exec_in_sandbox` is a documented
+best-effort helper; it is NOT wired into the interactive session spawn in this slice.
+Wiring into the session spawn is the UAT step.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping, Sequence
+
+from .errors import ErrorCode, SwarmError
+
+#: Transport: resolve a requirement to a raw Realm answer, or raise `RealmUnavailable`.
+Transport = Callable[["SandboxRequirement"], Mapping[str, Any]]
+#: Exec transport: run `argv` (argv list, never a shell string) inside a sandbox.
+ExecTransport = Callable[[str, Sequence[str]], Mapping[str, Any]]
+
+_DEFAULT_TIMEOUT_S = 10.0
+
+# States Realm reports for a session (src/core/policy.ts `State`), plus the CLI's local
+# "disconnected" report when no daemon answers.
+_KNOWN_STATES = frozenset({"active", "unbound", "connecting", "stopping", "error", "disconnected", "stopped"})
+
+
+class RealmUnavailable(Exception):
+    """No Realm daemon reachable, or its answer could not be read."""
+
+
+@dataclass(frozen=True)
+class SandboxRequirement:
+    """A task wants to run in this Realm sandbox."""
+
+    project: str
+    profile: str = "default"
+
+    @classmethod
+    def from_notes(cls, notes: Mapping[str, Any] | None) -> "SandboxRequirement | None":
+        """`notes['sandbox'] = {project, profile}` -> requirement, or None when absent."""
+        raw = (notes or {}).get("sandbox")
+        if not isinstance(raw, dict):
+            return None
+        project = raw.get("project")
+        if not isinstance(project, str) or not project.strip():
+            return None
+        profile = raw.get("profile")
+        return cls(project=project.strip(), profile=profile.strip() if isinstance(profile, str) and profile.strip() else "default")
+
+    def to_dict(self) -> dict[str, str]:
+        return {"project": self.project, "profile": self.profile}
+
+
+@dataclass(frozen=True)
+class SandboxBinding:
+    """A resolved, active sandbox."""
+
+    sandbox_id: str
+    state: str
+    project: str
+    profile: str
+    session_id: str | None = None
+
+    def to_record(self) -> dict[str, Any]:
+        """`notes['sandbox_binding']`: the claim record's sandbox provenance."""
+        record: dict[str, Any] = {
+            "sandbox_id": self.sandbox_id, "state": self.state,
+            "project": self.project, "profile": self.profile,
+        }
+        if self.session_id:
+            record["session_id"] = self.session_id
+        return record
+
+
+def _parse_status(stdout: str) -> Mapping[str, Any]:
+    """Best-effort parse of `realm status` stdout into a raw answer dict.
+
+    The CLI prints the daemon's `status` reply; without a daemon it prints
+    `disconnected`. Replies that are not JSON are read for a known state word.
+    """
+    text = (stdout or "").strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    lowered = text.lower()
+    for state in ("disconnected", "active", "unbound", "connecting", "stopping", "error", "stopped"):
+        if state in lowered:
+            return {"state": state}
+    if not text:
+        raise RealmUnavailable("empty realm status reply")
+    raise RealmUnavailable(f"unparseable realm status reply: {text[:120]!r}")
+
+
+def _first_str(answer: Mapping[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        value = answer.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def default_transport(requirement: SandboxRequirement, *, binary: str | None = None,
+                      timeout: float = _DEFAULT_TIMEOUT_S, workspace: str | None = None) -> dict[str, Any]:
+    """Probe Realm state through its CLI: `realm status` as an argv list (never a shell).
+
+    The binary is `REALM_BIN` when set, else `realm` on PATH. A missing binary, a
+    non-zero exit, a timeout, or an unparseable reply raises `RealmUnavailable`.
+    """
+    program = binary or os.environ.get("REALM_BIN") or "realm"
+    argv = [program, "status"]
+    if workspace:
+        argv += ["--workspace", workspace]
+    try:
+        proc = subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RealmUnavailable(f"realm status probe failed: {e}") from e
+    if proc.returncode != 0:
+        raise RealmUnavailable(f"realm status exited {proc.returncode}: {(proc.stderr or '')[:200]}")
+    answer = dict(_parse_status(proc.stdout))
+    if not answer.get("state") and "disconnected" in (proc.stdout or "").lower():
+        answer["state"] = "disconnected"
+    return answer
+
+
+class Resolver:
+    """Resolve a `SandboxRequirement` against an injectable transport.
+
+    An active answer yields a `SandboxBinding`; any other state (or a
+    `RealmUnavailable`) raises `SwarmError(E_DEP, REALM_NOT_ACTIVE: ...)` with the
+    sandbox state attached in `details`. No requirement, no call: the runner only
+    builds a Resolver when notes carry a requirement.
+    """
+
+    def __init__(self, transport: Transport | None = None) -> None:
+        self._transport: Transport = transport or default_transport
+
+    def resolve(self, requirement: SandboxRequirement) -> SandboxBinding:
+        try:
+            answer = self._transport(requirement)
+        except RealmUnavailable as e:
+            sandbox_id = requirement.project
+            raise SwarmError(ErrorCode.E_DEP,
+                             f"REALM_NOT_ACTIVE: sandbox {sandbox_id} unreachable ({e})",
+                             sandbox_id=sandbox_id, state="unreachable", project=requirement.project,
+                             profile=requirement.profile) from e
+        if not isinstance(answer, Mapping):
+            raise SwarmError(ErrorCode.E_DEP, "REALM_NOT_ACTIVE: sandbox returned no usable answer",
+                             sandbox_id=requirement.project, state="unknown",
+                             project=requirement.project, profile=requirement.profile)
+        state = _first_str(answer, "state", "lifecycle", "status") or "unknown"
+        sandbox_id = _first_str(answer, "sandbox_id", "sandboxId", "id", "name") or requirement.project
+        if state != "active":
+            raise SwarmError(ErrorCode.E_DEP,
+                             f"REALM_NOT_ACTIVE: sandbox {sandbox_id} is {state}",
+                             sandbox_id=sandbox_id, state=state,
+                             project=requirement.project, profile=requirement.profile)
+        return SandboxBinding(sandbox_id=sandbox_id, state=state, project=requirement.project,
+                              profile=requirement.profile,
+                              session_id=_first_str(answer, "session_id", "sessionId", "session"))
+
+
+def requirement_from_notes(notes: Mapping[str, Any] | None) -> SandboxRequirement | None:
+    """`notes['sandbox']` -> requirement, or None (no requirement: resolver never called)."""
+    return SandboxRequirement.from_notes(notes)
+
+
+def _realm_mcp_exec(binary: str | None, sandbox_id: str, argv: Sequence[str], timeout: float) -> dict[str, Any]:
+    """Best-effort default exec: one `tools/call` (`exec`, argv form) over `realm mcp` stdio."""
+    program = binary or os.environ.get("REALM_BIN") or "realm"
+    try:
+        proc = subprocess.Popen([program, "mcp"], shell=False, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError as e:
+        raise RealmUnavailable(f"realm mcp spawn failed: {e}") from e
+    try:
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "exec", "arguments": {"argv": list(argv)}}},
+        ]
+        out, _err = proc.communicate("\n".join(json.dumps(r) for r in requests) + "\n", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        proc.kill()
+        raise RealmUnavailable(f"realm mcp exec failed: {e}") from e
+    lines = [line for line in (out or "").splitlines() if line.strip()]
+    if not lines:
+        raise RealmUnavailable("realm mcp exec: no reply")
+    try:
+        reply = json.loads(lines[-1])
+    except ValueError as e:
+        raise RealmUnavailable(f"realm mcp exec: unparseable reply: {lines[-1][:120]!r}") from e
+    return reply if isinstance(reply, dict) else {"result": reply}
+
+
+def exec_in_sandbox(sandbox_id: str, argv: Sequence[str], *, exec_transport: ExecTransport | None = None,
+                    timeout: float = _DEFAULT_TIMEOUT_S) -> dict[str, Any]:
+    """Run `argv` inside `sandbox_id` (best-effort helper, NOT wired into session spawn).
+
+    `argv` is a list, run directly through Realm's MCP `exec` tool (argv form) — never
+    through a host shell. `exec_transport` is injectable for tests; the default speaks
+    newline JSON-RPC to `realm mcp`. Failure raises `SwarmError(E_DEP, REALM_NOT_ACTIVE:)`.
+    """
+    if not argv or not all(isinstance(a, str) for a in argv):
+        raise SwarmError(ErrorCode.E_INPUT, "exec_in_sandbox: argv must be a non-empty list of strings",
+                         sandbox_id=sandbox_id)
+    transport = exec_transport or (lambda sid, args: _realm_mcp_exec(None, sid, args, timeout))
+    try:
+        return dict(transport(sandbox_id, list(argv)))
+    except RealmUnavailable as e:
+        raise SwarmError(ErrorCode.E_DEP, f"REALM_NOT_ACTIVE: sandbox {sandbox_id} exec failed ({e})",
+                         sandbox_id=sandbox_id, state="unreachable") from e
