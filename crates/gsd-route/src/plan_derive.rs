@@ -35,12 +35,15 @@
 //! ## Outputs
 //!
 //! * The reply dict of `run()` ([`PlanDerived::reply`]; the host adds `agent` and `script` with [`crate::finish`], as `AgentScript.main` does):
-//!   the dry-run object, the reuse object or the creation object.
+//!   the dry-run object, the reuse object or the creation object. A creation's reply carries the fabric frontier record
+//!   (`fabric`) and closes its summary with the frontier line: with no `SUBSTRATE_URL` the `_fabric_plan_check`
+//!   cross-check degrades fail-open to `fabric-absent` (`fabric.frontier_line_for`), so the derivation records that
+//!   absent record and never speaks to the substrate.
 //! * Store operations ([`PlanOp`]): for each task of the plan one `store.create` (with its `transitions` row `NULL -> CREATED`, actor `system`,
 //!   reason `created`), then `transition(VALIDATED, reason="brief validated by A01")` and `transition(PLANNED, reason="pattern=<p>")`, both
 //!   with the default actor `A01`, all inside the one `store.transaction()`. [`NewTask::insert_values`] is the `INSERT` of `store.create`.
 //! * The plan file `plans/<corr>.json` (`json.dumps(plan, indent=2)`, published by rename) and `latest_correlation` (the bare correlation id)
-//!   ([`PlanFiles`]).
+//!   ([`PlanFiles`]): the plan carries the same fabric record as the reply.
 //! * Effects, replayed in order by the host after the commit ([`PlanEffect`]): `_bind_graph` (described, never run: it speaks to the
 //!   substrate and is fail-open) and `emit("plan.updated", {"pattern", "task_count"})`.
 //! * The controller kickoff ([`Kickoff`]): `_execution_result` builds and signs a `task.assign` envelope when a real signing key is configured.
@@ -2861,6 +2864,31 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
         .into_iter()
         .map(task_view)
         .collect::<Planned<_>>()?;
+    // `_fabric_plan_check` (`orch_plan.py`), substrate-less: with no `SUBSTRATE_URL` the graph lookup and
+    // `fabric.check_frontier` find no fabric, so the check degrades fail-open to the absent record and line
+    // (`fabric.frontier_line_for` of a `fabric-absent` check). The derivation never speaks to the substrate;
+    // `BindGraph` is the host's effect, replayed only when the substrate is enabled.
+    let mut local_ready: Vec<String> = plan_tasks
+        .iter()
+        .filter_map(|task| {
+            let Json::Obj(fields) = task else {
+                return None;
+            };
+            if obj_get(fields, "depends_on").is_some_and(truthy) {
+                return None;
+            }
+            match obj_get(fields, "task_id") {
+                Some(Json::Str(id)) => Some(id.clone()),
+                _ => None,
+            }
+        })
+        .collect();
+    local_ready.sort();
+    let fabric_record = Json::Obj(vec![
+        ("status".to_string(), jstr("fabric-absent")),
+        ("local_ready".to_string(), strings(&local_ready)),
+        ("fabric_ready".to_string(), Json::Arr(Vec::new())),
+    ]);
     let mut plan = vec![
         ("correlation_id".to_string(), jstr(corr)),
         ("pattern".to_string(), jstr(&prepared.pattern)),
@@ -2871,6 +2899,7 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
     if let Some(waves) = &prepared.waves {
         plan.push(("waves".to_string(), waves.clone()));
     }
+    plan.push(("fabric".to_string(), fabric_record.clone()));
     let plan_text = to_python_json(&Json::Obj(plan));
     let task_ids: Vec<String> = plan_tasks
         .iter()
@@ -2884,7 +2913,7 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
         .collect();
     let lines: Vec<String> = created.iter().map(summary_line).collect();
     let summary = format!(
-        "{}created {} tasks for correlation {corr}\n{}",
+        "{}created {} tasks for correlation {corr}\n{}\nfabric frontier: absent",
         lanes_lead(&prepared.rows, "\n"),
         created.len(),
         lines.join("\n")
@@ -2898,6 +2927,7 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
             "plan_file".to_string(),
             jstr(&format!("{}/{corr}.json", facts.plans_dir)),
         ),
+        ("fabric".to_string(), fabric_record),
         ("summary".to_string(), jstr(&summary)),
     ];
     if let Some(waves) = &prepared.waves {

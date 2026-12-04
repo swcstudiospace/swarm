@@ -382,6 +382,52 @@ def _longest_waiting_s(runs: list[dict[str, Any]]) -> float:
     return longest
 
 
+#: `waiting_reason` kinds for a run row in state `waiting` (schema swarm.live.v1; additive, consumers ignore unknown keys)
+WAITING_REASON_KINDS = ("deps", "lease", "gate", "htil", "capacity", "sandbox", "input")
+#: lifecycle `wait_kind` -> `waiting_reason` kind (`dependency` waits on deps, `input` waits on input)
+_WAIT_KIND_TO_REASON = {WAIT_DEPENDENCY: "deps", "deps": "deps", WAIT_INPUT: "input"}
+
+
+def _waiting_reason(row: dict[str, Any]) -> dict[str, Any] | None:
+    """The `waiting_reason` for one run row, or None when the row is not waiting.
+
+    Precedence: an explicit, valid `waiting_reason` on the row wins; otherwise the kind is derived from
+    `wait_kind` (`dependency` -> `deps` with the row's `deps` as blocking ids, `input` -> `input`).
+    Fallback (documented): a waiting run with neither a reason nor a usable `wait_kind` is truly unknown;
+    it is emitted as `kind="capacity"` with `detail={"reason": "unclassified"}` so the schema always holds,
+    never as a guessed `deps`/`input`. `waiting_reason` is present iff state is `waiting`.
+    """
+    state = row.get("state")
+    state = state.value if isinstance(state, RunState) else state
+    if state != "waiting":
+        return None
+    explicit = row.get("waiting_reason")
+    if isinstance(explicit, dict) and explicit.get("kind") in WAITING_REASON_KINDS:
+        detail = explicit.get("detail")
+        return {"kind": explicit["kind"], "detail": dict(detail) if isinstance(detail, dict) else {}}
+    kind = _WAIT_KIND_TO_REASON.get(row.get("wait_kind"))  # type: ignore[arg-type]
+    if kind == "deps":
+        blocking = row.get("deps") or row.get("blocking") or []
+        return {"kind": "deps", "detail": {"blocking": list(blocking)}}
+    if kind == "input":
+        return {"kind": "input", "detail": {}}
+    return {"kind": "capacity", "detail": {"reason": "unclassified"}}
+
+
+def _reason_is_held(reason: dict[str, Any] | None) -> bool:
+    """True when a waiting reason is a legitimate hold: an open HTIL, or a gate waiting on an open HTIL."""
+    if not reason:
+        return False
+    if reason.get("kind") == "htil":
+        return True
+    if reason.get("kind") != "gate":
+        return False
+    detail_raw: Any = reason.get("detail")
+    detail: dict[str, Any] = detail_raw if isinstance(detail_raw, dict) else {}
+    status = str(detail.get("status") or "").lower()
+    return bool(detail.get("open_htil") or detail.get("open") or status in ("open", "open_htil", "awaiting", "awaiting_htil"))
+
+
 def _document(counts: dict[str, int], stalled: int, runs: list[dict[str, Any]], *, empty: bool, correlation_id: str | None, seq: int,
               updated_wall: float, elapsed_s: float, max_parallel: int, effective_parallel: int,
               degraded: dict[str, Any] | None, longest_waiting_s: float | None = None) -> dict[str, Any]:
@@ -407,13 +453,26 @@ def _document(counts: dict[str, int], stalled: int, runs: list[dict[str, Any]], 
         run_state = run_state.value if isinstance(run_state, RunState) else run_state
         lanes.append({"run_id": r.get("run_id"), "task_id": r.get("task_id"), "agent": r.get("agent"),
                       "state": run_state, "stalled": bool(r.get("stalled"))})
+    waiting_reasons: list[dict[str, Any]] = []
+    for r in runs:
+        reason = _waiting_reason(r)
+        if reason is None:
+            r.pop("waiting_reason", None)
+        else:
+            r["waiting_reason"] = reason
+            waiting_reasons.append(reason)
     if longest_waiting_s is None:
         longest_waiting_s = _longest_waiting_s(runs)
     pool_stalled = bool(counts["waiting"] > 0 and counts["running"] == 0 and counts["queued"] == 0
                         and longest_waiting_s > _pool_stall_after())
+    # `stall_verdict`: `stalled` iff some waiting run has a non-held reason, `held` when every waiting run is
+    # legitimately held (open HTIL / gate on an open HTIL); None when the pool is not stalled at all.
+    stall_verdict: str | None = None
+    if pool_stalled:
+        stall_verdict = "held" if waiting_reasons and all(_reason_is_held(reason) for reason in waiting_reasons) else "stalled"
     pool: dict[str, Any] = {"pool_id": correlation_id, "correlation_id": correlation_id, "capacity": max_parallel,
                             "effective_parallel": effective_parallel, "state": state, "lanes": lanes, "claims": [],
-                            "stalled": pool_stalled, "workflow_stage_projection": None}
+                            "stalled": pool_stalled, "stall_verdict": stall_verdict, "workflow_stage_projection": None}
     if pool_stalled:
         pool["stall_reason"] = "waiting_no_running"
     return {
@@ -754,7 +813,7 @@ class Telemetry:
     def _row(self, run: _Run, now: float) -> dict[str, Any]:
         end = run.end_mono if run.end_mono is not None else now
         active = run.end_mono is None
-        return {
+        row: dict[str, Any] = {
             "run_id": run.run_id, "task_id": run.task_id, "agent": run.agent, "state": run.state.value,
             "attempt": run.attempt, "elapsed_s": round(max(0.0, end - run.anchor_mono), 3),
             "state_elapsed_s": round(max(0.0, end - run.state_mono), 3),
@@ -763,6 +822,13 @@ class Telemetry:
             "tool_calls": run.tool_calls, "last_tool": run.last_tool, "parent": run.parent,
             "handover_in": run.handover_in, "handover_out": run.handover_out, "error": run.error,
         }
+        if run.state is RunState.WAITING:
+            row["wait_kind"] = run.wait_kind
+            row["deps"] = list(run.deps)
+            reason = _waiting_reason(row)
+            if reason is not None:
+                row["waiting_reason"] = reason
+        return row
 
     def heartbeat(self, run_id: str | None = None) -> list[dict[str, Any]]:
         """Emit `swarm.run.heartbeat` for one run (or every unsettled run) and return the payloads. Runs the stall check
@@ -1145,16 +1211,16 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
             stalled_count += 1
         ranks.append(_STALLED_RANK if stalled else _RANK[state])
         light.append((task_id, run_id, state, attempt, last_ts, start_ts, end_ts, since, stalled, lp, ho, history, parent_id, agent_id,
-                      capability))
+                      capability, deps))
 
     runs: list[dict[str, Any]] = []
     for i in sorted(range(len(light)), key=ranks.__getitem__)[:MAX_RUNS]:  # stable: ties keep the store's order
-        task_id, run_id, state, attempt, last_ts, start_ts, end_ts, since, stalled, lp, ho, history, parent_id, agent_id, capability = light[i]
+        task_id, run_id, state, attempt, last_ts, start_ts, end_ts, since, stalled, lp, ho, history, parent_id, agent_id, capability, deps = light[i]
         settled = state in TERMINAL_STATES
         error = None
         if history and (state is RunState.FAILED or state is RunState.TIMED_OUT):
             error = clip(history[2])
-        runs.append({
+        row = {
             "run_id": run_id, "task_id": task_id, "agent": clip(agent_id or capability, 64) or "?",
             "state": state.value, "attempt": attempt, "elapsed_s": round(max(0.0, end_ts - start_ts), 3),
             "state_elapsed_s": round(max(0.0, end_ts - last_ts), 3) if not settled else 0.0,
@@ -1163,7 +1229,11 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
             "tool_calls": 0 if lp is None else int(lp.get("tool_calls") or 0),
             "last_tool": None if lp is None else clip(lp.get("tool") or lp.get("last_tool"), 64), "parent": parent_id,
             "handover_in": handover_in.get(task_id), "handover_out": clip_id(ho.get("handover_id"), 64), "error": error,
-        })
+        }
+        if state is RunState.WAITING and deps:
+            row["wait_kind"] = WAIT_DEPENDENCY
+            row["deps"] = list(deps)
+        runs.append(row)
 
     max_parallel = int((tick or {}).get("max_parallel") or _env_int("SWARM_MAX_PARALLEL", DEFAULT_MAX_PARALLEL))
     effective = int((tick or {}).get("effective_parallel") or max_parallel)
