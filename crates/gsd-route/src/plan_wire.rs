@@ -717,7 +717,10 @@ mod tests {
         );
         for needle in [
             "already used by correlation",
-            "already in use; pass a new --prefix",
+            "graph-duplicate-id",
+            "graph-dangling-ref",
+            "graph-cycle",
+            "graph-self-loop",
             "ends in .rN",
         ] {
             assert!(
