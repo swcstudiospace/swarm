@@ -6,6 +6,7 @@ an unknown Graph ID, an unmapped type, a timeout or any exception means "send no
 Design notes (the two tables, session format, binding cache, dedupe): docs/substrate-tee.md.
 """
 from __future__ import annotations
+import hashlib
 import os
 import re
 import secrets
@@ -158,6 +159,10 @@ TYPE_KINDS: dict[str, str] = {
     # Realm sandbox lanes (swarm/realm.py + scripts/swarm_run.py): a bound sandbox session, or a refusal before claim
     "sandbox.session": "note",              # a task resolved to an active Realm sandbox; carries sandbox_id + Realm session id so S2 can join graph -> Realm audit root
     "sandbox.refused": "warning",           # REALM_NOT_ACTIVE: no sandbox, no claim, no host side effects
+# recall-fed span telemetry (W7): tool-call and gate spans as runlog events, keyed correlation+task+step; the
+# mapping is enforced by tests/test_substrate_tee.py (every emitted type literal must be registered here).
+    "span.tool": "tool.call",  # a tool-call span (substrate_tee.emit_span): routine usage sampled 1-in-N (SWARM_SPAN_SAMPLE, default 1-in-10); failures always sampled
+    "span.gate": "note",       # a gate span (substrate_tee.emit_span): gate verdict spans are ALWAYS sampled; carries correlation+task+step (workbook step id when present)
 }
 # `script.<name>` and `script.<name>.error` are the exit record of one agent script run -> tool.call.
 # `phase.<name>` is a run-phase marker written by runlog.log_phase (init, reconcile, hook.main, ...) -> note.
@@ -481,3 +486,89 @@ def tee(record: Mapping[str, Any], ctx_root: str | Path | None = None, *, env: M
         return False
     except Exception:  # noqa: BLE001 - the tee must never disturb the host program
         return False
+
+# --- span telemetry (W7): tool-call + gate spans -----------------------------------------------------------
+# Spans are runlog events keyed correlation+task+step (workbook step id when present). Sampling rule (config
+# SWARM_SPAN_SAMPLE, default 1-in-10): all gate spans, all failures, and 1-in-N routine tool spans (deterministic
+# on the span key). Counts are reported as sampled/total by `span_summary` for the scorecard summary section.
+SPAN_SAMPLE_ENV = "SWARM_SPAN_SAMPLE"
+SPAN_DEFAULT_N = 10
+_SPAN_COUNTS: dict[str, int] = {"total": 0, "sampled": 0}
+
+
+def span_sample_n(env: Mapping[str, str] | None = None) -> int:
+    """Routine tool-span sampling denominator N from SWARM_SPAN_SAMPLE (``1-in-N`` or a bare int); 10 when unset/bad."""
+    e = os.environ if env is None else env
+    raw = str(e.get(SPAN_SAMPLE_ENV) or "").strip()
+    m = re.fullmatch(r"1-in-(\d+)", raw)
+    if m:
+        return max(1, int(m.group(1)))
+    if raw.isdigit():
+        return max(1, int(raw))
+    return SPAN_DEFAULT_N
+
+
+def _span_key(span: Mapping[str, Any]) -> str:
+    parts = [str(span.get(k) or "") for k in ("correlation_id", "task_id", "step", "name", "type")]
+    return ":".join(parts)
+
+
+def should_sample_span(span: Mapping[str, Any], env: Mapping[str, str] | None = None) -> bool:
+    """Sampling rule: all gate spans, all failures, 1-in-N routine tool spans (deterministic on the span key)."""
+    span_type = str(span.get("type") or span.get("span_kind") or span.get("kind") or "")
+    if span_type in ("span.gate", "gate") or span_type.startswith("span.gate"):
+        return True
+    status = str(span.get("status") or "").lower()
+    if span.get("failure") or "fail" in status or "error" in status:
+        return True
+    n = span_sample_n(env)
+    if n <= 1:
+        return True
+    digest = hashlib.sha256(_span_key(span).encode("utf-8")).hexdigest()
+    return int(digest[:8], 16) % n == 0
+
+
+def span_counts() -> dict[str, int]:
+    """`{"sampled": s, "total": t}` counters for the scorecard summary section."""
+    return dict(_SPAN_COUNTS)
+
+
+def span_summary() -> dict[str, Any]:
+    """The span section of the milestone scorecard summary: sampled/total plus the sampling denominator."""
+    counts = span_counts()
+    return {"span": {"sampled": counts["sampled"], "total": counts["total"], "sample_n": SPAN_DEFAULT_N}}
+
+
+def emit_span(*, correlation_id: str | None = None, task_id: str | None = None, step: str | None = None,
+              span_kind: str = "tool", status: str | None = None, name: str | None = None, source: str = "swarm",
+              root: str | Path | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    """Emit one tool-call or gate span as a runlog event keyed correlation+task+step. Never raises.
+
+    Gate spans and failures always take the tee; routine tool spans take it 1-in-N (deterministic). Unsampled
+    spans are still written to the local run log with `tee=False` and counted in the total.
+    """
+    try:
+        from . import runlog  # lazy: runlog imports this module for its tee hook.
+        span: dict[str, Any] = {"type": "span.gate" if span_kind == "gate" else "span.tool",
+                                "correlation_id": correlation_id, "task_id": task_id, "step": step,
+                                "name": name, "status": status}
+        sampled = should_sample_span(span, env)
+        payload: dict[str, Any] = {"span_kind": span_kind}
+        if step:
+            payload["step"] = step
+        if name:
+            payload["name"] = name
+        if status:
+            payload["status"] = status
+        if span_kind == "gate":
+            record = runlog.emit("span.gate", payload, source=source, correlation_id=correlation_id,
+                                 task_id=task_id, root=root, tee=sampled)
+        else:
+            record = runlog.emit("span.tool", payload, source=source, correlation_id=correlation_id,
+                                 task_id=task_id, root=root, tee=sampled)
+        _SPAN_COUNTS["total"] += 1
+        if sampled:
+            _SPAN_COUNTS["sampled"] += 1
+        return record
+    except Exception:  # noqa: BLE001 - span telemetry must never disturb the host program
+        return None

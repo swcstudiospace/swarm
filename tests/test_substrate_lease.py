@@ -144,6 +144,9 @@ class FakeSubstrate:
         return {"status": "existing", "correlation_id": a["correlation_id"], "graph_id": GID} if a.get("correlation_id") == CORR \
             else {"status": "unbound", "correlation_id": a.get("correlation_id"), "graph_id": None}
 
+    def tool_memory_search(self, a, caller):
+        return {"entries": []}
+
     def tool_graph_register(self, a, caller):
         self.register(*(n["node_id"] for n in a.get("nodes", [])), graph=a["graph_id"])
         return {"graph_id": a["graph_id"], "registered": len(a.get("nodes", []))}

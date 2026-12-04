@@ -274,6 +274,30 @@ def substrate_memory_section(repo: Path, correlation_id: str) -> str:
         return _SUBSTRATE_CONTEXT[key]
 
 
+def recall_section(task: dict, store) -> str:
+    """The assignment's `## Recall` block (W7): an advisory pack of prior outcomes for similar nodes fetched via
+    swarm.recall.fetch_pack. Records `notes["recall"] = {"present": bool, "items": n}` (fail-open) so the
+    with/without-pack delta stays measurable. `""` when the pack is absent - the run is then identical minus pack.
+    """
+    try:
+        from swarm import recall as swarm_recall
+    except ImportError:
+        return ""
+    node_id = task.get("task_id") or ""
+    try:
+        pack = swarm_recall.fetch_pack(node_id, task.get("capability") or "")
+    except Exception:  # noqa: BLE001 - recall is advisory only and never gates dispatch
+        pack = {"pack": [], "source": "absent", "node_id": node_id}
+    items = pack.get("pack") or []
+    set_notes = getattr(store, "set_notes", None)
+    if callable(set_notes):
+        try:
+            set_notes(node_id, recall={"present": bool(items), "items": len(items)})
+        except Exception:  # noqa: BLE001 - the measured delta must not stop dispatch
+            pass
+    return swarm_recall.render_section(pack)
+
+
 def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lease_s: int | None = None,
                       handoffs: str = "") -> str:
     """The session's stdin. `lease_s` is the granted TTL of the task's substrate lease (LEASE-05); a task dispatched
@@ -352,6 +376,7 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
         # precedence: the bundle rides the workbook context instead of a standalone section
         workbook_note += bundle_note
         bundle_note = ""
+    recall_note = recall_section(task, store)
     return substrate_memory_section(repo, task["correlation_id"]) + f"""# task.assign (signed envelope)
 ```json
 {json.dumps(env, indent=2)}
@@ -359,7 +384,7 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
 
 ## Brief
 {notes.get('brief_excerpt', '')}
-{lane_note}{sandbox_note}{workbook_note}{bundle_note}
+{lane_note}{sandbox_note}{workbook_note}{bundle_note}{recall_note}
 ## Working repository
 {repo}
 Swarm runtime lives at {ROOT} (scripts: `python3 {ROOT}/scripts/<script>.py --root {repo} --task-id {task['task_id']} --correlation-id {task['correlation_id']} --json`).
