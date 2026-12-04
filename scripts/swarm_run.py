@@ -236,6 +236,24 @@ def handover_section(task: dict, repo: Path) -> str:
     return "\n\n## Handover\n" + (body if len(body) <= HANDOVER_TOTAL_CHARS else body[:HANDOVER_TOTAL_CHARS - 1] + "…")
 
 
+def pstack_bundle_section(task: dict, agent_id: str) -> str:
+    """The `## Pstack bundle` section of an assignment: the per-node archetype bundle, narrowed
+    by the agent's agents.json capability policy (swarm/pstack_bundles.py). '' when the task
+    names no archetype. A refused bundle is reported in the section, never raised: the runner
+    stays fail-soft and the refusal is visible to the session."""
+    notes = task.get("notes_json") or {}
+    archetype = notes.get("pstack_archetype") or notes.get("archetype")
+    if not archetype:
+        return ""
+    try:
+        from swarm import pstack_bundles
+
+        bundle = pstack_bundles.select_bundle(str(archetype), agent_id, notes.get("pstack_bundles"))
+        return pstack_bundles.render_bundle_section(bundle)
+    except SwarmError as exc:
+        return f"## Pstack bundle refused\n{exc}\n"
+
+
 _SUBSTRATE_CONTEXT: dict[tuple[str, str], str] = {}
 _SUBSTRATE_CONTEXT_LOCK = threading.Lock()
 
@@ -303,6 +321,11 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
                      f"(advisory: fail findings become rework feedback, review findings are passed to the review gate "
                      f"script; only script-written verdicts count).")
     handover_note = handover_section(task, repo)
+    bundle_note = pstack_bundle_section(task, agent["id"])
+    if bundle_note and workbook_note:
+        # precedence: the bundle rides the workbook context instead of a standalone section
+        workbook_note += bundle_note
+        bundle_note = ""
     return substrate_memory_section(repo, task["correlation_id"]) + f"""# task.assign (signed envelope)
 ```json
 {json.dumps(env, indent=2)}
@@ -310,7 +333,7 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
 
 ## Brief
 {notes.get('brief_excerpt', '')}
-{lane_note}{workbook_note}
+{lane_note}{workbook_note}{bundle_note}
 ## Working repository
 {repo}
 Swarm runtime lives at {ROOT} (scripts: `python3 {ROOT}/scripts/<script>.py --root {repo} --task-id {task['task_id']} --correlation-id {task['correlation_id']} --json`).
