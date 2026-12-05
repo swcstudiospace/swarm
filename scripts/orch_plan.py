@@ -466,6 +466,41 @@ def _bind_graph(args, ctx, corr: str, brief: str, tasks: list[dict]) -> None:
         _LOG.warning("orch_plan: substrate graph binding failed (%s)", type(exc).__name__)
 
 
+def _fabric_plan_check(args, ctx, corr: str, tasks: list[dict]) -> tuple[dict, str]:
+    """Plan-time fabric frontier cross-check (W1 integration). Fail-open throughout.
+
+    Local ready ids are the wave-0 tasks (no dependencies). The graph id is the
+    plan's: ``args.graph_id`` for a custom plan, else ``substrate_tee.lookup_graph_id(corr)``.
+    ``fabric.check_frontier`` already lodges the single ``stage.drift`` runlog event on
+    drift, so this caller never emits it again; the brief line is rendered from the
+    returned payload via ``fabric.frontier_line_for`` (no second check, no second event).
+    Any failure degrades to the absent record and line; the plan is unchanged.
+    """
+    local_ready = sorted(t["task_id"] for t in tasks if not t.get("depends_on"))
+    absent = ({"status": "fabric-absent", "local_ready": local_ready, "fabric_ready": []},
+              "fabric frontier: absent")
+    try:
+        from swarm import fabric
+        if args.plan:
+            graph_id = args.graph_id
+        else:
+            graph_id = substrate_tee.lookup_graph_id(corr, root=ctx.root)
+        if not graph_id:
+            return absent
+        check = fabric.check_frontier(graph_id, local_ready)
+        record: dict[str, Any] = {
+            "status": check.get("status") or "fabric-absent",
+            "local_ready": sorted(check.get("local_ready") or local_ready),
+            "fabric_ready": sorted(check.get("fabric_ready") or []),
+        }
+        if record["status"] == "drift" and check.get("drift") is not None:
+            record["drift"] = check["drift"]
+        return record, fabric.frontier_line_for(check)
+    except Exception as exc:  # noqa: BLE001 - fabric absence degrades, never halts
+        _LOG.warning("orch_plan: fabric frontier check failed (%s)", type(exc).__name__)
+        return absent
+
+
 def run(args, ctx) -> dict:
     if args.graph_id is not None and not substrate_tee.is_graph_id(args.graph_id):
         raise SwarmError(ErrorCode.E_INPUT, f"invalid --graph-id {args.graph_id!r}: expected ut-<base36>-<8 hex>")
@@ -593,13 +628,19 @@ def run(args, ctx) -> dict:
     atomic_file.write_text_atomic(sdir / "latest_correlation", corr)
     ctx.correlation_id = corr
     _bind_graph(args, ctx, corr, brief, plan["tasks"])  # before plan.updated, so that event and the exit record are tee'd
+    fabric_record, fabric_line = _fabric_plan_check(args, ctx, corr, plan["tasks"])
+    plan["fabric"] = fabric_record
+    try:
+        _write_text_atomic(plans / f"{corr}.json", json.dumps(plan, indent=2))
+    except Exception as exc:  # noqa: BLE001 - the recorded plan stays as first written; fabric never changes the outcome
+        _LOG.warning("orch_plan: fabric plan record rewrite failed (%s)", type(exc).__name__)
     ctx.emit("plan.updated", {"pattern": args.pattern, "task_count": len(created)})
     lines = [f"{t['task_id']:<14} {t['agent_id']:<4} d={t['dag_depth']} ← {','.join(t['depends_on']) or '-'}" for t in created]
     lead = f"parallel blast radii: {lanes} lanes, Greptile review after merge\n" if lanes else ""
     result = {
         "status": "ok", "correlation_id": corr, "pattern": args.pattern, "tasks": plan["tasks"],
-        "plan_file": str(plans / f"{corr}.json"),
-        "summary": lead + f"created {len(created)} tasks for correlation {corr}\n" + "\n".join(lines)}
+        "plan_file": str(plans / f"{corr}.json"), "fabric": fabric_record,
+        "summary": lead + f"created {len(created)} tasks for correlation {corr}\n" + "\n".join(lines) + f"\n{fabric_line}"}
     if waves is not None:
         result["waves"] = waves
     return _execution_result(store, ctx, result)

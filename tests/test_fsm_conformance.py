@@ -1,0 +1,226 @@
+"""swarm.fsm_map: cross-FSM mapping conformance.
+
+Walks seeded random legal/illegal sequences across the three source tables
+(task states, run states, workflow stages) asserting no impossible
+combination is produced by legal paths and every legal edge maps to a
+possible combination; pins the restart fixture (persisted
+``(table_version, task_state)`` re-deriving identical readiness); pins the
+HTIL burn helper as deterministic.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+
+import pytest
+
+from swarm import fsm, fsm_map, stage_projection
+from swarm.lifecycle import TRANSITIONS as RUN_TRANSITIONS
+from swarm.lifecycle import RunState, allowed_events, next_state
+from swarm.scheduler_ports import HoldKind, PhaseVerdict, WorkflowStage
+from swarm.scheduler_ports import LEGAL_TRANSITIONS as STAGE_TRANSITIONS
+from swarm.taskstore import LEGAL_TRANSITIONS as TASK_TRANSITIONS
+
+SEED = 20261204
+
+# Every stage string the scheduler table may name: WorkflowStage values plus
+# the verdict/hold strings the table parks stages into.
+KNOWN_STAGE_STRINGS = (
+    {s.value for s in WorkflowStage}
+    | {v.value for v in PhaseVerdict}
+    | {h.value for h in HoldKind}
+    | {"failed"}
+)
+
+FSM_TARGETS: dict[str, set[str]] = {
+    s.value: {t.value for t in targets} for s, targets in TASK_TRANSITIONS.items()
+}
+
+
+def _canonical(task_state: str) -> tuple[str, str, str, str]:
+    row = fsm_map.MAPPING[task_state]
+    return (task_state, row["run"], row["stage"], row["lifecycle"])
+
+
+def _walk_task(rng: random.Random, steps: int = 200) -> list[str]:
+    visited, state = ["CREATED"], "CREATED"
+    for _ in range(steps):
+        targets = sorted(FSM_TARGETS[state])
+        if not targets:  # terminal: re-enter at the entry state, never re-exit
+            state, visited = "CREATED", visited + ["CREATED"]
+            continue
+        state = rng.choice(targets)
+        visited.append(state)
+    return visited
+
+
+def _walk_run(rng: random.Random, steps: int = 200) -> list[str]:
+    visited, state = ["waiting"], RunState.WAITING
+    wait_kind_of = {"deps_satisfied": "dependency", "input_received": "input"}
+    for _ in range(steps):
+        events = allowed_events(state)
+        if not events:
+            state, visited = RunState.WAITING, visited + ["waiting"]
+            continue
+        event = rng.choice(events)
+        state = next_state(state, event, wait_kind=wait_kind_of.get(event.value))
+        visited.append(state.value)
+    return visited
+
+
+def _walk_stage(rng: random.Random, steps: int = 200) -> list[str]:
+    adjacency: dict[str, list[str]] = {}
+    for src, dst in STAGE_TRANSITIONS:
+        adjacency.setdefault(src, []).append(dst)
+    visited, state = ["undiscussed"], "undiscussed"
+    for _ in range(steps):
+        targets = sorted(adjacency.get(state, []))
+        if not targets:
+            state, visited = "undiscussed", visited + ["undiscussed"]
+            continue
+        state = rng.choice(targets)
+        visited.append(state)
+    return visited
+
+
+def test_table_version_and_keys_match_source_tables():
+    assert fsm_map.TABLE_VERSION == "1"
+    assert set(fsm_map.MAPPING) == {s.value for s in TASK_TRANSITIONS}
+    for task, row in fsm_map.MAPPING.items():
+        assert row["run"] in fsm_map.RUN_STATES, task
+        assert row["stage"] in fsm_map.WORKFLOW_STAGES, task
+        assert row["lifecycle"] in fsm_map.LIFECYCLES, task
+    assert fsm_map.RUN_STATES == {s.value for s in RunState}
+    assert fsm_map.WORKFLOW_STAGES == {s.value for s in WorkflowStage}
+
+
+def test_lifecycle_set_is_exactly_the_producible_outputs():
+    base = {"runtimeId": "deadbeef", "executeStarts": 0}
+    cases = {
+        "ready": stage_projection.derive_lifecycle({**base, "phaseOrder": []}),
+        "discussing": stage_projection.derive_lifecycle({**base, "phaseOrder": ["Discuss"]}),
+        "planning": stage_projection.derive_lifecycle({**base, "phaseOrder": ["Discuss", "Plan"]}),
+        "executing": stage_projection.derive_lifecycle({**base, "phaseOrder": ["Discuss", "Plan", "Execute"]}),
+        "verifying": stage_projection.derive_lifecycle(
+            {**base, "phaseOrder": ["Discuss", "Plan", "Execute", "Verify"]}),
+        "blocked": stage_projection.derive_lifecycle(
+            {**base, "phaseOrder": ["Discuss", "Plan", "Execute", "Verify"], "audits": [{"result": "fail"}]}),
+        "completed": stage_projection.derive_lifecycle({**base, "phaseOrder": ["Ship"]}),
+        "awaiting-decision": stage_projection.derive_lifecycle(
+            {**base, "phaseOrder": [], "humanItems": [{"id": "h1", "state": "open"}]}),
+        "paused": stage_projection.derive_lifecycle({**base, "phaseOrder": []}, checkpoint={"reason": "x"}),
+        "cleaned-up": stage_projection.derive_lifecycle({**base, "phaseOrder": [], "cleanedUpAt": "2026-01-01"}),
+    }
+    assert set(cases.values()) == set(fsm_map.LIFECYCLES)
+    assert "failed" not in fsm_map.LIFECYCLES
+
+
+def test_every_canonical_combo_is_possible():
+    for task in fsm_map.MAPPING:
+        assert _canonical(task) not in fsm_map.impossible, task
+        assert fsm_map.is_possible(_canonical(task)) is True, task
+
+
+def test_impossible_is_within_known_space_and_disjoint_from_canonical():
+    assert isinstance(fsm_map.impossible, frozenset)
+    for task, run, stage, lifecycle in fsm_map.impossible:
+        assert task in fsm_map.TASK_STATES
+        assert run in fsm_map.RUN_STATES
+        assert stage in fsm_map.WORKFLOW_STAGES
+        assert lifecycle in fsm_map.LIFECYCLES
+        assert fsm_map.is_possible((task, run, stage, lifecycle)) is False
+    canonical = {_canonical(task) for task in fsm_map.MAPPING}
+    assert not (set(fsm_map.impossible) & canonical)
+
+
+def test_every_task_legal_edge_maps_to_a_possible_combo():
+    table = {s.value: {t.value for t in targets} for s, targets in TASK_TRANSITIONS.items()}
+    for src in table:
+        assert fsm_map.is_possible(_canonical(src))
+        for dst in table[src]:
+            assert fsm.allowed(table, src, dst)
+            assert fsm_map.is_possible(_canonical(dst))
+
+
+def test_run_and_stage_edges_reference_known_values():
+    for (src, _event), dst in RUN_TRANSITIONS.items():
+        assert src.value in fsm_map.RUN_STATES and dst.value in fsm_map.RUN_STATES
+    for src, dst in STAGE_TRANSITIONS:
+        assert src in KNOWN_STAGE_STRINGS and dst in KNOWN_STAGE_STRINGS
+    # Known projection gaps, pinned: run states and stage values no task row
+    # projects to, lifecycle values with no task row (record-level overrides).
+    used_runs = {row["run"] for row in fsm_map.MAPPING.values()}
+    assert fsm_map.RUN_STATES - used_runs == {"handing_off", "timed_out"}
+    used_stages = {row["stage"] for row in fsm_map.MAPPING.values()}
+    assert fsm_map.WORKFLOW_STAGES - used_stages == {"discussed"}
+    used_lifecycles = {row["lifecycle"] for row in fsm_map.MAPPING.values()}
+    assert fsm_map.LIFECYCLES - used_lifecycles == {"paused", "cleaned-up"}
+
+
+def test_seeded_legal_walks_never_produce_an_impossible_combo():
+    rng = random.Random(SEED)
+    for _ in range(12):
+        for task in _walk_task(rng):
+            assert fsm_map.is_possible(_canonical(task)), task
+        for run in _walk_run(rng):
+            assert run in fsm_map.RUN_STATES, run
+            for task, row in fsm_map.MAPPING.items():
+                if row["run"] == run:
+                    assert fsm_map.is_possible(_canonical(task)), (task, run)
+        for stage in _walk_stage(rng):
+            assert stage in KNOWN_STAGE_STRINGS, stage
+    # Illegal jumps are not produced: the guard refuses them, so no illegal
+    # path ever lands on a mapping row. (196 pairs - 40 legal edges = 156 illegal; sample 100.)
+    table = {s.value: {t.value for t in targets} for s, targets in TASK_TRANSITIONS.items()}
+    illegal = rng.sample(
+        [(a, b) for a in table for b in table if not fsm.allowed(table, a, b)], 100)
+    assert len(illegal) == 100
+    for src, dst in illegal:
+        assert not fsm.allowed(table, src, dst)
+
+
+def test_seeded_walks_are_deterministic():
+    assert _walk_task(random.Random(SEED)) == _walk_task(random.Random(SEED))
+    assert _walk_run(random.Random(SEED)) == _walk_run(random.Random(SEED))
+    assert _walk_stage(random.Random(SEED)) == _walk_stage(random.Random(SEED))
+
+
+@pytest.mark.parametrize("task_state", sorted(FSM_TARGETS))
+def test_restart_fixture_re_derives_identical_readiness(task_state):
+    saved = fsm_map.persist_state(task_state)
+    assert saved == {"table_version": "1", "task_state": task_state}
+    restored = fsm_map.restore_state(json.loads(json.dumps(saved)))
+    assert restored == fsm_map.readiness(task_state) == fsm_map.MAPPING[task_state]
+    assert fsm_map.restore_state(json.loads(json.dumps(saved))) == fsm_map.restore_state(dict(saved))
+
+
+def test_restart_rejects_a_foreign_table_version_and_unknown_state():
+    with pytest.raises(ValueError):
+        fsm_map.restore_state({"table_version": "999", "task_state": "DONE"})
+    with pytest.raises(ValueError):
+        fsm_map.restore_state({"table_version": "1", "task_state": "BOGUS"})
+    with pytest.raises(ValueError):
+        fsm_map.persist_state("BOGUS")
+    with pytest.raises(ValueError):
+        fsm_map.readiness("BOGUS")
+
+
+def test_is_possible_fails_closed():
+    assert fsm_map.is_possible(("DONE", "running", "executing", "executing")) is False
+    assert fsm_map.is_possible(None) is False
+    assert fsm_map.is_possible(("DONE", "running")) is False
+    assert fsm_map.is_possible(("BOGUS", "running", "executing", "executing")) is False
+    assert fsm_map.is_possible(("DONE", "running", "bogus", "executing")) is False
+    assert fsm_map.is_possible("DONE") is False
+
+
+def test_htil_burn_is_deterministic_and_pure():
+    first = fsm_map.htil_burn("h-1", "p1", 1_000, 900)
+    second = fsm_map.htil_burn("h-1", "p1", 1_000, 900)
+    assert first == second
+    assert first == {"htil_id": "h-1", "burn_s": 100, "sla_class": "p1"}
+    assert set(first) == {"htil_id", "burn_s", "sla_class"}
+    assert fsm_map.htil_burn("h-1", "p1", 900, 900)["burn_s"] == 0
+    assert fsm_map.htil_burn("h-2", "p0", 1_500, 900) == {"htil_id": "h-2", "burn_s": 600, "sla_class": "p0"}
+    assert fsm_map.htil_burn("h-1", "p1", 1_000, 900) != fsm_map.htil_burn("h-1", "p1", 1_000, 950)

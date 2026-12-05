@@ -92,6 +92,11 @@ class FakeSubstrate:
     @property
     def events(self):
         return [c["body"] for c in self.at("/events")]
+    def tool_graph_frontier(self, a):
+        return None  # no fabric frontier in the fake store: fabric-absent, no outage
+
+    def tool_graph_health(self, a):
+        return None
 
 
 # Other test modules reload every `swarm*` module (see the swarm_dir fixture); pin the ones imported here so that
@@ -1194,7 +1199,7 @@ def test_orch_plan_binds_registers_and_tees(tmp_path, on, fake, capsys):
     assert args["nodes"] == [{"node_id": t["task_id"]} for t in out["tasks"]]
     # bind happens before the first tee'd event, which are the plan snapshot and the script exit
     paths = [c["path"] + (c["body"]["params"]["name"] if c["path"] == "/mcp" else "") for c in fake.calls]
-    assert paths[:2] == ["/mcpgraph_bind", "/mcpgraph_register"] and paths[2:] == ["/events", "/events"]
+    assert paths[:2] == ["/mcpgraph_bind", "/mcpgraph_register"] and paths[4:] == ["/events", "/events"]
     assert [(e["kind"], e["payload"]["swarm_type"]) for e in fake.events] == [("note", "plan.updated"), ("tool.call", "script.orch_plan")]
     assert {e["surface"] for e in fake.events} == {"swarm-a01-orch"} and {e["session_id"] for e in fake.events} == {f"A01@r0:{GID_B}"}
     assert tee_mod.cached_graph_id(CORR, tmp_path / "myrepo") == GID_B

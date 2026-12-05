@@ -633,3 +633,45 @@ Durability: a committed transition survives a process crash; after an OS crash o
 Check it: `sqlite3 .swarm/tasks.db 'PRAGMA journal_mode'`. The mode is stored in the database file, so once set it stays after the variable is unset or the code is reverted. To revert: `sqlite3 .swarm/tasks.db 'PRAGMA journal_mode=DELETE'` with no other connection open.
 
 Known interaction: with WAL on, `tests/test_scheduler_continuous.py::test_a_success_between_failures_resets_the_streak` fails because commit latency changes retry-versus-priority ordering. Turning WAL on by default needs that test and the two read-only tests (`tests/test_shared_handover.py::test_read_tools_change_nothing_on_disk`, `omp/test/tools.int.test.ts:165`) reviewed by a human.
+
+## Which engine runs Swarm (W5 decision)
+
+Measured 2026-12-04 by `scripts/engine_shadow.py` (run: `python3 scripts/engine_shadow.py --out /tmp/engine-shadow.json`;
+reproduce with the same command; report schema `engine-shadow.v1`, 11 routes). The script runs each route's Python
+oracle against the `swarm._native` export where one exists and records `{route, equivalent, latency_python_ms,
+latency_native_ms, divergence}`. Workloads are reused, not invented: `orch_status.read` decodes the `errors` reply
+texts of `crates/gsd-route/tests/vectors/pydumps.json` wrapped in the `{"exit_code", "stdout"}` wire envelope
+(Python oracle `json.loads` vs `swarm._native.decode_reply_wire`); `redact` runs six production-shaped
+secret-bearing strings (built as in `tests/test_redact.py`) through `swarm.redact.redact_spans` with the engine
+unset (Python) and with `SWARM_REDACT_ENGINE=rust` (native). Latencies are medians of 5 repeats over the whole
+workload on this host; they are relative signals, not benchmarks.
+
+| Route | Native export | Equivalent | Python ms | Native ms | Verdict |
+|---|---|---|---|---|---|
+| `orch_status.read` | `decode_reply_wire` | true (17/17 reply cases) | 0.0943 | 0.0365 (~2.6x) | binary path build+pin: the measured export only decodes the reply envelope, it is not the read route; the route itself stays on `gsd_engine` (build+pin, flip approvals pending above) with Python default until the flip unit |
+| `redact` (`SWARM_REDACT_ENGINE`, not `GSD_ENGINE`) | `redact_spans` | true (6/6 strings) | 0.323 | 0.0539 (~6x) | flip to `_native`: equivalent and faster; the rust leg already exists as opt-in, flipping the default is the follow-up |
+| `orch_status.transition` | none | n/a | n/a | n/a | binary path build+pin: no `swarm._native` export exists; Rust answers via `gsd_engine` host writer under `GSD_ENGINE=rust` only, parity evidence in `tests/parity/flip_record.md` |
+| `orch_status.ingest` | none | n/a | n/a | n/a | binary path build+pin: no `swarm._native` export exists; same binary-only path as transition |
+| `qa_gate` | none | n/a | n/a | n/a | binary path build+pin: no `swarm._native` export exists; opt-in Rust gate under `GSD_ENGINE=rust` |
+| `rel_plan` | none | n/a | n/a | n/a | binary path build+pin: no `swarm._native` export exists |
+| `rev_gate` | none | n/a | n/a | n/a | binary path build+pin: no `swarm._native` export exists |
+| `sec_gate` | none | n/a | n/a | n/a | binary path build+pin: no `swarm._native` export exists |
+| `orch_plan` | none | n/a | n/a | n/a | binary path build+pin: no `swarm._native` export exists |
+| `orch_assign` | none | n/a | n/a | n/a | binary path build+pin: no `swarm._native` export exists |
+| `swarm_tool.catalog` | none | n/a | n/a | n/a | keep python: no `swarm._native` export and no binary route (`GSD_ENGINE=rust` gives `E-DEP`); the catalog logic exists only as a guest mode (`crates/gsd-route/src/catalog.rs`) — build+pin a binary route or delete that guest code in the follow-up, not in this slice |
+
+Nothing in this slice flips a default or deletes machinery: every default above stays `python` until a follow-up
+unit flips it from these numbers (with the sign-offs, quiet-host baseline and approvals listed under "Open
+sign-offs and blockers"). A route with no native export is recorded `equivalent=False` with divergence
+`no-native-export` in the report, never as an invented pass.
+
+### Crate reachability (W5.3, measured fresh)
+
+`scripts/_reachability.py` was run fresh (2026-12-04): it proves, from `cargo metadata --no-deps`, the root
+`Cargo.toml` workspace `exclude` list and the `swarm/_native.pyi` stub text, which workspace crates are reachable
+through a shipped door — `native` (named in the stub), `engine` (`gsd-adapter` and its direct dependencies, via the
+`gsd_engine` binary), `library` (transitive dependency of a door crate), `excluded` (in the workspace `exclude`
+list), or `none`. The generator output is byte-identical to the checked-in `docs/crate-reachability.json`
+(22 crates, no diff, file not rewritten), so the file was not extended. Measured unwired list (`door == "none"`):
+`gsd-guest` — it is reached through neither the native extension, nor the `gsd_engine` binary, nor any library
+of theirs; no wiring is invented for it.

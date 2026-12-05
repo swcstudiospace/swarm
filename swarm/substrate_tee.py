@@ -85,6 +85,7 @@ def session_id(agent: str, graph_id: str, env: Mapping[str, str] | None = None) 
 TYPE_KINDS: dict[str, str] = {
     # plan / lifecycle bookkeeping -> note
     "plan.updated": "note",              # A01 wrote a plan snapshot (orch_plan)
+    "wave.predicted": "note",            # W1 per-wave prediction record (orch_plan)
     "stage.drift": "note",               # FSM stage projection corrected to the FSM (stage_projection.emit_drift)
     "task.transition": "note",           # A01 moved a task between states (orch_status --transition)
     "task.approval.skipped": "note",     # advisory ingest saved a result and did not attempt APPROVED

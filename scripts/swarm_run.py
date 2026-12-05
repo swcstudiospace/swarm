@@ -79,7 +79,7 @@ from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, wait as futures_wait
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Callable, NamedTuple
+from typing import Any, Callable, NamedTuple
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from swarm.atomic_file import write_text_atomic  # noqa: E402
@@ -273,6 +273,41 @@ def substrate_memory_section(repo: Path, correlation_id: str) -> str:
             _SUBSTRATE_CONTEXT[key] = f"## Substrate memory\n{brief}\n\n" if brief else ""
         return _SUBSTRATE_CONTEXT[key]
 
+_FABRIC_FRONTIER: dict[tuple[str, str], str] = {}
+_FABRIC_FRONTIER_LOCK = threading.Lock()
+
+
+def fabric_frontier_line(repo: Path, correlation_id: str, notes: dict | None = None) -> str:
+    """The plan-time fabric frontier line for the assignment's Brief, or '' when none was recorded. Fail-open.
+
+    The record is the plan JSON's ``fabric`` dict (orch_plan's plan-time cross-check); a task's own
+    ``notes["fabric"]`` record wins when present. Rendering reuses ``fabric.frontier_line_for`` on the
+    recorded payload, so no new frontier check (and no new drift event) happens at dispatch time.
+    """
+    try:
+        recorded = (notes or {}).get("fabric")
+        if not isinstance(recorded, dict) or not recorded.get("status"):
+            key = (str(repo), correlation_id)
+            with _FABRIC_FRONTIER_LOCK:
+                if key not in _FABRIC_FRONTIER:
+                    line = ""
+                    try:
+                        plan_file = swarm_dir(repo) / "plans" / f"{correlation_id}.json"
+                        data = json.loads(plan_file.read_text(encoding="utf-8"))
+                        recorded = data.get("fabric") if isinstance(data, dict) else None
+                        if isinstance(recorded, dict) and recorded.get("status"):
+                            from swarm import fabric as _fabric
+                            line = _fabric.frontier_line_for(recorded)
+                    except Exception:  # noqa: BLE001 - a brief line is context, never a gate on dispatch
+                        line = ""
+                    _FABRIC_FRONTIER[key] = line
+                line = _FABRIC_FRONTIER[key]
+            return line
+        from swarm import fabric as _fabric
+        return _fabric.frontier_line_for(recorded)
+    except Exception:  # noqa: BLE001 - fail open: the brief stays as it was
+        return ""
+
 
 def recall_section(task: dict, store) -> str:
     """The assignment's `## Recall` block (W7): an advisory pack of prior outcomes for similar nodes fetched via
@@ -377,6 +412,8 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
         workbook_note += bundle_note
         bundle_note = ""
     recall_note = recall_section(task, store)
+    fabric_line = fabric_frontier_line(repo, task["correlation_id"], notes)
+    fabric_note = f"{fabric_line}\n" if fabric_line else ""
     return substrate_memory_section(repo, task["correlation_id"]) + f"""# task.assign (signed envelope)
 ```json
 {json.dumps(env, indent=2)}
@@ -384,7 +421,7 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
 
 ## Brief
 {notes.get('brief_excerpt', '')}
-{lane_note}{sandbox_note}{workbook_note}{bundle_note}{recall_note}
+{fabric_note}{lane_note}{sandbox_note}{workbook_note}{bundle_note}{recall_note}
 ## Working repository
 {repo}
 Swarm runtime lives at {ROOT} (scripts: `python3 {ROOT}/scripts/<script>.py --root {repo} --task-id {task['task_id']} --correlation-id {task['correlation_id']} --json`).
@@ -1334,6 +1371,44 @@ def dispatchable(store: TaskStore, corr: str, emit, handoffs=None, *, skip=froze
     return ready
 
 
+def _fabric_order_batch(batch: list[tuple[dict, dict]]) -> list[tuple[dict, dict]]:
+    """Reorder one selected batch longest-first via ``fabric.order_wave``; emit one predicted-makespan runlog line.
+
+    Estimates come from each task's ``notes["cost_estimate"]`` (``{seconds, source}``); a missing entry takes
+    fabric's default. Only already-selected members are reordered, so claims and dependencies are untouched.
+    One ``wave.predicted`` runlog record per call (per wave) carries the line
+    ``wave predicted_makespan_s=<n> (fabric)``; actual makespans are telemetry's, from task durations.
+    Fail-open: any failure returns the batch as selected.
+    """
+    if len(batch) < 1:
+        return batch
+    try:
+        from swarm import fabric as _fabric
+        from swarm import runlog as _runlog
+        estimates: dict[str, Any] = {}
+        for task, _agent in batch:
+            entry = (task.get("notes_json") or {}).get("cost_estimate")
+            if entry is not None:
+                estimates[task["task_id"]] = entry
+        ordered_ids, predicted = _fabric.order_wave([t["task_id"] for t, _a in batch], estimates)
+        by_id = {t["task_id"]: pair for pair in batch for t in [pair[0]]}
+        reordered = [by_id[tid] for tid in ordered_ids if tid in by_id]
+        if len(reordered) != len(batch):  # defensive: never drop or invent a member
+            reordered = batch
+        try:
+            _runlog.emit(
+                "wave.predicted",
+                {"predicted_makespan_s": predicted, "line": f"wave predicted_makespan_s={predicted} (fabric)",
+                 "task_ids": ordered_ids,
+                 "correlation_id": (batch[0][0].get("correlation_id") if batch else None)},
+                source="swarm.fabric")
+        except Exception:  # noqa: BLE001 - the prediction line never disturbs dispatch
+            pass
+        return reordered
+    except Exception:  # noqa: BLE001 - fabric absence degrades to the selected order
+        return batch
+
+
 def select_batch(store: TaskStore, ready: list[dict], max_parallel: int, leases, *, running: dict[str, int] | None = None,
                  claims: ClaimStore | None = None, skipped: dict[str, str] | None = None,
                  stop_requested: Callable[[], bool] | None = None) -> tuple[list[tuple[dict, dict]], list[str]]:
@@ -1420,7 +1495,7 @@ def select_batch(store: TaskStore, ready: list[dict], max_parallel: int, leases,
             if leases is not None:
                 leases.settle(held)
         raise
-    return batch, waiting
+    return _fabric_order_batch(batch), waiting
 
 
 def execute_one(store_path, task, agent, args, ctx, repo, leases=None, handoffs=None):
