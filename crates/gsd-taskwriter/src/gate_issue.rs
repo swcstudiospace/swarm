@@ -311,6 +311,8 @@ pub enum EventOrigin {
     Script,
     /// `runlog.emit` from `swarm.envelope`: source `swarm.envelope`, the envelope's correlation, no task.
     Envelope,
+    /// `runlog.emit` from `swarm.taskstore`: source `swarm.taskstore`, the envelope's correlation, the target task.
+    TaskStore,
 }
 
 /// One event to emit, in Python's order.
@@ -1026,6 +1028,63 @@ impl Deriver<'_> {
     }
 
     /// `record_gate_verdicts`.
+    /// SW-6: Python's `TaskStore.record_verdict` assesses every recorded
+    /// verdict against the ledger and emits the assessment as a
+    /// `gate.assessment` runlog event (fail-open). The effects stay
+    /// Python-shaped: the plan carries the same event, computed from the
+    /// recorded envelope's payload exactly as `swarm.ledger_gates`
+    /// computes it. A verdict whose payload carries ledger citations
+    /// needs the runlog verifier (seq/digest over the live ledger),
+    /// which this deriver does not read \u2014 decline, and Python serves it.
+    fn assessment_event(&self, signed: &Signed, target: &str) -> Result<Option<GateEvent>, Stop> {
+        let Json::Obj(members) = &signed.json else {
+            return Ok(None);
+        };
+        let Some(Json::Obj(payload)) = obj_get(members, "payload") else {
+            return Ok(None);
+        };
+        let text_of = |key: &str| match obj_get(payload, key) {
+            Some(Json::Str(value)) => Some(value.clone()),
+            _ => None,
+        };
+        let (Some(gate), Some(task_id), Some(verdict)) =
+            (text_of("gate"), text_of("task_id"), text_of("verdict"))
+        else {
+            // Python's validate_verdict raises on such an envelope and
+            // record_verdict's fail-open catch simply skips the emission.
+            return Ok(None);
+        };
+        if let Some(Json::Arr(items)) = obj_get(payload, "ledger_citations") {
+            if items.iter().any(|item| matches!(item, Json::Obj(_))) {
+                return Err(Decline(
+                    "a recorded verdict carries ledger citations; its assessment needs the Python runlog verifier",
+                )
+                .into());
+            }
+        }
+        let correlation_id = match obj_get(members, "correlation_id") {
+            Some(Json::Str(value)) => Some(value.clone()),
+            _ => None,
+        };
+        Ok(Some(GateEvent {
+            name: "gate.assessment",
+            payload: Json::Obj(vec![
+                ("gate".to_string(), jstr(&gate)),
+                ("task_id".to_string(), jstr(&task_id)),
+                ("verdict".to_string(), jstr(&verdict)),
+                ("binding".to_string(), jstr("advisory")),
+                (
+                    "reason".to_string(),
+                    jstr("verdict carries no ledger citations; its evidence is unverified"),
+                ),
+                ("citations".to_string(), Json::Arr(Vec::new())),
+            ]),
+            origin: EventOrigin::TaskStore,
+            correlation_id,
+            task_id: Some(target.to_string()),
+        }))
+    }
+
     fn record(
         &mut self,
         gate_task_id: &str,
@@ -1075,6 +1134,7 @@ impl Deriver<'_> {
                     "verdict signature invalid",
                 )));
             }
+            let assessment = self.assessment_event(&signed, target)?;
             let verdict = derive_verdict(tf);
             self.plan.writes.push(GateWrite::Verdict(VerdictRow {
                 task_id: target.clone(),
@@ -1087,6 +1147,9 @@ impl Deriver<'_> {
                 envelope_json: to_python_dumps(&signed.json),
                 sig: signed.sig,
             }));
+            if let Some(event) = assessment {
+                self.plan.events.push(event);
+            }
             if verdict == "fail" {
                 let slot = match notes_cache.iter().position(|(id, _)| id == target) {
                     Some(index) => index,
@@ -1274,6 +1337,7 @@ impl GatePlan {
                         jstr(match event.origin {
                             EventOrigin::Script => "script",
                             EventOrigin::Envelope => "envelope",
+                            EventOrigin::TaskStore => "swarm.taskstore",
                         }),
                     ),
                     (

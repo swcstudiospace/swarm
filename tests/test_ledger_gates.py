@@ -95,7 +95,7 @@ def test_record_verdict_emits_the_assessment(tmp_path):
     store = TaskStore(tmp_path / "tasks.db")
     store.create(task_id="T-1", correlation_id="c-1", capability="code.backend")
     store.record_verdict("T-1", _verdict(None))
-    events = runlog.read_events(root=tmp_path, event_type="gate.assessment")
+    events = runlog.read_events(state_dir=tmp_path, event_type="gate.assessment")
     assert len(events) == 1
     payload = events[0]["payload"]
     assert payload["gate"] == "quality" and payload["binding"] == "advisory"
