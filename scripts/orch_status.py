@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """A01 — swarm status, task transitions and task.status ingestion.
 
-  python3 scripts/orch_status.py                              # table for latest correlation
-  python3 scripts/orch_status.py --correlation-id <id> --json
-  python3 scripts/orch_status.py --transition T7f3a-be IN_PROGRESS --reason "lease granted"
-  python3 scripts/orch_status.py --ingest result.json         # task.result payload from an agent
-  python3 scripts/orch_status.py --history T7f3a-be
+python3 scripts/orch_status.py                              # table for latest correlation
+python3 scripts/orch_status.py --correlation-id <id> --json
+python3 scripts/orch_status.py --transition T7f3a-be IN_PROGRESS --reason "lease granted"
+python3 scripts/orch_status.py --ingest result.json         # task.result payload from an agent
+python3 scripts/orch_status.py --history T7f3a-be
 """
+
 from __future__ import annotations
 import argparse
 import functools
@@ -50,8 +51,15 @@ def ingest(store: TaskStore, path: Path, ctx, *, approve: bool = True) -> dict:
         raise SwarmError(ErrorCode.E_INPUT, f"unknown task {tid}", task_id=tid) from e
     try:
         result = validate_result(result, task_id=tid)
-        state = apply_result(store, task, agent_id=result.get("agent_id") or task["agent_id"] or "agent", result=result,
-                             meta={"ingest": str(path)}, emit=ctx.emit, mode="ingest")
+        state = apply_result(
+            store,
+            task,
+            agent_id=result.get("agent_id") or task["agent_id"] or "agent",
+            result=result,
+            meta={"ingest": str(path)},
+            emit=ctx.emit,
+            mode="ingest",
+        )
     except SwarmError as e:
         if e.code is ErrorCode.E_CONTRACT:
             reject(store, tid, attempt=task["attempt"], reason=str(e), mode="ingest", emit=ctx.emit)
@@ -62,8 +70,15 @@ def ingest(store: TaskStore, path: Path, ctx, *, approve: bool = True) -> dict:
     return {"status": "ok", "task": t, "reconcile": log, "summary": f"ingested task.result for {tid} → {state} (now {t['state']})"}
 
 
-def finish_transition(store: TaskStore, ctx: Ctx, tid: str, *, before: str, reason: str,
-                      events: Callable[[dict[str, Any]], list[tuple[str, dict[str, Any], str | None]]]) -> dict[str, Any]:
+def finish_transition(
+    store: TaskStore,
+    ctx: Ctx,
+    tid: str,
+    *,
+    before: str,
+    reason: str,
+    events: Callable[[dict[str, Any]], list[tuple[str, dict[str, Any], str | None]]],
+) -> dict[str, Any]:
     """What follows a committed manual transition, in one order for the Python path and for the replay of a Rust answer.
 
     A lease the runner mirrored in notes.lease is released (CANCELLED, FAILED, …) or completed (DONE) now, by its lease_id and
@@ -110,9 +125,14 @@ def _history(task_id: str, ctx) -> dict:
     except SwarmError as exc:
         # Named without the id, as the Rust wire answers (review F17): the caller has the id.
         raise SwarmError(ErrorCode.E_INPUT, "unknown task for history.task_id") from exc
-    return {"status": "ok", "task_id": task_id, "history": store.history(task_id),
-            "verdicts": store.latest_verdicts(task_id),
-            "missing_gate_reasons": store.missing_gate_reasons(task_id), "summary": f"history for {task_id}"}
+    return {
+        "status": "ok",
+        "task_id": task_id,
+        "history": store.history(task_id),
+        "verdicts": store.latest_verdicts(task_id),
+        "missing_gate_reasons": store.missing_gate_reasons(task_id),
+        "summary": f"history for {task_id}",
+    }
 
 
 def _write(args, ctx) -> dict:
@@ -125,11 +145,87 @@ def _write(args, ctx) -> dict:
         check_manual_transition(store, tid, state)  # T-05-31: a gate task reaches IN_REVIEW only through an ingest
         before = store.get(tid)["state"]
         store.transition(tid, state, actor="A01", reason=args.reason or "manual")
-        t = finish_transition(store, ctx, tid, before=before, reason=args.reason or "manual",
-                              events=lambda row: [("task.transition", {"task_id": tid, "state": row["state"], "reason": args.reason}, None)])
+        t = finish_transition(
+            store,
+            ctx,
+            tid,
+            before=before,
+            reason=args.reason or "manual",
+            events=lambda row: [("task.transition", {"task_id": tid, "state": row["state"], "reason": args.reason}, None)],
+        )
         return {"status": "ok", "task": t, "summary": f"{tid} → {t['state']}"}
 
     return ingest(store, Path(args.ingest), ctx, approve=not args.advisory)
+
+
+def _capability_state() -> dict:
+    """Store capability map state for the status payload (X1, read-only).
+
+    Never refreshes the map here (PLAN: refresh at plan time + on outcomes
+    only - a status read must not hot-poll). All seven functions are always
+    present, defaulting to unknown when the sibling
+    ``swarm/store_capabilities.py`` is absent or a state is unreadable, so
+    the shape is env-independent. Status is ok iff at least one function
+    state is known (non-unknown), else unknown. Never raises.
+    """
+    try:
+        try:
+            from swarm import store_capabilities as caps
+        except Exception:  # noqa: BLE001 - sibling unit not landed yet
+            caps = None
+        functions: dict[str, str] = {
+            "index": "unknown",
+            "ledger": "unknown",
+            "cache": "unknown",
+            "memory": "unknown",
+            "docs": "unknown",
+            "embeddings": "unknown",
+            "anchor": "unknown",
+        }
+        if caps is not None:
+            for attr in ("for_planning", "labels"):
+                fn = getattr(caps, attr, None)
+                if not callable(fn):
+                    continue
+                try:
+                    got = fn()
+                except Exception:  # noqa: BLE001 - a map read never breaks the status route
+                    continue
+                if isinstance(got, dict):
+                    nested = got.get("functions")
+                    states = nested if isinstance(nested, dict) else got
+                    for func in functions:
+                        raw = states.get(func)
+                        if isinstance(raw, str) and raw:
+                            functions[func] = raw.rpartition(": ")[2].strip() if ": " in raw else raw
+                    break
+        status = "ok" if any(state != "unknown" for state in functions.values()) else "unknown"
+        payload: dict[str, Any] = {"status": status, "functions": functions}
+        try:
+            from swarm import recall as swarm_recall
+
+            plan = swarm_recall.planning_state()
+        except Exception:  # noqa: BLE001 - recall planning state is advisory
+            plan = None
+        if isinstance(plan, dict):
+            payload["recall_planning"] = {"proceed": bool(plan.get("proceed", True)), "reason": plan.get("reason")}
+        else:
+            payload["recall_planning"] = {"proceed": True, "reason": None}
+        return payload
+    except Exception:  # noqa: BLE001 - capabilities never break the status route
+        return {
+            "status": "unknown",
+            "functions": {
+                "index": "unknown",
+                "ledger": "unknown",
+                "cache": "unknown",
+                "memory": "unknown",
+                "docs": "unknown",
+                "embeddings": "unknown",
+                "anchor": "unknown",
+            },
+            "recall_planning": {"proceed": True, "reason": None},
+        }
 
 
 def _status(ctx) -> dict:
@@ -139,28 +235,57 @@ def _status(ctx) -> dict:
     tasks = store.list(correlation_id=corr) if store is not None else []
     where = {"db": str(db), "swarm_dir": str(db.parent)}  # D-04: absolute, cwd-independent
     if not tasks or store is None:  # no Task Store file yet (none is created), or no task for this correlation
-        return {"status": "ok", "correlation_id": corr, "tasks": [], **where, "summary": "no tasks (run orch_plan.py first)"}
+        return {
+            "status": "ok",
+            "correlation_id": corr,
+            "tasks": [],
+            "capabilities": _capability_state(),
+            **where,
+            "summary": "no tasks (run orch_plan.py first)",
+        }
     ready = {t["task_id"] for t in store.ready(corr)}
     rows, counts = [], {}
     for t in tasks:
         counts[t["state"]] = counts.get(t["state"], 0) + 1
         verdicts = {g: v["verdict"] for g, v in store.latest_verdicts(t["task_id"]).items()}
-        rows.append({"task_id": t["task_id"], "agent": t["agent_id"], "state": t["state"], "depth": t["dag_depth"],
-                     "attempt": t["attempt"], "rework": t["rework_loops"], "ready": t["task_id"] in ready,
-                     "gates_required": store.required_gates(t["task_id"]), "verdicts": verdicts,
-                     "missing_gates": store.missing_gates(t["task_id"]) if t["state"] == "IN_REVIEW" else [],
-                     "depends_on": t["depends_on"], "outputs": len(t["outputs"])})
+        rows.append(
+            {
+                "task_id": t["task_id"],
+                "agent": t["agent_id"],
+                "state": t["state"],
+                "depth": t["dag_depth"],
+                "attempt": t["attempt"],
+                "rework": t["rework_loops"],
+                "ready": t["task_id"] in ready,
+                "gates_required": store.required_gates(t["task_id"]),
+                "verdicts": verdicts,
+                "missing_gates": store.missing_gates(t["task_id"]) if t["state"] == "IN_REVIEW" else [],
+                "depends_on": t["depends_on"],
+                "outputs": len(t["outputs"]),
+            }
+        )
     escalated = [r["task_id"] for r in rows if r["state"] == "ESCALATED"]
     done = all(r["state"] in ("DONE", "CANCELLED") for r in rows)
     lines = [f"{'TASK':<14}{'AGENT':<7}{'STATE':<19}{'ATT':<4}{'RW':<3}{'READY':<6}{'GATES'}"]
     for r in rows:
         gates = ",".join(f"{g}={r['verdicts'].get(g, '·')}" for g in r["gates_required"]) or "-"
-        lines.append(f"{r['task_id']:<14}{r['agent'] or '?':<7}{r['state']:<19}{r['attempt']:<4}{r['rework']:<3}"
-                     f"{'yes' if r['ready'] else '':<6}{gates}")
+        lines.append(
+            f"{r['task_id']:<14}{r['agent'] or '?':<7}{r['state']:<19}{r['attempt']:<4}{r['rework']:<3}"
+            f"{'yes' if r['ready'] else '':<6}{gates}"
+        )
     lines.append(f"\ncounts: {counts}   escalated: {escalated or 'none'}   complete: {done}")
-    return {"status": "ok", "correlation_id": corr, "tasks": rows, "counts": counts, "escalated": escalated,
-            "complete": done, "events": len(read_events(correlation_id=corr, root=ctx.root)), **where,
-            "summary": "\n".join(lines)}
+    return {
+        "status": "ok",
+        "correlation_id": corr,
+        "tasks": rows,
+        "counts": counts,
+        "escalated": escalated,
+        "complete": done,
+        "events": len(read_events(correlation_id=corr, root=ctx.root)),
+        "capabilities": _capability_state(),
+        **where,
+        "summary": "\n".join(lines),
+    }
 
 
 _NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
@@ -181,25 +306,28 @@ class _TransitionAction(argparse.Action):
     parser consumed keep the default store semantics.
     """
 
-    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
-                 values: Any, option_string: str | None = None) -> None:
+    def __call__(
+        self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: Any, option_string: str | None = None
+    ) -> None:
         items = values if isinstance(values, list) else [values]
         for value in items:
-            if (isinstance(value, str) and value.startswith("-") and len(value) > 1
-                    and " " not in value and _NEGATIVE_NUMBER.match(value) is None):
+            if (
+                isinstance(value, str)
+                and value.startswith("-")
+                and len(value) > 1
+                and " " not in value
+                and _NEGATIVE_NUMBER.match(value) is None
+            ):
                 parser.error(f"argument {option_string or '--transition'}: expected 2 arguments")
         setattr(namespace, self.dest, values)
 
 
 def add_args(p):
-    p.add_argument("--repo", dest="root", default=argparse.SUPPRESS,
-                   help="alias of --root (same flag as swarm_run.py --repo)")
-    p.add_argument("--transition", nargs=2, metavar=("TASK_ID", "STATE"), action=_TransitionAction,
-                   help="A01-only legal transition")
+    p.add_argument("--repo", dest="root", default=argparse.SUPPRESS, help="alias of --root (same flag as swarm_run.py --repo)")
+    p.add_argument("--transition", nargs=2, metavar=("TASK_ID", "STATE"), action=_TransitionAction, help="A01-only legal transition")
     p.add_argument("--reason", default="")
     p.add_argument("--ingest", help="path to a task.result JSON (swarm/schemas/task.result.v1.json) from an agent")
-    p.add_argument("--advisory", action="store_true",
-                   help="with --ingest, save the result and do not transition it to APPROVED or DONE")
+    p.add_argument("--advisory", action="store_true", help="with --ingest, save the result and do not transition it to APPROVED or DONE")
     p.add_argument("--history", metavar="TASK_ID")
 
 
@@ -235,8 +363,9 @@ DEFAULT_ENGINE_INGEST = "python"  # the same, for --ingest; a flip of one route 
 WRITE_VALUE_FLAGS = frozenset({"--root", "--repo", "--correlation-id", "--task-id", "--reason"})
 # Signing material is a per-route grant (ROUTE_KEY_ENV): a transition to APPROVED and every ingest verify signatures, so
 # those alone receive the key policy's variables, and every other route receives none.
-SIGNING_KEY_ENV = frozenset({"SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_ALLOW_INSECURE_DEV_KEY",
-                             "SWARM_REQUIRE_KEY"})
+SIGNING_KEY_ENV = frozenset(
+    {"SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_ALLOW_INSECURE_DEV_KEY", "SWARM_REQUIRE_KEY"}
+)
 # What `KeyMaterial::from_env` reads (crates/gsd-envelope/src/keys.rs `Environment::read`) beyond HOME: the five signing variables,
 # SWARM_AGENT_SESSION (it changes how a key-file reference is read) and XDG_CONFIG_HOME (the conventional key-file path). Without
 # a reference the binary would answer "no signing key configured" where Python loads the file, so these must arrive together.
@@ -284,6 +413,7 @@ def rust_serves(argv: list[str]) -> bool:
 
 class WriteCall(NamedTuple):
     """A `--transition` call inside the grammar the binary serves, as `parse_write_argv` read it (argparse is the oracle in tests)."""
+
     target: str
     state: str
     reason: str
@@ -318,7 +448,7 @@ def parse_write_argv(argv: list[str]) -> WriteCall | None:
             json_seen = json_seen or name == "--json"
             dry_run = dry_run or name == "--dry-run"
         elif name == "--transition":
-            pair = argv[index + 1:index + 3]
+            pair = argv[index + 1 : index + 3]
             if has_inline or transition is not None or len(pair) != 2 or any(not part or part.startswith("-") for part in pair):
                 return None
             transition = (pair[0], pair[1])
@@ -339,17 +469,25 @@ def parse_write_argv(argv: list[str]) -> WriteCall | None:
         index += 1
     if not json_seen or transition is None:
         return None
-    return WriteCall(transition[0], transition[1], values.get("--reason", ""), values.get("--root", "."), dry_run,
-                     values["--task-id"] if "--task-id" in values else os.environ.get("SWARM_TASK_ID") or None,
-                     values["--correlation-id"] if "--correlation-id" in values else os.environ.get("SWARM_CORRELATION_ID") or None)
+    return WriteCall(
+        transition[0],
+        transition[1],
+        values.get("--reason", ""),
+        values.get("--root", "."),
+        dry_run,
+        values["--task-id"] if "--task-id" in values else os.environ.get("SWARM_TASK_ID") or None,
+        values["--correlation-id"] if "--correlation-id" in values else os.environ.get("SWARM_CORRELATION_ID") or None,
+    )
 
 
 def rust_serves_write(argv: list[str]) -> bool:
     """True exactly for the argv `parse_write_argv` accepts: the `--transition` grammar the gsd_engine binary serves."""
     return parse_write_argv(argv) is not None
 
+
 class IngestCall(NamedTuple):
     """A served `--ingest`: the path as written, whether `--advisory` was set, and the ids the flags named (env is the binary's)."""
+
     path: str
     advisory: bool
     root: str
@@ -400,8 +538,7 @@ def parse_ingest_argv(argv: list[str]) -> IngestCall | None:
         index += 1
     if not json_seen or "--ingest" not in values:
         return None
-    return IngestCall(values["--ingest"], advisory, values.get("--root", "."),
-                      values.get("--task-id"), values.get("--correlation-id"))
+    return IngestCall(values["--ingest"], advisory, values.get("--root", "."), values.get("--task-id"), values.get("--correlation-id"))
 
 
 def rust_serves_ingest(argv: list[str]) -> bool:
@@ -419,17 +556,27 @@ def _ingest_events(path: str) -> list[tuple[str, dict[str, Any], str | None]] | 
         return None
     events = []
     for item in body["effects"]:
-        if not (isinstance(item, dict) and isinstance(item.get("type"), str) and item["type"] and isinstance(item.get("payload"), dict)
-                and isinstance(item.get("task_id"), (str, type(None)))):
+        if not (
+            isinstance(item, dict)
+            and isinstance(item.get("type"), str)
+            and item["type"]
+            and isinstance(item.get("payload"), dict)
+            and isinstance(item.get("task_id"), (str, type(None)))
+        ):
             return None
         events.append((item["type"], item["payload"], item.get("task_id")))
     return events
 
 
 def _emit_ingest_events(call: IngestCall | None, events: list[tuple[str, dict[str, Any], str | None]]) -> None:
-    ctx = Ctx("A01", "orch_status", call.task_id if call is not None else None,
-              call.correlation_id if call is not None else None, False,
-              Path(call.root).resolve() if call is not None else Path.cwd())
+    ctx = Ctx(
+        "A01",
+        "orch_status",
+        call.task_id if call is not None else None,
+        call.correlation_id if call is not None else None,
+        False,
+        Path(call.root).resolve() if call is not None else Path.cwd(),
+    )
     for event_type, payload, task_id in events:
         ctx.emit(event_type, payload, task_id=task_id)
 
@@ -445,8 +592,9 @@ def _ingest_on_final(call: IngestCall | None, effects_path: str) -> None:
         engine_select.warn(SELECTOR, f"events of a refused ingest were lost ({type(exc).__name__})")
 
 
-def _ingest_commit(call: IngestCall | None, _before: str | None, effects_path: str, reply: dict[str, Any],
-                   stdout: bytes) -> tuple[dict[str, Any], bytes]:
+def _ingest_commit(
+    call: IngestCall | None, _before: str | None, effects_path: str, reply: dict[str, Any], stdout: bytes
+) -> tuple[dict[str, Any], bytes]:
     """Replays a committed ingest: its events, the inline transition, then one live refresh when the manifest asks for it."""
     if call is None:
         return reply, stdout
@@ -457,7 +605,12 @@ def _ingest_commit(call: IngestCall | None, _before: str | None, effects_path: s
         return reply, stdout
     events = _ingest_events(effects_path)
     inline = body.get("inline") if isinstance(body, dict) else None
-    if events is None or not isinstance(inline, dict) or not isinstance(inline.get("task_id"), str) or not isinstance(inline.get("from"), str):
+    if (
+        events is None
+        or not isinstance(inline, dict)
+        or not isinstance(inline.get("task_id"), str)
+        or not isinstance(inline.get("from"), str)
+    ):
         _record_effects_lost(call, "effects manifest missing or unparsable")  # type: ignore[arg-type]
         return reply, stdout
     try:
@@ -465,16 +618,16 @@ def _ingest_commit(call: IngestCall | None, _before: str | None, effects_path: s
         ctx = Ctx("A01", "orch_status", call.task_id, call.correlation_id, False, Path(call.root).resolve())
         store = TaskStore(root=ctx.root)
         task = store.get(inline["task_id"])
-        emit_inline_transition(store, task, inline["from"], task["state"], reason=str(inline.get("reason") or f"ingest {Path(call.path).name}"),
-                               root=ctx.root)
+        emit_inline_transition(
+            store, task, inline["from"], task["state"], reason=str(inline.get("reason") or f"ingest {Path(call.path).name}"), root=ctx.root
+        )
         if body.get("live_refresh") is True:
             from swarm import telemetry  # lazy, as TaskStore._notify_committed does
+
             telemetry.refresh_live(db_path=store.path, conn=store.conn)
     except Exception as exc:  # noqa: BLE001 - the ingest is committed: say what was lost, never run it again
         _record_effects_lost(call, f"replay failed: {type(exc).__name__}")  # type: ignore[arg-type]
     return reply, stdout
-
-
 
 
 def _binary_env(route: str) -> dict[str, str]:
@@ -487,6 +640,7 @@ def _binary_env(route: str) -> dict[str, str]:
 
 class Manifest(NamedTuple):
     """The effects manifest a binary writes after its COMMIT, checked: the run events and the post-commit steps of one transition."""
+
     effects: tuple[tuple[str, dict[str, Any], str | None], ...]
     inline_from: str
     inline_reason: str
@@ -504,8 +658,13 @@ def _read_manifest(path: str, target: str) -> Manifest | None:
         return None
     effects = []
     for item in body["effects"]:
-        if not (isinstance(item, dict) and isinstance(item.get("type"), str) and item["type"] and isinstance(item.get("payload"), dict)
-                and isinstance(item.get("task_id"), (str, type(None)))):
+        if not (
+            isinstance(item, dict)
+            and isinstance(item.get("type"), str)
+            and item["type"]
+            and isinstance(item.get("payload"), dict)
+            and isinstance(item.get("task_id"), (str, type(None)))
+        ):
             return None
         effects.append((item["type"], item["payload"], item.get("task_id")))
     post: dict[str, dict[str, Any]] = {}
@@ -551,11 +710,18 @@ def _replay(call: WriteCall, manifest: Manifest, before: str | None) -> dict[str
     try:
         try:
             from swarm import telemetry  # lazy, as TaskStore._notify_committed does
+
             telemetry.refresh_live(db_path=store.path)
         except Exception:  # noqa: BLE001 - the observer never fails a committed transition
             logging.getLogger("swarm.telemetry").warning("live.json refresh failed", exc_info=True)
-        return finish_transition(store, ctx, call.target, before=manifest.inline_from if before is None else before,
-                                 reason=manifest.inline_reason, events=lambda _row: list(manifest.effects))
+        return finish_transition(
+            store,
+            ctx,
+            call.target,
+            before=manifest.inline_from if before is None else before,
+            reason=manifest.inline_reason,
+            events=lambda _row: list(manifest.effects),
+        )
     finally:
         store.conn.close()
 
@@ -590,7 +756,9 @@ def _record_effects_lost(call: WriteCall | None, why: str) -> None:
         ctx = _call_ctx(call) if call is not None else Ctx("A01", "orch_status", None, None, False, Path.cwd())
         ctx.emit("orch_status.effects_lost", {"task_id": call.target if call is not None else None, "reason": why})
     except Exception as exc:  # noqa: BLE001 - nothing more can be done for a lost event than to say so
-        engine_select.warn(SELECTOR, f"effects of a committed transition were lost: {why}; the event could not be recorded ({type(exc).__name__})")
+        engine_select.warn(
+            SELECTOR, f"effects of a committed transition were lost: {why}; the event could not be recorded ({type(exc).__name__})"
+        )
 
 
 def _settled_reply(reply: dict[str, Any], stdout: bytes, row: dict[str, Any] | None) -> tuple[dict[str, Any], bytes]:
@@ -609,8 +777,9 @@ def _settled_reply(reply: dict[str, Any], stdout: bytes, row: dict[str, Any] | N
     return reply, (json.dumps(reply, indent=2, default=str) + "\n").encode("utf-8")
 
 
-def _commit_effects(call: WriteCall | None, before: str | None, effects_path: str, reply: dict[str, Any],
-                    stdout: bytes) -> tuple[dict[str, Any], bytes]:
+def _commit_effects(
+    call: WriteCall | None, before: str | None, effects_path: str, reply: dict[str, Any], stdout: bytes
+) -> tuple[dict[str, Any], bytes]:
     """The `commit` hook of the transition route, run once the binary has committed: the effects of the Python path in its order, the
     run-log event `orch_status.effects_lost` when they were not all run (the answer is still the binary's and nothing is run again), and
     the reply with the task row after the lease settlement."""
@@ -628,7 +797,9 @@ WRITE_ROUTE = engine_select.Route(
     claims=lambda argv: any(token == "--transition" or token.startswith("--transition=") for token in argv),
     parse=parse_write_argv,
     default=lambda: DEFAULT_ENGINE_WRITE,
-    env_route=lambda argv, call: "transition-approved" if call is not None and call.state == "APPROVED" and not call.dry_run else "transition",
+    env_route=lambda argv, call: (
+        "transition-approved" if call is not None and call.state == "APPROVED" and not call.dry_run else "transition"
+    ),
     write=engine_select.WriteFlow(
         before=lambda call: _state_before(call) if call is not None and not call.dry_run else None,
         commit=_commit_effects,

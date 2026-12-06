@@ -362,7 +362,7 @@ mod tests {
         let bytes = to_python_json(&request("list", Vec::new(), Vec::new(), Json::Null));
         let out = orch_status_invoke(bytes.as_bytes()).map_err(message)?;
         let reply = decode_reply_wire(&out).map_err(message)?;
-        let expected = "{\n  \"status\": \"ok\",\n  \"correlation_id\": \"C1\",\n  \"tasks\": [],\n  \"db\": \"/x/tasks.db\",\n  \"swarm_dir\": \"/x\",\n  \"summary\": \"no tasks (run orch_plan.py first)\",\n  \"agent\": \"A01\",\n  \"script\": \"orch_status\"\n}\n";
+        let expected = "{\n  \"status\": \"ok\",\n  \"correlation_id\": \"C1\",\n  \"tasks\": [],\n  \"capabilities\": {\n    \"status\": \"unknown\",\n    \"functions\": {\n      \"index\": \"unknown\",\n      \"ledger\": \"unknown\",\n      \"cache\": \"unknown\",\n      \"memory\": \"unknown\",\n      \"docs\": \"unknown\",\n      \"embeddings\": \"unknown\",\n      \"anchor\": \"unknown\"\n    },\n    \"recall_planning\": {\n      \"proceed\": true,\n      \"reason\": null\n    }\n  },\n  \"db\": \"/x/tasks.db\",\n  \"swarm_dir\": \"/x\",\n  \"summary\": \"no tasks (run orch_plan.py first)\",\n  \"agent\": \"A01\",\n  \"script\": \"orch_status\"\n}\n";
         assert_eq!(reply.exit_code, 0);
         assert_eq!(reply.stdout, expected);
         Ok(())

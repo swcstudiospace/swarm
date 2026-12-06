@@ -21,6 +21,7 @@ Patterns encode the reference event flows of 04-integration-plan.md §3:
 
 Writes a plan snapshot to .swarm/plans/<correlation_id>.json and emits plan.updated.
 """
+
 from __future__ import annotations
 import argparse
 import hashlib
@@ -54,16 +55,20 @@ _LOG = logging.getLogger("swarm.orch_plan")
 # (..., gate spec, risk_class, acceptance) when a row pins its own risk class.
 # gate spec: None = derive from risk class; [] = no gates; {"gate": "quality", "for": [...]} = this IS a gate task
 
+
 def _subject_paths(gates: dict) -> list[str]:
     """Optional repo-relative paths a review or security gate must scan. Absent means the whole tree."""
     paths = gates.get("paths", [])
     if paths is None:
         return []
-    if not isinstance(paths, list) or not all(isinstance(p, str) and p and not p.startswith("/") and ".." not in p.split("/") for p in paths):
+    if not isinstance(paths, list) or not all(
+        isinstance(p, str) and p and not p.startswith("/") and ".." not in p.split("/") for p in paths
+    ):
         raise SwarmError(ErrorCode.E_INPUT, "gates.paths must be a list of repo-relative paths")
     if paths and gates.get("gate") not in ("review", "security"):
         raise SwarmError(ErrorCode.E_INPUT, "gates.paths is only valid on a review or security gate")
     return paths
+
 
 WORKBOOK_HEADER = "Required workbooks - read these before anything else:"
 _WORKBOOK_LINE = re.compile(r"^-\s+.+?:\s+(/\S.*)$")
@@ -75,7 +80,7 @@ def required_workbooks(brief: str) -> list[str]:
     for index, line in enumerate(lines):
         if line.strip() == WORKBOOK_HEADER:
             paths = []
-            for entry in lines[index + 1:]:
+            for entry in lines[index + 1 :]:
                 if not entry.strip():
                     break
                 match = _WORKBOOK_LINE.match(entry.strip())
@@ -119,6 +124,7 @@ def verify_plan_workbook(args) -> tuple[Any, list[str]]:
         step_ids = [s.id for s in verified.steps]
     return ref, step_ids
 
+
 PATTERNS: dict[str, list[tuple]] = {
     "feature": [
         ("req", "req.spec", "A02", "Requirements spec + acceptance criteria", [], []),
@@ -127,9 +133,30 @@ PATTERNS: dict[str, list[tuple]] = {
         ("data", "data.migration", "A07", "Data model, migrations, data contract", ["arch"], None),
         ("be", "code.backend", "A05", "Backend implementation against contracts", ["arch", "data"], None),
         ("fe", "code.frontend", "A06", "Frontend implementation against tokens/contracts", ["arch", "ux"], None),
-        ("qa", "gate.quality", "A08", "Quality gate: tests + verdict", ["be", "fe", "data"], {"gate": "quality", "for": ["be", "fe", "data"]}),
-        ("rev", "gate.review", "A09", "Review gate: code review verdict", ["be", "fe", "data"], {"gate": "review", "for": ["be", "fe", "data"]}),
-        ("sec", "gate.security", "A10", "Security gate: SAST/secrets/deps verdict", ["be", "fe", "data"], {"gate": "security", "for": ["be", "fe", "data"]}),
+        (
+            "qa",
+            "gate.quality",
+            "A08",
+            "Quality gate: tests + verdict",
+            ["be", "fe", "data"],
+            {"gate": "quality", "for": ["be", "fe", "data"]},
+        ),
+        (
+            "rev",
+            "gate.review",
+            "A09",
+            "Review gate: code review verdict",
+            ["be", "fe", "data"],
+            {"gate": "review", "for": ["be", "fe", "data"]},
+        ),
+        (
+            "sec",
+            "gate.security",
+            "A10",
+            "Security gate: SAST/secrets/deps verdict",
+            ["be", "fe", "data"],
+            {"gate": "security", "for": ["be", "fe", "data"]},
+        ),
         ("build", "build.artifact", "A11", "CI validation + build artifact record", ["qa", "rev", "sec"], []),
         ("rel", "release.plan", "A12", "Release gate + canary plan", ["build"], {"gate": "release", "for": ["be", "fe", "data"]}),
         ("obs", "obs.slo", "A13", "SLOs, alerts, deploy telemetry guardrails", ["rel"], []),
@@ -161,17 +188,36 @@ PATTERNS: dict[str, list[tuple]] = {
         ("cloud", "cloud.architecture", "A16", "Cloud-native architecture: landing zone, resilience, residency", ["arch"], []),
         ("plat", "platform.golden_path", "A17", "Golden path, catalog entry and platform claims", ["cloud"], []),
         ("events", "event.topology", "A19", "Event topology, schemas and serverless config", ["arch", "cloud", "plat"], None),
-        ("be", "code.backend", "A05", "Backend implementation against contracts and the cloud architecture",
-         ["arch", "cloud", "events", "plat"], None),
+        (
+            "be",
+            "code.backend",
+            "A05",
+            "Backend implementation against contracts and the cloud architecture",
+            ["arch", "cloud", "events", "plat"],
+            None,
+        ),
         ("cost", "finops.model", "A20", "Cost model, budget and carbon estimate", ["cloud"], []),
         ("img", "supply.image", "A18", "Pre-build image policy: Dockerfile lint and base-image pins", ["be"], []),
         ("qa", "gate.quality", "A08", "Quality gate: tests + verdict", ["be", "events"], {"gate": "quality", "for": ["be", "events"]}),
         ("rev", "gate.review", "A09", "Review gate: code review verdict", ["be", "events"], {"gate": "review", "for": ["be", "events"]}),
-        ("sec", "gate.security", "A10", "Security gate: SAST/secrets/deps verdict", ["be", "events", "img"],
-         {"gate": "security", "for": ["be", "events"]}),
+        (
+            "sec",
+            "gate.security",
+            "A10",
+            "Security gate: SAST/secrets/deps verdict",
+            ["be", "events", "img"],
+            {"gate": "security", "for": ["be", "events"]},
+        ),
         ("build", "build.artifact", "A11", "CI validation + build artifact record", ["qa", "rev", "sec"], []),
         ("prov", "supply.image", "A18", "Post-build evidence: SBOM, provenance and signature for the build artifact", ["build"], []),
-        ("rel", "release.plan", "A12", "Release gate + canary plan", ["build", "prov", "plat", "cost"], {"gate": "release", "for": ["be", "events"]}),
+        (
+            "rel",
+            "release.plan",
+            "A12",
+            "Release gate + canary plan",
+            ["build", "prov", "plat", "cost"],
+            {"gate": "release", "for": ["be", "events"]},
+        ),
         ("obs", "obs.slo", "A13", "SLOs, alerts, deploy telemetry guardrails", ["rel"], []),
         ("docs", "docs.bundle", "A15", "Docs bundle, API reference, runbook, changelog", ["rel"], []),
     ],
@@ -179,14 +225,29 @@ PATTERNS: dict[str, list[tuple]] = {
         ("cap", "cluster.capacity", "A21", "Cluster capacity, version-skew and deprecated-API review", [], []),
         ("net", "mesh.traffic", "A23", "Traffic, ingress and NetworkPolicy design", ["cap"], []),
         ("pol", "kpol.admission", "A24", "Pod Security, RBAC and admission policy set", ["cap"], []),
-        ("gitops", "gitops.manifest", "A22", "Manifests, overlays and sync policy for the workload", ["cap", "net", "pol"], None, "high", []),
+        (
+            "gitops",
+            "gitops.manifest",
+            "A22",
+            "Manifests, overlays and sync policy for the workload",
+            ["cap", "net", "pol"],
+            None,
+            "high",
+            [],
+        ),
         ("netchk", "mesh.netpol", "A23", "NetworkPolicy and mesh coverage scan of the rendered manifests", ["gitops"], []),
         ("polchk", "kpol.admission", "A24", "Pod Security, RBAC and admission scan of the rendered manifests", ["gitops"], []),
         ("res", "resilience.backup", "A25", "PDB, spread, probes, backup and DR evidence", ["gitops"], []),
         ("qa", "gate.quality", "A08", "Quality gate: tests + verdict", ["gitops"], {"gate": "quality", "for": ["gitops"]}),
         ("rev", "gate.review", "A09", "Review gate: manifest and policy review", ["gitops"], {"gate": "review", "for": ["gitops"]}),
-        ("sec", "gate.security", "A10", "Security gate: manifest, policy and supply-chain verdict", ["gitops", "polchk"],
-         {"gate": "security", "for": ["gitops"]}),
+        (
+            "sec",
+            "gate.security",
+            "A10",
+            "Security gate: manifest, policy and supply-chain verdict",
+            ["gitops", "polchk"],
+            {"gate": "security", "for": ["gitops"]},
+        ),
         ("roll", "gitops.rollout", "A22", "Progressive-delivery and promotion plan", ["qa", "rev", "sec", "res", "netchk"], []),
         ("rel", "release.plan", "A12", "Release gate + canary plan", ["roll"], {"gate": "release", "for": ["gitops"]}),
         ("obs", "obs.slo", "A13", "SLOs, alerts, deploy telemetry guardrails", ["rel"], []),
@@ -200,14 +261,33 @@ PATTERNS: dict[str, list[tuple]] = {
         ("chain", "chain.node", "A28", "Network guard, RPC policy and indexer plan", ["sol", "cust"], []),
         ("dapp", "dapp.wallet", "A29", "Wallet and chain integration against the ABI", ["arch", "sol", "chain"], None, "high", []),
         ("aud", "audit.static", "A27", "Contract audit findings and invariant suite", ["sol"], []),
-        ("comp", "custody.compliance", "A30", "Post-audit custody evidence: privileged roles, timelock band, compliance pack", ["cust", "aud"], []),
+        (
+            "comp",
+            "custody.compliance",
+            "A30",
+            "Post-audit custody evidence: privileged roles, timelock band, compliance pack",
+            ["cust", "aud"],
+            [],
+        ),
         ("qa", "gate.quality", "A08", "Quality gate: tests + verdict", ["sol", "dapp", "aud"], {"gate": "quality", "for": ["sol", "dapp"]}),
         ("rev", "gate.review", "A09", "Review gate: code review verdict", ["sol", "dapp"], {"gate": "review", "for": ["sol", "dapp"]}),
-        ("sec", "gate.security", "A10", "Security gate: includes the audit findings", ["sol", "dapp", "aud"],
-         {"gate": "security", "for": ["sol", "dapp"]}),
+        (
+            "sec",
+            "gate.security",
+            "A10",
+            "Security gate: includes the audit findings",
+            ["sol", "dapp", "aud"],
+            {"gate": "security", "for": ["sol", "dapp"]},
+        ),
         ("build", "build.artifact", "A11", "CI validation + build artifact record", ["qa", "rev", "sec"], []),
-        ("rel", "release.plan", "A12", "Release gate; mainnet deployment stays human-approved", ["build", "chain", "comp"],
-         {"gate": "release", "for": ["sol", "dapp"]}),
+        (
+            "rel",
+            "release.plan",
+            "A12",
+            "Release gate; mainnet deployment stays human-approved",
+            ["build", "chain", "comp"],
+            {"gate": "release", "for": ["sol", "dapp"]},
+        ),
         ("obs", "obs.slo", "A13", "SLOs, alerts, chain and indexer monitoring guardrails", ["rel"], []),
         ("docs", "docs.bundle", "A15", "Docs bundle, API reference, runbook, changelog", ["rel"], []),
     ],
@@ -215,9 +295,11 @@ PATTERNS: dict[str, list[tuple]] = {
 
 
 def _budget(risk: str) -> dict:
-    return {"low": {"max_tokens": 150_000, "max_wall_s": 900, "max_cost_usd": 3},
-            "medium": {"max_tokens": 300_000, "max_wall_s": 1800, "max_cost_usd": 8},
-            "high": {"max_tokens": 600_000, "max_wall_s": 3600, "max_cost_usd": 20}}[risk]
+    return {
+        "low": {"max_tokens": 150_000, "max_wall_s": 900, "max_cost_usd": 3},
+        "medium": {"max_tokens": 300_000, "max_wall_s": 1800, "max_cost_usd": 8},
+        "high": {"max_tokens": 600_000, "max_wall_s": 3600, "max_cost_usd": 20},
+    }[risk]
 
 
 def load_custom(path: Path) -> list[tuple]:
@@ -242,12 +324,26 @@ def load_custom(path: Path) -> list[tuple]:
                 raise SwarmError(ErrorCode.E_INPUT, f"task {t['id']}: {owner['id']} does not offer {t['capability']}")
             agent = owner["id"]
         gates = t.get("gates")  # None → derived; [] → none; {"gate":..,"for":[..]} → gate task
-        rows.append((t["id"], t["capability"], agent, t.get("title", t["id"]), t.get("depends_on", []), gates,
-                     t.get("risk_class"), t.get("acceptance", [])))
+        rows.append(
+            (
+                t["id"],
+                t["capability"],
+                agent,
+                t.get("title", t["id"]),
+                t.get("depends_on", []),
+                gates,
+                t.get("risk_class"),
+                t.get("acceptance", []),
+            )
+        )
     # Synthesize gate tasks for gate kinds plain rows require via their gates list (e.g. orch_from_graph
     # medium tasks carry ["review", "quality"]): without a gate row for a kind, the plan can never reach DONE.
-    gate_map = {"quality": ("gate.quality", "A08"), "review": ("gate.review", "A09"),
-                "security": ("gate.security", "A10"), "release": ("release.plan", "A12")}
+    gate_map = {
+        "quality": ("gate.quality", "A08"),
+        "review": ("gate.review", "A09"),
+        "security": ("gate.security", "A10"),
+        "release": ("release.plan", "A12"),
+    }
     synthesized: list[str] = []
     for kind, (gate_capability, gate_agent) in gate_map.items():
         requiring = [r[0] for r in rows if isinstance(r[5], list) and kind in r[5]]
@@ -259,8 +355,18 @@ def load_custom(path: Path) -> list[tuple]:
         if kind == "release":  # the release gate runs after every other synthesized gate present
             deps += [gate_id for gate_id in synthesized if gate_id not in deps]
         gate_id = f"gate-{kind}"
-        rows.append((gate_id, gate_capability, gate_agent, f"{kind} gate (synthesized for custom plan)",
-                     deps, {"gate": kind, "for": list(requiring)}, None, []))
+        rows.append(
+            (
+                gate_id,
+                gate_capability,
+                gate_agent,
+                f"{kind} gate (synthesized for custom plan)",
+                deps,
+                {"gate": kind, "for": list(requiring)},
+                None,
+                [],
+            )
+        )
         synthesized.append(gate_id)
     return rows
 
@@ -328,10 +434,27 @@ def _reusable(existing, rows, pattern, brief, brief_sha, plan_sha, want_corr, ar
 
 
 def _tasks_from_store(store: TaskStore, corr: str) -> list:
-    return [{k: t[k] for k in ("task_id", "capability", "agent_id", "title", "depends_on", "risk_class", "state", "dag_depth",
-                              "inputs", "acceptance", "budget", "priority")}
-            | {"gates": store.required_gates(t["task_id"]), "notes": t["notes_json"]}
-            for t in store.list(correlation_id=corr)]
+    return [
+        {
+            k: t[k]
+            for k in (
+                "task_id",
+                "capability",
+                "agent_id",
+                "title",
+                "depends_on",
+                "risk_class",
+                "state",
+                "dag_depth",
+                "inputs",
+                "acceptance",
+                "budget",
+                "priority",
+            )
+        }
+        | {"gates": store.required_gates(t["task_id"]), "notes": t["notes_json"]}
+        for t in store.list(correlation_id=corr)
+    ]
 
 
 def _read_plan_tasks(plan_file: Path) -> list | None:
@@ -370,15 +493,20 @@ def _reuse_result(store: TaskStore, ctx, corr: str, pattern: str, waves: list | 
     tasks = _tasks_from_store(store, corr)
     ctx.correlation_id = corr
     result = {
-        "status": "ok", "correlation_id": corr, "pattern": pattern, "reused": True, "tasks": tasks,
+        "status": "ok",
+        "correlation_id": corr,
+        "pattern": pattern,
+        "reused": True,
+        "tasks": tasks,
         "plan_file": recorded,
-        "summary": f"reused existing plan for correlation {corr} ({len(tasks)} tasks, no changes)"}
+        "summary": f"reused existing plan for correlation {corr} ({len(tasks)} tasks, no changes)",
+    }
     if waves is not None:
         result["waves"] = waves
     return _execution_result(store, ctx, result)
 
 
-_JS_SAFE_INT = 2 ** 53 - 1
+_JS_SAFE_INT = 2**53 - 1
 
 
 def _json_safe(value):
@@ -430,15 +558,23 @@ def _execution_result(store: TaskStore, ctx, result: dict) -> dict:
     plan = {**plan, "correlation_id": corr, "pattern": pattern, "tasks": tasks}
     risk = max((t["risk_class"] for t in tasks), key=("low", "medium", "high").index)
     acceptance = list(dict.fromkeys(criterion for t in tasks for criterion in t["acceptance"]))
-    budget = {name: sum(t["budget"].get(name, 0) for t in tasks)
-              for name in ("max_tokens", "max_wall_s", "max_cost_usd")}
-    payload = {"task_id": corr, "correlation_id": corr, "agent_id": "A01", "capability": "plan.execute",
-               "ready_tasks": [t["task_id"] for t in tasks
-                               if t["state"] in ("CREATED", "VALIDATED", "PLANNED", "RETRY")
-                               and store.deps_satisfied(t, tasks)], "inputs": [plan],
-               "acceptance": acceptance, "budget": budget, "risk_class": risk}
-    assignment = build_envelope(source="A01@controller", target="A01", msg_type="task.assign",
-                                correlation_id=corr, payload=_json_safe(payload), risk_class=risk)
+    budget = {name: sum(t["budget"].get(name, 0) for t in tasks) for name in ("max_tokens", "max_wall_s", "max_cost_usd")}
+    payload = {
+        "task_id": corr,
+        "correlation_id": corr,
+        "agent_id": "A01",
+        "capability": "plan.execute",
+        "ready_tasks": [
+            t["task_id"] for t in tasks if t["state"] in ("CREATED", "VALIDATED", "PLANNED", "RETRY") and store.deps_satisfied(t, tasks)
+        ],
+        "inputs": [plan],
+        "acceptance": acceptance,
+        "budget": budget,
+        "risk_class": risk,
+    }
+    assignment = build_envelope(
+        source="A01@controller", target="A01", msg_type="task.assign", correlation_id=corr, payload=_json_safe(payload), risk_class=risk
+    )
     sign_envelope(assignment, root=ctx.root)
     if not real_key_configured() or not verify_envelope(assignment):
         raise SwarmError(ErrorCode.E_POLICY, "fail-closed: controller assignment signature invalid")
@@ -458,10 +594,17 @@ def _bind_graph(args, ctx, corr: str, brief: str, tasks: list[dict]) -> None:
         offered = substrate_tee.resolve_graph_id(corr, explicit=args.graph_id, brief_text=brief)
         graph_id = substrate_tee.bind_graph(corr, offered, root=ctx.root)  # the server's winner, even on conflict
         if graph_id:
-            substrate_client.mcp_call("graph_register", {
-                "graph_id": graph_id, "repo": substrate_tee.repo_slug(ctx.root), "surface": substrate_tee.ORCH_SURFACE,
-                "status": "planned",
-                "nodes": [{"node_id": t["task_id"]} for t in tasks]}, surface=substrate_tee.ORCH_SURFACE)
+            substrate_client.mcp_call(
+                "graph_register",
+                {
+                    "graph_id": graph_id,
+                    "repo": substrate_tee.repo_slug(ctx.root),
+                    "surface": substrate_tee.ORCH_SURFACE,
+                    "status": "planned",
+                    "nodes": [{"node_id": t["task_id"]} for t in tasks],
+                },
+                surface=substrate_tee.ORCH_SURFACE,
+            )
     except Exception as exc:  # noqa: BLE001 - substrate never changes the plan's outcome
         _LOG.warning("orch_plan: substrate graph binding failed (%s)", type(exc).__name__)
 
@@ -477,10 +620,10 @@ def _fabric_plan_check(args, ctx, corr: str, tasks: list[dict]) -> tuple[dict, s
     Any failure degrades to the absent record and line; the plan is unchanged.
     """
     local_ready = sorted(t["task_id"] for t in tasks if not t.get("depends_on"))
-    absent = ({"status": "fabric-absent", "local_ready": local_ready, "fabric_ready": []},
-              "fabric frontier: absent")
+    absent = ({"status": "fabric-absent", "local_ready": local_ready, "fabric_ready": []}, "fabric frontier: absent")
     try:
         from swarm import fabric
+
         if args.plan:
             graph_id = args.graph_id
         else:
@@ -495,6 +638,26 @@ def _fabric_plan_check(args, ctx, corr: str, tasks: list[dict]) -> tuple[dict, s
         }
         if record["status"] == "drift" and check.get("drift") is not None:
             record["drift"] = check["drift"]
+        # X1: carry the X1Consumers-extended degradation evidence through so
+        # downstream readers (collect_degradations over the plan handover)
+        # see it; the old 3-key rebuild dropped it.
+        functions = check.get("functions")
+        if isinstance(functions, list) and functions:
+            record["functions"] = [f for f in functions if isinstance(f, str) and f]
+        degradations = check.get("degradations")
+        if isinstance(degradations, list) and degradations:
+            kept = []
+            for entry in degradations:
+                if isinstance(entry, dict) and isinstance(entry.get("function"), str) and entry["function"]:
+                    kept.append(
+                        {
+                            "function": entry["function"],
+                            "window": str(entry.get("window") or "unknown"),
+                            "fallback": str(entry.get("fallback") or "unknown"),
+                        }
+                    )
+            if kept:
+                record["degradations"] = kept
         return record, fabric.frontier_line_for(check)
     except Exception as exc:  # noqa: BLE001 - fabric absence degrades, never halts
         _LOG.warning("orch_plan: fabric frontier check failed (%s)", type(exc).__name__)
@@ -540,9 +703,14 @@ def run(args, ctx) -> dict:
     if ctx.dry_run:
         prefix = args.prefix or _derived_prefix(corr, 4)
         lead = f"parallel blast radii: {lanes} lanes, Greptile review after merge; " if lanes else ""
-        dry = {"status": "ok", "correlation_id": corr, "pattern": args.pattern, "dry_run": True,
-                "tasks": [{"task_id": f"{prefix}-{r[0]}", "capability": r[1], "agent": r[2], "depends_on": r[4]} for r in rows],
-                "summary": f"dry-run: {lead}would create {len(rows)} tasks"}
+        dry = {
+            "status": "ok",
+            "correlation_id": corr,
+            "pattern": args.pattern,
+            "dry_run": True,
+            "tasks": [{"task_id": f"{prefix}-{r[0]}", "capability": r[1], "agent": r[2], "depends_on": r[4]} for r in rows],
+            "summary": f"dry-run: {lead}would create {len(rows)} tasks",
+        }
         if waves is not None:
             dry["waves"] = waves
         return dry
@@ -570,17 +738,18 @@ def run(args, ctx) -> dict:
                 if reused is None:
                     owners = sorted({t["correlation_id"] for t in existing})
                     hint = "pass a new --prefix" if args.prefix else "pass a new --correlation-id or --prefix for this brief"
-                    raise SwarmError(ErrorCode.E_CONTRACT,
-                                     f"prefix {prefix} already used by correlation {','.join(owners)} with a different "
-                                     f"brief/pattern/plan/risk-class/priority/acceptance; {hint}")
+                    raise SwarmError(
+                        ErrorCode.E_CONTRACT,
+                        f"prefix {prefix} already used by correlation {','.join(owners)} with a different "
+                        f"brief/pattern/plan/risk-class/priority/acceptance; {hint}",
+                    )
             else:
                 reused = None
                 for suffix, cap, agent, title, deps, gates, risk_override, acceptance, lane in rows:
                     tid = f"{prefix}-{suffix}"
                     risk = risk_override or args.risk_class
                     depth[suffix] = 1 + max((depth[d] for d in deps), default=-1)
-                    notes = {"pattern": args.pattern, "brief_excerpt": brief[:2000], "brief_sha256": brief_sha,
-                             "plan_sha256": plan_sha}
+                    notes = {"pattern": args.pattern, "brief_excerpt": brief[:2000], "brief_sha256": brief_sha, "plan_sha256": plan_sha}
                     # Custom graph node id (S6); plan_sha hashes rows, not notes, so this does not disturb reuse.
                     if args.pattern == "custom":
                         notes["graph_node"] = suffix
@@ -603,10 +772,20 @@ def run(args, ctx) -> dict:
                         notes["gates"] = gates
                     if lane:
                         notes.update(lane_notes(lane, prefix, suffix))
-                    store.create(task_id=tid, correlation_id=corr, capability=cap, title=title, agent_id=agent,
-                                 dag_depth=depth[suffix], depends_on=[f"{prefix}-{d}" for d in deps],
-                                 acceptance=acceptance or args.acceptance, budget=_budget(risk), risk_class=risk,
-                                 priority=args.priority, notes=notes)
+                    store.create(
+                        task_id=tid,
+                        correlation_id=corr,
+                        capability=cap,
+                        title=title,
+                        agent_id=agent,
+                        dag_depth=depth[suffix],
+                        depends_on=[f"{prefix}-{d}" for d in deps],
+                        acceptance=acceptance or args.acceptance,
+                        budget=_budget(risk),
+                        risk_class=risk,
+                        priority=args.priority,
+                        notes=notes,
+                    )
                     store.transition(tid, "VALIDATED", reason="brief validated by A01")
                     store.transition(tid, "PLANNED", reason=f"pattern={args.pattern}")
                     created.append(store.get(tid))
@@ -616,8 +795,13 @@ def run(args, ctx) -> dict:
     if reused is not None:
         return _reuse_result(store, ctx, reused, args.pattern, waves=waves)
 
-    plan = {"correlation_id": corr, "pattern": args.pattern, "risk_class": args.risk_class, "brief": brief,
-            "tasks": _tasks_from_store(store, corr)}
+    plan = {
+        "correlation_id": corr,
+        "pattern": args.pattern,
+        "risk_class": args.risk_class,
+        "brief": brief,
+        "tasks": _tasks_from_store(store, corr),
+    }
     if waves is not None:
         plan["waves"] = waves
     sdir = swarm_dir(ctx.root, create=True)
@@ -638,23 +822,31 @@ def run(args, ctx) -> dict:
     lines = [f"{t['task_id']:<14} {t['agent_id']:<4} d={t['dag_depth']} ← {','.join(t['depends_on']) or '-'}" for t in created]
     lead = f"parallel blast radii: {lanes} lanes, Greptile review after merge\n" if lanes else ""
     result = {
-        "status": "ok", "correlation_id": corr, "pattern": args.pattern, "tasks": plan["tasks"],
-        "plan_file": str(plans / f"{corr}.json"), "fabric": fabric_record,
-        "summary": lead + f"created {len(created)} tasks for correlation {corr}\n" + "\n".join(lines) + f"\n{fabric_line}"}
+        "status": "ok",
+        "correlation_id": corr,
+        "pattern": args.pattern,
+        "tasks": plan["tasks"],
+        "plan_file": str(plans / f"{corr}.json"),
+        "fabric": fabric_record,
+        "summary": lead + f"created {len(created)} tasks for correlation {corr}\n" + "\n".join(lines) + f"\n{fabric_line}",
+    }
     if waves is not None:
         result["waves"] = waves
     return _execution_result(store, ctx, result)
 
 
 def add_args(p):
-    p.add_argument("--repo", dest="root", default=argparse.SUPPRESS,
-                   help="alias of --root (same flag as swarm_run.py --repo)")
+    p.add_argument("--repo", dest="root", default=argparse.SUPPRESS, help="alias of --root (same flag as swarm_run.py --repo)")
     p.add_argument("--brief", help="path to brief markdown")
     p.add_argument("--brief-text", help="inline brief text")
-    p.add_argument("--pattern", choices=list(PATTERNS) + ["custom", "parallel"], default="feature",
-                   help="feature | hotfix | dependency | cloud-native (cloud landing zone, events, image, FinOps) | "
-                        "cluster (Kubernetes capacity, policy, GitOps) | web3 (smart contracts, audit, custody); "
-                        "parallel and custom are chosen by --slices/--plan")
+    p.add_argument(
+        "--pattern",
+        choices=list(PATTERNS) + ["custom", "parallel"],
+        default="feature",
+        help="feature | hotfix | dependency | cloud-native (cloud landing zone, events, image, FinOps) | "
+        "cluster (Kubernetes capacity, policy, GitOps) | web3 (smart contracts, audit, custody); "
+        "parallel and custom are chosen by --slices/--plan",
+    )
     p.add_argument("--slices", help="JSON file of disjoint blast radii; selects the parallel plan")
     p.add_argument("--slices-json", help="JSON array of disjoint blast radii; selects the parallel plan")
     p.add_argument("--plan", help="custom DAG json (implies --pattern custom)")
@@ -662,8 +854,12 @@ def add_args(p):
     p.add_argument("--priority", choices=["P0", "P1", "P2", "P3"], default="P2")
     p.add_argument("--prefix", default=None, help="task id prefix (default: T + first 4 hex of the correlation id)")
     p.add_argument("--acceptance", action="append", default=[], help="acceptance criterion (repeatable)")
-    p.add_argument("--graph-id", default=None, help="substrate Graph ID to bind this correlation to (ut-<base36>-<8 hex>); "
-                                                    "default: env SUBSTRATE_GRAPH_ID, a Graph ID in the brief, else minted")
+    p.add_argument(
+        "--graph-id",
+        default=None,
+        help="substrate Graph ID to bind this correlation to (ut-<base36>-<8 hex>); "
+        "default: env SUBSTRATE_GRAPH_ID, a Graph ID in the brief, else minted",
+    )
     p.add_argument("--workbook", help="workbook ref 'digest:handle' to fetch, verify and stamp on every task")
 
 
@@ -671,9 +867,26 @@ def add_args(p):
 # which decides the grammar it serves; an argv outside the flags below stays this body. `ENGINE_ROUTES` is the registry of routes
 # this script registers and stays empty: the plan route is the one route, wired in this block.
 _PLAN_NO_VALUE = frozenset({"--json", "--dry-run"})
-_PLAN_VALUE = frozenset({"--root", "--repo", "--brief", "--brief-text", "--pattern", "--slices", "--slices-json", "--plan",
-                         "--risk-class", "--priority", "--prefix", "--acceptance", "--graph-id", "--correlation-id", "--task-id",
-                         "--workbook"})
+_PLAN_VALUE = frozenset(
+    {
+        "--root",
+        "--repo",
+        "--brief",
+        "--brief-text",
+        "--pattern",
+        "--slices",
+        "--slices-json",
+        "--plan",
+        "--risk-class",
+        "--priority",
+        "--prefix",
+        "--acceptance",
+        "--graph-id",
+        "--correlation-id",
+        "--task-id",
+        "--workbook",
+    }
+)
 _PLAN_EVENTS = frozenset({"plan.updated"})
 
 
@@ -724,11 +937,22 @@ def _plan_root(argv: list[str]) -> Path:
 
 def _binary_env(route: str) -> dict[str, str]:
     from swarm.engine_select import BINARY_ENV_NAMES
+
     if route != "plan":
         raise KeyError(route)
-    names = set(BINARY_ENV_NAMES) | {"SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_REQUIRE_KEY",
-                                     "SWARM_ALLOW_INSECURE_DEV_KEY", "SWARM_AGENT_SESSION", "SWARM_CHILD", "SWARM_AGENT",
-                                     "SUBSTRATE_URL", "SUBSTRATE_DISABLED", "XDG_CONFIG_HOME"}
+    names = set(BINARY_ENV_NAMES) | {
+        "SWARM_SIGNING_KEY",
+        "SWARM_ED25519_KEY",
+        "SWARM_ED25519_KEY_FILE",
+        "SWARM_REQUIRE_KEY",
+        "SWARM_ALLOW_INSECURE_DEV_KEY",
+        "SWARM_AGENT_SESSION",
+        "SWARM_CHILD",
+        "SWARM_AGENT",
+        "SUBSTRATE_URL",
+        "SUBSTRATE_DISABLED",
+        "XDG_CONFIG_HOME",
+    }
     return {key: value for key, value in os.environ.items() if key in names}
 
 
@@ -739,8 +963,12 @@ def _plan_events(body: object) -> list[tuple[str, dict[str, Any]]] | None:
     correlation = body.get("correlation_id")
     events = []
     for item in body["effects"]:
-        if not (isinstance(item, dict) and item.get("type") in _PLAN_EVENTS and isinstance(item.get("payload"), dict)
-                and item.get("task_id") is None):
+        if not (
+            isinstance(item, dict)
+            and item.get("type") in _PLAN_EVENTS
+            and isinstance(item.get("payload"), dict)
+            and item.get("task_id") is None
+        ):
             return None
         events.append((item["type"], item["payload"]))
     if events and not isinstance(correlation, str):
@@ -757,8 +985,7 @@ def _plan_effects_lost(call: list[str], why: str) -> None:
         pass
 
 
-def _plan_commit(call: list[str], _before: None, effects_path: str, reply: dict[str, Any],
-                 stdout: bytes) -> tuple[dict[str, Any], bytes]:
+def _plan_commit(call: list[str], _before: None, effects_path: str, reply: dict[str, Any], stdout: bytes) -> tuple[dict[str, Any], bytes]:
     """Replays a committed plan: its `plan.updated` events in order, then one live refresh when the manifest asks for it."""
     try:
         body: object = json.loads(Path(effects_path).read_text(encoding="utf-8"))
@@ -774,6 +1001,7 @@ def _plan_commit(call: list[str], _before: None, effects_path: str, reply: dict[
             ctx.emit(event_type, payload)
         if body["live_refresh"]:  # type: ignore[index]
             from swarm import telemetry  # lazy, as TaskStore._notify_committed does
+
             store = TaskStore(root=ctx.root)
             telemetry.refresh_live(db_path=store.path, conn=store.conn)
     except Exception as exc:  # noqa: BLE001 - the plan is committed: say what was lost, never run it again
@@ -789,22 +1017,29 @@ if __name__ == "__main__":
     answer = None
     if ENGINE_ROUTES or os.environ.get("GSD_ENGINE", "python") not in ("python", ""):
         from swarm import engine_select
+
         if ENGINE_ROUTES:
             answer = engine_select.select_engine(engine_select.Selector(script, ENGINE_ROUTES), sys.argv[1:])
         else:
             route = engine_select.Route(
-                claims=_claims_plan, parse=lambda argv: argv if _claims_plan(argv) else None,
-                default=lambda: "python", env_route=lambda argv, call: "plan",
+                claims=_claims_plan,
+                parse=lambda argv: argv if _claims_plan(argv) else None,
+                default=lambda: "python",
+                env_route=lambda argv, call: "plan",
                 write=engine_select.WriteFlow(
-                    before=lambda call: None, commit=_plan_commit,
+                    before=lambda call: None,
+                    commit=_plan_commit,
                     unknown=lambda call: ("the plan was not written", {}),
                     preexec=lambda route: engine_select.no_core_dumps,
                 ),
             )
             answer = engine_select.select_engine(
-                engine_select.Selector(script, (route,), binary_env=_binary_env,
-                                       env_keys=("SWARM_DIR", "SWARM_TASK_ID", "SWARM_CORRELATION_ID",
-                                                 "SWARM_AGENT_SESSION", "SWARM_CHILD", "SWARM_AGENT")),
+                engine_select.Selector(
+                    script,
+                    (route,),
+                    binary_env=_binary_env,
+                    env_keys=("SWARM_DIR", "SWARM_TASK_ID", "SWARM_CORRELATION_ID", "SWARM_AGENT_SESSION", "SWARM_CHILD", "SWARM_AGENT"),
+                ),
                 sys.argv[1:],
             )
     sys.exit(answer if answer is not None else script.main())
