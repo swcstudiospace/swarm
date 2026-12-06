@@ -5,7 +5,7 @@ python3 scripts/orch_status.py                              # table for latest c
 python3 scripts/orch_status.py --correlation-id <id> --json
 python3 scripts/orch_status.py --transition T7f3a-be IN_PROGRESS --reason "lease granted"
 python3 scripts/orch_status.py --ingest result.json         # task.result payload from an agent
-python3 scripts/orch_status.py --history T7f3a-be
+python3 scripts/orch_status.py --verify <corr>        # X6 proof verdict (read-only; never writes state)
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from swarm.script_base import AgentScript, Ctx  # noqa: E402
+from swarm.script_base import AgentScript, Ctx, check_task_id  # noqa: E402
 from swarm.taskstore import TaskStore  # noqa: E402
 from swarm.runlog import read_events  # noqa: E402
 from swarm.paths import latest_correlation, swarm_dir  # noqa: E402
@@ -104,6 +104,8 @@ def finish_transition(
 def run(args, ctx) -> dict:
     if args.history:
         return _history(args.history, ctx)
+    if args.verify is not None:
+        return _verify(args.verify or None, ctx)
     if args.transition or args.ingest:
         return _write(args, ctx)
     return _status(ctx)
@@ -317,6 +319,138 @@ def _status(ctx) -> dict:
     }
 
 
+def _ledger_proof():
+    """The X6 ledger read surface (`swarm.ledger_proof.collect/verify`) when it has landed, else None.
+
+    Fail-open: an absent or shapeless surface is not a verify failure — the proof falls back to the
+    local run log and Task Store, labeled `local-only` (the X6 card dependency names the missing surface).
+    """
+    try:
+        from swarm import ledger_proof as mod  # noqa: E402
+    except Exception:  # noqa: BLE001 - the surface has not landed (or is broken); local-only proof
+        return None
+    if not all(callable(getattr(mod, name, None)) for name in ("collect", "verify")):
+        return None
+    return mod
+
+
+def _verify(target: str | None, ctx) -> dict:
+    """Proof verdict for one correlation (X6 ledger audit spine, verify mode only).
+
+    Read-only: the Task Store opens read-only (or not at all), the local run log is only read, and no
+    transition, ingest or dispatch ever runs here. The verdict names its source: `ledger` when the
+    `swarm.ledger_proof` read surface answers, else `local-only` — local records carry no hash/prev
+    fields (the X6 verified gap), so a local proof is order/coverage only and is never "chain intact".
+    Fail-open: an unreachable ledger reports `unverifiable` with the X1 ledger mark, never `intact`.
+    """
+    if target:
+        check_task_id(target, "correlation id")
+    corr = target or ctx.correlation_id or latest_correlation(ctx.root)
+    db = swarm_dir(ctx.root) / "tasks.db"
+    events = read_events(correlation_id=corr, root=ctx.root)
+    store = _open_read_store(ctx.root)
+    tasks = store.list(correlation_id=corr) if store is not None else []
+    gate_verdicts: dict[str, dict[str, str]] = {}
+    transitions: dict[str, list[dict[str, Any]]] = {}
+    for t in tasks:
+        tid = t["task_id"]
+        try:
+            latest = store.latest_verdicts(tid)
+        except Exception:  # noqa: BLE001 - verify reports what is recorded; a broken row is not proof
+            latest = {}
+        gate_verdicts[tid] = {g: (r.get("verdict", "?") if isinstance(r, dict) else "?") for g, r in latest.items()}
+        try:
+            hist = store.history(tid)
+        except Exception:  # noqa: BLE001 - same: report, do not fail the proof
+            hist = []
+        rows: list[dict[str, Any]] = []
+        for h in hist:
+            if isinstance(h, dict):
+                rows.append({k: h[k] for k in ("from_state", "to_state", "actor", "reason", "ts") if k in h})
+            else:
+                rows.append({"row": str(h)})
+        transitions[tid] = rows
+    seen: dict[str, int] = {}
+    type_counts: dict[str, int] = {}
+    for e in events:
+        etype = e.get("type", "?")
+        type_counts[etype] = type_counts.get(etype, 0) + 1
+        mid = e.get("msg_id")
+        if isinstance(mid, str):
+            seen[mid] = seen.get(mid, 0) + 1
+    duplicates = sorted(m for m, n in seen.items() if n > 1)
+    verdict = "local-only"
+    chain_state = "local-only-no-chain (records carry no hash/prev; order and coverage only)"
+    gaps: list[str] = []
+    if duplicates:
+        gaps.append(f"duplicate delivery: {len(duplicates)} msg_id(s) seen more than once")
+    ledger: dict[str, Any] = {
+        "status": "absent",
+        "reason": "swarm.ledger_proof read surface not landed (X6 card dependency)",
+    }
+    source = "local-only"
+    mod = _ledger_proof()
+    if mod is not None:
+        try:  # the probed events_query branch (PLAN): collect by keyword, then branch on the envelope
+            envelope = mod.collect(corr, root=ctx.root, source="ledger")
+            if isinstance(envelope, dict) and envelope.get("state") != "ok":
+                # the ledger answered but holds no proof (off/unreachable/error/...): keep the
+                # local-only verdict and source, mark the ledger record, and fall through to the
+                # empty-source check below.
+                reason = str(envelope.get("reason") or envelope.get("state") or "unavailable")
+                ledger = {"status": "unavailable", "reason": reason, "x1_ledger": "unavailable"}
+            else:
+                ledger_events = envelope.get("events", []) if isinstance(envelope, dict) else envelope
+                proved = mod.verify(ledger_events if isinstance(ledger_events, list) else [])
+                if isinstance(proved, dict):
+                    verdict = str(proved.get("verdict", "unverifiable"))
+                    chain_state = str(proved.get("chain_state", verdict))
+                    raw_gaps = proved.get("gaps", [])
+                    gaps = [str(g) for g in raw_gaps] if isinstance(raw_gaps, list) else [str(raw_gaps)]
+                elif isinstance(proved, str):
+                    verdict, chain_state = proved, proved
+                else:
+                    verdict, chain_state = "unverifiable", "unverifiable (unexpected ledger_proof.verify shape)"
+                source = "ledger"
+                ledger = {"status": "ok", "events": len(ledger_events) if isinstance(ledger_events, list) else 0}
+        except Exception:  # noqa: BLE001 - fail-open: an unreachable ledger never reads as intact
+            verdict = "unverifiable"
+            chain_state = "unverifiable (ledger unreachable; local records carry no hash/prev)"
+            ledger = {"status": "unreachable", "reason": "ledger_proof.collect raised", "x1_ledger": "unreachable"}
+    if source == "local-only" and not events and not tasks:
+        verdict = "unverifiable"
+        chain_state = "unverifiable (empty source: no local events and no tasks for this correlation)"
+    lines = [
+        f"proof verdict for {corr or '(all correlations)'}: {verdict} (source: {source})",
+        f"chain: {chain_state}",
+        f"events: {len(events)} local record(s)" + (f" {type_counts}" if type_counts else ""),
+    ]
+    if gaps:
+        lines.append("gaps: " + "; ".join(gaps))
+    for tid in sorted(gate_verdicts):
+        lines.append(f"  {tid}: verdicts={gate_verdicts[tid] or 'none recorded'}"
+                     f" transitions={len(transitions.get(tid, []))}")
+    lines.append("ledger: " + ledger["status"] + (f" ({ledger['reason']})" if ledger.get("reason") else ""))
+    return {
+        "status": "ok",
+        "correlation_id": corr,
+        "source": source,
+        "verdict": verdict,
+        "chain_state": chain_state,
+        "gaps": gaps,
+        "duplicate_msg_ids": duplicates,
+        "events": len(events),
+        "event_types": type_counts,
+        "gate_verdicts": gate_verdicts,
+        "transitions": transitions,
+        "ledger": ledger,
+        "capabilities": _capability_state(),
+        "db": str(db),
+        "swarm_dir": str(db.parent),
+        "summary": "\n".join(lines),
+    }
+
+
 _NEGATIVE_NUMBER = re.compile(r"^-\d+$|^-\d*\.\d+$")
 
 
@@ -357,6 +491,8 @@ def add_args(p):
     p.add_argument("--reason", default="")
     p.add_argument("--ingest", help="path to a task.result JSON (swarm/schemas/task.result.v1.json) from an agent")
     p.add_argument("--advisory", action="store_true", help="with --ingest, save the result and do not transition it to APPROVED or DONE")
+    p.add_argument("--verify", nargs="?", const="", default=None, metavar="CORR",
+                   help="verify mode only: print the X6 proof verdict for CORR (else the current correlation); read-only")
     p.add_argument("--history", metavar="TASK_ID")
 
 
