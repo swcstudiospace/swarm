@@ -7,10 +7,9 @@ hands Swarm, whatever project authored it:
   the shape ``scripts/orch_plan.py`` plans from;
 - **Ultrathink uplift graphs** — a document with ``nodes`` (deps under
   ``depends_on``, ``deps``, ``after`` or ``dependencies``);
-- **Realm session graphs** — a document with ``tasks`` (same fields as
-  native; the session's worktree graph is a task DAG);
 - **GSD PLAN.md** — step ids from ``swarm.gsd_bind.parse_steps``,
-  chained in document order (GSD plans execute in order).
+  chained in document order (GSD plans execute in order), with an
+  explicitly-marked stated-dependency layer on top (see below).
 
 Every shape ends up validated and scheduled by the single authority —
 ``swarm.graph_intake.validate_graph`` / ``schedule_waves`` — so a
@@ -33,6 +32,29 @@ sha256 digest of the normalised graph — the digest a plan record
 cites when it says which graph it scheduled (SW-3's corpus work
 builds on it).
 
+Stated dependencies (PLAN.md only): a step section may declare explicit
+deps on one marker line per reference set. A marker line is a body line
+of the step's own section that, after stripping leading whitespace and
+one optional list/quote/number prefix (``-``, ``*``, ``>``, ``1.``) plus
+an optional task-list box (``[ ]``/``[x]``), *starts with* one of the
+markers ``after`` | ``depends on`` | ``depends_on`` | ``dependencies`` |
+``deps`` | ``dep`` (case-insensitive), optionally followed by ``:``/``=``.
+The remainder of the line lists step ids separated by commas, semicolons
+or whitespace; the words ``and``/``or``/``&``/``+``/``with`` and a leading
+``step``/``task``/``unit``/``phase``/``wave`` word are connectors, not
+ids. A step whose section states ≥1 resolvable dep uses exactly those
+deps — the stated edges REPLACE the chain default for that step only;
+steps stating nothing keep the chain edge (each step depends on the
+previous one). A stated ref naming no known step is never guessed: it
+joins the typed ambiguity report and compilation REFUSES with
+``graph-ambiguity: ...`` (steps and unknown refs named, HTIL-shaped for
+plan-time resolution). Criteria capture: per-step acceptance lines —
+task-list bullets and ``AC:``/``Acceptance:``/``Criteria:``/
+``Criterion:``/``Done when:``/``Definition of done:`` lines — land in
+``record["criteria"][step]`` as ``{"text", "gates"}``; gate refs are
+``gate:<name>`` mentions plus bare ``A08``/``A09``/``A10``/``A12``/
+``QA``/``REV``/``SEC``/``REL`` tokens found in the step section.
+
 Scope note: ``swarm.graph_planner`` remains the controller's internal
 planner (TaskNode assignments, file-conflict checks, priority
 ordering) — a different job from compiling graph *documents*. This
@@ -49,9 +71,15 @@ from typing import Any
 
 from .errors import ErrorCode, SwarmError
 from .graph_intake import schedule_waves, validate_graph
-from .gsd_bind import parse_steps
+from .gsd_bind import _HEADING_RE, _NUMBERED_HEADING_RE, _step_id_from_heading, parse_steps
 
-__all__ = ["COMPILER_VERSION", "compile_graph", "compile_plan_md"]
+__all__ = [
+    "COMPILER_VERSION",
+    "compile_graph",
+    "compile_plan_md",
+    "parse_stated_dependencies",
+    "parse_step_criteria",
+]
 
 COMPILER_VERSION = "1"
 
@@ -118,6 +146,142 @@ def _digest(view: list[dict[str, Any]]) -> str:
     ).hexdigest()
 
 
+_STATED_DEP_RE = re.compile(
+    r"^(?:depends\s+on|depends_on|dependencies|deps|dep|after)"
+    r"\b\s*[:=,]?\s*(?P<refs>.*)$",
+    re.IGNORECASE,
+)
+
+_PREFIX_STRIP_RE = re.compile(r"^(?:>\s*)?(?:[-*+]\s*)?(?:\[[ xX]\]\s*)?(?:\d+[.)]\s*)?")
+
+_CONNECTORS = {"and", "or", "&", "+", "with", "plus"}
+_ROLE_WORDS = {"step", "steps", "task", "tasks", "unit", "units", "phase", "phases", "wave", "waves"}
+
+_CRITERION_RE = re.compile(
+    r"^(?:AC\s*[:\-]|AC-\d|acceptance\b|criteri(?:on|a)\b|done\s+when\b|definition\s+of\s+done\b)",
+    re.IGNORECASE,
+)
+_TASK_BOX_RE = re.compile(r"^(?:[-*+]\s*)?\[[ xX]\]\s*\S")
+_GATE_NAME_RE = re.compile(r"\bgates?\s*[:=]\s*(?P<name>[A-Za-z0-9._-]+)", re.IGNORECASE)
+_GATE_TOKEN_RE = re.compile(r"\b(A08|A09|A10|A12|QA|REV|SEC|REL)\b", re.IGNORECASE)
+
+
+def _step_sections(plan_text: str, steps: list[str]) -> list[tuple[str, list[str]]]:
+    """Body lines per step: text after the step's heading up to the next step heading."""
+    lines = plan_text.splitlines()
+    bounds: list[tuple[int, str]] = []
+    claimed: set[str] = set()
+    for i, line in enumerate(lines):
+        match = _HEADING_RE.match(line)
+        if match is None:
+            continue
+        sid = _step_id_from_heading(match.group(1))
+        if sid is not None and sid in steps and sid not in claimed:
+            claimed.add(sid)
+            bounds.append((i, sid))
+    if not bounds:
+        for i, line in enumerate(lines):
+            match = _NUMBERED_HEADING_RE.match(line)
+            if match is not None and match.group(1) in steps and match.group(1) not in claimed:
+                claimed.add(match.group(1))
+                bounds.append((i, match.group(1)))
+    bounds.sort(key=lambda bound: bound[0])
+    bodies: dict[str, list[str]] = {}
+    for k, (idx, sid) in enumerate(bounds):
+        end = bounds[k + 1][0] if k + 1 < len(bounds) else len(lines)
+        bodies[sid] = lines[idx + 1 : end]
+    return [(step, bodies.get(step, [])) for step in steps]
+
+
+def _split_refs(refs_text: str) -> list[str]:
+    """Candidate step ids from a marker remainder: comma/semicolon/space split."""
+    out: list[str] = []
+    for chunk in re.split(r"[;,]", refs_text):
+        for tok in chunk.split():
+            cand = tok.strip("\"'`.,:;()[]")
+            if not cand:
+                continue
+            lowered = cand.lower()
+            if lowered in _CONNECTORS or lowered in _ROLE_WORDS:
+                continue
+            out.append(cand)
+    return out
+
+
+def parse_stated_dependencies(
+    plan_text: str, steps: list[str] | None = None
+) -> tuple[dict[str, list[str]], list[dict[str, str]]]:
+    """Explicit per-step deps plus unresolvable refs (never guessed).
+
+    Returns ``(stated, ambiguities)``: ``stated`` maps a step to its
+    resolved deps in document order; ``ambiguities`` holds one
+    ``{"step", "ref", "line"}`` row per stated ref naming no known
+    step. Marker lines that name no candidate at all state nothing.
+    """
+    known = list(steps) if steps is not None else parse_steps(plan_text)
+    stated: dict[str, list[str]] = {}
+    ambiguities: list[dict[str, str]] = []
+    for sid, body in _step_sections(plan_text, known):
+        deps: list[str] = []
+        for raw in body:
+            rest = _PREFIX_STRIP_RE.sub("", raw).strip()
+            if not rest:
+                continue
+            match = _STATED_DEP_RE.match(rest)
+            if match is None:
+                continue
+            refs_text = match.group("refs").strip()
+            if not refs_text:
+                continue
+            for cand in _split_refs(refs_text):
+                if cand in known:
+                    if cand not in deps:
+                        deps.append(cand)
+                else:
+                    ambiguities.append({"step": sid, "ref": cand, "line": raw.strip()})
+        if deps:
+            stated[sid] = deps
+    return stated, ambiguities
+
+
+def _ambiguity_message(ambiguities: list[dict[str, str]]) -> str:
+    detail = "; ".join(f"{item['step']} names unknown {item['ref']}" for item in ambiguities)
+    noun = "dependency" if len(ambiguities) == 1 else "dependencies"
+    return (
+        f"graph-ambiguity: {len(ambiguities)} unresolvable stated {noun} "
+        f"({detail}; HTIL: name an existing step id or drop the marker line "
+        f"— no edge was guessed)"
+    )
+
+
+def parse_step_criteria(
+    plan_text: str, steps: list[str] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Per-step acceptance text plus gate refs (every known step present)."""
+    known = list(steps) if steps is not None else parse_steps(plan_text)
+    out: dict[str, dict[str, Any]] = {}
+    for sid, body in _step_sections(plan_text, known):
+        criteria: list[str] = []
+        for raw in body:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            if _TASK_BOX_RE.match(stripped):
+                criteria.append(re.sub(r"^(?:[-*+]\s*)?\[[ xX]\]\s*", "", stripped))
+                continue
+            plain = _PREFIX_STRIP_RE.sub("", raw).strip()
+            if plain and _CRITERION_RE.match(plain):
+                criteria.append(plain)
+        gates: set[str] = set()
+        for raw in body:
+            for found in _GATE_NAME_RE.finditer(raw):
+                gates.add(found.group("name"))
+            for found in _GATE_TOKEN_RE.finditer(raw):
+                gates.add(found.group(1).upper())
+        out[sid] = {"text": "\n".join(criteria), "gates": sorted(gates)}
+    return out
+
+
 def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
     """Validate + schedule one graph document; return the compilation record.
 
@@ -157,18 +321,32 @@ def compile_plan_md(plan: str | Path, *, origin: str = "gsd") -> dict[str, Any]:
     """Compile a GSD PLAN.md into the same record :func:`compile_graph`
     returns. Step ids come from ``swarm.gsd_bind.parse_steps`` and the
     steps form a chain — each step depends on the previous one —
-    because a GSD plan's steps execute in document order. A plan that
-    needs a different dependency shape compiles the equivalent task
-    list through :func:`compile_graph` instead; the chain is the
-    PLAN.md rule, stated here so nobody has to guess it."""
+    because a GSD plan's steps execute in document order; that chain
+    is the default and is unchanged. A step section may additionally
+    state explicit deps on marker lines (``after`` | ``depends on`` |
+    ``depends_on`` | ``dependencies`` | ``deps`` | ``dep``): resolved
+    refs REPLACE the chain edge for that step only. A stated ref
+    naming no known step refuses with ``graph-ambiguity: ...`` naming
+    the step and the unknown ref (HTIL-shaped, never a guessed edge).
+    Per-step acceptance lines and gate refs land in
+    ``record["criteria"]``; ``record["stated_deps"]`` pins the stated
+    edges (``{}`` when the plan states none)."""
     text = Path(plan).read_text(encoding="utf-8") if isinstance(plan, Path) else plan
     steps = parse_steps(text)
     if not steps:
         raise _bad_shape("PLAN.md names no steps")
-    tasks = [
-        {"id": step, "depends_on": [steps[i - 1]] if i > 0 else []}
-        for i, step in enumerate(steps)
-    ]
+    stated, ambiguities = parse_stated_dependencies(text, steps)
+    if ambiguities:
+        raise SwarmError(ErrorCode.E_INPUT, _ambiguity_message(ambiguities))
+    tasks = []
+    for i, step in enumerate(steps):
+        if step in stated:
+            deps = list(stated[step])
+        else:
+            deps = [steps[i - 1]] if i > 0 else []
+        tasks.append({"id": step, "depends_on": deps})
     record = compile_graph(tasks, origin=origin)
     record["graph_id"] = record["graph_id"] or f"plan:{record['digest'][:12]}"
+    record["stated_deps"] = stated
+    record["criteria"] = parse_step_criteria(text, steps)
     return record
