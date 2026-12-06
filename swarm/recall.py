@@ -9,6 +9,7 @@ the runner records ``notes["recall"] = {"present": bool, "items": n}`` per task
 so the with/without-pack delta stays measurable, and the milestone SUMMARY uses
 :func:`compare` over task outcomes grouped by ``notes.recall.present``.
 """
+
 from __future__ import annotations
 
 from typing import Any, Mapping
@@ -19,6 +20,161 @@ PACK_KINDS = ("outcome", "lesson", "rework-cause")
 MAX_PACK_ITEMS = 10
 PACK_LIMIT = 10
 _TEXT_MAX = 1000
+
+# ---- X1 store-aware degradation -------------------------------------------------
+# The per-function map is the sibling unit's ``swarm/store_capabilities.py``
+# (PLAN API: FUNCTIONS, refresh, report_outcome, for_planning/labels); absent
+# here, so every read is defensive. ``fetch_pack`` serves the last-good pack
+# marked stale (never fresh) while memory/docs are down or recall planning is
+# deferred for embeddings; the process cache is bounded and advisory only.
+_RECALL_FUNCTIONS = ("memory", "docs", "embeddings")
+
+_DOWN_STATES = frozenset({"down", "degraded", "unavailable", "error", "timeout", "refused", "offline"})
+
+_RECALL_WINDOW = "recall-fetch"
+_DEFER_REASON = "defer-recall-planning"
+_DEFER_FALLBACK = "defer-recall-planning"
+_STALE_FALLBACK = "stale-cache"
+
+_LAST_GOOD_MAX = 128
+_LAST_GOOD: dict[str, list[dict[str, str]]] = {}
+
+
+def reset_cache() -> None:
+    """Forget last-good packs (tests; a fresh process starts empty anyway)."""
+    _LAST_GOOD.clear()
+
+
+def _is_down(value: Any) -> bool:
+    """A map state value meaning down/degraded (also handles ``"func: state"`` labels)."""
+    if not isinstance(value, str):
+        return False
+    state = value.rpartition(": ")[2] if ": " in value else value
+    return state.strip().lower() in _DOWN_STATES
+
+
+def _map_states() -> dict[str, str]:
+    """Per-function states from the sibling map; {} when absent. Read-only, never raises."""
+    try:
+        try:
+            from swarm import store_capabilities as caps
+        except Exception:  # noqa: BLE001 - sibling unit not landed yet
+            return {}
+        for attr in ("unavailable", "for_planning", "labels"):
+            fn = getattr(caps, attr, None)
+            if not callable(fn):
+                continue
+            try:
+                got = fn()
+            except Exception:  # noqa: BLE001 - a map read never disturbs recall
+                continue
+            if isinstance(got, Mapping):
+                nested = got.get("functions")
+                states = nested if isinstance(nested, Mapping) else got
+                return {key: value for key, value in states.items() if isinstance(key, str) and isinstance(value, str)}
+        return {}
+    except Exception:  # noqa: BLE001 - fail-open
+        return {}
+
+
+def _down_entries(states: Mapping[str, Any], window: str, fallback: str) -> list[dict[str, str]]:
+    """Degradation entries for down/degraded recall functions, in _RECALL_FUNCTIONS order."""
+    if not isinstance(states, Mapping):
+        return []
+    return [{"function": func, "window": window, "fallback": fallback} for func in _RECALL_FUNCTIONS if _is_down(states.get(func))]
+
+
+def _report_outcome(function: str, ok: bool, kind: str) -> None:
+    """One call signal to the sibling map (PLAN: report_outcome); silent no-op when absent."""
+    try:
+        from swarm import store_capabilities as caps
+    except Exception:  # noqa: BLE001 - sibling absent
+        return
+    fn = getattr(caps, "report_outcome", None)
+    if not callable(fn):
+        return
+    try:
+        fn(function, ok, kind)
+    except Exception:  # noqa: BLE001 - map accounting never disturbs the caller
+        pass
+
+
+def _remember(node: str, pack: list[dict[str, Any]]) -> None:
+    """Cache the last-good pack for stale fallback; bounded, never raises."""
+    try:
+        if node not in _LAST_GOOD and len(_LAST_GOOD) >= _LAST_GOOD_MAX:
+            _LAST_GOOD.pop(next(iter(_LAST_GOOD)))
+        _LAST_GOOD[node] = [dict(item) for item in pack]
+    except Exception:  # noqa: BLE001 - the cache never disturbs recall
+        pass
+
+
+def _cached(node: str) -> list[dict[str, Any]] | None:
+    """A copy of the last-good pack for ``node``, or None; never raises."""
+    try:
+        hit = _LAST_GOOD.get(node)
+        return [dict(item) for item in hit] if hit is not None else None
+    except Exception:  # noqa: BLE001 - fail-open
+        return None
+
+
+def planning_state(env: Mapping[str, str] | None = None, _states: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Whether recall planning should proceed (the scheduling path hook for X1).
+
+    Embeddings down/degraded defers recall planning: ``{"proceed": False,
+    "reason": "defer-recall-planning", ...}`` with a handover-grade
+    ``"degradations"`` entry. Read-only (never refreshes the map, never calls
+    the substrate); ``{"proceed": True, ...}`` otherwise. Never raises.
+    """
+    try:
+        states = _states if isinstance(_states, Mapping) else _map_states()
+        state = states.get("embeddings") if isinstance(states, Mapping) else None
+        if isinstance(state, str) and state.strip().lower() in _DOWN_STATES:
+            return {
+                "proceed": False,
+                "reason": _DEFER_REASON,
+                "function": "embeddings",
+                "degradations": [{"function": "embeddings", "window": _RECALL_WINDOW, "fallback": _DEFER_FALLBACK}],
+            }
+        return {"proceed": True, "reason": None, "function": None, "degradations": []}
+    except Exception:  # noqa: BLE001 - fail-open: proceed when the check itself fails
+        return {"proceed": True, "reason": None, "function": None, "degradations": []}
+
+
+def _unavailable(node_id: str, node: str, states: Mapping[str, Any], kind: str) -> dict[str, Any]:
+    """Failed-fetch answer: stale-if-cached (marked), else absent. Never raises."""
+    try:
+        _report_outcome("memory", False, kind)
+        entries = _down_entries(states, _RECALL_WINDOW, _STALE_FALLBACK)
+        cached = _cached(node)
+        if cached is None:
+            if not entries:
+                return {"pack": [], "source": "absent", "node_id": node_id}
+            return {"pack": [], "source": "absent", "node_id": node_id, "degradations": entries}
+        if not any(entry["function"] == "memory" for entry in entries):
+            entries = [*entries, {"function": "memory", "window": _RECALL_WINDOW, "fallback": _STALE_FALLBACK}]
+        return {"pack": cached, "source": "stale", "stale": True, "node_id": node_id, "degradations": entries}
+    except Exception:  # noqa: BLE001 - fail-open
+        return {"pack": [], "source": "absent", "node_id": node_id}
+
+
+def _deferred(node_id: str, node: str, states: Mapping[str, Any], plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Embeddings-down answer: stale-if-cached, else absent, always marked deferred. Never raises."""
+    try:
+        entries = plan.get("degradations") or _down_entries(states, _RECALL_WINDOW, _DEFER_FALLBACK)
+        cached = _cached(node)
+        if cached is None:
+            return {"pack": [], "source": "absent", "node_id": node_id, "deferral": _DEFER_REASON, "degradations": list(entries)}
+        return {
+            "pack": cached,
+            "source": "stale",
+            "stale": True,
+            "node_id": node_id,
+            "deferral": _DEFER_REASON,
+            "degradations": list(entries),
+        }
+    except Exception:  # noqa: BLE001 - fail-open
+        return {"pack": [], "source": "absent", "node_id": node_id}
 
 
 def _entry_text(entry: Mapping[str, Any]) -> str:
@@ -43,24 +199,33 @@ def _classify(entry: Mapping[str, Any], text: str) -> str:
     return "outcome"
 
 
-def fetch_pack(node_id: str, archetype: str = "", env: Mapping[str, str] | None = None, *,
-               limit: int = PACK_LIMIT) -> dict[str, Any]:
+def fetch_pack(node_id: str, archetype: str = "", env: Mapping[str, str] | None = None, *, limit: int = PACK_LIMIT) -> dict[str, Any]:
     """Fetch the advisory recall pack for a node.
 
-    Returns ``{"pack": [...], "source": "memory" | "absent", "node_id": node_id}``.
-    ``source`` is ``"absent"`` when the substrate is off, down or answers badly
-    (pack is then empty); it never raises and never gates dispatch.
+    Returns ``{"pack": [...], "source": "memory" | "stale" | "absent", ...}``:
+    ``"memory"`` is a fresh Hindsight pack, ``"stale"`` is the last-good pack
+    served from the process cache while memory/docs are down or recall planning
+    is deferred (marked with ``"stale": True``, never fresh), ``"absent"`` is
+    an empty pack when the substrate is off, down or answers badly with nothing
+    cached. A stale or deferred answer carries ``"degradations"``
+    (``{"function", "window", "fallback"}`` entries) for the handover; a clean
+    absent/memory answer keeps the exact pre-X1 shape. It never raises and
+    never gates dispatch.
     """
+    node = str(node_id or "")
     try:
         # memory surfaces via the substrate's memory_search MCP surface (the
         # swarm memory door is substrate_client; memory.py wraps the same call).
         if not substrate_client.enabled(env):
             return {"pack": [], "source": "absent", "node_id": node_id}
+        states = _map_states()
+        plan = planning_state(env, _states=states)
+        if not plan["proceed"]:
+            return _deferred(node_id, node, states, plan)
         query = " ".join(part for part in (str(node_id or ""), str(archetype or "")) if part).strip()
-        got = substrate_client.mcp_call_json(
-            "memory_search", {"query": query, "limit": max(1, min(100, int(limit)))}, env)
+        got = substrate_client.mcp_call_json("memory_search", {"query": query, "limit": max(1, min(100, int(limit)))}, env)
         if not isinstance(got, list):
-            return {"pack": [], "source": "absent", "node_id": node_id}
+            return _unavailable(node_id, node, states, "unusable-reply")
         pack: list[dict[str, Any]] = []
         for entry in got:
             if not isinstance(entry, dict):
@@ -71,9 +236,11 @@ def fetch_pack(node_id: str, archetype: str = "", env: Mapping[str, str] | None 
             pack.append({"kind": _classify(entry, text), "text": text[:_TEXT_MAX]})
             if len(pack) >= MAX_PACK_ITEMS:
                 break
+        _remember(node, pack)
+        _report_outcome("memory", True, "ok")
         return {"pack": pack, "source": "memory", "node_id": node_id}
     except Exception:  # noqa: BLE001 - fail-open: recall is advisory only, never gates dispatch
-        return {"pack": [], "source": "absent", "node_id": node_id}
+        return _unavailable(node_id, node, _map_states(), "unreachable")
 
 
 def render_section(pack_dict: Mapping[str, Any] | None) -> str:
@@ -90,6 +257,8 @@ def render_section(pack_dict: Mapping[str, Any] | None) -> str:
         "Prior outcomes for similar nodes - the gate decides. Recall is advisory context only; it never gates dispatch.",
         *(f"- [{item.get('kind', 'outcome')}] {item.get('text', '')}" for item in pack),
     ]
+    if (pack_dict or {}).get("stale") is True or (pack_dict or {}).get("source") == "stale":
+        lines.append("(stale: served from cache while memory/docs were unavailable; advisory only, never coordination truth)")
     return "\n" + "\n".join(lines) + "\n"
 
 

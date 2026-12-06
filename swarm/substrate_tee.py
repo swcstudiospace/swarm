@@ -5,8 +5,10 @@ substrate event and POSTs it to /events. It is strictly additive and fail-open: 
 an unknown Graph ID, an unmapped type, a timeout or any exception means "send nothing" and the caller carries on.
 Design notes (the two tables, session format, binding cache, dedupe): docs/substrate-tee.md.
 """
+
 from __future__ import annotations
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -76,6 +78,7 @@ def session_id(agent: str, graph_id: str, env: Mapping[str, str] | None = None) 
     """`<AGENT>@<replica>:<graph_id>`: the one session format the tee and the lease bridge both use."""
     return f"{agent}@{replica_id(env)}:{graph_id}"
 
+
 # --- swarm event type -> substrate EVENT_KINDS --------------------------------------------------------------
 # EVENT_KINDS is closed: session.start, prompt, claim, tool.call, file.edit, shell, commit, pr, handoff,
 # session.end, note, warning. EVERY type the repo emits via runlog.emit()/Ctx.emit() is listed here (or matched by
@@ -84,57 +87,57 @@ def session_id(agent: str, graph_id: str, env: Mapping[str, str] | None = None) 
 # payload.swarm_type, so the mapping loses no information.
 TYPE_KINDS: dict[str, str] = {
     # plan / lifecycle bookkeeping -> note
-    "plan.updated": "note",              # A01 wrote a plan snapshot (orch_plan)
-    "wave.predicted": "note",            # W1 per-wave prediction record (orch_plan)
-    "stage.drift": "note",               # FSM stage projection corrected to the FSM (stage_projection.emit_drift)
-    "task.transition": "note",           # A01 moved a task between states (orch_status --transition)
-    "task.approval.skipped": "note",     # advisory ingest saved a result and did not attempt APPROVED
-    "task.result.raw": "note",           # runner captured a raw agent result before validation
-    "engine.route": "note",              # engine selector telemetry: default-route fallback answered by Python (engine_select, tee=False local only)
-    "worktree.reaper.report": "note",    # Phase 4 dry-run reaper report (scripts/swarm_reaper.py, tee=False local only)
-    "build.report": "note",              # Phase 5 build-artifact policy report (scripts/swarm_build.py, tee=False local only)
-    "build.eviction": "note",            # Phase 5 build-output eviction of one idle worktree target dir (scripts/swarm_build.py, tee=False local only)
+    "plan.updated": "note",  # A01 wrote a plan snapshot (orch_plan)
+    "wave.predicted": "note",  # W1 per-wave prediction record (orch_plan)
+    "stage.drift": "note",  # FSM stage projection corrected to the FSM (stage_projection.emit_drift)
+    "task.transition": "note",  # A01 moved a task between states (orch_status --transition)
+    "task.approval.skipped": "note",  # advisory ingest saved a result and did not attempt APPROVED
+    "task.result.raw": "note",  # runner captured a raw agent result before validation
+    "engine.route": "note",  # engine selector telemetry: default-route fallback answered by Python (engine_select, tee=False local only)
+    "worktree.reaper.report": "note",  # Phase 4 dry-run reaper report (scripts/swarm_reaper.py, tee=False local only)
+    "build.report": "note",  # Phase 5 build-artifact policy report (scripts/swarm_build.py, tee=False local only)
+    "build.eviction": "note",  # Phase 5 build-output eviction of one idle worktree target dir (scripts/swarm_build.py, tee=False local only)
     # a task changing hands -> claim
-    "task.claimed": "claim",             # an agent took a task (ingest of a task.result that skipped the claim)
+    "task.claimed": "claim",  # an agent took a task (ingest of a task.result that skipped the claim)
     # gate verdict / findings housekeeping and rejected or escalated work -> warning
-    "gate.verdict.unrecorded": "warning",      # a gate ran but its verdict could not be recorded against a task
-    "gate.findings.coerced": "warning",        # runner had to coerce a gate's findings into shape
-    "gate.findings.synthesized": "warning",    # runner synthesized findings the gate did not produce
-    "gate.findings.unattributed": "warning",   # findings named no known gate target
-    "task.result.rejected": "warning",         # a task.result failed schema/contract validation
-    "task.result.deduplicated": "note",        # a replayed ingest was skipped: its result is already applied (results.apply_result)
-    "orch_status.effects_lost": "warning",     # a Rust-served transition committed but its effects were not all replayed (orch_status)
-    "orch_plan.effects_lost": "warning",       # a Rust-served plan committed but its plan.updated replay was lost (orch_plan)
-    "escalation.request": "warning",           # rework loops / attempts exhausted: a human is needed
-    "security.dev_key": "warning",             # an envelope was signed with the development key
+    "gate.verdict.unrecorded": "warning",  # a gate ran but its verdict could not be recorded against a task
+    "gate.findings.coerced": "warning",  # runner had to coerce a gate's findings into shape
+    "gate.findings.synthesized": "warning",  # runner synthesized findings the gate did not produce
+    "gate.findings.unattributed": "warning",  # findings named no known gate target
+    "task.result.rejected": "warning",  # a task.result failed schema/contract validation
+    "task.result.deduplicated": "note",  # a replayed ingest was skipped: its result is already applied (results.apply_result)
+    "orch_status.effects_lost": "warning",  # a Rust-served transition committed but its effects were not all replayed (orch_status)
+    "orch_plan.effects_lost": "warning",  # a Rust-served plan committed but its plan.updated replay was lost (orch_plan)
+    "escalation.request": "warning",  # rework loops / attempts exhausted: a human is needed
+    "security.dev_key": "warning",  # an envelope was signed with the development key
     # the runner's substrate leases (substrate_lease.py); grants, releases and completions are written by the server itself
-    "lease.denied": "note",                    # another holder has the node: the task waits, nothing went wrong
-    "lease.unleased": "warning",               # dispatched without a lease (substrate unreachable or erroring): fail-open
-    "lease.refused": "warning",                # the server refused this agent's claim (token / session): not dispatched
-    "lease.lost": "warning",                   # a refused heartbeat stopped a session or dropped a held lease
-    "lease.unsettled": "warning",              # a release or completion did not land; the lease is left to lapse
+    "lease.denied": "note",  # another holder has the node: the task waits, nothing went wrong
+    "lease.unleased": "warning",  # dispatched without a lease (substrate unreachable or erroring): fail-open
+    "lease.refused": "warning",  # the server refused this agent's claim (token / session): not dispatched
+    "lease.lost": "warning",  # a refused heartbeat stopped a session or dropped a held lease
+    "lease.unsettled": "warning",  # a release or completion did not land; the lease is left to lapse
     # the runner's handoff packets (substrate_handoff.py); a packet that lands is written by the server as `handoff`
-    "handoff.unsent": "warning",               # the substrate did not take a boundary's packet: retried next round
-    "handoff.refused": "warning",              # refused, or the sender has no token of its own: not written, not retried
-    "handoff.unsigned": "warning",             # the substrate has no handoff key: packets are recorded unsigned (once a run)
-    "handoff.misattributed": "warning",        # the ledger recorded the packet under another surface than its sender's
+    "handoff.unsent": "warning",  # the substrate did not take a boundary's packet: retried next round
+    "handoff.refused": "warning",  # refused, or the sender has no token of its own: not written, not retried
+    "handoff.unsigned": "warning",  # the substrate has no handoff key: packets are recorded unsigned (once a run)
+    "handoff.misattributed": "warning",  # the ledger recorded the packet under another surface than its sender's
     # hook and watchdog observability events
-    "hook-fired": "note",                      # hook trigger fired
-    "per-unit": "note",                        # per-unit progress update
-    "batch-end": "note",                       # batch execution round completed
-    "stale": "warning",                        # watchdog detected stale state or lease
-    "task.stranded": "warning",                # a later run failed a task left IN_PROGRESS past its deadline (T-06-26)
+    "hook-fired": "note",  # hook trigger fired
+    "per-unit": "note",  # per-unit progress update
+    "batch-end": "note",  # batch execution round completed
+    "stale": "warning",  # watchdog detected stale state or lease
+    "task.stranded": "warning",  # a later run failed a task left IN_PROGRESS past its deadline (T-06-26)
     # run lifecycle: signing-key state at start (envelope.perform_signing_key_lifecycle; status full|reduced rides in payload),
     # the end-of-run report (runlog.log_summary) -> note
     "signing.key.lifecycle": "note",
     "run.summary": "note",
     # subagent and OMP gsd-autonomous progress streams (subagent_lifecycle.py, observability.py) -> note, as per-unit
-    "gsd.state": "note",                       # state driven to the fallback emit when the state store is unavailable
-    "gsd.autonomous.omp": "note",              # per-run OMP status update (emit_gsd_omp)
-    "subagent.status.stream": "note",          # per-subagent status line streamed to the OMP session
-    "subagent.spawn.immediate": "note",        # a subagent id was minted and its slot taken
-    "spawn.event": "note",                     # spawn notice for the same subagent
-    "subagent.complete.immediate": "note",     # a subagent released its slot
+    "gsd.state": "note",  # state driven to the fallback emit when the state store is unavailable
+    "gsd.autonomous.omp": "note",  # per-run OMP status update (emit_gsd_omp)
+    "subagent.status.stream": "note",  # per-subagent status line streamed to the OMP session
+    "subagent.spawn.immediate": "note",  # a subagent id was minted and its slot taken
+    "spawn.event": "note",  # spawn notice for the same subagent
+    "subagent.complete.immediate": "note",  # a subagent released its slot
     # an aggregated error for a FAILED/ERROR subagent (observability.emit_error_agg) -> warning
     "error.agg": "warning",
     # swarm run start: the hook trigger began a swarm (hook_trigger.py) -> session.start, the swarm's own opening record
@@ -151,19 +154,19 @@ TYPE_KINDS: dict[str, str] = {
     "swarm.run.heartbeat": "note",
     "swarm.run.stalled": "warning",
     "swarm.run.finished": "note",
-    "swarm.run.handover": "note",              # the packet itself is written by the server as `handoff`; this is the run-side record
+    "swarm.run.handover": "note",  # the packet itself is written by the server as `handoff`; this is the run-side record
     "swarm.scheduler.tick": "note",
     "swarm.degraded": "warning",
     # registry audit (tool_registry.call_tool, v2.2 SEC-03): one row per registry call, source="registry" (no agent surface, so
     # build_event/tee never forward it) and written with tee=False: names, states and durations stay on this machine.
     "swarm.tool.call": "tool.call",
     # Realm sandbox lanes (swarm/realm.py + scripts/swarm_run.py): a bound sandbox session, or a refusal before claim
-    "sandbox.session": "note",              # a task resolved to an active Realm sandbox; carries sandbox_id + Realm session id so S2 can join graph -> Realm audit root
-    "sandbox.refused": "warning",           # REALM_NOT_ACTIVE: no sandbox, no claim, no host side effects
-# recall-fed span telemetry (W7): tool-call and gate spans as runlog events, keyed correlation+task+step; the
-# mapping is enforced by tests/test_substrate_tee.py (every emitted type literal must be registered here).
+    "sandbox.session": "note",  # a task resolved to an active Realm sandbox; carries sandbox_id + Realm session id so S2 can join graph -> Realm audit root
+    "sandbox.refused": "warning",  # REALM_NOT_ACTIVE: no sandbox, no claim, no host side effects
+    # recall-fed span telemetry (W7): tool-call and gate spans as runlog events, keyed correlation+task+step; the
+    # mapping is enforced by tests/test_substrate_tee.py (every emitted type literal must be registered here).
     "span.tool": "tool.call",  # a tool-call span (substrate_tee.emit_span): routine usage sampled 1-in-N (SWARM_SPAN_SAMPLE, default 1-in-10); failures always sampled
-    "span.gate": "note",       # a gate span (substrate_tee.emit_span): gate verdict spans are ALWAYS sampled; carries correlation+task+step (workbook step id when present)
+    "span.gate": "note",  # a gate span (substrate_tee.emit_span): gate verdict spans are ALWAYS sampled; carries correlation+task+step (workbook step id when present)
 }
 # `script.<name>` and `script.<name>.error` are the exit record of one agent script run -> tool.call.
 # `phase.<name>` is a run-phase marker written by runlog.log_phase (init, reconcile, hook.main, ...) -> note.
@@ -225,8 +228,9 @@ def graph_id_in_text(text: str | None) -> str | None:
     return m.group(0) if m else None
 
 
-def resolve_graph_id(correlation_id: str | None = None, *, explicit: str | None = None, env: Mapping[str, str] | None = None,
-                     brief_text: str | None = None) -> str:
+def resolve_graph_id(
+    correlation_id: str | None = None, *, explicit: str | None = None, env: Mapping[str, str] | None = None, brief_text: str | None = None
+) -> str:
     """Graph ID to offer for a new run: --graph-id > env SUBSTRATE_GRAPH_ID > one named in the brief > freshly minted.
 
     This only decides what to *offer*; the authoritative id is whatever `bind_graph` gets back from the server.
@@ -242,6 +246,7 @@ def resolve_graph_id(correlation_id: str | None = None, *, explicit: str | None 
 # --- durable local state: binding cache + dedupe window ----------------------------------------------------
 DEDUPE_WINDOW_S = 24 * 3600
 PENDING_STALE_S = 60.0  # a `pending` claim older than this was left by a killed sender and may be re-claimed
+SPOOLED_STATE = "ledger-pending"  # `seen.state` of a row spooled while the /events POST path is down, never `sent`
 PRUNE_EVERY_S = 60.0  # the expired-row DELETE runs at most this often per process
 _DB_NAME = "substrate-tee.db"
 _last_prune: float | None = None  # monotonic time of this process's last prune
@@ -251,16 +256,25 @@ ORCH_SURFACE = AGENT_SURFACES["A01"]  # graph_bind / graph_register speak as the
 def _connect(root: str | Path | None) -> sqlite3.Connection:
     con = sqlite3.connect(swarm_dir(root, create=True) / _DB_NAME, timeout=2.0)
     # `bindings` (pre per-server cache) is left as is and no longer read: a binding is only valid for the server that made it
-    con.execute("CREATE TABLE IF NOT EXISTS bindings_by_server (substrate_url TEXT NOT NULL, correlation_id TEXT NOT NULL, "
-                "graph_id TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY (substrate_url, correlation_id))")
-    con.execute("CREATE TABLE IF NOT EXISTS seen (surface TEXT NOT NULL, msg_id TEXT NOT NULL, first_seen REAL NOT NULL, "
-                "state TEXT NOT NULL DEFAULT 'sent', PRIMARY KEY (surface, msg_id))")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS bindings_by_server (substrate_url TEXT NOT NULL, correlation_id TEXT NOT NULL, "
+        "graph_id TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY (substrate_url, correlation_id))"
+    )
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS seen (surface TEXT NOT NULL, msg_id TEXT NOT NULL, first_seen REAL NOT NULL, "
+        "state TEXT NOT NULL DEFAULT 'sent', PRIMARY KEY (surface, msg_id))"
+    )
     if "state" not in {row[1] for row in con.execute("PRAGMA table_info(seen)")}:  # a db from before pending/sent
         try:
             con.execute("ALTER TABLE seen ADD COLUMN state TEXT NOT NULL DEFAULT 'sent'")
         except sqlite3.OperationalError:  # another process added it first
             pass
     con.execute("CREATE INDEX IF NOT EXISTS seen_first_seen ON seen(first_seen)")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS tee_spool (surface TEXT NOT NULL, msg_id TEXT NOT NULL, body TEXT NOT NULL, "
+        "first_seen REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (surface, msg_id))"
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS tee_spool_first_seen ON tee_spool(first_seen)")
     con.commit()
     return con
 
@@ -271,23 +285,24 @@ def cached_graph_id(correlation_id: str, root: str | Path | None = None, *, env:
     if server is None:
         return None
     with closing(_connect(root)) as con:
-        row = con.execute("SELECT graph_id FROM bindings_by_server WHERE substrate_url = ? AND correlation_id = ?",
-                          (server, correlation_id)).fetchone()
+        row = con.execute(
+            "SELECT graph_id FROM bindings_by_server WHERE substrate_url = ? AND correlation_id = ?", (server, correlation_id)
+        ).fetchone()
     return row[0] if row else None
 
 
-def remember_graph_id(correlation_id: str, graph_id: str, root: str | Path | None = None, *,
-                      env: Mapping[str, str] | None = None) -> None:
+def remember_graph_id(correlation_id: str, graph_id: str, root: str | Path | None = None, *, env: Mapping[str, str] | None = None) -> None:
     server = substrate_client.base_url(env)
     if server is None:
         return
     with closing(_connect(root)) as con, con:
-        con.execute("INSERT OR REPLACE INTO bindings_by_server(substrate_url, correlation_id, graph_id, created) VALUES (?, ?, ?, ?)",
-                    (server, correlation_id, graph_id, time.time()))
+        con.execute(
+            "INSERT OR REPLACE INTO bindings_by_server(substrate_url, correlation_id, graph_id, created) VALUES (?, ?, ?, ?)",
+            (server, correlation_id, graph_id, time.time()),
+        )
 
 
-def bind_graph(correlation_id: str, graph_id: str, *, root: str | Path | None = None,
-               env: Mapping[str, str] | None = None) -> str | None:
+def bind_graph(correlation_id: str, graph_id: str, *, root: str | Path | None = None, env: Mapping[str, str] | None = None) -> str | None:
     """Bind `correlation_id` to `graph_id` on substrate; return the graph_id that is bound, or None.
 
     The server's answer always wins: on `conflict` (another run bound this correlation first) the returned id is
@@ -310,8 +325,14 @@ class GraphLookupRefused(RuntimeError):
     """The substrate explicitly refused a graph lookup; a lease must not bypass that refusal."""
 
 
-def lookup_graph_id(correlation_id: str, *, root: str | Path | None = None, env: Mapping[str, str] | None = None,
-                    defer_busy: bool = False, require_auth: bool = False) -> str | None:
+def lookup_graph_id(
+    correlation_id: str,
+    *,
+    root: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    defer_busy: bool = False,
+    require_auth: bool = False,
+) -> str | None:
     """Graph ID of a correlation: local cache, else a forward `graph_bind` lookup (cached on success), else None.
 
     A correlation substrate calls `unbound` (or does not answer for) is remembered in memory for 60 s, so a burst of
@@ -371,13 +392,23 @@ def _claim(root: str | Path | None, surface: str, msg_id: str) -> bool:
     with closing(_connect(root)) as con, con:
         if _last_prune is None or mono - _last_prune >= PRUNE_EVERY_S:
             con.execute("DELETE FROM seen WHERE first_seen < ?", (now - DEDUPE_WINDOW_S,))
+            con.execute("DELETE FROM tee_spool WHERE first_seen < ?", (now - DEDUPE_WINDOW_S,))
             _last_prune = mono
-        if con.execute("INSERT OR IGNORE INTO seen(surface, msg_id, first_seen, state) VALUES (?, ?, ?, 'pending')",
-                       (surface, msg_id, now)).rowcount == 1:
+        if (
+            con.execute(
+                "INSERT OR IGNORE INTO seen(surface, msg_id, first_seen, state) VALUES (?, ?, ?, 'pending')", (surface, msg_id, now)
+            ).rowcount
+            == 1
+        ):
             return True
-        return con.execute("UPDATE seen SET first_seen = ?, state = 'pending' WHERE surface = ? AND msg_id = ? "
-                           "AND ((state = 'pending' AND first_seen < ?) OR first_seen < ?)",
-                           (now, surface, msg_id, now - PENDING_STALE_S, now - DEDUPE_WINDOW_S)).rowcount == 1
+        return (
+            con.execute(
+                "UPDATE seen SET first_seen = ?, state = 'pending' WHERE surface = ? AND msg_id = ? "
+                "AND ((state = 'pending' AND first_seen < ?) OR first_seen < ?)",
+                (now, surface, msg_id, now - PENDING_STALE_S, now - DEDUPE_WINDOW_S),
+            ).rowcount
+            == 1
+        )
 
 
 def _mark_sent(root: str | Path | None, surface: str, msg_id: str) -> None:
@@ -388,6 +419,119 @@ def _mark_sent(root: str | Path | None, surface: str, msg_id: str) -> None:
 def _release(root: str | Path | None, surface: str, msg_id: str) -> None:
     with closing(_connect(root)) as con, con:
         con.execute("DELETE FROM seen WHERE surface = ? AND msg_id = ? AND state = 'pending'", (surface, msg_id))
+
+
+# --- ledger spool: POST-path outage buffer -------------------------------------------------------------------
+# When the ledger/index POST path (/events) is down, tee() keeps the built body in `tee_spool` and parks the
+# outbox row in SPOOLED_STATE instead of releasing it, so the row is distinguishable from a posted (`sent`) row
+# and a later drain_spool() can post it with a reconciliation mark. Answered refusals/errors keep the old
+# release-and-retry path in tee(); only "no answer" (rest_post None) spools. The _claim/_mark_sent row states are
+# reused: a spooled row is invisible to _claim (only drain_spool() moves it), and a crash between _mark_sent and
+# the spool DELETE is healed by the drain (a spool row whose seen row is already `sent` is dropped, never reposted).
+
+
+def _spool(root: str | Path | None, surface: str, msg_id: str, body: dict[str, Any]) -> None:
+    """Park `body` in tee_spool and mark its outbox row SPOOLED_STATE, atomically. Never raises."""
+    with closing(_connect(root)) as con, con:
+        now = time.time()
+        con.execute(
+            "INSERT OR REPLACE INTO tee_spool(surface, msg_id, body, first_seen, attempts) VALUES "
+            "(?, ?, ?, COALESCE((SELECT first_seen FROM tee_spool WHERE surface = ? AND msg_id = ?), ?), "
+            "COALESCE((SELECT attempts FROM tee_spool WHERE surface = ? AND msg_id = ?), 0))",
+            (surface, msg_id, json.dumps(body), surface, msg_id, now, surface, msg_id),
+        )
+        con.execute("UPDATE seen SET state = ? WHERE surface = ? AND msg_id = ?", (SPOOLED_STATE, surface, msg_id))
+
+
+def _spool_count(root: str | Path | None) -> int:
+    """Rows still waiting in tee_spool; 0 when the store cannot be read (fail-open)."""
+    try:
+        with closing(_connect(root)) as con:
+            row = con.execute("SELECT COUNT(*) FROM tee_spool").fetchone()
+        return int(row[0]) if row else 0
+    except Exception:  # noqa: BLE001 - fail open
+        return 0
+
+
+def drain_spool(ctx_root: str | Path | None = None, *, env: Mapping[str, str] | None = None) -> dict[str, int]:
+    """Post rows spooled while the /events path was down, marking each with a reconciliation mark. Never raises.
+
+    Returns {"drained": <posted this call>, "remaining": <still spooled>}. A row posts only with its own agent's
+    token; a row whose seen row is already `sent` (a crash landed between _mark_sent and the spool DELETE) is
+    dropped without reposting. Anything still unpostable stays spooled.
+    """
+    drained = 0
+    try:
+        e = os.environ if env is None else env
+        if not substrate_client.enabled(e):
+            return {"drained": 0, "remaining": _spool_count(ctx_root)}
+        with closing(_connect(ctx_root)) as con:
+            rows = con.execute("SELECT surface, msg_id, body FROM tee_spool ORDER BY first_seen").fetchall()
+        by_surface = {surface: agent for agent, surface in AGENT_SURFACES.items()}
+        for surface, msg_id, text in rows:
+            try:
+                agent = by_surface.get(surface)
+                token = workspace.credential(agent, ctx_root, e)[0] if agent is not None else None
+                if token is None:
+                    continue  # no token of its own (yet): stay spooled
+                with closing(_connect(ctx_root)) as con, con:
+                    claimed = (
+                        con.execute(
+                            "UPDATE seen SET state = 'draining' WHERE surface = ? AND msg_id = ? AND state = ?",
+                            (surface, msg_id, SPOOLED_STATE),
+                        ).rowcount
+                        == 1
+                    )
+                if not claimed:
+                    with closing(_connect(ctx_root)) as con:
+                        seen = con.execute("SELECT state FROM seen WHERE surface = ? AND msg_id = ?", (surface, msg_id)).fetchone()
+                    if seen is not None and seen[0] == "sent":
+                        with closing(_connect(ctx_root)) as con, con:  # posted before the crash: drop, never repost
+                            con.execute("DELETE FROM tee_spool WHERE surface = ? AND msg_id = ?", (surface, msg_id))
+                    continue
+                try:
+                    body = json.loads(text)
+                except ValueError:
+                    body = None
+                if not isinstance(body, dict):
+                    with closing(_connect(ctx_root)) as con, con:  # unpostable poison: drop it, free the outbox row
+                        con.execute("DELETE FROM tee_spool WHERE surface = ? AND msg_id = ?", (surface, msg_id))
+                        con.execute("DELETE FROM seen WHERE surface = ? AND msg_id = ?", (surface, msg_id))
+                    continue
+                payload = body.get("payload")
+                if isinstance(payload, dict):
+                    body["payload"] = {**payload, "reconciled": True}
+                own = {k: v for k, v in e.items() if not workspace.carries_token(k)}
+                got = substrate_client.rest_post("/events", body, {**own, workspace.TOKEN: token})
+                if got is not None and 200 <= got[0] < 300:
+                    with closing(_connect(ctx_root)) as con, con:
+                        con.execute("DELETE FROM tee_spool WHERE surface = ? AND msg_id = ?", (surface, msg_id))
+                    _mark_sent(ctx_root, surface, msg_id)
+                    drained += 1
+                elif got is None:
+                    with closing(_connect(ctx_root)) as con, con:  # still down: park again, count the attempt
+                        con.execute(
+                            "UPDATE seen SET state = ? WHERE surface = ? AND msg_id = ? AND state = 'draining'",
+                            (SPOOLED_STATE, surface, msg_id),
+                        )
+                        con.execute("UPDATE tee_spool SET attempts = attempts + 1 WHERE surface = ? AND msg_id = ?", (surface, msg_id))
+                else:  # answered refusal/error: the release-and-retry semantics tee() has always used
+                    with closing(_connect(ctx_root)) as con, con:
+                        con.execute("DELETE FROM tee_spool WHERE surface = ? AND msg_id = ?", (surface, msg_id))
+                        con.execute("DELETE FROM seen WHERE surface = ? AND msg_id = ?", (surface, msg_id))
+            except Exception:  # noqa: BLE001 - one bad row never stops the drain
+                try:
+                    with closing(_connect(ctx_root)) as con, con:
+                        con.execute(
+                            "UPDATE seen SET state = ? WHERE surface = ? AND msg_id = ? AND state = 'draining'",
+                            (SPOOLED_STATE, surface, msg_id),
+                        )
+                except Exception:  # noqa: BLE001 - fail open
+                    pass
+                continue
+        return {"drained": drained, "remaining": _spool_count(ctx_root)}
+    except Exception:  # noqa: BLE001 - the drain must never disturb the host program
+        return {"drained": drained, "remaining": _spool_count(ctx_root)}
 
 
 _ORIGIN_RE = re.compile(r"[:/]([^/:]+/[^/]+?)(?:\.git)?$")
@@ -405,8 +549,7 @@ def repo_slug(root: str | Path) -> str:
     if got is None:
         got = resolved.name
         try:
-            out = subprocess.run(["git", "-C", key, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=2,
-                                 check=False)
+            out = subprocess.run(["git", "-C", key, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=2, check=False)
             m = _ORIGIN_RE.search(out.stdout.strip()) if out.returncode == 0 else None
             if m:
                 got = m.group(1)
@@ -417,8 +560,9 @@ def repo_slug(root: str | Path) -> str:
 
 
 # --- the tee -----------------------------------------------------------------------------------------------
-def build_event(record: Mapping[str, Any], graph_id: str, *, env: Mapping[str, str] | None = None,
-                root: str | Path | None = None) -> dict[str, Any] | None:
+def build_event(
+    record: Mapping[str, Any], graph_id: str, *, env: Mapping[str, str] | None = None, root: str | Path | None = None
+) -> dict[str, Any] | None:
     """The /events body for a run-log record, or None when the record cannot be attributed or its type is unmapped."""
     e = os.environ if env is None else env
     swarm_type, agent = record.get("type"), agent_of(record)
@@ -483,10 +627,20 @@ def tee(record: Mapping[str, Any], ctx_root: str | Path | None = None, *, env: M
         if got is not None and 200 <= got[0] < 300:
             _mark_sent(ctx_root, body["surface"], record["msg_id"])
             return True
+        if got is None:
+            # The ledger/index POST path is down (no answer at all): spool the built body locally with a
+            # ledger-pending mark instead of releasing the claim, so drain_spool() can post it on recovery with a
+            # reconciliation mark. An answered refusal/error keeps the release-and-retry semantics below.
+            try:
+                _spool(ctx_root, body["surface"], record["msg_id"], body)
+            except Exception:  # noqa: BLE001 - spooling must never disturb the host program either
+                pass
+            return False
         _release(ctx_root, body["surface"], record["msg_id"])  # dropped: a republish may try again
         return False
     except Exception:  # noqa: BLE001 - the tee must never disturb the host program
         return False
+
 
 # --- span telemetry (W7): tool-call + gate spans -----------------------------------------------------------
 # Spans are runlog events keyed correlation+task+step (workbook step id when present). Sampling rule (config
@@ -540,9 +694,18 @@ def span_summary() -> dict[str, Any]:
     return {"span": {"sampled": counts["sampled"], "total": counts["total"], "sample_n": SPAN_DEFAULT_N}}
 
 
-def emit_span(*, correlation_id: str | None = None, task_id: str | None = None, step: str | None = None,
-              span_kind: str = "tool", status: str | None = None, name: str | None = None, source: str = "swarm",
-              root: str | Path | None = None, env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+def emit_span(
+    *,
+    correlation_id: str | None = None,
+    task_id: str | None = None,
+    step: str | None = None,
+    span_kind: str = "tool",
+    status: str | None = None,
+    name: str | None = None,
+    source: str = "swarm",
+    root: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
     """Emit one tool-call or gate span as a runlog event keyed correlation+task+step. Never raises.
 
     Gate spans and failures always take the tee; routine tool spans take it 1-in-N (deterministic). Unsampled
@@ -550,9 +713,15 @@ def emit_span(*, correlation_id: str | None = None, task_id: str | None = None, 
     """
     try:
         from . import runlog  # lazy: runlog imports this module for its tee hook.
-        span: dict[str, Any] = {"type": "span.gate" if span_kind == "gate" else "span.tool",
-                                "correlation_id": correlation_id, "task_id": task_id, "step": step,
-                                "name": name, "status": status}
+
+        span: dict[str, Any] = {
+            "type": "span.gate" if span_kind == "gate" else "span.tool",
+            "correlation_id": correlation_id,
+            "task_id": task_id,
+            "step": step,
+            "name": name,
+            "status": status,
+        }
         sampled = should_sample_span(span, env)
         payload: dict[str, Any] = {"span_kind": span_kind}
         if step:
@@ -562,11 +731,13 @@ def emit_span(*, correlation_id: str | None = None, task_id: str | None = None, 
         if status:
             payload["status"] = status
         if span_kind == "gate":
-            record = runlog.emit("span.gate", payload, source=source, correlation_id=correlation_id,
-                                 task_id=task_id, root=root, tee=sampled)
+            record = runlog.emit(
+                "span.gate", payload, source=source, correlation_id=correlation_id, task_id=task_id, root=root, tee=sampled
+            )
         else:
-            record = runlog.emit("span.tool", payload, source=source, correlation_id=correlation_id,
-                                 task_id=task_id, root=root, tee=sampled)
+            record = runlog.emit(
+                "span.tool", payload, source=source, correlation_id=correlation_id, task_id=task_id, root=root, tee=sampled
+            )
         _SPAN_COUNTS["total"] += 1
         if sampled:
             _SPAN_COUNTS["sampled"] += 1
