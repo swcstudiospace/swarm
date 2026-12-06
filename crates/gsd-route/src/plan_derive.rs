@@ -36,14 +36,16 @@
 //!
 //! * The reply dict of `run()` ([`PlanDerived::reply`]; the host adds `agent` and `script` with [`crate::finish`], as `AgentScript.main` does):
 //!   the dry-run object, the reuse object or the creation object. A creation's reply carries the fabric frontier record
-//!   (`fabric`) and closes its summary with the frontier line: with no `SUBSTRATE_URL` the `_fabric_plan_check`
-//!   cross-check degrades fail-open to `fabric-absent` (`fabric.frontier_line_for`), so the derivation records that
-//!   absent record and never speaks to the substrate.
+//!   (`fabric`), the Hindsight-only docs recall (`docs_context`) and, when the local archive holds a prior graph, the
+//!   template citation (`template`), and closes its summary with the frontier line, the docs line and the template line:
+//!   with no `SUBSTRATE_URL` the `_fabric_plan_check` cross-check degrades fail-open to `fabric-absent`
+//!   (`fabric.frontier_line_for`) and `_docs_context` degrades to `substrate-off`, so the derivation records those
+//!   records and never speaks to the substrate.
 //! * Store operations ([`PlanOp`]): for each task of the plan one `store.create` (with its `transitions` row `NULL -> CREATED`, actor `system`,
 //!   reason `created`), then `transition(VALIDATED, reason="brief validated by A01")` and `transition(PLANNED, reason="pattern=<p>")`, both
 //!   with the default actor `A01`, all inside the one `store.transaction()`. [`NewTask::insert_values`] is the `INSERT` of `store.create`.
 //! * The plan file `plans/<corr>.json` (`json.dumps(plan, indent=2)`, published by rename) and `latest_correlation` (the bare correlation id)
-//!   ([`PlanFiles`]): the plan carries the same fabric record as the reply.
+//!   ([`PlanFiles`]): the plan carries the same fabric record, docs record and template citation as the reply.
 //! * Effects, replayed in order by the host after the commit ([`PlanEffect`]): `_bind_graph` (described, never run: it speaks to the
 //!   substrate and is fail-open) and `emit("plan.updated", {"pattern", "task_count"})`.
 //! * The controller kickoff ([`Kickoff`]): `_execution_result` builds and signs a `task.assign` envelope when a real signing key is configured.
@@ -125,13 +127,13 @@
 //! Blast-radius slices (`--slices`, `--slices-json`, the ```` ```blast-radii ```` block) and `--pattern parallel` are derived here: the
 //! corpus covers the fence, the lane naming, the path normalisation, the disjointness analysis and the agent assignment.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use gsd_codes::ErrorCode;
 
 use crate::pydumps::{parse_python_json, to_python_dumps, to_python_dumps_sorted};
-use crate::{check_safe_id, jstr, obj_get, py_float, to_python_json, Fields, Json, SeamError};
+use crate::{check_safe_id, jstr, obj_get, parse_json, py_float, to_python_json, Fields, Json, SeamError};
 
 /// How far apart `created_at` of two tasks of one plan is: the `i`-th new task gets `now + i * CREATED_AT_STEP`.
 pub const CREATED_AT_STEP: f64 = 1e-6;
@@ -2777,6 +2779,318 @@ fn reuse_reply(
     })
 }
 
+/// The head `_docs_context` queries: the brief with every whitespace run collapsed to one space, first 160 characters.
+fn docs_head(brief: &str) -> String {
+    let mut collapsed = String::new();
+    for word in brief.split(py_isspace) {
+        if word.is_empty() {
+            continue;
+        }
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    collapsed.chars().take(160).collect()
+}
+
+/// `_docs_context` of `orch_plan.py` for the only case the harness can feed: the substrate is unreachable
+/// (`SUBSTRATE_URL` is unset in every recorded case, so `substrate_client.enabled()` is false and the X1
+/// capability map reports no docs outage), and the record degrades to `substrate-off` without touching the plan.
+/// A pure function of the brief: the same head, queries and empty items Python records.
+fn docs_context_record(brief: &str) -> Json {
+    let head = docs_head(brief);
+    let mut queries = Vec::new();
+    for query in [format!("runbook {head}"), format!("design doc {head}")] {
+        if !py_strip(&query).is_empty() {
+            queries.push(jstr(&query));
+        }
+    }
+    Json::Obj(vec![
+        ("source".to_string(), jstr("hindsight-only")),
+        ("lightrag".to_string(), jstr("unavailable")),
+        ("status".to_string(), jstr("degraded")),
+        ("reason".to_string(), jstr("substrate-off")),
+        ("queries".to_string(), Json::Arr(queries)),
+        ("items".to_string(), Json::Arr(Vec::new())),
+    ])
+}
+
+/// The `docs_line` of the creation summary, from the record Python closes the summary with.
+fn docs_summary_line(docs_record: &Json) -> String {
+    let status = match docs_record {
+        Json::Obj(fields) => match obj_get(fields, "status") {
+            Some(Json::Str(status)) => status.clone(),
+            _ => "degraded".to_string(),
+        },
+        _ => "degraded".to_string(),
+    };
+    format!("\ndocs context: hindsight-only (lightrag unavailable, {status})")
+}
+
+/// One archived plan projected to its shape (`graph_library.shape_of`).
+struct GraphShape {
+    source: String,
+    size: usize,
+    archetypes: Vec<(String, i64)>,
+    wave_sizes: Vec<i64>,
+    depth: usize,
+    outcome_bonus: f64,
+}
+
+/// `graph_library.archetype_of`: the capability head, else the agent id, else `unknown`.
+fn archetype_of(task: &Json) -> String {
+    if let Json::Obj(fields) = task {
+        if let Some(Json::Str(capability)) = obj_get(fields, "capability") {
+            if !py_strip(capability).is_empty() {
+                let head = py_strip(capability.split('.').next().unwrap_or(""));
+                if !head.is_empty() {
+                    return head.to_string();
+                }
+                return "unknown".to_string();
+            }
+        }
+        if let Some(Json::Str(agent)) = obj_get(fields, "agent_id") {
+            if !py_strip(agent).is_empty() {
+                return py_strip(agent).to_string();
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+/// `graph_library.band_of`: the size-band label of a task count.
+fn band_label(size: usize) -> &'static str {
+    if (1..=3).contains(&size) {
+        "xs"
+    } else if (4..=6).contains(&size) {
+        "s"
+    } else if (7..=12).contains(&size) {
+        "m"
+    } else if (13..=24).contains(&size) {
+        "l"
+    } else if size >= 25 {
+        "xl"
+    } else {
+        "xs"
+    }
+}
+
+/// `graph_library._band_range`: the bounds of a band label.
+fn band_range(band: &str) -> (i64, i64) {
+    match band {
+        "xs" => (1, 3),
+        "s" => (4, 6),
+        "m" => (7, 12),
+        "l" => (13, 24),
+        _ => (25, 1_000_000_000),
+    }
+}
+
+/// A JSON number as `f64`, the way `shape_of` reads outcome counters (`bool` counts: Python's `isinstance(True, int)`).
+fn json_number(value: &Json) -> Option<f64> {
+    match value {
+        Json::Int(number) => Some(*number as f64),
+        Json::Float(number) => Some(*number),
+        Json::Bool(true) => Some(1.0),
+        Json::Bool(false) => Some(0.0),
+        _ => None,
+    }
+}
+
+/// `graph_library.shape_of`, or `None` for a plan file the archive skips (missing, blank, not JSON, no task list).
+fn archive_shape(text: &str, file_correlation: &str) -> Option<GraphShape> {
+    let body = parse_json(text).ok()?;
+    let Json::Obj(record) = &body else {
+        return None;
+    };
+    let source = match obj_get(record, "correlation_id") {
+        Some(Json::Str(source)) if !source.is_empty() => source.clone(),
+        _ => file_correlation.to_string(),
+    };
+    let tasks = match obj_get(record, "tasks") {
+        Some(Json::Arr(tasks)) => tasks
+            .iter()
+            .filter(|task| matches!(task, Json::Obj(_)))
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let mut mix: HashMap<String, i64> = HashMap::new();
+    for task in &tasks {
+        *mix.entry(archetype_of(task)).or_insert(0) += 1;
+    }
+    let mut archetypes: Vec<(String, i64)> = mix.into_iter().collect();
+    archetypes.sort();
+    let mut depths: HashMap<i64, i64> = HashMap::new();
+    for task in &tasks {
+        if let Json::Obj(fields) = task {
+            if let Some(Json::Int(depth)) = obj_get(fields, "dag_depth") {
+                *depths.entry(*depth).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut ordered: Vec<i64> = depths.keys().copied().collect();
+    ordered.sort();
+    let wave_sizes: Vec<i64> = ordered.iter().map(|depth| depths[depth]).collect();
+    let numeric = match obj_get(record, "outcome") {
+        Some(Json::Obj(outcome)) if outcome.iter().all(|(_, value)| json_number(value).is_some()) => Some(outcome),
+        _ => None,
+    };
+    let outcome_bonus = match numeric {
+        None => 0.0,
+        Some(outcome) => {
+            if matches!(obj_get(outcome, "status"), Some(Json::Str(status)) if status == "unknown") {
+                0.0
+            } else {
+                let passed = obj_get(outcome, "passed").and_then(json_number).unwrap_or(0.0);
+                let failed = obj_get(outcome, "failed").and_then(json_number).unwrap_or(0.0);
+                let total = passed + failed;
+                if total <= 0.0 {
+                    0.0
+                } else {
+                    -(passed / total)
+                }
+            }
+        }
+    };
+    Some(GraphShape {
+        source,
+        size: tasks.len(),
+        archetypes,
+        wave_sizes,
+        depth: ordered.len(),
+        outcome_bonus,
+    })
+}
+
+/// `graph_library._score`: archetype multiset distance plus size-band distance plus the outcome bonus.
+fn shape_score(mix: &HashMap<String, i64>, lo: i64, hi: i64, shape: &GraphShape) -> f64 {
+    let mut keys: HashSet<&str> = mix.keys().map(String::as_str).collect();
+    for (key, _) in &shape.archetypes {
+        keys.insert(key.as_str());
+    }
+    let shape_mix: HashMap<&str, i64> = shape.archetypes.iter().map(|(key, count)| (key.as_str(), *count)).collect();
+    let mut arche_distance: i64 = 0;
+    for key in keys {
+        arche_distance += (mix.get(key).copied().unwrap_or(0) - shape_mix.get(key).copied().unwrap_or(0)).abs();
+    }
+    let size = shape.size as i64;
+    let size_distance = if (lo..=hi).contains(&size) {
+        0.0
+    } else {
+        let target = (lo + hi) as f64 / 2.0;
+        ((size - lo).abs().min((size - hi).abs())) as f64 / target.max(1.0)
+    };
+    arche_distance as f64 + size_distance + shape.outcome_bonus
+}
+
+/// `_template_citation` of `orch_plan.py` over the plan files the host hands over: the structurally-nearest
+/// prior graph by archetype multiset, size band and outcome (`graph_library.find_template`, shapes-only),
+/// or `None` when the archive holds no other plan. Fail-open like Python: an unreadable file is skipped and
+/// an empty archive leaves the plan uncited.
+fn template_citation(facts: &PlanFacts, corr: &str, plan_tasks: &[Json]) -> Option<Json> {
+    let mut mix: HashMap<String, i64> = HashMap::new();
+    for task in plan_tasks {
+        *mix.entry(archetype_of(task)).or_insert(0) += 1;
+    }
+    let (lo, hi) = band_range(band_label(plan_tasks.len()));
+    let mut held: Vec<GraphShape> = Vec::new();
+    for file in &facts.plan_files {
+        if file.correlation_id == corr {
+            continue;
+        }
+        let Some(text) = file.text.as_deref() else {
+            continue;
+        };
+        let Some(shape) = archive_shape(text, &file.correlation_id) else {
+            continue;
+        };
+        if shape.source == corr || shape.source.is_empty() {
+            continue;
+        }
+        held.push(shape);
+    }
+    let mut best: Option<(usize, f64)> = None;
+    for (index, shape) in held.iter().enumerate() {
+        let score = shape_score(&mix, lo, hi, shape);
+        if best.as_ref().is_none_or(|(_, best_score)| score < *best_score) {
+            best = Some((index, score));
+        }
+    }
+    let (index, score) = best?;
+    let shape = &held[index];
+    let mut depths: HashMap<i64, i64> = HashMap::new();
+    for task in plan_tasks {
+        if let Json::Obj(fields) = task {
+            if let Some(Json::Int(depth)) = obj_get(fields, "dag_depth") {
+                *depths.entry(*depth).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut ordered: Vec<i64> = depths.keys().copied().collect();
+    ordered.sort();
+    let mut adopted_archetypes: Vec<(String, i64)> = mix.into_iter().collect();
+    adopted_archetypes.sort();
+    let adopted = Json::Obj(vec![
+        ("size".to_string(), Json::Int(plan_tasks.len() as i64)),
+        ("size_band".to_string(), jstr(band_label(plan_tasks.len()))),
+        (
+            "archetypes".to_string(),
+            Json::Arr(
+                adopted_archetypes
+                    .into_iter()
+                    .map(|(key, count)| Json::Arr(vec![jstr(&key), Json::Int(count)]))
+                    .collect(),
+            ),
+        ),
+        (
+            "wave_sizes".to_string(),
+            Json::Arr(ordered.iter().map(|depth| Json::Int(depths[depth])).collect()),
+        ),
+    ]);
+    let source_shape = Json::Obj(vec![
+        ("size".to_string(), Json::Int(shape.size as i64)),
+        ("size_band".to_string(), jstr(band_label(shape.size))),
+        (
+            "archetypes".to_string(),
+            Json::Arr(
+                shape
+                    .archetypes
+                    .iter()
+                    .map(|(key, count)| Json::Arr(vec![jstr(key), Json::Int(*count)]))
+                    .collect(),
+            ),
+        ),
+        (
+            "wave_sizes".to_string(),
+            Json::Arr(shape.wave_sizes.iter().map(|size| Json::Int(*size)).collect()),
+        ),
+        ("depth".to_string(), Json::Int(shape.depth as i64)),
+    ]);
+    let resolves_to = format!("plans/{}.json", shape.source);
+    let resolves = facts.plan_files.iter().any(|file| file.correlation_id == shape.source && file.text.is_some());
+    Some(Json::Obj(vec![
+        ("status".to_string(), jstr("cited")),
+        ("source_graph".to_string(), jstr(&shape.source)),
+        ("source_shape".to_string(), source_shape),
+        ("adopted_shape".to_string(), adopted),
+        ("score".to_string(), Json::Float(score)),
+        ("resolves_to".to_string(), jstr(&resolves_to)),
+        ("resolves".to_string(), Json::Bool(resolves)),
+    ]))
+}
+
+/// The `template_line` of the creation summary: empty when the plan is uncited.
+fn template_summary_line(citation: &Option<Json>) -> String {
+    match citation {
+        Some(Json::Obj(fields)) => match (obj_get(fields, "source_graph"), obj_get(fields, "resolves_to")) {
+            (Some(Json::Str(source)), Some(Json::Str(target))) => format!("\ntemplate: cites {source} ({target})"),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
 /// Derives what `orch_plan.py` does for one call.
 ///
 /// Python's order is kept: `--graph-id`, the brief, the plan or the slices, the rows and their hashes, the dry run, the signing check,
@@ -2889,6 +3203,11 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
         ("local_ready".to_string(), strings(&local_ready)),
         ("fabric_ready".to_string(), Json::Arr(Vec::new())),
     ]);
+    // X3: planner docs recall (Hindsight-only) and the template citation land with the fabric record.
+    // Both are fail-open and never change the plan: the docs record degrades to `substrate-off` (the harness
+    // never enables the substrate), and the citation cites the structurally-nearest plan file the host handed over.
+    let docs_record = docs_context_record(&prepared.brief);
+    let citation = template_citation(facts, corr, &plan_tasks);
     let mut plan = vec![
         ("correlation_id".to_string(), jstr(corr)),
         ("pattern".to_string(), jstr(&prepared.pattern)),
@@ -2900,6 +3219,10 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
         plan.push(("waves".to_string(), waves.clone()));
     }
     plan.push(("fabric".to_string(), fabric_record.clone()));
+    plan.push(("docs_context".to_string(), docs_record.clone()));
+    if let Some(citation) = &citation {
+        plan.push(("template".to_string(), citation.clone()));
+    }
     let plan_text = to_python_json(&Json::Obj(plan));
     let task_ids: Vec<String> = plan_tasks
         .iter()
@@ -2913,10 +3236,12 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
         .collect();
     let lines: Vec<String> = created.iter().map(summary_line).collect();
     let summary = format!(
-        "{}created {} tasks for correlation {corr}\n{}\nfabric frontier: absent",
+        "{}created {} tasks for correlation {corr}\n{}\nfabric frontier: absent{}{}",
         lanes_lead(&prepared.rows, "\n"),
         created.len(),
-        lines.join("\n")
+        lines.join("\n"),
+        docs_summary_line(&docs_record),
+        template_summary_line(&citation),
     );
     let mut reply: Fields = vec![
         ("status".to_string(), jstr("ok")),
@@ -2928,8 +3253,12 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
             jstr(&format!("{}/{corr}.json", facts.plans_dir)),
         ),
         ("fabric".to_string(), fabric_record),
+        ("docs_context".to_string(), docs_record),
         ("summary".to_string(), jstr(&summary)),
     ];
+    if let Some(citation) = citation {
+        reply.push(("template".to_string(), citation));
+    }
     if let Some(waves) = &prepared.waves {
         reply.push(("waves".to_string(), waves.clone()));
     }

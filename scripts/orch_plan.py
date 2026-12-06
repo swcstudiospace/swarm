@@ -663,6 +663,144 @@ def _fabric_plan_check(args, ctx, corr: str, tasks: list[dict]) -> tuple[dict, s
         _LOG.warning("orch_plan: fabric frontier check failed (%s)", type(exc).__name__)
         return absent
 
+def _docs_context(brief: str) -> dict:
+    """Planner docs recall (X3). Hindsight ``memory_search`` over runbook and
+    design-doc queries, governed by the X1 capability map.
+
+    LightRAG has no consumer surface, so this is always Hindsight-only with
+    the ``lightrag: unavailable`` mark. Fail-open throughout: any failure
+    degrades the record (``status: degraded`` with a reason) and never
+    changes the plan.
+    """
+    record: dict[str, Any] = {
+        "source": "hindsight-only",
+        "lightrag": "unavailable",
+        "status": "degraded",
+        "reason": "not-queried",
+        "queries": [],
+        "items": [],
+    }
+    try:
+        head = " ".join((brief or "").split())[:160]
+        queries = [query for query in ("runbook " + head, "design doc " + head) if query.strip()]
+        record["queries"] = queries
+        try:
+            from swarm import store_capabilities as _caps
+            states = _caps.for_planning()
+        except Exception:  # noqa: BLE001 - sibling absent: no evidence, query anyway
+            _caps = None  # type: ignore[assignment]
+            states = {}
+        if isinstance(states, dict) and states.get("docs") in ("down", "degraded"):
+            record["reason"] = "docs unavailable per X1 capability map"
+            return record
+        if not substrate_client.enabled():
+            record["reason"] = "substrate-off"
+            if _caps is not None:
+                _caps.report_outcome("docs", False, "off")  # no signal, map untouched
+            return record
+        from swarm import memory as _memory
+        items: list[Any] = []
+        errors = 0
+        for query in queries:
+            try:
+                got = _memory.memory_query(query, limit=5)
+            except Exception:  # noqa: BLE001 - one bad query never stops the other
+                errors += 1
+                continue
+            if isinstance(got, list):
+                items.extend(entry for entry in got if isinstance(entry, dict))
+        # PLAN store law (ids/states/counters discipline): Hindsight items are
+        # id+text, capped. The same memory hit answers both queries, so dedupe
+        # by id; project away backend extras (scores, scopes) rather than leak.
+        deduped: list[dict] = []
+        seen: set[str] = set()
+        for entry in items:
+            eid = entry.get("id")
+            if isinstance(eid, str):
+                if eid in seen:
+                    continue
+                seen.add(eid)
+            deduped.append({"id": eid, "text": entry.get("text", "")})
+        if errors and not deduped:
+            # Substrate answered nothing usable: degraded, marked, plan unchanged.
+            record["reason"] = "substrate-error"
+            if _caps is not None:
+                _caps.report_outcome("docs", False, "error")
+            return record
+        record["items"] = deduped[:10]
+        if _caps is not None:
+            _caps.report_outcome("docs", True, "ok")
+        record["status"] = "ok"
+        record.pop("reason", None)
+        return record
+    except Exception as exc:  # noqa: BLE001 - docs recall never halts planning
+        _LOG.warning("orch_plan: docs recall failed (%s)", type(exc).__name__)
+        try:
+            from swarm import store_capabilities as _caps2
+            _caps2.report_outcome("docs", False, "error")
+        except Exception:  # noqa: BLE001 - map update is best-effort
+            pass
+        record["reason"] = "substrate-error"
+        return record
+
+
+def _template_citation(plans_dir: Path, corr: str, tasks: list[dict]) -> dict | None:
+    """Plan-time template citation (X3). Structurally-nearest prior graph from
+    the local archive via the sibling ``swarm.graph_library`` (PLAN API:
+    ``read_archive`` + ``find_template``); the adopted shape is this plan's
+    own archetype mix, wave sizes and size band, recorded next to the source
+    so the citation resolves to the source graph's plan record.
+
+    Returns None when uncited (sibling absent, empty archive, no candidate,
+    or any error): uncited plans are unchanged. Fail-open throughout.
+    """
+    try:
+        from swarm import graph_library as _library
+    except Exception:  # noqa: BLE001 - sibling not landed: dependency named, not invented
+        return None
+    try:
+        from collections import Counter as _Counter
+        mix = _Counter(_library.archetype_of(task) for task in tasks)
+        shapes = [shape for shape in _library.read_archive(plans_dir) if shape.source != corr]
+        result = _library.find_template(mix, _library.band_of(len(tasks)), shapes)
+        if not result.found or result.shape is None:
+            return None
+        source = result.shape.source
+        if not source or source == corr:
+            return None
+        depths: dict[int, int] = {}
+        for task in tasks:
+            depth = task.get("dag_depth")
+            if isinstance(depth, bool) or not isinstance(depth, int):
+                continue
+            depths[depth] = depths.get(depth, 0) + 1
+        adopted = {
+            "size": len(tasks),
+            "size_band": _library.band_of(len(tasks)),
+            "archetypes": [list(pair) for pair in sorted(mix.items())],
+            "wave_sizes": [depths[depth] for depth in sorted(depths)],
+        }
+        target = f"plans/{source}.json"
+        resolves = (Path(plans_dir) / f"{source}.json").is_file()
+        return {
+            "status": "cited",
+            "source_graph": source,
+            "source_shape": {
+                "size": result.shape.size,
+                "size_band": result.shape.size_band,
+                "archetypes": [list(pair) for pair in result.shape.archetypes],
+                "wave_sizes": list(result.shape.wave_sizes),
+                "depth": result.shape.depth,
+            },
+            "adopted_shape": adopted,
+            "score": result.score,
+            "resolves_to": target,
+            "resolves": resolves,
+        }
+    except Exception as exc:  # noqa: BLE001 - citation never changes the plan
+        _LOG.warning("orch_plan: template citation failed (%s)", type(exc).__name__)
+        return None
+
 
 def run(args, ctx) -> dict:
     if args.graph_id is not None and not substrate_tee.is_graph_id(args.graph_id):
@@ -814,6 +952,13 @@ def run(args, ctx) -> dict:
     _bind_graph(args, ctx, corr, brief, plan["tasks"])  # before plan.updated, so that event and the exit record are tee'd
     fabric_record, fabric_line = _fabric_plan_check(args, ctx, corr, plan["tasks"])
     plan["fabric"] = fabric_record
+    # X3: planner docs recall (Hindsight-only) + template citation land in the
+    # same rewrite as fabric; both are fail-open and never change the outcome.
+    docs_record = _docs_context(brief)
+    plan["docs_context"] = docs_record
+    citation = _template_citation(plans, corr, plan["tasks"])
+    if citation is not None:
+        plan["template"] = citation
     try:
         _write_text_atomic(plans / f"{corr}.json", json.dumps(plan, indent=2))
     except Exception as exc:  # noqa: BLE001 - the recorded plan stays as first written; fabric never changes the outcome
@@ -821,6 +966,8 @@ def run(args, ctx) -> dict:
     ctx.emit("plan.updated", {"pattern": args.pattern, "task_count": len(created)})
     lines = [f"{t['task_id']:<14} {t['agent_id']:<4} d={t['dag_depth']} ← {','.join(t['depends_on']) or '-'}" for t in created]
     lead = f"parallel blast radii: {lanes} lanes, Greptile review after merge\n" if lanes else ""
+    docs_line = f"docs context: hindsight-only (lightrag unavailable, {docs_record['status']})"
+    template_line = f"\ntemplate: cites {citation['source_graph']} ({citation['resolves_to']})" if citation is not None else ""
     result = {
         "status": "ok",
         "correlation_id": corr,
@@ -828,8 +975,11 @@ def run(args, ctx) -> dict:
         "tasks": plan["tasks"],
         "plan_file": str(plans / f"{corr}.json"),
         "fabric": fabric_record,
-        "summary": lead + f"created {len(created)} tasks for correlation {corr}\n" + "\n".join(lines) + f"\n{fabric_line}",
+        "docs_context": docs_record,
+        "summary": lead + f"created {len(created)} tasks for correlation {corr}\n" + "\n".join(lines) + f"\n{fabric_line}\n{docs_line}{template_line}",
     }
+    if citation is not None:
+        result["template"] = citation
     if waves is not None:
         result["waves"] = waves
     return _execution_result(store, ctx, result)
