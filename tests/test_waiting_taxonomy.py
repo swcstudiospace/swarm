@@ -198,7 +198,10 @@ def test_orch_status_explains_a_multi_project_run(tmp_path, monkeypatch):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     monkeypatch.setattr(mod, "RELEASE_BINARY", tmp_path / "no-release" / "gsd_engine")
-    out = mod._status(SimpleNamespace(root=tmp_path, correlation_id=CORR))
+    # The explanation is orch_status's Python-only --waiting mode (the
+    # default read route's bytes are frozen against the Rust engine).
+    args = SimpleNamespace(history=None, verify=None, transition=None, ingest=None, waiting=True)
+    out = mod.run(args, SimpleNamespace(root=tmp_path, correlation_id=CORR))
     explained = {w["task_id"]: w for w in out["waiting"]}
     assert set(explained) == {"T-foreign", "T-realm", "T-bus", "T-plane"}
     assert explained["T-foreign"]["project"] == "ultrathink" and explained["T-foreign"]["foreign_state"] == "claimed"
