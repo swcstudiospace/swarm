@@ -906,6 +906,42 @@ def _cost_plan_record(store: TaskStore, corr: str, tasks: list[dict]) -> dict[st
                     recent.setdefault(head, []).append(duration)
             except Exception:  # noqa: BLE001 - one bad row never fails the record
                 continue
+        # SW-3: widen history/recent with the cross-project corpus
+        # (SB-7 adapter, fail-open). Corpus samples join history; ones
+        # stamped at/after the cutoff also join recent, so drift reads
+        # the merged corpus. The citation names what the corpus
+        # contributed; with no corpus the record is byte-identical.
+        try:
+            from swarm import cross_project_corpus as _corpus_mod
+
+            _fetched = _corpus_mod.fetch_corpus()
+            if _fetched.get("available"):
+                _prov = _corpus_mod.merge_samples(history, _fetched)[1]
+                for _arch, _items in _fetched["samples"].items():
+                    for _sample in _items:
+                        history.setdefault(_arch, []).append(_sample)
+                        if isinstance(_sample, dict) and isinstance(_sample.get("ts"), (int, float)) and _sample["ts"] >= cutoff:
+                            recent.setdefault(_arch, []).append(_sample)
+                if _prov:
+                    record["corpus"] = _prov
+                    # The distributions the wave ordering derives from,
+                    # computed over the merged (local + corpus) history
+                    # for the plan's own archetypes — the plan record
+                    # cites both the provenance and the distributions.
+                    try:
+                        _dist_fn = getattr(_cost, "distributions", None)
+                        if callable(_dist_fn):
+                            _archs = {str(t.get("capability") or "").split(".")[0].strip() or "unknown"
+                                      for t in tasks if isinstance(t, dict)}
+                            _dists = _dist_fn({a: history.get(a, []) for a in sorted(_archs)})
+                            record["distributions"] = {
+                                a: {"p50": d["p50"], "p95": d["p95"], "n": d["n"], "mark": d["mark"]}
+                                for a, d in _dists.items() if isinstance(d, dict)
+                            }
+                    except Exception:  # noqa: BLE001 - distributions never fail the record
+                        pass
+        except Exception:  # noqa: BLE001 - the corpus never fails the record
+            pass
     except Exception:  # noqa: BLE001 - history unreadable: point record stands
         record["status"] = "cost-point"
         return record
