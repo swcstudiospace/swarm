@@ -21,7 +21,7 @@ use gsd_failure::{error_code_from_python, ErrorCode};
 use gsd_route::pyline::{py_is_blank, py_splitlines};
 use gsd_route::transition_args::{parse_transition_args, TransitionArgs};
 use gsd_route::{
-    check_safe_id, jstr, obj_get, orch_status_reply, parse_json, run_log_counts, to_python_json,
+    check_safe_id, jstr, obj_get, orch_status_reply, parse_json, parse_run_record, to_python_json,
     Fields, Json, ReadArgs, Task,
 };
 use gsd_route::{parse_orch_status_read, Reply, SeamError};
@@ -920,27 +920,171 @@ async fn verdict_entry(pool: &SqlitePool, task: &Task) -> Result<Json, SeamError
 /// Every non-blank line that does not parse as JSON is skipped at any position, as Python's `read_events`
 /// skips it (`json.loads` raises `ValueError`). A crash mid-append leaves a torn line that later appends do not
 /// repair, so it can sit mid-file. A line that parses but is not a JSON object still fails with `E-INTERNAL`.
+#[cfg(test)]
 fn count_events(swarm: &Path, correlation_id: Option<&str>) -> Result<i64, SeamError> {
+    Ok(harvest_events(swarm, correlation_id)?.0)
+}
+
+/// Run-log event types carrying presence liveness signal (`swarm.telemetry`).
+const EV_HEARTBEAT: &str = "swarm.run.heartbeat";
+const EV_ACTIVITY: &str = "swarm.run.activity";
+
+/// The host's system time in epoch seconds; a clock failure reads as no time.
+fn now_wall() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Epoch wall seconds of a runlog `%Y-%m-%dT%H:%M:%SZ` stamp, else None.
+///
+/// Strict port of `swarm.presence.parse_ts`: the stamp is stripped, the shape is
+/// fixed, and every field is calendar-validated (a bare range check would accept
+/// dates `datetime` refuses, such as February 30).
+fn parse_run_ts(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() != 20 {
+        return None;
+    }
+    for (index, sep) in [
+        (4, b'-'),
+        (7, b'-'),
+        (10, b'T'),
+        (13, b':'),
+        (16, b':'),
+        (19, b'Z'),
+    ] {
+        if bytes[index] != sep {
+            return None;
+        }
+    }
+    let num = |from: usize, to: usize| -> Option<i64> {
+        let part = text.get(from..to)?;
+        if part.len() != to - from || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<i64>().ok()
+    };
+    let year = num(0, 4)?;
+    let month = num(5, 7)?;
+    let day = num(8, 10)?;
+    let hour = num(11, 13)?;
+    let minute = num(14, 16)?;
+    let second = num(17, 19)?;
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let dim = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+    };
+    if day < 1 || day > dim || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days as f64 * 86400.0 + (hour * 3600 + minute * 60 + second) as f64)
+}
+
+/// Days before a civil date since 1970-01-01 (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let yoe = shifted - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+/// Per-lane heartbeat/activity walls: `(lane, [wall, ...])`, walls ascending.
+type Walls = Vec<(String, Vec<f64>)>;
+
+/// harvested from the same `events.jsonl` lines [`count_events`] counts.
+///
+/// The record set is the one Python's `read_events` hands to `presence_block`:
+/// unparseable lines are skipped, every lane a record names (its top-level
+/// `task_id`, its payload `run_id` and the `run_id` base before `.a`) gets the
+/// record's stamp, and a record without a parseable stamp contributes no wall.
+fn harvest_events(swarm: &Path, correlation_id: Option<&str>) -> Result<(i64, Walls), SeamError> {
     let path = swarm.join("events.jsonl");
     if !path.exists() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let text = fs::read_to_string(&path).map_err(io_error)?;
-    let wanted = correlation_id.filter(|c| !c.is_empty());
+    let wanted = correlation_id.filter(|correlation| !correlation.is_empty());
     let mut count = 0i64;
+    let mut walls: Vec<(String, Vec<f64>)> = Vec::new();
     for line in py_splitlines(&text)
         .into_iter()
         .filter(|line| !py_is_blank(line))
     {
-        match run_log_counts(line, wanted) {
-            Ok(true) => count += 1,
-            Ok(false) => {}
-            // `run_log_counts` refuses an unparseable line with `E-INPUT` and a parsed non-object with `E-INTERNAL`.
-            Err(error) if error.code() == ErrorCode::Input => {}
-            Err(error) => return Err(error),
+        let fields = match parse_run_record(line)? {
+            Some(fields) => fields,
+            None => continue,
+        };
+        let matched = match wanted {
+            Some(wanted) => {
+                matches!(obj_get(&fields, "correlation_id"), Some(Json::Str(found)) if found.as_str() == wanted)
+            }
+            None => true,
+        };
+        if !matched {
+            continue;
+        }
+        count += 1;
+        let signal = matches!(obj_get(&fields, "type"), Some(Json::Str(kind)) if kind.as_str() == EV_HEARTBEAT || kind.as_str() == EV_ACTIVITY);
+        if !signal {
+            continue;
+        }
+        let wall = match obj_get(&fields, "ts") {
+            Some(Json::Str(stamp)) => parse_run_ts(stamp),
+            _ => None,
+        };
+        let Some(wall) = wall else {
+            continue;
+        };
+        let mut lanes: Vec<String> = Vec::new();
+        let push_lane = |lanes: &mut Vec<String>, lane: &str| {
+            if !lane.is_empty() && !lanes.iter().any(|known| known == lane) {
+                lanes.push(lane.to_string());
+            }
+        };
+        if let Some(Json::Str(task_id)) = obj_get(&fields, "task_id") {
+            push_lane(&mut lanes, task_id);
+        }
+        if let Some(Json::Obj(payload)) = obj_get(&fields, "payload") {
+            if let Some(Json::Str(run_id)) = obj_get(payload, "run_id") {
+                if !run_id.is_empty() {
+                    push_lane(&mut lanes, run_id);
+                    let base = if run_id.contains(".a") {
+                        run_id.split(".a").next().unwrap_or("")
+                    } else {
+                        run_id.as_str()
+                    };
+                    push_lane(&mut lanes, base);
+                }
+            }
+        }
+        for lane in lanes {
+            match walls
+                .iter_mut()
+                .find(|(known, _)| known.as_str() == lane.as_str())
+            {
+                Some((_, lane_walls)) => lane_walls.push(wall),
+                None => walls.push((lane, vec![wall])),
+            }
         }
     }
-    Ok(count)
+    Ok((count, walls))
 }
 
 /// The latest correlation id from `latest_correlation`, trimmed; absent when the file is absent.
@@ -994,6 +1138,8 @@ struct OrchStatusRequest {
     tasks: Vec<Json>,
     verdicts: Vec<Json>,
     history: Json,
+    now_wall: f64,
+    event_walls: Vec<(String, Vec<f64>)>,
 }
 
 /// Builds the `orch_status` request object in the key order of the wire contract.
@@ -1015,6 +1161,22 @@ fn request_json(agent: &str, script: &str, swarm: &Path, request: OrchStatusRequ
         ("tasks".to_string(), Json::Arr(request.tasks)),
         ("verdicts".to_string(), Json::Arr(request.verdicts)),
         ("history".to_string(), request.history),
+        ("now_wall".to_string(), Json::Float(request.now_wall)),
+        (
+            "event_walls".to_string(),
+            Json::Obj(
+                request
+                    .event_walls
+                    .into_iter()
+                    .map(|(lane, walls)| {
+                        (
+                            lane,
+                            Json::Arr(walls.into_iter().map(Json::Float).collect()),
+                        )
+                    })
+                    .collect(),
+            ),
+        ),
     ])
 }
 
@@ -1060,6 +1222,8 @@ async fn history_snapshot(
             tasks: Vec::new(),
             verdicts,
             history,
+            now_wall: 0.0,
+            event_walls: Vec::new(),
         },
     );
     Ok(request)
@@ -1080,10 +1244,10 @@ async fn list_snapshot(
         verdicts.push(verdict_entry(pool, &task).await?);
     }
     // An empty table never reads the run log, so a malformed log cannot fail an empty answer.
-    let events = if rows.is_empty() {
-        0
+    let (events, event_walls) = if rows.is_empty() {
+        (0, Vec::new())
     } else {
-        count_events(swarm, correlation.as_deref())?
+        harvest_events(swarm, correlation.as_deref())?
     };
     let request = request_json(
         &call.agent,
@@ -1096,6 +1260,8 @@ async fn list_snapshot(
             tasks: rows.into_iter().map(Json::Obj).collect(),
             verdicts,
             history: Json::Null,
+            now_wall: now_wall(),
+            event_walls,
         },
     );
     Ok(request)
@@ -1114,6 +1280,8 @@ pub(crate) fn empty_snapshot() -> Json {
             tasks: Vec::new(),
             verdicts: Vec::new(),
             history: Json::Null,
+            now_wall: now_wall(),
+            event_walls: Vec::new(),
         },
     )
 }
@@ -1731,6 +1899,52 @@ mod tests {
         .map_err(|e| e.to_string())?;
         assert_eq!(count_events(dir.path(), Some("C1")).map_err(message)?, 2);
         assert_eq!(count_events(dir.path(), None).map_err(message)?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn run_ts_parses_runlog_stamps_and_rejects_the_rest() -> TestResult {
+        assert_eq!(parse_run_ts("2026-01-01T00:00:10Z"), Some(1767225610.0));
+        assert_eq!(parse_run_ts("  2026-01-01T00:00:10Z  "), Some(1767225610.0));
+        for bad in [
+            "",
+            "2026-01-01",
+            "2026-13-01T00:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:00:60Z",
+            "0000-01-01T00:00:00Z",
+            "2026-01-01 00:00:10Z",
+            "2026-1-1T00:00:10Z",
+        ] {
+            assert_eq!(parse_run_ts(bad), None, "{bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn harvest_events_collects_heartbeat_walls_per_lane() -> TestResult {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        fs::write(
+            dir.path().join("events.jsonl"),
+            "{\"type\":\"swarm.run.heartbeat\",\"correlation_id\":\"C1\",\"task_id\":\"T-1\",\"ts\":\"2026-01-01T00:00:10Z\"}\n\
+             {\"type\":\"swarm.run.activity\",\"correlation_id\":\"C1\",\"payload\":{\"run_id\":\"T-2.a3\"},\"ts\":\"2026-01-01T00:00:20Z\"}\n\
+             {\"type\":\"swarm.run.heartbeat\",\"correlation_id\":\"C1\",\"task_id\":\"T-1\",\"ts\":\"not-a-stamp\"}\n\
+             {\"type\":\"other\",\"correlation_id\":\"C1\",\"task_id\":\"T-1\",\"ts\":\"2026-01-01T00:00:30Z\"}\n\
+             {\"type\":\"swarm.run.heartbeat\",\"correlation_id\":\"C2\",\"task_id\":\"T-9\",\"ts\":\"2026-01-01T00:00:40Z\"}\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let (count, walls) = harvest_events(dir.path(), Some("C1")).map_err(message)?;
+        assert_eq!(count, 4);
+        assert_eq!(
+            walls,
+            vec![
+                ("T-1".to_string(), vec![1767225610.0]),
+                ("T-2.a3".to_string(), vec![1767225620.0]),
+                ("T-2".to_string(), vec![1767225620.0]),
+            ]
+        );
         Ok(())
     }
 

@@ -12,8 +12,8 @@ use gsd_codes::ErrorCode;
 
 use crate::{
     check_safe_id, count_state, empty_status, finish, history_fields, jstr, obj_get, parse_json,
-    push_latest, satisfied_ids, status_list, status_row, to_python_json, Fields, Json, LatestRow,
-    Reply, SeamError, StatusRow, Task,
+    presence_for, push_latest, satisfied_ids, status_list, status_row, to_python_json, Fields,
+    Json, LatestRow, Reply, SeamError, StatusRow, Task,
 };
 
 /// Verdict rows of the request, keyed by task id.
@@ -27,6 +27,8 @@ struct Header<'a> {
     db_path: &'a str,
     swarm_dir: &'a str,
     events: i64,
+    now_wall: f64,
+    event_walls: Vec<(String, Vec<f64>)>,
 }
 
 /// Builds the input error for a request field that is absent or has the wrong type.
@@ -68,6 +70,44 @@ fn list_of<'a>(fields: &'a [(String, Json)], key: &str) -> Result<&'a [Json], Se
         Some(Json::Arr(items)) => Ok(items.as_slice()),
         _ => Err(bad_field(key)),
     }
+}
+
+/// The `now_wall` request field: the host's system time in epoch seconds. Absent or
+/// null means no signals were harvested, so the lanes read as unknown whatever it is.
+fn now_wall_of(fields: &[(String, Json)]) -> Result<f64, SeamError> {
+    match obj_get(fields, "now_wall") {
+        None | Some(Json::Null) => Ok(0.0),
+        Some(Json::Int(number)) => Ok(*number as f64),
+        Some(Json::Float(number)) => Ok(*number),
+        _ => Err(bad_field("now_wall")),
+    }
+}
+
+/// The `event_walls` request field: heartbeat/activity walls per lane, harvested by
+/// the host from the run log. Absent or null is no signals; a present field must be
+/// an object of task id to wall lists, like the Python lane map.
+fn event_walls_of(fields: &[(String, Json)]) -> Result<Vec<(String, Vec<f64>)>, SeamError> {
+    let entries = match obj_get(fields, "event_walls") {
+        None | Some(Json::Null) => return Ok(Vec::new()),
+        Some(Json::Obj(entries)) => entries,
+        _ => return Err(bad_field("event_walls")),
+    };
+    let mut walls = Vec::with_capacity(entries.len());
+    for (lane, values) in entries {
+        let Json::Arr(values) = values else {
+            return Err(bad_field("event_walls"));
+        };
+        let mut lane_walls = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                Json::Int(number) => lane_walls.push(*number as f64),
+                Json::Float(number) => lane_walls.push(*number),
+                _ => return Err(bad_field("event_walls")),
+            }
+        }
+        walls.push((lane.clone(), lane_walls));
+    }
+    Ok(walls)
 }
 
 fn row_fields(row: &Json, name: &str) -> Result<Fields, SeamError> {
@@ -118,6 +158,9 @@ fn latest_for(verdicts: &Verdicts<'_>, task_id: &str) -> Result<Vec<LatestRow>, 
 ///   `ts >= since` and ordered by id. Each task the reply needs has one entry.
 /// - `history`: `{"task_id": string, "task": row or null, "transitions": [row, ...]}`, required in
 ///   history mode and ignored in list mode.
+/// - `now_wall`: the host's system time in epoch seconds, and `event_walls`: heartbeat/activity
+///   walls per lane harvested by the host from the run log. Both are optional (list mode only):
+///   absent or null is no signals, and every lane reads as unknown.
 ///
 /// A row is a JSON object keyed by the Task Store column names. Its `task_id` must pass
 /// [`check_safe_id`] in history mode; an absent task row is an `E-INPUT` `unknown task` error.
@@ -135,6 +178,8 @@ pub fn orch_status_reply(request: &Json) -> Result<Reply, SeamError> {
         db_path: str_of(fields, "db_path")?,
         swarm_dir: str_of(fields, "swarm_dir")?,
         events: int_of(fields, "events")?,
+        now_wall: now_wall_of(fields)?,
+        event_walls: event_walls_of(fields)?,
     };
     let verdicts = verdicts_of(list_of(fields, "verdicts")?)?;
     match mode {
@@ -172,6 +217,7 @@ fn list_reply(
         let latest = latest_for(verdicts, &task.task_id)?;
         rows.push(status_row(task, &latest, &satisfied)?);
     }
+    let presence = presence_for(&tasks, &header.event_walls, header.now_wall);
     let answer = status_list(
         header.correlation,
         &rows,
@@ -179,6 +225,7 @@ fn list_reply(
         header.events,
         header.db_path,
         header.swarm_dir,
+        &presence,
     );
     Ok(finish(answer, header.agent, header.script))
 }
@@ -362,7 +409,7 @@ mod tests {
         let bytes = to_python_json(&request("list", Vec::new(), Vec::new(), Json::Null));
         let out = orch_status_invoke(bytes.as_bytes()).map_err(message)?;
         let reply = decode_reply_wire(&out).map_err(message)?;
-        let expected = "{\n  \"status\": \"ok\",\n  \"correlation_id\": \"C1\",\n  \"tasks\": [],\n  \"capabilities\": {\n    \"status\": \"unknown\",\n    \"functions\": {\n      \"index\": \"unknown\",\n      \"ledger\": \"unknown\",\n      \"cache\": \"unknown\",\n      \"memory\": \"unknown\",\n      \"docs\": \"unknown\",\n      \"embeddings\": \"unknown\",\n      \"anchor\": \"unknown\"\n    },\n    \"recall_planning\": {\n      \"proceed\": true,\n      \"reason\": null\n    }\n  },\n  \"db\": \"/x/tasks.db\",\n  \"swarm_dir\": \"/x\",\n  \"summary\": \"no tasks (run orch_plan.py first)\",\n  \"agent\": \"A01\",\n  \"script\": \"orch_status\"\n}\n";
+        let expected = "{\n  \"status\": \"ok\",\n  \"correlation_id\": \"C1\",\n  \"tasks\": [],\n  \"capabilities\": {\n    \"status\": \"unknown\",\n    \"functions\": {\n      \"index\": \"unknown\",\n      \"ledger\": \"unknown\",\n      \"cache\": \"unknown\",\n      \"memory\": \"unknown\",\n      \"docs\": \"unknown\",\n      \"embeddings\": \"unknown\",\n      \"anchor\": \"unknown\"\n    },\n    \"recall_planning\": {\n      \"proceed\": true,\n      \"reason\": null\n    }\n  },\n  \"presence\": {\n    \"graphs\": {},\n    \"lanes\": [],\n    \"waiting_on_lane\": [],\n    \"summary\": \"presence: 0 graph(s), 0 alive / 0 dead / 0 unknown lane(s); 0 waiting-on-lane\"\n  },\n  \"db\": \"/x/tasks.db\",\n  \"swarm_dir\": \"/x\",\n  \"summary\": \"no tasks (run orch_plan.py first)\",\n  \"agent\": \"A01\",\n  \"script\": \"orch_status\"\n}\n";
         assert_eq!(reply.exit_code, 0);
         assert_eq!(reply.stdout, expected);
         Ok(())
@@ -397,6 +444,25 @@ mod tests {
         assert!(summary.contains(
             "counts: {'IN_REVIEW': 1, 'PLANNED': 1}   escalated: none   complete: False"
         ));
+        assert!(summary.contains(
+            "presence: 1 graph(s), 0 alive / 0 dead / 2 unknown lane(s); 0 waiting-on-lane"
+        ));
+        let presence = match get(&fields, "presence")? {
+            Json::Obj(presence) => presence,
+            _ => return Err("presence is not an object".to_string()),
+        };
+        let graphs = match get(&presence, "graphs")? {
+            Json::Obj(graphs) => graphs,
+            _ => return Err("graphs is not an object".to_string()),
+        };
+        let unbound = match get(&graphs, "unbound") {
+            Ok(Json::Obj(bucket)) => bucket,
+            _ => return Err("missing unbound graph".to_string()),
+        };
+        assert_eq!(
+            get(&unbound, "unknown")?,
+            Json::Arr(vec![jstr("T-A"), jstr("T-B")])
+        );
 
         let Json::Arr(rows) = get(&fields, "tasks")? else {
             return Err("tasks is not a list".to_string());
