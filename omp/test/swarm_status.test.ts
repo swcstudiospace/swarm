@@ -43,9 +43,9 @@ test("refuses empty, extra-token and malformed arguments", () => {
   }
 });
 
-test("registers swarm-status beside /swarm, which stays registered", () => {
+test("registers swarm-status beside /swarm and /realm, which stay registered", () => {
   const { pi } = session();
-  expect([...pi.commands.keys()].sort()).toEqual(["swarm", "swarm-status"]);
+  expect([...pi.commands.keys()].sort()).toEqual(["realm", "swarm", "swarm-status"]);
 });
 
 test("makes exactly one orch_status bridge call with the expected argv", async () => {

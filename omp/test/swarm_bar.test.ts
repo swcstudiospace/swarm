@@ -6,18 +6,26 @@ import {
   agentKey,
   type BarRun,
   type BarFrame,
+  type BarTimers,
   barState,
   createModel,
+  createSwarmBar,
   dropLive,
   formatElapsed,
   ingestLifecycle,
   ingestLive,
   ingestProgress,
+  ingestRealm,
   ingestTaskResult,
   ingestTaskSpawn,
   isDetached,
   nextExpiryMs,
+  parseRealmStatus,
   pruneExpired,
+  REALM_POLL_MIN_MS,
+  REALM_POLL_MS_DEFAULT,
+  REALM_PRIORITY,
+  realmSegments,
   redactSpans,
   redactText,
   renderSwarmBar,
@@ -31,7 +39,7 @@ import {
 } from "../src/swarm_bar.ts";
 import { displayWidth, stripAnsi, type BarTheme } from "../src/swarm_dock.ts";
 import type { TokenSavingsSnapshot } from "../src/token_savings.ts";
-import { REPO_ROOT } from "./helpers.ts";
+import { fakeCtx, REPO_ROOT } from "./helpers.ts";
 
 const T0 = 1_000_000;
 const SEC = 1000;
@@ -2701,5 +2709,185 @@ describe("activity text is built from bounded pieces", () => {
     const [row] = visibleRuns(model, T0 + 200);
     expect(row.activity.startsWith("bash xxxx")).toBe(true);
     expect(displayWidth(row.activity)).toBeLessThanOrEqual(120);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Realm connection-state segment: a cached slow poll (`realm status --workspace <root>`, JSON `snapshot.state`).
+// ---------------------------------------------------------------------------------------------------------------------
+
+describe("realm segment", () => {
+  test("parseRealmStatus reads snapshot.state and rejects anything else", () => {
+    expect(parseRealmStatus({ snapshot: { state: "active" } })).toBe("active");
+    expect(parseRealmStatus({ snapshot: { state: "Active" } })).toBe("active");
+    expect(parseRealmStatus({ snapshot: { state: "disconnected" } })).toBe("disconnected");
+    expect(parseRealmStatus({ snapshot: {} })).toBe(undefined);
+    expect(parseRealmStatus({})).toBe(undefined);
+    expect(parseRealmStatus(undefined)).toBe(undefined);
+    expect(parseRealmStatus("active")).toBe(undefined);
+    expect(parseRealmStatus({ snapshot: { state: 42 } })).toBe(undefined);
+    expect(parseRealmStatus({ snapshot: { state: "a b" } })).toBe(undefined);
+    expect(parseRealmStatus({ snapshot: { state: "active; rm -rf ~" } })).toBe(undefined);
+  });
+
+  test("nothing renders before the first slow poll lands", () => {
+    expect(realmSegments(createModel(), undefined, T0)).toEqual([]);
+  });
+
+  test("an active poll renders `realm active` on row 1, idle and busy", () => {
+    const model = createModel();
+    ingestRealm(model, "active", T0);
+    const [segment] = realmSegments(model, undefined, T0);
+    expect(segment.plain).toBe("realm active");
+    expect(segment.priority).toBe(REALM_PRIORITY);
+    expect(REALM_PRIORITY).toBeGreaterThan(6);
+    expect(visible(plain(model, 120, T0)[0])).toContain("realm active");
+    progress(model, { id: "a", agent: "a05-backend", status: "running" }, T0);
+    expect(visible(plain(model, 160, T0)[0])).toContain("realm active");
+  });
+
+  test("an explicit disconnected state renders without stale", () => {
+    const model = createModel();
+    ingestRealm(model, "disconnected", T0);
+    expect(realmSegments(model, undefined, T0)[0].plain).toBe("realm disconnected");
+  });
+
+  test("a failed first poll renders `realm disconnected` stale-marked", () => {
+    const model = createModel();
+    ingestRealm(model, undefined, T0);
+    expect(realmSegments(model, undefined, T0)[0].plain).toBe("realm disconnected stale");
+  });
+
+  test("a failed poll keeps the last-known state, stale-marked", () => {
+    const model = createModel();
+    ingestRealm(model, "active", T0);
+    ingestRealm(model, undefined, T0 + 1000);
+    expect(realmSegments(model, undefined, T0 + 1000)[0].plain).toBe("realm active stale");
+    expect(visible(plain(model, 120, T0 + 1000)[0])).toContain("realm active stale");
+  });
+
+  test("an aging cache renders stale past twice the interval", () => {
+    const model = createModel({ realmPollMs: REALM_POLL_MS_DEFAULT });
+    ingestRealm(model, "active", T0);
+    expect(realmSegments(model, undefined, T0 + 2 * REALM_POLL_MS_DEFAULT)[0].plain).toBe("realm active");
+    expect(realmSegments(model, undefined, T0 + 2 * REALM_POLL_MS_DEFAULT + 1)[0].plain).toBe("realm active stale");
+  });
+
+  test("the realm segment drops before core segments when the row narrows", () => {
+    const model = createModel();
+    ingestRealm(model, "active", T0);
+    progress(model, { id: "a", agent: "a05-backend", status: "running" }, T0);
+    expect(visible(plain(model, 160, T0)[0])).toContain("realm active");
+    let dropped = false;
+    for (let width = 160; width >= 20 && !dropped; width--) {
+      const line = visible(plain(model, width, T0)[0]);
+      dropped = line.includes("swarm") && !line.includes("realm");
+    }
+    expect(dropped).toBe(true);
+  });
+});
+
+describe("realm slow poll", () => {
+  /** Timers the test fires by interval length, so the 1 Hz ticker and the slow poll are driven apart. */
+  class StubTimers implements BarTimers {
+    private seq = 0;
+    readonly intervals = new Map<number, { fn: () => void; ms: number }>();
+    setTimeout(fn: () => void, _ms: number): unknown {
+      return ++this.seq;
+    }
+    clearTimeout(_handle: unknown): void {}
+    setInterval(fn: () => void, ms: number): unknown {
+      this.intervals.set(++this.seq, { fn, ms });
+      return this.seq;
+    }
+    clearInterval(handle: unknown): void {
+      this.intervals.delete(handle as number);
+    }
+    msList(): number[] {
+      return [...this.intervals.values()].map((entry) => entry.ms);
+    }
+    fire(ms: number): void {
+      for (const entry of [...this.intervals.values()]) if (entry.ms === ms) entry.fn();
+    }
+  }
+
+  const uiCtx = (seen: { factory?: unknown }) => ({
+    setWidget: (_key: string, content: unknown) => {
+      seen.factory = content;
+    },
+    notify() {},
+  });
+
+  function uiBar(polls: { count: number; state?: string }, timers: StubTimers, seen: { factory?: unknown }, opts: { realmPollMs?: number; env?: Record<string, string | undefined> } = {}) {
+    const bar = createSwarmBar(
+      {},
+      {
+        env: opts.env ?? {},
+        now: () => T0,
+        timers,
+        swarmDir: () => "/none",
+        realmWorkspace: () => "/ws",
+        realmPollMs: opts.realmPollMs,
+        realmRun: () => {
+          polls.count++;
+          return polls.state;
+        },
+      },
+    );
+    const ctx = { ...fakeCtx("/ws"), ui: uiCtx(seen) as never, mode: "tui" as const, hasUI: true as const, agent: { kind: "main", id: "Main", name: "main", depth: 0 } as never };
+    return { bar, ctx };
+  }
+
+  test("polls once at start and on the slow interval only, never per tick", () => {
+    const polls = { count: 0, state: "active" as string | undefined };
+    const timers = new StubTimers();
+    const seen: { factory?: unknown } = {};
+    const { bar, ctx } = uiBar(polls, timers, seen, { realmPollMs: 10_000 });
+    bar.event(ctx, "session_start");
+    expect(polls.count).toBe(1);
+    expect(timers.msList()).toContain(10_000);
+    // the 1 Hz ticker and a burst of session events: no new Realm probes
+    timers.fire(1000);
+    bar.event(ctx, "turn_start");
+    bar.event(ctx, "tool_execution_start");
+    bar.event(ctx, "tool_execution_end");
+    bar.event(ctx, "agent_end");
+    timers.fire(1000);
+    expect(polls.count).toBe(1);
+    // the slow interval probes again
+    timers.fire(10_000);
+    expect(polls.count).toBe(2);
+    bar.stop();
+    expect(timers.intervals.size).toBe(0);
+  });
+
+  test("the slow interval never runs below the 5s floor", () => {
+    const polls = { count: 0, state: "active" as string | undefined };
+    const timers = new StubTimers();
+    const seen: { factory?: unknown } = {};
+    const { bar, ctx } = uiBar(polls, timers, seen, { realmPollMs: 100 });
+    bar.event(ctx, "session_start");
+    expect(timers.msList()).toContain(REALM_POLL_MIN_MS);
+    // the idle live.json watcher keeps its own shorter cadence: only the Realm probe is floored
+    const before = polls.count;
+    for (const ms of timers.msList()) if (ms < REALM_POLL_MIN_MS) timers.fire(ms);
+    expect(polls.count).toBe(before);
+    timers.fire(REALM_POLL_MIN_MS);
+    expect(polls.count).toBe(before + 1);
+    bar.stop();
+  });
+
+  test("a failing probe keeps the bar and marks the segment stale", () => {
+    const polls = { count: 0, state: undefined as string | undefined };
+    const timers = new StubTimers();
+    const seen: { factory?: unknown } = {};
+    // an env HOME without a token-opt snapshot: restoreTokens must not crowd the 120-column row
+    const { bar, ctx } = uiBar(polls, timers, seen, { env: { HOME: "/nonexistent-swarm-bar-home" } });
+    bar.event(ctx, "session_start");
+    expect(polls.count).toBe(1);
+    const factory = seen.factory as (tui: unknown, theme: undefined) => { render(width: number): readonly string[] };
+    const lines = factory({ requestRender() {} }, undefined).render(120);
+    expect(visible(lines[0])).toContain("realm disconnected stale");
+    bar.stop();
   });
 });
