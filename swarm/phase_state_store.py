@@ -242,6 +242,7 @@ class PhaseStateStore:
         loop_contract.emit_transition(
             table="swarm.workflow", entity_kind="phase", entity_id=phase_id,
             frm=from_state, to=to_stage, correlation_id=correlation_id, guards=guards,
+            state_dir=self.path.parent,
         )
         return result
 

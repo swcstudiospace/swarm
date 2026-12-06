@@ -32,7 +32,7 @@ def main(argv: list[str]) -> int:
     current = path.read_text(encoding="utf-8") if path.exists() else ""
     if check:
         if current != rendered:
-            print(f"DRIFT: {path} is not what the code generates; run scripts/gen_loop_contract_registry.py", file=sys.stderr)
+            print(f"DRIFT: {path} is not what the code generates; run scripts/_gen_loop_contract_registry.py", file=sys.stderr)
             return 1
         print(f"OK: {path} matches the live tables (digest {doc['digest'][:12]}…)")
         return 0

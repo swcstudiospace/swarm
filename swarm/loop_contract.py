@@ -19,7 +19,7 @@ What this module owns:
   pairs and any drift between code and registry is a red test.
 - **The registry document.** Tables + the cross-FSM mapping (the data
   ``swarm.fsm_map`` used to hand-keep; it now loads from here) + the
-  guard catalogue. ``scripts/gen_loop_contract_registry.py``
+  guard catalogue. ``scripts/_gen_loop_contract_registry.py``
   regenerates it; ``--check`` fails on drift.
 - **The F1 transition-event envelope.** :func:`build_transition_event`
   / :func:`validate_event` / :func:`emit_transition`. Emission is
@@ -36,8 +36,8 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import threading
 import json
-import time
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, cast
@@ -260,7 +260,7 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                 ErrorCode.E_CONTRACT,
                 f"registry table {table_id} drifted from code: registry (version={on_disk.get('version')}, "
                 f"digest={on_disk.get('digest')}) != code (version={entry['version']}, digest={entry['digest']}); "
-                "regenerate with scripts/gen_loop_contract_registry.py",
+                "regenerate with scripts/_gen_loop_contract_registry.py",
                 table=table_id,
             )
     mapping = reg.get("mapping") or {}
@@ -284,7 +284,37 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
 # F1 transition-event envelope
 # ---------------------------------------------------------------------------
 
-_SEQ = itertools.count(1)
+_SEQ_LOCK = threading.Lock()
+_SEQ_BY_LEDGER: dict[str, "itertools.count[int]"] = {}
+
+
+def _next_seq(ledger_key: str) -> int:
+    """The next sequence number for one ledger. The sequence belongs to
+    the ledger the event lands in, not to the process: two processes
+    (or two in-process legs over copies of one store) writing the same
+    logical ledger position produce the same seq, and one process
+    serving two ledgers keeps two honest sequences."""
+    with _SEQ_LOCK:
+        counter = _SEQ_BY_LEDGER.get(ledger_key)
+        if counter is None:
+            counter = _SEQ_BY_LEDGER[ledger_key] = itertools.count(1)
+        return next(counter)
+
+
+def _ledger_key(root: str | Path | None = None, state_dir: str | Path | None = None) -> str:
+    """The identity of the ledger the current sink writes to: the
+    runlog events path for the default sink, the sink object for a
+    replacement sink (tests, embeddings)."""
+    if _sink is None or _sink is _default_sink:
+        try:
+            from .paths import swarm_dir
+
+            if state_dir is not None:
+                return f"runlog:{Path(state_dir) / 'events.jsonl'}"
+            return f"runlog:{swarm_dir(root) / 'events.jsonl'}"
+        except Exception:  # noqa: BLE001 - seq keying never breaks emission
+            return "runlog:default"
+    return f"sink:{id(_sink)}"
 _RING: deque[dict[str, Any]] = deque(maxlen=512)
 _sink: Callable[[dict[str, Any]], Any] | None = None
 _dropped = 0
@@ -305,13 +335,15 @@ def dropped_events() -> int:
     return _dropped
 
 
-def _default_sink(event: dict[str, Any]) -> None:
+def _default_sink(event: dict[str, Any], *, root: str | Path | None = None,
+                  state_dir: str | Path | None = None) -> None:
     try:
         from .runlog import emit as runlog_emit
     except ImportError:
         return
     runlog_emit("loop.transition", event, source="swarm.loop_contract",
-                correlation_id=event.get("correlation_id") if isinstance(event.get("correlation_id"), str) else None)
+                correlation_id=event.get("correlation_id") if isinstance(event.get("correlation_id"), str) else None,
+                root=root, state_dir=state_dir)
 
 
 def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
@@ -319,7 +351,7 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
                            graph_id: str | None = None, correlation_id: str | None = None,
                            guards: tuple[str, ...] | list[str] = (),
                            registry: dict[str, Any] | None = None,
-                           ts: float | None = None) -> dict[str, Any]:
+                           ledger_key: str | None = None) -> dict[str, Any]:
     """Build one F1 transition event. ``frm=None`` is an entry event
     (creation, not a transition — the fsm.py convention). The event
     pins the table's ``(version, digest)`` from the registry so a
@@ -340,8 +372,7 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
         "to": to,
         "event": event,
         "guards": list(guards),
-        "seq": next(_SEQ),
-        "ts": time.time() if ts is None else ts,
+        "seq": _next_seq(ledger_key or _ledger_key()),
     }
 
 
@@ -395,22 +426,33 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
 def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                     frm: str | None, to: str, event: str | None = None,
                     graph_id: str | None = None, correlation_id: str | None = None,
-                    guards: tuple[str, ...] | list[str] = ()) -> dict[str, Any] | None:
+                    guards: tuple[str, ...] | list[str] = (),
+                    root: str | Path | None = None, state_dir: str | Path | None = None) -> dict[str, Any] | None:
     """Build, validate and emit one F1 transition event. Fail-open: any
     failure (bad registry, broken sink) is counted and ``None`` is
-    returned — emission never breaks the transition it describes."""
+    returned — emission never breaks the transition it describes.
+
+    `root` / `state_dir` steer the default runlog sink to the ledger
+    of the store that made the transition (a store knows its own
+    state directory; cwd-relative resolution would land the record in
+    whatever directory the caller happens to run from). A replacement
+    sink owns its destination and ignores them."""
     global _dropped
     try:
         ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
                                     frm=frm, to=to, event=event, graph_id=graph_id,
-                                    correlation_id=correlation_id, guards=guards)
+                                    correlation_id=correlation_id, guards=guards,
+                                    ledger_key=_ledger_key(root, state_dir))
         validate_event(ev)
     except Exception:  # noqa: BLE001 - fail-open by contract
         _dropped += 1
         return None
     _RING.append(ev)
     try:
-        (_sink or _default_sink)(ev)
+        if _sink is None:
+            _default_sink(ev, root=root, state_dir=state_dir)
+        else:
+            _sink(ev)
     except Exception:  # noqa: BLE001 - fail-open by contract
         _dropped += 1
     return ev

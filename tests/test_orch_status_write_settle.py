@@ -67,6 +67,11 @@ request = json.load(sys.stdin)
 row = None
 if cfg["commit"] is not None:
     tid, state, reason = cfg["commit"]
+    # The binary this fake models commits in Rust: it never runs Python's loop-contract
+    # emission (the selector's replay emits that record from the manifest). The borrowed
+    # TaskStore would emit it inside the commit, so the fake swallows it at the sink.
+    from swarm import loop_contract
+    loop_contract.set_sink(lambda event: None)
     store = TaskStore(root=os.getcwd())
     store.transition(tid, state, actor="A01", reason=reason)
     row = store.get(tid)
@@ -179,7 +184,8 @@ def commit_binary(tmp_path: Path) -> Callable[..., Fake]:
 def _manifest(before: str, to: str) -> dict[str, Any]:
     return {"effects": [{"type": "task.transition", "payload": {"task_id": TID, "state": to, "reason": "why"}, "task_id": None}],
             "post": [{"kind": "live_refresh"}, {"kind": "lease_settle", "task_id": TID},
-                     {"kind": "inline_transition", "task_id": TID, "from": before, "reason": "why"}]}
+                     {"kind": "inline_transition", "task_id": TID, "from": before, "reason": "why"}],
+            "loop_transitions": [{"task_id": TID, "from": before, "to": to, "correlation_id": "C-1"}]}
 
 
 def _reply(to: str) -> dict[str, Any]:

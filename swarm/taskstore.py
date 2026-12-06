@@ -293,6 +293,18 @@ def connect_readonly(path: str | Path, *, timeout: float = 30) -> sqlite3.Connec
     raise SwarmError(ErrorCode.E_DEP, f"connect_readonly: no read-only mode succeeded for {path}")
 
 
+def transition_guards(to_state: TaskState) -> list[str]:
+    """The F1 guards a taskstore transition is recorded under (SW-1):
+    every transition is fail-closed; an APPROVED transition additionally
+    cites the gate-acceptance and signing-key guards its legality was
+    checked against. One source for the store and for the orch_status
+    replay of a Rust-served transition."""
+    guards = ["fsm.fail-closed"]
+    if to_state is TaskState.APPROVED:
+        guards += ["taskstore.gate-issuer-acceptance", "taskstore.signing-key-required"]
+    return guards
+
+
 class TaskStore:
     def __init__(self, path: str | Path | None = None, *, root: str | Path | None = None, read_only: bool = False):
         self._tx_lock = threading.RLock()  # serializes outermost BEGIN..COMMIT and _tx_depth mutation across threads
@@ -1270,13 +1282,10 @@ class TaskStore:
         self._log(task_id, from_state, to_state, actor, reason)
         from . import loop_contract  # lazy: keeps taskstore import cost unchanged
 
-        guards = ["fsm.fail-closed"]
-        if to_state is S.APPROVED:
-            guards += ["taskstore.gate-issuer-acceptance", "taskstore.signing-key-required"]
         loop_contract.emit_transition(
             table="swarm.taskstore", entity_kind="task", entity_id=task_id,
-            frm=from_state.value, to=to_state.value, guards=guards,
-            correlation_id=correlation_id,
+            frm=from_state.value, to=to_state.value, guards=transition_guards(to_state),
+            correlation_id=correlation_id, state_dir=self.path.parent,
         )
 
     def _log(self, task_id: str, from_state: TaskState | None, to_state: TaskState, actor: str, reason: str) -> None:

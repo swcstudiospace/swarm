@@ -644,6 +644,7 @@ class Manifest(NamedTuple):
     effects: tuple[tuple[str, dict[str, Any], str | None], ...]
     inline_from: str
     inline_reason: str
+    loop_transitions: tuple[tuple[str, str, str | None], ...] = ()
 
 
 def _read_manifest(path: str, target: str) -> Manifest | None:
@@ -656,6 +657,19 @@ def _read_manifest(path: str, target: str) -> Manifest | None:
         return None
     if not isinstance(body, dict) or not isinstance(body.get("effects"), list) or not isinstance(body.get("post"), list):
         return None
+    if not isinstance(body.get("loop_transitions"), list):
+        return None
+    loop_transitions = []
+    for item in body["loop_transitions"]:
+        if not (
+            isinstance(item, dict)
+            and item.get("task_id") == target
+            and isinstance(item.get("from"), str)
+            and isinstance(item.get("to"), str)
+            and isinstance(item.get("correlation_id"), (str, type(None)))
+        ):
+            return None
+        loop_transitions.append((item["from"], item["to"], item["correlation_id"]))
     effects = []
     for item in body["effects"]:
         if not (
@@ -678,7 +692,7 @@ def _read_manifest(path: str, target: str) -> Manifest | None:
     inline = post["inline_transition"]
     if not isinstance(inline.get("from"), str) or not isinstance(inline.get("reason"), str):
         return None
-    return Manifest(tuple(effects), inline["from"], inline["reason"])
+    return Manifest(tuple(effects), inline["from"], inline["reason"], tuple(loop_transitions))
 
 
 def _state_before(call: WriteCall) -> str | None:
@@ -714,6 +728,18 @@ def _replay(call: WriteCall, manifest: Manifest, before: str | None) -> dict[str
             telemetry.refresh_live(db_path=store.path)
         except Exception:  # noqa: BLE001 - the observer never fails a committed transition
             logging.getLogger("swarm.telemetry").warning("live.json refresh failed", exc_info=True)
+        if manifest.loop_transitions:
+            # The F1 loop-contract records Python's _apply emits inside the store call, before
+            # finish_transition's own events; the refresh above writes no run-log record, so
+            # replaying them here keeps the run log in Python's order.
+            from swarm import loop_contract
+            from swarm.taskstore import TaskState, transition_guards
+
+            for from_state, to_state, correlation_id in manifest.loop_transitions:
+                loop_contract.emit_transition(
+                    table="swarm.taskstore", entity_kind="task", entity_id=call.target,
+                    frm=from_state, to=to_state, correlation_id=correlation_id,
+                    guards=transition_guards(TaskState(to_state)), state_dir=store.path.parent)
         return finish_transition(
             store,
             ctx,

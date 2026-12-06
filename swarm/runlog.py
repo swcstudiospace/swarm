@@ -161,12 +161,19 @@ def digest_events(path: str | Path) -> dict[str, Any]:
 
 
 def emit(event_type: str, payload: Mapping[str, object], *, source: str, correlation_id: str | None = None,
-         task_id: str | None = None, node_id: str | None = None, root: str | Path | None = None, tee: bool = True) -> dict[str, Any]:
+         task_id: str | None = None, node_id: str | None = None, root: str | Path | None = None, tee: bool = True,
+         state_dir: str | Path | None = None) -> dict[str, Any]:
     """Append one record to the run log; `tee=False` (dry runs) keeps it local and never sends it to substrate. Lease ids
     are dropped from the payload (`redact_leases`), then secrets are replaced (`redact.redact`) in everything but the identifier
     fields `_ID_KEYS`; the caller's own payload object is left as it is. A validated `node_id` is stamped onto the
-    record payload (never a new top-level record key, so the record shape stays stable); an invalid one is dropped."""
-    log_file = _log_file(root, create=True)
+    record payload (never a new top-level record key, so the record shape stays stable); an invalid one is dropped.
+    `state_dir` names the state directory itself, for a caller that knows its own (a store via its db path):
+    the record lands in that directory's events.jsonl directly, without the cwd/git resolution `root` goes through."""
+    if state_dir is not None:
+        log_file = Path(state_dir) / "events.jsonl"
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        log_file = _log_file(root, create=True)
     valid_node_id: str | None = None
     if node_id is not None:
         from .correlation import validate_id  # lazy: correlation is dependency-free, this keeps the cycle impossible
@@ -196,8 +203,9 @@ def emit(event_type: str, payload: Mapping[str, object], *, source: str, correla
 
 
 def read_events(*, correlation_id: str | None = None, task_id: str | None = None,
-                event_type: str | None = None, root: str | Path | None = None) -> list[dict[str, Any]]:
-    log_file = _log_file(root, create=False)
+                event_type: str | None = None, root: str | Path | None = None,
+                state_dir: str | Path | None = None) -> list[dict[str, Any]]:
+    log_file = Path(state_dir) / "events.jsonl" if state_dir is not None else _log_file(root, create=False)
     if not log_file.exists():
         return []
     out: list[dict[str, Any]] = []
