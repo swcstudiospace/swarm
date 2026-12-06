@@ -5,9 +5,12 @@ gates dispatch — when the substrate is off, down or answers badly it returns a
 empty pack with ``source: "absent"`` and the caller renders no recall section.
 
 A pack item is ``{"kind": "outcome" | "lesson" | "rework-cause", "text": str}``;
-the runner records ``notes["recall"] = {"present": bool, "items": n}`` per task
-so the with/without-pack delta stays measurable, and the milestone SUMMARY uses
-:func:`compare` over task outcomes grouped by ``notes.recall.present``.
+when the memory_search entry metadata marks lane origin the item also carries
+``"origin": "lane-writeback"`` and the entry ``"id"`` (absent otherwise — never
+invented); the runner records ``notes["recall"] = {"present": bool, "items": n}``
+per task so the with/without-pack delta stays measurable, and the milestone
+SUMMARY uses :func:`compare` over task outcomes grouped by
+``notes.recall.present`` (plus ``origin_reconsumed`` counts when nonzero).
 """
 
 from __future__ import annotations
@@ -199,6 +202,38 @@ def _classify(entry: Mapping[str, Any], text: str) -> str:
     return "outcome"
 
 
+LANE_WRITEBACK_ORIGIN = "lane-writeback"
+
+
+def _swarm_surface_writer(value: object) -> bool:
+    """True when a ``writer`` value names a swarm lane surface (``swarm-aNN-<lane>``)."""
+    if not isinstance(value, str):
+        return False
+    head, dash, rest = value.strip().partition("-")
+    if head != "swarm" or not dash:
+        return False
+    seat, dash2, _lane = rest.partition("-")
+    return bool(dash2) and len(seat) == 3 and seat.startswith("a") and seat[1:].isdigit()
+
+
+def _entry_origin(entry: Mapping[str, Any]) -> str | None:
+    """Lane-writeback marker on a memory_search entry, or None when absent.
+
+    Discovery (FakeSubstrate + entry helpers in tests/test_swarm_memory.py):
+    search entries carry ``id``/``kind``/``subject``/``version``/``scope``/``text``
+    (plus ``superseded_by``); ``writer`` is reported on memory_write results.
+    No lane-origin field exists on the wire today, so only real fields are read
+    and a missing marker means absent — never invented. An entry marks lane
+    origin with an explicit ``origin`` marker equal to ``"lane-writeback"``, or
+    with a ``writer`` naming a swarm lane surface.
+    """
+    if entry.get("origin") == LANE_WRITEBACK_ORIGIN:
+        return LANE_WRITEBACK_ORIGIN
+    if _swarm_surface_writer(entry.get("writer")):
+        return LANE_WRITEBACK_ORIGIN
+    return None
+
+
 def fetch_pack(node_id: str, archetype: str = "", env: Mapping[str, str] | None = None, *, limit: int = PACK_LIMIT) -> dict[str, Any]:
     """Fetch the advisory recall pack for a node.
 
@@ -233,7 +268,13 @@ def fetch_pack(node_id: str, archetype: str = "", env: Mapping[str, str] | None 
             text = _entry_text(entry)
             if not text:
                 continue
-            pack.append({"kind": _classify(entry, text), "text": text[:_TEXT_MAX]})
+            item: dict[str, Any] = {"kind": _classify(entry, text), "text": text[:_TEXT_MAX]}
+            if _entry_origin(entry) is not None:
+                item["origin"] = LANE_WRITEBACK_ORIGIN
+                entry_id = entry.get("id")
+                if isinstance(entry_id, str) and entry_id.strip():
+                    item["id"] = entry_id.strip()
+            pack.append(item)
             if len(pack) >= MAX_PACK_ITEMS:
                 break
         _remember(node, pack)
@@ -241,6 +282,18 @@ def fetch_pack(node_id: str, archetype: str = "", env: Mapping[str, str] | None 
         return {"pack": pack, "source": "memory", "node_id": node_id}
     except Exception:  # noqa: BLE001 - fail-open: recall is advisory only, never gates dispatch
         return _unavailable(node_id, node, _map_states(), "unreachable")
+
+
+def _render_item(item: Mapping[str, Any]) -> str:
+    """One pack bullet; origin-marked items cite their origin (and entry id)."""
+    line = f"- [{item.get('kind', 'outcome')}] {item.get('text', '')}"
+    if item.get("origin"):
+        cite = str(item["origin"])
+        item_id = item.get("id")
+        if isinstance(item_id, str) and item_id.strip():
+            cite += f", {item_id.strip()}"
+        line += f" ({cite})"
+    return line
 
 
 def render_section(pack_dict: Mapping[str, Any] | None) -> str:
@@ -255,7 +308,7 @@ def render_section(pack_dict: Mapping[str, Any] | None) -> str:
     lines = [
         "## Recall — prior outcomes for similar nodes - the gate decides (advisory only)",
         "Prior outcomes for similar nodes - the gate decides. Recall is advisory context only; it never gates dispatch.",
-        *(f"- [{item.get('kind', 'outcome')}] {item.get('text', '')}" for item in pack),
+        *(_render_item(item) for item in pack),
     ]
     if (pack_dict or {}).get("stale") is True or (pack_dict or {}).get("source") == "stale":
         lines.append("(stale: served from cache while memory/docs were unavailable; advisory only, never coordination truth)")
@@ -297,14 +350,46 @@ def _stats(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _origin_reconsumed_of(run: Mapping[str, Any]) -> int:
+    """Re-consumed lane-writeback items recorded for a run, else 0.
+
+    The runner records ``notes["recall"] = {"present": bool, "items": n}``;
+    runs that consumed origin-marked pack items additionally record
+    ``"origin_items"`` (a count) or ``"origins"`` (the re-consumed item ids).
+    Anything else means none re-consumed — never inferred, never raised.
+    """
+    for container_key in ("notes_json", "notes"):
+        container = run.get(container_key)
+        if isinstance(container, Mapping):
+            recall = container.get("recall")
+            if isinstance(recall, Mapping):
+                direct = recall.get("origin_items")
+                if isinstance(direct, bool):
+                    pass  # malformed: fall through, never inferred
+                elif isinstance(direct, (int, float)):
+                    return max(0, int(direct))
+                listed = recall.get("origins")
+                if isinstance(listed, list):
+                    return len(listed)
+    return 0
+
+
 def compare(runs: list[Mapping[str, Any]]) -> dict[str, Any]:
     """With/without-pack delta over task outcomes (pure function over rows).
 
     Groups rows by ``notes.recall.present``: a row is reworked when its
     ``rework_loops`` (or ``rework_count``) is positive; ``first_pass_rate`` is
     the share of rows with no rework. Returns
-    ``{"with_pack": {rework_rate, first_pass_rate, n}, "without_pack": {...}}``.
+    ``{"with_pack": {rework_rate, first_pass_rate, n}, "without_pack": {...}}``,
+    plus ``"origin_reconsumed": {"with_pack": int, "without_pack": int}`` only
+    when at least one run re-consumed lane-writeback items (absent otherwise,
+    so packs without origin stay byte-identical).
     """
     with_pack = [r for r in runs if _present_of(r)]
     without_pack = [r for r in runs if not _present_of(r)]
-    return {"with_pack": _stats(with_pack), "without_pack": _stats(without_pack)}
+    out: dict[str, Any] = {"with_pack": _stats(with_pack), "without_pack": _stats(without_pack)}
+    with_origin = sum(_origin_reconsumed_of(r) for r in with_pack)
+    without_origin = sum(_origin_reconsumed_of(r) for r in without_pack)
+    if with_origin or without_origin:
+        out["origin_reconsumed"] = {"with_pack": with_origin, "without_pack": without_origin}
+    return out

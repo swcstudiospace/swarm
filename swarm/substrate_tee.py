@@ -97,6 +97,7 @@ TYPE_KINDS: dict[str, str] = {
     "worktree.reaper.report": "note",  # Phase 4 dry-run reaper report (scripts/swarm_reaper.py, tee=False local only)
     "build.report": "note",  # Phase 5 build-artifact policy report (scripts/swarm_build.py, tee=False local only)
     "build.eviction": "note",  # Phase 5 build-output eviction of one idle worktree target dir (scripts/swarm_build.py, tee=False local only)
+    "hindsight.offered": "note",  # X2 lane lesson offered at unit close (scripts/swarm_run.py, fail-open)
     # a task changing hands -> claim
     "task.claimed": "claim",  # an agent took a task (ingest of a task.result that skipped the claim)
     # gate verdict / findings housekeeping and rejected or escalated work -> warning
