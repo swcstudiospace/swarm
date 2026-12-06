@@ -69,7 +69,7 @@ def _parse_iso(text: Any) -> datetime | None:
     return parsed
 
 
-def clamp_ttl(ttl_s: Any) -> int:
+def clamp_ttl(ttl_s: int) -> int:
     """Validate + clamp a lease TTL to the lease contract's bounds."""
     if isinstance(ttl_s, bool) or not isinstance(ttl_s, int):
         raise SwarmError(ErrorCode.E_INPUT, f"foreign dispatch ttl must be an int, got {ttl_s!r}")
