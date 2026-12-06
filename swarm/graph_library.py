@@ -18,7 +18,7 @@ import json
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Mapping
 
 # The Substrate surface X3 needs but that does not exist (verified gap, PLAN
 # Discuss). Named here so empty-archive / no-candidate results can cite the
@@ -60,7 +60,7 @@ def _band_range(size_band: str | tuple[int, int] | int) -> tuple[int, int]:
         raise ValueError(f"unknown size band: {size_band!r}") from None
 
 
-def archetype_of(task: Mapping) -> str:
+def archetype_of(task: Mapping[str, Any]) -> str:
     """Structural archetype of one plan task: capability head, else agent id."""
     capability = task.get("capability")
     if isinstance(capability, str) and capability.strip():
@@ -83,7 +83,7 @@ class GraphShape:
     outcome: Mapping[str, object] = field(default_factory=lambda: {"status": "unknown"})
 
     @property
-    def archetype_mix(self) -> Counter:
+    def archetype_mix(self) -> Counter[str]:
         return Counter(dict(self.archetypes))
 
     @property
@@ -91,7 +91,7 @@ class GraphShape:
         return band_of(self.size)
 
 
-def shape_of(record: Mapping, source: str) -> GraphShape:
+def shape_of(record: Mapping[str, Any], source: str) -> GraphShape:
     """Project one plan record dict to its shape. Never reads text fields."""
     tasks = record.get("tasks")
     if not isinstance(tasks, list):
@@ -154,7 +154,7 @@ def read_archive(root: str | Path) -> list[GraphShape]:
     return shapes
 
 
-def _normalize_mix(archetype_mix: Mapping[str, int] | Counter | list[str] | tuple) -> Counter:
+def _normalize_mix(archetype_mix: Mapping[str, int] | Counter[str] | list[str] | tuple[str, ...]) -> Counter[str]:
     if isinstance(archetype_mix, Counter):
         return Counter({k: int(v) for k, v in archetype_mix.items()})
     if isinstance(archetype_mix, Mapping):
@@ -182,8 +182,10 @@ def _outcome_bonus(shape: GraphShape) -> float:
     if not isinstance(outcome, Mapping) or outcome.get("status") == "unknown":
         return 0.0
     try:
-        passed = float(outcome.get("passed", 0) or 0)
-        failed = float(outcome.get("failed", 0) or 0)
+        passed_raw: object = outcome.get("passed", 0) or 0
+        failed_raw: object = outcome.get("failed", 0) or 0
+        passed = float(passed_raw) if isinstance(passed_raw, (int, float)) else 0.0
+        failed = float(failed_raw) if isinstance(failed_raw, (int, float)) else 0.0
     except (TypeError, ValueError):
         return 0.0
     total = passed + failed
@@ -192,7 +194,7 @@ def _outcome_bonus(shape: GraphShape) -> float:
     return -(passed / total)  # better record -> lower (better) score
 
 
-def _score(mix: Counter, lo: int, hi: int, shape: GraphShape) -> float:
+def _score(mix: Counter[str], lo: int, hi: int, shape: GraphShape) -> float:
     target = (lo + hi) / 2
     arche_keys = set(mix) | set(shape.archetype_mix)
     arche_distance = sum(abs(mix.get(k, 0) - shape.archetype_mix.get(k, 0)) for k in arche_keys)
@@ -207,7 +209,7 @@ def _score(mix: Counter, lo: int, hi: int, shape: GraphShape) -> float:
 
 
 def find_template(
-    archetype_mix: Mapping[str, int] | Counter | list[str] | tuple,
+    archetype_mix: Mapping[str, int] | Counter[str] | list[str] | tuple[str, ...],
     size_band: str | tuple[int, int] | int,
     shapes: list[GraphShape] | tuple[GraphShape, ...] = (),
 ) -> TemplateResult:

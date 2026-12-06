@@ -133,7 +133,9 @@ use std::fmt;
 use gsd_codes::ErrorCode;
 
 use crate::pydumps::{parse_python_json, to_python_dumps, to_python_dumps_sorted};
-use crate::{check_safe_id, jstr, obj_get, parse_json, py_float, to_python_json, Fields, Json, SeamError};
+use crate::{
+    check_safe_id, jstr, obj_get, parse_json, py_float, to_python_json, Fields, Json, SeamError,
+};
 
 /// How far apart `created_at` of two tasks of one plan is: the `i`-th new task gets `now + i * CREATED_AT_STEP`.
 pub const CREATED_AT_STEP: f64 = 1e-6;
@@ -2933,17 +2935,28 @@ fn archive_shape(text: &str, file_correlation: &str) -> Option<GraphShape> {
     ordered.sort();
     let wave_sizes: Vec<i64> = ordered.iter().map(|depth| depths[depth]).collect();
     let numeric = match obj_get(record, "outcome") {
-        Some(Json::Obj(outcome)) if outcome.iter().all(|(_, value)| json_number(value).is_some()) => Some(outcome),
+        Some(Json::Obj(outcome))
+            if outcome
+                .iter()
+                .all(|(_, value)| json_number(value).is_some()) =>
+        {
+            Some(outcome)
+        }
         _ => None,
     };
     let outcome_bonus = match numeric {
         None => 0.0,
         Some(outcome) => {
-            if matches!(obj_get(outcome, "status"), Some(Json::Str(status)) if status == "unknown") {
+            if matches!(obj_get(outcome, "status"), Some(Json::Str(status)) if status == "unknown")
+            {
                 0.0
             } else {
-                let passed = obj_get(outcome, "passed").and_then(json_number).unwrap_or(0.0);
-                let failed = obj_get(outcome, "failed").and_then(json_number).unwrap_or(0.0);
+                let passed = obj_get(outcome, "passed")
+                    .and_then(json_number)
+                    .unwrap_or(0.0);
+                let failed = obj_get(outcome, "failed")
+                    .and_then(json_number)
+                    .unwrap_or(0.0);
                 let total = passed + failed;
                 if total <= 0.0 {
                     0.0
@@ -2969,10 +2982,15 @@ fn shape_score(mix: &HashMap<String, i64>, lo: i64, hi: i64, shape: &GraphShape)
     for (key, _) in &shape.archetypes {
         keys.insert(key.as_str());
     }
-    let shape_mix: HashMap<&str, i64> = shape.archetypes.iter().map(|(key, count)| (key.as_str(), *count)).collect();
+    let shape_mix: HashMap<&str, i64> = shape
+        .archetypes
+        .iter()
+        .map(|(key, count)| (key.as_str(), *count))
+        .collect();
     let mut arche_distance: i64 = 0;
     for key in keys {
-        arche_distance += (mix.get(key).copied().unwrap_or(0) - shape_mix.get(key).copied().unwrap_or(0)).abs();
+        arche_distance +=
+            (mix.get(key).copied().unwrap_or(0) - shape_mix.get(key).copied().unwrap_or(0)).abs();
     }
     let size = shape.size as i64;
     let size_distance = if (lo..=hi).contains(&size) {
@@ -3013,7 +3031,10 @@ fn template_citation(facts: &PlanFacts, corr: &str, plan_tasks: &[Json]) -> Opti
     let mut best: Option<(usize, f64)> = None;
     for (index, shape) in held.iter().enumerate() {
         let score = shape_score(&mix, lo, hi, shape);
-        if best.as_ref().is_none_or(|(_, best_score)| score < *best_score) {
+        if best
+            .as_ref()
+            .is_none_or(|(_, best_score)| score < *best_score)
+        {
             best = Some((index, score));
         }
     }
@@ -3045,7 +3066,12 @@ fn template_citation(facts: &PlanFacts, corr: &str, plan_tasks: &[Json]) -> Opti
         ),
         (
             "wave_sizes".to_string(),
-            Json::Arr(ordered.iter().map(|depth| Json::Int(depths[depth])).collect()),
+            Json::Arr(
+                ordered
+                    .iter()
+                    .map(|depth| Json::Int(depths[depth]))
+                    .collect(),
+            ),
         ),
     ]);
     let source_shape = Json::Obj(vec![
@@ -3063,12 +3089,21 @@ fn template_citation(facts: &PlanFacts, corr: &str, plan_tasks: &[Json]) -> Opti
         ),
         (
             "wave_sizes".to_string(),
-            Json::Arr(shape.wave_sizes.iter().map(|size| Json::Int(*size)).collect()),
+            Json::Arr(
+                shape
+                    .wave_sizes
+                    .iter()
+                    .map(|size| Json::Int(*size))
+                    .collect(),
+            ),
         ),
         ("depth".to_string(), Json::Int(shape.depth as i64)),
     ]);
     let resolves_to = format!("plans/{}.json", shape.source);
-    let resolves = facts.plan_files.iter().any(|file| file.correlation_id == shape.source && file.text.is_some());
+    let resolves = facts
+        .plan_files
+        .iter()
+        .any(|file| file.correlation_id == shape.source && file.text.is_some());
     Some(Json::Obj(vec![
         ("status".to_string(), jstr("cited")),
         ("source_graph".to_string(), jstr(&shape.source)),
@@ -3083,8 +3118,13 @@ fn template_citation(facts: &PlanFacts, corr: &str, plan_tasks: &[Json]) -> Opti
 /// The `template_line` of the creation summary: empty when the plan is uncited.
 fn template_summary_line(citation: &Option<Json>) -> String {
     match citation {
-        Some(Json::Obj(fields)) => match (obj_get(fields, "source_graph"), obj_get(fields, "resolves_to")) {
-            (Some(Json::Str(source)), Some(Json::Str(target))) => format!("\ntemplate: cites {source} ({target})"),
+        Some(Json::Obj(fields)) => match (
+            obj_get(fields, "source_graph"),
+            obj_get(fields, "resolves_to"),
+        ) {
+            (Some(Json::Str(source)), Some(Json::Str(target))) => {
+                format!("\ntemplate: cites {source} ({target})")
+            }
             _ => String::new(),
         },
         _ => String::new(),

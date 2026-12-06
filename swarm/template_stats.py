@@ -100,7 +100,13 @@ def task_first_pass(outcome: Mapping[str, Any]) -> bool | None:
 def plan_task_ids(plan: Mapping[str, Any]) -> list[str]:
     """Task ids listed on a plan record, in record order."""
     tasks = plan.get("tasks") or []
-    return [t.get("task_id") for t in tasks if isinstance(t, Mapping) and isinstance(t.get("task_id"), str) and t.get("task_id")]
+    ids: list[str] = []
+    for t in tasks:
+        if isinstance(t, Mapping):
+            tid = t.get("task_id")
+            if isinstance(tid, str) and tid:
+                ids.append(tid)
+    return ids
 
 
 def plan_status(plan: Mapping[str, Any], outcomes_by_task: Mapping[str, Mapping[str, Any]]) -> str:
