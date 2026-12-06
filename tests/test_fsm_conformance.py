@@ -57,7 +57,7 @@ def _walk_task(rng: random.Random, steps: int = 200) -> list[str]:
 
 def _walk_run(rng: random.Random, steps: int = 200) -> list[str]:
     visited, state = ["waiting"], RunState.WAITING
-    wait_kind_of = {"deps_satisfied": "dependency", "input_received": "input"}
+    wait_kind_of = {"deps_satisfied": "dependency", "input_received": "input", "realm_resolved": "realm"}
     for _ in range(steps):
         events = allowed_events(state)
         if not events:

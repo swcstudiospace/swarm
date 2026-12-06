@@ -168,7 +168,7 @@ def test_event_run_state_enums_track_the_lifecycle_module():
     props = branch["then"]["properties"]["payload"]["properties"]
     assert props["from"]["enum"] == [s.value for s in RunState] == props["to"]["enum"]
     assert props["event"]["enum"] == [e.value for e in RunEvent]
-    for ok in ("dependency", "input", None):
+    for ok in ("dependency", "input", "realm", None):
         assert validate(event("swarm.run.state", {**PAYLOADS["swarm.run.state"], "wait_kind": ok}), EVENT) == []
 
 
