@@ -140,7 +140,7 @@ def build_candidate(outcome: Mapping[str, Any]) -> LessonCandidate | None:
     supersedes = outcome.get("supersedes") or outcome.get("contradicts") or None
     attempt = outcome.get("attempt", 1)
     try:
-        attempt = int(attempt)  # type: ignore[arg-type]
+        attempt = int(attempt)
     except (TypeError, ValueError):
         attempt = 1
     return LessonCandidate(

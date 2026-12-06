@@ -96,16 +96,8 @@ from swarm.runlog import log_phase  # noqa: E402  # logger unit: phases
 from swarm.errors import SwarmError, ErrorCode, ErrorHandler  # noqa: E402
 from swarm.gates import SEVERITIES  # noqa: E402
 from swarm.verdicts import GATE_SCRIPTS, simulated_failures  # noqa: E402
-from swarm.results import (
-    parse_result,
-    validate_result,
-    apply_result,
-    reconcile,
-    reject,  # noqa: E402
-    agent_failed,
-    agent_findings,
-    agent_verdict,
-)
+from swarm.results import (parse_result, validate_result, apply_result, reconcile, reject,  # noqa: E402
+                           agent_failed, agent_findings, agent_verdict)
 from swarm import memory as swarm_memory, realm, substrate_client, substrate_handoff, substrate_lease, substrate_tee, workspace  # noqa: E402
 from swarm.claims import ClaimStore, make_claim_table, parse_claims  # noqa: E402
 from swarm.lifecycle import RunEvent  # noqa: E402
