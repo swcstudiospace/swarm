@@ -46,7 +46,8 @@ from swarm.paths import swarm_dir  # noqa: E402
 from swarm.errors import SwarmError, ErrorCode  # noqa: E402
 from swarm import atomic_file, substrate_client, substrate_tee  # noqa: E402
 from swarm.blast_radius import lane_notes, load_slices, parallel_rows  # noqa: E402
-from swarm.graph_intake import schedule_waves, validate_graph  # noqa: E402
+from swarm.graph_compiler import compile_graph  # noqa: E402
+from swarm.graph_intake import validate_graph  # noqa: E402
 from swarm.envelope import build_envelope, sign_envelope, verify_envelope, real_key_configured, signing_config_error  # noqa: E402
 
 _LOG = logging.getLogger("swarm.orch_plan")
@@ -304,7 +305,11 @@ def _budget(risk: str) -> dict:
 
 def load_custom(path: Path) -> list[tuple]:
     data = json.loads(path.read_text(encoding="utf-8"))
-    validate_graph(data["tasks"])  # refuse invalid graphs before any row (or store write) is built
+    validate_graph(data["tasks"])  # refuse invalid graphs before any row (or store write) is built.
+    # This gate stays on graph_intake directly: its refusal behaviour on malformed plan
+    # files is parity-pinned by tests/test_plan_vectors_fresh.py (the Rust plan_derive
+    # mirrors the oracle exactly), so it must not pass through the compiler's
+    # document normalisation. The compiler schedules the well-formed rows below.
     rows = []
     for t in data["tasks"]:
         if re.search(r"\.r\d+$", str(t["id"])):  # rework reruns take <task>.rN; a planned task must not claim that name
@@ -822,7 +827,7 @@ def run(args, ctx) -> dict:
     if args.plan:
         args.pattern = "custom"
         rows = [_as_row(row) for row in load_custom(Path(args.plan))]
-        waves = schedule_waves([{"id": r[0], "depends_on": list(r[4])} for r in rows])
+        waves = compile_graph([{"id": r[0], "depends_on": list(r[4])} for r in rows])["waves"]
     else:
         slices = load_slices(brief=brief, slices_json=args.slices_json, slices_path=args.slices)
         if slices is not None:
