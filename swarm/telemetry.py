@@ -659,6 +659,15 @@ class Telemetry:
             self._t_end = now if all(r.end_mono is not None for r in self._runs.values()) else None
         self.emit("swarm.run.state", {"run_id": run.run_id, "agent": run.agent, "from": before.value, "to": after.value,
                               "event": ev.value, "reason": reason, "wait_kind": run.wait_kind}, task_id=run.task_id)
+        from . import loop_contract
+
+        loop_contract.emit_transition(
+            table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
+            frm=before.value, to=after.value, event=ev.value,
+            correlation_id=self.correlation_id,
+            guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
+            root=self.root,
+        )
         return after
 
     def transition(self, run_id: str, event: RunEvent | str, *, reason: str | None = None,

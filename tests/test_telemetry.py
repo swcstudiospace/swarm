@@ -100,9 +100,17 @@ def test_all_ten_event_types_are_emitted_through_runlog(env):
     fake.advance(5)
     t.stalled_runs()
     t.finish("T1-be.a1", "ok")
-    assert {r["type"] for r in env.events()} == set(env.tel.EVENT_TYPES)
-    assert {r["source"] for r in env.events()} == {"telemetry"}
-    assert {r["correlation_id"] for r in env.events()} == {"corr-1"}
+    events = env.events()
+    tel_events = [r for r in events if r["type"] in set(env.tel.EVENT_TYPES)]
+    assert {r["type"] for r in tel_events} == set(env.tel.EVENT_TYPES)
+    assert {r["source"] for r in tel_events} == {"telemetry"}
+    assert {r["correlation_id"] for r in tel_events} == {"corr-1"}
+    # SW-1: run transitions also emit F1 loop.transition events into the
+    # same runlog — a separate producer (source swarm.loop_contract),
+    # pinned here so the extra type is never a surprise.
+    loop_events = [r for r in events if r["type"] == "loop.transition"]
+    assert loop_events and {r["source"] for r in loop_events} == {"swarm.loop_contract"}
+    assert {r["correlation_id"] for r in loop_events} == {"corr-1"}
 
 
 # ---- elapsed ------------------------------------------------------------------------------------------------------

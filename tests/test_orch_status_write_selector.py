@@ -41,8 +41,9 @@ MANIFEST: dict[str, Any] = {
     "effects": [{"type": "task.transition", "payload": {"task_id": "T-1", "state": "CANCELLED", "reason": "why"}, "task_id": None}],
     "post": [{"kind": "live_refresh"}, {"kind": "lease_settle", "task_id": "T-1"},
              {"kind": "inline_transition", "task_id": "T-1", "from": "CREATED", "reason": "why"}],
+    "loop_transitions": [{"task_id": "T-1", "from": "CREATED", "to": "CANCELLED", "correlation_id": "C-1"}],
 }
-COMMITTED_TYPES = ["swarm.run.state", "swarm.run.finished", "task.transition", "script.orch_status"]
+COMMITTED_TYPES = ["loop.transition", "swarm.run.state", "swarm.run.finished", "task.transition", "script.orch_status"]
 PYTHON_ORDER = ["refresh_live", "settle:T-1", "inline:CREATED->CANCELLED", "emit:task.transition", "emit:script.orch_status"]
 
 
@@ -908,8 +909,11 @@ def test_a_replay_that_fails_is_a_lost_event_and_the_answer_still_stands(
     assert answer(WRITE) == (0, _rendered(OK_REPLY))
 
     recorded = _events(tmp_path)
-    assert [event["type"] for event in recorded] == ["orch_status.effects_lost", "script.orch_status"]
-    assert recorded[0]["payload"]["reason"] == "replay failed: RuntimeError"
+    # The loop-contract record of the commit itself lands before the failing step (as it
+    # does on the Python path, where _apply emits it inside the store call); what is lost
+    # is the inline run events, and the effects_lost record says so.
+    assert [event["type"] for event in recorded] == ["loop.transition", "orch_status.effects_lost", "script.orch_status"]
+    assert recorded[1]["payload"]["reason"] == "replay failed: RuntimeError"
     assert fake.starts == 1
 
 

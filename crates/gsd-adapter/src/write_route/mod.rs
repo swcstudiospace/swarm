@@ -282,11 +282,17 @@ fn no_effects() -> Json {
 /// The post-commit effects of a committed transition, as the caller replays them (Design 8 of the 14.5 plan).
 ///
 /// `{"effects": [{"type", "payload", "task_id"}], "post": [{"kind": "live_refresh"}, {"kind": "lease_settle", "task_id"},
-/// {"kind": "inline_transition", "task_id", "from", "reason"}]}`. The caller runs `post` in order (`TaskStore`'s observer refresh,
+/// {"kind": "inline_transition", "task_id", "from", "reason"}], "loop_transitions": [{"task_id", "from", "to",
+/// "correlation_id"}]}`. The caller runs `post` in order (`TaskStore`'s observer refresh,
 /// `substrate_lease.settle_mirrored`, `observability.emit_inline_transition`), then emits each of `effects` (`ctx.emit`), which
 /// is the order of `scripts/orch_status.py`. `from` is the row's state before the call (an auto-escalation's first audit row);
 /// `reason` of `inline_transition` is `--reason or "manual"`, the `reason` of the `task.transition` payload is `--reason` as
 /// given.
+///
+/// `loop_transitions` is one entry per audit row written, in insertion order: the F1 loop-contract records
+/// (`swarm.loop_contract`) that Python's `TaskStore._apply` emits inside the store call itself, before any of the
+/// post steps. The caller replays them first (after the live refresh, which writes no run-log record), so the
+/// run log of a Rust-served transition is the run log of the Python one.
 fn effects_manifest(args: &TransitionArgs, applied: &Applied) -> Json {
     let task_id = jstr(&args.task_id);
     let state = obj_get(&applied.task, "state")
@@ -320,6 +326,22 @@ fn effects_manifest(args: &TransitionArgs, applied: &Applied) -> Json {
         ("state".to_string(), state),
         ("reason".to_string(), jstr(&args.reason)),
     ];
+    let correlation = match obj_get(&applied.task, "correlation_id") {
+        Some(Json::Str(value)) => jstr(value),
+        _ => Json::Null,
+    };
+    let loop_transitions: Vec<Json> = applied
+        .audit
+        .iter()
+        .map(|step| {
+            Json::Obj(vec![
+                ("task_id".to_string(), task_id.clone()),
+                ("from".to_string(), jstr(&step.from)),
+                ("to".to_string(), jstr(&step.to)),
+                ("correlation_id".to_string(), correlation.clone()),
+            ])
+        })
+        .collect();
     Json::Obj(vec![
         (
             "effects".to_string(),
@@ -330,6 +352,7 @@ fn effects_manifest(args: &TransitionArgs, applied: &Applied) -> Json {
             ])]),
         ),
         ("post".to_string(), Json::Arr(post)),
+        ("loop_transitions".to_string(), Json::Arr(loop_transitions)),
     ])
 }
 
@@ -466,7 +489,8 @@ mod tests {
                 "{\"effects\": [{\"type\": \"task.transition\", \"payload\": {\"task_id\": \"T-1\", \"state\": \"DONE\", ",
                 "\"reason\": \"because\"}, \"task_id\": \"T-1\"}], \"post\": [{\"kind\": \"live_refresh\"}, ",
                 "{\"kind\": \"lease_settle\", \"task_id\": \"T-1\"}, {\"kind\": \"inline_transition\", \"task_id\": \"T-1\", ",
-                "\"from\": \"APPROVED\", \"reason\": \"because\"}]}"
+                "\"from\": \"APPROVED\", \"reason\": \"because\"}], \"loop_transitions\": [{\"task_id\": \"T-1\", ",
+                "\"from\": \"APPROVED\", \"to\": \"DONE\", \"correlation_id\": null}]}"
             )
         );
     }
@@ -485,7 +509,13 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("\"from\": \"APPROVED\", \"reason\": \"manual\"}]}"),
+            text.contains("\"from\": \"APPROVED\", \"reason\": \"manual\"}]"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "\"loop_transitions\": [{\"task_id\": \"T-1\", \"from\": \"APPROVED\", \"to\": \"DONE\", \"correlation_id\": null}]"
+            ),
             "{text}"
         );
         // No plan effect, no live refresh: the manifest says what the plan said.

@@ -697,7 +697,7 @@ fn a_committed_transition_writes_the_manifest_in_the_order_of_design_8() {
     assert_eq!(run.code, 0, "{}", run.stdout);
     let task = "T-fx";
     let expected = format!(
-        "{{\"effects\": [{{\"type\": \"task.transition\", \"payload\": {{\"task_id\": \"{task}\", \"state\": \"VALIDATED\", \"reason\": \"go ahead\"}}, \"task_id\": \"{task}\"}}], \"post\": [{{\"kind\": \"live_refresh\"}}, {{\"kind\": \"lease_settle\", \"task_id\": \"{task}\"}}, {{\"kind\": \"inline_transition\", \"task_id\": \"{task}\", \"from\": \"CREATED\", \"reason\": \"go ahead\"}}]}}"
+        "{{\"effects\": [{{\"type\": \"task.transition\", \"payload\": {{\"task_id\": \"{task}\", \"state\": \"VALIDATED\", \"reason\": \"go ahead\"}}, \"task_id\": \"{task}\"}}], \"post\": [{{\"kind\": \"live_refresh\"}}, {{\"kind\": \"lease_settle\", \"task_id\": \"{task}\"}}, {{\"kind\": \"inline_transition\", \"task_id\": \"{task}\", \"from\": \"CREATED\", \"reason\": \"go ahead\"}}], \"loop_transitions\": [{{\"task_id\": \"{task}\", \"from\": \"CREATED\", \"to\": \"VALIDATED\", \"correlation_id\": \"C-VECTORS\"}}]}}"
     );
     assert_eq!(world.manifest(), expected);
     // The manifest is private to the caller, and no temporary file is left beside it.

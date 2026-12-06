@@ -1,0 +1,874 @@
+{
+ "contract": "loop-contract",
+ "contract_version": "1",
+ "digest": "357fdb3f978fe43b2ba0c58afad7bc4c8df20f89840f78557a5d1234a9f25e32",
+ "guards": {
+  "fsm.fail-closed": "Unknown states and unlisted (from, to) pairs are refused with no state change (swarm.fsm.allowed / require_legal; every table's callers).",
+  "lifecycle.wait-kind": "Events out of `waiting` require their wait_kind: deps_satisfied needs 'dependency', input_received needs 'input' (swarm.lifecycle).",
+  "phase.debt-requires-user-acceptance": "Verdict `passed_with_recorded_debt` requires non-empty debt[] with accepted_by='user' (swarm.phase_state_store._check_guards).",
+  "phase.evidence-digest-required": "Verdict `passed` requires evidence.verifier_digest (64 hex) (swarm.phase_state_store._check_guards).",
+  "phase.held-never-runnable": "A phase carrying a held / blocked_hold / conflict_hold hold never transitions to executing (swarm.phase_state_store.transition_phase).",
+  "phase.hold-exit-requires-ruling": "Leaving blocked_hold / conflict_hold requires a ruling_ref (swarm.phase_state_store.transition_phase).",
+  "phase.human-needed-requires-awaiting": "Verdict `human_needed` requires awaiting{kind, detail} (swarm.phase_state_store._check_guards).",
+  "taskstore.gate-issuer-acceptance": "APPROVED requires every gate passing AND its result accepted by the issuer (swarm.taskstore.transition: missing_gates / unaccepted_gates).",
+  "taskstore.max-attempts": "CLAIMED beyond the task's max_attempts is refused (swarm.taskstore.transition).",
+  "taskstore.rework-cap": "CHANGES_REQUESTED beyond MAX_REWORK_LOOPS escalates instead of looping (swarm.taskstore.transition).",
+  "taskstore.signing-key-required": "APPROVED fails closed when no signing key is configured (swarm.taskstore.transition).",
+  "workbook.evidence-required": "A workbook step in a passing state (check-passed / evidence-attached) must carry evidence (swarm.workbook.validate_workbook_steps).",
+  "workbook.sequential-order": "A workbook step cannot pass before every predecessor in the workbook order is passing (swarm.workbook.validate_workbook_steps)."
+ },
+ "mapping": {
+  "impossible": [
+   [
+    "APPROVED",
+    "completed",
+    "done-hold",
+    "verifying"
+   ],
+   [
+    "APPROVED",
+    "completed",
+    "verification",
+    "verifying"
+   ],
+   [
+    "APPROVED",
+    "running",
+    "executing",
+    "executing"
+   ],
+   [
+    "APPROVED",
+    "waiting",
+    "planning",
+    "planning"
+   ],
+   [
+    "BLOCKED",
+    "completed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "BLOCKED",
+    "running",
+    "executing",
+    "executing"
+   ],
+   [
+    "BLOCKED",
+    "waiting",
+    "executing",
+    "executing"
+   ],
+   [
+    "CANCELLED",
+    "completed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "CANCELLED",
+    "failed",
+    "executing",
+    "blocked"
+   ],
+   [
+    "CANCELLED",
+    "queued",
+    "planned",
+    "planning"
+   ],
+   [
+    "CANCELLED",
+    "running",
+    "executing",
+    "executing"
+   ],
+   [
+    "CANCELLED",
+    "waiting",
+    "discussing",
+    "discussing"
+   ],
+   [
+    "CHANGES_REQUESTED",
+    "completed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "CHANGES_REQUESTED",
+    "running",
+    "executing",
+    "executing"
+   ],
+   [
+    "CLAIMED",
+    "completed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "CLAIMED",
+    "starting",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "CLAIMED",
+    "starting",
+    "verification",
+    "verifying"
+   ],
+   [
+    "CREATED",
+    "completed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "CREATED",
+    "waiting",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "CREATED",
+    "waiting",
+    "executing",
+    "executing"
+   ],
+   [
+    "DONE",
+    "cancelled",
+    "undiscussed",
+    "blocked"
+   ],
+   [
+    "DONE",
+    "completed",
+    "done-hold",
+    "blocked"
+   ],
+   [
+    "DONE",
+    "completed",
+    "done-hold",
+    "ready"
+   ],
+   [
+    "DONE",
+    "completed",
+    "done-hold",
+    "verifying"
+   ],
+   [
+    "DONE",
+    "completed",
+    "executing",
+    "executing"
+   ],
+   [
+    "DONE",
+    "completed",
+    "verification",
+    "completed"
+   ],
+   [
+    "DONE",
+    "failed",
+    "executing",
+    "blocked"
+   ],
+   [
+    "DONE",
+    "queued",
+    "planned",
+    "planning"
+   ],
+   [
+    "DONE",
+    "running",
+    "executing",
+    "executing"
+   ],
+   [
+    "DONE",
+    "starting",
+    "planned",
+    "executing"
+   ],
+   [
+    "DONE",
+    "waiting",
+    "planning",
+    "ready"
+   ],
+   [
+    "ESCALATED",
+    "completed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "ESCALATED",
+    "failed",
+    "verification",
+    "verifying"
+   ],
+   [
+    "ESCALATED",
+    "running",
+    "executing",
+    "executing"
+   ],
+   [
+    "FAILED",
+    "completed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "FAILED",
+    "failed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "FAILED",
+    "running",
+    "executing",
+    "executing"
+   ],
+   [
+    "FAILED",
+    "waiting",
+    "planning",
+    "ready"
+   ],
+   [
+    "IN_PROGRESS",
+    "completed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "IN_PROGRESS",
+    "running",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "IN_PROGRESS",
+    "running",
+    "verification",
+    "verifying"
+   ],
+   [
+    "IN_REVIEW",
+    "completed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "IN_REVIEW",
+    "completed",
+    "executing",
+    "executing"
+   ],
+   [
+    "IN_REVIEW",
+    "running",
+    "executing",
+    "executing"
+   ],
+   [
+    "PLANNED",
+    "completed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "PLANNED",
+    "queued",
+    "executing",
+    "executing"
+   ],
+   [
+    "PLANNED",
+    "queued",
+    "verification",
+    "verifying"
+   ],
+   [
+    "RETRY",
+    "completed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "RETRY",
+    "running",
+    "executing",
+    "executing"
+   ],
+   [
+    "VALIDATED",
+    "completed",
+    "done-hold",
+    "completed"
+   ],
+   [
+    "VALIDATED",
+    "queued",
+    "planned",
+    "planning"
+   ],
+   [
+    "VALIDATED",
+    "running",
+    "executing",
+    "executing"
+   ]
+  ],
+  "rows": {
+   "APPROVED": {
+    "lifecycle": "completed",
+    "run": "completed",
+    "stage": "done-hold"
+   },
+   "BLOCKED": {
+    "lifecycle": "blocked",
+    "run": "waiting",
+    "stage": "planning"
+   },
+   "CANCELLED": {
+    "lifecycle": "blocked",
+    "run": "cancelled",
+    "stage": "undiscussed"
+   },
+   "CHANGES_REQUESTED": {
+    "lifecycle": "verifying",
+    "run": "waiting",
+    "stage": "verification"
+   },
+   "CLAIMED": {
+    "lifecycle": "executing",
+    "run": "starting",
+    "stage": "planned"
+   },
+   "CREATED": {
+    "lifecycle": "ready",
+    "run": "waiting",
+    "stage": "undiscussed"
+   },
+   "DONE": {
+    "lifecycle": "completed",
+    "run": "completed",
+    "stage": "done-hold"
+   },
+   "ESCALATED": {
+    "lifecycle": "awaiting-decision",
+    "run": "failed",
+    "stage": "verification"
+   },
+   "FAILED": {
+    "lifecycle": "blocked",
+    "run": "failed",
+    "stage": "executing"
+   },
+   "IN_PROGRESS": {
+    "lifecycle": "executing",
+    "run": "running",
+    "stage": "executing"
+   },
+   "IN_REVIEW": {
+    "lifecycle": "verifying",
+    "run": "completed",
+    "stage": "verification"
+   },
+   "PLANNED": {
+    "lifecycle": "planning",
+    "run": "queued",
+    "stage": "planned"
+   },
+   "RETRY": {
+    "lifecycle": "planning",
+    "run": "queued",
+    "stage": "planned"
+   },
+   "VALIDATED": {
+    "lifecycle": "discussing",
+    "run": "waiting",
+    "stage": "discussing"
+   }
+  },
+  "version": "1"
+ },
+ "project": "agent-swarm",
+ "tables": {
+  "swarm.lifecycle": {
+   "digest": "ffcfeef0f185d84f956e6757554a970b373335160910f5122421744e0320b934",
+   "events": [
+    "await_input",
+    "begin_handoff",
+    "cancel",
+    "deadline_exceeded",
+    "deps_satisfied",
+    "finish_error",
+    "finish_ok",
+    "handoff_done",
+    "input_received",
+    "process_started",
+    "slot_acquired"
+   ],
+   "kind": "event-transitions",
+   "states": [
+    "cancelled",
+    "completed",
+    "failed",
+    "handing_off",
+    "queued",
+    "running",
+    "starting",
+    "timed_out",
+    "waiting"
+   ],
+   "terminal": [
+    "cancelled",
+    "completed",
+    "failed",
+    "timed_out"
+   ],
+   "transitions": [
+    {
+     "event": "cancel",
+     "from": "handing_off",
+     "to": "cancelled"
+    },
+    {
+     "event": "deadline_exceeded",
+     "from": "handing_off",
+     "to": "timed_out"
+    },
+    {
+     "event": "finish_error",
+     "from": "handing_off",
+     "to": "failed"
+    },
+    {
+     "event": "handoff_done",
+     "from": "handing_off",
+     "to": "completed"
+    },
+    {
+     "event": "cancel",
+     "from": "queued",
+     "to": "cancelled"
+    },
+    {
+     "event": "deadline_exceeded",
+     "from": "queued",
+     "to": "timed_out"
+    },
+    {
+     "event": "slot_acquired",
+     "from": "queued",
+     "to": "starting"
+    },
+    {
+     "event": "await_input",
+     "from": "running",
+     "to": "waiting"
+    },
+    {
+     "event": "begin_handoff",
+     "from": "running",
+     "to": "handing_off"
+    },
+    {
+     "event": "cancel",
+     "from": "running",
+     "to": "cancelled"
+    },
+    {
+     "event": "deadline_exceeded",
+     "from": "running",
+     "to": "timed_out"
+    },
+    {
+     "event": "finish_error",
+     "from": "running",
+     "to": "failed"
+    },
+    {
+     "event": "finish_ok",
+     "from": "running",
+     "to": "completed"
+    },
+    {
+     "event": "cancel",
+     "from": "starting",
+     "to": "cancelled"
+    },
+    {
+     "event": "deadline_exceeded",
+     "from": "starting",
+     "to": "timed_out"
+    },
+    {
+     "event": "finish_error",
+     "from": "starting",
+     "to": "failed"
+    },
+    {
+     "event": "process_started",
+     "from": "starting",
+     "to": "running"
+    },
+    {
+     "event": "cancel",
+     "from": "waiting",
+     "to": "cancelled"
+    },
+    {
+     "event": "deadline_exceeded",
+     "from": "waiting",
+     "to": "timed_out"
+    },
+    {
+     "event": "deps_satisfied",
+     "from": "waiting",
+     "to": "queued"
+    },
+    {
+     "event": "finish_error",
+     "from": "waiting",
+     "to": "failed"
+    },
+    {
+     "event": "input_received",
+     "from": "waiting",
+     "to": "running"
+    }
+   ],
+   "version": "1"
+  },
+  "swarm.taskstore": {
+   "digest": "03699fab2952d55a7a5487936957cd2eba5c80e46d9ecc8420a9e344ff5d5c3f",
+   "kind": "state-successors",
+   "states": [
+    "APPROVED",
+    "BLOCKED",
+    "CANCELLED",
+    "CHANGES_REQUESTED",
+    "CLAIMED",
+    "CREATED",
+    "DONE",
+    "ESCALATED",
+    "FAILED",
+    "IN_PROGRESS",
+    "IN_REVIEW",
+    "PLANNED",
+    "RETRY",
+    "VALIDATED"
+   ],
+   "terminal": [
+    "CANCELLED",
+    "DONE"
+   ],
+   "transitions": {
+    "APPROVED": [
+     "CANCELLED",
+     "DONE"
+    ],
+    "BLOCKED": [
+     "CANCELLED",
+     "CLAIMED",
+     "ESCALATED",
+     "PLANNED"
+    ],
+    "CANCELLED": [],
+    "CHANGES_REQUESTED": [
+     "CANCELLED",
+     "ESCALATED",
+     "IN_PROGRESS"
+    ],
+    "CLAIMED": [
+     "BLOCKED",
+     "CANCELLED",
+     "FAILED",
+     "IN_PROGRESS",
+     "RETRY"
+    ],
+    "CREATED": [
+     "CANCELLED",
+     "VALIDATED"
+    ],
+    "DONE": [],
+    "ESCALATED": [
+     "CANCELLED",
+     "PLANNED"
+    ],
+    "FAILED": [
+     "CANCELLED",
+     "ESCALATED",
+     "RETRY"
+    ],
+    "IN_PROGRESS": [
+     "BLOCKED",
+     "CANCELLED",
+     "FAILED",
+     "IN_REVIEW",
+     "RETRY"
+    ],
+    "IN_REVIEW": [
+     "APPROVED",
+     "CANCELLED",
+     "CHANGES_REQUESTED",
+     "FAILED"
+    ],
+    "PLANNED": [
+     "BLOCKED",
+     "CANCELLED",
+     "CLAIMED",
+     "FAILED"
+    ],
+    "RETRY": [
+     "CLAIMED",
+     "ESCALATED",
+     "PLANNED"
+    ],
+    "VALIDATED": [
+     "BLOCKED",
+     "CANCELLED",
+     "PLANNED"
+    ]
+   },
+   "version": "1"
+  },
+  "swarm.workbook": {
+   "digest": "abb9b56925c418a142d061490d2e4aea01903195cd0e013e2a4f9c19cd244ce4",
+   "kind": "state-successors",
+   "pass_states": [
+    "check-passed",
+    "evidence-attached"
+   ],
+   "states": [
+    "started",
+    "check-passed",
+    "check-failed",
+    "evidence-attached"
+   ],
+   "terminal": [
+    "evidence-attached"
+   ],
+   "transitions": {
+    "check-failed": [
+     "started"
+    ],
+    "check-passed": [
+     "evidence-attached"
+    ],
+    "evidence-attached": [],
+    "started": [
+     "check-failed",
+     "check-passed"
+    ]
+   },
+   "version": "1"
+  },
+  "swarm.workflow": {
+   "digest": "df411548c0dc35d473df95b8a6448b6c3abb2cd9514d7dd2ffa5ae0148078da1",
+   "kind": "state-pairs",
+   "states": [
+    "blocked_hold",
+    "discussed",
+    "discussing",
+    "done-hold",
+    "executing",
+    "failed",
+    "gaps_found",
+    "human_needed",
+    "passed",
+    "passed_with_recorded_debt",
+    "planned",
+    "planning",
+    "undiscussed",
+    "verification"
+   ],
+   "transitions": [
+    [
+     "blocked_hold",
+     "verification"
+    ],
+    [
+     "discussed",
+     "blocked_hold"
+    ],
+    [
+     "discussed",
+     "gaps_found"
+    ],
+    [
+     "discussed",
+     "human_needed"
+    ],
+    [
+     "discussed",
+     "planning"
+    ],
+    [
+     "discussing",
+     "blocked_hold"
+    ],
+    [
+     "discussing",
+     "discussed"
+    ],
+    [
+     "discussing",
+     "gaps_found"
+    ],
+    [
+     "discussing",
+     "human_needed"
+    ],
+    [
+     "done-hold",
+     "blocked_hold"
+    ],
+    [
+     "done-hold",
+     "gaps_found"
+    ],
+    [
+     "done-hold",
+     "human_needed"
+    ],
+    [
+     "executing",
+     "blocked_hold"
+    ],
+    [
+     "executing",
+     "gaps_found"
+    ],
+    [
+     "executing",
+     "human_needed"
+    ],
+    [
+     "executing",
+     "verification"
+    ],
+    [
+     "failed",
+     "blocked_hold"
+    ],
+    [
+     "failed",
+     "executing"
+    ],
+    [
+     "failed",
+     "gaps_found"
+    ],
+    [
+     "failed",
+     "human_needed"
+    ],
+    [
+     "gaps_found",
+     "blocked_hold"
+    ],
+    [
+     "gaps_found",
+     "human_needed"
+    ],
+    [
+     "gaps_found",
+     "verification"
+    ],
+    [
+     "human_needed",
+     "blocked_hold"
+    ],
+    [
+     "human_needed",
+     "verification"
+    ],
+    [
+     "planned",
+     "blocked_hold"
+    ],
+    [
+     "planned",
+     "executing"
+    ],
+    [
+     "planned",
+     "gaps_found"
+    ],
+    [
+     "planned",
+     "human_needed"
+    ],
+    [
+     "planning",
+     "blocked_hold"
+    ],
+    [
+     "planning",
+     "gaps_found"
+    ],
+    [
+     "planning",
+     "human_needed"
+    ],
+    [
+     "planning",
+     "planned"
+    ],
+    [
+     "undiscussed",
+     "blocked_hold"
+    ],
+    [
+     "undiscussed",
+     "discussing"
+    ],
+    [
+     "undiscussed",
+     "gaps_found"
+    ],
+    [
+     "undiscussed",
+     "human_needed"
+    ],
+    [
+     "verification",
+     "blocked_hold"
+    ],
+    [
+     "verification",
+     "gaps_found"
+    ],
+    [
+     "verification",
+     "human_needed"
+    ],
+    [
+     "verification",
+     "passed"
+    ],
+    [
+     "verification",
+     "passed_with_recorded_debt"
+    ]
+   ],
+   "version": "1"
+  }
+ }
+}
