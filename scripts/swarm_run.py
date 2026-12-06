@@ -58,6 +58,7 @@ window; hooks/autonomous_run.py exports its grace there): the cooperative wait i
 KILL_GRACE_S + KILL_SETTLE_S before the budget ends. A worker exception fails that one task (E-INTERNAL), never its
 siblings.
 """
+
 from __future__ import annotations
 import codecs
 import queue
@@ -80,6 +81,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, wait as futures_wait
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from swarm.atomic_file import write_text_atomic  # noqa: E402
@@ -94,8 +96,16 @@ from swarm.runlog import log_phase  # noqa: E402  # logger unit: phases
 from swarm.errors import SwarmError, ErrorCode, ErrorHandler  # noqa: E402
 from swarm.gates import SEVERITIES  # noqa: E402
 from swarm.verdicts import GATE_SCRIPTS, simulated_failures  # noqa: E402
-from swarm.results import (parse_result, validate_result, apply_result, reconcile, reject,  # noqa: E402
-                           agent_failed, agent_findings, agent_verdict)
+from swarm.results import (
+    parse_result,
+    validate_result,
+    apply_result,
+    reconcile,
+    reject,  # noqa: E402
+    agent_failed,
+    agent_findings,
+    agent_verdict,
+)
 from swarm import memory as swarm_memory, realm, substrate_client, substrate_handoff, substrate_lease, substrate_tee, workspace  # noqa: E402
 from swarm.claims import ClaimStore, make_claim_table, parse_claims  # noqa: E402
 from swarm.lifecycle import RunEvent  # noqa: E402
@@ -105,14 +115,20 @@ from swarm.subagent_lifecycle import get_manager, resolve_max_parallel  # noqa: 
 from swarm.telemetry import Telemetry, heartbeat_default  # noqa: E402
 from swarm.redact import redact_text  # noqa: E402
 from swarm.tools.shared_runtime import cancel_flag_path  # noqa: E402  # one path rule for the writer here and the reader tool
+
 # WR-12: agent sessions are untrusted principals. They get no key material and no SWARM_REQUIRE_KEY: they record
 # nothing, so a key-less gate-script preview signs with the dev key instead of exiting 2. The runner keeps all
 # three; it performs every APPROVED transition and the recorded gate run.
 # SWARM_TASK_ID and SWARM_CORRELATION_ID are the runner's own defaults for script flags. A child that
 # inherits them binds its gate scripts to the parent's task (T-06-19).
 AGENT_SESSION_STRIPPED = (
-    "SWARM_SIGNING_KEY", "SWARM_ED25519_KEY", "SWARM_ED25519_KEY_FILE", "SWARM_REQUIRE_KEY", "SWARM_ALLOW_INSECURE_DEV_KEY",
-    "SWARM_TASK_ID", "SWARM_CORRELATION_ID",
+    "SWARM_SIGNING_KEY",
+    "SWARM_ED25519_KEY",
+    "SWARM_ED25519_KEY_FILE",
+    "SWARM_REQUIRE_KEY",
+    "SWARM_ALLOW_INSECURE_DEV_KEY",
+    "SWARM_TASK_ID",
+    "SWARM_CORRELATION_ID",
 )
 
 # Deny-only guard policy, never a signer loading reference. Keep the bounds aligned
@@ -129,6 +145,7 @@ def signer_deny_metadata(controller_env: dict[str, str]) -> str | None:
     Paths are lexical and relative to the controller's actual cwd, just like the
     signer. Do not expand home/env syntax, resolve symlinks, or inspect any file.
     """
+
     def invalid():
         raise SwarmError(ErrorCode.E_INPUT, "invalid or oversized signer deny-path policy")
 
@@ -143,9 +160,13 @@ def signer_deny_metadata(controller_env: dict[str, str]) -> str | None:
             invalid()
         if not isinstance(paths, list) or len(paths) > SIGNER_DENY_MAX_PATHS:
             invalid()
-        if any(not isinstance(path, str) or not path.startswith("/") or "\0" in path
-               or len(path.encode("utf-8", errors="surrogatepass")) > SIGNER_DENY_MAX_PATH_LENGTH
-               for path in paths):
+        if any(
+            not isinstance(path, str)
+            or not path.startswith("/")
+            or "\0" in path
+            or len(path.encode("utf-8", errors="surrogatepass")) > SIGNER_DENY_MAX_PATH_LENGTH
+            for path in paths
+        ):
             invalid()
     reference = controller_env.get("SWARM_ED25519_KEY_FILE")
     if reference:
@@ -155,7 +176,8 @@ def signer_deny_metadata(controller_env: dict[str, str]) -> str | None:
     # Python preserves exactly two leading slashes; OMP's POSIX normalizer does not.
     paths = list(dict.fromkeys("/" + os.path.normpath(path).lstrip("/") for path in paths))
     if len(paths) > SIGNER_DENY_MAX_PATHS or any(
-            len(path.encode("utf-8", errors="surrogatepass")) > SIGNER_DENY_MAX_PATH_LENGTH for path in paths):
+        len(path.encode("utf-8", errors="surrogatepass")) > SIGNER_DENY_MAX_PATH_LENGTH for path in paths
+    ):
         invalid()
     if not paths:
         return None
@@ -170,9 +192,11 @@ def upstream_context(store: TaskStore, task: dict) -> str:
     for dep in task["depends_on"]:
         d = store.get(dep)
         outs = "\n".join(f"  - {o['kind']}: {o['uri']} (v{o['version']})" for o in d["outputs"]) or "  - (no registered artifacts)"
-        result = (d["notes_json"].get("result") or {})
-        parts.append(f"### {dep} — {d['title']} ({d['agent_id']}, {d['state']})\n{outs}\n"
-                     + (f"summary: {result.get('summary_md', '')[:1200]}" if result else ""))
+        result = d["notes_json"].get("result") or {}
+        parts.append(
+            f"### {dep} — {d['title']} ({d['agent_id']}, {d['state']})\n{outs}\n"
+            + (f"summary: {result.get('summary_md', '')[:1200]}" if result else "")
+        )
     return "\n".join(parts) or "(no upstream tasks)"
 
 
@@ -183,9 +207,10 @@ HANDOVER_LIST_MAX = 5
 
 def _handover_block(dep: str, doc: dict) -> str:
     """One dependency's latest handover as a compact block: goal, what is left, the open points, artifacts, verdict."""
+
     def clip(value, n: int = 200) -> str:
         text = " ".join(str(value).split())
-        return text if len(text) <= n else text[:n - 1] + "…"
+        return text if len(text) <= n else text[: n - 1] + "…"
 
     lines = [f"### {dep} ({doc.get('from_agent') or '?'} → {doc.get('to_agent') or '?'})", f"goal: {clip(doc.get('goal'))}"]
     for key in ("remaining", "blockers", "open_questions", "constraints"):
@@ -194,13 +219,15 @@ def _handover_block(dep: str, doc: dict) -> str:
             lines += [f"{key.replace('_', ' ')}:", *(f"- {i}" for i in items)]
     artifacts = [a for a in (doc.get("artifacts") or []) if isinstance(a, dict)][:HANDOVER_LIST_MAX]
     if artifacts:
-        lines += ["artifacts:", *(f"- {clip(a.get('kind'), 40)}: {clip(a.get('uri'), 120)} {clip(a.get('digest'), 24)}".rstrip()
-                                  for a in artifacts)]
+        lines += [
+            "artifacts:",
+            *(f"- {clip(a.get('kind'), 40)}: {clip(a.get('uri'), 120)} {clip(a.get('digest'), 24)}".rstrip() for a in artifacts),
+        ]
     verification = doc.get("verification")
     if isinstance(verification, dict):
         lines.append(f"verification: {clip(verification.get('status'), 20)} (confidence {verification.get('confidence')})")
     block = "\n".join(lines)
-    return block if len(block) <= HANDOVER_DEP_CHARS else block[:HANDOVER_DEP_CHARS - 1] + "…"
+    return block if len(block) <= HANDOVER_DEP_CHARS else block[: HANDOVER_DEP_CHARS - 1] + "…"
 
 
 def handover_section(task: dict, repo: Path) -> str:
@@ -233,7 +260,7 @@ def handover_section(task: dict, repo: Path) -> str:
     if not blocks:
         return ""
     body = "\n".join(blocks)
-    return "\n\n## Handover\n" + (body if len(body) <= HANDOVER_TOTAL_CHARS else body[:HANDOVER_TOTAL_CHARS - 1] + "…")
+    return "\n\n## Handover\n" + (body if len(body) <= HANDOVER_TOTAL_CHARS else body[: HANDOVER_TOTAL_CHARS - 1] + "…")
 
 
 def pstack_bundle_section(task: dict, agent_id: str) -> str:
@@ -273,6 +300,7 @@ def substrate_memory_section(repo: Path, correlation_id: str) -> str:
             _SUBSTRATE_CONTEXT[key] = f"## Substrate memory\n{brief}\n\n" if brief else ""
         return _SUBSTRATE_CONTEXT[key]
 
+
 _FABRIC_FRONTIER: dict[tuple[str, str], str] = {}
 _FABRIC_FRONTIER_LOCK = threading.Lock()
 
@@ -297,6 +325,7 @@ def fabric_frontier_line(repo: Path, correlation_id: str, notes: dict | None = N
                         recorded = data.get("fabric") if isinstance(data, dict) else None
                         if isinstance(recorded, dict) and recorded.get("status"):
                             from swarm import fabric as _fabric
+
                             line = _fabric.frontier_line_for(recorded)
                     except Exception:  # noqa: BLE001 - a brief line is context, never a gate on dispatch
                         line = ""
@@ -304,6 +333,7 @@ def fabric_frontier_line(repo: Path, correlation_id: str, notes: dict | None = N
                 line = _FABRIC_FRONTIER[key]
             return line
         from swarm import fabric as _fabric
+
         return _fabric.frontier_line_for(recorded)
     except Exception:  # noqa: BLE001 - fail open: the brief stays as it was
         return ""
@@ -333,53 +363,221 @@ def recall_section(task: dict, store) -> str:
     return swarm_recall.render_section(pack)
 
 
-def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lease_s: int | None = None,
-                      handoffs: str = "") -> str:
+# X2 hindsight write-back: the lane lesson offered once per unit close. Offer logic lives in
+# swarm/lane_lessons.py (build_candidate/offer); the X1 memory-function check in
+# swarm/store_capabilities.py gates availability when present (else substrate URL presence).
+# Either way the close is never gated: memory off/down/unavailable, a dry run, an empty outcome,
+# an unimportable sibling and any unexpected error only record a marked state in
+# notes["hindsight"] plus a hindsight.offered event.
+
+
+def _hindsight_note(store, tid: str, record: dict) -> None:
+    """Best-effort notes["hindsight"] write: the offer state the handover/result carries. Never raises."""
+    try:
+        store.set_notes(tid, hindsight=record)
+    except Exception:  # noqa: BLE001 - provenance must not gate unit close
+        pass
+
+
+def _hindsight_emit(emit, record: dict) -> None:
+    """Best-effort hindsight.offered event. Never raises."""
+    try:
+        if callable(emit):
+            emit("hindsight.offered", record)
+    except Exception:  # noqa: BLE001 - telemetry must not gate unit close
+        pass
+
+
+def _hindsight_outcome(task: dict, outcome: str, result: dict | None, tid: str, corr: str) -> dict:
+    """The build_candidate outcome: verdict + join keys plus the lesson material.
+
+    A failure offers a retro keyed by the error code (its message rides as the root cause);
+    a pass offers a first-pass pattern from the summary head. Capability-keyed fallbacks keep
+    a verdict close total: only a missing outcome offers nothing (the caller skips those).
+    """
+    capability = str(task.get("capability") or task.get("agent_id") or "unit")
+    shaped: dict[str, Any] = {
+        "verdict": outcome,
+        "task_id": tid,
+        "correlation_id": corr,
+        "graph_id": corr,
+        "node_id": tid,
+        "agent": str(task.get("agent_id") or capability),
+        "attempt": _hindsight_attempt(task),
+    }
+    failed = outcome == "FAILED" or (isinstance(result, dict) and result.get("state") == "FAILED")
+    if failed:
+        code, msg = "", ""
+        if isinstance(result, dict):
+            err = result.get("error")
+            if isinstance(err, dict):
+                code = str(err.get("code") or "")
+                msg = str(err.get("message") or "")
+            elif err:
+                code = str(err)
+        detail = re.sub(r"\s+", " ", (code or msg or f"failed:{capability}").strip().lower())
+        shaped["failure_mode"] = detail or capability.lower()
+        if code and msg and msg != code:
+            shaped["root_cause"] = re.sub(r"\s+", " ", msg.strip())[:500]
+    else:
+        detail = ""
+        if isinstance(result, dict):
+            detail = re.sub(r"\s+", " ", str(result.get("summary_md") or "").strip())
+        shaped["pattern"] = detail or f"first-pass:{capability}"
+    return shaped
+
+
+def _hindsight_attempt(task: dict) -> int:
+    """The memory-write attempt: the task attempt, 1 when it is missing or unusable."""
+    attempt = task.get("attempt") or 1
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        return 1
+    return attempt
+
+
+def offer_hindsight_at_close(store, task, outcome, *, result=None, emit=None, env=None) -> str:
+    """Offer the lane's hindsight lesson once the unit's verdict is final. Returns the offer state.
+
+    Fail-open (X2): memory off/down/unavailable, a dry run, an empty outcome, an unimportable
+    sibling and any unexpected error only record a marked state in notes["hindsight"] (the X1
+    memory-function mark rides in record["x1"]) plus a hindsight.offered event — the close is
+    never gated and this function never raises. Offer logic lives in swarm/lane_lessons.py;
+    this hook only delegates (build_candidate → offer) and records the mapped state.
+    """
+    tid = ""
+    record: dict[str, Any] = {"state": "SKIPPED", "reason": "unexpected", "x1": "memory-function:check-pending"}
+    try:
+        task = task or {}
+        tid = str(task.get("task_id") or "")
+        corr = str(task.get("correlation_id") or task.get("corr") or "")
+        outcome_s = str(outcome or "")
+        if isinstance(result, dict) and not outcome_s:
+            outcome_s = str(result.get("state") or "")
+
+        def finish(state: str, **kw: Any) -> str:
+            record.update({"task_id": tid, "outcome": outcome_s, "state": state, **kw})
+            _hindsight_note(store, tid, dict(record))
+            _hindsight_emit(emit, dict(record))
+            return state
+
+        notes = task.get("notes_json") or {}
+        if notes.get("dry_run"):
+            return finish("SKIPPED", reason="dry-run", via="none")
+        if not tid or not corr:
+            return finish("SKIPPED", reason="missing-ids", via="none")
+        if not outcome_s and result is None:
+            return finish("SKIPPED", reason="empty-outcome", via="none")
+        # X1 memory-function gate: the hook owns the skip/mark. A down/degraded
+        # map state or a disabled substrate skips without delegating, so no
+        # write is ever attempted when memory is known down/off. Unknown map
+        # states proceed: the offer itself reports mid-flight failures.
+        try:
+            _sc = importlib.import_module("swarm.store_capabilities")
+            _get = getattr(_sc, "get", None)
+            _mem = _get("memory") if callable(_get) else "unknown"
+            _map_down = isinstance(_mem, str) and _mem.strip().lower() in ("down", "degraded")
+        except Exception:  # noqa: BLE001 - an unreadable gate reads as down, never as open
+            _map_down = True
+        if _map_down or not substrate_client.enabled(env):
+            return finish("UNAVAILABLE", reason="substrate.disabled", via="none", x1="memory-function:unavailable")
+        record["x1"] = "memory-function:available"
+        # Owned path: shape the close into a candidate and offer it. No offer logic lives here.
+        try:
+            _ll = importlib.import_module("swarm.lane_lessons")
+            _build = getattr(_ll, "build_candidate", None)
+            _offer = getattr(_ll, "offer", None)
+        except Exception:  # noqa: BLE001 - absent or broken sibling: skip, never gate close
+            _ll, _build, _offer = None, None, None
+        if not callable(_build) or not callable(_offer):
+            return finish("SKIPPED", reason="lane-lessons:unavailable", via="none")
+        try:
+            candidate = _build(_hindsight_outcome(task, outcome_s, result if isinstance(result, dict) else None, tid, corr))
+            if candidate is None:
+                return finish("SKIPPED", reason="empty-outcome", via="lane_lessons")
+            offered = _offer(candidate)
+            state = str(getattr(offered, "state", offered) or "UNAVAILABLE").upper()
+            entry = getattr(offered, "entry_id", None)
+            extra = {"entry_id": entry} if entry else {}
+            return finish(state, reason=str(getattr(offered, "reason", "") or ""), via="lane_lessons", **extra)
+        except Exception as exc:  # noqa: BLE001 - an owned-path failure is UNKNOWN, retry-safe by key
+            return finish("UNAVAILABLE", reason=f"lane-lessons:{type(exc).__name__}"[:200], via="lane_lessons")
+    except Exception:  # noqa: BLE001 - hindsight never breaks unit close
+        _hindsight_note(
+            store,
+            tid,
+            {"task_id": tid, "state": "SKIPPED", "reason": "unexpected", "x1": str(record.get("x1") or "memory-function:unknown")},
+        )
+        _hindsight_emit(emit, {"task_id": tid, "state": "SKIPPED", "reason": "unexpected"})
+        return "SKIPPED"
+
+
+def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lease_s: int | None = None, handoffs: str = "") -> str:
     """The session's stdin. `lease_s` is the granted TTL of the task's substrate lease (LEASE-05); a task dispatched
     unleased keeps the old meaning, its wall-clock budget. `handoffs` is the task's context rebuilt from the substrate
     ledger (substrate_handoff.render), after the Task Store's upstream section; '' leaves the prompt as it was."""
-    assign = {"task_id": task["task_id"], "correlation_id": task["correlation_id"], "agent_id": agent["id"],
-              "capability": task["capability"], "title": task["title"],
-              "lease_s": lease_s if lease_s is not None else task["budget"].get("max_wall_s", 1800),
-              "inputs": task["inputs"], "acceptance": task["acceptance"], "budget": task["budget"],
-              "risk_class": task["risk_class"], "priority": task["priority"], "attempt": task["attempt"],
-              "rework_loop": task["rework_loops"]}
+    assign = {
+        "task_id": task["task_id"],
+        "correlation_id": task["correlation_id"],
+        "agent_id": agent["id"],
+        "capability": task["capability"],
+        "title": task["title"],
+        "lease_s": lease_s if lease_s is not None else task["budget"].get("max_wall_s", 1800),
+        "inputs": task["inputs"],
+        "acceptance": task["acceptance"],
+        "budget": task["budget"],
+        "risk_class": task["risk_class"],
+        "priority": task["priority"],
+        "attempt": task["attempt"],
+        "rework_loop": task["rework_loops"],
+    }
     notes = task["notes_json"]
     if notes.get("gate"):
         assign["gate"] = notes["gate"]
         assign["gate_for"] = notes["gate_for"]
-    env = sign_envelope(build_envelope(source="A01@runner", target=agent["id"], msg_type="task.assign", payload=assign,
-                                       correlation_id=task["correlation_id"], priority=task["priority"],
-                                       risk_class=task["risk_class"]))
+    env = sign_envelope(
+        build_envelope(
+            source="A01@runner",
+            target=agent["id"],
+            msg_type="task.assign",
+            payload=assign,
+            correlation_id=task["correlation_id"],
+            priority=task["priority"],
+            risk_class=task["risk_class"],
+        )
+    )
     rework = ""
     if task["rework_loops"] and notes.get("feedback"):
-        rework = "\n## Rework feedback (CHANGES_REQUESTED)\nAddress every finding below before reporting IN_REVIEW:\n" \
-                 + json.dumps(notes["feedback"], indent=2)
+        rework = "\n## Rework feedback (CHANGES_REQUESTED)\nAddress every finding below before reporting IN_REVIEW:\n" + json.dumps(
+            notes["feedback"], indent=2
+        )
     lane_note = lane_section(notes)
     sandbox_note = ""
     _sb_binding = notes.get("sandbox_binding")
     if isinstance(_sb_binding, dict) and _sb_binding.get("sandbox_id"):
         # Realm sandbox lane (W3): this task is bound to an active Realm sandbox. In this slice the session itself
         # runs on the host; sandboxed commands run through swarm.realm.exec_in_sandbox (best-effort helper).
-        sandbox_note = (f"\n## Realm sandbox lane\nThis task is bound to Realm sandbox `{_sb_binding['sandbox_id']}`"
-                        f" (project `{_sb_binding.get('project') or ''}`, profile `{_sb_binding.get('profile') or ''}`"
-                        + (f", Realm session `{_sb_binding['session_id']}`" if _sb_binding.get("session_id") else "")
-                        + "). The session runs on the host in this slice; to run a command inside the sandbox, use "
-                          "`swarm.realm.exec_in_sandbox(sandbox_id, argv)` (argv list, never a shell string).\n")
+        sandbox_note = (
+            f"\n## Realm sandbox lane\nThis task is bound to Realm sandbox `{_sb_binding['sandbox_id']}`"
+            f" (project `{_sb_binding.get('project') or ''}`, profile `{_sb_binding.get('profile') or ''}`"
+            + (f", Realm session `{_sb_binding['session_id']}`" if _sb_binding.get("session_id") else "")
+            + "). The session runs on the host in this slice; to run a command inside the sandbox, use "
+            "`swarm.realm.exec_in_sandbox(sandbox_id, argv)` (argv list, never a shell string).\n"
+        )
     workbook_note = ""
     workbook_ref = notes.get("workbook_ref")
     if workbook_ref:
         from swarm.workbook import render_brief, verify_workbook
         from swarm.manifest import load_manifest
+
         verified = verify_workbook(workbook_ref)
         if verified is not None:
             # A workbook_ref supersedes the path-list form: the verified steps are the brief.
             workbook_note = (
                 "## Workbook steps - work these in order, evidence for every check\n"
                 f"{render_brief(verified, load_manifest())}\n"
-                "Report each step in your result JSON as \"workbook_steps\": "
-                "[{\"step_id\": \"<id>\", \"state\": \"started|check-passed|check-failed|evidence-attached\", "
-                "\"evidence\": \"...\"}]. A check-passed or evidence-attached step must carry evidence, and steps "
+                'Report each step in your result JSON as "workbook_steps": '
+                '[{"step_id": "<id>", "state": "started|check-passed|check-failed|evidence-attached", '
+                '"evidence": "..."}]. A check-passed or evidence-attached step must carry evidence, and steps '
                 "are sequential: a passing step requires every prior step already passing.\n"
             )
     if not workbook_note:
@@ -392,19 +590,21 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
                 f"{listed}\n"
                 "If any listed file is missing or unreadable, finish FAILED with error code E-DEP, "
                 "naming the missing or unreadable path, and do no domain work.\n"
-                "Include in your result JSON a \"workbook_digests\" object mapping each listed absolute path to the "
+                'Include in your result JSON a "workbook_digests" object mapping each listed absolute path to the '
                 "lowercase hex sha256 of that file's bytes, computed after reading it. An IN_REVIEW result without a "
                 "matching digest for every listed workbook is refused mechanically.\n"
             )
     gate_note = ""
     if notes.get("gate"):
-        gate_note = (f"\n## Gate instructions\nYou are issuing the **{notes['gate']}** gate for tasks {notes['gate_for']}. "
-                     f"Run your gate script with `--task-id {task['task_id']}` (this gate task's own id) to see its findings; "
-                     f"in this headless session it records nothing. After the session the runner re-runs it with the "
-                     f"signing key and records the verdict on each gate_for target. Then report one JSON with "
-                     f"`\"gate\": \"{notes['gate']}\"` and `\"verdicts\": {{\"<target_task_id>\": {{\"verdict\": \"pass|fail\", \"findings\": [...]}}}}` "
-                     f"(advisory: fail findings become rework feedback, review findings are passed to the review gate "
-                     f"script; only script-written verdicts count).")
+        gate_note = (
+            f"\n## Gate instructions\nYou are issuing the **{notes['gate']}** gate for tasks {notes['gate_for']}. "
+            f"Run your gate script with `--task-id {task['task_id']}` (this gate task's own id) to see its findings; "
+            f"in this headless session it records nothing. After the session the runner re-runs it with the "
+            f"signing key and records the verdict on each gate_for target. Then report one JSON with "
+            f'`"gate": "{notes["gate"]}"` and `"verdicts": {{"<target_task_id>": {{"verdict": "pass|fail", "findings": [...]}}}}` '
+            f"(advisory: fail findings become rework feedback, review findings are passed to the review gate "
+            f"script; only script-written verdicts count)."
+        )
     handover_note = handover_section(task, repo)
     bundle_note = pstack_bundle_section(task, agent["id"])
     if bundle_note and workbook_note:
@@ -414,23 +614,26 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
     recall_note = recall_section(task, store)
     fabric_line = fabric_frontier_line(repo, task["correlation_id"], notes)
     fabric_note = f"{fabric_line}\n" if fabric_line else ""
-    return substrate_memory_section(repo, task["correlation_id"]) + f"""# task.assign (signed envelope)
+    return (
+        substrate_memory_section(repo, task["correlation_id"])
+        + f"""# task.assign (signed envelope)
 ```json
 {json.dumps(env, indent=2)}
 ```
 
 ## Brief
-{notes.get('brief_excerpt', '')}
+{notes.get("brief_excerpt", "")}
 {fabric_note}{lane_note}{sandbox_note}{workbook_note}{bundle_note}{recall_note}
 ## Working repository
 {repo}
-Swarm runtime lives at {ROOT} (scripts: `python3 {ROOT}/scripts/<script>.py --root {repo} --task-id {task['task_id']} --correlation-id {task['correlation_id']} --json`).
+Swarm runtime lives at {ROOT} (scripts: `python3 {ROOT}/scripts/<script>.py --root {repo} --task-id {task["task_id"]} --correlation-id {task["correlation_id"]} --json`).
 
 ## Upstream artifacts
 {upstream_context(store, task)}{handoffs}{handover_note}
 {gate_note}{rework}
 
 Execute the task per your agent instructions and finish with your summary and the single ```json result block."""
+    )
 
 
 def _witness_engine(engine: str) -> None:
@@ -450,6 +653,7 @@ def preflight_signing() -> None:
     ``--dry-run`` signs task.assign too, so it takes the same check. Nothing here claims a task.
     """
     from swarm.envelope import validate_signing_key, insecure_dev_key, real_key_configured
+
     err = validate_signing_key()
     if err:
         raise SwarmError(ErrorCode.E_POLICY, err)
@@ -475,8 +679,11 @@ def preflight_auth(claude_bin: str) -> None:
         _LOG.debug("claude auth status unavailable (%s: %s); continuing", type(exc).__name__, exc)
         return
     if status.get("loggedIn") is False:
-        raise SwarmError(ErrorCode.E_DEP, "claude CLI is not logged in — run `claude login` (or `claude setup-token` for headless use) "
-                                          "or export ANTHROPIC_API_KEY; use --dry-run to simulate without credentials")
+        raise SwarmError(
+            ErrorCode.E_DEP,
+            "claude CLI is not logged in — run `claude login` (or `claude setup-token` for headless use) "
+            "or export ANTHROPIC_API_KEY; use --dry-run to simulate without credentials",
+        )
 
 
 RUNTIMES = ("claude", "grok", "omp")
@@ -502,8 +709,12 @@ def resolve_runtime(explicit: str) -> str:
 
 
 def runtime_bin(runtime: str, args) -> str:
-    return {"claude": getattr(args, "claude_bin", "claude"), "grok": getattr(args, "grok_bin", "grok"),
-            "omp": getattr(args, "omp_bin", "omp")}[runtime]
+    return {
+        "claude": getattr(args, "claude_bin", "claude"),
+        "grok": getattr(args, "grok_bin", "grok"),
+        "omp": getattr(args, "omp_bin", "omp"),
+    }[runtime]
+
 
 def unsupported_approval(runtime: str, args) -> tuple[ErrorCode, str] | None:
     """The named refusal for an unsupported transport or bypass mode, as (code, message); None when it may be dispatched."""
@@ -521,7 +732,6 @@ def validate_runtime_approval(runtime: str, args) -> None:
     refused = unsupported_approval(runtime, args)
     if refused is not None:
         raise SwarmError(*refused)
-
 
 
 def omp_agent(slug: str, sdir: Path) -> tuple[str, Path]:
@@ -544,7 +754,7 @@ def omp_agent(slug: str, sdir: Path) -> tuple[str, Path]:
     # atomic: parallel tasks of one agent rewrite the same file while an earlier child may be reading it
     tmp = body.with_name(f".{slug}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        tmp.write_text(raw[fm.end():], encoding="utf-8")
+        tmp.write_text(raw[fm.end() :], encoding="utf-8")
         os.replace(tmp, body)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -552,8 +762,9 @@ def omp_agent(slug: str, sdir: Path) -> tuple[str, Path]:
     return ",".join(tools), body
 
 
-def headless_command(runtime: str, agent: dict, repo: Path, sdir: Path, args,
-                     prompt_file: Path | None = None) -> tuple[list[str], dict, Path]:
+def headless_command(
+    runtime: str, agent: dict, repo: Path, sdir: Path, args, prompt_file: Path | None = None
+) -> tuple[list[str], dict, Path]:
     """(argv, env, cwd) of one agent session; the prompt goes on stdin, or for grok in `prompt_file`. Shared by the
     live path and --dry-run.
 
@@ -571,14 +782,13 @@ def headless_command(runtime: str, agent: dict, repo: Path, sdir: Path, args,
     controller_env = dict(os.environ)
     deny_metadata = signer_deny_metadata(controller_env) if runtime == "omp" else None
     env, _source, _problem = workspace.child_env(
-        {k: v for k, v in controller_env.items()
-         if k not in AGENT_SESSION_STRIPPED and k != SIGNER_DENY_PATHS}, repo, agent["id"])
+        {k: v for k, v in controller_env.items() if k not in AGENT_SESSION_STRIPPED and k != SIGNER_DENY_PATHS}, repo, agent["id"]
+    )
     if deny_metadata is not None:
         env[SIGNER_DENY_PATHS] = deny_metadata
     env.pop("SWARM_SUBSTRATE_AGENT", None)  # never inherit another process's MCP authorization marker
     # SWARM_AGENT: the session's agent identity; the omp swarm_gate tool runs only that agent's gate (WR-03)
-    env.update(SWARM_DIR=str(sdir), SWARM_CHILD="1", SWARM_AGENT_SESSION="1", SWARM_AGENT=slug,
-               AIO_UPLIFT="0", AIO_SWARM="0")
+    env.update(SWARM_DIR=str(sdir), SWARM_CHILD="1", SWARM_AGENT_SESSION="1", SWARM_AGENT=slug, AIO_UPLIFT="0", AIO_SWARM="0")
     model = ["--model", args.model] if args.model else []
     binary = runtime_bin(runtime, args)
     disabled = (env.get("SUBSTRATE_DISABLED") or "").strip() == "1"
@@ -591,8 +801,23 @@ def headless_command(runtime: str, agent: dict, repo: Path, sdir: Path, args,
         # the assignment is read from a file: grok's single-prompt interface does not read this runner's stdin
         # grok works only in its cwd (it refuses --add-dir), so the session runs in the workspace that holds .grok/agents
         prompt_argv = ["--prompt-file", str(prompt_file)] if prompt_file is not None else []
-        return [binary, *prompt_argv, "--agent", slug, "--output-format", "json",
-                "--permission-mode", args.permission_mode, "--max-turns", str(args.max_turns), *model], env, repo
+        return (
+            [
+                binary,
+                *prompt_argv,
+                "--agent",
+                slug,
+                "--output-format",
+                "json",
+                "--permission-mode",
+                args.permission_mode,
+                "--max-turns",
+                str(args.max_turns),
+                *model,
+            ],
+            env,
+            repo,
+        )
     if runtime == "omp":
         if wired and env.get(workspace.TOKEN):
             env["SWARM_SUBSTRATE_AGENT"] = slug
@@ -600,14 +825,45 @@ def headless_command(runtime: str, agent: dict, repo: Path, sdir: Path, args,
         # omp aborts cleanly before the python timeout: a 10% margin of 5–60 s, never below 1 s (WR-03)
         margin = min(60, max(5, args.task_timeout // 10))
         # -e spelled as omp's absolute root path: omp dedups extension roots by that string, not realpath (D-01)
-        return [binary, "-p", "--mode", "json", "--no-title",
-                "-e", str((ROOT / "omp").resolve()), "--cwd", str(repo),
-                "--approval-mode", getattr(args, "approval_mode", "write"),
-                "--tools", tools, "--append-system-prompt", str(body),
-                "--max-time", f"{max(1, args.task_timeout - margin)}s", *model], env, repo
-    cmd = [binary, "-p", "--agent", slug, "--output-format", "json",
-           "--permission-mode", args.permission_mode, "--max-turns", str(args.max_turns),
-           "--add-dir", str(ROOT), *model]
+        return (
+            [
+                binary,
+                "-p",
+                "--mode",
+                "json",
+                "--no-title",
+                "-e",
+                str((ROOT / "omp").resolve()),
+                "--cwd",
+                str(repo),
+                "--approval-mode",
+                getattr(args, "approval_mode", "write"),
+                "--tools",
+                tools,
+                "--append-system-prompt",
+                str(body),
+                "--max-time",
+                f"{max(1, args.task_timeout - margin)}s",
+                *model,
+            ],
+            env,
+            repo,
+        )
+    cmd = [
+        binary,
+        "-p",
+        "--agent",
+        slug,
+        "--output-format",
+        "json",
+        "--permission-mode",
+        args.permission_mode,
+        "--max-turns",
+        str(args.max_turns),
+        "--add-dir",
+        str(ROOT),
+        *model,
+    ]
     allowed = [t.strip() for t in (args.allowed_tools or "").split(",") if t.strip()]
     if wired:
         cmd += ["--mcp-config", str(workspace.mcp_config(repo, runtime)), "--strict-mcp-config"]
@@ -642,8 +898,11 @@ def omp_stream_text(stdout: str) -> tuple[str, dict]:
     assistants = [m for m in messages if m.get("role") == "assistant"]
     last = assistants[-1] if assistants else {}
     content = last.get("content") or []
-    text = content if isinstance(content, str) else "\n".join(
-        p.get("text") or "" for p in content if isinstance(p, dict) and p.get("type") == "text")
+    text = (
+        content
+        if isinstance(content, str)
+        else "\n".join(p.get("text") or "" for p in content if isinstance(p, dict) and p.get("type") == "text")
+    )
     meta["total_cost_usd"] = sum(((m.get("usage") or {}).get("cost") or {}).get("total") or 0 for m in assistants)
     meta["is_error"] = last.get("stopReason") in ("error", "aborted")
     for m in reversed(messages):
@@ -811,8 +1070,17 @@ class ChildGroup:
     def __init__(self, cmd: list[str], *, cwd, env: dict, stdin=subprocess.PIPE, text: bool = True):
         # text streams are block-buffered, so a short stderr line is invisible until the child exits. The agent
         # session is read unbuffered (text=False) so an extension-load failure can stop it while it is still running.
-        self.proc = subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text,
-                                     bufsize=-1 if text else 0, cwd=cwd, env=env, start_new_session=True)
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=text,
+            bufsize=-1 if text else 0,
+            cwd=cwd,
+            env=env,
+            start_new_session=True,
+        )
         self.pgid = self.proc.pid
         self.stopped: list[str] = []
         self._lock = threading.Lock()
@@ -901,7 +1169,7 @@ class StderrScan:
         with self._lock:
             if self._message is not None or not chunk:
                 return self._message
-            self._buf = (self._buf + chunk)[-self._window:]
+            self._buf = (self._buf + chunk)[-self._window :]
             found = self._pattern.search(self._buf)
             if found:
                 self._message = found.group(1)[:500]
@@ -935,8 +1203,7 @@ def _write_stdin(proc: subprocess.Popen, prompt: str) -> None:
                 pass
 
 
-def _drain(stream, parts: list[str], scan: StderrScan | None, tap: OmpActivity | None = None,
-           read_faults: list[str] | None = None) -> None:
+def _drain(stream, parts: list[str], scan: StderrScan | None, tap: OmpActivity | None = None, read_faults: list[str] | None = None) -> None:
     """Read an unbuffered binary pipe and append decoded text as it arrives, not when the child exits. `scan` and
     `tap` see each piece as it lands; a fault in `tap` (a display feed) never stops the drain. A read fault ends the
     drain and is recorded in `read_faults`."""
@@ -987,8 +1254,9 @@ def session_output(runtime: str, stdout: str, stderr: str, returncode) -> tuple[
         # grok's --output-format json: the reply is `text`, the session is `sessionId`, and success is stopReason
         # end_turn (there is no is_error). A session that never started is {"type": "error", "message": ...}.
         failed = data.get("type") == "error" or data.get("stopReason") != "end_turn"
-        meta.update(total_cost_usd=data.get("total_cost_usd"), num_turns=data.get("num_turns"), is_error=failed,
-                    session_id=data.get("sessionId"))
+        meta.update(
+            total_cost_usd=data.get("total_cost_usd"), num_turns=data.get("num_turns"), is_error=failed, session_id=data.get("sessionId")
+        )
         return str(data.get("message" if data.get("type") == "error" else "text") or ""), meta
     if isinstance(data, dict):
         meta.update({k: data.get(k) for k in ("total_cost_usd", "duration_ms", "num_turns", "is_error", "session_id")})
@@ -1117,10 +1385,10 @@ def dry_run_invocation(task: dict, agent: dict, repo: Path, sdir: Path, args) ->
     # names only: the live child env drops these, so a replay from the runner's shell must too (WR-06, INST-03).
     # SUBSTRATE_TOKEN is not unset only when the agent has an own credential: the operator sources the agent's env file
     # for it before replay. When the agent has no credential, the runner's token is unset so replay does not borrow it.
-    stripped = [*AGENT_SESSION_STRIPPED, *sorted(
-        k for k in os.environ
-        if workspace.carries_token(k) and (token is not None and k != workspace.TOKEN or token is None)
-    )]
+    stripped = [
+        *AGENT_SESSION_STRIPPED,
+        *sorted(k for k in os.environ if workspace.carries_token(k) and (token is not None and k != workspace.TOKEN or token is None)),
+    ]
     unset = " ".join(f"-u {k}" for k in stripped)
     disabled = (env.get("SUBSTRATE_DISABLED") or "").strip() == "1"
     if runtime == "omp" and not disabled and workspace.projected_mcp(repo, runtime) and token is not None:
@@ -1130,8 +1398,11 @@ def dry_run_invocation(task: dict, agent: dict, repo: Path, sdir: Path, args) ->
     keys = [*CHILD_ENV_KEYS, *(["SWARM_SUBSTRATE_AGENT"] if "SWARM_SUBSTRATE_AGENT" in env else [])]
     deltas = " ".join(f"{k}={shlex.quote(env[k])}" for k in keys if k in env)
     stdin = sdir / "assignments" / f"{task['task_id']}.a{task['attempt']}.md"
-    print(f"dry-run {task['task_id']} [{agent['id']}]: env {unset} {deltas} {shlex.join(cmd)} < {shlex.quote(str(stdin))}",
-          file=sys.stderr, flush=True)
+    print(
+        f"dry-run {task['task_id']} [{agent['id']}]: env {unset} {deltas} {shlex.join(cmd)} < {shlex.quote(str(stdin))}",
+        file=sys.stderr,
+        flush=True,
+    )
     source_str = f"from {source}" if token is not None else f"none ({problem})"
     print(f"dry-run {task['task_id']} [{agent['id']}] SUBSTRATE_TOKEN: {source_str}", file=sys.stderr, flush=True)
     return {"dry_run": True, "runtime": runtime, "argv": cmd}
@@ -1144,20 +1415,33 @@ def canned_result(task: dict, agent: dict) -> str:
         verdicts = {}
         for t in notes["gate_for"]:
             if f"{t}:{notes['gate']}" in fails:
-                verdicts[t] = {"verdict": "fail", "findings": [{"id": "SIM-1", "severity": "major", "kind": "functional",
-                                                                "summary": "simulated gate failure"}]}
+                verdicts[t] = {
+                    "verdict": "fail",
+                    "findings": [{"id": "SIM-1", "severity": "major", "kind": "functional", "summary": "simulated gate failure"}],
+                }
             else:
                 verdicts[t] = {"verdict": "pass", "findings": []}
-        payload = {"gate": notes["gate"], "task_id": task["task_id"], "state": "IN_REVIEW",
-                   "verdicts": verdicts, "summary_md": f"dry-run {notes['gate']} gate"}
+        payload = {
+            "gate": notes["gate"],
+            "task_id": task["task_id"],
+            "state": "IN_REVIEW",
+            "verdicts": verdicts,
+            "summary_md": f"dry-run {notes['gate']} gate",
+        }
     else:
-        payload = {"task_id": task["task_id"], "state": "IN_REVIEW",
-                   "outputs": [{"kind": task["capability"], "uri": f"dry://{task['task_id']}", "version": "1", "digest": ""}],
-                   "metrics": {}, "summary_md": f"dry-run output of {agent['id']} for {task['title']}"}
+        payload = {
+            "task_id": task["task_id"],
+            "state": "IN_REVIEW",
+            "outputs": [{"kind": task["capability"], "uri": f"dry://{task['task_id']}", "version": "1", "digest": ""}],
+            "metrics": {},
+            "summary_md": f"dry-run output of {agent['id']} for {task['title']}",
+        }
         if task["capability"] == "code.patch":
             payload["outputs"][0]["digest"] = "sha256:dry-run"
-            payload["evidence"] = {"tests": {"command": "dry-run", "exit_code": 0, "passed": 1, "failed": 0},
-                                   "deslop": {"performed": True, "tool": "dry-run"}}
+            payload["evidence"] = {
+                "tests": {"command": "dry-run", "exit_code": 0, "passed": 1, "failed": 0},
+                "deslop": {"performed": True, "tool": "dry-run"},
+            }
     workbooks = notes.get("required_workbooks") or []
     if workbooks:
         digests = {}
@@ -1178,20 +1462,28 @@ def run_gate_script(task, repo, sdir, *, dry_run, per_target_findings=None, time
     LeaseStopped."""
     gate = task["notes_json"]["gate"]
     script = ROOT / "scripts" / f"{GATE_SCRIPTS[gate]}.py"
-    cmd = [sys.executable, str(script), *(["--dry-run"] if dry_run else []), "--task-id", task["task_id"],
-           "--correlation-id", task["correlation_id"], "--root", str(repo), "--json"]
+    cmd = [
+        sys.executable,
+        str(script),
+        *(["--dry-run"] if dry_run else []),
+        "--task-id",
+        task["task_id"],
+        "--correlation-id",
+        task["correlation_id"],
+        "--root",
+        str(repo),
+        "--json",
+    ]
     for path in task["notes_json"].get("subject_paths") or []:
         if gate not in ("review", "security"):
-            raise SwarmError(ErrorCode.E_CONTRACT, "subject_paths only apply to review and security",
-                             task_id=task["task_id"])
+            raise SwarmError(ErrorCode.E_CONTRACT, "subject_paths only apply to review and security", task_id=task["task_id"])
         cmd += ["--path", path]
 
     if per_target_findings is not None:
         cmd += ["--per-target-findings", str(per_target_findings)]
     # the autonomous hook starts this runner with SWARM_CHILD=1; the runner's own gate run must still record
     # T-06-19: the gate's own --task-id and --correlation-id are passed below; an inherited default must not name the parent's task
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("SWARM_AGENT_SESSION", "SWARM_CHILD", "SWARM_TASK_ID", "SWARM_CORRELATION_ID")}
+    env = {k: v for k, v in os.environ.items() if k not in ("SWARM_AGENT_SESSION", "SWARM_CHILD", "SWARM_TASK_ID", "SWARM_CORRELATION_ID")}
     env["SWARM_DIR"] = str(Path(sdir).resolve())
     group = ChildGroup(cmd, cwd=None, env=env, stdin=subprocess.DEVNULL)
     try:
@@ -1210,8 +1502,7 @@ def run_gate_script(task, repo, sdir, *, dry_run, per_target_findings=None, time
         raise LeaseStopped(group.stopped[0], "", {"lease_stopped": group.stopped[0]})
     rc = group.proc.returncode
     if rc == 2 or rc < 0 or rc >= 129:  # 1 means findings; signals must never accept a partially written release plan
-        raise SwarmError(ErrorCode.E_CONTRACT, f"{script.name} failed (exit {rc}): {(out or err)[-400:]}",
-                         task_id=task["task_id"])
+        raise SwarmError(ErrorCode.E_CONTRACT, f"{script.name} failed (exit {rc}): {(out or err)[-400:]}", task_id=task["task_id"])
 
 
 FINDINGS_GATES = ("review", "quality", "security")
@@ -1323,15 +1614,16 @@ def gate_findings_file(task: dict, text: str, sdir: Path, emit) -> Path | None:
     if synthesized:
         emit("gate.findings.synthesized", {"task_id": task["task_id"], "synthesized": synthesized})
     if stray:
-        emit("gate.findings.unattributed", {"task_id": task["task_id"], "keys": stray, "applied_to": gate_for,
-                                            "findings": len(unattributed)})
-    path = write_evidence(sdir, task['task_id'], task['attempt'], json.dumps(per_target, indent=2),
-                           ".findings.json")
+        emit(
+            "gate.findings.unattributed", {"task_id": task["task_id"], "keys": stray, "applied_to": gate_for, "findings": len(unattributed)}
+        )
+    path = write_evidence(sdir, task["task_id"], task["attempt"], json.dumps(per_target, indent=2), ".findings.json")
     return path
 
 
-def dispatchable(store: TaskStore, corr: str, emit, handoffs=None, *, skip=frozenset(),
-                 stop_requested: Callable[[], bool] | None = None) -> list[dict]:
+def dispatchable(
+    store: TaskStore, corr: str, emit, handoffs=None, *, skip=frozenset(), stop_requested: Callable[[], bool] | None = None
+) -> list[dict]:
     """Tasks to dispatch now: ready (PLANNED/RETRY with their dependencies met), reworks, and FAILED tasks with attempts
     left (moved to RETRY here); FAILED tasks out of attempts are escalated. Tasks named in `skip` (the scheduler's
     in-flight dispatches) are left exactly as they are.
@@ -1360,12 +1652,20 @@ def dispatchable(store: TaskStore, corr: str, emit, handoffs=None, *, skip=froze
             # FAILED normally released the lease already. If one remains, keep it until the escalation packet lands.
             with leases.transition(tid) if leases is not None else nullcontext():
                 store.transition(tid, S.ESCALATED, reason="max_attempts reached")
-                emit("escalation.request", {"task_id": tid, "reason_code": "E-CONTRACT", "evidence": ["max_attempts reached"],
-                                            "options": ["human review", "cancel", "re-plan"]})
+                emit(
+                    "escalation.request",
+                    {
+                        "task_id": tid,
+                        "reason_code": "E-CONTRACT",
+                        "evidence": ["max_attempts reached"],
+                        "options": ["human review", "cancel", "re-plan"],
+                    },
+                )
                 if handoffs is not None:
                     failed = [h["reason"] for h in store.history(tid) if h["to_state"] == S.FAILED.value]
-                    handoffs.escalated(tid, reason="max_attempts reached"
-                                       + (f"; last failure: {failed[-1]}" if failed and failed[-1] else ""))
+                    handoffs.escalated(
+                        tid, reason="max_attempts reached" + (f"; last failure: {failed[-1]}" if failed and failed[-1] else "")
+                    )
                 if leases is not None:
                     leases.settle(tid)
     return ready
@@ -1385,6 +1685,7 @@ def _fabric_order_batch(batch: list[tuple[dict, dict]]) -> list[tuple[dict, dict
     try:
         from swarm import fabric as _fabric
         from swarm import runlog as _runlog
+
         estimates: dict[str, Any] = {}
         for task, _agent in batch:
             entry = (task.get("notes_json") or {}).get("cost_estimate")
@@ -1398,10 +1699,14 @@ def _fabric_order_batch(batch: list[tuple[dict, dict]]) -> list[tuple[dict, dict
         try:
             _runlog.emit(
                 "wave.predicted",
-                {"predicted_makespan_s": predicted, "line": f"wave predicted_makespan_s={predicted} (fabric)",
-                 "task_ids": ordered_ids,
-                 "correlation_id": (batch[0][0].get("correlation_id") if batch else None)},
-                source="swarm.fabric")
+                {
+                    "predicted_makespan_s": predicted,
+                    "line": f"wave predicted_makespan_s={predicted} (fabric)",
+                    "task_ids": ordered_ids,
+                    "correlation_id": (batch[0][0].get("correlation_id") if batch else None),
+                },
+                source="swarm.fabric",
+            )
         except Exception:  # noqa: BLE001 - the prediction line never disturbs dispatch
             pass
         return reordered
@@ -1409,9 +1714,17 @@ def _fabric_order_batch(batch: list[tuple[dict, dict]]) -> list[tuple[dict, dict
         return batch
 
 
-def select_batch(store: TaskStore, ready: list[dict], max_parallel: int, leases, *, running: dict[str, int] | None = None,
-                 claims: ClaimStore | None = None, skipped: dict[str, str] | None = None,
-                 stop_requested: Callable[[], bool] | None = None) -> tuple[list[tuple[dict, dict]], list[str]]:
+def select_batch(
+    store: TaskStore,
+    ready: list[dict],
+    max_parallel: int,
+    leases,
+    *,
+    running: dict[str, int] | None = None,
+    claims: ClaimStore | None = None,
+    skipped: dict[str, str] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
+) -> tuple[list[tuple[dict, dict]], list[str]]:
     """(task, agent) pairs to dispatch now, and the tasks left waiting on a lease.
 
     `max_parallel` is the number of free global slots. The same agent fills more than one of them, up to that
@@ -1524,8 +1837,9 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             _sandbox_transport = getattr(args, "sandbox_transport", None)
             _sandbox_binding = realm.Resolver(transport=_sandbox_transport or realm.default_transport).resolve(_sandbox_req)
         except SwarmError as e:
-            ctx.emit("sandbox.refused", {"task_id": tid, "reason": str(e)[:500],
-                                         **{k: v for k, v in e.details.items() if isinstance(v, str)}})
+            ctx.emit(
+                "sandbox.refused", {"task_id": tid, "reason": str(e)[:500], **{k: v for k, v in e.details.items() if isinstance(v, str)}}
+            )
             # reach FAILED legally (CREATED/VALIDATED/RETRY cannot enter FAILED directly)
             state = task["state"]
             if state == S.CREATED.value:
@@ -1547,9 +1861,13 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
     # plus the grace. Every other task is one timeout plus the grace.
     started = time.time()
     timeouts = 2 if task["notes_json"].get("gate") else 1
-    store.set_notes(tid, running=started,
-                    running_deadline=started + timeouts * args.task_timeout + RUNNING_DEADLINE_GRACE_S,
-                    dry_run=bool(args.dry_run), retry_after=None)
+    store.set_notes(
+        tid,
+        running=started,
+        running_deadline=started + timeouts * args.task_timeout + RUNNING_DEADLINE_GRACE_S,
+        dry_run=bool(args.dry_run),
+        retry_after=None,
+    )
     if _sandbox_binding is not None:
         # claim record gains sandbox provenance; the session-id event lets substrate S2 join graph -> Realm audit root
         store.set_notes(tid, sandbox_binding=_sandbox_binding.to_record())
@@ -1571,8 +1889,9 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         if handoffs is not None:  # sent before the session starts, so its own context already holds them
             handoffs.dispatched(task, agent["id"])
             context = handoffs.context(tid, agent["id"])
-        prompt = assignment_prompt(store, task, agent, workspace, lease_s=leases.lease_s(tid) if leases is not None else None,
-                                   handoffs=context)
+        prompt = assignment_prompt(
+            store, task, agent, workspace, lease_s=leases.lease_s(tid) if leases is not None else None, handoffs=context
+        )
         (sdir / "assignments").mkdir(parents=True, exist_ok=True)
         write_text_atomic(sdir / "assignments" / f"{tid}.a{task['attempt']}.md", prompt)
         if args.dry_run:
@@ -1590,20 +1909,17 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         else:
             watch.check(text, meta)  # lost before the session spawned: it never starts
             text, meta = run_agent_headless(agent, prompt, workspace, args, on_session=watch.attach)
-        write_evidence(sdir, tid, task['attempt'], text or "")
+        write_evidence(sdir, tid, task["attempt"], text or "")
         result, err = None, None
         try:
             result = validate_result(parse_result(text), task_id=tid)
         except SwarmError as e:
             err = e
         if meta.get("yield_error"):  # D-02: an error yield is E-CONTRACT, whatever json the text carries (WR-02)
-            result, err = None, SwarmError(ErrorCode.E_CONTRACT, f"agent yielded an error: {meta['yield_error']}"[:500],
-                                           task_id=tid)
+            result, err = None, SwarmError(ErrorCode.E_CONTRACT, f"agent yielded an error: {meta['yield_error']}"[:500], task_id=tid)
         elif meta.get("is_error") or meta.get("returncode"):
-            result, err = None, SwarmError(ErrorCode.E_CONTRACT, f"agent session reported error (rc={meta.get('returncode')})",
-                                           task_id=tid)
-        if err is not None and not meta.get("yield_error") and not args.dry_run \
-                and (meta.get("is_error") or meta.get("returncode")):
+            result, err = None, SwarmError(ErrorCode.E_CONTRACT, f"agent session reported error (rc={meta.get('returncode')})", task_id=tid)
+        if err is not None and not meta.get("yield_error") and not args.dry_run and (meta.get("is_error") or meta.get("returncode")):
             # backpressure (7): a failed session whose output reports a provider rate limit or overload is E-CAPACITY,
             # transient, and tells the scheduler to shrink its parallelism. A session that finished cleanly is never
             # read for the marker: a task about rate limiting would trip it.
@@ -1611,20 +1927,36 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             if hit is not None:
                 if handle is not None:
                     handle.rate_limited = hit
-                result, err = None, SwarmError(ErrorCode.E_CAPACITY, "provider rate limit or overload"
-                                               + (f" (retry after {hit:g}s)" if hit else ""), task_id=tid)
+                result, err = (
+                    None,
+                    SwarmError(
+                        ErrorCode.E_CAPACITY, "provider rate limit or overload" + (f" (retry after {hit:g}s)" if hit else ""), task_id=tid
+                    ),
+                )
         if meta.get("extension_error"):  # T-06-06: an unguarded session's result is never applied, nor its gate recorded
             # E-POLICY is permanent: is_transient never schedules a re-dispatch, so the session is not run again unguarded
-            msg = ("guard extension failed to load; the session was stopped before it could act: "
-                   f"{meta['extension_error']}")[:500]
+            msg = (f"guard extension failed to load; the session was stopped before it could act: {meta['extension_error']}")[:500]
             result, err = None, SwarmError(ErrorCode.E_POLICY, msg, task_id=tid)
         # CR-04: record a gate only for a session that completed and asked to finish it — a crashed, errored or
         # BLOCKED/FAILED gate session gets no script run, so its targets keep the gate absent
-        if (not args.dry_run and task["notes_json"].get("gate") and result is not None
-                and result["state"] == S.IN_REVIEW.value and not meta.get("is_error") and not meta.get("returncode")):
+        if (
+            not args.dry_run
+            and task["notes_json"].get("gate")
+            and result is not None
+            and result["state"] == S.IN_REVIEW.value
+            and not meta.get("is_error")
+            and not meta.get("returncode")
+        ):
             # WR-12: the key-holding runner, not the agent, records this gate — once per dispatch, still leased
-            run_gate_script(task, repo, sdir, dry_run=False, timeout=args.task_timeout,
-                            per_target_findings=gate_findings_file(task, text, sdir, ctx.emit), on_process=watch.attach)
+            run_gate_script(
+                task,
+                repo,
+                sdir,
+                dry_run=False,
+                timeout=args.task_timeout,
+                per_target_findings=gate_findings_file(task, text, sdir, ctx.emit),
+                on_process=watch.attach,
+            )
         ctx.emit("task.result.raw", {"task_id": tid, "agent": agent["id"], "meta": meta})
         store.set_notes(tid, meta=meta)
         raw_recorded = True
@@ -1632,11 +1964,10 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             if result is None:
                 outcome = reject(store, tid, attempt=task["attempt"], reason=str(err), mode="headless", emit=ctx.emit)
             else:
-                outcome = apply_result(store, task, agent_id=agent["id"], result=result, meta=meta, emit=ctx.emit,
-                                       mode="headless")
+                outcome = apply_result(store, task, agent_id=agent["id"], result=result, meta=meta, emit=ctx.emit, mode="headless")
     except AgentTimeout as e:
         # WR-04: keep what the session wrote before its process group was killed
-        write_evidence(sdir, tid, task['attempt'], e.text or "")
+        write_evidence(sdir, tid, task["attempt"], e.text or "")
         ctx.emit("task.result.raw", {"task_id": tid, "agent": agent["id"], "meta": e.meta})
         store.set_notes(tid, meta=e.meta)
         store.transition(tid, S.FAILED, reason="E-TIMEOUT: task_timeout exceeded")
@@ -1645,7 +1976,7 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         # LEASE-06: the substrate says another session (or nobody) holds the node, or the task moved on elsewhere, so
         # this result is never applied, whether the stop came during the session, the gate script or before the write
         text, meta = e.text or text, {**meta, **e.meta}
-        write_evidence(sdir, tid, task['attempt'], text or "")
+        write_evidence(sdir, tid, task["attempt"], text or "")
         if not raw_recorded:
             ctx.emit("task.result.raw", {"task_id": tid, "agent": agent["id"], "meta": meta})
         store.set_notes(tid, meta=meta)
@@ -1665,6 +1996,16 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         if leases is not None:
             leases.watch(tid, None)
         store.set_notes(tid, running=None, running_deadline=None)
+    # X2 hindsight write-back: the ONE unit-close call site. Builds + offers the lane lesson
+    # fail-open — memory down, a skipped offer and any error only record notes["hindsight"].
+    try:
+        _close_task = store.get(tid)
+    except Exception:  # noqa: BLE001 - fall back to the in-hand row; the offer itself is armored
+        _close_task = task
+    try:
+        offer_hindsight_at_close(store, _close_task, outcome, result=locals().get("result"), emit=getattr(ctx, "emit", None))
+    except Exception:  # noqa: BLE001 - hindsight never gates unit close
+        pass
     return tid, agent["id"], outcome
 
 
@@ -1711,8 +2052,7 @@ def _expired_running(notes: dict, now: float, stale_s: float) -> tuple[float, fl
     return running, deadline
 
 
-def recover_stranded(store: TaskStore, corr: str, *, now: float | None = None, stale_s: float = STRANDED_STALE_S,
-                     emit=None) -> list[str]:
+def recover_stranded(store: TaskStore, corr: str, *, now: float | None = None, stale_s: float = STRANDED_STALE_S, emit=None) -> list[str]:
     """Fail IN_PROGRESS tasks whose runner died before it could clear notes.running (T-06-26).
 
     A task with `running_deadline` still in the future is a live session and is left alone. A legacy row that has
@@ -1739,8 +2079,7 @@ def recover_stranded(store: TaskStore, corr: str, *, now: float | None = None, s
                 if current["state"] != S.IN_PROGRESS.value or current["attempt"] != attempt or expired is None:
                     continue
                 running, deadline = expired
-                store.transition(tid, S.FAILED,
-                                 reason="E-TIMEOUT: stranded, the runner left it IN_PROGRESS past its deadline")
+                store.transition(tid, S.FAILED, reason="E-TIMEOUT: stranded, the runner left it IN_PROGRESS past its deadline")
                 store.set_notes(tid, running=None, running_deadline=None)
         except SwarmError:
             continue
@@ -1843,16 +2182,27 @@ def _native_execution(sched: Scheduler, native: tuple[Callable[..., dict], Calla
     from swarm.limiter import _env_cooldown, _retry_cap_s
     from swarm.retry import DEFAULT_BASE_S, DEFAULT_CAP_S
     from swarm.rust_scheduler import RunnerHelpers, RunSettings, RustScheduler
+
     run_native, fence = native
-    helpers = RunnerHelpers(dispatchable=dispatchable, resolve_agent=resolve_agent, extension_failed=_extension_failed,
-                            kill_sessions=kill_sessions, write_cancel_flag=write_cancel_flag, safe=_safe)
-    settings = RunSettings(cooldown_s=_env_cooldown(), retry_cap_s=_retry_cap_s(),
-                           backoff_base_s=env_seconds("SWARM_RETRY_BASE_S", DEFAULT_BASE_S),
-                           backoff_cap_s=env_seconds("SWARM_RETRY_CAP_S", DEFAULT_CAP_S),
-                           wait_tick_s=WAIT_TICK_S, internal_failure_limit=INTERNAL_FAILURE_LIMIT,
-                           kill_grace_s=KILL_GRACE_S, kill_settle_s=KILL_SETTLE_S)
-    return RustScheduler(sched, helpers=helpers, settings=settings, run_native=run_native, fence_factory=fence,
-                         limiter=sched.limiter)
+    helpers = RunnerHelpers(
+        dispatchable=dispatchable,
+        resolve_agent=resolve_agent,
+        extension_failed=_extension_failed,
+        kill_sessions=kill_sessions,
+        write_cancel_flag=write_cancel_flag,
+        safe=_safe,
+    )
+    settings = RunSettings(
+        cooldown_s=_env_cooldown(),
+        retry_cap_s=_retry_cap_s(),
+        backoff_base_s=env_seconds("SWARM_RETRY_BASE_S", DEFAULT_BASE_S),
+        backoff_cap_s=env_seconds("SWARM_RETRY_CAP_S", DEFAULT_CAP_S),
+        wait_tick_s=WAIT_TICK_S,
+        internal_failure_limit=INTERNAL_FAILURE_LIMIT,
+        kill_grace_s=KILL_GRACE_S,
+        kill_settle_s=KILL_SETTLE_S,
+    )
+    return RustScheduler(sched, helpers=helpers, settings=settings, run_native=run_native, fence_factory=fence, limiter=sched.limiter)
 
 
 def resolve_agent(task: dict) -> dict:
@@ -1862,8 +2212,9 @@ def resolve_agent(task: dict) -> dict:
 
 def order_ready(ready: list[dict]) -> list[dict]:
     """Dispatch order: priority (P0 first), then DAG depth, then creation time. Stable for ties."""
-    return sorted(ready, key=lambda t: (PRIORITY_RANK.get(t.get("priority"), PRIORITY_RANK["P2"]),
-                                        t.get("dag_depth") or 0, t.get("created_at") or 0))
+    return sorted(
+        ready, key=lambda t: (PRIORITY_RANK.get(t.get("priority"), PRIORITY_RANK["P2"]), t.get("dag_depth") or 0, t.get("created_at") or 0)
+    )
 
 
 def _safe(fn, *args, **kwargs):
@@ -1935,8 +2286,6 @@ class CancelRequest:
             self._lock.release()
 
 
-
-
 def _cancel_flag_path(sdir: Path, corr: str) -> Path:
     """The flag of one correlation id. '', '.' and '..' resolve to a directory, not a flag: refused (E-INPUT)."""
     if corr in ("", ".", ".."):
@@ -1990,8 +2339,7 @@ class RunHandle:
             if self._started.is_set():
                 return
             self._started.set()
-        _safe(self.tel.run_started, self.run_id, sid=self.sid or None, runtime=runtime,
-              budget_max_wall_s=self.budget_s)
+        _safe(self.tel.run_started, self.run_id, sid=self.sid or None, runtime=runtime, budget_max_wall_s=self.budget_s)
 
     def activity(self, **fields) -> None:
         _safe(self.tel.activity, self.run_id, **fields)
@@ -2114,8 +2462,17 @@ class RunBook:
         run_id, attempt = self.run_id(task)
         state = self._state.get(run_id)
         if state is None:
-            _safe(self.tel.run_queued, run_id, self.label(task), attempt=attempt, priority=task["priority"],
-                  deps=task["depends_on"], queue_depth=queue_depth, task_id=task["task_id"], waiting_on_deps=waiting)
+            _safe(
+                self.tel.run_queued,
+                run_id,
+                self.label(task),
+                attempt=attempt,
+                priority=task["priority"],
+                deps=task["depends_on"],
+                queue_depth=queue_depth,
+                task_id=task["task_id"],
+                waiting_on_deps=waiting,
+            )
             self._state[run_id] = "waiting" if waiting else "queued"
         elif state == "waiting" and not waiting:
             _safe(self.tel.transition, run_id, RunEvent.DEPS_SATISFIED)
@@ -2138,6 +2495,7 @@ class RunBook:
 class Done(NamedTuple):
     """What a worker hands back: never raises, so one task's fault stays that task's. `error` is set only when the
     worker itself failed (an internal fault), not when the agent did."""
+
     task_id: str
     agent_id: str
     outcome: str
@@ -2158,18 +2516,21 @@ class OpenRun(NamedTuple):
     `item.future` is passive (already resolved to `failure` on setup failure). Python
     `_submit` replaces it with the pool's Future only on successful submission.
     """
+
     item: Inflight
     failure: Done | None
 
 
 class FinishedRun(NamedTuple):
     """Lifecycle result consumed by the engine's own completion decisions."""
+
     failed: bool
     reason: str
 
 
 class Pass(NamedTuple):
     """One scheduling pass: dispatchable tasks seen, tasks submitted, lease waits, earliest backoff expiry (wall)."""
+
     ready: int
     submitted: int
     waiting: list[str]
@@ -2287,11 +2648,26 @@ class Scheduler:
     provider rate limit halves it, and so does a streak of `fail_streak` consecutive failures of distinct tasks (the
     circuit). One failed task never lowers it. ErrorHandler is kept for its spec/status and its other callers only."""
 
-    def __init__(self, args, ctx, *, store: TaskStore, store_path: Path, repo: Path, corr: str, mgr, tel: Telemetry,
-                 leases, handoffs, cancel: CancelRequest, barrier: bool, sdir: Path,
-                 cancel_grace: float = CANCEL_GRACE_DEFAULT_S,
-                 shutdown_budget: float = SHUTDOWN_BUDGET_DEFAULT_S,
-                 fail_streak: int = FAIL_STREAK_DEFAULT) -> None:
+    def __init__(
+        self,
+        args,
+        ctx,
+        *,
+        store: TaskStore,
+        store_path: Path,
+        repo: Path,
+        corr: str,
+        mgr,
+        tel: Telemetry,
+        leases,
+        handoffs,
+        cancel: CancelRequest,
+        barrier: bool,
+        sdir: Path,
+        cancel_grace: float = CANCEL_GRACE_DEFAULT_S,
+        shutdown_budget: float = SHUTDOWN_BUDGET_DEFAULT_S,
+        fail_streak: int = FAIL_STREAK_DEFAULT,
+    ) -> None:
         self.args, self.ctx, self.store, self.store_path = args, ctx, store, store_path
         self.repo, self.corr, self.mgr, self.tel, self.sdir = repo, corr, mgr, tel, sdir
         self.leases, self.handoffs, self.cancel, self.barrier = leases, handoffs, cancel, barrier
@@ -2416,6 +2792,7 @@ class Scheduler:
             return ready, {}
         try:
             from swarm.host_admission import AdmissionConfig, evaluate, probe_host, queue_depth_by_reason
+
             config = AdmissionConfig.from_env()
             health = probe_host(config)
             decisions = [(t, evaluate(health, config, is_build=is_build_task(t))) for t in ready]
@@ -2460,8 +2837,7 @@ class Scheduler:
             self.handoffs.flush(stop_requested=stop)
         if stop():
             return Pass(0, 0, [], None)
-        ready = dispatchable(store, corr, ctx.emit, handoffs=self.handoffs, skip=frozenset(self.inflight),
-                             stop_requested=stop)
+        ready = dispatchable(store, corr, ctx.emit, handoffs=self.handoffs, skip=frozenset(self.inflight), stop_requested=stop)
         # Host admission (opt-in): probe once for this whole cycle and drop refused tasks before any
         # claim/lease is taken for them; off = `ready` unchanged and no probe call at all.
         admitted, admission_skipped = self._apply_host_admission(ready)
@@ -2499,8 +2875,9 @@ class Scheduler:
         if not self.barrier:  # `--max-rounds` is a total: never start more than what is left of it in one pass
             free = min(free, max(0, self.budget - self.dispatched))
         per_class = Counter(i.agent["id"] for i in self.inflight.values())
-        batch, waiting = select_batch(store, eligible, free, self.leases, running=per_class, claims=self.claims,
-                                      skipped=skipped, stop_requested=stop)
+        batch, waiting = select_batch(
+            store, eligible, free, self.leases, running=per_class, claims=self.claims, skipped=skipped, stop_requested=stop
+        )
         self.error_handler.detect_parallel(len(batch), self.mgr.max_concurrent)
         submitted = 0
         try:
@@ -2522,10 +2899,19 @@ class Scheduler:
             row = per_agent.setdefault(slug, {"running": 0, "limit": max(1, int(item.agent.get("max_parallel") or 1))})
             row["running"] += 1
         reported = dict(list(skipped.items())[:SKIPPED_REPORT_MAX])
-        _safe(self.tel.scheduler_tick, round=self.rounds, ready=ready, running=len(self.inflight),
-              queued=max(0, ready - submitted), waiting=self.book.count("waiting"),
-              free_slots=max(0, free - submitted), max_parallel=self.mgr.max_concurrent, effective_parallel=eff,
-              per_agent=per_agent, skipped=reported)
+        _safe(
+            self.tel.scheduler_tick,
+            round=self.rounds,
+            ready=ready,
+            running=len(self.inflight),
+            queued=max(0, ready - submitted),
+            waiting=self.book.count("waiting"),
+            free_slots=max(0, free - submitted),
+            max_parallel=self.mgr.max_concurrent,
+            effective_parallel=eff,
+            per_agent=per_agent,
+            skipped=reported,
+        )
 
     def _open_run(self, task: dict, agent: dict) -> OpenRun:
         """Register one dispatch on this controller, without submitting any worker.
@@ -2541,19 +2927,17 @@ class Scheduler:
         corr, ctx, dry = self.corr, self.ctx, self.args.dry_run
         run_id = self.book.seen(task, waiting=False, queue_depth=0)
         self.book.opened(run_id)
-        run = RunHandle(self.tel, run_id, tid, agent["slug"], "",
-                        float(task["budget"].get("max_wall_s") or self.args.task_timeout))
+        run = RunHandle(self.tel, run_id, tid, agent["slug"], "", float(task["budget"].get("max_wall_s") or self.args.task_timeout))
         future: Future = Future()
         failure: Done | None = None
         try:
             run.sid = sid = self.mgr.new_subagent_id(tid, root=ctx.root, correlation_id=corr)
             # immediate emit calls for spawn events, subagent IDs, real-time status to OMP
-            stream_subagent_status(sid, "dispatching.immediate", task_id=tid, phase="concurrent", wave="wave1",
-                                   corr=corr, root=ctx.root, dry_run=dry)
-            emit_gsd_omp("launch.immediate", subagent_id=sid, task_id=tid, wave1="gsd-autonomous", corr=corr,
-                         root=ctx.root, dry_run=dry)
-            emit_gsd_omp("consolidated", subagent_id=sid, task_id=tid, audit="spawn", wave="wave1", corr=corr,
-                         root=ctx.root, dry_run=dry)
+            stream_subagent_status(
+                sid, "dispatching.immediate", task_id=tid, phase="concurrent", wave="wave1", corr=corr, root=ctx.root, dry_run=dry
+            )
+            emit_gsd_omp("launch.immediate", subagent_id=sid, task_id=tid, wave1="gsd-autonomous", corr=corr, root=ctx.root, dry_run=dry)
+            emit_gsd_omp("consolidated", subagent_id=sid, task_id=tid, audit="spawn", wave="wave1", corr=corr, root=ctx.root, dry_run=dry)
         except Exception as exc:  # noqa: BLE001 - a dispatch that cannot even be queued fails that task only
             failure = self._internal_failure(task, agent, exc)
             future.set_result(failure)
@@ -2607,8 +2991,7 @@ class Scheduler:
                 return self._skipped(tid, agent)
             run.slot_acquired()
             with run_scope(run):
-                tid, aid, outcome = execute_one(self.store_path, task, agent, self.args, self.ctx, self.repo,
-                                                self.leases, self.handoffs)
+                tid, aid, outcome = execute_one(self.store_path, task, agent, self.args, self.ctx, self.repo, self.leases, self.handoffs)
             return Done(tid, aid, outcome)
         except Exception as exc:  # noqa: BLE001 - worker isolation (5): this task fails, its siblings run on
             return self._internal_failure(task, agent, exc)
@@ -2620,8 +3003,7 @@ class Scheduler:
         recorded as the task's FAILED reason (a task not yet claimed is claimed first, so the failure counts as an
         attempt and the retry ladder ends in ESCALATED), and counted so a persistent fault cannot spin."""
         tid = task["task_id"]
-        reason = str(exc)[:500] if isinstance(exc, SwarmError) else \
-            f"{ErrorCode.E_INTERNAL.value}: {type(exc).__name__}: {exc}"[:500]
+        reason = str(exc)[:500] if isinstance(exc, SwarmError) else f"{ErrorCode.E_INTERNAL.value}: {type(exc).__name__}: {exc}"[:500]
         _LOG.warning("task %s worker failed: %s", tid, reason, exc_info=True)
         self._internal[tid] = self._internal.get(tid, 0) + 1
         outcome = S.FAILED.value
@@ -2672,8 +3054,7 @@ class Scheduler:
         self.claims.release(tid)
         crashed = future.exception()
         if crashed is not None:  # a BaseException that escaped the worker's own guard: still this task's failure only
-            done = self._internal_failure(item.task, item.agent, crashed if isinstance(crashed, Exception)
-                                          else RuntimeError(repr(crashed)))
+            done = self._internal_failure(item.task, item.agent, crashed if isinstance(crashed, Exception) else RuntimeError(repr(crashed)))
         else:
             done = future.result()
         finished = self._finish_run(item, done)
@@ -2706,17 +3087,40 @@ class Scheduler:
         else:
             run.slot_acquired()  # a run that failed before its slot was taken still goes queued -> starting -> end
         message = reason or (f"task ended {outcome}" if verdict == "error" else "")
-        _safe(self.tel.finish, run.run_id, verdict, error_code=_error_code(message) if message else None,
-              error=message or None)
+        _safe(self.tel.finish, run.run_id, verdict, error_code=_error_code(message) if message else None, error=message or None)
         self.book.done(run.run_id)
         self.log.append(f"round {self.rounds}: {tid} [{aid}] sid={item.sid} → {outcome}")
         print(self.log[-1], file=sys.stderr, flush=True)
-        stream_subagent_status(item.sid, outcome.lower(), task_id=tid, phase="result", wave="wave1", corr=self.corr,
-                               root=self.ctx.root, dry_run=self.args.dry_run)
-        emit_gsd_omp("result.immediate", subagent_id=item.sid, task_id=tid, outcome=outcome, wave1="gsd-autonomous",
-                     corr=self.corr, root=self.ctx.root, dry_run=self.args.dry_run)
-        emit_gsd_omp("consolidated", subagent_id=item.sid, task_id=tid, audit="result", outcome=outcome,
-                     corr=self.corr, root=self.ctx.root, dry_run=self.args.dry_run)
+        stream_subagent_status(
+            item.sid,
+            outcome.lower(),
+            task_id=tid,
+            phase="result",
+            wave="wave1",
+            corr=self.corr,
+            root=self.ctx.root,
+            dry_run=self.args.dry_run,
+        )
+        emit_gsd_omp(
+            "result.immediate",
+            subagent_id=item.sid,
+            task_id=tid,
+            outcome=outcome,
+            wave1="gsd-autonomous",
+            corr=self.corr,
+            root=self.ctx.root,
+            dry_run=self.args.dry_run,
+        )
+        emit_gsd_omp(
+            "consolidated",
+            subagent_id=item.sid,
+            task_id=tid,
+            audit="result",
+            outcome=outcome,
+            corr=self.corr,
+            root=self.ctx.root,
+            dry_run=self.args.dry_run,
+        )
         return FinishedRun(failed, reason)
 
     def _backpressure(self, run: RunHandle, failed: bool, task: dict, reason: str) -> None:
@@ -2737,8 +3141,7 @@ class Scheduler:
                 self._last_decrease = time.monotonic()
             self.log.append(f"rate limited at {task['task_id']}: effective parallelism {before} → {after}")
             if after < before:
-                _safe(self.tel.degraded, "rate_limited", mode="reduced_parallelism",
-                      detail=f"effective_parallel {before} -> {after}")
+                _safe(self.tel.degraded, "rate_limited", mode="reduced_parallelism", detail=f"effective_parallel {before} -> {after}")
         elif failed:
             if self.fail_streak <= 0 or self.cancel.event.is_set():  # circuit off, or a shutdown killing sessions
                 return
@@ -2750,8 +3153,12 @@ class Scheduler:
             after = self.limiter.current()
             self.log.append(f"{len(self._streak)} failures in a row: effective parallelism {before} → {after}")
             if after < before:
-                _safe(self.tel.degraded, "consecutive_failures", mode="reduced_parallelism",
-                      detail=f"{len(self._streak)} failures in a row; effective_parallel {before} -> {after}")
+                _safe(
+                    self.tel.degraded,
+                    "consecutive_failures",
+                    mode="reduced_parallelism",
+                    detail=f"{len(self._streak)} failures in a row; effective_parallel {before} -> {after}",
+                )
         else:
             self._streak.clear()
             self._streak_tripped = False
@@ -2785,8 +3192,9 @@ class Scheduler:
         """Nothing is running and the pass submitted nothing: 'stop', 'sleep' (a retry is cooling down) or 'retry'."""
         store, corr = self.store, self.corr
         if res.ready == 0:
-            remaining = [t for t in store.list(correlation_id=corr)
-                         if t["state"] not in (S.DONE.value, S.CANCELLED.value, S.ESCALATED.value)]
+            remaining = [
+                t for t in store.list(correlation_id=corr) if t["state"] not in (S.DONE.value, S.CANCELLED.value, S.ESCALATED.value)
+            ]
             if remaining:
                 self.log.append(f"stalled: {[(t['task_id'], t['state']) for t in remaining]}")
             return "stop"
@@ -2809,8 +3217,12 @@ class Scheduler:
                 if self.cancel.event.is_set():  # a partial pass is not idle: no once/budget/idle verdict; drain once
                     self._cancel_drain()
                     return
-                if self.once or self.extension_down or (self.barrier and self.rounds >= self.max_rounds) \
-                        or (not self.barrier and self.dispatched >= self.budget):
+                if (
+                    self.once
+                    or self.extension_down
+                    or (self.barrier and self.rounds >= self.max_rounds)
+                    or (not self.barrier and self.dispatched >= self.budget)
+                ):
                     self.closed = True
                 if not self.inflight and res.submitted == 0:
                     verdict = self._idle(res)
@@ -2851,8 +3263,11 @@ class Scheduler:
         grace = max(0.0, min(self.cancel_grace, self.shutdown_budget - kill_grace - KILL_SETTLE_S))
         requested = self.cancel.at if self.cancel.at is not None else time.monotonic()
         self.kill_reason = "E-TIMEOUT: swarm timeout" if reason == "swarm-timeout" else "E-TIMEOUT: runner shutdown"
-        capped = f" (SWARM_CANCEL_GRACE_S {self.cancel_grace:g}s, shutdown budget {self.shutdown_budget:g}s)" \
-            if grace < self.cancel_grace else ""
+        capped = (
+            f" (SWARM_CANCEL_GRACE_S {self.cancel_grace:g}s, shutdown budget {self.shutdown_budget:g}s)"
+            if grace < self.cancel_grace
+            else ""
+        )
         self.log.append(f"cancelling: {reason}; {len(self.inflight)} session(s), grace {grace:g}s{capped}")
         _safe(self.tel.degraded, f"cancel requested: {reason}", mode="cancelling", detail=f"grace {grace:g}s")
         try:
@@ -2889,6 +3304,7 @@ def validate_signer_deny_policy(controller_env: dict[str, str]) -> None:
 
 def run(args, ctx) -> dict:
     from swarm.envelope import perform_signing_key_lifecycle
+
     repo = Path(args.repo).resolve()
     # A malformed deny-path policy is a controller configuration error. Refuse it here, before the lifecycle, leases or
     # any claim; per-task rejection would burn each task's attempts (headless_command re-checks it defensively).
@@ -2904,6 +3320,7 @@ def run(args, ctx) -> dict:
         raise SwarmError(ErrorCode.E_POLICY, message or "signing key lifecycle blocked")
     try:
         from swarm.state_store import get_swarm_state_store
+
         ss = get_swarm_state_store(root=ctx.root)
         ss.append_gsd_line("LOADING", root=ctx.root)
         ss.update("LOADING", corr=ctx.correlation_id, extra={"lifecycle": key_state.get("status")})
@@ -2931,8 +3348,10 @@ def run(args, ctx) -> dict:
         raise SwarmError(ErrorCode.E_INPUT, "no plan found — run scripts/orch_plan.py first")
     ctx.correlation_id = corr
     if not store.list(correlation_id=corr):
-        raise SwarmError(ErrorCode.E_INPUT, f"no tasks for correlation {corr} in {store_path}; plan with "
-                         "orch_plan.py --repo <same repo> (or export one SWARM_DIR)")
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            f"no tasks for correlation {corr} in {store_path}; plan with orch_plan.py --repo <same repo> (or export one SWARM_DIR)",
+        )
     mode = scheduler_mode()
     engine = scheduler_engine()
     native = _native_scheduler() if engine == "rust" else None  # before any claim: an incomplete extension refuses here
@@ -2944,13 +3363,23 @@ def run(args, ctx) -> dict:
     fail_streak = _env_count("SWARM_FAIL_STREAK", FAIL_STREAK_DEFAULT)
     # logger unit integration (init phase) + paths spec + subagent lifecycle
     lp = logging_paths(repo)
-    log_phase("init", {"swarm_dir": str(sdir), "logging_paths": lp, "runtime": getattr(args, 'runtime', None)}, source="A01@swarm_run", correlation_id=corr, root=repo)
+    log_phase(
+        "init",
+        {"swarm_dir": str(sdir), "logging_paths": lp, "runtime": getattr(args, "runtime", None)},
+        source="A01@swarm_run",
+        correlation_id=corr,
+        root=repo,
+    )
     # the one lifecycle manager of this run: global cap = min(--max-parallel, SWARM_MAX_PARALLEL_CEILING) (D5)
-    mgr = get_manager(resolve_max_parallel(getattr(args, "max_parallel", None)), root=ctx.root,
-                      overdue_after_s=args.task_timeout, dry_run=args.dry_run, correlation_id=corr)
+    mgr = get_manager(
+        resolve_max_parallel(getattr(args, "max_parallel", None)),
+        root=ctx.root,
+        overdue_after_s=args.task_timeout,
+        dry_run=args.dry_run,
+        correlation_id=corr,
+    )
     emit_gsd_omp("init.immediate", corr=corr, root=ctx.root, wave1="gsd-autonomous", dry_run=args.dry_run)
-    stream_subagent_status("runner-init", "ready", phase="init", wave="wave1", corr=corr, root=ctx.root,
-                           dry_run=args.dry_run)
+    stream_subagent_status("runner-init", "ready", phase="init", wave="wave1", corr=corr, root=ctx.root, dry_run=args.dry_run)
     emit_gsd_omp("consolidated", audit="run.init", wave="wave1", corr=corr, root=ctx.root, dry_run=args.dry_run)
     args.runtime = resolve_runtime(args.runtime)  # once per run: auto cannot flip mid-run
     refused = unsupported_approval(args.runtime, args)
@@ -2983,15 +3412,32 @@ def run(args, ctx) -> dict:
     def _on_signal(signum, _frame) -> None:
         cancel.request(f"signal {signal.Signals(signum).name}", signum)
 
-    sched = Scheduler(args, ctx, store=store, store_path=store_path, repo=repo, corr=corr, mgr=mgr, tel=tel,
-                      leases=leases, handoffs=handoffs, cancel=cancel, barrier=mode == "rounds", sdir=sdir,
-                      cancel_grace=cancel_grace, shutdown_budget=shutdown_budget, fail_streak=fail_streak)
+    sched = Scheduler(
+        args,
+        ctx,
+        store=store,
+        store_path=store_path,
+        repo=repo,
+        corr=corr,
+        mgr=mgr,
+        tel=tel,
+        leases=leases,
+        handoffs=handoffs,
+        cancel=cancel,
+        barrier=mode == "rounds",
+        sdir=sdir,
+        cancel_grace=cancel_grace,
+        shutdown_budget=shutdown_budget,
+        fail_streak=fail_streak,
+    )
     # the native loop composed around this controller; None keeps the Python Scheduler's own start and loop
     rust = _native_execution(sched, native) if native is not None else None
     clear_cancel_flag(sdir, corr)  # a flag left by an earlier run of this plan must not cancel this one
-    previous = ({s: signal.signal(s, _on_signal) for s in _FORWARDED
-                 if signal.getsignal(s) is not signal.SIG_IGN}
-                if threading.current_thread() is threading.main_thread() else {})
+    previous = (
+        {s: signal.signal(s, _on_signal) for s in _FORWARDED if signal.getsignal(s) is not signal.SIG_IGN}
+        if threading.current_thread() is threading.main_thread()
+        else {}
+    )
     try:
         if leases is not None:
             leases.resume()
@@ -3003,11 +3449,11 @@ def run(args, ctx) -> dict:
         log.append(f"lifecycle_mgr: cap={mgr.max_concurrent} scheduler={mode}")
         # OMP gsd-autonomous: register for visibility and stream status
         mgr.register_omp(corr)
-        emit_gsd_omp("dispatch.start.immediate", corr=corr, root=ctx.root, max=mgr.max_concurrent,
-                     wave1="gsd-autonomous", dry_run=args.dry_run)
+        emit_gsd_omp(
+            "dispatch.start.immediate", corr=corr, root=ctx.root, max=mgr.max_concurrent, wave1="gsd-autonomous", dry_run=args.dry_run
+        )
         stream_subagent_status("dispatch", "started", phase="wave1", corr=corr, root=ctx.root, dry_run=args.dry_run)
-        emit_gsd_omp("consolidated", audit="dispatch.start", wave="wave1", corr=corr, root=ctx.root,
-                     dry_run=args.dry_run)
+        emit_gsd_omp("consolidated", audit="dispatch.start", wave="wave1", corr=corr, root=ctx.root, dry_run=args.dry_run)
         log.append("error_handler_unit: " + sched.error_handler.spec()["version"])
         if rust is None:
             sched.start()
@@ -3056,36 +3502,54 @@ def run(args, ctx) -> dict:
         "log": log,
         "summary": f"correlation {corr}: {counts} complete={complete} escalated={escalated or 'none'}",
         "error_handler_spec": sched.error_handler.spec(),
-        "error_handler_status": sched.error_handler.status()
+        "error_handler_status": sched.error_handler.status(),
     }
 
 
 def add_args(p):
     p.add_argument("--repo", default=".", help="codebase the agents work on")
-    p.add_argument("--max-parallel", type=int, default=None,
-                   help="global concurrent sessions (default SWARM_MAX_PARALLEL, else 4; at most "
-                        "SWARM_MAX_PARALLEL_CEILING, default 32); each agent's own max_parallel from agents.json "
-                        "still applies")
-    p.add_argument("--max-rounds", type=int, default=50,
-                   help="bound on dispatches: max-rounds x max-parallel tasks (rounds scheduler: that many barrier rounds)")
+    p.add_argument(
+        "--max-parallel",
+        type=int,
+        default=None,
+        help="global concurrent sessions (default SWARM_MAX_PARALLEL, else 4; at most "
+        "SWARM_MAX_PARALLEL_CEILING, default 32); each agent's own max_parallel from agents.json "
+        "still applies",
+    )
+    p.add_argument(
+        "--max-rounds",
+        type=int,
+        default=50,
+        help="bound on dispatches: max-rounds x max-parallel tasks (rounds scheduler: that many barrier rounds)",
+    )
     p.add_argument("--once", action="store_true", help="single scheduling round")
     p.add_argument("--max-turns", type=int, default=40)
     p.add_argument("--task-timeout", type=int, default=1800)
-    p.add_argument("--swarm-timeout", type=float, default=0.0,
-                   help="seconds the whole run may last before it is cancelled like a signal (0 = off)")
-    p.add_argument("--permission-mode", default="acceptEdits", choices=CLAUDE_PERMISSION_MODES,
-                   help="normal Claude permission mode; bypass modes are not supported")
-    p.add_argument("--approval-mode", default="write", choices=OMP_APPROVAL_MODES,
-                   help="normal OMP tool approval mode (default: write)")
+    p.add_argument(
+        "--swarm-timeout", type=float, default=0.0, help="seconds the whole run may last before it is cancelled like a signal (0 = off)"
+    )
+    p.add_argument(
+        "--permission-mode",
+        default="acceptEdits",
+        choices=CLAUDE_PERMISSION_MODES,
+        help="normal Claude permission mode; bypass modes are not supported",
+    )
+    p.add_argument("--approval-mode", default="write", choices=OMP_APPROVAL_MODES, help="normal OMP tool approval mode (default: write)")
     p.add_argument("--model", help="override model for all agents")
     p.add_argument("--claude-bin", default="claude")
     p.add_argument("--grok-bin", default="grok")
     p.add_argument("--omp-bin", default="omp")
-    p.add_argument("--runtime", choices=["auto", *RUNTIMES], default="auto",
-                   help="headless runner: claude -p --agent, omp -p --mode json, or auto "
-                        "(claude/grok; omp only when explicit or SWARM_RUNTIME=omp)")
-    p.add_argument("--allowed-tools", default="Bash(python3:*),Bash(git diff:*),Bash(git log:*),Bash(git status:*),Bash(ls:*),Read,Grep,Glob",
-                   help="comma list passed to claude --allowedTools so headless agents can run their scripts unattended")
+    p.add_argument(
+        "--runtime",
+        choices=["auto", *RUNTIMES],
+        default="auto",
+        help="headless runner: claude -p --agent, omp -p --mode json, or auto (claude/grok; omp only when explicit or SWARM_RUNTIME=omp)",
+    )
+    p.add_argument(
+        "--allowed-tools",
+        default="Bash(python3:*),Bash(git diff:*),Bash(git log:*),Bash(git status:*),Bash(ls:*),Read,Grep,Glob",
+        help="comma list passed to claude --allowedTools so headless agents can run their scripts unattended",
+    )
 
 
 if __name__ == "__main__":
