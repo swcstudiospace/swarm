@@ -56,7 +56,7 @@ class FakeTimers implements BarTimers {
     this.intervals.delete(handle as number);
     this.intervalMs.delete(handle as number);
   }
-  /** Intervals running at `ms`: the 1 Hz ticker is 1000, the idle watcher defaults to 2000. */
+  /** Intervals running at `ms`: the 1 Hz ticker is 1000, the idle watcher defaults to 2000, the realm poller to 10000. */
   count(ms: number): number {
     return [...this.intervalMs.values()].filter((value) => value === ms).length;
   }
@@ -220,8 +220,8 @@ function frame(id: string, agent: string, status: string, durationMs = 0, extra:
 }
 
 /** The two rows of the bar when nothing runs, and when only the telemetry marker is up (no token snapshot). */
-const IDLE = ["○ swarm idle", "no subagents running"];
-const TELEMETRY = ["swarm: telemetry unavailable", "no subagents running"];
+const IDLE = ["○ swarm idle │ realm disconnected stale", "no subagents running"];
+const TELEMETRY = ["swarm: telemetry unavailable │ realm disconnected stale", "no subagents running"];
 
 /** Zero-delay timeouts: the deferred remount. */
 const pendingRemounts = (h: Harness): number => [...h.timers.timeouts.values()].filter((t) => t.ms === 0).length;
@@ -417,7 +417,8 @@ describe("ticker, status and lingering", () => {
     expect(h.timers.count(2000)).toBe(1); // the idle watcher
     h.bus.emit(LIFECYCLE_CHANNEL, { id: "a", agent: "a05-backend", status: "started", index: 0 });
     expect(h.timers.count(1000)).toBe(1);
-    expect(h.timers.intervals.size).toBe(1); // the watcher yields to the ticker: never two pollers
+    expect(h.timers.intervals.size).toBe(2); // ticker + realm poller: the watcher yielded to the ticker
+    expect(h.timers.count(2000)).toBe(0); // the watcher is gone while the ticker runs
     expect(h.host.lines()[0]).toContain("1 run");
 
     h.clock.mono += 7000;
@@ -634,7 +635,7 @@ describe("teardown", () => {
     h.fire("session_start");
     h.bus.emit(LIFECYCLE_CHANNEL, { id: "a", agent: "a05-backend", status: "started", index: 0 });
     expect(h.bus.count()).toBe(4);
-    expect(h.timers.intervals.size).toBe(1);
+    expect(h.timers.intervals.size).toBe(2); // ticker + realm poller
     expect(h.timers.timeouts.size).toBeGreaterThan(0);
     h.fire("session_shutdown");
     expect(h.bus.count()).toBe(0);
@@ -1160,7 +1161,7 @@ describe("idle watcher", () => {
     const dir = liveDir();
     const h = harness({ swarmDir: dir });
     h.fire("session_start");
-    expect(h.timers.intervals.size).toBe(1);
+    expect(h.timers.intervals.size).toBe(2); // idle watcher + realm poller
     expect(h.timers.count(2000)).toBe(1);
     expect(h.host.order()).toEqual([SWARM_BAR_KEY]);
     expect(h.host.lines()).toEqual(IDLE);
@@ -1171,7 +1172,7 @@ describe("idle watcher", () => {
     expect(h.host.widgetCalls()).toHaveLength(mounts); // nothing to mount: the bar was there
     expect(h.host.lines()[1]).toContain("a05-backend");
     expect(h.timers.count(1000)).toBe(1);
-    expect(h.timers.intervals.size).toBe(1);
+    expect(h.timers.intervals.size).toBe(2); // ticker + realm poller: the watcher yielded
   });
 
   test("a live.json that disappears while idle clears the telemetry marker; the bar stays mounted and idle", () => {
@@ -1189,7 +1190,7 @@ describe("idle watcher", () => {
     expect(h.host.widgetCalls().filter((call) => call.content === undefined)).toEqual([]);
   });
 
-  test("an unchanged file, or none, costs no setWidget or requestRender over 50 ticks", () => {
+  test("an unchanged file, or none, costs no setWidget over 50 ticks (the realm poller still re-renders)", () => {
     const dir = liveDir();
     const settled = join(dir, "live.json");
     for (const present of [false, true]) {
@@ -1208,7 +1209,7 @@ describe("idle watcher", () => {
         h.timers.tickInterval();
       }
       expect(h.host.calls.length).toBe(calls);
-      expect(h.host.tui.renders).toBe(renders);
+      expect(h.host.tui.renders).toBe(renders + 50); // the realm poller re-renders each tick; setWidget stays quiet
     }
   });
 
@@ -1257,15 +1258,16 @@ describe("idle watcher", () => {
   test("session_shutdown and session_switch clear the watcher; a late event does not bring it back", () => {
     const h = harness({ swarmDir: liveDir() });
     h.fire("session_start");
-    expect(h.timers.intervals.size).toBe(1);
+    expect(h.timers.intervals.size).toBe(2); // idle watcher + realm poller
     h.fire("session_shutdown");
     expect(h.timers.intervals.size).toBe(0);
     h.fire("turn_end");
     expect(h.timers.intervals.size).toBe(0);
     h.fire("session_start");
-    expect(h.timers.intervals.size).toBe(1);
+    expect(h.timers.intervals.size).toBe(2); // idle watcher + realm poller
     h.fire("session_switch");
-    expect(h.timers.intervals.size).toBe(1); // the new session's own watcher, never two
+    expect(h.timers.intervals.size).toBe(2); // the new session's own watcher + realm poller, never two watchers
+    expect(h.timers.count(2000)).toBe(1); // exactly one idle watcher across the switch
     h.fire("session_shutdown");
     expect(h.timers.intervals.size).toBe(0);
   });
@@ -1306,11 +1308,11 @@ describe("idle watcher", () => {
       h.fire("session_start");
       return [...h.timers.intervalMs.values()];
     };
-    expect(period("100")).toEqual([500]);
-    expect(period("99999")).toEqual([30_000]);
-    expect(period("5000")).toEqual([5000]);
-    expect(period("fast")).toEqual([2000]);
-    expect(period("0")).toEqual([2000]);
+    expect(period("100")).toEqual([10_000, 500]);
+    expect(period("99999")).toEqual([10_000, 30_000]);
+    expect(period("5000")).toEqual([10_000, 5000]);
+    expect(period("fast")).toEqual([10_000, 2000]);
+    expect(period("0")).toEqual([10_000, 2000]);
   });
 
   test("a vanished swarm dir never throws out of the watcher", () => {
