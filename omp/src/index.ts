@@ -13,6 +13,7 @@ import { callingAgent, inPlanMode, sessionAgent } from "./context.ts";
 import { GUARD_ERROR_PREFIX, type GuardFacts, guardToolCall, inSwarm, ORCHESTRATOR, parseSignerDenyPaths } from "./guard.ts";
 import { appendEngagement, engagementRecord, runtimeContext, swarmContext } from "./hooks.ts";
 import type { BeforeAgentStartResult, ExtensionContext, ExtensionFactory } from "./omp-api.ts";
+import { realmCommand } from "./realm_command.ts";
 import { type BarEvent, createSwarmBar, type SwarmBarOptions } from "./swarm_bar.ts";
 import { swarmStatusCommand } from "./swarm_status.ts";
 import { buildTools } from "./tools.ts";
@@ -44,6 +45,8 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
     pi.registerCommand("swarm", swarmCommand(pi, scoped, {}));
     // swarm-status: a read-only view of one correlation through orch_status (no writes, no model turn)
     pi.registerCommand("swarm-status", swarmStatusCommand(scoped));
+    // /realm: the session workspace's Realm connection (status by default); the CLI runs inside the handler only
+    pi.registerCommand("realm", realmCommand());
     // The bar is display-only: nothing it does may change a decision or throw into the host.
     const display = (fn: () => void): void => {
       try {

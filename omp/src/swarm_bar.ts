@@ -1469,6 +1469,15 @@ export interface BarRun {
   evidenceMono?: number;
 }
 
+/** The last Realm connection-state poll: `state` is the `snapshot.state` of `realm status` (or `disconnected` when the poll failed). */
+export interface RealmCache {
+  state: string;
+  /** Consumer-monotonic moment of the last poll that set this entry. */
+  atMono: number;
+  /** The poll failed: the entry keeps the last-known state (or `disconnected` with nothing known yet). */
+  error: boolean;
+}
+
 export interface SwarmBarModel {
   runs: Map<string, BarRun>;
   /** alias id -> run key (bus ids, `<toolCallId>#<index>`, task ids, live run ids). */
@@ -1490,6 +1499,10 @@ export interface SwarmBarModel {
   tokens?: TokenSavingsSnapshot;
   /** This session's id once known; after that a snapshot of another session is never shown. */
   sessionId?: string;
+  /** Last Realm connection-state poll; absent until the first slow poll lands (nothing is invented). */
+  realm?: RealmCache;
+  /** Slow-poll interval the realm cache is aged against (twice it marks the entry stale). */
+  realmPollMs?: number;
 }
 
 export interface ModelOptions {
@@ -1497,6 +1510,7 @@ export interface ModelOptions {
   failLingerMs?: number;
   detachedMs?: number;
   reducedMotion?: boolean;
+  realmPollMs?: number;
 }
 
 export function createModel(options: ModelOptions = {}): SwarmBarModel {
@@ -1509,6 +1523,7 @@ export function createModel(options: ModelOptions = {}): SwarmBarModel {
     failLingerMs: options.failLingerMs ?? 600_000,
     detachedMs: options.detachedMs ?? 900_000,
     reducedMotion: options.reducedMotion ?? false,
+    ...(options.realmPollMs !== undefined ? { realmPollMs: options.realmPollMs } : {}),
   };
 }
 
@@ -2390,6 +2405,51 @@ function tokenSegments(model: SwarmBarModel, theme: BarTheme | undefined): BarSe
   return tokenChips(snapshot).map((chip) => ({ plain: chip.text, painted: chip.color === "text" ? chip.text : paint(theme, chip.color, chip.text), priority: chip.priority }));
 }
 
+/**
+ * The cached Realm connection-state poll behind `realm <state>` (the authority is
+ * `realm status --workspace <workspace-root>`, JSON `snapshot.state`). Polls run on a slow interval only
+ * (never per tick); the cache is rendered with `stale` once it is older than twice the interval or the poll errored.
+ */
+export const REALM_POLL_MS_DEFAULT = 10_000;
+/** The slow poll never runs more often than this, however it is configured. */
+export const REALM_POLL_MIN_MS = 5_000;
+/** Droppable before every core segment (`summary` runs 0..6; the largest priority number goes first). */
+export const REALM_PRIORITY = 7;
+
+/** `snapshot.state` of a `realm status` document, or undefined when it says nothing usable. */
+export function parseRealmStatus(doc: unknown): string | undefined {
+  const snapshot = record(doc) !== undefined ? record(record(doc)?.snapshot) : undefined;
+  const state = snapshot !== undefined ? str(snapshot.state) : undefined;
+  if (state === undefined) return undefined;
+  const clean = state.trim().toLowerCase();
+  return /^[a-z0-9_-]{1,32}$/.test(clean) ? clean : undefined;
+}
+
+/**
+ * Fold a slow-poll outcome into the model. `undefined` is a failed poll: the last-known state stays on screen
+ * (marked stale at render), or `disconnected` when nothing was ever polled.
+ */
+export function ingestRealm(model: SwarmBarModel, state: string | undefined, nowMono: number): void {
+  if (state !== undefined) {
+    model.realm = { state, atMono: nowMono, error: false };
+    return;
+  }
+  const known = model.realm;
+  model.realm = { state: known?.state ?? "disconnected", atMono: known?.atMono ?? nowMono, error: true };
+}
+
+/** Row 1, left: the cached `realm <state>` segment (none before the first slow poll lands). */
+export function realmSegments(model: SwarmBarModel, theme: BarTheme | undefined, nowMono: number): BarSegment[] {
+  const cache = model.realm;
+  if (cache === undefined) return [];
+  const interval = model.realmPollMs ?? REALM_POLL_MS_DEFAULT;
+  const stale = cache.error || nowMono - cache.atMono > 2 * interval;
+  const label = sanitizeText(cache.state, 32).trim() || "unknown";
+  const text = stale ? `realm ${label} stale` : `realm ${label}`;
+  const color = stale ? "warning" : cache.state === "active" ? "success" : "dim";
+  return [prio(REALM_PRIORITY, seg(theme, color, text))];
+}
+
 const IDLE_ROW = "no subagents running";
 
 /**
@@ -2403,7 +2463,7 @@ export function renderSwarmBarFrame(model: SwarmBarModel, width: number, theme: 
   const rows = visibleRuns(model, nowMono);
   if (rows.length === 0) {
     const head = base === "error" ? seg(theme, "warning", "swarm: telemetry unavailable") : seg(theme, "dim", "○ swarm idle");
-    const lines = [composeBar(theme, [prio(0, head)], chips, width), composeBar(theme, [prio(0, seg(theme, "dim", IDLE_ROW))], [], width)];
+    const lines = [composeBar(theme, [prio(0, head), ...realmSegments(model, theme, nowMono)], chips, width), composeBar(theme, [prio(0, seg(theme, "dim", IDLE_ROW))], [], width)];
     return { lines, state: base, shown: 0, hidden: 0 };
   }
   const spin = spinner(model, theme, nowMono);
@@ -2417,7 +2477,7 @@ export function renderSwarmBarFrame(model: SwarmBarModel, width: number, theme: 
       : cancelled
         ? seg(theme, "muted", "⊘")
         : seg(theme, "success", "✓");
-  const line1 = composeBar(theme, summary(model, rows, theme, mark, nowMono), chips, width);
+  const line1 = composeBar(theme, [...summary(model, rows, theme, mark, nowMono), ...realmSegments(model, theme, nowMono)], chips, width);
 
   const candidates = rows.slice(0, MAX_CANDIDATES);
   const cap = rows.length <= 2 ? 40 : rows.length <= 4 ? 24 : 16;
@@ -2484,6 +2544,15 @@ export interface SwarmBarOptions {
   stderr?: (text: string) => void;
   /** Swarm state dir for `cwd` (default `paths.swarmDir`). */
   swarmDir?: (cwd: string) => string;
+  /** Slow-poll interval for the Realm connection-state segment, in ms (clamped to `REALM_POLL_MIN_MS`; default `REALM_POLL_MS_DEFAULT`, or `SWARM_BAR_REALM_POLL_MS`). */
+  realmPollMs?: number;
+  /**
+   * Realm state probe for `workspaceRoot` (default: `realm status --workspace <root>`, JSON `snapshot.state`).
+   * Returns the state, or undefined when the poll fails. Injected by tests to count polls without spawning.
+   */
+  realmRun?: (workspaceRoot: string) => string | undefined;
+  /** Workspace root the Realm probe runs against (default `ctx.cwd`). */
+  realmWorkspace?: (cwd: string) => string;
 }
 
 export type BarEvent = (typeof REMOUNT_EVENTS)[number];
@@ -2548,6 +2617,11 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
   let liveDerived = false;
   let liveDir: string | undefined;
   let liveStamp: { mtime: number; size: number; changedMono: number } | undefined;
+  /** The slow Realm connection-state poll: an unref'd interval at `realmPollMs` (>= `REALM_POLL_MIN_MS`), never per tick. */
+  let realmTimer: unknown;
+  /** Workspace root the Realm probe runs against; undefined when it cannot be resolved (no Realm source then). */
+  let workspaceRoot: string | undefined;
+  let realmPollMs = REALM_POLL_MS_DEFAULT;
   const announced = new Set<string>();
   /** Set by `stop()`; only a new session (`session_start`/`session_switch`) clears it. */
   let closed = false;
@@ -2705,6 +2779,33 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
     for (const mark of announced) if (!current.has(mark)) announced.delete(mark);
   }
 
+  /** `realm status --workspace <root>`, JSON `snapshot.state`; undefined when realm is missing, failing or unreadable. */
+  function defaultRealmRun(root: string): string | undefined {
+    try {
+      const proc = Bun.spawnSync(["realm", "status", "--workspace", root], { stdout: "pipe", stderr: "ignore" });
+      if (proc.exitCode !== 0) return undefined;
+      return parseRealmStatus(JSON.parse(proc.stdout.toString("utf8")));
+    } catch {
+      return undefined; // realm not on PATH, or its output is not JSON: the bar stays on the last-known state
+    }
+  }
+
+  /**
+   * The slow Realm poll: one probe per interval, never per tick. A failed probe keeps the last-known state
+   * (marked stale at render), so a realm outage never blanks the bar.
+   */
+  function pollRealm(now: number): void {
+    if (mode !== "ui" || workspaceRoot === undefined) return;
+    let state: string | undefined;
+    try {
+      state = (options.realmRun ?? defaultRealmRun)(workspaceRoot);
+    } catch {
+      state = undefined;
+    }
+    ingestRealm(model, state, now);
+    render(true);
+  }
+
   function pollLive(now: number): void {
     if (mode !== "ui" || liveDir === undefined) return;
     const path = join(liveDir, LIVE_FILE);
@@ -2838,11 +2939,13 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
     mode = decide(ctx);
     if (mode === "off") return;
     const env = options.env ?? process.env;
+    realmPollMs = Math.max(REALM_POLL_MIN_MS, options.realmPollMs ?? positive(env.SWARM_BAR_REALM_POLL_MS, REALM_POLL_MS_DEFAULT));
     model = createModel({
       lingerMs: positive(env.SWARM_BAR_LINGER_S, 20) * 1000,
       failLingerMs: positive(env.SWARM_BAR_FAIL_LINGER_S, 600) * 1000,
       detachedMs: Math.min(DETACHED_MAX_S, Math.max(DETACHED_MIN_S, positive(env.SWARM_BAR_DETACHED_S, DETACHED_DEFAULT_S))) * 1000,
       reducedMotion: env.SWARM_BAR_REDUCED_MOTION === "1",
+      realmPollMs,
     });
     staleMs = 3 * positive(env.SWARM_HEARTBEAT_S, 10) * 1000;
     idlePollMs = Math.min(IDLE_POLL_MAX_MS, Math.max(IDLE_POLL_MIN_MS, positive(env.SWARM_BAR_IDLE_POLL_MS, IDLE_POLL_DEFAULT_MS)));
@@ -2891,6 +2994,18 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
       }
       noteSession(ctx);
       restoreTokens(env);
+      try {
+        workspaceRoot = options.realmWorkspace ? options.realmWorkspace(ctx.cwd) : ctx.cwd;
+      } catch {
+        workspaceRoot = undefined; // no Realm source; the swarm rows still work
+      }
+      if (workspaceRoot !== undefined) {
+        // one prompt poll so the bar opens with the Realm state, then the slow interval only (never per tick)
+        safe(() => pollRealm(clock()));
+        const handle = timers.setInterval(() => pollRealm(clock()), realmPollMs);
+        (handle as { unref?: () => void } | undefined)?.unref?.();
+        realmTimer = handle;
+      }
       // mounted for the whole session, idle included: the bar's shape never depends on what the swarm is doing
       mounted = true;
       safe(mountAndAnnounce);
@@ -2911,13 +3026,15 @@ export function createSwarmBar(pi: { events?: EventBus }, options: SwarmBarOptio
     unsubs = [];
     if (ticker !== undefined) timers.clearInterval(ticker);
     if (watcher !== undefined) timers.clearInterval(watcher);
+    if (realmTimer !== undefined) timers.clearInterval(realmTimer);
     if (wake !== undefined) timers.clearTimeout(wake);
     for (const handle of remountTimers) timers.clearTimeout(handle);
     remountTimers.clear();
     ticker = undefined;
     watcher = undefined;
+    realmTimer = undefined;
+    workspaceRoot = undefined;
     watchKey = undefined;
-    wake = undefined;
     remountPending = false;
     if (hadUi && mounted) safe(unmount);
     mounted = false;
