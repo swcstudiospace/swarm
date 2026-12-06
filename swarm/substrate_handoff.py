@@ -632,3 +632,64 @@ def render(ctx: Context) -> str:
     out.append("Packets, oldest first:")
     out += [f"- {p['ts']} {p['from']} → {p['to']} [{p['boundary'] or 'no boundary'}] {p['trust']}" for p in ctx.packets]
     return "\n".join(out) + "\n"
+
+# --- anchored-run evidence (X7) -------------------------------------------------------------------
+# The handover's `anchor` section: {status, root, hour, event_count, verify_entrypoint}. Sourced from
+# swarm.anchor_proof's record shape when that module has landed; fail-open to `status: pending` with a
+# reason when the module/surface is absent (the X6 ledger pattern: probed, never blocking). Purely
+# additive: no other bundle behavior reads or writes this section.
+ANCHOR_DEPENDENCY = (
+    "substrate anchor-position surface "
+    "(no swarm.anchor_proof module/surface exists yet; "
+    "the anchored proof activates when it lands)"
+)
+ANCHOR_KEYS = ("status", "root", "hour", "event_count", "verify_entrypoint")
+_ANCHORED, _PENDING = "anchored", "pending"
+
+
+def _anchor_module() -> Any | None:
+    """swarm.anchor_proof when it has landed, else None (fail-open: pending, honestly)."""
+    try:
+        from . import anchor_proof as mod
+    except ImportError:
+        return None
+    return mod
+
+
+def anchor_section(record: Mapping[str, Any] | None = None, *, reason: str = "") -> dict[str, Any]:
+    """Normalize one swarm.anchor_proof record into the handover's `anchor` section.
+
+    `record` is the mapping swarm.anchor_proof's request_anchor/anchor_status returns (keys status, root,
+    hour, event_count, verify_entrypoint). None (or anything unmapped) means no proof was offered: fail
+    open to `status: pending` with a reason, never a fabricated root. `anchored` requires a root; a
+    record that claims anchored without one stays pending, honestly."""
+    mod = _anchor_module()
+    tool = "anchor_position"
+    if mod is not None:
+        tool = str(getattr(mod, "ANCHOR_TOOL", tool) or tool)
+    rec = record if isinstance(record, Mapping) else {}
+    root, hour = rec.get("root"), rec.get("hour")
+    try:
+        event_count = int(rec.get("event_count") or 0)
+    except (TypeError, ValueError):
+        event_count = 0
+    entrypoint = rec.get("verify_entrypoint") or tool
+    if rec.get("status") == _ANCHORED and root:
+        return {"status": _ANCHORED, "root": root, "hour": hour, "event_count": event_count,
+                "verify_entrypoint": entrypoint}
+    why = reason or rec.get("reason") or rec.get("dependency") or ""
+    if not why:
+        why = "no anchor record was offered" if mod is not None else ANCHOR_DEPENDENCY
+    return {"status": _PENDING, "root": root, "hour": hour, "event_count": event_count,
+            "verify_entrypoint": entrypoint, "reason": str(why)[:300]}
+
+
+def parse_anchor_section(bundle: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Read the `anchor` section back out of a handover bundle dict.
+
+    Old bundles (predating the section) still parse: a missing or malformed section reads as pending
+    with a reason naming the gap, never a KeyError and never a fabricated root."""
+    sec = bundle.get("anchor") if isinstance(bundle, Mapping) else None
+    if not isinstance(sec, Mapping):
+        return anchor_section(reason="no anchor section: bundle predates the anchored-run evidence")
+    return anchor_section(sec)
