@@ -94,6 +94,9 @@ TYPE_KINDS: dict[str, str] = {
     "loop.transition": "note",  # F1 loop-contract transition record (swarm.loop_contract, SW-1)
     "gate.assessment": "note",  # SW-6 ledger-binding assessment of a recorded verdict (swarm.ledger_gates via taskstore.record_verdict)
     "graph.child_loopback": "note",  # SW-4 child-graph loop-back declared at the parent task (swarm.nested_graphs)
+    "foreign.dispatched": "note",  # SW-5 cross-project dispatch offered (swarm.foreign_dispatch)
+    "foreign.completed": "note",  # SW-5 foreign executor completed a dispatch
+    "foreign.waiting": "note",  # SW-5 waiting-on-foreign taxonomy record persisted on the task
     "task.approval.skipped": "note",  # advisory ingest saved a result and did not attempt APPROVED
     "task.result.raw": "note",  # runner captured a raw agent result before validation
     "engine.route": "note",  # engine selector telemetry: default-route fallback answered by Python (engine_select, tee=False local only)
