@@ -245,6 +245,7 @@
                   "process_started",
                   "await_input",
                   "input_received",
+                  "realm_resolved",
                   "begin_handoff",
                   "handoff_done",
                   "finish_ok",
@@ -263,6 +264,7 @@
                 "enum": [
                   "dependency",
                   "input",
+                  "realm",
                   null
                 ]
               }

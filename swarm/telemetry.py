@@ -36,8 +36,8 @@ except ImportError:  # pragma: no cover - non-POSIX: derived writers fall back t
 
 from .clock import SYSTEM_CLOCK, Clock
 from .errors import ErrorCode, SwarmError
-from .lifecycle import (RunEvent, RunState, TERMINAL_STATES, WAIT_DEPENDENCY, WAIT_INPUT, WAIT_KINDS, from_task_state, is_terminal,
-                        next_state)
+from .lifecycle import (RunEvent, RunState, TERMINAL_STATES, WAIT_DEPENDENCY, WAIT_INPUT, WAIT_KINDS, WAIT_REALM,
+                        from_task_state, is_terminal, next_state)
 from .paths import swarm_dir
 from .redact import redact_text
 from . import runlog
@@ -385,7 +385,7 @@ def _longest_waiting_s(runs: list[dict[str, Any]]) -> float:
 #: `waiting_reason` kinds for a run row in state `waiting` (schema swarm.live.v1; additive, consumers ignore unknown keys)
 WAITING_REASON_KINDS = ("deps", "lease", "gate", "htil", "capacity", "sandbox", "input")
 #: lifecycle `wait_kind` -> `waiting_reason` kind (`dependency` waits on deps, `input` waits on input)
-_WAIT_KIND_TO_REASON = {WAIT_DEPENDENCY: "deps", "deps": "deps", WAIT_INPUT: "input"}
+_WAIT_KIND_TO_REASON = {WAIT_DEPENDENCY: "deps", "deps": "deps", WAIT_INPUT: "input", WAIT_REALM: "realm"}
 
 
 def _waiting_reason(row: dict[str, Any]) -> dict[str, Any] | None:

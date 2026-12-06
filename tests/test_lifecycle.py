@@ -25,6 +25,7 @@ EXPECTED = {
     ("waiting", "deadline_exceeded", None): "timed_out",
     ("waiting", "finish_error", None): "failed",
     ("waiting", "input_received", "input"): "running",
+    ("waiting", "realm_resolved", "realm"): "running",
     ("queued", "slot_acquired", None): "starting",
     ("queued", "cancel", None): "cancelled",
     ("queued", "deadline_exceeded", None): "timed_out",
@@ -59,10 +60,11 @@ def test_enum_values_are_pinned():
     assert ALL_STATES == ["waiting", "queued", "starting", "running", "handing_off", "completed", "failed",
                           "cancelled", "timed_out"]
     assert ALL_EVENTS == ["deps_satisfied", "slot_acquired", "process_started", "await_input", "input_received",
-                          "begin_handoff", "handoff_done", "finish_ok", "finish_error", "cancel", "deadline_exceeded"]
+                          "realm_resolved", "begin_handoff", "handoff_done", "finish_ok", "finish_error", "cancel",
+                          "deadline_exceeded"]
 
 
-@pytest.mark.parametrize("wait_kind", [None, "dependency", "input"])
+@pytest.mark.parametrize("wait_kind", [None, "dependency", "input", "realm"])
 @pytest.mark.parametrize(("state", "event"), list(itertools.product(ALL_STATES, ALL_EVENTS)))
 def test_full_matrix(state, event, wait_kind):
     target = _legal(state, event, wait_kind)
@@ -117,7 +119,7 @@ class TestWaitKind:
                 next_state("waiting", "input_received", wait_kind=bad)
             assert "'input'" in str(ei.value)
 
-    @pytest.mark.parametrize("wait_kind", [None, "dependency", "input"])
+    @pytest.mark.parametrize("wait_kind", [None, "dependency", "input", "realm"])
     @pytest.mark.parametrize("event", ["cancel", "deadline_exceeded", "finish_error"])
     def test_other_waiting_events_ignore_kind(self, event, wait_kind):
         assert can_transition("waiting", event, wait_kind=wait_kind)
@@ -129,10 +131,12 @@ class TestWaitKind:
     def test_allowed_events_filter_by_kind(self):
         dep = {e.value for e in allowed_events("waiting", wait_kind="dependency")}
         inp = {e.value for e in allowed_events("waiting", wait_kind="input")}
+        rel = {e.value for e in allowed_events("waiting", wait_kind="realm")}
         both = {e.value for e in allowed_events("waiting")}
         assert "deps_satisfied" in dep and "input_received" not in dep
         assert "input_received" in inp and "deps_satisfied" not in inp
-        assert both == dep | inp
+        assert "realm_resolved" in rel and "deps_satisfied" not in rel
+        assert both == dep | inp | rel
 
     def test_await_input_roundtrip(self):
         s = next_state("running", "await_input")

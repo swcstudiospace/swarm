@@ -236,3 +236,156 @@ def exec_in_sandbox(sandbox_id: str, argv: Sequence[str], *, exec_transport: Exe
     except RealmUnavailable as e:
         raise SwarmError(ErrorCode.E_DEP, f"REALM_NOT_ACTIVE: sandbox {sandbox_id} exec failed ({e})",
                          sandbox_id=sandbox_id, state="unreachable") from e
+
+# --- X8 Realm state interop (Swarm-side dialect, versioned) ---------------------------
+#
+# Realm R1 publishes no mapping table, so the dialect lives Swarm-side, versioned by
+# `X8MAPPING_VERSION`, until Realm publishes its own. Every Realm worktree GraphState
+# named by the brief plus every session lifecycle state in `_KNOWN_STATES` maps to a
+# lane-record state. An unmapped (or missing, or unreachable) state records as
+# `unknown` with the raw Realm state attached — never silently dropped. The
+# whole-table fixture in `tests/test_realm_states.py` fails on any unmapped state.
+# Wait-kind wiring (`realm` kind, WAITING -> RUNNING on resolve) lives with X8Wait
+# (lifecycle.py); this module only names the kind and the candidate reason.
+
+#: X8 dialect version. Bump only with a plan-decision entry; fixtures pin this.
+X8MAPPING_VERSION = 1
+
+#: Every Realm worktree GraphState the X8 brief names.
+REALM_GRAPH_STATES = frozenset({
+    "queued", "running", "waiting", "reconciling",
+    "conflicted", "paused", "failed", "completed",
+})
+
+#: Lane-record value for a Realm state with no mapping: recorded, never dropped.
+LANE_UNKNOWN = "unknown"
+
+#: Wait-kind name and candidate reason for conflicted/reconciling lanes. Names only:
+#: wait-kind wiring lives with X8Wait; this module never imports lifecycle.py.
+WAIT_REALM_KIND = "realm"
+WAITING_ON_REALM = "waiting-on-realm"
+
+#: Realm state -> lane-record state, versioned by `X8MAPPING_VERSION`. GraphStates keep
+#: their progress meaning (`reconciling`/`conflicted`/`paused` all read as `waiting`;
+#: the first two additionally raise waiting-on-realm candidacy). Lifecycle states
+#: project onto the closest lane record; `disconnected` (no daemon answer) is
+#: explicitly unknown, never dropped.
+REALM_STATE_TO_LANE: dict[str, str] = {
+    # worktree GraphStates
+    "queued": "queued",
+    "running": "running",
+    "waiting": "waiting",
+    "reconciling": "waiting",
+    "conflicted": "waiting",
+    "paused": "waiting",
+    "failed": "failed",
+    "completed": "completed",
+    # session lifecycle states (src/core/policy.ts `State` + CLI `disconnected`)
+    "active": "running",
+    "connecting": "starting",
+    "stopping": "handing_off",
+    "unbound": "queued",
+    "error": "failed",
+    "stopped": "cancelled",
+    "disconnected": LANE_UNKNOWN,
+}
+
+#: GraphStates that surface as waiting-on-realm candidacy (raw state attached).
+REALM_WAITING_STATES = frozenset({"reconciling", "conflicted"})
+
+#: Status transport: given a sandbox id, return its raw Realm status answer
+#: (read-only). Mirror of `Transport`: tests inject a fixture; the default reads
+#: `realm status` as an argv list, never a shell string.
+StatusTransport = Callable[[str], Mapping[str, Any]]
+
+
+def _raw_realm_state(answer: Mapping[str, Any]) -> str | None:
+    """GraphState keys first (the X8 seam), then the lifecycle keys `Resolver` reads."""
+    return _first_str(answer, "graph_state", "graphState", "worktree_state",
+                      "worktreeState", "state", "lifecycle", "status")
+
+
+def map_realm_state(raw_state: str | None) -> str:
+    """Map one raw Realm state to its lane-record state; unmapped -> `unknown`."""
+    key = (raw_state or "").strip().lower()
+    if not key:
+        return LANE_UNKNOWN
+    return REALM_STATE_TO_LANE.get(key, LANE_UNKNOWN)
+
+
+def default_status_transport(sandbox_id: str, *, binary: str | None = None,
+                             timeout: float = _DEFAULT_TIMEOUT_S,
+                             workspace: str | None = None) -> dict[str, Any]:
+    """Read-only default status probe: `realm status` as an argv list (never a shell).
+
+    Daemon-scoped like `default_transport` (the CLI reports daemon status, not a
+    per-sandbox worktree row); per-sandbox GraphStates arrive through the injectable
+    `StatusTransport` seam (MCP `status` tool on UAT). `sandbox_id` is validated but
+    not interpolated into any shell. Failures raise `RealmUnavailable`.
+    """
+    if not isinstance(sandbox_id, str) or not sandbox_id.strip():
+        raise RealmUnavailable(f"refusing status probe with bad sandbox id: {sandbox_id!r}")
+    program = binary or os.environ.get("REALM_BIN") or "realm"
+    argv = [program, "status"]
+    if workspace:
+        argv += ["--workspace", workspace]
+    try:
+        proc = subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RealmUnavailable(f"realm status probe failed: {e}") from e
+    if proc.returncode != 0:
+        raise RealmUnavailable(f"realm status exited {proc.returncode}: {(proc.stderr or '')[:200]}")
+    answer = dict(_parse_status(proc.stdout))
+    if not answer.get("state") and "disconnected" in (proc.stdout or "").lower():
+        answer["state"] = "disconnected"
+    return answer
+
+
+def poll_lane_state(sandbox_id: str, *, status_transport: StatusTransport | None = None) -> dict[str, Any]:
+    """Poll one sandbox through an injectable status transport (read-only).
+
+    Returns the mapped lane state with the raw Realm state attached:
+    `{"sandbox_id", "realm_state", "lane_state", "waiting_on_realm",
+    "mapping_version"}`. `realm_state` is the normalized raw state (`None` when the
+    answer carries none). Unmapped, missing, non-mapping, or unreachable answers
+    record `lane_state == "unknown"` (with an `error` note for transport failures),
+    never silently dropped. `waiting_on_realm` is true only for `reconciling` /
+    `conflicted`. Raises `SwarmError(E_INPUT)` only for a bad `sandbox_id`.
+    """
+    if not isinstance(sandbox_id, str) or not sandbox_id.strip():
+        raise SwarmError(ErrorCode.E_INPUT, "poll_lane_state: sandbox_id must be a non-empty string",
+                         sandbox_id=sandbox_id)
+    sid = sandbox_id.strip()
+    transport = status_transport or default_status_transport
+    try:
+        answer = transport(sid)
+    except RealmUnavailable as e:
+        return {"sandbox_id": sid, "realm_state": None, "lane_state": LANE_UNKNOWN,
+                "waiting_on_realm": False, "mapping_version": X8MAPPING_VERSION,
+                "error": f"unreachable: {e}"}
+    if not isinstance(answer, Mapping):
+        return {"sandbox_id": sid, "realm_state": None, "lane_state": LANE_UNKNOWN,
+                "waiting_on_realm": False, "mapping_version": X8MAPPING_VERSION,
+                "error": "no usable answer"}
+    raw = _raw_realm_state(answer)
+    key = (raw or "").strip().lower() or None
+    return {"sandbox_id": sid, "realm_state": key, "lane_state": map_realm_state(key),
+            "waiting_on_realm": (key in REALM_WAITING_STATES),
+            "mapping_version": X8MAPPING_VERSION}
+
+
+def waiting_on_realm_candidate(poll: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Waiting-on-realm candidacy for a `poll_lane_state` result, else None.
+
+    Shape mirrors `presence.waiting_on_lane`: `{"kind", "detail"}` with the
+    `waiting-on-realm` reason and the raw Realm state attached. Lane wiring that
+    consumes the candidacy lives with X8Wait; this helper only shapes it.
+    """
+    if not isinstance(poll, Mapping) or not poll.get("waiting_on_realm"):
+        return None
+    return {"kind": WAIT_REALM_KIND,
+            "detail": {"reason": WAITING_ON_REALM,
+                       "sandbox_id": poll.get("sandbox_id"),
+                       "realm_state": poll.get("realm_state"),
+                       "lane_state": poll.get("lane_state"),
+                       "mapping_version": poll.get("mapping_version", X8MAPPING_VERSION)}}

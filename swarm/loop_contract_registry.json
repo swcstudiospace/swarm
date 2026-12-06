@@ -1,7 +1,7 @@
 {
  "contract": "loop-contract",
  "contract_version": "1",
- "digest": "c92629372c339f69d06d5dd685faeec904090910141be40b461722e926d1df21",
+ "digest": "03afe03bf40aaddc2679443c2d0dab643cb679e4978a97d189659ef771a9eaec",
  "guards": {
   "fsm.fail-closed": {
    "description": "Unknown states and unlisted (from, to) pairs are refused with no state change (swarm.fsm.allowed / require_legal; every table's callers).",
@@ -465,7 +465,7 @@
  "project": "agent-swarm",
  "tables": {
   "swarm.lifecycle": {
-   "digest": "ffcfeef0f185d84f956e6757554a970b373335160910f5122421744e0320b934",
+   "digest": "275524175adb04a62ab25e58a624fb18de527549cd5e6d9871dcd75adb684d1e",
    "events": [
     "await_input",
     "begin_handoff",
@@ -477,6 +477,7 @@
     "handoff_done",
     "input_received",
     "process_started",
+    "realm_resolved",
     "slot_acquired"
    ],
    "kind": "event-transitions",
@@ -605,6 +606,11 @@
     },
     {
      "event": "input_received",
+     "from": "waiting",
+     "to": "running"
+    },
+    {
+     "event": "realm_resolved",
      "from": "waiting",
      "to": "running"
     }
