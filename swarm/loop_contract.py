@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import re
 import threading
 import json
 from collections import deque
@@ -48,7 +49,7 @@ __all__ = [
     "CONTRACT_NAME", "CONTRACT_VERSION", "REGISTRY_PATH", "TABLE_IDS",
     "TABLE_VERSIONS", "GUARD_CATALOGUE",
     "extract_tables", "build_registry", "load_registry", "table_entry",
-    "build_transition_event", "validate_event", "emit_transition",
+    "build_transition_event", "validate_event", "emit_transition", "evaluate_guard",
     "set_sink", "recent_events", "dropped_events",
 ]
 
@@ -67,48 +68,89 @@ TABLE_VERSIONS: dict[str, str] = {table_id: "1" for table_id in TABLE_IDS}
 #: The shared guard catalogue (F1): guards cited by name, with the code
 #: that enforces each today. Steps and gates cite these names; the
 #: registry is the definition (SW-8 builds the evaluation seam).
-GUARD_CATALOGUE: dict[str, str] = {
-    "fsm.fail-closed":
-        "Unknown states and unlisted (from, to) pairs are refused with no state "
-        "change (swarm.fsm.allowed / require_legal; every table's callers).",
-    "lifecycle.wait-kind":
-        "Events out of `waiting` require their wait_kind: deps_satisfied needs "
-        "'dependency', input_received needs 'input' (swarm.lifecycle).",
-    "taskstore.gate-issuer-acceptance":
-        "APPROVED requires every gate passing AND its result accepted by the "
-        "issuer (swarm.taskstore.transition: missing_gates / unaccepted_gates).",
-    "taskstore.signing-key-required":
-        "APPROVED fails closed when no signing key is configured "
-        "(swarm.taskstore.transition).",
-    "taskstore.rework-cap":
-        "CHANGES_REQUESTED beyond MAX_REWORK_LOOPS escalates instead of "
-        "looping (swarm.taskstore.transition).",
-    "taskstore.max-attempts":
-        "CLAIMED beyond the task's max_attempts is refused "
-        "(swarm.taskstore.transition).",
-    "phase.evidence-digest-required":
-        "Verdict `passed` requires evidence.verifier_digest (64 hex) "
-        "(swarm.phase_state_store._check_guards).",
-    "phase.debt-requires-user-acceptance":
-        "Verdict `passed_with_recorded_debt` requires non-empty debt[] with "
-        "accepted_by='user' (swarm.phase_state_store._check_guards).",
-    "phase.human-needed-requires-awaiting":
-        "Verdict `human_needed` requires awaiting{kind, detail} "
-        "(swarm.phase_state_store._check_guards).",
-    "phase.hold-exit-requires-ruling":
-        "Leaving blocked_hold / conflict_hold requires a ruling_ref "
-        "(swarm.phase_state_store.transition_phase).",
-    "phase.held-never-runnable":
-        "A phase carrying a held / blocked_hold / conflict_hold hold never "
-        "transitions to executing (swarm.phase_state_store.transition_phase).",
-    "workbook.evidence-required":
-        "A workbook step in a passing state (check-passed / evidence-attached) "
-        "must carry evidence (swarm.workbook.validate_workbook_steps).",
-    "workbook.sequential-order":
-        "A workbook step cannot pass before every predecessor in the workbook "
-        "order is passing (swarm.workbook.validate_workbook_steps).",
+GUARD_CATALOGUE: dict[str, dict[str, Any]] = {
+    "fsm.fail-closed": {
+        "description":
+            "Unknown states and unlisted (from, to) pairs are refused with no state "
+            "change (swarm.fsm.allowed / require_legal; every table's callers).",
+        "eval": None,
+    },
+    "lifecycle.wait-kind": {
+        "description":
+            "Events out of `waiting` require their wait_kind: deps_satisfied needs "
+            "'dependency', input_received needs 'input' (swarm.lifecycle).",
+        "eval": None,
+    },
+    "taskstore.gate-issuer-acceptance": {
+        "description":
+            "APPROVED requires every gate passing AND its result accepted by the "
+            "issuer (swarm.taskstore.transition: missing_gates / unaccepted_gates).",
+        "eval": None,
+    },
+    "taskstore.signing-key-required": {
+        "description":
+            "APPROVED fails closed when no signing key is configured "
+            "(swarm.taskstore.transition).",
+        "eval": None,
+    },
+    "taskstore.rework-cap": {
+        "description":
+            "CHANGES_REQUESTED beyond MAX_REWORK_LOOPS escalates instead of "
+            "looping (swarm.taskstore.transition).",
+        "eval": None,
+    },
+    "taskstore.max-attempts": {
+        "description":
+            "CLAIMED beyond the task's max_attempts is refused "
+            "(swarm.taskstore.transition).",
+        "eval": None,
+    },
+    "phase.evidence-digest-required": {
+        "description":
+            "Verdict `passed` requires evidence.verifier_digest (64 hex) "
+            "(swarm.phase_state_store._check_guards).",
+        "eval": {"rule": "evidence-digest", "field": "verifier_digest",
+                 "pattern": "^[0-9a-f]{64}$", "applies_to_verdict": "passed"},
+    },
+    "phase.debt-requires-user-acceptance": {
+        "description":
+            "Verdict `passed_with_recorded_debt` requires non-empty debt[] with "
+            "accepted_by='user' (swarm.phase_state_store._check_guards).",
+        "eval": None,
+    },
+    "phase.human-needed-requires-awaiting": {
+        "description":
+            "Verdict `human_needed` requires awaiting{kind, detail} "
+            "(swarm.phase_state_store._check_guards).",
+        "eval": None,
+    },
+    "phase.hold-exit-requires-ruling": {
+        "description":
+            "Leaving blocked_hold / conflict_hold requires a ruling_ref "
+            "(swarm.phase_state_store.transition_phase).",
+        "eval": None,
+    },
+    "phase.held-never-runnable": {
+        "description":
+            "A phase carrying a held / blocked_hold / conflict_hold hold never "
+            "transitions to executing (swarm.phase_state_store.transition_phase).",
+        "eval": None,
+    },
+    "workbook.evidence-required": {
+        "description":
+            "A workbook step in a passing state (check-passed / evidence-attached) "
+            "must carry evidence (swarm.workbook.validate_workbook_steps).",
+        "eval": {"rule": "evidence-required",
+                 "states": ["check-passed", "evidence-attached"]},
+    },
+    "workbook.sequential-order": {
+        "description":
+            "A workbook step cannot pass before every predecessor in the workbook "
+            "order is passing (swarm.workbook.validate_workbook_steps).",
+        "eval": {"rule": "sequential-order",
+                 "pass_states": ["check-passed", "evidence-attached"]},
+    },
 }
-
 
 def _canon(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -456,3 +498,69 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
     except Exception:  # noqa: BLE001 - fail-open by contract
         _dropped += 1
     return ev
+
+
+# ---------------------------------------------------------------------------
+# Guard evaluation (SW-8): the registry is the definition
+# ---------------------------------------------------------------------------
+
+def evaluate_guard(name: str, context: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate one catalogue guard against ``context`` and return the
+    verdict ``{"guard", "verdict", "reason"}``.
+
+    The evaluation is *data-driven*: it interprets the guard's ``eval``
+    spec from the registry (see GUARD_CATALOGUE), so any layer that
+    interprets the same spec — Ultrathink's gate, Swarm's gate, a
+    hosted evaluator — reaches the same verdict for the same context.
+    Guards without an eval spec are enforced by their owning code
+    paths, not here; they return ``verdict="not-evaluable"``. Unknown
+    guard names fail closed (SwarmError E_CONTRACT).
+
+    Contexts by rule:
+    - ``evidence-required``: ``{"state", "evidence"}``.
+    - ``sequential-order``: ``{"state", "prior_states": [...]}``.
+    - ``evidence-digest``: ``{"verdict", "evidence": {...}}``.
+    """
+    entry = GUARD_CATALOGUE.get(name)
+    if entry is None:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"unknown guard {name!r}; known: {sorted(GUARD_CATALOGUE)}",
+                         guard=name)
+    spec = entry.get("eval")
+    if not spec:
+        return {"guard": name, "verdict": "not-evaluable",
+                "reason": "guard has no machine-readable eval spec; enforced by its owning code path"}
+    rule = spec["rule"]
+    if rule == "evidence-required":
+        state = context.get("state")
+        if state not in spec["states"]:
+            return {"guard": name, "verdict": "pass",
+                    "reason": f"state {state} does not require evidence"}
+        if context.get("evidence"):
+            return {"guard": name, "verdict": "pass", "reason": "evidence present"}
+        return {"guard": name, "verdict": "fail",
+                "reason": f"state {state} requires evidence"}
+    if rule == "sequential-order":
+        state = context.get("state")
+        if state not in spec["pass_states"]:
+            return {"guard": name, "verdict": "pass",
+                    "reason": f"state {state} is not a passing state"}
+        priors = context.get("prior_states") or []
+        if all(s in spec["pass_states"] for s in priors):
+            return {"guard": name, "verdict": "pass",
+                    "reason": "all predecessors passing"}
+        return {"guard": name, "verdict": "fail",
+                "reason": "a predecessor is not in a passing state"}
+    if rule == "evidence-digest":
+        if context.get("verdict") != spec["applies_to_verdict"]:
+            return {"guard": name, "verdict": "pass",
+                    "reason": f"guard applies only to verdict {spec['applies_to_verdict']}"}
+        evidence = context.get("evidence") or {}
+        value = evidence.get(spec["field"])
+        if isinstance(value, str) and re.match(spec["pattern"], value):
+            return {"guard": name, "verdict": "pass",
+                    "reason": f"evidence.{spec['field']} matches the required pattern"}
+        return {"guard": name, "verdict": "fail",
+                "reason": f"evidence.{spec['field']} missing or not matching the required pattern"}
+    raise SwarmError(ErrorCode.E_CONTRACT, f"guard {name!r} names unknown eval rule {rule!r}",
+                     guard=name)

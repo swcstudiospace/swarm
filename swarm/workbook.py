@@ -33,6 +33,11 @@ class WorkbookStep:
     skills: tuple[str, ...] = ()
     checks: tuple[str, ...] = ()
     acceptance: str = ""
+    #: Loop Contract guard names this step cites (SW-8). A citation is a
+    #: contract claim: unknown names refuse at verify time, and the
+    #: cited guards are evaluated by swarm.loop_contract.evaluate_guard
+    #: when the step's state is recorded.
+    guards: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -112,9 +117,20 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
             skills=tuple(str(t) for t in s.get("skills", []) or []),
             checks=tuple(str(t) for t in s.get("checks", []) or []),
             acceptance=str(s.get("acceptance", "") or ""),
+            guards=tuple(str(g) for g in s.get("guards", []) or []),
         )
         for s in steps_raw
     )
+    from . import loop_contract
+
+    for step in steps:
+        for guard in step.guards:
+            if guard not in loop_contract.GUARD_CATALOGUE:
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"workbook step {step.id} cites unknown guard {guard!r}; "
+                    f"known: {sorted(loop_contract.GUARD_CATALOGUE)}",
+                )
     return Workbook(ref=ref, steps=steps)
 
 
@@ -188,7 +204,7 @@ def render_brief(workbook: Workbook | None, agents_manifest: Any) -> str:
                 )
         lines.append(
             f"Step {step.id}: tools={list(step.tools)} skills={list(step.skills)} "
-            f"checks={list(step.checks)} acceptance={step.acceptance}"
+            f"checks={list(step.checks)} acceptance={step.acceptance} guards={list(step.guards)}"
         )
     return "\n".join(lines)
 
@@ -237,6 +253,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
             "state": state,
             "evidence": entry.get("evidence"),
             "digest": entry_digest,
+            "guards": [str(g) for g in entry.get("guards", []) or []],
         }
     # Order: expected (plan-time) step order first, then anything else in merged order.
     keys = list(merged)
@@ -275,6 +292,30 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                     f"workbook step {entry.get('step_id')} cannot be {state}: prior step "
                     f"{merged[prior].get('step_id')} is not check-passed/evidence-attached",
                 )
+    # SW-8: guards cited by a recorded step are evaluated through the
+    # registry's definition (swarm.loop_contract.evaluate_guard) — the
+    # same verdict any other layer reaches from the same spec.
+    from . import loop_contract as _lc
+
+    for key in keys:
+        entry = merged[key]
+        cited = entry.get("guards") or []
+        if not cited:
+            continue
+        context = {
+            "state": entry.get("state"),
+            "evidence": entry.get("evidence"),
+            "prior_states": [merged[k].get("state") for k in keys[: position[key]]],
+            "verdict": entry.get("state"),
+        }
+        for guard in cited:
+            verdict = _lc.evaluate_guard(str(guard), context)
+            if verdict["verdict"] == "fail":
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"workbook step {entry.get('step_id')} guard {guard} failed: {verdict['reason']}",
+                )
+
     from . import loop_contract
 
     for entry in result_steps:
