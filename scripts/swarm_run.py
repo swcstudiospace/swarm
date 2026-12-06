@@ -98,7 +98,7 @@ from swarm.gates import SEVERITIES  # noqa: E402
 from swarm.verdicts import GATE_SCRIPTS, simulated_failures  # noqa: E402
 from swarm.results import (parse_result, validate_result, apply_result, reconcile, reject,  # noqa: E402
                            agent_failed, agent_findings, agent_verdict)
-from swarm import memory as swarm_memory, realm, substrate_client, substrate_handoff, substrate_lease, substrate_tee, workspace  # noqa: E402
+from swarm import memory as swarm_memory, nested_graphs, realm, substrate_client, substrate_handoff, substrate_lease, substrate_tee, workspace  # noqa: E402
 from swarm.claims import ClaimStore, make_claim_table, parse_claims  # noqa: E402
 from swarm.lifecycle import RunEvent  # noqa: E402
 from swarm.limiter import AimdLimiter, detect_rate_limit, env_seconds  # noqa: E402
@@ -2009,10 +2009,56 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         dry_run=bool(args.dry_run),
         retry_after=None,
     )
+    _poll_child = None
     if _sandbox_binding is not None:
         # claim record gains sandbox provenance; the session-id event lets substrate S2 join graph -> Realm audit root
-        store.set_notes(tid, sandbox_binding=_sandbox_binding.to_record())
-        ctx.emit("sandbox.session", {"task_id": tid, "agent": agent["id"], **_sandbox_binding.to_record()})
+        # SW-4: the sandbox's worktree graph registers as a CHILD graph of the run graph —
+        # the binding record carries the parent linkage (graph id when the substrate
+        # binding resolves it, correlation id always) and the child's last observed state.
+        _corr = task.get("correlation_id")
+        _corr = _corr if isinstance(_corr, str) and _corr.strip() else None
+        try:
+            _parent_graph = substrate_tee.lookup_graph_id(_corr, root=repo) if _corr else None
+        except Exception:  # noqa: BLE001 - an unresolved parent graph id is omitted, never invented
+            _parent_graph = None
+        _prior_binding = task["notes_json"].get("sandbox_binding") if isinstance(task.get("notes_json"), dict) else None
+        _child_record = nested_graphs.child_binding_record(
+            _sandbox_binding,
+            parent_graph_id=_parent_graph,
+            parent_correlation_id=_corr,
+            child_state=_prior_binding.get("child_state") if isinstance(_prior_binding, dict) else None,
+        )
+        _child_tracker = nested_graphs.ChildGraphTracker()
+        _child_tracker.seed(_child_record["child_graph_id"], _child_record.get("child_state"))
+
+        def _poll_child() -> None:
+            """One child-state observation (fail-open): classify, record, emit loop-backs."""
+            try:
+                _poll = realm.poll_lane_state(
+                    _sandbox_binding.sandbox_id,
+                    status_transport=getattr(args, "sandbox_status_transport", None),
+                )
+            except Exception:  # noqa: BLE001 - an unobservable child changes nothing
+                return
+            _event = _child_tracker.observe(
+                _poll,
+                task_id=tid,
+                parent_graph_id=_parent_graph,
+                parent_correlation_id=_corr,
+                child_id=_child_record["child_graph_id"],
+            )
+            _state = _child_tracker.last(_child_record["child_graph_id"])
+            if _state is not None and _state != _child_record.get("child_state"):
+                _child_record["child_state"] = _state
+                store.set_notes(tid, sandbox_binding=_child_record)
+            if _event is not None:
+                # literal type: the tee test resolves emit sites statically
+                # (== nested_graphs.LOOPBACK_EVENT, pinned by test_nested_graphs)
+                ctx.emit("graph.child_loopback", _event)
+
+        store.set_notes(tid, sandbox_binding=_child_record)
+        ctx.emit("sandbox.session", {"task_id": tid, "agent": agent["id"], **_child_record})
+        _poll_child()
     # LEASE-06: the keeper watches the whole dispatch, from before the session spawns until its result is written, so
     # a lease lost (or a task moved on elsewhere) at any point stops the session or gate script and rejects the result
     watch = DispatchWatch()
@@ -2147,6 +2193,13 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
         offer_hindsight_at_close(store, _close_task, outcome, result=locals().get("result"), emit=getattr(ctx, "emit", None))
     except Exception:  # noqa: BLE001 - hindsight never gates unit close
         pass
+    # SW-4: close-out child observation — a loop-back across the lane's execution
+    # (or since the previous dispatch) is declared at the parent before returning.
+    if _poll_child is not None:
+        try:
+            _poll_child()
+        except Exception:  # noqa: BLE001 - child observation never gates unit close
+            pass
     return tid, agent["id"], outcome
 
 
