@@ -647,16 +647,16 @@ ANCHOR_KEYS = ("status", "root", "hour", "event_count", "verify_entrypoint")
 _ANCHORED, _PENDING = "anchored", "pending"
 
 
-def _anchor_module():
+def _anchor_module() -> Any | None:
     """swarm.anchor_proof when it has landed, else None (fail-open: pending, honestly)."""
     try:
-        from . import anchor_proof as mod  # type: ignore[import-not-found]
+        from . import anchor_proof as mod
     except ImportError:
         return None
     return mod
 
 
-def anchor_section(record=None, *, reason=""):
+def anchor_section(record: Mapping[str, Any] | None = None, *, reason: str = "") -> dict[str, Any]:
     """Normalize one swarm.anchor_proof record into the handover's `anchor` section.
 
     `record` is the mapping swarm.anchor_proof's request_anchor/anchor_status returns (keys status, root,
@@ -684,7 +684,7 @@ def anchor_section(record=None, *, reason=""):
             "verify_entrypoint": entrypoint, "reason": str(why)[:300]}
 
 
-def parse_anchor_section(bundle):
+def parse_anchor_section(bundle: Mapping[str, Any] | None) -> dict[str, Any]:
     """Read the `anchor` section back out of a handover bundle dict.
 
     Old bundles (predating the section) still parse: a missing or malformed section reads as pending
