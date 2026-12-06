@@ -4,23 +4,39 @@ X9 PLAN compilation, §9.2 emit half: ``gsd_bind.on_unit_done`` emits the
 feed-shaped transition via runlog (type ``gsd.state``, source
 ``A05@gsd_bind``); ``bind()``'s steps summary is the projection of unit
 states onto plan steps, and ``PhaseStateStore`` is the SQLite projection.
-This drives the whole path on a real PLAN.md from this repo's .planning
-history (``.planning/PHASE-PLAN.md``, six numbered steps) and asserts the
+This drives the whole path on a self-contained six-step PLAN fixture
+(numbered `## N.` sections, the shape real .planning PLAN.md files use)
+and asserts the
 records carry the right node_id/step + loop phase, the projection reflects
 the units' DONE states, and a bad phase is a typed refusal that emits
 nothing. Tests-only: the path below is complete in landed code, so no
 production fix is included.
 """
+
 from __future__ import annotations
 
-import shutil
-from pathlib import Path
 
 from swarm import gsd_bind, runlog
 from swarm.phase_state_store import PhaseStateStore
 
-REPO = Path(__file__).resolve().parent.parent
-REAL_PLAN = REPO / ".planning" / "PHASE-PLAN.md"
+# Self-contained fixture mirroring the shape of a real .planning PLAN.md
+# (title + six numbered `## N.` sections). The repo's own
+# `.planning/PHASE-PLAN.md` is git-ignored and absent on CI, so the test
+# carries its shape instead of reading the file.
+FIXTURE_PLAN = """# Phase Fixture (six numbered steps)
+
+## 1. First step
+
+## 2. Second step
+
+## 3. Third step
+
+## 4. Fourth step
+
+## 5. Fifth step
+
+## 6. Sixth step
+"""
 EXPECTED_STEPS = ["1", "2", "3", "4", "5", "6"]
 LOOP_PHASE = "execute"
 CORR = "corr-writeback-1"
@@ -32,15 +48,14 @@ def _isolate(monkeypatch, tmp_path):
 
 
 def _task(tid, state="IN_PROGRESS"):
-    return {"task_id": tid, "title": f"unit {tid}", "state": state,
-            "correlation_id": CORR, "notes_json": {}}
+    return {"task_id": tid, "title": f"unit {tid}", "state": state, "correlation_id": CORR, "notes_json": {}}
 
 
 def test_done_to_record_to_projection_end_to_end(monkeypatch, tmp_path):
     """Bind units to a real PLAN.md, drive them DONE, prove records + projection."""
     _isolate(monkeypatch, tmp_path)
     plan = tmp_path / "PLAN.md"
-    shutil.copyfile(REAL_PLAN, plan)
+    plan.write_text(FIXTURE_PLAN, encoding="utf-8")
     assert gsd_bind.parse_steps(plan.read_text(encoding="utf-8")) == EXPECTED_STEPS
 
     tasks = [_task(f"T-{step}") for step in EXPECTED_STEPS]
@@ -85,13 +100,15 @@ def test_done_to_record_to_projection_end_to_end(monkeypatch, tmp_path):
     # The SQLite projection persists the same per-step unit states.
     store = PhaseStateStore(tmp_path / "tasks.db")
     for step in EXPECTED_STEPS:
-        store.put_phase_state({
-            "phase_id": step,
-            "stage": "executing",
-            "verdict": "unverified",
-            "correlation_id": CORR,
-            "evidence": {"units": {f"T-{step}": "DONE"}},
-        })
+        store.put_phase_state(
+            {
+                "phase_id": step,
+                "stage": "executing",
+                "verdict": "unverified",
+                "correlation_id": CORR,
+                "evidence": {"units": {f"T-{step}": "DONE"}},
+            }
+        )
     rows = {row["phase_id"]: row for row in store.list_phase_states()}
     assert set(rows) == set(EXPECTED_STEPS)
     for step in EXPECTED_STEPS:
@@ -114,8 +131,7 @@ def test_bad_phase_is_typed_refusal_and_emits_nothing(monkeypatch, tmp_path):
 def test_unbound_unit_is_typed_refusal_and_emits_nothing(monkeypatch, tmp_path):
     """A unit with no gsd_step binding refuses on node_id; nothing is emitted."""
     _isolate(monkeypatch, tmp_path)
-    result = gsd_bind.on_unit_done(_task("T-orphan", state="DONE"),
-                                   phase=LOOP_PHASE, root=tmp_path)
+    result = gsd_bind.on_unit_done(_task("T-orphan", state="DONE"), phase=LOOP_PHASE, root=tmp_path)
     assert result["type"] == "refused"
     assert result["reason"]["code"] == "invalid-event"
     assert result["reason"]["field"] == "node_id"
