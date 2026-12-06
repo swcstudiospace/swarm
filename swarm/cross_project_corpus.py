@@ -10,9 +10,16 @@ with project scoping preserved.
 Contract and discipline (the SW-7 adapter pattern):
 
 - The corpus is reached only through ``swarm.substrate_client`` (the
-  ``graph_cost_history`` MCP tool). SB-7 has not landed yet; until it
-  does, every fetch answers unavailable and callers fall back to local
-  history — byte-identical behaviour, by construction.
+  ``graph_cost_history`` MCP tool), and ONLY when the server advertises
+  it: SB-7 has not landed yet, and an unconditional call to a tool the
+  server does not have can fail at transport level, which trips the
+  shared client's backoff and would suppress the run's critical
+  substrate traffic (events tee, handoffs) for the backoff window.
+  ``graph_health`` — a tool the server has — is the advertisement
+  surface: the fetch proceeds only when its reply carries a corpus
+  section (``cost_corpus`` / ``corpus``) or lists the tool. Until
+  SB-7 lands, every fetch answers unavailable and callers fall back
+  to local history — byte-identical behaviour, by construction.
 - Reply parsing is defensive and accepts the plausible shapes:
   ``{archetype: {"samples": [...]}}``, ``{archetype: [...]}``, or a
   list of ``{"archetype", "seconds", ...}`` rows. A sample is a bare
@@ -155,11 +162,39 @@ def fetch_corpus(env: Mapping[str, str] | None = None, *, use_cache: bool = True
         return {"available": False, "samples": {}, "provenance": {}}
 
 
+def _corpus_advertised(env: Mapping[str, str] | None) -> bool:
+    """True when graph_health advertises the SB-7 corpus surface.
+
+    The advertisement is a ``cost_corpus`` / ``corpus`` section in the
+    health reply, or the tool named in a ``tools`` / ``surfaces`` list.
+    Anything else — including no health answer at all — means the
+    corpus tool is not called (see the module docstring: an unknown-
+    tool call can trip the shared client's backoff).
+    """
+    try:
+        health = substrate_client.mcp_call("graph_health", {}, env)
+        if not isinstance(health, Mapping):
+            return False
+        for key in ("cost_corpus", "corpus"):
+            section = health.get(key)
+            if isinstance(section, Mapping) or section is True:
+                return True
+        for key in ("tools", "surfaces"):
+            listed = health.get(key)
+            if isinstance(listed, (list, tuple)) and TOOL in listed:
+                return True
+        return False
+    except Exception:  # noqa: BLE001 - no advertisement readable: do not call
+        return False
+
+
 def _fetch(env: Mapping[str, str] | None) -> dict[str, Any]:
     unavailable = {"available": False, "samples": {}, "provenance": {}}
     if not substrate_client.enabled(env):
         return unavailable
     if _index_down():
+        return unavailable
+    if not _corpus_advertised(env):
         return unavailable
     reply = substrate_client.mcp_call_json(TOOL, {}, env)
     samples = _parse_reply(reply)

@@ -1719,26 +1719,6 @@ def _cost_samples(store) -> dict[str, list[float]]:
     return samples
 
 
-def _cost_samples_with_provenance(store):
-    """`_cost_samples` widened with the cross-project corpus (SW-3).
-
-    Returns (samples, provenance): local TaskStore history merged with
-    Substrate's cross-project corpus (the SB-7 adapter in
-    swarm.cross_project_corpus, fail-open). The provenance names, per
-    archetype, how much history is local vs corpus and which projects
-    the corpus samples came from. Corpus unavailable (including SB-7
-    not landed yet) -> the local samples and an empty provenance:
-    byte-identical to the pre-SW-3 path.
-    """
-    samples = _cost_samples(store)
-    try:
-        from swarm import cross_project_corpus as _corpus
-
-        return _corpus.merge_samples(samples, _corpus.fetch_corpus())
-    except Exception:  # noqa: BLE001 - the corpus never disturbs ordering
-        return samples, {}
-
-
 def _cost_is_thin(dists, needed: set[str], samples: dict[str, list[float]], min_samples: int) -> str | None:
     """Thin-data reason, or None when every wave archetype has governing history."""
     if isinstance(dists, dict) and dists.get("thin"):
@@ -1749,7 +1729,7 @@ def _cost_is_thin(dists, needed: set[str], samples: dict[str, list[float]], min_
     return None
 
 
-def _cost_consult(ids: list[str], by_id: dict, samples: dict[str, list[float]], policy: dict[str, Any], corpus_prov=None):
+def _cost_consult(ids: list[str], by_id: dict, samples: dict[str, list[float]], policy: dict[str, Any]):
     """Distribution order for one wave, or (None, None, mark) to keep the W1 point order.
 
     The mark always carries mode point|distribution plus the reason; the no-model
@@ -1807,13 +1787,6 @@ def _cost_consult(ids: list[str], by_id: dict, samples: dict[str, list[float]], 
     if set(ordered) != set(ids) or len(ordered) != len(ids):
         return None, None, {"mode": "point", "reason": "order-membership", "samples": counts}
     info: dict[str, Any] = {"mode": "distribution", "policy": policy, "samples": counts}
-    if corpus_prov:
-        # SW-3: cite the cross-project history behind this ordering —
-        # only the wave's own archetypes, only when the corpus
-        # actually contributed to them.
-        cite = {a: corpus_prov[a] for a in sorted(needed) if a in corpus_prov}
-        if cite:
-            info["corpus"] = cite
     if isinstance(meta, dict):
         info["meta"] = meta
     return ordered, predicted, info
@@ -1853,9 +1826,8 @@ def _fabric_order_batch(batch: list[tuple[dict, dict]], store=None) -> list[tupl
         cost_info: dict[str, Any] | None = None
         if store is not None:
             policy = _cost_policy()
-            _samples, _corpus_prov = _cost_samples_with_provenance(store)
             dist_ordered, dist_predicted, cost_info = _cost_consult(
-                [t["task_id"] for t, _a in batch], by_id, _samples, policy, corpus_prov=_corpus_prov
+                [t["task_id"] for t, _a in batch], by_id, _cost_samples(store), policy
             )
             if dist_ordered is not None:
                 ordered_ids, predicted = dist_ordered, dist_predicted

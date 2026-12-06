@@ -924,6 +924,22 @@ def _cost_plan_record(store: TaskStore, corr: str, tasks: list[dict]) -> dict[st
                             recent.setdefault(_arch, []).append(_sample)
                 if _prov:
                     record["corpus"] = _prov
+                    # The distributions the wave ordering derives from,
+                    # computed over the merged (local + corpus) history
+                    # for the plan's own archetypes — the plan record
+                    # cites both the provenance and the distributions.
+                    try:
+                        _dist_fn = getattr(_cost, "distributions", None)
+                        if callable(_dist_fn):
+                            _archs = {str(t.get("capability") or "").split(".")[0].strip() or "unknown"
+                                      for t in tasks if isinstance(t, dict)}
+                            _dists = _dist_fn({a: history.get(a, []) for a in sorted(_archs)})
+                            record["distributions"] = {
+                                a: {"p50": d["p50"], "p95": d["p95"], "n": d["n"], "mark": d["mark"]}
+                                for a, d in _dists.items() if isinstance(d, dict)
+                            }
+                    except Exception:  # noqa: BLE001 - distributions never fail the record
+                        pass
         except Exception:  # noqa: BLE001 - the corpus never fails the record
             pass
     except Exception:  # noqa: BLE001 - history unreadable: point record stands

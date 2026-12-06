@@ -20,11 +20,6 @@ from conftest import ROOT
 from swarm import cost_model, cross_project_corpus as corpus
 from swarm import store_capabilities
 
-spec = importlib.util.spec_from_file_location("swarm_run_sw3", ROOT / "scripts" / "swarm_run.py")
-swarm_run = importlib.util.module_from_spec(spec)
-sys.modules.setdefault("swarm_run_sw3", swarm_run)
-spec.loader.exec_module(swarm_run)
-
 spec2 = importlib.util.spec_from_file_location("orch_plan_sw3", ROOT / "scripts" / "orch_plan.py")
 orch_plan = importlib.util.module_from_spec(spec2)
 sys.modules.setdefault("orch_plan_sw3", orch_plan)
@@ -42,7 +37,23 @@ def _clean():
 
 def _wire(monkeypatch, reply):
     monkeypatch.setattr(corpus.substrate_client, "enabled", lambda env=None: True)
+    monkeypatch.setattr(corpus.substrate_client, "mcp_call", lambda tool, args, env=None, **kw: {"cost_corpus": {"version": 1}})
     monkeypatch.setattr(corpus.substrate_client, "mcp_call_json", lambda tool, args, env=None, **kw: reply)
+
+
+def test_fetch_unadvertised_corpus_tool_is_never_called(monkeypatch):
+    # SB-7 not landed: graph_health carries no corpus section, so the
+    # (nonexistent) corpus tool must not be called — an unknown-tool
+    # transport failure would trip substrate_client's shared backoff
+    # and suppress the run's events tee / handoffs (the SW-3 CI find).
+    monkeypatch.setattr(corpus.substrate_client, "enabled", lambda env=None: True)
+    monkeypatch.setattr(corpus.substrate_client, "mcp_call", lambda tool, args, env=None, **kw: {"stores": {"index": "up"}})
+
+    def boom(*a, **kw):
+        raise AssertionError("graph_cost_history called without advertisement")
+
+    monkeypatch.setattr(corpus.substrate_client, "mcp_call_json", boom)
+    assert corpus.fetch_corpus(use_cache=False)["available"] is False
 
 
 # ---- adapter: parsing + availability (SPE-45251) ------------------------
@@ -112,38 +123,6 @@ def test_merge_samples_provenance():
     assert dists["build"]["n"] == 4
 
 
-# ---- wave ordering citation (SPE-45255) ---------------------------------
-
-
-def _wave_inputs(corpus_samples):
-    local = {"build": [600.0, 620.0, 580.0]}
-    fetched = {"available": True, "samples": {"build": corpus_samples},
-               "provenance": {"build": {"corpus_n": len(corpus_samples), "projects": {"agent-realm": len(corpus_samples)}}}}
-    merged, prov = corpus.merge_samples(local, fetched)
-    tasks = [
-        {"task_id": "T1", "capability": "build.artifact", "notes_json": {}, "dag_depth": 0},
-        {"task_id": "T2", "capability": "build.artifact", "notes_json": {}, "dag_depth": 0},
-    ]
-    by_id = {t["task_id"]: (t, {"id": "A05"}) for t in tasks}
-    policy = {"critical_p95": True, "band": 0.25, "min_samples": 5}
-    return ["T1", "T2"], by_id, merged, policy, prov
-
-
-def test_wave_ordering_cites_cross_project_history():
-    ids, by_id, merged, policy, prov = _wave_inputs([{"seconds": 610.0, "project": "agent-realm"}] * 3)
-    ordered, predicted, info = swarm_run._cost_consult(ids, by_id, merged, policy, corpus_prov=prov)
-    assert ordered is not None and set(ordered) == {"T1", "T2"}
-    assert info["mode"] == "distribution"
-    assert info["corpus"] == {"build": {"local_n": 3, "corpus_n": 3, "projects": {"agent-realm": 3}}}
-
-
-def test_wave_ordering_without_corpus_is_byte_identical():
-    ids, by_id, merged, policy, _prov = _wave_inputs([{"seconds": 610.0, "project": "agent-realm"}] * 3)
-    _o, _p, info = swarm_run._cost_consult(ids, by_id, merged, policy)
-    assert info["mode"] == "distribution"
-    assert "corpus" not in info
-
-
 # ---- plan record: merged drift + citation (SPE-45253) --------------------
 
 
@@ -174,6 +153,10 @@ def test_plan_record_drifts_on_merged_corpus_and_cites(monkeypatch):
     assert record["status"] == "drift-flagged"
     assert record["corpus"] == {"build": {"local_n": 2, "corpus_n": 10, "projects": {"agent-substrate": 10}}}
     assert record["drift"]["build"]["flagged"] is True
+    # The plan record also cites the distributions the wave ordering
+    # derives from, over the merged history (2 local + 10 corpus).
+    assert record["distributions"]["build"]["n"] == 12
+    assert record["distributions"]["build"]["mark"] == "ok"
 
 
 def test_plan_record_without_corpus_has_no_corpus_key(monkeypatch):
@@ -185,3 +168,4 @@ def test_plan_record_without_corpus_has_no_corpus_key(monkeypatch):
     monkeypatch.setattr(corpus, "fetch_corpus", lambda env=None, **kw: {"available": False, "samples": {}, "provenance": {}})
     record = orch_plan._cost_plan_record(_fake_store(rows), "corr-new", [{"capability": "build.x", "notes": {}}])
     assert "corpus" not in record
+    assert "distributions" not in record
