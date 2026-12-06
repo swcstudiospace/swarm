@@ -231,7 +231,19 @@ class PhaseStateStore:
             ev["ruling_ref"] = ruling_ref
             nxt["evidence"] = ev
         nxt["updated_at"] = _now()
-        return self.put_phase_state(nxt)
+        result = self.put_phase_state(nxt)
+        from . import loop_contract
+
+        guards = []
+        if from_state in ("blocked_hold", "conflict_hold"):
+            guards.append("phase.hold-exit-requires-ruling")
+        if to_stage == "passed":
+            guards.append("phase.evidence-digest-required")
+        loop_contract.emit_transition(
+            table="swarm.workflow", entity_kind="phase", entity_id=phase_id,
+            frm=from_state, to=to_stage, correlation_id=correlation_id, guards=guards,
+        )
+        return result
 
     def list_phase_states(self) -> list[dict[str, Any]]:
         conn = self._conn()

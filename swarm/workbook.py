@@ -219,6 +219,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                 merged[step_key(entry.get("digest") or digest, str(entry.get("step_id") or ""))] = dict(entry)
     if not isinstance(result_steps, list):
         raise SwarmError(ErrorCode.E_INPUT, "workbook_steps must be a list")
+    before_states = {key: entry.get("state") for key, entry in merged.items()}
     # Merge in result order first so sequential checks see one ordered view.
     for entry in result_steps:
         if not isinstance(entry, dict) or not entry.get("step_id"):
@@ -274,6 +275,18 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                     f"workbook step {entry.get('step_id')} cannot be {state}: prior step "
                     f"{merged[prior].get('step_id')} is not check-passed/evidence-attached",
                 )
+    from . import loop_contract
+
+    for entry in result_steps:
+        key = step_key(str(entry.get("digest") or digest or "") or None, str(entry["step_id"]))
+        new_state = str(entry.get("state") or "")
+        if before_states.get(key) != new_state:
+            loop_contract.emit_transition(
+                table="swarm.workbook", entity_kind="workbook-step", entity_id=key,
+                frm=before_states.get(key), to=new_state,
+                guards=("workbook.evidence-required", "workbook.sequential-order")
+                if new_state in PASS_STATES else (),
+            )
     return merged
 
 

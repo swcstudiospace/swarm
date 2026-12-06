@@ -1206,7 +1206,8 @@ class TaskStore:
                         extra["notes"] = json.dumps(notes)
                     if S.ESCALATED not in LEGAL_TRANSITIONS[from_state]:
                         # IN_REVIEW → CHANGES_REQUESTED → ESCALATED in one audited step
-                        self._apply(task_id, from_state, S.CHANGES_REQUESTED, actor, "rework cap reached")
+                        self._apply(task_id, from_state, S.CHANGES_REQUESTED, actor, "rework cap reached",
+                                    correlation_id=task["correlation_id"])
                         from_state = S.CHANGES_REQUESTED
                 else:
                     extra["rework_loops"] = loops
@@ -1234,7 +1235,8 @@ class TaskStore:
                     raise SwarmError(
                         ErrorCode.E_POLICY, f"fail-closed: {task_id} has unaccepted gates {sorted(unaccepted)}", task_id=task_id
                     )
-            self._apply(task_id, from_state, to_state, actor, reason, **extra)
+            self._apply(task_id, from_state, to_state, actor, reason,
+                        correlation_id=task["correlation_id"], **extra)
         self._notify_committed()
         return self.get(task_id)
 
@@ -1254,7 +1256,8 @@ class TaskStore:
 
             logging.getLogger("swarm.telemetry").warning("live.json refresh failed", exc_info=True)
 
-    def _apply(self, task_id: str, from_state: TaskState, to_state: TaskState, actor: str, reason: str, **extra: object) -> None:
+    def _apply(self, task_id: str, from_state: TaskState, to_state: TaskState, actor: str, reason: str,
+               correlation_id: str | None = None, **extra: object) -> None:
         """State write conditional on from_state plus its audit row; the caller's transaction() commits both."""
         bad = [k for k in extra if k not in _APPLY_EXTRA_COLUMNS]
         if bad:
@@ -1265,6 +1268,16 @@ class TaskStore:
         if cur.rowcount != 1:
             raise SwarmError(ErrorCode.E_CONTRACT, f"concurrent transition on {task_id}: expected {from_state.value}", task_id=task_id)
         self._log(task_id, from_state, to_state, actor, reason)
+        from . import loop_contract  # lazy: keeps taskstore import cost unchanged
+
+        guards = ["fsm.fail-closed"]
+        if to_state is S.APPROVED:
+            guards += ["taskstore.gate-issuer-acceptance", "taskstore.signing-key-required"]
+        loop_contract.emit_transition(
+            table="swarm.taskstore", entity_kind="task", entity_id=task_id,
+            frm=from_state.value, to=to_state.value, guards=guards,
+            correlation_id=correlation_id,
+        )
 
     def _log(self, task_id: str, from_state: TaskState | None, to_state: TaskState, actor: str, reason: str) -> None:
         self.conn.execute(

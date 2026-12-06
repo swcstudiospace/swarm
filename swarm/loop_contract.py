@@ -1,0 +1,416 @@
+"""Loop Contract (F1) adoption: registry, envelope, guard catalogue.
+
+The Loop Contract is the stack's versioned GSPL contract — transition-
+event envelope, FSM semantics, shared guard catalogue, five-layer trace
+schema, state-mapping registry — authored from Ultrathink's reference
+FSM and, once the Substrate program lands it, hosted by Substrate.
+Until then the registry lives here, in-repo, as a versioned document
+(``loop_contract_registry.json``) generated from the tables in code;
+the hosted registry is a transport swap behind :func:`load_registry`,
+not a redesign (program decision D1).
+
+What this module owns:
+
+- **Table extraction + digests.** Every Swarm FSM table — taskstore
+  ``LEGAL_TRANSITIONS``, lifecycle ``TRANSITIONS``, scheduler_ports
+  workflow ``LEGAL_TRANSITIONS``, workbook step states — normalised
+  into one canonical form with a sha256 content digest, so the
+  registry *names Swarm's table versions* as ``(version, digest)``
+  pairs and any drift between code and registry is a red test.
+- **The registry document.** Tables + the cross-FSM mapping (the data
+  ``swarm.fsm_map`` used to hand-keep; it now loads from here) + the
+  guard catalogue. ``scripts/gen_loop_contract_registry.py``
+  regenerates it; ``--check`` fails on drift.
+- **The F1 transition-event envelope.** :func:`build_transition_event`
+  / :func:`validate_event` / :func:`emit_transition`. Emission is
+  fail-open: a broken sink never breaks a transition (drops are
+  counted, see :func:`dropped_events`). The default sink forwards to
+  ``swarm.runlog`` as ``loop.transition`` events and keeps a bounded
+  in-memory ring (:func:`recent_events`) for status surfaces.
+
+Pure stdlib + ``swarm.errors`` at import time; the table modules are
+imported lazily inside the extraction functions so importing this
+module never creates an import cycle.
+"""
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any, Callable
+
+from .errors import ErrorCode, SwarmError
+
+__all__ = [
+    "CONTRACT_NAME", "CONTRACT_VERSION", "REGISTRY_PATH", "TABLE_IDS",
+    "TABLE_VERSIONS", "GUARD_CATALOGUE",
+    "extract_tables", "build_registry", "load_registry", "table_entry",
+    "build_transition_event", "validate_event", "emit_transition",
+    "set_sink", "recent_events", "dropped_events",
+]
+
+CONTRACT_NAME = "loop-contract"
+CONTRACT_VERSION = "1"
+
+REGISTRY_PATH = Path(__file__).with_name("loop_contract_registry.json")
+
+#: The four Swarm tables registered against the contract.
+TABLE_IDS = ("swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.workbook")
+
+#: Registry version of each table. Bump when a table's *semantics*
+#: change (a digest change alone is a content change, not a version).
+TABLE_VERSIONS: dict[str, str] = {table_id: "1" for table_id in TABLE_IDS}
+
+#: The shared guard catalogue (F1): guards cited by name, with the code
+#: that enforces each today. Steps and gates cite these names; the
+#: registry is the definition (SW-8 builds the evaluation seam).
+GUARD_CATALOGUE: dict[str, str] = {
+    "fsm.fail-closed":
+        "Unknown states and unlisted (from, to) pairs are refused with no state "
+        "change (swarm.fsm.allowed / require_legal; every table's callers).",
+    "lifecycle.wait-kind":
+        "Events out of `waiting` require their wait_kind: deps_satisfied needs "
+        "'dependency', input_received needs 'input' (swarm.lifecycle).",
+    "taskstore.gate-issuer-acceptance":
+        "APPROVED requires every gate passing AND its result accepted by the "
+        "issuer (swarm.taskstore.transition: missing_gates / unaccepted_gates).",
+    "taskstore.signing-key-required":
+        "APPROVED fails closed when no signing key is configured "
+        "(swarm.taskstore.transition).",
+    "taskstore.rework-cap":
+        "CHANGES_REQUESTED beyond MAX_REWORK_LOOPS escalates instead of "
+        "looping (swarm.taskstore.transition).",
+    "taskstore.max-attempts":
+        "CLAIMED beyond the task's max_attempts is refused "
+        "(swarm.taskstore.transition).",
+    "phase.evidence-digest-required":
+        "Verdict `passed` requires evidence.verifier_digest (64 hex) "
+        "(swarm.phase_state_store._check_guards).",
+    "phase.debt-requires-user-acceptance":
+        "Verdict `passed_with_recorded_debt` requires non-empty debt[] with "
+        "accepted_by='user' (swarm.phase_state_store._check_guards).",
+    "phase.human-needed-requires-awaiting":
+        "Verdict `human_needed` requires awaiting{kind, detail} "
+        "(swarm.phase_state_store._check_guards).",
+    "phase.hold-exit-requires-ruling":
+        "Leaving blocked_hold / conflict_hold requires a ruling_ref "
+        "(swarm.phase_state_store.transition_phase).",
+    "phase.held-never-runnable":
+        "A phase carrying a held / blocked_hold / conflict_hold hold never "
+        "transitions to executing (swarm.phase_state_store.transition_phase).",
+    "workbook.evidence-required":
+        "A workbook step in a passing state (check-passed / evidence-attached) "
+        "must carry evidence (swarm.workbook.validate_workbook_steps).",
+    "workbook.sequential-order":
+        "A workbook step cannot pass before every predecessor in the workbook "
+        "order is passing (swarm.workbook.validate_workbook_steps).",
+}
+
+
+def _canon(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _digest(obj: Any) -> str:
+    return hashlib.sha256(_canon(obj)).hexdigest()
+
+
+def _val(x: Any) -> str:
+    return x.value if hasattr(x, "value") else str(x)
+
+
+def extract_tables() -> dict[str, dict[str, Any]]:
+    """Normalise the four Swarm FSM tables into canonical registry form.
+
+    Lazy imports: the table modules must never import this module at
+    module level (emission helpers are called from inside them).
+    """
+    from . import workbook
+    from .lifecycle import TERMINAL_STATES, TRANSITIONS as LC_TRANSITIONS
+    from .scheduler_ports import LEGAL_TRANSITIONS as WF_TRANSITIONS, WorkflowStage
+    from .taskstore import LEGAL_TRANSITIONS as TS_TRANSITIONS
+
+    ts_states = sorted(_val(s) for s in TS_TRANSITIONS)
+    ts_transitions = {
+        _val(frm): sorted(_val(t) for t in tos) for frm, tos in TS_TRANSITIONS.items()
+    }
+    ts_terminal = sorted(s for s, tos in ts_transitions.items() if not tos)
+
+    lc_states = sorted({s.value for (s, _e) in LC_TRANSITIONS} | {s.value for s in LC_TRANSITIONS.values()})
+    lc_events = sorted({e.value for (_, e) in LC_TRANSITIONS})
+    lc_transitions = sorted(
+        ({"from": frm.value, "event": ev.value, "to": to.value}
+         for (frm, ev), to in LC_TRANSITIONS.items()),
+        key=lambda r: (r["from"], r["event"], r["to"]),
+    )
+    lc_terminal = sorted(s.value for s in TERMINAL_STATES)
+
+    wf_pairs = sorted((str(a), str(b)) for (a, b) in WF_TRANSITIONS)
+    wf_states = sorted({s.value for s in WorkflowStage} | {p for pair in wf_pairs for p in pair})
+    wf_transitions = [[a, b] for (a, b) in wf_pairs]
+
+    wb_states = list(workbook.STEP_STATES)
+    # Step protocol, modelled from swarm.workbook: a step is recorded as
+    # `started`, its checks resolve to check-passed / check-failed, a
+    # passed step may attach evidence, and a failed step is dropped by
+    # rework_delta and re-recorded as `started` on the next attempt.
+    wb_transitions = {
+        "started": ["check-failed", "check-passed"],
+        "check-passed": ["evidence-attached"],
+        "check-failed": ["started"],
+        "evidence-attached": [],
+    }
+
+    tables: dict[str, dict[str, Any]] = {
+        "swarm.taskstore": {
+            "version": TABLE_VERSIONS["swarm.taskstore"],
+            "kind": "state-successors",
+            "states": ts_states,
+            "transitions": ts_transitions,
+            "terminal": ts_terminal,
+        },
+        "swarm.lifecycle": {
+            "version": TABLE_VERSIONS["swarm.lifecycle"],
+            "kind": "event-transitions",
+            "states": lc_states,
+            "events": lc_events,
+            "transitions": lc_transitions,
+            "terminal": lc_terminal,
+        },
+        "swarm.workflow": {
+            "version": TABLE_VERSIONS["swarm.workflow"],
+            "kind": "state-pairs",
+            "states": wf_states,
+            "transitions": wf_transitions,
+        },
+        "swarm.workbook": {
+            "version": TABLE_VERSIONS["swarm.workbook"],
+            "kind": "state-successors",
+            "states": wb_states,
+            "pass_states": list(workbook.PASS_STATES),
+            "transitions": wb_transitions,
+            "terminal": ["evidence-attached"],
+        },
+    }
+    for entry in tables.values():
+        body = {k: v for k, v in entry.items() if k != "digest"}
+        entry["digest"] = _digest(body)
+    return tables
+
+
+def build_registry(mapping: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Assemble the full registry document from the live tables.
+
+    ``mapping`` is the cross-FSM mapping section (authored data). When
+    omitted it is carried over from the registry document on disk —
+    the generator refreshes tables and guards from code and preserves
+    the mapping; the mapping's own consistency is checked by
+    :func:`validate_registry`.
+    """
+    if mapping is None:
+        mapping = load_registry()["mapping"]
+    doc: dict[str, Any] = {
+        "contract": CONTRACT_NAME,
+        "contract_version": CONTRACT_VERSION,
+        "project": "agent-swarm",
+        "tables": extract_tables(),
+        "mapping": mapping,
+        "guards": dict(GUARD_CATALOGUE),
+    }
+    doc["digest"] = _digest({k: v for k, v in doc.items() if k != "digest"})
+    return doc
+
+
+def load_registry() -> dict[str, Any]:
+    """Load the registry document on disk. Raises SwarmError(E_INPUT)
+    when it is missing or malformed — the registry is load-bearing for
+    fsm_map, so absence fails loudly here, never silently."""
+    try:
+        doc = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SwarmError(ErrorCode.E_INPUT, f"cannot load loop contract registry {REGISTRY_PATH}: {exc}") from exc
+    if not isinstance(doc, dict) or doc.get("contract") != CONTRACT_NAME:
+        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {REGISTRY_PATH} is not a {CONTRACT_NAME} document")
+    return doc
+
+
+def table_entry(table_id: str, registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    reg = registry if registry is not None else load_registry()
+    entry = (reg.get("tables") or {}).get(table_id)
+    if entry is None:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"unknown loop-contract table {table_id!r}; known: {sorted(reg.get('tables') or {})}",
+                         table=table_id)
+    return entry
+
+
+def validate_registry(registry: dict[str, Any] | None = None) -> None:
+    """Fail closed (SwarmError E_CONTRACT) when the registry document
+    disagrees with the live tables or its mapping names unknown states."""
+    reg = registry if registry is not None else load_registry()
+    fresh = extract_tables()
+    for table_id, entry in fresh.items():
+        on_disk = (reg.get("tables") or {}).get(table_id)
+        if on_disk is None:
+            raise SwarmError(ErrorCode.E_CONTRACT, f"registry is missing table {table_id}", table=table_id)
+        if on_disk.get("digest") != entry["digest"] or on_disk.get("version") != entry["version"]:
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"registry table {table_id} drifted from code: registry (version={on_disk.get('version')}, "
+                f"digest={on_disk.get('digest')}) != code (version={entry['version']}, digest={entry['digest']}); "
+                "regenerate with scripts/gen_loop_contract_registry.py",
+                table=table_id,
+            )
+    mapping = reg.get("mapping") or {}
+    rows = mapping.get("rows") or {}
+    task_states = set(fresh["swarm.taskstore"]["states"])
+    run_states = set(fresh["swarm.lifecycle"]["states"])
+    stage_states = set(fresh["swarm.workflow"]["states"])
+    for task, row in rows.items():
+        if task not in task_states:
+            raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row names unknown task state {task!r}", table="mapping")
+        if row.get("run") not in run_states:
+            raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row {task} names unknown run state {row.get('run')!r}", table="mapping")
+        if row.get("stage") not in stage_states:
+            raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row {task} names unknown stage {row.get('stage')!r}", table="mapping")
+    for combo in mapping.get("impossible") or []:
+        if len(combo) != 4 or combo[0] not in task_states or combo[1] not in run_states or combo[2] not in stage_states:
+            raise SwarmError(ErrorCode.E_CONTRACT, f"impossible combo {combo!r} names an unknown state", table="mapping")
+
+
+# ---------------------------------------------------------------------------
+# F1 transition-event envelope
+# ---------------------------------------------------------------------------
+
+_SEQ = itertools.count(1)
+_RING: deque[dict[str, Any]] = deque(maxlen=512)
+_sink: Callable[[dict[str, Any]], Any] | None = None
+_dropped = 0
+
+
+def set_sink(fn: Callable[[dict[str, Any]], Any] | None) -> None:
+    """Replace the emission sink (tests, status surfaces). ``None``
+    restores the default runlog sink."""
+    global _sink
+    _sink = fn
+
+
+def recent_events() -> list[dict[str, Any]]:
+    return list(_RING)
+
+
+def dropped_events() -> int:
+    return _dropped
+
+
+def _default_sink(event: dict[str, Any]) -> None:
+    try:
+        from .runlog import emit as runlog_emit
+    except ImportError:
+        return
+    runlog_emit("loop.transition", event, source="swarm.loop_contract",
+                correlation_id=event.get("correlation_id") if isinstance(event.get("correlation_id"), str) else None)
+
+
+def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
+                           frm: str | None, to: str, event: str | None = None,
+                           graph_id: str | None = None, correlation_id: str | None = None,
+                           guards: tuple[str, ...] | list[str] = (),
+                           registry: dict[str, Any] | None = None,
+                           ts: float | None = None) -> dict[str, Any]:
+    """Build one F1 transition event. ``frm=None`` is an entry event
+    (creation, not a transition — the fsm.py convention). The event
+    pins the table's ``(version, digest)`` from the registry so a
+    consumer can tell exactly which table the transition was legal
+    under."""
+    entry = table_entry(table, registry)
+    return {
+        "contract": CONTRACT_NAME,
+        "contract_version": CONTRACT_VERSION,
+        "kind": "transition",
+        "table": table,
+        "table_version": entry["version"],
+        "table_digest": entry["digest"],
+        "entity": {"kind": entity_kind, "id": entity_id},
+        "graph_id": graph_id,
+        "correlation_id": correlation_id,
+        "from": frm,
+        "to": to,
+        "event": event,
+        "guards": list(guards),
+        "seq": next(_SEQ),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
+    """Fail closed (SwarmError E_CONTRACT) when ``ev`` is not a legal
+    F1 transition event under the registry: required fields, known
+    table, pinned version/digest, known states, and — for non-entry
+    events — a transition the table actually lists."""
+    if not isinstance(ev, dict):
+        raise SwarmError(ErrorCode.E_CONTRACT, f"loop event must be a mapping, got {type(ev).__name__}")
+    for key in ("contract", "contract_version", "kind", "table", "table_version", "table_digest", "entity", "to"):
+        if key not in ev:
+            raise SwarmError(ErrorCode.E_CONTRACT, f"loop event missing field {key!r}")
+    if ev["contract"] != CONTRACT_NAME or ev["kind"] != "transition":
+        raise SwarmError(ErrorCode.E_CONTRACT, f"not a {CONTRACT_NAME} transition event: {ev.get('contract')!r}/{ev.get('kind')!r}")
+    entry = table_entry(str(ev["table"]), registry)
+    if ev["table_version"] != entry["version"] or ev["table_digest"] != entry["digest"]:
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"loop event pins table {ev['table']} (version={ev['table_version']}, digest={ev['table_digest']}) "
+            f"but the registry names (version={entry['version']}, digest={entry['digest']})",
+            table=str(ev["table"]),
+        )
+    states = set(entry["states"])
+    frm, to = ev.get("from"), ev.get("to")
+    if to not in states:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"loop event names unknown 'to' state {to!r} for {ev['table']}", table=str(ev["table"]))
+    if frm is None:
+        return  # entry event: creation, not a transition
+    if frm not in states:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"loop event names unknown 'from' state {frm!r} for {ev['table']}", table=str(ev["table"]))
+    kind = entry["kind"]
+    transitions = entry["transitions"]
+    if kind == "state-successors":
+        legal = to in (transitions.get(frm) or [])
+    elif kind == "state-pairs":
+        legal = [frm, to] in transitions
+    elif kind == "event-transitions":
+        legal = any(r["from"] == frm and r["to"] == to and (ev.get("event") is None or r["event"] == ev.get("event"))
+                    for r in transitions)
+    else:  # pragma: no cover - registry kinds are closed above
+        legal = False
+    if not legal:
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"illegal loop transition for {ev['table']}: from={frm!r} to={to!r} event={ev.get('event')!r}",
+            table=str(ev["table"]),
+        )
+
+
+def emit_transition(*, table: str, entity_kind: str, entity_id: str,
+                    frm: str | None, to: str, event: str | None = None,
+                    graph_id: str | None = None, correlation_id: str | None = None,
+                    guards: tuple[str, ...] | list[str] = ()) -> dict[str, Any] | None:
+    """Build, validate and emit one F1 transition event. Fail-open: any
+    failure (bad registry, broken sink) is counted and ``None`` is
+    returned — emission never breaks the transition it describes."""
+    global _dropped
+    try:
+        ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
+                                    frm=frm, to=to, event=event, graph_id=graph_id,
+                                    correlation_id=correlation_id, guards=guards)
+        validate_event(ev)
+    except Exception:  # noqa: BLE001 - fail-open by contract
+        _dropped += 1
+        return None
+    _RING.append(ev)
+    try:
+        (_sink or _default_sink)(ev)
+    except Exception:  # noqa: BLE001 - fail-open by contract
+        _dropped += 1
+    return ev
