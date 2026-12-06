@@ -807,6 +807,135 @@ def _template_citation(plans_dir: Path, corr: str, tasks: list[dict]) -> dict | 
         return None
 
 
+def _cost_policy() -> dict[str, Any]:
+    """X5 cost policy knobs: p95-on-critical-path + drift band, env-overridable, fail-open defaults."""
+    try:
+        band = float(os.environ.get("SWARM_COST_DRIFT_BAND", "0.25"))
+    except (TypeError, ValueError):
+        band = 0.25
+    if not band > 0:
+        band = 0.25
+    try:
+        min_samples = int(os.environ.get("SWARM_COST_MIN_SAMPLES", "5"))
+    except (TypeError, ValueError):
+        min_samples = 5
+    if min_samples < 1:
+        min_samples = 5
+    critical_p95 = os.environ.get("SWARM_COST_CRITICAL_P95", "1").strip().lower() not in ("0", "false", "no")
+    return {"critical_p95": critical_p95, "band": band, "min_samples": min_samples}
+
+
+def _cost_predicted_makespan(tasks: list[dict]) -> Any:
+    """Point predicted makespan: per-depth max estimate summed over depths (W1-compatible).
+
+    Estimates come from each plan task's ``notes.cost_estimate``; a missing
+    entry takes the fabric default, so an estimate-free plan predicts one
+    default per wave. Hand-reproducible on the plan record.
+    """
+    try:
+        from swarm import fabric as _fabric
+
+        default = _fabric.DEFAULT_ESTIMATE_S
+    except Exception:  # noqa: BLE001 - fabric absent: the W1 default still predicts
+        default = 300
+    by_depth: dict[Any, float] = {}
+    for task in tasks:
+        try:
+            entry = (task.get("notes") or {}).get("cost_estimate")
+            if isinstance(entry, dict):
+                seconds = entry.get("seconds", default)
+            elif isinstance(entry, (int, float)) and not isinstance(entry, bool):
+                seconds = entry
+            else:
+                seconds = default
+            seconds = float(seconds)
+            if seconds < 0:
+                seconds = default
+        except Exception:  # noqa: BLE001 - one bad note never poisons the prediction
+            seconds = default
+        by_depth[task.get("dag_depth", 0)] = max(by_depth.get(task.get("dag_depth", 0), 0), seconds)
+    return sum(by_depth.values())
+
+
+def _cost_plan_record(store: TaskStore, corr: str, tasks: list[dict]) -> dict[str, Any]:
+    """X5 plan record: cost policy + drift flags + predicted makespan. Fail-open throughout.
+
+    Durations come from local TaskStore history (terminal tasks outside this
+    correlation) until the index history surface lands. ``swarm.cost_model``
+    is consulted through the PLAN API (``detect_drift``) when it has landed;
+    anything missing or unusable leaves the point prediction with a
+    ``cost-absent``/``cost-point`` status and no drift flag, never a failure.
+    A flagged drift is cross-checked against the X1 capability map, so a
+    degraded index lands a sick-store cause hypothesis in the record.
+    """
+    policy = _cost_policy()
+    try:
+        predicted = _cost_predicted_makespan(tasks)
+    except Exception:  # noqa: BLE001 - prediction never fails the plan
+        predicted = 0
+    record: dict[str, Any] = {"status": "cost-absent", "policy": policy,
+                              "drift": None, "predicted_makespan_s": predicted}
+    try:
+        from swarm import cost_model as _cost
+    except Exception:  # noqa: BLE001 - module not yet landed: point record stands
+        return record
+    detect = getattr(_cost, "detect_drift", None)
+    if not callable(detect):
+        return record
+    try:
+        import time as _time
+
+        try:
+            cutoff = _time.time() - float(os.environ.get("SWARM_COST_RECENT_S", str(7 * 86400)))
+        except (TypeError, ValueError):
+            cutoff = 0
+        history: dict[str, list[float]] = {}
+        recent: dict[str, list[float]] = {}
+        for row in store.list():
+            try:
+                if row.get("correlation_id") == corr:
+                    continue  # just planned: no actuals yet
+                if row.get("state") not in ("DONE", "APPROVED"):
+                    continue
+                duration = float(row.get("updated_at") or 0) - float(row.get("created_at") or 0)
+                if duration < 0:
+                    continue
+                head = str(row.get("capability") or "").split(".")[0].strip() or "unknown"
+                history.setdefault(head, []).append(duration)
+                if (row.get("updated_at") or 0) >= cutoff:
+                    recent.setdefault(head, []).append(duration)
+            except Exception:  # noqa: BLE001 - one bad row never fails the record
+                continue
+    except Exception:  # noqa: BLE001 - history unreadable: point record stands
+        record["status"] = "cost-point"
+        return record
+    if not history or not recent:
+        record["status"] = "cost-point"
+        return record
+    try:
+        drift = detect(recent, history, policy.get("band", 0.25))
+    except Exception as exc:  # noqa: BLE001 - detection never fails the plan
+        _LOG.warning("orch_plan: cost drift detection failed (%s)", type(exc).__name__)
+        record["status"] = "cost-point"
+        return record
+    if not drift:
+        record["status"] = "cost-recorded"
+        return record
+    if isinstance(drift, dict):
+        try:
+            from swarm import store_capabilities as _capabilities
+
+            down = [fn for fn, state in _capabilities.for_planning().items()
+                    if state in ("degraded", "down")]
+            if "index" in down:
+                drift = {**drift, "cause_hint": "sick-store: index degraded/down (X1 map)"}
+        except Exception:  # noqa: BLE001 - the map never fails the record
+            pass
+    record["drift"] = drift
+    record["status"] = "drift-flagged"
+    return record
+
+
 def run(args, ctx) -> dict:
     if args.graph_id is not None and not substrate_tee.is_graph_id(args.graph_id):
         raise SwarmError(ErrorCode.E_INPUT, f"invalid --graph-id {args.graph_id!r}: expected ut-<base36>-<8 hex>")
@@ -964,6 +1093,10 @@ def run(args, ctx) -> dict:
     citation = _template_citation(plans, corr, plan["tasks"])
     if citation is not None:
         plan["template"] = citation
+    # X5: cost policy + drift flags + predicted makespan land in the same
+    # rewrite as fabric/docs/template; fail-open, never changes the outcome.
+    cost_record = _cost_plan_record(store, corr, plan["tasks"])
+    plan["cost"] = cost_record
     try:
         _write_text_atomic(plans / f"{corr}.json", json.dumps(plan, indent=2))
     except Exception as exc:  # noqa: BLE001 - the recorded plan stays as first written; fabric never changes the outcome
@@ -973,6 +1106,9 @@ def run(args, ctx) -> dict:
     lead = f"parallel blast radii: {lanes} lanes, Greptile review after merge\n" if lanes else ""
     docs_line = f"docs context: hindsight-only (lightrag unavailable, {docs_record['status']})"
     template_line = f"\ntemplate: cites {citation['source_graph']} ({citation['resolves_to']})" if citation is not None else ""
+    cost_drift = "drift flagged" if cost_record.get("drift") else "no drift"
+    cost_line = (f"\ncost: policy={'p95-critical' if cost_record['policy'].get('critical_p95') else 'p50'} "
+                 f"predicted_makespan_s={cost_record.get('predicted_makespan_s')} {cost_drift}")
     result = {
         "status": "ok",
         "correlation_id": corr,
@@ -981,7 +1117,8 @@ def run(args, ctx) -> dict:
         "plan_file": str(plans / f"{corr}.json"),
         "fabric": fabric_record,
         "docs_context": docs_record,
-        "summary": lead + f"created {len(created)} tasks for correlation {corr}\n" + "\n".join(lines) + f"\n{fabric_line}\n{docs_line}{template_line}",
+        "cost": cost_record,
+        "summary": lead + f"created {len(created)} tasks for correlation {corr}\n" + "\n".join(lines) + f"\n{fabric_line}\n{docs_line}{template_line}{cost_line}",
     }
     if citation is not None:
         result["template"] = citation

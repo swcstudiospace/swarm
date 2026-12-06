@@ -1663,13 +1663,151 @@ def dispatchable(
     return ready
 
 
-def _fabric_order_batch(batch: list[tuple[dict, dict]]) -> list[tuple[dict, dict]]:
+# X5 cost distributions: consult swarm.cost_model (PLAN API: distributions,
+# order_wave, detect_drift, scorecard) when it has landed; absent/unusable, a
+# thin history, or an X1-down index all fall back to the W1 point order below
+# (fail-open, no new required args, never changes the no-model path).
+_COST_MIN_SAMPLES = 5  # per-archetype history rows before distributions govern (thin-data rule)
+_COST_TERMINAL_STATES = frozenset({"DONE", "APPROVED"})  # states with a usable actual duration
+
+
+def _cost_policy() -> dict[str, Any]:
+    """X5 cost policy knobs: p95-on-critical-path + drift band, env-overridable, fail-open defaults."""
+    try:
+        band = float(os.environ.get("SWARM_COST_DRIFT_BAND", "0.25"))
+    except (TypeError, ValueError):
+        band = 0.25
+    if not band > 0:
+        band = 0.25
+    try:
+        min_samples = int(os.environ.get("SWARM_COST_MIN_SAMPLES", str(_COST_MIN_SAMPLES)))
+    except (TypeError, ValueError):
+        min_samples = _COST_MIN_SAMPLES
+    if min_samples < 1:
+        min_samples = _COST_MIN_SAMPLES
+    critical_p95 = os.environ.get("SWARM_COST_CRITICAL_P95", "1").strip().lower() not in ("0", "false", "no")
+    return {"critical_p95": critical_p95, "band": band, "min_samples": min_samples}
+
+
+def _cost_archetype(task: dict) -> str:
+    """Distribution archetype: the capability head (PLAN X5 §Design)."""
+    head = str(task.get("capability") or "").split(".")[0].strip()
+    return head or "unknown"
+
+
+def _cost_samples(store) -> dict[str, list[float]]:
+    """Per-archetype actual durations from terminal tasks (the scorecard's duration source).
+
+    Local TaskStore history (created/updated + transitions ts) until the index
+    history surface lands; a row whose duration is unusable is skipped, never fatal.
+    """
+    samples: dict[str, list[float]] = {}
+    try:
+        rows = store.list()
+    except Exception:
+        return {}
+    for task in rows:
+        try:
+            if task.get("state") not in _COST_TERMINAL_STATES:
+                continue
+            duration = float(task.get("updated_at") or 0) - float(task.get("created_at") or 0)
+            if duration < 0:
+                continue
+            samples.setdefault(_cost_archetype(task), []).append(duration)
+        except Exception:  # noqa: BLE001 - one bad row never poisons the distribution
+            continue
+    return samples
+
+
+def _cost_is_thin(dists, needed: set[str], samples: dict[str, list[float]], min_samples: int) -> str | None:
+    """Thin-data reason, or None when every wave archetype has governing history."""
+    if isinstance(dists, dict) and dists.get("thin"):
+        return "thin-history"
+    for archetype in needed:
+        if len(samples.get(archetype) or []) < min_samples:
+            return "thin-history"
+    return None
+
+
+def _cost_consult(ids: list[str], by_id: dict, samples: dict[str, list[float]], policy: dict[str, Any]):
+    """Distribution order for one wave, or (None, None, mark) to keep the W1 point order.
+
+    The mark always carries mode point|distribution plus the reason; the no-model
+    path returns reason no-model so the caller emits the byte-identical W1 record.
+    An X1-down/degraded index defers to point order, never fails.
+    """
+    try:
+        from swarm import cost_model as _cost
+    except Exception:  # noqa: BLE001 - module not yet landed: W1 path unchanged
+        return None, None, {"mode": "point", "reason": "no-model"}
+    try:
+        from swarm import store_capabilities as _capabilities
+
+        if _capabilities.get("index") in ("degraded", "down"):
+            return None, None, {"mode": "point", "reason": "x1-index-deferred"}
+    except Exception:  # noqa: BLE001 - map absent/unreadable: local history still governs
+        pass
+    dist_fn = getattr(_cost, "distributions", None)
+    order_fn = getattr(_cost, "order_wave", None)
+    if not callable(dist_fn) or not callable(order_fn):
+        return None, None, {"mode": "point", "reason": "no-model-api"}
+    counts = {archetype: len(durations) for archetype, durations in samples.items()}
+    try:
+        dists = dist_fn(samples)
+    except Exception as exc:  # noqa: BLE001 - fail-open: point order with the cause marked
+        return None, None, {"mode": "point", "reason": "distributions-failed",
+                            "error": type(exc).__name__, "samples": counts}
+    # by_id maps task_id -> (task, agent); the archetype comes from the task dict.
+    needed = set()
+    for task_id in ids:
+        pair = by_id.get(task_id)
+        task = pair[0] if isinstance(pair, (tuple, list)) else pair
+        if isinstance(task, dict):
+            needed.add(_cost_archetype(task))
+    thin = _cost_is_thin(dists, needed, samples, int(policy.get("min_samples") or _COST_MIN_SAMPLES))
+    if thin is not None:
+        return None, None, {"mode": "point", "reason": thin, "policy": policy, "samples": counts}
+    try:
+        result = order_fn(ids, dists, policy)
+    except TypeError:
+        try:
+            result = order_fn(ids, dists)
+        except Exception as exc:  # noqa: BLE001 - fail-open
+            return None, None, {"mode": "point", "reason": "order-failed",
+                                "error": type(exc).__name__, "samples": counts}
+    except Exception as exc:  # noqa: BLE001 - fail-open
+        return None, None, {"mode": "point", "reason": "order-failed",
+                            "error": type(exc).__name__, "samples": counts}
+    try:
+        ordered = list(result[0])
+        predicted = result[1]
+        meta = result[2] if len(result) > 2 else {}
+    except Exception:  # noqa: BLE001 - unusable return shape: point order stands
+        return None, None, {"mode": "point", "reason": "order-unparseable", "samples": counts}
+    if set(ordered) != set(ids) or len(ordered) != len(ids):
+        return None, None, {"mode": "point", "reason": "order-membership", "samples": counts}
+    info: dict[str, Any] = {"mode": "distribution", "policy": policy, "samples": counts}
+    if isinstance(meta, dict):
+        info["meta"] = meta
+    return ordered, predicted, info
+
+
+def _fabric_order_batch(batch: list[tuple[dict, dict]], store=None) -> list[tuple[dict, dict]]:
     """Reorder one selected batch longest-first via ``fabric.order_wave``; emit one predicted-makespan runlog line.
 
     Estimates come from each task's ``notes["cost_estimate"]`` (``{seconds, source}``); a missing entry takes
     fabric's default. Only already-selected members are reordered, so claims and dependencies are untouched.
+
+    X5: when a store is given and ``swarm.cost_model`` has landed with governing
+    history, the distribution order replaces the point order and the record is
+    marked ``cost.mode=distribution`` (line suffix ``cost-dist``); a thin or
+    missing history, an X1-down index, or an unusable module keeps the point
+    order and marks ``cost.mode=point`` with the reason. With no store, or no
+    module, the record is byte-identical to the W1 shape.
+
     One ``wave.predicted`` runlog record per call (per wave) carries the line
     ``wave predicted_makespan_s=<n> (fabric)``; actual makespans are telemetry's, from task durations.
+    The record joins to those actuals on ``task_ids`` for the X5 scorecard.
     Fail-open: any failure returns the batch as selected.
     """
     if len(batch) < 1:
@@ -1685,20 +1823,31 @@ def _fabric_order_batch(batch: list[tuple[dict, dict]]) -> list[tuple[dict, dict
                 estimates[task["task_id"]] = entry
         ordered_ids, predicted = _fabric.order_wave([t["task_id"] for t, _a in batch], estimates)
         by_id = {t["task_id"]: pair for pair in batch for t in [pair[0]]}
+        cost_info: dict[str, Any] | None = None
+        if store is not None:
+            policy = _cost_policy()
+            dist_ordered, dist_predicted, cost_info = _cost_consult(
+                [t["task_id"] for t, _a in batch], by_id, _cost_samples(store), policy
+            )
+            if dist_ordered is not None:
+                ordered_ids, predicted = dist_ordered, dist_predicted
         reordered = [by_id[tid] for tid in ordered_ids if tid in by_id]
         if len(reordered) != len(batch):  # defensive: never drop or invent a member
             reordered = batch
+        line = f"wave predicted_makespan_s={predicted} (fabric)"
+        payload: dict[str, Any] = {
+            "predicted_makespan_s": predicted,
+            "line": line,
+            "task_ids": ordered_ids,
+            "correlation_id": (batch[0][0].get("correlation_id") if batch else None),
+        }
+        if cost_info is not None and cost_info.get("reason") != "no-model":
+            payload["cost"] = cost_info
+            if cost_info.get("mode") == "distribution":
+                line = f"wave predicted_makespan_s={predicted} (cost-dist)"
+                payload["line"] = line
         try:
-            _runlog.emit(
-                "wave.predicted",
-                {
-                    "predicted_makespan_s": predicted,
-                    "line": f"wave predicted_makespan_s={predicted} (fabric)",
-                    "task_ids": ordered_ids,
-                    "correlation_id": (batch[0][0].get("correlation_id") if batch else None),
-                },
-                source="swarm.fabric",
-            )
+            _runlog.emit("wave.predicted", payload, source="swarm.fabric")
         except Exception:  # noqa: BLE001 - the prediction line never disturbs dispatch
             pass
         return reordered
@@ -1800,7 +1949,7 @@ def select_batch(
             if leases is not None:
                 leases.settle(held)
         raise
-    return _fabric_order_batch(batch), waiting
+    return _fabric_order_batch(batch, store), waiting
 
 
 def execute_one(store_path, task, agent, args, ctx, repo, leases=None, handoffs=None):
