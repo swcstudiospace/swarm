@@ -34,10 +34,10 @@
 //!
 //! ## Outputs
 //!
-//! * The reply dict of `run()` ([`PlanDerived::reply`]; the host adds `agent` and `script` with [`crate::finish`], as `AgentScript.main` does):
-//!   the dry-run object, the reuse object or the creation object. A creation's reply carries the fabric frontier record
-//!   (`fabric`), the Hindsight-only docs recall (`docs_context`) and, when the local archive holds a prior graph, the
-//!   template citation (`template`), and closes its summary with the frontier line, the docs line and the template line:
+//! * The reply dict of `run()` ([`PlanDerived::reply`]): a creation's reply carries the fabric frontier record
+//!   (`fabric`), the Hindsight-only docs recall (`docs_context`), when the local archive holds a prior graph the
+//!   template citation (`template`), and the cost record (`cost`), and closes its summary with the frontier line,
+//!   the docs line, the template line and the cost line:
 //!   with no `SUBSTRATE_URL` the `_fabric_plan_check` cross-check degrades fail-open to `fabric-absent`
 //!   (`fabric.frontier_line_for`) and `_docs_context` degrades to `substrate-off`, so the derivation records those
 //!   records and never speaks to the substrate.
@@ -45,7 +45,7 @@
 //!   reason `created`), then `transition(VALIDATED, reason="brief validated by A01")` and `transition(PLANNED, reason="pattern=<p>")`, both
 //!   with the default actor `A01`, all inside the one `store.transaction()`. [`NewTask::insert_values`] is the `INSERT` of `store.create`.
 //! * The plan file `plans/<corr>.json` (`json.dumps(plan, indent=2)`, published by rename) and `latest_correlation` (the bare correlation id)
-//!   ([`PlanFiles`]): the plan carries the same fabric record, docs record and template citation as the reply.
+//!   ([`PlanFiles`]): the plan carries the same fabric record, docs record, template citation and cost record as the reply.
 //! * Effects, replayed in order by the host after the commit ([`PlanEffect`]): `_bind_graph` (described, never run: it speaks to the
 //!   substrate and is fail-open) and `emit("plan.updated", {"pattern", "task_count"})`.
 //! * The controller kickoff ([`Kickoff`]): `_execution_result` builds and signs a `task.assign` envelope when a real signing key is configured.
@@ -3131,6 +3131,112 @@ fn template_summary_line(citation: &Option<Json>) -> String {
     }
 }
 
+/// `_cost_policy` of `orch_plan.py` for the only case the harness can feed: no
+/// cost environment override is supplied, so the fail-open defaults stand, in
+/// Python's key order. The env reads (`SWARM_COST_CRITICAL_P95`,
+/// `SWARM_COST_DRIFT_BAND`, `SWARM_COST_MIN_SAMPLES`) are the host's; the
+/// derivation records the defaults.
+fn cost_policy_record() -> Json {
+    Json::Obj(vec![
+        ("critical_p95".to_string(), Json::Bool(true)),
+        ("band".to_string(), Json::Float(0.25)),
+        ("min_samples".to_string(), Json::Int(5)),
+    ])
+}
+
+/// `_cost_predicted_makespan` of `orch_plan.py` for the only case the harness
+/// can feed: no plan task carries `notes.cost_estimate`, so every depth falls
+/// back to the fabric default (`DEFAULT_ESTIMATE_S`, 300) and the prediction
+/// is the per-depth maxima summed — 300 per distinct depth, `0` (an integer,
+/// as Python's `sum` of nothing is) when the plan is empty. Estimate forms the
+/// harness cannot supply (numeric strings, live history) are left out.
+fn cost_predicted_makespan(plan_tasks: &[Json]) -> Json {
+    const DEFAULT_ESTIMATE_S: f64 = 300.0;
+    let mut by_depth: HashMap<i64, f64> = HashMap::new();
+    for task in plan_tasks {
+        let Json::Obj(fields) = task else {
+            continue;
+        };
+        let depth = match obj_get(fields, "dag_depth") {
+            Some(Json::Int(depth)) => *depth,
+            _ => 0,
+        };
+        let seconds = match obj_get(fields, "notes") {
+            Some(Json::Obj(notes)) => match obj_get(notes, "cost_estimate") {
+                Some(Json::Int(seconds)) => {
+                    let value = *seconds as f64;
+                    if value < 0.0 {
+                        DEFAULT_ESTIMATE_S
+                    } else {
+                        value
+                    }
+                }
+                Some(Json::Float(seconds)) => {
+                    if *seconds < 0.0 {
+                        DEFAULT_ESTIMATE_S
+                    } else {
+                        *seconds
+                    }
+                }
+                Some(Json::Obj(entry)) => match obj_get(entry, "seconds") {
+                    Some(Json::Int(seconds)) => {
+                        let value = *seconds as f64;
+                        if value < 0.0 {
+                            DEFAULT_ESTIMATE_S
+                        } else {
+                            value
+                        }
+                    }
+                    Some(Json::Float(seconds)) => {
+                        if *seconds < 0.0 {
+                            DEFAULT_ESTIMATE_S
+                        } else {
+                            *seconds
+                        }
+                    }
+                    _ => DEFAULT_ESTIMATE_S,
+                },
+                _ => DEFAULT_ESTIMATE_S,
+            },
+            _ => DEFAULT_ESTIMATE_S,
+        };
+        by_depth
+            .entry(depth)
+            .and_modify(|held| *held = held.max(seconds))
+            .or_insert(seconds);
+    }
+    if by_depth.is_empty() {
+        Json::Int(0)
+    } else {
+        Json::Float(by_depth.values().sum())
+    }
+}
+
+/// `_cost_plan_record` of `orch_plan.py` for the only case the harness can
+/// feed: the cost module is present but the store holds no terminal history
+/// outside this correlation, so the record degrades to the `cost-point` point
+/// prediction with the default policy and a null drift, in Python's key order
+/// (`status`, `policy`, `drift`, `predicted_makespan_s`). Drift detection over
+/// live history is the host's; the derivation records the fallback. Returns the
+/// record and the summary `cost:` line Python closes the summary with.
+fn cost_record(plan_tasks: &[Json]) -> (Json, String) {
+    let predicted = cost_predicted_makespan(plan_tasks);
+    let predicted_text = match &predicted {
+        Json::Int(value) => value.to_string(),
+        Json::Float(value) => py_float(*value),
+        _ => "0".to_string(),
+    };
+    let record = Json::Obj(vec![
+        ("status".to_string(), jstr("cost-point")),
+        ("policy".to_string(), cost_policy_record()),
+        ("drift".to_string(), Json::Null),
+        ("predicted_makespan_s".to_string(), predicted),
+    ]);
+    let line =
+        format!("\ncost: policy=p95-critical predicted_makespan_s={predicted_text} no drift");
+    (record, line)
+}
+
 /// Derives what `orch_plan.py` does for one call.
 ///
 /// Python's order is kept: `--graph-id`, the brief, the plan or the slices, the rows and their hashes, the dry run, the signing check,
@@ -3246,6 +3352,11 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
     // X3: planner docs recall (Hindsight-only) and the template citation land with the fabric record.
     // Both are fail-open and never change the plan: the docs record degrades to `substrate-off` (the harness
     // never enables the substrate), and the citation cites the structurally-nearest plan file the host handed over.
+    // X5: the cost record lands in the same rewrite as fabric/docs/template. It
+    // degrades to the `cost-point` point prediction (the harness holds no
+    // terminal history outside this correlation and no cost estimate), fail-open
+    // like the rest, and never changes the outcome.
+    let (cost_record, cost_line) = cost_record(&plan_tasks);
     let docs_record = docs_context_record(&prepared.brief);
     let citation = template_citation(facts, corr, &plan_tasks);
     let mut plan = vec![
@@ -3263,6 +3374,7 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
     if let Some(citation) = &citation {
         plan.push(("template".to_string(), citation.clone()));
     }
+    plan.push(("cost".to_string(), cost_record.clone()));
     let plan_text = to_python_json(&Json::Obj(plan));
     let task_ids: Vec<String> = plan_tasks
         .iter()
@@ -3276,12 +3388,13 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
         .collect();
     let lines: Vec<String> = created.iter().map(summary_line).collect();
     let summary = format!(
-        "{}created {} tasks for correlation {corr}\n{}\nfabric frontier: absent{}{}",
+        "{}created {} tasks for correlation {corr}\n{}\nfabric frontier: absent{}{}{}",
         lanes_lead(&prepared.rows, "\n"),
         created.len(),
         lines.join("\n"),
         docs_summary_line(&docs_record),
         template_summary_line(&citation),
+        cost_line,
     );
     let mut reply: Fields = vec![
         ("status".to_string(), jstr("ok")),
@@ -3294,6 +3407,7 @@ pub fn derive_plan(facts: &PlanFacts, request: &PlanRequest, now: f64) -> Planne
         ),
         ("fabric".to_string(), fabric_record),
         ("docs_context".to_string(), docs_record),
+        ("cost".to_string(), cost_record),
         ("summary".to_string(), jstr(&summary)),
     ];
     if let Some(citation) = citation {
