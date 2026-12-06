@@ -1184,7 +1184,6 @@ fn capability_state() -> Json {
     ])
 }
 
-
 /// The `orch_status` answer when the store holds no task for the correlation.
 pub fn empty_status(correlation: Option<&str>, db_path: &str, swarm_dir: &str) -> Fields {
     vec![
