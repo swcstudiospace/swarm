@@ -40,7 +40,7 @@ import json
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from .errors import ErrorCode, SwarmError
 
@@ -240,10 +240,10 @@ def load_registry() -> dict[str, Any]:
 def table_entry(table_id: str, registry: dict[str, Any] | None = None) -> dict[str, Any]:
     reg = registry if registry is not None else load_registry()
     entry = (reg.get("tables") or {}).get(table_id)
-    if entry is None:
+    if not isinstance(entry, dict):
         raise SwarmError(ErrorCode.E_CONTRACT, f"unknown loop-contract table {table_id!r}; known: {sorted(reg.get('tables') or {})}",
                          table=table_id)
-    return entry
+    return cast("dict[str, Any]", entry)
 
 
 def validate_registry(registry: dict[str, Any] | None = None) -> None:
