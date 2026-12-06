@@ -92,6 +92,7 @@ TYPE_KINDS: dict[str, str] = {
     "stage.drift": "note",  # FSM stage projection corrected to the FSM (stage_projection.emit_drift)
     "task.transition": "note",  # A01 moved a task between states (orch_status --transition)
     "loop.transition": "note",  # F1 loop-contract transition record (swarm.loop_contract, SW-1)
+    "gate.assessment": "note",  # SW-6 ledger-binding assessment of a recorded verdict (swarm.ledger_gates via taskstore.record_verdict)
     "task.approval.skipped": "note",  # advisory ingest saved a result and did not attempt APPROVED
     "task.result.raw": "note",  # runner captured a raw agent result before validation
     "engine.route": "note",  # engine selector telemetry: default-route fallback answered by Python (engine_select, tee=False local only)

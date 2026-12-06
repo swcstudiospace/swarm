@@ -168,7 +168,7 @@ def _patched(clock: _Clock, ids: _Ids, events: list[Row]) -> Iterator[None]:
     saved = (time.time, time.gmtime, envelope._uuid7, uuid.uuid4, swarm.runlog.emit)
 
     def emit(event_type: str, payload: Any, *, source: str, correlation_id: str | None = None, task_id: str | None = None,
-             root: Any = None, tee: bool = True) -> Row:
+             node_id: str | None = None, root: Any = None, tee: bool = True, state_dir: Any = None) -> Row:
         events.append({"name": event_type, "payload": payload, "origin": "envelope" if source == "swarm.envelope" else source,
                        "correlation_id": correlation_id, "task_id": task_id})
         return {}

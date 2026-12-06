@@ -1299,7 +1299,13 @@ class TaskStore:
 
     # ---- gates ------------------------------------------------------------
     def record_verdict(self, task_id: str, envelope: dict[str, Any]) -> None:
-        """Store a signed gate.verdict envelope as a row on task_id (the envelope's own task_id)."""
+        """Store a signed gate.verdict envelope as a row on task_id (the envelope's own task_id).
+
+        SW-6: at intake the verdict's ledger binding is assessed
+        (swarm.ledger_gates.assess_verdict against the local runlog)
+        and emitted as a `gate.assessment` runlog event — fail-open,
+        and the signed envelope itself is never mutated.
+        """
         p = validate_verdict(envelope)
         if p["task_id"] != task_id:
             raise SwarmError(ErrorCode.E_CONTRACT, f"verdict names {p['task_id']!r}, recorded on {task_id!r}", task_id=task_id)
@@ -1320,6 +1326,19 @@ class TaskStore:
                 envelope["sig"],
             ),
         )
+        try:
+            from . import ledger_gates, runlog
+
+            state_dir = self.path.parent
+            assessment = ledger_gates.assess_verdict(
+                envelope, verifier=ledger_gates.RunlogLedgerVerifier(state_dir=state_dir))
+            correlation = envelope.get("correlation_id")
+            runlog.emit("gate.assessment", ledger_gates.assessment_event(assessment),
+                        source="swarm.taskstore",
+                        correlation_id=correlation if isinstance(correlation, str) else None,
+                        task_id=task_id, state_dir=state_dir)
+        except Exception:  # noqa: BLE001 - the assessment never blocks verdict intake
+            pass
         self._commit()
 
     def latest_verdicts(self, task_id: str, *, include_stale: bool = False, verified_only: bool = False) -> dict[str, TaskRow]:
