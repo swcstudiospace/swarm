@@ -2149,13 +2149,15 @@ mod key_material_is_not_clone_or_serialize {
 mod read_requests_have_exactly_the_allowed_keys {
     use super::*;
 
-    const READ_KEYS: [&str; 10] = [
+    const READ_KEYS: [&str; 12] = [
         "agent",
         "correlation",
         "db_path",
+        "event_walls",
         "events",
         "history",
         "mode",
+        "now_wall",
         "script",
         "swarm_dir",
         "tasks",

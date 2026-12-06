@@ -957,6 +957,24 @@ pub fn run_log_counts(line: &str, wanted: Option<&str>) -> Result<bool, SeamErro
     })
 }
 
+/// Parses one non-blank run-log line the way [`run_log_counts`] does, for the presence
+/// harvest: unparseable text is skipped (`Ok(None)`), a parsed non-object is an
+/// `E-INTERNAL` error and an integer outside i64 is a `Dep` refusal (Python decides).
+pub fn parse_run_record(line: &str) -> Result<Option<Fields>, SeamError> {
+    let record = match parse_json_checked(line) {
+        Ok(value) => value,
+        Err(JsonFault::IntegerOutOfRange) => return Err(out_of_range_error("run log record")),
+        Err(JsonFault::Invalid) => return Ok(None),
+    };
+    match record {
+        Json::Obj(fields) => Ok(Some(fields)),
+        _ => Err(SeamError::new(
+            ErrorCode::Internal,
+            "run log record is not an object",
+        )),
+    }
+}
+
 /// Ids of the tasks whose state already satisfies a dependency (`IN_REVIEW`, `APPROVED`, `DONE`).
 pub fn satisfied_ids(tasks: &[Task]) -> Vec<String> {
     tasks
@@ -1084,6 +1102,332 @@ fn pad(text: &str, width: usize) -> String {
     }
 }
 
+/// X4 presence: per-graph lane liveness from heartbeat activity + lease mirrors.
+///
+/// A pure port of `swarm/presence.py` for the `orch_status` read path. Lease mirrors
+/// come from the task notes, event walls arrive pre-harvested by the host from the
+/// same `events.jsonl` lines `run_log_counts` counts, and `now_wall` is the host's
+/// system time (the guest reads no clock). Fail-open like the Python module:
+/// malformed lanes are skipped, never refused.
+///
+/// TTL fallback when a lane names none (`swarm.substrate_lease.DEFAULT_TTL_S`).
+pub const PRESENCE_DEFAULT_TTL_S: i64 = 900;
+/// Graph bucket for lanes with no lease-mirror graph binding.
+const PRESENCE_UNBOUND_GRAPH: &str = "unbound";
+/// Waiting-candidate reason attached to a dead lane.
+const PRESENCE_WAITING_ON_LANE: &str = "waiting-on-lane";
+
+/// The presence answer for one `orch_status` list call: the advisory block plus the
+/// summary lines the status text appends after the counts line.
+pub struct Presence {
+    /// The `presence` payload: per-graph alive/dead lanes and sessions, flat lane
+    /// rows, waiting-on-lane candidates and the summary text.
+    pub block: Json,
+    /// The block summary text, emitted as its own status line.
+    pub summary_line: String,
+    /// One `  waiting-on-lane: ...` status line per candidate.
+    pub waiting_lines: Vec<String>,
+}
+
+/// A JSON number as f64 (`Int` widens exactly where Python's `float()` does); anything else is not a stamp.
+fn presence_number(value: &Json) -> Option<f64> {
+    match value {
+        Json::Int(number) => Some(*number as f64),
+        Json::Float(number) => Some(*number),
+        _ => None,
+    }
+}
+
+/// A lease-mirror text field: a non-empty string, else absent.
+fn presence_text(fields: &[(String, Json)], key: &str) -> Option<String> {
+    match obj_get(fields, key) {
+        Some(Json::Str(text)) if !text.is_empty() => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// The lane's TTL: its lease-mirror `ttl_s` when a positive number, else the default.
+fn presence_ttl(lease: Option<&[(String, Json)]>) -> i64 {
+    match lease.and_then(|fields| obj_get(fields, "ttl_s")) {
+        Some(Json::Bool(_)) | None | Some(Json::Null) => PRESENCE_DEFAULT_TTL_S,
+        Some(value) => match presence_number(value) {
+            Some(ttl) if ttl > 0.0 => ttl as i64,
+            _ => PRESENCE_DEFAULT_TTL_S,
+        },
+    }
+}
+
+/// Newest liveness stamp of one lane: the lease-mirror `at` plus event walls.
+fn lane_last_seen(lease: Option<&[(String, Json)]>, walls: &[f64]) -> Option<f64> {
+    let mut seen: Option<f64> = None;
+    if let Some(at) = lease.and_then(|fields| obj_get(fields, "at")) {
+        if !matches!(at, Json::Bool(_) | Json::Null) {
+            if let Some(stamp) = presence_number(at) {
+                if stamp > 0.0 {
+                    seen = Some(stamp);
+                }
+            }
+        }
+    }
+    for wall in walls {
+        if *wall > 0.0 && seen.is_none_or(|current| *wall > current) {
+            seen = Some(*wall);
+        }
+    }
+    seen
+}
+
+/// `round(value, 3)` as Python renders it: ties (exact in binary) go to the even last digit.
+fn round3(value: f64) -> f64 {
+    let scaled = value * 1000.0;
+    let floored = scaled.floor();
+    let frac = scaled - floored;
+    let rounded = if frac < 0.5 {
+        floored
+    } else if frac > 0.5 {
+        floored + 1.0
+    } else if floored % 2.0 == 0.0 {
+        floored
+    } else {
+        floored + 1.0
+    };
+    rounded / 1000.0
+}
+
+/// Liveness of one lane (task): `reason` is None when alive, `no-signal` when the
+/// lane never signalled, `heartbeat-stale` when its last signal is older than its TTL.
+struct LanePresence {
+    task_id: String,
+    graph_id: String,
+    agent: Option<String>,
+    session: Option<String>,
+    alive: bool,
+    last_seen_wall: Option<f64>,
+    ttl_s: i64,
+    reason: Option<String>,
+}
+
+/// Liveness of every task lane, in input order. Malformed tasks are skipped.
+fn derive_presence(
+    tasks: &[Task],
+    walls: &[(String, Vec<f64>)],
+    now_wall: f64,
+) -> Vec<LanePresence> {
+    let mut lanes = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        if task.task_id.is_empty() {
+            continue;
+        }
+        let lease = match task.note("lease") {
+            Json::Obj(fields) => Some(fields.as_slice()),
+            _ => None,
+        };
+        let graph_id = lease
+            .and_then(|fields| presence_text(fields, "graph_id"))
+            .unwrap_or_else(|| PRESENCE_UNBOUND_GRAPH.to_string());
+        let agent = lease
+            .and_then(|fields| presence_text(fields, "agent"))
+            .or_else(|| match task.field("agent_id") {
+                Json::Str(text) if !text.is_empty() => Some(text.clone()),
+                _ => None,
+            });
+        let session = lease.and_then(|fields| presence_text(fields, "session_id"));
+        let ttl_s = presence_ttl(lease);
+        let lane_walls: &[f64] = walls
+            .iter()
+            .find(|(lane, _)| *lane == task.task_id)
+            .map(|(_, list)| list.as_slice())
+            .unwrap_or(&[]);
+        let last_seen_wall = lane_last_seen(lease, lane_walls);
+        let alive = last_seen_wall.is_some_and(|seen| now_wall - seen <= ttl_s as f64);
+        let reason = if alive {
+            None
+        } else if last_seen_wall.is_none() {
+            Some("no-signal".to_string())
+        } else {
+            Some("heartbeat-stale".to_string())
+        };
+        lanes.push(LanePresence {
+            task_id: task.task_id.clone(),
+            graph_id,
+            agent,
+            session,
+            alive,
+            last_seen_wall,
+            ttl_s,
+            reason,
+        });
+    }
+    lanes
+}
+
+/// Appends `value` to the `key` list of a presence graph bucket.
+fn push_lane(bucket: &mut Fields, key: &str, value: Json) {
+    if let Some(Json::Arr(items)) = obj_get_mut(bucket, key) {
+        items.push(value);
+    }
+}
+
+/// The advisory presence payload for `orch_status`: per-graph alive/dead lanes and
+/// sessions, the flat lane rows, the waiting-on-lane candidates and the summary.
+pub fn presence_for(tasks: &[Task], walls: &[(String, Vec<f64>)], now_wall: f64) -> Presence {
+    let lanes = derive_presence(tasks, walls, now_wall);
+    let mut graphs: Vec<(String, Fields)> = Vec::new();
+    for lane in &lanes {
+        let index = match graphs.iter().position(|(graph, _)| *graph == lane.graph_id) {
+            Some(index) => index,
+            None => {
+                graphs.push((
+                    lane.graph_id.clone(),
+                    vec![
+                        ("alive".to_string(), Json::Arr(Vec::new())),
+                        ("dead".to_string(), Json::Arr(Vec::new())),
+                        ("unknown".to_string(), Json::Arr(Vec::new())),
+                        ("sessions".to_string(), Json::Arr(Vec::new())),
+                    ],
+                ));
+                graphs.len() - 1
+            }
+        };
+        let bucket = &mut graphs[index].1;
+        if lane.alive {
+            push_lane(bucket, "alive", jstr(&lane.task_id));
+            if let Some(session) = &lane.session {
+                let known = match obj_get(bucket, "sessions") {
+                    Some(Json::Arr(items)) => items.iter().any(|item| item == &jstr(session)),
+                    _ => false,
+                };
+                if !known {
+                    push_lane(bucket, "sessions", jstr(session));
+                }
+            }
+        } else if lane.reason.as_deref() == Some("no-signal") {
+            push_lane(bucket, "unknown", jstr(&lane.task_id));
+        } else {
+            push_lane(bucket, "dead", jstr(&lane.task_id));
+        }
+    }
+    for (_, bucket) in &mut graphs {
+        if let Some(Json::Arr(sessions)) = obj_get_mut(bucket, "sessions") {
+            sessions.sort_by(|left, right| match (left, right) {
+                (Json::Str(a), Json::Str(b)) => a.cmp(b),
+                _ => std::cmp::Ordering::Equal,
+            });
+        }
+    }
+    let mut candidates: Vec<Fields> = Vec::new();
+    let mut waiting_lines: Vec<String> = Vec::new();
+    for lane in &lanes {
+        let Some(seen) = lane.last_seen_wall else {
+            continue;
+        };
+        if lane.alive {
+            continue;
+        }
+        let age = round3((now_wall - seen).max(0.0));
+        candidates.push(vec![
+            ("kind".to_string(), jstr("lease")),
+            (
+                "detail".to_string(),
+                Json::Obj(vec![
+                    ("reason".to_string(), jstr(PRESENCE_WAITING_ON_LANE)),
+                    ("lane".to_string(), jstr(&lane.task_id)),
+                    ("graph".to_string(), jstr(&lane.graph_id)),
+                    (
+                        "agent".to_string(),
+                        lane.agent.as_deref().map_or(Json::Null, jstr),
+                    ),
+                    (
+                        "session".to_string(),
+                        lane.session.as_deref().map_or(Json::Null, jstr),
+                    ),
+                    ("last_seen_wall".to_string(), Json::Float(round3(seen))),
+                    ("last_seen_age_s".to_string(), Json::Float(age)),
+                    ("ttl_s".to_string(), Json::Int(lane.ttl_s)),
+                ]),
+            ),
+        ]);
+        waiting_lines.push(format!(
+            "  waiting-on-lane: {} (graph {}, last seen {}s ago)",
+            lane.task_id,
+            lane.graph_id,
+            py_float(age)
+        ));
+    }
+    let lane_rows: Vec<Json> = lanes
+        .iter()
+        .map(|lane| {
+            Json::Obj(vec![
+                ("task_id".to_string(), jstr(&lane.task_id)),
+                ("graph".to_string(), jstr(&lane.graph_id)),
+                (
+                    "agent".to_string(),
+                    lane.agent.as_deref().map_or(Json::Null, jstr),
+                ),
+                (
+                    "session".to_string(),
+                    lane.session.as_deref().map_or(Json::Null, jstr),
+                ),
+                ("alive".to_string(), Json::Bool(lane.alive)),
+                (
+                    "last_seen_wall".to_string(),
+                    lane.last_seen_wall
+                        .map_or(Json::Null, |seen| Json::Float(round3(seen))),
+                ),
+                ("ttl_s".to_string(), Json::Int(lane.ttl_s)),
+                (
+                    "reason".to_string(),
+                    lane.reason.as_deref().map_or(Json::Null, jstr),
+                ),
+            ])
+        })
+        .collect();
+    let alive_n = lanes.iter().filter(|lane| lane.alive).count();
+    let dead_n = lanes
+        .iter()
+        .filter(|lane| !lane.alive && lane.reason.as_deref() != Some("no-signal"))
+        .count();
+    let unknown_n = lanes.len() - alive_n - dead_n;
+    let summary_line = format!(
+        "presence: {} graph(s), {} alive / {} dead / {} unknown lane(s); {} waiting-on-lane",
+        graphs.len(),
+        alive_n,
+        dead_n,
+        unknown_n,
+        candidates.len()
+    );
+    let block = Json::Obj(vec![
+        (
+            "graphs".to_string(),
+            Json::Obj(
+                graphs
+                    .into_iter()
+                    .map(|(graph, bucket)| (graph, Json::Obj(bucket)))
+                    .collect(),
+            ),
+        ),
+        ("lanes".to_string(), Json::Arr(lane_rows)),
+        (
+            "waiting_on_lane".to_string(),
+            Json::Arr(candidates.into_iter().map(Json::Obj).collect()),
+        ),
+        ("summary".to_string(), jstr(&summary_line)),
+    ]);
+    Presence {
+        block,
+        summary_line,
+        waiting_lines,
+    }
+}
+
+/// Looks up a mutable `key` in an ordered object's fields.
+fn obj_get_mut<'a>(fields: &'a mut [(String, Json)], key: &str) -> Option<&'a mut Json> {
+    fields
+        .iter_mut()
+        .find(|(name, _)| name.as_str() == key)
+        .map(|(_, value)| value)
+}
+
 /// Builds the human `summary` text exactly as `orch_status.run` does.
 fn status_summary(
     rows: &[StatusRow],
@@ -1191,6 +1535,7 @@ pub fn empty_status(correlation: Option<&str>, db_path: &str, swarm_dir: &str) -
         ("correlation_id".to_string(), correlation_json(correlation)),
         ("tasks".to_string(), Json::Arr(Vec::new())),
         ("capabilities".to_string(), capability_state()),
+        ("presence".to_string(), presence_for(&[], &[], 0.0).block),
         ("db".to_string(), jstr(db_path)),
         ("swarm_dir".to_string(), jstr(swarm_dir)),
         (
@@ -1209,6 +1554,7 @@ pub fn status_list(
     events: i64,
     db_path: &str,
     swarm_dir: &str,
+    presence: &Presence,
 ) -> Fields {
     let escalated: Vec<String> = rows
         .iter()
@@ -1218,7 +1564,13 @@ pub fn status_list(
     let complete = rows
         .iter()
         .all(|r| r.state == "DONE" || r.state == "CANCELLED");
-    let summary = status_summary(rows, counts, &escalated, complete);
+    let mut summary = status_summary(rows, counts, &escalated, complete);
+    summary.push('\n');
+    summary.push_str(&presence.summary_line);
+    for line in &presence.waiting_lines {
+        summary.push('\n');
+        summary.push_str(line);
+    }
     vec![
         ("status".to_string(), jstr("ok")),
         ("correlation_id".to_string(), correlation_json(correlation)),
@@ -1242,6 +1594,7 @@ pub fn status_list(
         ("complete".to_string(), Json::Bool(complete)),
         ("events".to_string(), Json::Int(events)),
         ("capabilities".to_string(), capability_state()),
+        ("presence".to_string(), presence.block.clone()),
         ("db".to_string(), jstr(db_path)),
         ("swarm_dir".to_string(), jstr(swarm_dir)),
         ("summary".to_string(), jstr(&summary)),
@@ -1563,6 +1916,7 @@ mod tests {
     fn status_list_keeps_python_key_order_and_counts() -> TestResult {
         let task = task_row("T-B", "PLANNED", "[]")?;
         let row = status_row(&task, &[], &[]).map_err(message)?;
+        let presence = presence_for(std::slice::from_ref(&task), &[], 0.0);
         let fields = status_list(
             Some("C1"),
             &[row],
@@ -1570,15 +1924,19 @@ mod tests {
             2,
             "db",
             "swarm",
+            &presence,
         );
         let text = to_python_json(&Json::Obj(fields));
         assert!(text.starts_with(
             "{\n  \"status\": \"ok\",\n  \"correlation_id\": \"C1\",\n  \"tasks\": [\n    {\n      \"task_id\": \"T-B\",\n"
         ));
         assert!(text.contains(
-            "  \"counts\": {\n    \"PLANNED\": 1\n  },\n  \"escalated\": [],\n  \"complete\": false,\n  \"events\": 2,\n  \"capabilities\": {\n    \"status\": \"unknown\",\n    \"functions\": {\n      \"index\": \"unknown\",\n      \"ledger\": \"unknown\",\n      \"cache\": \"unknown\",\n      \"memory\": \"unknown\",\n      \"docs\": \"unknown\",\n      \"embeddings\": \"unknown\",\n      \"anchor\": \"unknown\"\n    },\n    \"recall_planning\": {\n      \"proceed\": true,\n      \"reason\": null\n    }\n  },\n  \"db\": \"db\",\n  \"swarm_dir\": \"swarm\",\n  \"summary\": \""
+            "  \"counts\": {\n    \"PLANNED\": 1\n  },\n  \"escalated\": [],\n  \"complete\": false,\n  \"events\": 2,\n  \"capabilities\": {\n    \"status\": \"unknown\",\n    \"functions\": {\n      \"index\": \"unknown\",\n      \"ledger\": \"unknown\",\n      \"cache\": \"unknown\",\n      \"memory\": \"unknown\",\n      \"docs\": \"unknown\",\n      \"embeddings\": \"unknown\",\n      \"anchor\": \"unknown\"\n    },\n    \"recall_planning\": {\n      \"proceed\": true,\n      \"reason\": null\n    }\n  },\n  \"presence\": {\n    \"graphs\": {\n      \"unbound\": {\n        \"alive\": [],\n        \"dead\": [],\n        \"unknown\": [\n          \"T-B\"\n        ],\n        \"sessions\": []\n      }\n    },\n    \"lanes\": [\n      {\n        \"task_id\": \"T-B\",\n        \"graph\": \"unbound\",\n        \"agent\": \"A05\",\n        \"session\": null,\n        \"alive\": false,\n        \"last_seen_wall\": null,\n        \"ttl_s\": 900,\n        \"reason\": \"no-signal\"\n      }\n    ],\n    \"waiting_on_lane\": [],\n    \"summary\": \"presence: 1 graph(s), 0 alive / 0 dead / 1 unknown lane(s); 0 waiting-on-lane\"\n  },\n  \"db\": \"db\",\n  \"swarm_dir\": \"swarm\",\n  \"summary\": \""
         ));
         assert!(text.contains("escalated: none   complete: False"));
+        assert!(text.contains(
+            "presence: 1 graph(s), 0 alive / 0 dead / 1 unknown lane(s); 0 waiting-on-lane"
+        ));
         Ok(())
     }
 
@@ -1589,8 +1947,126 @@ mod tests {
             "A01",
             "orch_status",
         );
-        let expected = "{\n  \"status\": \"ok\",\n  \"correlation_id\": \"C9\",\n  \"tasks\": [],\n  \"capabilities\": {\n    \"status\": \"unknown\",\n    \"functions\": {\n      \"index\": \"unknown\",\n      \"ledger\": \"unknown\",\n      \"cache\": \"unknown\",\n      \"memory\": \"unknown\",\n      \"docs\": \"unknown\",\n      \"embeddings\": \"unknown\",\n      \"anchor\": \"unknown\"\n    },\n    \"recall_planning\": {\n      \"proceed\": true,\n      \"reason\": null\n    }\n  },\n  \"db\": \"/x/tasks.db\",\n  \"swarm_dir\": \"/x\",\n  \"summary\": \"no tasks (run orch_plan.py first)\",\n  \"agent\": \"A01\",\n  \"script\": \"orch_status\"\n}\n";
+        let expected = "{\n  \"status\": \"ok\",\n  \"correlation_id\": \"C9\",\n  \"tasks\": [],\n  \"capabilities\": {\n    \"status\": \"unknown\",\n    \"functions\": {\n      \"index\": \"unknown\",\n      \"ledger\": \"unknown\",\n      \"cache\": \"unknown\",\n      \"memory\": \"unknown\",\n      \"docs\": \"unknown\",\n      \"embeddings\": \"unknown\",\n      \"anchor\": \"unknown\"\n    },\n    \"recall_planning\": {\n      \"proceed\": true,\n      \"reason\": null\n    }\n  },\n  \"presence\": {\n    \"graphs\": {},\n    \"lanes\": [],\n    \"waiting_on_lane\": [],\n    \"summary\": \"presence: 0 graph(s), 0 alive / 0 dead / 0 unknown lane(s); 0 waiting-on-lane\"\n  },\n  \"db\": \"/x/tasks.db\",\n  \"swarm_dir\": \"/x\",\n  \"summary\": \"no tasks (run orch_plan.py first)\",\n  \"agent\": \"A01\",\n  \"script\": \"orch_status\"\n}\n";
         assert_eq!(reply.stdout, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn presence_ports_lease_and_event_liveness() -> TestResult {
+        const NOW: f64 = 1_700_000_000.0;
+        let leased = |id: &str, lease_json: &str| -> Result<Task, String> {
+            Task::from_row(cols(&[
+                ("task_id", jstr(id)),
+                ("state", jstr("IN_PROGRESS")),
+                ("agent_id", jstr("A05")),
+                ("dag_depth", Json::Int(0)),
+                ("attempt", Json::Int(1)),
+                ("rework_loops", Json::Int(0)),
+                ("risk_class", jstr("low")),
+                ("depends_on", jstr("[]")),
+                ("notes", jstr(&format!("{{\"lease\":{lease_json}}}"))),
+            ]))
+            .map_err(message)
+        };
+        let tasks = vec![
+            leased("t1", &format!("{{\"graph_id\":\"g1\",\"agent\":\"A05\",\"session_id\":\"s1\",\"ttl_s\":900,\"at\":{}}}", NOW - 5.0))?,
+            leased("t2", &format!("{{\"graph_id\":\"g1\",\"agent\":\"A05\",\"session_id\":\"s1\",\"ttl_s\":900,\"at\":{}}}", NOW - 5000.0))?,
+            leased("t3", &format!("{{\"graph_id\":\"g2\",\"agent\":\"A05\",\"session_id\":\"s2\",\"ttl_s\":10000,\"at\":{}}}", NOW - 5000.0))?,
+            leased("t4", "{}")?,
+            leased("t5", &format!("{{\"graph_id\":\"g1\",\"agent\":\"A05\",\"ttl_s\":900,\"at\":{}}}", NOW - 1000.5))?,
+        ];
+        let walls = vec![("t1".to_string(), vec![NOW - 2.00049])];
+        let presence = presence_for(&tasks, &walls, NOW);
+        assert_eq!(
+            presence.summary_line,
+            "presence: 3 graph(s), 2 alive / 2 dead / 1 unknown lane(s); 2 waiting-on-lane"
+        );
+        assert_eq!(
+            presence.waiting_lines,
+            vec![
+                "  waiting-on-lane: t2 (graph g1, last seen 5000.0s ago)".to_string(),
+                "  waiting-on-lane: t5 (graph g1, last seen 1000.5s ago)".to_string(),
+            ]
+        );
+        let Json::Obj(block) = &presence.block else {
+            return Err("presence block is not an object".to_string());
+        };
+        let field = |fields: &[(String, Json)], key: &str| -> Result<Json, String> {
+            obj_get(fields, key)
+                .cloned()
+                .ok_or_else(|| format!("missing key {key}"))
+        };
+        let graphs = match field(block, "graphs")? {
+            Json::Obj(graphs) => graphs,
+            _ => return Err("graphs is not an object".to_string()),
+        };
+        let bucket = |graph: &str| -> Result<Vec<(String, Json)>, String> {
+            match obj_get(&graphs, graph) {
+                Some(Json::Obj(bucket)) => Ok(bucket.clone()),
+                _ => Err(format!("missing graph {graph}")),
+            }
+        };
+        let g1 = bucket("g1")?;
+        assert_eq!(field(&g1, "alive")?, Json::Arr(vec![jstr("t1")]));
+        assert_eq!(field(&g1, "dead")?, Json::Arr(vec![jstr("t2"), jstr("t5")]));
+        assert_eq!(field(&g1, "sessions")?, Json::Arr(vec![jstr("s1")]));
+        let g2 = bucket("g2")?;
+        assert_eq!(field(&g2, "alive")?, Json::Arr(vec![jstr("t3")]));
+        let unbound = bucket("unbound")?;
+        assert_eq!(field(&unbound, "unknown")?, Json::Arr(vec![jstr("t4")]));
+        let lanes = match field(block, "lanes")? {
+            Json::Arr(lanes) => lanes,
+            _ => return Err("lanes is not a list".to_string()),
+        };
+        assert_eq!(lanes.len(), 5);
+        let lane = |id: &str| -> Result<Vec<(String, Json)>, String> {
+            lanes
+                .iter()
+                .find_map(|lane| match lane {
+                    Json::Obj(row) if obj_get(row, "task_id") == Some(&jstr(id)) => {
+                        Some(row.clone())
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| format!("missing lane {id}"))
+        };
+        let t1 = lane("t1")?;
+        assert_eq!(field(&t1, "alive")?, Json::Bool(true));
+        assert_eq!(field(&t1, "last_seen_wall")?, Json::Float(NOW - 2.0));
+        assert_eq!(field(&t1, "ttl_s")?, Json::Int(900));
+        assert_eq!(field(&t1, "reason")?, Json::Null);
+        let t2 = lane("t2")?;
+        assert_eq!(field(&t2, "last_seen_wall")?, Json::Float(NOW - 5000.0));
+        assert_eq!(field(&t2, "reason")?, jstr("heartbeat-stale"));
+        let t4 = lane("t4")?;
+        assert_eq!(field(&t4, "agent")?, jstr("A05"));
+        assert_eq!(field(&t4, "reason")?, jstr("no-signal"));
+        let t5 = lane("t5")?;
+        assert_eq!(field(&t5, "session")?, Json::Null);
+        assert_eq!(field(&t5, "last_seen_wall")?, Json::Float(NOW - 1000.5));
+        let candidates = match field(block, "waiting_on_lane")? {
+            Json::Arr(candidates) => candidates,
+            _ => return Err("waiting_on_lane is not a list".to_string()),
+        };
+        assert_eq!(candidates.len(), 2);
+        let Json::Obj(first) = &candidates[0] else {
+            return Err("candidate is not an object".to_string());
+        };
+        assert_eq!(field(first, "kind")?, jstr("lease"));
+        let detail = match field(first, "detail")? {
+            Json::Obj(detail) => detail,
+            _ => return Err("detail is not an object".to_string()),
+        };
+        assert_eq!(field(&detail, "reason")?, jstr("waiting-on-lane"));
+        assert_eq!(field(&detail, "lane")?, jstr("t2"));
+        assert_eq!(field(&detail, "graph")?, jstr("g1"));
+        assert_eq!(field(&detail, "agent")?, jstr("A05"));
+        assert_eq!(field(&detail, "session")?, jstr("s1"));
+        assert_eq!(field(&detail, "last_seen_wall")?, Json::Float(NOW - 5000.0));
+        assert_eq!(field(&detail, "last_seen_age_s")?, Json::Float(5000.0));
+        assert_eq!(field(&detail, "ttl_s")?, Json::Int(900));
+        assert_eq!(field(block, "summary")?, jstr(&presence.summary_line));
         Ok(())
     }
 

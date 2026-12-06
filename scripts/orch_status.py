@@ -235,11 +235,18 @@ def _status(ctx) -> dict:
     tasks = store.list(correlation_id=corr) if store is not None else []
     where = {"db": str(db), "swarm_dir": str(db.parent)}  # D-04: absolute, cwd-independent
     if not tasks or store is None:  # no Task Store file yet (none is created), or no task for this correlation
+        try:  # X4 presence (advisory): no lanes, so the block is static; never fails status
+            import time as _presence_time
+            from swarm import presence as _presence
+            _empty_presence = _presence.presence_block([], [], _presence_time.time())
+        except Exception as exc:  # noqa: BLE001 - fail-open: status answers without presence
+            _empty_presence = {"status": "unavailable", "reason": f"{type(exc).__name__}", "summary": "presence: unavailable"}
         return {
             "status": "ok",
             "correlation_id": corr,
             "tasks": [],
             "capabilities": _capability_state(),
+            "presence": _empty_presence,
             **where,
             "summary": "no tasks (run orch_plan.py first)",
         }
@@ -274,6 +281,27 @@ def _status(ctx) -> dict:
             f"{'yes' if r['ready'] else '':<6}{gates}"
         )
     lines.append(f"\ncounts: {counts}   escalated: {escalated or 'none'}   complete: {done}")
+    try:  # X4 presence (advisory): per-graph lane liveness; never blocks dispatch, never fails status
+        import time as _presence_time
+        from swarm import presence as _presence
+        _presence_tasks = [
+            {"task_id": t["task_id"], "agent_id": t.get("agent_id"), "notes_json": t.get("notes_json") or {}}
+            for t in tasks
+        ]
+        _presence_events = read_events(correlation_id=corr, root=ctx.root)
+        presence = _presence.presence_block(_presence_tasks, _presence_events, _presence_time.time())
+        event_count = len(_presence_events)
+    except Exception as exc:  # noqa: BLE001 - fail-open: status answers without presence
+        presence = {"status": "unavailable", "reason": f"{type(exc).__name__}", "summary": "presence: unavailable"}
+        event_count = 0
+    lines.append(presence.get('summary', 'presence: unavailable'))
+    for _cand in presence.get("waiting_on_lane") or []:
+        _detail = _cand.get("detail") if isinstance(_cand, dict) else None
+        if isinstance(_detail, dict):
+            lines.append(
+                f"  waiting-on-lane: {_detail.get('lane')} (graph {_detail.get('graph')}, "
+                f"last seen {_detail.get('last_seen_age_s')}s ago)"
+            )
     return {
         "status": "ok",
         "correlation_id": corr,
@@ -281,8 +309,9 @@ def _status(ctx) -> dict:
         "counts": counts,
         "escalated": escalated,
         "complete": done,
-        "events": len(read_events(correlation_id=corr, root=ctx.root)),
+        "events": event_count,
         "capabilities": _capability_state(),
+        "presence": presence,
         **where,
         "summary": "\n".join(lines),
     }
