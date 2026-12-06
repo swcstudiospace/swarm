@@ -63,7 +63,15 @@ TABLE_IDS = ("swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.work
 
 #: Registry version of each table. Bump when a table's *semantics*
 #: change (a digest change alone is a content change, not a version).
-TABLE_VERSIONS: dict[str, str] = {table_id: "1" for table_id in TABLE_IDS}
+TABLE_VERSIONS: dict[str, str] = {
+    "swarm.taskstore": "1",
+    "swarm.lifecycle": "1",
+    "swarm.workflow": "1",
+    # v2: STEP_STATES grew (pending/active/started-alias/waived-by-gate)
+    # and STEP_TRANSITIONS + workbook.transition (with the waived-by-gate
+    # gate-ref rule) replaced the inline successor table.
+    "swarm.workbook": "2",
+}
 
 #: The shared guard catalogue (F1): guards cited by name, with the code
 #: that enforces each today. Steps and gates cite these names; the
@@ -150,6 +158,15 @@ GUARD_CATALOGUE: dict[str, dict[str, Any]] = {
         "eval": {"rule": "sequential-order",
                  "pass_states": ["check-passed", "evidence-attached"]},
     },
+    "workbook.waived-requires-gate-ref": {
+        "description":
+            "A workbook step moves to `waived-by-gate` only with a gate ref "
+            "naming the waiving gate. No eval spec by design: this guard is "
+            "not machine-readable (evaluate_guard returns not-evaluable) and "
+            "is enforced by swarm.workbook.transition, which refuses a "
+            "waiveless move with E-CONTRACT.",
+        "eval": None,
+    },
 }
 
 def _canon(obj: Any) -> bytes:
@@ -195,16 +212,16 @@ def extract_tables() -> dict[str, dict[str, Any]]:
     wf_transitions = [[a, b] for (a, b) in wf_pairs]
 
     wb_states = list(workbook.STEP_STATES)
-    # Step protocol, modelled from swarm.workbook: a step is recorded as
-    # `started`, its checks resolve to check-passed / check-failed, a
-    # passed step may attach evidence, and a failed step is dropped by
-    # rework_delta and re-recorded as `started` on the next attempt.
-    wb_transitions = {
-        "started": ["check-failed", "check-passed"],
-        "check-passed": ["evidence-attached"],
-        "check-failed": ["started"],
-        "evidence-attached": [],
-    }
+    # Step protocol, modelled from swarm.workbook: a step enters at
+    # `pending`/`active` (W2-legacy alias `started`), its checks resolve
+    # to check-passed / check-failed, a passed step may attach evidence,
+    # a failed step returns to `active`/`started`, and any non-terminal
+    # step may be waived by a gate (`waived-by-gate`, gate ref required —
+    # enforced by swarm.workbook.transition, not by validate_workbook_steps).
+    # The table below is the live STEP_TRANSITIONS, not a copy: the seam
+    # (evaluate_guard) and the registry both read this module's source.
+    wb_transitions = {frm: list(tos) for frm, tos in workbook.STEP_TRANSITIONS.items()}
+    wb_terminal = list(workbook.TERMINAL_STATES)
 
     tables: dict[str, dict[str, Any]] = {
         "swarm.taskstore": {
@@ -234,7 +251,7 @@ def extract_tables() -> dict[str, dict[str, Any]]:
             "states": wb_states,
             "pass_states": list(workbook.PASS_STATES),
             "transitions": wb_transitions,
-            "terminal": ["evidence-attached"],
+            "terminal": wb_terminal,
         },
     }
     for entry in tables.values():

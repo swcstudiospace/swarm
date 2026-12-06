@@ -1,7 +1,7 @@
 {
  "contract": "loop-contract",
  "contract_version": "1",
- "digest": "03afe03bf40aaddc2679443c2d0dab643cb679e4978a97d189659ef771a9eaec",
+ "digest": "64470198f2ff8c74cbe44190bc2fa85fb1a70a37bc59547372fd2ef9cc166d7d",
  "guards": {
   "fsm.fail-closed": {
    "description": "Unknown states and unlisted (from, to) pairs are refused with no state change (swarm.fsm.allowed / require_legal; every table's callers).",
@@ -71,6 +71,10 @@
     ],
     "rule": "sequential-order"
    }
+  },
+  "workbook.waived-requires-gate-ref": {
+   "description": "A workbook step moves to `waived-by-gate` only with a gate ref naming the waiving gate. No eval spec by design: this guard is not machine-readable (evaluate_guard returns not-evaluable) and is enforced by swarm.workbook.transition, which refuses a waiveless move with E-CONTRACT.",
+   "eval": null
   }
  },
  "mapping": {
@@ -711,35 +715,58 @@
    "version": "1"
   },
   "swarm.workbook": {
-   "digest": "abb9b56925c418a142d061490d2e4aea01903195cd0e013e2a4f9c19cd244ce4",
+   "digest": "196273743bf6a884075ab831dc5f9c0ff43597c84bfe3afed6ecef47e0c7b8b0",
    "kind": "state-successors",
    "pass_states": [
     "check-passed",
     "evidence-attached"
    ],
    "states": [
+    "pending",
+    "active",
     "started",
     "check-passed",
     "check-failed",
-    "evidence-attached"
+    "evidence-attached",
+    "waived-by-gate"
    ],
    "terminal": [
-    "evidence-attached"
+    "check-passed",
+    "evidence-attached",
+    "waived-by-gate"
    ],
    "transitions": {
+    "active": [
+     "check-passed",
+     "check-failed",
+     "evidence-attached",
+     "waived-by-gate"
+    ],
     "check-failed": [
-     "started"
+     "active",
+     "started",
+     "waived-by-gate"
     ],
     "check-passed": [
-     "evidence-attached"
+     "waived-by-gate"
     ],
-    "evidence-attached": [],
+    "evidence-attached": [
+     "waived-by-gate"
+    ],
+    "pending": [
+     "active",
+     "started",
+     "waived-by-gate"
+    ],
     "started": [
+     "check-passed",
      "check-failed",
-     "check-passed"
-    ]
+     "evidence-attached",
+     "waived-by-gate"
+    ],
+    "waived-by-gate": []
    },
-   "version": "1"
+   "version": "2"
   },
   "swarm.workflow": {
    "digest": "df411548c0dc35d473df95b8a6448b6c3abb2cd9514d7dd2ffa5ae0148078da1",
