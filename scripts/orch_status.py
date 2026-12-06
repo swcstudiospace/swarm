@@ -249,6 +249,7 @@ def _status(ctx) -> dict:
             "tasks": [],
             "capabilities": _capability_state(),
             "presence": _empty_presence,
+            "waiting": [],
             **where,
             "summary": "no tasks (run orch_plan.py first)",
         }
@@ -297,6 +298,19 @@ def _status(ctx) -> dict:
         presence = {"status": "unavailable", "reason": f"{type(exc).__name__}", "summary": "presence: unavailable"}
         event_count = 0
     lines.append(presence.get('summary', 'presence: unavailable'))
+    try:  # SW-9 waiting taxonomy (advisory): every waiting node explained by project + state; never fails status
+        import time as _wait_time
+
+        from swarm import waiting as _waiting
+
+        waiting_rows = _waiting.explain_waiting(tasks, now_s=_wait_time.time())
+    except Exception:  # noqa: BLE001 - fail-open: status answers without the waiting block
+        waiting_rows = []
+    for _w in waiting_rows:
+        _line = f"  waiting: {_w['task_id']} on {_w['kind']}/{_w['project']} ({_w['foreign_state']})"
+        if _w.get("burn_s") is not None:
+            _line += f" burn={_w['burn_s']:.0f}s"
+        lines.append(_line)
     for _cand in presence.get("waiting_on_lane") or []:
         _detail = _cand.get("detail") if isinstance(_cand, dict) else None
         if isinstance(_detail, dict):
@@ -314,6 +328,7 @@ def _status(ctx) -> dict:
         "events": event_count,
         "capabilities": _capability_state(),
         "presence": presence,
+        "waiting": waiting_rows,
         **where,
         "summary": "\n".join(lines),
     }

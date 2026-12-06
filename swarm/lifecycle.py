@@ -29,6 +29,9 @@ class RunEvent(str, Enum):
     AWAIT_INPUT = "await_input"
     INPUT_RECEIVED = "input_received"
     REALM_RESOLVED = "realm_resolved"
+    FOREIGN_RESOLVED = "foreign_resolved"
+    BUS_RESOLVED = "bus_resolved"
+    PLANE_RESOLVED = "plane_resolved"
     BEGIN_HANDOFF = "begin_handoff"
     HANDOFF_DONE = "handoff_done"
     FINISH_OK = "finish_ok"
@@ -40,7 +43,10 @@ class RunEvent(str, Enum):
 WAIT_DEPENDENCY = "dependency"
 WAIT_INPUT = "input"
 WAIT_REALM = "realm"
-WAIT_KINDS = (WAIT_DEPENDENCY, WAIT_INPUT, WAIT_REALM)
+WAIT_FOREIGN = "foreign"
+WAIT_BUS = "bus"
+WAIT_PLANE = "plane"
+WAIT_KINDS = (WAIT_DEPENDENCY, WAIT_INPUT, WAIT_REALM, WAIT_FOREIGN, WAIT_BUS, WAIT_PLANE)
 
 TERMINAL_STATES = frozenset({RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT})
 
@@ -51,6 +57,9 @@ TRANSITIONS: dict[tuple[RunState, RunEvent], RunState] = {
     (_S.WAITING, _E.DEPS_SATISFIED): _S.QUEUED,
     (_S.WAITING, _E.INPUT_RECEIVED): _S.RUNNING,
     (_S.WAITING, _E.REALM_RESOLVED): _S.RUNNING,
+    (_S.WAITING, _E.FOREIGN_RESOLVED): _S.RUNNING,
+    (_S.WAITING, _E.BUS_RESOLVED): _S.RUNNING,
+    (_S.WAITING, _E.PLANE_RESOLVED): _S.RUNNING,
     (_S.WAITING, _E.CANCEL): _S.CANCELLED,
     (_S.WAITING, _E.DEADLINE_EXCEEDED): _S.TIMED_OUT,
     (_S.WAITING, _E.FINISH_ERROR): _S.FAILED,  # a dependency failed
@@ -78,6 +87,9 @@ _WAIT_KIND_REQUIRED: dict[RunEvent, str] = {
     RunEvent.DEPS_SATISFIED: WAIT_DEPENDENCY,
     RunEvent.INPUT_RECEIVED: WAIT_INPUT,
     RunEvent.REALM_RESOLVED: WAIT_REALM,
+    RunEvent.FOREIGN_RESOLVED: WAIT_FOREIGN,
+    RunEvent.BUS_RESOLVED: WAIT_BUS,
+    RunEvent.PLANE_RESOLVED: WAIT_PLANE,
 }
 
 

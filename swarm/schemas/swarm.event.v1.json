@@ -265,6 +265,9 @@
                   "dependency",
                   "input",
                   "realm",
+                  "foreign",
+                  "bus",
+                  "plane",
                   null
                 ]
               }

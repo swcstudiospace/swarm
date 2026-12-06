@@ -36,7 +36,8 @@ except ImportError:  # pragma: no cover - non-POSIX: derived writers fall back t
 
 from .clock import SYSTEM_CLOCK, Clock
 from .errors import ErrorCode, SwarmError
-from .lifecycle import (RunEvent, RunState, TERMINAL_STATES, WAIT_DEPENDENCY, WAIT_INPUT, WAIT_KINDS, WAIT_REALM,
+from .lifecycle import (RunEvent, RunState, TERMINAL_STATES, WAIT_BUS, WAIT_DEPENDENCY, WAIT_FOREIGN, WAIT_INPUT,
+                        WAIT_KINDS, WAIT_PLANE, WAIT_REALM,
                         from_task_state, is_terminal, next_state)
 from .paths import swarm_dir
 from .redact import redact_text
@@ -383,9 +384,22 @@ def _longest_waiting_s(runs: list[dict[str, Any]]) -> float:
 
 
 #: `waiting_reason` kinds for a run row in state `waiting` (schema swarm.live.v1; additive, consumers ignore unknown keys)
-WAITING_REASON_KINDS = ("deps", "lease", "gate", "htil", "capacity", "sandbox", "input")
+WAITING_REASON_KINDS = ("deps", "lease", "gate", "htil", "capacity", "sandbox", "input",
+                        "realm", "foreign", "bus", "plane")
 #: lifecycle `wait_kind` -> `waiting_reason` kind (`dependency` waits on deps, `input` waits on input)
-_WAIT_KIND_TO_REASON = {WAIT_DEPENDENCY: "deps", "deps": "deps", WAIT_INPUT: "input", WAIT_REALM: "realm"}
+_WAIT_KIND_TO_REASON = {WAIT_DEPENDENCY: "deps", "deps": "deps", WAIT_INPUT: "input", WAIT_REALM: "realm",
+                        WAIT_FOREIGN: "foreign", WAIT_BUS: "bus", WAIT_PLANE: "plane"}
+
+#: The foreign wait kinds (SW-9): a wait explained by another project's
+#: state. `detail.project` names the holding project; `detail.foreign_state`
+#: is the foreign state exactly as the producer attached it (never guessed).
+_FOREIGN_REASON_PROJECTS = {"realm": "realm", "plane": "substrate"}
+_FOREIGN_REASON_EXTRA_KEYS = {
+    "realm": ("sandbox_id", "child_graph_id"),
+    "foreign": ("dispatch_id", "target"),
+    "bus": ("item_id", "burn_s", "sla_class"),
+    "plane": ("plane",),
+}
 
 
 def _waiting_reason(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -411,6 +425,26 @@ def _waiting_reason(row: dict[str, Any]) -> dict[str, Any] | None:
         return {"kind": "deps", "detail": {"blocking": list(blocking)}}
     if kind == "input":
         return {"kind": "input", "detail": {}}
+    if kind in _FOREIGN_REASON_EXTRA_KEYS:
+        attached = row.get("wait_detail")
+        attached = attached if isinstance(attached, dict) else {}
+        if kind == "realm":
+            # The X8 candidacy rides the row as `waiting_on_realm`; its
+            # detail carries the raw Realm state. An explicit wait_detail
+            # wins key-for-key.
+            candidacy = row.get("waiting_on_realm")
+            cand_detail = candidacy.get("detail") if isinstance(candidacy, dict) else None
+            if isinstance(cand_detail, dict):
+                attached = {**cand_detail, **attached}
+        fdetail: dict[str, Any] = {
+            "project": attached.get("project") or _FOREIGN_REASON_PROJECTS.get(kind) or kind,
+            "foreign_state": attached.get("foreign_state") or attached.get("child_state")
+            or attached.get("state") or attached.get("realm_state"),
+        }
+        for key in _FOREIGN_REASON_EXTRA_KEYS[kind]:
+            if attached.get(key) is not None:
+                fdetail[key] = attached[key]
+        return {"kind": kind, "detail": fdetail}
     return {"kind": "capacity", "detail": {"reason": "unclassified"}}
 
 
@@ -420,6 +454,8 @@ def _reason_is_held(reason: dict[str, Any] | None) -> bool:
         return False
     if reason.get("kind") == "htil":
         return True
+    if reason.get("kind") in _FOREIGN_REASON_EXTRA_KEYS:
+        return True  # SW-9: a wait fully explained by a foreign project's state is a hold, not a stall
     if reason.get("kind") != "gate":
         return False
     detail_raw: Any = reason.get("detail")
@@ -475,6 +511,11 @@ def _document(counts: dict[str, int], stalled: int, runs: list[dict[str, Any]], 
                             "stalled": pool_stalled, "stall_verdict": stall_verdict, "workflow_stage_projection": None}
     if pool_stalled:
         pool["stall_reason"] = "waiting_no_running"
+    if stall_verdict == "held":
+        projects = sorted({str(r["detail"]["project"]) for r in waiting_reasons
+                           if isinstance(r.get("detail"), dict) and r["detail"].get("project")})
+        if projects:
+            pool["held_by"] = projects  # SW-9: the bar can say which project holds the pool
     return {
         "schema": LIVE_SCHEMA, "correlation_id": correlation_id, "seq": seq, "updated_wall": updated_wall,
         "swarm": {"state": state, "elapsed_s": round(max(0.0, elapsed_s), 3), "max_parallel": max_parallel,
@@ -536,6 +577,7 @@ class _Run:
         self.status_sig: tuple[int, int, int] | None = None  # (inode, size, mtime_ns) of the last status file parsed
         self.parent: str | None = None
         self.finished_emitted = False
+        self.wait_detail: dict[str, Any] | None = None  # SW-9: the foreign state attached to a wait
 
 
 class Telemetry:
@@ -637,7 +679,8 @@ class Telemetry:
             self.flush_live()
             return run.state
 
-    def _apply(self, run: _Run, event: RunEvent | str, *, reason: str | None, wait_kind: str | None) -> RunState:
+    def _apply(self, run: _Run, event: RunEvent | str, *, reason: str | None, wait_kind: str | None,
+               wait_detail: dict[str, Any] | None = None) -> RunState:
         """Validate and apply one event; state is untouched when `next_state` raises."""
         if wait_kind is not None and wait_kind not in WAIT_KINDS:
             raise SwarmError(ErrorCode.E_CONTRACT, f"unknown wait_kind {wait_kind!r}; expected one of {list(WAIT_KINDS)}",
@@ -650,6 +693,7 @@ class Telemetry:
         run.state = after
         run.state_mono = now
         run.wait_kind = (wait_kind or WAIT_INPUT) if after is RunState.WAITING else None
+        run.wait_detail = dict(wait_detail) if after is RunState.WAITING and isinstance(wait_detail, dict) else None
         if after is RunState.RUNNING:
             run.activity_mono = now  # entering `running` starts a fresh activity window
             run.stalled = False
@@ -671,11 +715,12 @@ class Telemetry:
         return after
 
     def transition(self, run_id: str, event: RunEvent | str, *, reason: str | None = None,
-                   wait_kind: str | None = None) -> RunState:
+                   wait_kind: str | None = None, wait_detail: dict[str, Any] | None = None) -> RunState:
         """Apply `event` through `lifecycle.next_state` (E-CONTRACT and no state change when illegal). `wait_kind`
-        names the wait entered by `await_input`/new waiting states (default `input`)."""
+        names the wait entered by `await_input`/new waiting states (default `input`); `wait_detail` attaches the
+        foreign state a SW-9 wait is explained by."""
         with self._lock:
-            after = self._apply(self._run(run_id), event, reason=reason, wait_kind=wait_kind)
+            after = self._apply(self._run(run_id), event, reason=reason, wait_kind=wait_kind, wait_detail=wait_detail)
             self.flush_live()
             return after
 
@@ -833,6 +878,7 @@ class Telemetry:
         }
         if run.state is RunState.WAITING:
             row["wait_kind"] = run.wait_kind
+            row["wait_detail"] = dict(run.wait_detail) if run.wait_detail else {}
             row["deps"] = list(run.deps)
             reason = _waiting_reason(row)
             if reason is not None:

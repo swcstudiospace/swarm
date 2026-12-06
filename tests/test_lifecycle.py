@@ -60,7 +60,8 @@ def test_enum_values_are_pinned():
     assert ALL_STATES == ["waiting", "queued", "starting", "running", "handing_off", "completed", "failed",
                           "cancelled", "timed_out"]
     assert ALL_EVENTS == ["deps_satisfied", "slot_acquired", "process_started", "await_input", "input_received",
-                          "realm_resolved", "begin_handoff", "handoff_done", "finish_ok", "finish_error", "cancel",
+                          "realm_resolved", "foreign_resolved", "bus_resolved", "plane_resolved",
+                          "begin_handoff", "handoff_done", "finish_ok", "finish_error", "cancel",
                           "deadline_exceeded"]
 
 
@@ -132,11 +133,17 @@ class TestWaitKind:
         dep = {e.value for e in allowed_events("waiting", wait_kind="dependency")}
         inp = {e.value for e in allowed_events("waiting", wait_kind="input")}
         rel = {e.value for e in allowed_events("waiting", wait_kind="realm")}
+        # SW-9: the foreign wait kinds resolve through their own events.
+        frn = {e.value for e in allowed_events("waiting", wait_kind="foreign")}
+        bus = {e.value for e in allowed_events("waiting", wait_kind="bus")}
+        pln = {e.value for e in allowed_events("waiting", wait_kind="plane")}
         both = {e.value for e in allowed_events("waiting")}
         assert "deps_satisfied" in dep and "input_received" not in dep
         assert "input_received" in inp and "deps_satisfied" not in inp
         assert "realm_resolved" in rel and "deps_satisfied" not in rel
-        assert both == dep | inp | rel
+        assert "foreign_resolved" in frn and "realm_resolved" not in frn
+        assert "bus_resolved" in bus and "plane_resolved" in pln
+        assert both == dep | inp | rel | frn | bus | pln
 
     def test_await_input_roundtrip(self):
         s = next_state("running", "await_input")
