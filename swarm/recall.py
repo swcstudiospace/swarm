@@ -17,12 +17,19 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from . import substrate_client
+from . import embedding_reach, substrate_client
 
 PACK_KINDS = ("outcome", "lesson", "rework-cause")
 MAX_PACK_ITEMS = 10
 PACK_LIMIT = 10
 _TEXT_MAX = 1000
+
+# ---- SW-7 dual-plane provenance ------------------------------------------------
+# Pack items carry ``"plane"`` when the reach's reply named the serving
+# plane (see swarm/embedding_reach.py); the capability map tracks the
+# two planes independently, so one plane out degrades recall planning
+# (marked, surviving plane) instead of deferring it — both out still
+# defers, via the folded embeddings state.
 
 # ---- X1 store-aware degradation -------------------------------------------------
 # The per-function map is the sibling unit's ``swarm/store_capabilities.py``
@@ -102,6 +109,25 @@ def _report_outcome(function: str, ok: bool, kind: str) -> None:
         pass
 
 
+def _report_plane(pack: list[dict[str, Any]]) -> None:
+    """Fold the serving plane's success into the map (SW-7); silent no-op when unnamed."""
+    try:
+        plane = None
+        for item in pack:
+            if isinstance(item, Mapping) and isinstance(item.get("plane"), str):
+                plane = item["plane"]
+                break
+        if plane is None:
+            return
+        from swarm import store_capabilities as caps
+
+        fn = getattr(caps, "report_plane_outcome", None)
+        if callable(fn):
+            fn(plane, True, "ok")
+    except Exception:  # noqa: BLE001 - map accounting never disturbs recall
+        pass
+
+
 def _remember(node: str, pack: list[dict[str, Any]]) -> None:
     """Cache the last-good pack for stale fallback; bounded, never raises."""
     try:
@@ -132,6 +158,24 @@ def planning_state(env: Mapping[str, str] | None = None, _states: Mapping[str, A
     try:
         states = _states if isinstance(_states, Mapping) else _map_states()
         state = states.get("embeddings") if isinstance(states, Mapping) else None
+        # SW-7 (F2): when the map holds plane facts, the planes decide —
+        # one plane serving means recall planning proceeds on it (marked
+        # with the out plane's degradation entry); every known plane out
+        # defers. With no plane facts the pre-SW-7 function-state rule
+        # below applies unchanged (embeddings down OR degraded defers).
+        plane_states = embedding_reach.plane_states()
+        known = {plane: plane_states.get(plane, "") for plane in embedding_reach.PLANES if plane_states.get(plane)}
+        if known:
+            if any(value.strip().lower() == "up" for value in known.values()):
+                entries = embedding_reach.degradation_entries(_RECALL_WINDOW)
+                return {"proceed": True, "reason": None, "function": None, "degradations": entries}
+            if all(value.strip().lower() in _DOWN_STATES for value in known.values()) and len(known) == len(embedding_reach.PLANES):
+                return {
+                    "proceed": False,
+                    "reason": _DEFER_REASON,
+                    "function": "embeddings",
+                    "degradations": [{"function": "embeddings", "window": _RECALL_WINDOW, "fallback": _DEFER_FALLBACK}],
+                }
         if isinstance(state, str) and state.strip().lower() in _DOWN_STATES:
             return {
                 "proceed": False,
@@ -274,25 +318,44 @@ def fetch_pack(node_id: str, archetype: str = "", env: Mapping[str, str] | None 
                 entry_id = entry.get("id")
                 if isinstance(entry_id, str) and entry_id.strip():
                     item["id"] = entry_id.strip()
+            plane = embedding_reach.plane_of(entry)
+            if plane is not None:
+                item["plane"] = plane
             pack.append(item)
             if len(pack) >= MAX_PACK_ITEMS:
                 break
         _remember(node, pack)
         _report_outcome("memory", True, "ok")
-        return {"pack": pack, "source": "memory", "node_id": node_id}
+        _report_plane(pack)
+        answer: dict[str, Any] = {"pack": pack, "source": "memory", "node_id": node_id}
+        degradations = plan.get("degradations")
+        if isinstance(degradations, list) and degradations:
+            answer["degradations"] = list(degradations)
+        return answer
     except Exception:  # noqa: BLE001 - fail-open: recall is advisory only, never gates dispatch
         return _unavailable(node_id, node, _map_states(), "unreachable")
 
 
 def _render_item(item: Mapping[str, Any]) -> str:
-    """One pack bullet; origin-marked items cite their origin (and entry id)."""
+    """One pack bullet; origin-marked items cite their origin (and entry id).
+
+    SW-7: an item whose embedding the reach served on a named plane
+    cites that plane too (``plane: mac``) — provenance, never decoration:
+    the field exists only when the reply named the plane.
+    """
     line = f"- [{item.get('kind', 'outcome')}] {item.get('text', '')}"
+    cites: list[str] = []
     if item.get("origin"):
         cite = str(item["origin"])
         item_id = item.get("id")
         if isinstance(item_id, str) and item_id.strip():
             cite += f", {item_id.strip()}"
-        line += f" ({cite})"
+        cites.append(cite)
+    plane = item.get("plane")
+    if isinstance(plane, str) and plane.strip():
+        cites.append(f"plane: {plane.strip()}")
+    if cites:
+        line += f" ({', '.join(cites)})"
     return line
 
 

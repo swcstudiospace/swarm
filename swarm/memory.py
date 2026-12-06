@@ -69,6 +69,7 @@ class WriteOutcome:
     review_id: str | None = None
     quarantine_id: str | None = None
     attempts: int = 0                    # POSTs sent for this write
+    embedding_plane: str | None = None   # SW-7: the F2 plane the reach names as having embedded this write; None when the reply names none (never invented)
 
     @property
     def ok(self) -> bool:
@@ -137,6 +138,32 @@ def _str(reply: Mapping[str, Any] | None, name: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+# SW-7 (F2): the planes a write reply may name, and their wire aliases.
+# Duplicated from swarm.embedding_reach (the canonical reader) because
+# this module's imports are guard-pinned; the two are pinned to agree
+# by tests/test_embedding_reach.py. Real fields only, never invented.
+_PLANE_ALIASES: dict[str, str] = {"tei": "vps-tei", "vps": "vps-tei", "vpstei": "vps-tei", "mac": "mac", "macmini": "mac"}
+
+
+def _embedding_plane(reply: Mapping[str, Any] | None) -> str | None:
+    """The F2 plane the reply names as having embedded the write, or None."""
+    try:
+        if not isinstance(reply, Mapping):
+            return None
+        for container in (reply, reply.get("provenance"), reply.get("embeddings"), reply.get("entry")):
+            if not isinstance(container, Mapping):
+                continue
+            for key in ("embedding_plane", "plane"):
+                value = container.get(key)
+                if isinstance(value, str):
+                    plane = _PLANE_ALIASES.get("".join(ch for ch in value.strip().lower() if ch.isalnum()))
+                    if plane is not None:
+                        return plane
+        return None
+    except Exception:  # noqa: BLE001 - provenance reading never disturbs a write
+        return None
+
+
 def _outcome(status: str, reply: Mapping[str, Any] | None, key: str, attempts: int, **over: Any) -> WriteOutcome:
     r = reply or {}
     raw_entry = r.get("entry")
@@ -148,6 +175,7 @@ def _outcome(status: str, reply: Mapping[str, Any] | None, key: str, attempts: i
         "entry_id": entry.get("id") if isinstance(entry.get("id"), str) else None,
         "version": version if isinstance(version, int) and not isinstance(version, bool) else None,
         "review_id": _str(r, "review_id") or None, "quarantine_id": _str(r, "quarantine_id") or None, "attempts": attempts,
+        "embedding_plane": _embedding_plane(r),
     }
     fields.update(over)
     return WriteOutcome(**fields)

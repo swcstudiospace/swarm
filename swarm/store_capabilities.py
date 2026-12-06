@@ -19,6 +19,18 @@ degradation planning. Functions and states come from the X1 PLAN:
 
 Fail-open everywhere: unknown functions, unknown tokens and malformed
 replies yield ``unknown`` and never raise. Standard library only.
+
+SW-7 (F2 dual embedding plane): the ``embeddings`` function is served by
+two planes, :data:`PLANES` (``vps-tei`` and ``mac``), tracked
+independently in a per-plane map alongside the function map. A plane
+outage is a map fact, not a lane failure: :func:`report_plane_outcome`
+folds plane outcomes into the per-plane map and re-derives the
+``embeddings`` function state from the planes (both up -> ``up``; one
+serving -> ``degraded``; none serving -> ``down``). :func:`refresh`
+parses per-plane states out of a health reply when the reach reports
+them (an ``embedding_planes`` / ``planes`` mapping, or plane-named
+entries); with no plane data the function map behaves exactly as
+before.
 """
 
 from __future__ import annotations
@@ -40,6 +52,12 @@ __all__ = [
     "unavailable",
     "get",
     "reset",
+    "PLANES",
+    "report_plane_outcome",
+    "plane_states",
+    "plane_labels",
+    "planes_unavailable",
+    "plane_get",
 ]
 
 FUNCTIONS: tuple[str, ...] = ("index", "ledger", "cache", "memory", "docs", "embeddings", "anchor")
@@ -125,6 +143,90 @@ _NO_SIGNAL = frozenset({"off", "busy"})
 _lock = threading.Lock()
 _states: dict[str, str] = {fn: UNKNOWN for fn in FUNCTIONS}
 _fail_streak: dict[str, int] = {fn: 0 for fn in FUNCTIONS}
+
+# ---- SW-7: the two F2 embedding planes --------------------------------
+PLANES: tuple[str, ...] = ("vps-tei", "mac")
+"""The F2 embedding planes, primary first. ``vps-tei`` is the VPS TEI
+endpoint; ``mac`` is the operator's Mac Mini endpoint. Both are reached
+only through the governed embedding reach (the sibling SB-2 landing);
+this map records their states, it never calls them."""
+
+_PLANE_ALIASES: dict[str, str] = {
+    "tei": "vps-tei",
+    "vps": "vps-tei",
+    "vpstei": "vps-tei",
+    "mac": "mac",
+    "macmini": "mac",
+}
+
+_plane_states: dict[str, str] = {plane: UNKNOWN for plane in PLANES}
+_plane_fail_streak: dict[str, int] = {plane: 0 for plane in PLANES}
+
+
+def _plane_key(raw: Any) -> str | None:
+    try:
+        key = "".join(ch for ch in str(raw).lower() if ch.isalnum())
+    except Exception:
+        return None
+    return _PLANE_ALIASES.get(key)
+
+
+def _fold_planes_locked() -> None:
+    """Re-derive the ``embeddings`` function state from the plane map.
+
+    Caller holds ``_lock``. No plane information (every plane
+    ``unknown``) leaves the function state untouched, so pre-SW-7
+    behaviour is preserved until the reach reports planes.
+    """
+    known = [state for state in _plane_states.values() if state != UNKNOWN]
+    if not known:
+        return
+    ups = known.count(UP)
+    if ups == len(known):
+        _states["embeddings"] = UP
+    elif ups > 0 or DEGRADED in known:
+        _states["embeddings"] = DEGRADED
+    else:
+        _states["embeddings"] = DOWN
+
+
+def _parse_planes(health_reply: Any) -> dict[str, str]:
+    """Per-plane states parsed out of a health reply (may be partial).
+
+    Accepts an ``embedding_planes`` / ``planes`` mapping anywhere the
+    store map itself is read from, and plane-named entries (``tei`` /
+    ``mac-mini`` / ...) inside it. Defensive like :func:`_parse_stores`:
+    anything unclear is skipped, never raised.
+    """
+    try:
+        if not isinstance(health_reply, Mapping):
+            return {}
+        section = _section(health_reply)
+        parsed: dict[str, str] = {}
+        maps: list[Any] = []
+        if isinstance(section, Mapping):
+            maps.append(section)
+            for key in ("embedding_planes", "embeddingplanes", "planes"):
+                for raw_key, value in section.items():
+                    try:
+                        norm = "".join(ch for ch in str(raw_key).lower() if ch.isalnum())
+                    except Exception:
+                        continue
+                    if norm == key and isinstance(value, Mapping):
+                        maps.append(value)
+        elif isinstance(section, list):
+            maps.extend(item for item in section if isinstance(item, Mapping))
+        for mapping in maps:
+            for name, value in mapping.items():
+                try:
+                    plane = _plane_key(name)
+                except Exception:
+                    continue
+                if plane is not None:
+                    parsed[plane] = _normalize_state(value)
+        return parsed
+    except Exception:
+        return {}
 
 
 def _words(raw: str) -> list[str]:
@@ -262,11 +364,23 @@ def refresh(env: Any = None, health_reply: Any = None) -> dict[str, str]:
         parsed = _parse_stores(health_reply)
     except Exception:
         parsed = {}
+    try:
+        parsed_planes = _parse_planes(health_reply)
+    except Exception:
+        parsed_planes = {}
     with _lock:
         for fn in FUNCTIONS:
             state = parsed.get(fn, UNKNOWN)
             _states[fn] = state
             _fail_streak[fn] = {"up": 0, "degraded": 1, "down": 2}.get(state, 0)
+        if parsed_planes:
+            for plane in PLANES:
+                state = parsed_planes.get(plane, UNKNOWN)
+                _plane_states[plane] = state
+                _plane_fail_streak[plane] = {"up": 0, "degraded": 1, "down": 2}.get(state, 0)
+            # Plane facts outrank the reply's aggregate embeddings
+            # state: the reach reporting per-plane states knows more.
+            _fold_planes_locked()
         return dict(_states)
 
 
@@ -334,9 +448,73 @@ def unavailable() -> dict[str, str]:
 
 
 def reset() -> dict[str, str]:
-    """Restore every function to ``unknown`` (plan start, tests)."""
+    """Restore every function (and plane) to ``unknown`` (plan start, tests)."""
     with _lock:
         for fn in FUNCTIONS:
             _states[fn] = UNKNOWN
             _fail_streak[fn] = 0
+        for plane in PLANES:
+            _plane_states[plane] = UNKNOWN
+            _plane_fail_streak[plane] = 0
         return dict(_states)
+
+
+# ---- SW-7: per-plane API ------------------------------------------------
+
+
+def report_plane_outcome(plane: Any, ok: Any, kind: Any = "") -> str:
+    """Fold one reach call outcome into a plane's state; return the state.
+
+    Mirrors :func:`report_outcome`'s ladder for the named plane, then
+    re-derives the ``embeddings`` function state from the planes.
+    Unknown plane names return ``unknown`` and change nothing;
+    ``"off"`` / ``"busy"`` kinds carry no plane signal. Never raises.
+    """
+    target = _plane_key(plane)
+    if target is None:
+        return UNKNOWN
+    try:
+        norm_kind = str(kind).strip().lower() if kind else ""
+    except Exception:
+        norm_kind = ""
+    try:
+        with _lock:
+            if ok or norm_kind == "ok":
+                _plane_states[target] = UP
+                _plane_fail_streak[target] = 0
+            elif norm_kind in _NO_SIGNAL:
+                pass
+            else:
+                _plane_fail_streak[target] = _plane_fail_streak.get(target, 0) + 1
+                _plane_states[target] = DOWN if _plane_fail_streak[target] >= 2 else DEGRADED
+            _fold_planes_locked()
+            return _plane_states[target]
+    except Exception:
+        return UNKNOWN
+
+
+def plane_states() -> dict[str, str]:
+    """A copy of the plane -> state map for the F2 embedding planes."""
+    with _lock:
+        return dict(_plane_states)
+
+
+def plane_get(plane: Any) -> str:
+    """Current state of one plane; ``unknown`` for anything else."""
+    target = _plane_key(plane)
+    if target is None:
+        return UNKNOWN
+    with _lock:
+        return _plane_states.get(target, UNKNOWN)
+
+
+def plane_labels() -> dict[str, str]:
+    """One ``"embeddings/<plane>: <state>"`` label per plane for status lines."""
+    with _lock:
+        return {plane: "embeddings/%s: %s" % (plane, _plane_states[plane]) for plane in PLANES}
+
+
+def planes_unavailable() -> dict[str, str]:
+    """Planes currently ``degraded`` or ``down`` (empty when none)."""
+    with _lock:
+        return {plane: state for plane, state in _plane_states.items() if state in (DEGRADED, DOWN)}
