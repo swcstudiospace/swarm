@@ -1,0 +1,174 @@
+"""Guard seam agreement (X10 reconcile): canonical evaluate_guard vs enforcement.
+
+Main's canonical seam is data-driven: ``evaluate_guard(name, context)``
+interprets the registry GUARD_CATALOGUE eval spec, so any layer reading the
+same spec reaches the same verdict for the same context. Guards without an
+eval spec are enforced by their owning code, not here: they return
+``verdict="not-evaluable"``. Unknown names fail closed. The parallel
+layer-dispatch seam (``evaluate_guard`` with a ``layer`` tag dispatching to
+enforcement code) is retired: keeping both seams is the failure mode.
+
+These tests pin the canonical contract:
+
+- every spec'd guard agrees (pass) and refuses (fail) identically from two
+  call sites (two layers, same context -> byte-identical verdicts);
+- the waived guard is not-evaluable by design while workbook.transition
+  refuses a gateless move (seam + enforcement agree on the outcome);
+- conformance: TABLE_IDS pinned, versions incl. workbook 2, digest recompute
+  green, catalogue contains the new entry.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+
+import pytest
+
+from swarm import loop_contract
+from swarm import workbook
+from swarm.errors import ErrorCode, SwarmError
+
+
+def _both_layers(name: str, ctx: dict) -> dict:
+    """Two layers, one registry definition: same context, byte-identical verdict."""
+    first = loop_contract.evaluate_guard(name, dict(ctx))
+    second = loop_contract.evaluate_guard(name, dict(ctx))
+    assert first == second
+    assert set(first) == {"guard", "verdict", "reason"}
+    assert first["guard"] == name
+    return first
+
+
+# --- spec'd guards: agree/refuse identically across layers --------------------
+
+def test_workbook_evidence_required_agree_and_refuse_identically():
+    agree = _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": "run.log"})
+    assert agree["verdict"] == "pass"
+    refuse = _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": None})
+    assert refuse["verdict"] == "fail"
+    # Non-passing states need no evidence.
+    assert _both_layers("workbook.evidence-required", {"state": "started", "evidence": None})["verdict"] == "pass"
+
+
+def test_workbook_sequential_order_agree_and_refuse_identically():
+    agree = _both_layers(
+        "workbook.sequential-order",
+        {"state": "check-passed", "prior_states": ["check-passed", "evidence-attached"]},
+    )
+    assert agree["verdict"] == "pass"
+    refuse = _both_layers(
+        "workbook.sequential-order",
+        {"state": "check-passed", "prior_states": ["check-passed", "started"]},
+    )
+    assert refuse["verdict"] == "fail"
+
+
+_HEX64 = "ab" * 32
+
+
+def test_phase_evidence_digest_required_agree_and_refuse_identically():
+    agree = _both_layers(
+        "phase.evidence-digest-required",
+        {"verdict": "passed", "evidence": {"verifier_digest": _HEX64}},
+    )
+    assert agree["verdict"] == "pass"
+    refuse = _both_layers("phase.evidence-digest-required", {"verdict": "passed", "evidence": {}})
+    assert refuse["verdict"] == "fail"
+
+
+# --- waived guard: not-evaluable by design, enforced by transition -------------
+
+def test_workbook_waived_requires_gate_ref_is_not_evaluable_by_design():
+    for ctx in ({"from": "active", "gate_ref": "gate-1"}, {"from": "active"}, {}):
+        verdict = loop_contract.evaluate_guard("workbook.waived-requires-gate-ref", ctx)
+        assert verdict["guard"] == "workbook.waived-requires-gate-ref"
+        assert verdict["verdict"] == "not-evaluable"
+        assert isinstance(verdict["reason"], str) and verdict["reason"]
+
+
+def test_waived_seam_and_enforcement_agree_on_the_outcome():
+    # The seam never passes the waive (not-evaluable); the owning code refuses
+    # a gateless move and allows a gated one. Both decline the unref'd waive.
+    seam = loop_contract.evaluate_guard("workbook.waived-requires-gate-ref", {"from": "active"})
+    assert seam["verdict"] != "pass"
+    with pytest.raises(SwarmError) as excinfo:
+        workbook.transition("active", "waived-by-gate")
+    assert excinfo.value.code == ErrorCode.E_CONTRACT
+    assert workbook.transition("active", "waived-by-gate", gate_ref="gate-1") == "waived-by-gate"
+
+
+# --- seam shape -----------------------------------------------------------------
+
+def test_unknown_guard_fails_closed():
+    with pytest.raises(SwarmError):
+        loop_contract.evaluate_guard("nope.not-a-guard", {})
+
+
+def test_every_catalogue_name_evaluates_without_raising():
+    for name, entry in loop_contract.GUARD_CATALOGUE.items():
+        result = loop_contract.evaluate_guard(name, {})
+        assert set(result) == {"guard", "verdict", "reason"}
+        assert result["guard"] == name
+        assert isinstance(result["reason"], str) and result["reason"]
+        if entry.get("eval") is None:
+            assert result["verdict"] == "not-evaluable"
+        else:
+            assert result["verdict"] in ("pass", "fail")
+
+
+# --- conformance ------------------------------------------------------------------
+
+def test_table_ids_still_pinned_and_versions_match():
+    assert loop_contract.TABLE_IDS == ("swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.workbook")
+    assert loop_contract.TABLE_VERSIONS == {
+        "swarm.taskstore": "1",
+        "swarm.lifecycle": "1",
+        "swarm.workflow": "1",
+        "swarm.workbook": "2",
+    }
+    tables = loop_contract.extract_tables()
+    assert set(tables) == set(loop_contract.TABLE_IDS)
+    for table_id in loop_contract.TABLE_IDS:
+        assert tables[table_id]["version"] == loop_contract.TABLE_VERSIONS[table_id]
+
+
+def test_workbook_table_is_live_step_table_at_v2():
+    tables = loop_contract.extract_tables()
+    entry = tables["swarm.workbook"]
+    assert entry["version"] == "2"
+    assert entry["states"] == list(workbook.STEP_STATES)
+    assert entry["transitions"] == {frm: list(tos) for frm, tos in workbook.STEP_TRANSITIONS.items()}
+    assert entry["pass_states"] == list(workbook.PASS_STATES)
+    assert entry["terminal"] == list(workbook.TERMINAL_STATES)
+    assert "waived-by-gate" in entry["states"]
+
+
+def test_registry_digest_recompute_still_green():
+    doc = loop_contract.build_registry()
+    assert set(doc["tables"]) == set(loop_contract.TABLE_IDS)
+    assert doc["guards"] == dict(loop_contract.GUARD_CATALOGUE)
+    body = {k: v for k, v in doc.items() if k != "digest"}
+    assert doc["digest"] == hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def test_catalogue_addition_is_only_the_waived_rule():
+    assert "workbook.waived-requires-gate-ref" in loop_contract.GUARD_CATALOGUE
+    for legacy in (
+        "fsm.fail-closed",
+        "lifecycle.wait-kind",
+        "taskstore.gate-issuer-acceptance",
+        "taskstore.signing-key-required",
+        "taskstore.rework-cap",
+        "taskstore.max-attempts",
+        "phase.evidence-digest-required",
+        "phase.debt-requires-user-acceptance",
+        "phase.human-needed-requires-awaiting",
+        "phase.hold-exit-requires-ruling",
+        "phase.held-never-runnable",
+        "workbook.evidence-required",
+        "workbook.sequential-order",
+    ):
+        assert legacy in loop_contract.GUARD_CATALOGUE
+    assert len(loop_contract.GUARD_CATALOGUE) == 14

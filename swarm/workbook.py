@@ -46,8 +46,50 @@ class Workbook:
     steps: tuple[WorkbookStep, ...] = field(default_factory=tuple)
 
 
-STEP_STATES = ("started", "check-passed", "check-failed", "evidence-attached")
+STEP_STATES = ("pending", "active", "started", "check-passed", "check-failed",
+               "evidence-attached", "waived-by-gate")
+# ``started`` is the W2-legacy alias of ``active``: it is kept (not renamed) so
+# existing callers, stored notes and tests keep working, and it behaves exactly
+# like ``active`` in every transition below.
 PASS_STATES = ("check-passed", "evidence-attached")
+# Legal step transitions. ``waived-by-gate`` is reachable from any other state
+# only with a gate ref recorded (see ``transition``); the terminal states have
+# no other outgoing transition.
+STEP_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "pending": ("active", "started", "waived-by-gate"),
+    "active": ("check-passed", "check-failed", "evidence-attached", "waived-by-gate"),
+    "started": ("check-passed", "check-failed", "evidence-attached", "waived-by-gate"),
+    "check-failed": ("active", "started", "waived-by-gate"),
+    "check-passed": ("waived-by-gate",),
+    "evidence-attached": ("waived-by-gate",),
+    "waived-by-gate": (),
+}
+TERMINAL_STATES = ("check-passed", "evidence-attached", "waived-by-gate")
+
+
+def transition(step_state_from: str, to: str, *, gate_ref: str | None = None) -> str:
+    """Enforce the STEP_TRANSITIONS table; returns ``to`` when legal.
+
+    ``started`` behaves exactly like ``active`` (W2-legacy alias). A move to
+    ``waived-by-gate`` is refused unless ``gate_ref`` names the waiving gate.
+    Refusals are typed: E-INPUT for an unknown state, E-CONTRACT for an illegal
+    pair or a missing gate ref. Pure: emits nothing, stores nothing.
+    """
+    if step_state_from not in STEP_STATES:
+        raise SwarmError(ErrorCode.E_INPUT, f"workbook step: unknown state {step_state_from!r}")
+    if to not in STEP_STATES:
+        raise SwarmError(ErrorCode.E_INPUT, f"workbook step: unknown state {to!r}")
+    if to == "waived-by-gate" and not (isinstance(gate_ref, str) and gate_ref.strip()):
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"workbook step {step_state_from} -> waived-by-gate requires a gate ref",
+        )
+    if to not in STEP_TRANSITIONS[step_state_from]:
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"workbook step {step_state_from} -> {to} is not a legal transition",
+        )
+    return to
 
 
 def parse_workbook_ref(value: Any) -> WorkbookRef:
