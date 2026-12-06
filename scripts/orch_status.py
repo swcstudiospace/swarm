@@ -274,6 +274,27 @@ def _status(ctx) -> dict:
             f"{'yes' if r['ready'] else '':<6}{gates}"
         )
     lines.append(f"\ncounts: {counts}   escalated: {escalated or 'none'}   complete: {done}")
+    try:  # X4 presence (advisory): per-graph lane liveness; never blocks dispatch, never fails status
+        import time as _presence_time
+        from swarm import presence as _presence
+        _presence_tasks = [
+            {"task_id": t["task_id"], "agent_id": t.get("agent_id"), "notes_json": t.get("notes_json") or {}}
+            for t in tasks
+        ]
+        _presence_events = read_events(correlation_id=corr, root=ctx.root)
+        presence = _presence.presence_block(_presence_tasks, _presence_events, _presence_time.time())
+        event_count = len(_presence_events)
+    except Exception as exc:  # noqa: BLE001 - fail-open: status answers without presence
+        presence = {"status": "unavailable", "reason": f"{type(exc).__name__}", "summary": "presence unavailable"}
+        event_count = 0
+    lines.append(f"presence: {presence.get('summary', 'unavailable')}")
+    for _cand in presence.get("waiting_on_lane") or []:
+        _detail = _cand.get("detail") if isinstance(_cand, dict) else None
+        if isinstance(_detail, dict):
+            lines.append(
+                f"  waiting-on-lane: {_detail.get('lane')} (graph {_detail.get('graph')}, "
+                f"last seen {_detail.get('last_seen_age_s')}s ago)"
+            )
     return {
         "status": "ok",
         "correlation_id": corr,
@@ -281,8 +302,9 @@ def _status(ctx) -> dict:
         "counts": counts,
         "escalated": escalated,
         "complete": done,
-        "events": len(read_events(correlation_id=corr, root=ctx.root)),
+        "events": event_count,
         "capabilities": _capability_state(),
+        "presence": presence,
         **where,
         "summary": "\n".join(lines),
     }
