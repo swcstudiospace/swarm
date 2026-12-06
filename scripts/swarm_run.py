@@ -1952,6 +1952,99 @@ def select_batch(
     return _fabric_order_batch(batch, store), waiting
 
 
+def _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch):
+    """Dispatch one task to a foreign executor (SW-5) and fold its result.
+
+    The task names its executor in notes["executor"]
+    (swarm-foreign-dispatch.v1). The dispatch is offered on the file
+    surface under the run's state dir; this polls the surface until
+    the foreign side completes, fails, reports blocked, or the wait
+    bound (the lease TTL by default) expires — a wait is a BLOCKED
+    result with the waiting-on-foreign record persisted to the
+    task's notes, never a lost node. Returns (text, meta) in the
+    session shape so the caller's validation and gate flow proceed
+    unchanged.
+    """
+    from datetime import datetime, timezone
+
+    from swarm import foreign_dispatch
+
+    tid = task["task_id"]
+    executor = task["notes_json"].get("executor") or {}
+    outbox = Path(getattr(args, "foreign_outbox", None) or (Path(sdir) / "foreign"))
+    surface = foreign_dispatch.OutboxSurface(outbox)
+    acceptance = task.get("acceptance")
+    if isinstance(acceptance, str):
+        acceptance = [acceptance]
+    ttl = executor.get("ttl_s")
+    if not isinstance(ttl, int) or isinstance(ttl, bool):
+        ttl = foreign_dispatch.DEFAULT_TTL_S
+    try:
+        envelope = foreign_dispatch.build_dispatch(
+            correlation_id=str(task.get("correlation_id") or getattr(ctx, "correlation_id", "")),
+            graph_id=None,
+            node_id=tid,
+            attempt=int(task.get("attempt") or 1),
+            executor=executor,
+            brief=prompt,
+            acceptance=acceptance or [],
+            now=datetime.now(timezone.utc),
+            ttl_s=ttl,
+        )
+    except SwarmError as exc:
+        return "", {"returncode": 1, "foreign_error": str(exc)}
+    surface.offer(envelope)
+    dispatch_id = envelope["dispatch_id"]
+    ctx.emit("foreign.dispatched", {"task_id": tid, "dispatch_id": dispatch_id, "executor": envelope["executor"]})
+    poll_s = float(getattr(args, "foreign_poll_s", 2.0) or 2.0)
+    wait_s = float(getattr(args, "foreign_wait_s", 0) or envelope["lease"]["ttl_s"])
+    deadline = time.monotonic() + wait_s
+    result = None
+    while True:
+        watch.check("", {})
+        result = surface.result_of(dispatch_id)
+        if result is not None or time.monotonic() >= deadline:
+            break
+        time.sleep(min(poll_s, max(0.05, deadline - time.monotonic())))
+
+    def _text(payload: dict) -> str:
+        return "foreign dispatch " + dispatch_id + "\n```json\n" + json.dumps(payload) + "\n```"
+
+    if result is not None and result.get("state") == "completed":
+        ctx.emit("foreign.completed", {"task_id": tid, "dispatch_id": dispatch_id,
+                                       "artifacts": result.get("artifacts") or []})
+        outputs = [{"kind": "foreign-artifact", "uri": a} for a in result.get("artifacts") or []]
+        return _text({"task_id": tid, "state": "IN_REVIEW",
+                      "summary_md": result.get("summary_md") or "foreign executor completed",
+                      "outputs": outputs}), {"returncode": 0, "foreign_dispatch": dispatch_id}
+    if result is not None and result.get("state") == "failed":
+        return _text({"task_id": tid, "state": "FAILED",
+                      "summary_md": result.get("summary_md") or "foreign executor failed",
+                      "error": {"code": "E-CONTRACT",
+                                "message": (result.get("summary_md") or "foreign executor failed")[:500]}}), \
+            {"returncode": 0, "foreign_dispatch": dispatch_id}
+    # Blocked (foreign-reported) or still waiting at the bound: the node
+    # is explained by the taxonomy record, persisted on the task.
+    now = datetime.now(timezone.utc)
+    wait = surface.foreign_wait(dispatch_id, now=now)
+    if wait is None:  # a foreign-reported block is terminal: build the record from the surface reads
+        claim = surface.claim_of(dispatch_id) or {}
+        wait = {"state": "waiting-on-foreign", "dispatch_id": dispatch_id, "node_id": tid,
+                "executor": envelope["executor"], "foreign_state": (result or {}).get("state", "blocked"),
+                "offered_at": envelope["offered_at"], "claimed_by": claim.get("claimed_by"),
+                "lease_expires_at": claim.get("expires_at"),
+                "observed_at": now.isoformat().replace("+00:00", "Z")}
+    blockers = (result or {}).get("blockers") or [
+        f"waiting-on-foreign: {envelope['executor'].get('kind')}/{envelope['executor'].get('target')} state={wait['foreign_state']}"]
+    wait["blockers"] = blockers
+    store.set_notes(tid, foreign_wait=wait)
+    ctx.emit("foreign.waiting", {"task_id": tid, "dispatch_id": dispatch_id,
+                                 "foreign_state": wait["foreign_state"], "executor": envelope["executor"]})
+    return _text({"task_id": tid, "state": "BLOCKED",
+                  "summary_md": f"waiting on foreign executor ({envelope['executor'].get('kind')}) — state {wait['foreign_state']}",
+                  "needs": blockers}), {"returncode": 0, "foreign_dispatch": dispatch_id}
+
+
 def execute_one(store_path, task, agent, args, ctx, repo, leases=None, handoffs=None):
     """Dispatch one task to its agent and apply the result. With leases on, the dispatch is watched by the lease keeper
     and the task's lease is settled from its final state, whatever happened on the way (LEASE-07): only after the
@@ -2093,6 +2186,12 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             text, meta = join_result_text(repo, task), {"returncode": 0, "joined": True}
             if handle is not None:
                 handle.started("join")
+        elif isinstance(task["notes_json"].get("executor"), dict):
+            # SW-5: the task names a foreign executor; dispatch across the
+            # boundary and fold the foreign result into the normal flow.
+            if handle is not None:
+                handle.started("foreign")
+            text, meta = _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch)
         else:
             watch.check(text, meta)  # lost before the session spawned: it never starts
             text, meta = run_agent_headless(agent, prompt, workspace, args, on_session=watch.attach)
