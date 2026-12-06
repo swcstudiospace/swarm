@@ -162,16 +162,26 @@ def _capability_state() -> dict:
     """Store capability map state for the status payload (X1, read-only).
 
     Never refreshes the map here (PLAN: refresh at plan time + on outcomes
-    only - a status read must not hot-poll). Unknown when the sibling
-    ``swarm/store_capabilities.py`` is absent. Never raises.
+    only - a status read must not hot-poll). All seven functions are always
+    present, defaulting to unknown when the sibling
+    ``swarm/store_capabilities.py`` is absent or a state is unreadable, so
+    the shape is env-independent. Status is ok iff at least one function
+    state is known (non-unknown), else unknown. Never raises.
     """
     try:
         try:
             from swarm import store_capabilities as caps
         except Exception:  # noqa: BLE001 - sibling unit not landed yet
             caps = None
-        functions: dict[str, str] = {}
-        status = "unknown"
+        functions: dict[str, str] = {
+            "index": "unknown",
+            "ledger": "unknown",
+            "cache": "unknown",
+            "memory": "unknown",
+            "docs": "unknown",
+            "embeddings": "unknown",
+            "anchor": "unknown",
+        }
         if caps is not None:
             for attr in ("for_planning", "labels"):
                 fn = getattr(caps, attr, None)
@@ -184,12 +194,12 @@ def _capability_state() -> dict:
                 if isinstance(got, dict):
                     nested = got.get("functions")
                     states = nested if isinstance(nested, dict) else got
-                    for func in ("index", "ledger", "cache", "memory", "docs", "embeddings", "anchor"):
+                    for func in functions:
                         raw = states.get(func)
                         if isinstance(raw, str) and raw:
                             functions[func] = raw.rpartition(": ")[2].strip() if ": " in raw else raw
-                    status = "ok"
                     break
+        status = "ok" if any(state != "unknown" for state in functions.values()) else "unknown"
         payload: dict[str, Any] = {"status": status, "functions": functions}
         try:
             from swarm import recall as swarm_recall
@@ -203,7 +213,19 @@ def _capability_state() -> dict:
             payload["recall_planning"] = {"proceed": True, "reason": None}
         return payload
     except Exception:  # noqa: BLE001 - capabilities never break the status route
-        return {"status": "unknown", "functions": {}, "recall_planning": {"proceed": True, "reason": None}}
+        return {
+            "status": "unknown",
+            "functions": {
+                "index": "unknown",
+                "ledger": "unknown",
+                "cache": "unknown",
+                "memory": "unknown",
+                "docs": "unknown",
+                "embeddings": "unknown",
+                "anchor": "unknown",
+            },
+            "recall_planning": {"proceed": True, "reason": None},
+        }
 
 
 def _status(ctx) -> dict:

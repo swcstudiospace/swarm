@@ -1156,6 +1156,34 @@ fn correlation_json(correlation: Option<&str>) -> Json {
         None => Json::Null,
     }
 }
+/// The `capabilities` object of the `orch_status` answer, byte-identical to
+/// `orch_status._capability_state()` on a fresh map: `status` unknown, all seven
+/// functions unknown in plan order, `recall_planning` proceed with no reason.
+fn capability_state() -> Json {
+    Json::Obj(vec![
+        ("status".to_string(), jstr("unknown")),
+        (
+            "functions".to_string(),
+            Json::Obj(vec![
+                ("index".to_string(), jstr("unknown")),
+                ("ledger".to_string(), jstr("unknown")),
+                ("cache".to_string(), jstr("unknown")),
+                ("memory".to_string(), jstr("unknown")),
+                ("docs".to_string(), jstr("unknown")),
+                ("embeddings".to_string(), jstr("unknown")),
+                ("anchor".to_string(), jstr("unknown")),
+            ]),
+        ),
+        (
+            "recall_planning".to_string(),
+            Json::Obj(vec![
+                ("proceed".to_string(), Json::Bool(true)),
+                ("reason".to_string(), Json::Null),
+            ]),
+        ),
+    ])
+}
+
 
 /// The `orch_status` answer when the store holds no task for the correlation.
 pub fn empty_status(correlation: Option<&str>, db_path: &str, swarm_dir: &str) -> Fields {
@@ -1163,6 +1191,7 @@ pub fn empty_status(correlation: Option<&str>, db_path: &str, swarm_dir: &str) -
         ("status".to_string(), jstr("ok")),
         ("correlation_id".to_string(), correlation_json(correlation)),
         ("tasks".to_string(), Json::Arr(Vec::new())),
+        ("capabilities".to_string(), capability_state()),
         ("db".to_string(), jstr(db_path)),
         ("swarm_dir".to_string(), jstr(swarm_dir)),
         (
@@ -1213,6 +1242,7 @@ pub fn status_list(
         ),
         ("complete".to_string(), Json::Bool(complete)),
         ("events".to_string(), Json::Int(events)),
+        ("capabilities".to_string(), capability_state()),
         ("db".to_string(), jstr(db_path)),
         ("swarm_dir".to_string(), jstr(swarm_dir)),
         ("summary".to_string(), jstr(&summary)),
@@ -1547,7 +1577,7 @@ mod tests {
             "{\n  \"status\": \"ok\",\n  \"correlation_id\": \"C1\",\n  \"tasks\": [\n    {\n      \"task_id\": \"T-B\",\n"
         ));
         assert!(text.contains(
-            "  \"counts\": {\n    \"PLANNED\": 1\n  },\n  \"escalated\": [],\n  \"complete\": false,\n  \"events\": 2,\n  \"db\": \"db\",\n  \"swarm_dir\": \"swarm\",\n  \"summary\": \""
+            "  \"counts\": {\n    \"PLANNED\": 1\n  },\n  \"escalated\": [],\n  \"complete\": false,\n  \"events\": 2,\n  \"capabilities\": {\n    \"status\": \"unknown\",\n    \"functions\": {\n      \"index\": \"unknown\",\n      \"ledger\": \"unknown\",\n      \"cache\": \"unknown\",\n      \"memory\": \"unknown\",\n      \"docs\": \"unknown\",\n      \"embeddings\": \"unknown\",\n      \"anchor\": \"unknown\"\n    },\n    \"recall_planning\": {\n      \"proceed\": true,\n      \"reason\": null\n    }\n  },\n  \"db\": \"db\",\n  \"swarm_dir\": \"swarm\",\n  \"summary\": \""
         ));
         assert!(text.contains("escalated: none   complete: False"));
         Ok(())
@@ -1560,7 +1590,7 @@ mod tests {
             "A01",
             "orch_status",
         );
-        let expected = "{\n  \"status\": \"ok\",\n  \"correlation_id\": \"C9\",\n  \"tasks\": [],\n  \"db\": \"/x/tasks.db\",\n  \"swarm_dir\": \"/x\",\n  \"summary\": \"no tasks (run orch_plan.py first)\",\n  \"agent\": \"A01\",\n  \"script\": \"orch_status\"\n}\n";
+        let expected = "{\n  \"status\": \"ok\",\n  \"correlation_id\": \"C9\",\n  \"tasks\": [],\n  \"capabilities\": {\n    \"status\": \"unknown\",\n    \"functions\": {\n      \"index\": \"unknown\",\n      \"ledger\": \"unknown\",\n      \"cache\": \"unknown\",\n      \"memory\": \"unknown\",\n      \"docs\": \"unknown\",\n      \"embeddings\": \"unknown\",\n      \"anchor\": \"unknown\"\n    },\n    \"recall_planning\": {\n      \"proceed\": true,\n      \"reason\": null\n    }\n  },\n  \"db\": \"/x/tasks.db\",\n  \"swarm_dir\": \"/x\",\n  \"summary\": \"no tasks (run orch_plan.py first)\",\n  \"agent\": \"A01\",\n  \"script\": \"orch_status\"\n}\n";
         assert_eq!(reply.stdout, expected);
         Ok(())
     }

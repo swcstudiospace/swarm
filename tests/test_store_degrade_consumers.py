@@ -172,10 +172,15 @@ def test_frontier_generic_absent_without_evidence(monkeypatch):
 def test_frontier_map_evidence_names_function_and_reports_outcome(monkeypatch, capmap):
     capmap.kill("index")
     _Rig(monkeypatch, replies={"graph_frontier": None, "graph_health": {"ok": True}})
+    monkeypatch.delenv("SUBSTRATE_URL", raising=False)
+    monkeypatch.delenv("SUBSTRATE_DISABLED", raising=False)
     got = fabric.check_frontier(GRAPH, ["a"])
     assert got["functions"] == ["index"]
     assert "index" in fabric.frontier_check_line(GRAPH, ["a"])
-    assert ("index", False, "unreachable") in capmap.reports
+    assert ("index", False, "off") in capmap.reports  # fabric off: no signal
+    monkeypatch.setenv("SUBSTRATE_URL", "http://substrate.test:8787/")
+    fabric.check_frontier(GRAPH, ["a"])
+    assert ("index", False, "unreachable") in capmap.reports  # fabric on but silent: names the miss
 
 
 @pytest.mark.parametrize(
@@ -271,7 +276,19 @@ def test_stale_pack_never_renders_as_fresh():
 def test_capability_state_unknown_without_sibling():
     _no_sibling()
     orch_status = _load_orch_status()
-    assert orch_status._capability_state() == {"status": "unknown", "functions": {}, "recall_planning": {"proceed": True, "reason": None}}
+    assert orch_status._capability_state() == {
+        "status": "unknown",
+        "functions": {
+            "index": "unknown",
+            "ledger": "unknown",
+            "cache": "unknown",
+            "memory": "unknown",
+            "docs": "unknown",
+            "embeddings": "unknown",
+            "anchor": "unknown",
+        },
+        "recall_planning": {"proceed": True, "reason": None},
+    }
 
 
 def test_status_payload_carries_capability_map(tmp_path, capmap):
