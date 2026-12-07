@@ -532,12 +532,21 @@ class TaskStore:
         """Drive one pool FSM transition: legality from swarm.workpool's table,
         the write conditional on the current state, an audit row, and the F1
         envelope event — all inside one transaction (the _apply pattern)."""
-        event = PoolEvent(event)
+        try:
+            event = PoolEvent(event)
+        except ValueError:
+            raise SwarmError(ErrorCode.E_INPUT, f"unknown workpool event {event!r}", task_id=pool_id) from None
         with self.transaction():
             row = self.conn.execute("SELECT * FROM workpools WHERE pool_id=?", (pool_id,)).fetchone()
             if row is None:
                 raise SwarmError(ErrorCode.E_INPUT, f"unknown workpool {pool_id}", task_id=pool_id)
-            from_state = PoolState(row["state"])
+            try:
+                from_state = PoolState(row["state"])
+            except ValueError:
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT, f"corrupt workpool state {row['state']!r} on pool {pool_id}",
+                    task_id=pool_id,
+                ) from None
             to_state = _pool_next_state(from_state, event)
             cur = self.conn.execute(
                 "UPDATE workpools SET state=?, updated_at=? WHERE pool_id=? AND state=?",

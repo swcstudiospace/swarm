@@ -70,6 +70,13 @@ def test_lifecycle_walk_and_loop_back():
     assert state is PoolState.COMPLETED
 
 
+def test_unknown_state_or_event_strings_raise_typed():
+    for state, event in [("bogus", "hold"), ("formed", "bogus"), ("bogus", "bogus")]:
+        with pytest.raises(SwarmError) as exc:
+            next_state(state, event)
+        assert exc.value.code is ErrorCode.E_CONTRACT
+
+
 def test_hold_and_resume():
     state = next_state(PoolState.RUNNING, PoolEvent.HOLD)
     assert state is PoolState.HELD
@@ -132,6 +139,15 @@ def test_illegal_transition_leaves_state_unchanged(tmp_path):
     with pytest.raises(SwarmError) as exc:
         store.transition_workpool("pool-1", PoolEvent.JOIN_COMPLETE)
     assert exc.value.code is ErrorCode.E_CONTRACT
+    assert store.get_workpool("pool-1").state is PoolState.FORMED
+
+
+def test_transition_unknown_event_string_raises_typed(tmp_path):
+    store = _store(tmp_path)
+    store.create_workpool("pool-1", "corr-1")
+    with pytest.raises(SwarmError) as exc:
+        store.transition_workpool("pool-1", "bogus-event")
+    assert exc.value.code is ErrorCode.E_INPUT
     assert store.get_workpool("pool-1").state is PoolState.FORMED
 
 

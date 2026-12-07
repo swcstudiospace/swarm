@@ -109,9 +109,18 @@ TRANSITIONS: dict[tuple[PoolState, PoolEvent], PoolState] = {
 
 
 def next_state(state: PoolState | str, event: PoolEvent | str) -> PoolState:
-    """The state ``event`` takes ``state`` to, or a typed E-CONTRACT refusal."""
-    state = PoolState(state)
-    event = PoolEvent(event)
+    """The state ``event`` takes ``state`` to, or a typed E-CONTRACT refusal.
+
+    Unknown state/event strings refuse with the same typed error — a raw
+    ValueError from the enum coercion must never escape this function."""
+    try:
+        state = PoolState(state)
+        event = PoolEvent(event)
+    except ValueError:
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"unknown workpool state/event: {state!r} / {event!r}",
+        ) from None
     try:
         return TRANSITIONS[(state, event)]
     except KeyError:
@@ -159,12 +168,19 @@ class Workpool:
     @classmethod
     def from_row(cls, row: Any, waves: Any) -> "Workpool":
         """Build from a taskstore row mapping plus its decoded waves value."""
+        try:
+            state = PoolState(str(row["state"]))
+        except ValueError:
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"corrupt workpool state {row['state']!r} on pool {row['pool_id']}",
+            ) from None
         return cls(
             pool_id=str(row["pool_id"]),
             correlation_id=str(row["correlation_id"]),
             graph_id=row["graph_id"],
             capacity=int(row["capacity"]),
-            state=PoolState(str(row["state"])),
+            state=state,
             waves=tuple(tuple(str(t) for t in wave) for wave in (waves or ())),
             created_at=float(row["created_at"] or 0.0),
             updated_at=float(row["updated_at"] or 0.0),
