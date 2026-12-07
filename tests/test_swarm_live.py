@@ -39,6 +39,7 @@ def test_dry_run_json_exits_zero_with_a_valid_canned_document(tmp_path):
 def test_json_reports_runs_derived_from_the_task_store(tmp_path, monkeypatch):
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
     _seed(tmp_path)
+    assert (tmp_path / ".swarm" / "live.json").exists()  # the transition refresh wrote it
     (tmp_path / ".swarm" / "live.json").unlink()  # force the derive path
     r = _run(tmp_path, "--json")
     assert r.returncode == 0, r.stderr
@@ -58,6 +59,7 @@ def test_text_mode_prints_a_compact_table(tmp_path, monkeypatch):
 def test_fresh_live_json_is_preferred_and_a_stale_one_is_not(tmp_path, monkeypatch):
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
     _seed(tmp_path)  # the observer wrote live.json just now
+    assert (tmp_path / ".swarm" / "live.json").exists()  # the transition refresh wrote it
     assert json.loads(_run(tmp_path, "--json").stdout)["source"] == "live.json"
     live = tmp_path / ".swarm" / "live.json"
     doc = json.loads(live.read_text())

@@ -108,6 +108,8 @@ def run(args, ctx) -> dict:
         return _verify(args.verify or None, ctx)
     if getattr(args, "waiting", False):
         return _waiting(ctx)
+    if getattr(args, "cross_project", False):
+        return _cross_project(ctx)
     if args.transition or args.ingest:
         return _write(args, ctx)
     return _status(ctx)
@@ -141,6 +143,20 @@ def _waiting(ctx) -> dict:
         "waiting": rows,
         "summary": "\n".join(lines) if lines else "no waiting nodes",
     }
+
+def _cross_project(ctx) -> dict:
+    """SP-8: one answer across active graphs (running, waiting with SW-9 reasons + foreign attribution, blocked).
+
+    A Python-only mode by design, like `--waiting`: the default read
+    route's bytes are frozen against the Rust engine, whose read grammar
+    does not know `--cross-project` (an unknown flag routes the call to
+    Python). Assembled from the Task Store by `live_truth.cross_project_view`;
+    never reads `live.json` files and never raises (a missing store yields an
+    empty, stale-labelled answer).
+    """
+    from swarm import live_truth
+
+    return live_truth.cross_project_view(ctx.root)
 
 
 def _open_read_store(root: str | Path | None) -> TaskStore | None:
@@ -268,6 +284,9 @@ def _status(ctx) -> dict:
     store = _open_read_store(ctx.root)
     tasks = store.list(correlation_id=corr) if store is not None else []
     where = {"db": str(db), "swarm_dir": str(db.parent)}  # D-04: absolute, cwd-independent
+    # Parity law (SW-1): the default _status wire is frozen against the Rust
+    # engine and byte-identical to origin/main — the derived live view lives
+    # only in the Python-only --cross-project surface (and swarm_live).
     if not tasks or store is None:  # no Task Store file yet (none is created), or no task for this correlation
         try:  # X4 presence (advisory): no lanes, so the block is static; never fails status
             import time as _presence_time
@@ -527,6 +546,7 @@ def add_args(p):
                    help="verify mode only: print the X6 proof verdict for CORR (else the current correlation); read-only")
     p.add_argument("--history", metavar="TASK_ID")
     p.add_argument("--waiting", action="store_true", help="SW-9: explain every waiting node by project + state (Python-only mode)")
+    p.add_argument("--cross-project", action="store_true", help="SP-8: one answer across active graphs (running, waiting, blocked) (Python-only mode)")
 
 
 # GSD_ENGINE selector (U12.6, OD-1; Phase 14.3 R5). The flow (resolution order, binary lookup, outer timeout, fallback policy, the

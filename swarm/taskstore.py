@@ -1254,7 +1254,15 @@ class TaskStore:
 
     def _notify_committed(self) -> None:
         """Post-commit observer: refresh `live.json` (best effort). Skipped inside an enclosing transaction() (not yet
-        committed) and never raises; it runs after the write lock is released."""
+        committed) and never raises; it runs after the write lock is released.
+
+        The transition write-effect (`telemetry.refresh_live` → `live.json`)
+        is part of the frozen parity manifest (SW-1) and is restored exactly
+        as on origin/main for that reason: the Rust leg declares the same
+        effect, so removing it diverges the harness by one entry. No
+        Python-only effect is added here. `live_truth` derives on read for
+        `--cross-project`/`swarm_live`, and `live_truth.regenerate` remains
+        the operator-triggered atomic write of the same document."""
         with self._tx_lock:
             if self._tx_depth:
                 self._live_dirty = True  # refreshed by the outermost transaction() once it has committed
