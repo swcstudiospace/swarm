@@ -23,6 +23,7 @@ from .envelope import insecure_dev_key, real_key_configured
 from .errors import SwarmError, ErrorCode
 from .paths import swarm_dir
 from .gates import validate_verdict
+from .workpool import PoolEvent, PoolState, Workpool, next_state as _pool_next_state
 
 
 class TaskState(str, Enum):
@@ -190,6 +191,15 @@ CREATE TABLE IF NOT EXISTS promotion_gates (
   refusal_records INTEGER DEFAULT 0, approval_records INTEGER DEFAULT 0,
   test_records INTEGER DEFAULT 0, credential_findings INTEGER DEFAULT 0,
   secret_findings INTEGER DEFAULT 0, ts REAL
+);
+CREATE TABLE IF NOT EXISTS workpools (
+  pool_id TEXT PRIMARY KEY, correlation_id TEXT NOT NULL, graph_id TEXT,
+  capacity INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL,
+  waves TEXT DEFAULT '[]', created_at REAL, updated_at REAL
+);
+CREATE TABLE IF NOT EXISTS workpool_transitions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, pool_id TEXT, from_state TEXT, to_state TEXT,
+  event TEXT, actor TEXT, reason TEXT, ts REAL
 );
 
 """
@@ -475,6 +485,96 @@ class TaskStore:
             q += " WHERE " + " AND ".join(conds)
         q += " ORDER BY dag_depth, created_at"
         return [self._row(r) for r in self.conn.execute(q, args)]
+
+    # ---- workpools (SWU-1) ------------------------------------------------
+    def create_workpool(self, pool_id: str, correlation_id: str, *, graph_id: str | None = None,
+                        capacity: int = 1, waves: Iterable[Iterable[str]] = (), actor: str = "A01") -> Workpool:
+        """Form a workpool over a correlation's subtask DAG. Idempotent: an
+        existing pool_id returns the existing record unchanged (re-planning a
+        correlation must never die on a uniqueness error — the orch_plan
+        IntegrityError lesson). The formation is an F1 entry event."""
+        if capacity < 1:
+            raise SwarmError(ErrorCode.E_INPUT, f"workpool capacity must be >= 1, got {capacity}", task_id=pool_id)
+        waves_json = json.dumps([list(wave) for wave in waves])
+        now = time.time()
+        with self.transaction():
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO workpools (pool_id, correlation_id, graph_id, capacity, state, waves,"
+                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (pool_id, correlation_id, graph_id, capacity, PoolState.FORMED.value, waves_json, now, now),
+            )
+            row = self.conn.execute("SELECT * FROM workpools WHERE pool_id=?", (pool_id,)).fetchone()
+            if cur.rowcount == 1:  # this call created it; a re-form keeps the original record + audit
+                self._log_workpool(pool_id, None, PoolState.FORMED, None, actor, "formed")
+                from . import loop_contract  # lazy, as in _apply
+                loop_contract.emit_transition(
+                    table="swarm.workpool", entity_kind="workpool", entity_id=pool_id,
+                    frm=None, to=PoolState.FORMED.value, graph_id=graph_id,
+                    correlation_id=correlation_id, state_dir=self.path.parent,
+                )
+        return self._workpool(row)
+
+    def get_workpool(self, pool_id: str) -> Workpool | None:
+        row = self.conn.execute("SELECT * FROM workpools WHERE pool_id=?", (pool_id,)).fetchone()
+        return self._workpool(row) if row is not None else None
+
+    def list_workpools(self, correlation_id: str | None = None) -> builtins.list[Workpool]:
+        if correlation_id:
+            rows = self.conn.execute(
+                "SELECT * FROM workpools WHERE correlation_id=? ORDER BY created_at", (correlation_id,)
+            ).fetchall()
+        else:
+            rows = self.conn.execute("SELECT * FROM workpools ORDER BY created_at").fetchall()
+        return [self._workpool(r) for r in rows]
+
+    def transition_workpool(self, pool_id: str, event: PoolEvent | str, *, actor: str = "A01",
+                            reason: str = "") -> Workpool:
+        """Drive one pool FSM transition: legality from swarm.workpool's table,
+        the write conditional on the current state, an audit row, and the F1
+        envelope event — all inside one transaction (the _apply pattern)."""
+        event = PoolEvent(event)
+        with self.transaction():
+            row = self.conn.execute("SELECT * FROM workpools WHERE pool_id=?", (pool_id,)).fetchone()
+            if row is None:
+                raise SwarmError(ErrorCode.E_INPUT, f"unknown workpool {pool_id}", task_id=pool_id)
+            from_state = PoolState(row["state"])
+            to_state = _pool_next_state(from_state, event)
+            cur = self.conn.execute(
+                "UPDATE workpools SET state=?, updated_at=? WHERE pool_id=? AND state=?",
+                (to_state.value, time.time(), pool_id, from_state.value),
+            )
+            if cur.rowcount != 1:
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT, f"concurrent workpool transition on {pool_id}: expected {from_state.value}",
+                    task_id=pool_id,
+                )
+            self._log_workpool(pool_id, from_state, to_state, event, actor, reason)
+            from . import loop_contract  # lazy, as in _apply
+            loop_contract.emit_transition(
+                table="swarm.workpool", entity_kind="workpool", entity_id=pool_id,
+                frm=from_state.value, to=to_state.value, event=event.value,
+                graph_id=row["graph_id"], correlation_id=row["correlation_id"],
+                state_dir=self.path.parent,
+            )
+            row = self.conn.execute("SELECT * FROM workpools WHERE pool_id=?", (pool_id,)).fetchone()
+        return self._workpool(row)
+
+    def _log_workpool(self, pool_id: str, from_state: PoolState | None, to_state: PoolState,
+                      event: PoolEvent | None, actor: str, reason: str) -> None:
+        self.conn.execute(
+            "INSERT INTO workpool_transitions (pool_id, from_state, to_state, event, actor, reason, ts)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (pool_id, from_state.value if from_state else None, to_state.value,
+             event.value if event else None, actor, reason, time.time()),
+        )
+
+    @staticmethod
+    def _workpool(row: Any) -> Workpool:
+        try:
+            waves = json.loads(row["waves"] or "[]")
+        except (TypeError, ValueError):
+            waves = []
+        return Workpool.from_row(row, waves)
 
     # ---- graph-engine facts (M-2026-002, SC-GraphEngine) ----------------
     def record_graph_edges(self, correlation_id: str, edges: Iterable[tuple[str, str, float]]) -> int:

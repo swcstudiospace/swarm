@@ -58,8 +58,8 @@ CONTRACT_VERSION = "1"
 
 REGISTRY_PATH = Path(__file__).with_name("loop_contract_registry.json")
 
-#: The four Swarm tables registered against the contract.
-TABLE_IDS = ("swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.workbook")
+#: The five Swarm tables registered against the contract.
+TABLE_IDS = ("swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.workbook", "swarm.workpool")
 
 #: Registry version of each table. Bump when a table's *semantics*
 #: change (a digest change alone is a content change, not a version).
@@ -71,6 +71,9 @@ TABLE_VERSIONS: dict[str, str] = {
     # and STEP_TRANSITIONS + workbook.transition (with the waived-by-gate
     # gate-ref rule) replaced the inline successor table.
     "swarm.workbook": "2",
+    # v1: the workpool lifecycle (SWU-1) — formed/dispatching/running/
+    # joining/held + terminal completed/failed/cancelled.
+    "swarm.workpool": "1",
 }
 
 #: The shared guard catalogue (F1): guards cited by name, with the code
@@ -182,7 +185,7 @@ def _val(x: Any) -> str:
 
 
 def extract_tables() -> dict[str, dict[str, Any]]:
-    """Normalise the four Swarm FSM tables into canonical registry form.
+    """Normalise the five Swarm FSM tables into canonical registry form.
 
     Lazy imports: the table modules must never import this module at
     module level (emission helpers are called from inside them).
@@ -191,6 +194,7 @@ def extract_tables() -> dict[str, dict[str, Any]]:
     from .lifecycle import TERMINAL_STATES, TRANSITIONS as LC_TRANSITIONS
     from .scheduler_ports import LEGAL_TRANSITIONS as WF_TRANSITIONS, WorkflowStage
     from .taskstore import LEGAL_TRANSITIONS as TS_TRANSITIONS
+    from .workpool import TERMINAL_STATES as WP_TERMINAL, TRANSITIONS as WP_TRANSITIONS
 
     ts_states = sorted(_val(s) for s in TS_TRANSITIONS)
     ts_transitions = {
@@ -210,6 +214,15 @@ def extract_tables() -> dict[str, dict[str, Any]]:
     wf_pairs = sorted((str(a), str(b)) for (a, b) in WF_TRANSITIONS)
     wf_states = sorted({s.value for s in WorkflowStage} | {p for pair in wf_pairs for p in pair})
     wf_transitions = [[a, b] for (a, b) in wf_pairs]
+
+    wp_states = sorted({s.value for (s, _e) in WP_TRANSITIONS} | {s.value for s in WP_TRANSITIONS.values()})
+    wp_events = sorted({e.value for (_, e) in WP_TRANSITIONS})
+    wp_transitions = sorted(
+        ({"from": frm.value, "event": ev.value, "to": to.value}
+         for (frm, ev), to in WP_TRANSITIONS.items()),
+        key=lambda r: (r["from"], r["event"], r["to"]),
+    )
+    wp_terminal = sorted(s.value for s in WP_TERMINAL)
 
     wb_states = list(workbook.STEP_STATES)
     # Step protocol, modelled from swarm.workbook: a step enters at
@@ -252,6 +265,14 @@ def extract_tables() -> dict[str, dict[str, Any]]:
             "pass_states": list(workbook.PASS_STATES),
             "transitions": wb_transitions,
             "terminal": wb_terminal,
+        },
+        "swarm.workpool": {
+            "version": TABLE_VERSIONS["swarm.workpool"],
+            "kind": "event-transitions",
+            "states": wp_states,
+            "events": wp_events,
+            "transitions": wp_transitions,
+            "terminal": wp_terminal,
         },
     }
     for entry in tables.values():
