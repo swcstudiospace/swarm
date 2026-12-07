@@ -44,7 +44,7 @@ jobs:
   muse-review:
     name: Ultrathink Muse Review
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 360
     # The driver's write grants, job-scoped: push fix-loop commits, post the
     # verdict check run, arm auto-merge. Everything else stays read/none.
     permissions:
@@ -54,7 +54,7 @@ jobs:
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
-      REVIEWER_REF: "8278723bdaa290d9a26528893e27483de56f8099"
+      REVIEWER_REF: "9b612eb94113d0008704cc812bb01fda453cbe43"
     steps:
       - name: Resolve pull request
         id: pr
