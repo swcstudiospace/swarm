@@ -5,16 +5,16 @@ trusted a file nobody regenerated. This module derives the same
 `swarm.live.v1` document `swarm.telemetry.derive_snapshot` builds from Task
 Store rows + the events tail and canonicalises it. Truth is served
 derive-on-read: `derive_live_truth_or_stale` / `read_truth` /
-`cross_project_view` are pure reads (no writes on any request path), so
-they cannot diverge in effects between the Python and Rust legs (SW-1).
+`cross_project_view` are pure reads (no writes on any request path).
+The Task Store transition hook is NOT this module: it keeps
+origin/main's `telemetry.refresh_live` write-effect, which the frozen
+parity manifest (SW-1) declares for both engine legs and which is
+therefore part of the parity contract, not a Python-only addition.
 
 `regenerate` (alias `regenerate_live`) is the operator-triggered atomic
 write: it derives the truth and writes `live.json` via a temp sibling +
 `os.replace` (`swarm.atomic_file.write_text_atomic`), so a reader sees the
-old or the new complete document, never a torn one. It is NOT called from
-the Task Store transition hook: a transition write-effect would need the
-Rust leg to declare the same effect (deferred contract extension).
-
+old or the new complete document, never a torn one.
 Truth rules:
 
 * **Derived, not remembered.** `seq` is a pure function of state
@@ -197,12 +197,11 @@ def regenerate(
     """Operator-triggered atomic write of `live.json` from derived truth. `(doc, wrote)`.
 
     This is the ONLY write in this module, and it is never called from a
-    request/read path or from the Task Store transition hook (see the
-    module docstring: a transition write-effect needs Rust-leg parity
-    mirroring, a deferred contract extension). Call it explicitly
-    (operator / scheduler refresh) when a materialised `live.json` is
-    wanted; readers otherwise derive on read.
-
+    request/read path or from the Task Store transition hook (that hook
+    refreshes via `telemetry.refresh_live`, the frozen SW-1 effect; this
+    function is the operator/scheduler-triggered canonical write).
+    Call it explicitly (operator / scheduler refresh) when a materialised
+    `live.json` is wanted; readers otherwise derive on read.
     Fail-open: any error returns the stale-labelled document and `False`.
     A fresh scheduler document is never clobbered (returns the derived
     document and `False`); the file keeps the scheduler's richer content.

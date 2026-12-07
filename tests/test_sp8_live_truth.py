@@ -5,10 +5,11 @@ Acceptance coverage (see .planning/phases/SP-8-live-truth/PLAN.md):
   readers always parse);
 - regenerate-from-state round trip (delete live.json → regenerate → byte-consistent);
 - cross-project view shows waiting-with-reason + foreign attribution;
-- stale labelling when derivation is unavailable; transitions do NOT
-  write live.json (write-effects need Rust parity mirroring, SW-1 — a
-  deferred contract extension); readers converge on the derive-on-read
-  state; `regenerate` is the operator-triggered atomic write.
+- stale labelling when derivation is unavailable; transitions refresh
+  live.json via `telemetry.refresh_live` (the frozen SW-1 transition
+  write-effect, restored exactly as on origin/main — not a Python-only
+  effect); `live_truth` derives on read for `--cross-project`/`swarm_live`
+  and `regenerate` is the operator-triggered atomic write.
 """
 from __future__ import annotations
 
@@ -88,7 +89,7 @@ def test_regenerate_writes_canonical_live_json(tmp_path, monkeypatch):
 
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
     store = _seed_store(tmp_path)
-    assert not _live_path(tmp_path).exists()  # seeding transitions wrote nothing
+    assert _live_path(tmp_path).exists()  # seeding transitions refreshed live.json via telemetry.refresh_live
     doc, wrote = live_truth.regenerate(tmp_path, correlation_id="c1", clock=FakeClock())
     assert wrote is True
     on_disk = _live_path(tmp_path).read_bytes()
@@ -116,41 +117,55 @@ def test_regenerate_round_trip_is_byte_consistent(tmp_path, monkeypatch):
     assert json.loads(before)["seq"] == json.loads(_live_path(tmp_path).read_text())["seq"]
     store.close()
 
+def test_transitions_refresh_live_json_via_telemetry(tmp_path, monkeypatch):
+    """Frozen SW-1 transition write-effect: transitions refresh live.json.
 
-def test_transitions_do_not_write_live_json(tmp_path, monkeypatch):
-    """Parity law (SW-1): transitions are not a write-effect for live.json.
-
-    The Rust leg declares no such effect, so the Python leg must not either.
-    Truth is served derive-on-read instead (see next test).
+    The Rust leg declares the same effect, so the Python leg keeps
+    origin/main's exact `_notify_committed` (`telemetry.refresh_live`).
+    The refreshed document is truthful and schema-valid.
     """
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
+    from swarm import telemetry
     from swarm.taskstore import TaskStore
 
     store = TaskStore(root=tmp_path)
     store.create(task_id="T-x", correlation_id="c9", capability="qa", agent_id="a08-qa")
-    assert not _live_path(tmp_path).exists()
     store.transition("T-x", "VALIDATED")
-    assert not _live_path(tmp_path).exists()
+    assert _live_path(tmp_path).exists()
+    seq1 = telemetry.read_live(tmp_path)["seq"]
     store.transition("T-x", "PLANNED")
-    assert not _live_path(tmp_path).exists()
+    doc = telemetry.read_live(tmp_path)
+    assert doc is not None and validate(doc, load_schema("swarm.live.v1")) == []
+    assert doc["seq"] > seq1
+    assert doc["correlation_id"] == "c9"
     store.close()
 
 
-def test_transitions_leave_existing_live_json_unchanged(tmp_path, monkeypatch):
-    """A pre-existing live.json (e.g. scheduler-owned) is untouched by transitions."""
-    from swarm import live_truth
+def test_transitions_refresh_keeps_latest_state_in_live_json(tmp_path, monkeypatch):
+    """A refreshed live.json reflects the loop's latest committed state."""
+    from swarm import live_truth, telemetry
 
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
     store = _seed_store(tmp_path)
-    live_truth.regenerate(tmp_path, correlation_id="c1", clock=FakeClock())
-    before = _live_path(tmp_path).read_bytes()
+    doc = telemetry.read_live(tmp_path)
+    assert doc is not None and validate(doc, load_schema("swarm.live.v1")) == []
+    # Unscoped refresh is scoped to the latest correlation (c2).
+    assert {r["task_id"]: r["state"] for r in doc["runs"]} == {"T-b": "waiting", "T-blocked": "waiting"}
+    seq = doc["seq"]
     store.transition("T-q", "CLAIMED")
-    assert _live_path(tmp_path).read_bytes() == before
+    doc2 = telemetry.read_live(tmp_path)
+    assert doc2 is not None and doc2["seq"] > seq
+    # The same committed state derives on read for c1.
+    truth, stale, _ = live_truth.derive_live_truth_or_stale(tmp_path, correlation_id="c1", clock=FakeClock())
+    assert stale is False
+    assert {r["task_id"]: r["state"] for r in truth["runs"]} == {"T-run": "running", "T-q": "starting"}  # CLAIMED maps to starting
     store.close()
 
 
-def test_derive_on_read_shows_latest_state_without_a_file(tmp_path, monkeypatch):
-    """After transitions, derive-on-read (not a file) reflects the latest state."""
+
+
+def test_derive_on_read_shows_latest_state(tmp_path, monkeypatch):
+    """Derive-on-read reflects the latest state (with a refresh-written file present)."""
     from swarm import live_truth
     from swarm.taskstore import TaskStore
 
@@ -162,26 +177,35 @@ def test_derive_on_read_shows_latest_state_without_a_file(tmp_path, monkeypatch)
     assert stale is False and validate(doc, load_schema("swarm.live.v1")) == []
     seq1 = doc["seq"]
     store.transition("T-x", "PLANNED")
+    assert _live_path(tmp_path).exists()  # the frozen transition refresh wrote it
+    _live_path(tmp_path).unlink()  # force the derive path: prove derivation alone is truthful
     doc2, source, stale2 = live_truth.read_truth(tmp_path, correlation_id="c9", clock=FakeClock())
     assert source == "task-store" and stale2 is False
-    assert doc2["seq"] > seq1  # seq grows with the loop's real progress, with no file written
-    assert not _live_path(tmp_path).exists()  # every read above was pure
+    assert doc2["seq"] > seq1  # seq grows with the loop's real progress
+    assert not _live_path(tmp_path).exists()  # the read above was pure
     store.close()
 
 
 def test_read_paths_are_pure_no_writes(tmp_path, monkeypatch):
-    """derive / read_truth / cross_project_view never create live.json."""
+    """derive / read_truth / cross_project_view never create or rewrite live.json."""
     from swarm import live_truth
 
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
     store = _seed_store(tmp_path)
-    assert not _live_path(tmp_path).exists()
+    before = _live_path(tmp_path).read_bytes()
+    live_truth.derive_live_truth_or_stale(tmp_path, correlation_id="c1", clock=FakeClock())
+    _d, source, stale = live_truth.read_truth(tmp_path, clock=FakeClock())
+    assert source == "live.json" and stale is False  # the fresh refresh-written file is read, not derived
+    _d2, source2, stale2 = live_truth.read_truth(tmp_path, correlation_id="c1", clock=FakeClock())
+    assert source2 == "task-store" and stale2 is False  # the file is c2-scoped: c1 derives on read
+    live_truth.cross_project_view(tmp_path, clock=FakeClock())
+    assert _live_path(tmp_path).read_bytes() == before  # no read rewrote it
+    _live_path(tmp_path).unlink()
     live_truth.derive_live_truth_or_stale(tmp_path, correlation_id="c1", clock=FakeClock())
     live_truth.read_truth(tmp_path, correlation_id="c1", clock=FakeClock())
     live_truth.cross_project_view(tmp_path, clock=FakeClock())
-    assert not _live_path(tmp_path).exists()
+    assert not _live_path(tmp_path).exists()  # and no read created one
     store.close()
-
 
 
 # -- torn reads -----------------------------------------------------------------
@@ -238,8 +262,8 @@ def test_concurrent_writers_and_readers_never_observe_torn_json(tmp_path, monkey
     store.close()
 
 
-def test_concurrent_transitions_write_no_live_json_and_derive_parseable(tmp_path, monkeypatch):
-    """Concurrent TaskStore transitions write no live.json; derive-on-read stays parseable."""
+def test_concurrent_transitions_refresh_live_json_and_derive_parseable(tmp_path, monkeypatch):
+    """Concurrent TaskStore transitions refresh live.json; derive-on-read stays parseable."""
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
     from swarm import live_truth
     from swarm.taskstore import TaskStore
@@ -262,7 +286,8 @@ def test_concurrent_transitions_write_no_live_json_and_derive_parseable(tmp_path
     for t in threads:
         t.join(timeout=60)
     assert errors == []
-    assert not _live_path(tmp_path).exists()  # no transition write-effect
+    parsed = json.loads(_live_path(tmp_path).read_text())
+    assert parsed["schema"] == "swarm.live.v1"  # the refresh-written file parses as complete JSON
     doc, stale, _ = live_truth.derive_live_truth_or_stale(tmp_path, correlation_id="conc", clock=FakeClock())
     assert stale is False and validate(doc, load_schema("swarm.live.v1")) == []
     assert {r["task_id"] for r in doc["runs"]} == {f"T-{n}" for n in range(6)}
@@ -375,7 +400,7 @@ def test_orch_status_and_swarm_live_converge_on_derived_state(tmp_path, monkeypa
     store = _seed_store(tmp_path)
     store.close()
     live = _live_path(tmp_path)
-    assert not live.exists()  # transitions wrote nothing; readers derive on read
+    assert live.exists()  # transitions refreshed live.json (frozen SW-1 effect); readers derive on read
 
     r1 = run_script("orch_status.py", "--root", str(tmp_path), "--correlation-id", "c1", "--json",
                     env={"SWARM_DIR": str(tmp_path / ".swarm")})
@@ -402,5 +427,7 @@ def test_orch_status_and_swarm_live_converge_on_derived_state(tmp_path, monkeypa
                     env={"SWARM_DIR": str(tmp_path / ".swarm")})
     assert r2.returncode == 0, r2.stderr
     out = json.loads(r2.stdout)
+    # The refresh-written file is scoped to the latest correlation (c2), so the
+    # c1 read derives from the store; both carry the same truthful runs.
     assert out["source"] == "task-store"
     assert {r["task_id"]: r["state"] for r in out["live"]["runs"]} == {"T-run": "running", "T-q": "queued"}

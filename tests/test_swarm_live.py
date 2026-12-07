@@ -10,12 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def _seed(tmp_path):
-    """A real Task Store with one running and one queued task, in tmp_path/.swarm.
-
-    SP-8 parity correction: transitions write no live.json (derive-on-read;
-    see swarm.live_truth). Tests needing a fresh file call
-    `live_truth.regenerate` explicitly.
-    """
+    """A real Task Store with one running and one queued task, in tmp_path/.swarm (the transitions refresh live.json)."""
     from swarm.taskstore import TaskStore
     store = TaskStore(root=tmp_path)
     store.create(task_id="T-run", correlation_id="c1", capability="code.backend", agent_id="a05-backend")
@@ -44,7 +39,8 @@ def test_dry_run_json_exits_zero_with_a_valid_canned_document(tmp_path):
 def test_json_reports_runs_derived_from_the_task_store(tmp_path, monkeypatch):
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
     _seed(tmp_path)
-    assert not (tmp_path / ".swarm" / "live.json").exists()  # transitions wrote nothing: the derive path is the default
+    assert (tmp_path / ".swarm" / "live.json").exists()  # the transition refresh wrote it
+    (tmp_path / ".swarm" / "live.json").unlink()  # force the derive path
     r = _run(tmp_path, "--json")
     assert r.returncode == 0, r.stderr
     out = json.loads(r.stdout)
@@ -62,11 +58,8 @@ def test_text_mode_prints_a_compact_table(tmp_path, monkeypatch):
 
 def test_fresh_live_json_is_preferred_and_a_stale_one_is_not(tmp_path, monkeypatch):
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
-    from swarm import live_truth
-
-    _seed(tmp_path)
-    _doc, wrote = live_truth.regenerate(tmp_path, correlation_id="c1")  # operator-triggered fresh file
-    assert wrote is True
+    _seed(tmp_path)  # the observer wrote live.json just now
+    assert (tmp_path / ".swarm" / "live.json").exists()  # the transition refresh wrote it
     assert json.loads(_run(tmp_path, "--json").stdout)["source"] == "live.json"
     live = tmp_path / ".swarm" / "live.json"
     doc = json.loads(live.read_text())
