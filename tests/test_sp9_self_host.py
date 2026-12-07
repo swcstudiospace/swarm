@@ -91,6 +91,20 @@ def test_empty_plans_is_honest_error(tmp_path):
     assert "no Swarm graph state" in str(exc.value)
 
 
+def test_run_absent_plans_dir_projects_empty_graph(tmp_path):
+    # No plans dir at all (fresh checkout): honest empty projection, status ok.
+    args = types.SimpleNamespace(
+        out=None, plans_dir=str(tmp_path / "plans"), write=False, check=False,
+    )
+    ctx = project_state.Ctx("A01", "project_state", None, None, False, tmp_path)
+    result = project_state.run(args, ctx)
+    assert result["status"] == "ok"
+    assert result["total"] == 0
+    assert result["percent"] == 0
+    assert result["current_phase"] is None
+    assert result["drift"] is False
+
+
 # --- registry validation (synthetic fixtures; real modules may be absent) -----
 
 GOOD = {"fixture": {"module": "swarm.profiles.fixture", "states": ["DONE"], "entrypoint": "run_profile"}}

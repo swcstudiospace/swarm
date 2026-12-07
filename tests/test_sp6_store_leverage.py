@@ -89,11 +89,25 @@ def test_dragonfly_cache_hit_rate_and_no_stale_hits(store_bench) -> None:  # typ
     assert after["staleness_waves"] < lever["targets"]["staleness_waves"]
 
 
-def test_timescale_index_counts_honest_corpus(store_bench) -> None:  # type: ignore[no-untyped-def]
-    lever = store_bench.bench_timescale_index(_REPO, scale=200)
+def test_timescale_index_counts_honest_corpus(store_bench, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    # Self-contained fixture corpus mirroring .planning/phases shape
+    # (load_local_corpus: one doc per phase dir, tokens from dir name +
+    # first "# " heading of PLAN.md). The real repo tree is gitignored
+    # and absent in CI checkouts, so never read it here.
+    phases = tmp_path / ".planning" / "phases"
+    fixture_phases = (
+        ("01-engine-profiles", "Engine profiles runtime", "Plan wave gate setup for engine profiles."),
+        ("02-store-leverage", "Store leverage bench", "Patch deploy retry plan for the store bench."),
+        ("03-task-state-machine", "Task state machine", "Plan wave gate transitions for task state."),
+    )
+    for dirname, heading, body in fixture_phases:
+        phase_dir = phases / dirname
+        phase_dir.mkdir(parents=True)
+        (phase_dir / "PLAN.md").write_text("# %s\n\n%s\n" % (heading, body), encoding="utf-8")
+    lever = store_bench.bench_timescale_index(tmp_path, scale=200)
     counts = lever["raw_counts"]
     assert counts["corpus_n"] == 200
-    assert counts["local_docs"] >= 1  # the repo's own phase docs
+    assert counts["local_docs"] == len(fixture_phases)
     assert "local phase docs" in lever["source"]
     # scan finds the same matches the index finds (same counts emitted)
     assert len(counts["matches"]) == len(lever["after"]["matches_per_query"])

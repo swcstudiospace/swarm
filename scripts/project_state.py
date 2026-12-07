@@ -125,8 +125,14 @@ def render(projection: dict[str, Any]) -> str:
 
 
 def render_state(root: Path, plans_dir: Path | None = None) -> dict[str, Any]:
-    """Full projection: graph state plus the deterministic STATE.md text."""
-    tasks = load_graph_state(plans_dir or (root / DEFAULT_PLANS))
+    """Full projection: graph state plus the deterministic STATE.md text.
+
+    An ABSENT plans dir (fresh checkout / no Swarm run yet) projects the
+    honest empty graph; an EXISTING dir with no plan files stays the
+    ``load_graph_state`` honest error (pinned by SP-9).
+    """
+    effective = plans_dir or (root / DEFAULT_PLANS)
+    tasks = load_graph_state(effective) if effective.is_dir() else []
     proj = project(tasks, _head_sha(root))
     proj["text"] = render(proj)
     return proj
@@ -154,8 +160,12 @@ def run(args: argparse.Namespace, ctx: Ctx) -> dict[str, Any]:
         if result["drift"]:
             result["status"] = "fail"
     elif args.write and not ctx.dry_run:
-        write_text_atomic(out, proj["text"], encoding="utf-8")
-        result["written"] = True
+        if proj["total"] == 0:
+            result["status"] = "fail"
+            result["reason"] = "no Swarm graph state to write"
+        else:
+            write_text_atomic(out, proj["text"], encoding="utf-8")
+            result["written"] = True
     return result
 
 
