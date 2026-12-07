@@ -107,6 +107,7 @@ PATTERN_ENTRIES = 1  # AC-73: 1 catalog entry per codebase (x-pattern-entries).
 GSD_PHASES = 12  # AC-75: 12 outstanding GSD phases (x-gsd-phases).
 GRAPH_NODES = 10  # AC-77: 10 graph status nodes (x-graph-status-nodes).
 GRAPH_LINKS = 12  # AC-77: 12 predecessor links (x-graph-status-links).
+REVIEW_NODE_THRESHOLD = 100  # SP-10 HITL q2: 100 nodes / cross-project blast (matches swarm/graph_review.py)
 SHELF_AGENTS = 30  # AC-79: shared shelf searchable by 30 agents (x-shelf-agents).
 PROPOSAL_SESSIONS = 10  # AC-81: 10 proposal sessions (x-proposal-sessions).
 TRACKER_NODES = 8  # AC-59: 8-node tracker ready-order graph.
@@ -1198,6 +1199,56 @@ def tracker_ready_order_body(ctx: AppContext) -> dict[str, Any]:
     }
 
 
+
+
+# ---------------------------------------------------------------------------
+# SP-10 workbench: archetype scoring + review threshold (additive, pure)
+# ---------------------------------------------------------------------------
+
+
+def review_required_for_graph(graph: Any) -> dict[str, Any]:
+    """``{graph_id, review_required, reason, ...}`` for a graph document.
+
+    Pure read of :func:`swarm.graph_review.needs_review` (100 nodes or
+    cross-project blast). Fail-closed: an unscorable graph reports
+    ``review_required=True`` with an ``error`` — never a fabricated "no
+    review needed".
+    """
+    try:
+        from .graph_review import graph_id_of, needs_review, normalize_graph
+
+        graph_id = graph_id_of(graph)
+        required, reason = needs_review(graph)
+        nodes, _edges = normalize_graph(graph)
+        return {
+            "graph_id": graph_id,
+            "review_required": bool(required),
+            "reason": reason,
+            "threshold_reason": reason,
+            "node_count": len(nodes),
+            "review_node_threshold": REVIEW_NODE_THRESHOLD,
+        }
+    except Exception as exc:  # fail-closed; never fabricate a passing answer
+        return {"graph_id": "<unknown>", "review_required": True, "reason": None, "threshold_reason": None, "error": str(exc)}
+
+
+def graph_score(graph: Any) -> dict[str, Any]:
+    """``{graph_id, score, pass, violations}``: 1 when clean, else 0.
+
+    Anti-pattern violations come from
+    :func:`swarm.graph_review.check_anti_patterns` (unbounded loop-backs
+    and undecorated waiting nodes). Fail-closed: an unscorable graph
+    scores 0 / ``pass=False`` with an ``error`` — never a fabricated score.
+    """
+    try:
+        from .graph_review import check_anti_patterns, graph_id_of
+
+        graph_id = graph_id_of(graph)
+        violations = check_anti_patterns(graph)
+        passed = not violations
+        return {"graph_id": graph_id, "score": 1 if passed else 0, "pass": passed, "violations": violations}
+    except Exception as exc:  # fail-closed; never fabricate a score
+        return {"graph_id": "<unknown>", "score": 0, "pass": False, "violations": [], "error": str(exc)}
 
 
 # ---------------------------------------------------------------------------
