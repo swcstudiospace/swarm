@@ -175,6 +175,26 @@ jobs:
         working-directory: .muse-reviewer
         run: bun install --frozen-lockfile
 
+      # Subscription auth for the headless CLI is its credentials file, not an
+      # env var: the muse CLI reads ~/.config/muse/auth.json (or META_API_KEY)
+      # and does not read MUSE_OAUTH_TOKEN (verified against the CLI itself on
+      # 2026-12-08). When the owner has enrolled the MUSE_AUTH_JSON secret
+      # (the contents of a `muse login` auth.json), materialize it here with
+      # owner-only permissions; when absent, note it - the driver still fails
+      # closed on credentials, exactly as REQ-MR-04 requires.
+      - name: Install Muse credentials
+        env:
+          MUSE_AUTH_JSON: ${{ secrets.MUSE_AUTH_JSON }}
+        run: |
+          if [ -n "$MUSE_AUTH_JSON" ]; then
+            mkdir -p "$HOME/.config/muse"
+            printf '%s' "$MUSE_AUTH_JSON" > "$HOME/.config/muse/auth.json"
+            chmod 600 "$HOME/.config/muse/auth.json"
+            echo "Muse credentials file installed from the MUSE_AUTH_JSON secret."
+          else
+            echo "No MUSE_AUTH_JSON secret: the review child will fail closed unless the runner already holds a Muse login."
+          fi
+
       # The gate end to end (reviewer checkout's src/ship/muse-ci.ts, run with
       # cwd = this repository's root): review, fix loop to 5/5 with pushes to
       # the PR branch, verdict check run, then GitHub auto-merge. Exit 0 only
