@@ -7,13 +7,15 @@ carries the waiting-on-realm candidacy (reason + raw Realm state attached) on
 the run row, and the new kind/event are registered in the loop-contract
 registry. Additive: every pre-existing lifecycle transition is pinned intact.
 
-Documented current surfacing (NOT changed here): the derived `waiting_reason`
-for `wait_kind="realm"` falls back to `capacity/unclassified`, and an
-all-held-on-realm pool reads `stall_verdict="stalled"` — exactly like an
-all-held-on-input pool. Promoting `realm` to a first-class reason kind
-(`WAITING_REASON_KINDS` + a `_waiting_reason` branch) and any
-held-classification (`_reason_is_held`) are a deferred, owned follow-up; the
-fixtures below pin the current verdict so that change is a deliberate diff.
+Surfacing history: X8 originally shipped with the derived `waiting_reason`
+for `wait_kind="realm"` falling back to `capacity/unclassified` and an
+all-held-on-realm pool reading `stall_verdict="stalled"`, with the
+reason-kind promotion + held classification declared a deferred, owned
+follow-up. SW-9 (SPE-45267) is that follow-up: `realm` is a first-class
+reason kind with the raw Realm state attached, an all-realm pool reads
+`stall_verdict="held"` with `held_by=["realm"]`, and the fixtures below
+pin the NEW verdicts — the change was made as the deliberate diff X8
+anticipated.
 """
 import json
 from pathlib import Path
@@ -125,7 +127,10 @@ def test_allowed_events_filters_by_realm_kind():
     assert "input_received" not in realm_events
     assert "realm_resolved" not in input_events
     assert {e.value for e in allowed_events("waiting")} == realm_events | input_events | {
-        e.value for e in allowed_events("waiting", wait_kind="dependency")}
+        e.value for e in allowed_events("waiting", wait_kind="dependency")} | {
+        e.value for e in allowed_events("waiting", wait_kind="foreign")} | {
+        e.value for e in allowed_events("waiting", wait_kind="bus")} | {
+        e.value for e in allowed_events("waiting", wait_kind="plane")}
 
 
 # ---- lane wiring: conflicted supervisor -> WAITING(realm) -> REALM_RESOLVED -> RUNNING ------------------------------
@@ -171,9 +176,10 @@ def test_live_view_carries_the_candidacy_and_accepts_the_new_kind():
     assert run["waiting_on_realm"]["detail"] == {
         "reason": "waiting-on-realm", "sandbox_id": "sbx-9", "realm_state": "conflicted",
         "lane_state": "waiting", "mapping_version": realm.X8MAPPING_VERSION}
-    # The derived `waiting_reason` for the new kind is the documented
-    # `capacity/unclassified` fallback until the reason-kind promotion lands.
-    assert run["waiting_reason"] == {"kind": "capacity", "detail": {"reason": "unclassified"}}
+    # SW-9: the derived `waiting_reason` is the first-class realm kind,
+    # with the raw Realm state from the candidacy attached.
+    assert run["waiting_reason"] == {"kind": "realm", "detail": {
+        "project": "realm", "foreign_state": "conflicted", "sandbox_id": "sbx-9"}}
     assert validate(doc, load_schema("swarm.live.v1")) == []
 
 
@@ -187,21 +193,19 @@ def test_producer_snapshot_with_realm_wait_validates_against_the_live_schema(pro
 
 
 # ---- stall verdict: all-held-on-realm reads exactly like all-held-on-input ------------------------------------------
-def test_all_realm_waiting_pool_matches_the_input_verdict_with_a_documented_choice():
-    """Chosen verdict: `stalled`, identical to an all-held-on-input pool.
-
-    Rationale: a realm wait is an external block the scheduler cannot clear by
-    itself, surfaced the same way as an input wait today. Reclassifying realm
-    waits as `held` (pool rides out reconciliations without paging) needs the
-    `_reason_is_held` decision plus the reason-kind promotion above — an owned
-    follow-up, not this unit. This fixture pins the current verdict so that
-    change is deliberate.
+def test_all_realm_waiting_pool_is_held_after_sw9_unlike_the_input_pool():
+    """Verdict after SW-9: the all-realm pool is `held` (a foreign-explained
+    wait is a legitimate hold, and `held_by` names the holding project);
+    the all-input pool still reads `stalled`, unchanged. X8 pinned
+    `stalled` for both until this owned follow-up landed.
     """
     privileged = {"wait_kind": "realm", "state_elapsed_s": 3600.0}
     realm_doc = _snapshot([_row(f"T{i}.a1", "waiting", **privileged) for i in range(3)])
     input_doc = _snapshot([_row(f"T{i}.a1", "waiting", wait_kind="input", state_elapsed_s=3600.0) for i in range(3)])
     assert realm_doc["pool"]["stalled"] is True
-    assert realm_doc["pool"]["stall_verdict"] == input_doc["pool"]["stall_verdict"] == "stalled"
+    assert realm_doc["pool"]["stall_verdict"] == "held"
+    assert realm_doc["pool"]["held_by"] == ["realm"]
+    assert input_doc["pool"]["stall_verdict"] == "stalled"
 
 
 # ---- registry pins the new kind/event; every pre-existing transition is intact ---------------------------------------
@@ -241,9 +245,10 @@ def test_pre_existing_lifecycle_table_is_unchanged():
               ("handing_off", "deadline_exceeded", None): "timed_out"}
     for (state, event, kind), target in intact.items():
         assert next_state(state, event, wait_kind=kind).value == target
-    assert len(TRANSITIONS) == len(intact) + 1  # the 22 pre-existing rows plus realm_resolved
+    assert len(TRANSITIONS) == len(intact) + 4  # pre-existing rows + realm/foreign/bus/plane resolution (X8, SW-9)
     assert [s.value for s in RunState] == ["waiting", "queued", "starting", "running", "handing_off", "completed",
                                            "failed", "cancelled", "timed_out"]
     assert sorted(e.value for e in RunEvent) == sorted(
         ["deps_satisfied", "slot_acquired", "process_started", "await_input", "input_received", "realm_resolved",
+             "foreign_resolved", "bus_resolved", "plane_resolved",
          "begin_handoff", "handoff_done", "finish_ok", "finish_error", "cancel", "deadline_exceeded"])

@@ -246,6 +246,9 @@
                   "await_input",
                   "input_received",
                   "realm_resolved",
+                  "foreign_resolved",
+                  "bus_resolved",
+                  "plane_resolved",
                   "begin_handoff",
                   "handoff_done",
                   "finish_ok",
@@ -265,6 +268,9 @@
                   "dependency",
                   "input",
                   "realm",
+                  "foreign",
+                  "bus",
+                  "plane",
                   null
                 ]
               }

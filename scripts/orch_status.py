@@ -106,9 +106,41 @@ def run(args, ctx) -> dict:
         return _history(args.history, ctx)
     if args.verify is not None:
         return _verify(args.verify or None, ctx)
+    if getattr(args, "waiting", False):
+        return _waiting(ctx)
     if args.transition or args.ingest:
         return _write(args, ctx)
     return _status(ctx)
+
+
+def _waiting(ctx) -> dict:
+    """SW-9: every waiting node of the run, explained by project + state.
+
+    A Python-only mode by design: the default read route's bytes are
+    frozen against the Rust engine, whose read grammar does not know
+    `--waiting` (an unknown flag routes the call to Python). Reads
+    the same evidence `swarm.waiting` defines; never creates a store.
+    """
+    import time as _wait_time
+
+    from swarm import waiting as _waiting_mod
+
+    corr = ctx.correlation_id or latest_correlation(ctx.root)
+    store = _open_read_store(ctx.root)
+    tasks = store.list(correlation_id=corr) if store is not None else []
+    rows = _waiting_mod.explain_waiting(tasks, now_s=_wait_time.time())
+    lines = []
+    for w in rows:
+        line = f"waiting: {w['task_id']} on {w['kind']}/{w['project']} ({w['foreign_state']})"
+        if w.get("burn_s") is not None:
+            line += f" burn={w['burn_s']:.0f}s"
+        lines.append(line)
+    return {
+        "status": "ok",
+        "correlation_id": corr,
+        "waiting": rows,
+        "summary": "\n".join(lines) if lines else "no waiting nodes",
+    }
 
 
 def _open_read_store(root: str | Path | None) -> TaskStore | None:
@@ -494,6 +526,7 @@ def add_args(p):
     p.add_argument("--verify", nargs="?", const="", default=None, metavar="CORR",
                    help="verify mode only: print the X6 proof verdict for CORR (else the current correlation); read-only")
     p.add_argument("--history", metavar="TASK_ID")
+    p.add_argument("--waiting", action="store_true", help="SW-9: explain every waiting node by project + state (Python-only mode)")
 
 
 # GSD_ENGINE selector (U12.6, OD-1; Phase 14.3 R5). The flow (resolution order, binary lookup, outer timeout, fallback policy, the
