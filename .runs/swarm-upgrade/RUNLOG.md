@@ -181,3 +181,73 @@
 - Baseline full-suite pytest on pristine main (started Phase 0) still
   running on the loaded host at last check; CI receipts supersede it.
 - SWU-1 sub-issue (a) SPE-46167 is the part-1 scope; it closes when #120 merges.
+
+## SWU-1 part 1 — PR #120 RE-VERIFICATION after main moved (2026-12-08)
+- Ground moved since the hold: PR #121 (serde_json 1.0.154 -> 1.0.157,
+  RUSTSEC-2026-0649/0650) merged 1335257; PR #122 re-pinned the sandbox
+  guest digest, merged e61d397. The guest re-pin repair proposed as
+  SWU-1's unblocking step already happened as a side effect of the
+  RustSec fix.
+- PR #120 branch swu/swu-1-workpool-object REBASED onto origin/main
+  e61d397: 2fea05e8 -> 129d107, zero conflicts (the 3 programme commits
+  replayed clean; no file content changed). Force-pushed with lease.
+- CI on final head 129d107 (ci run 47912297129, wheel run 47912296889):
+  browser PASS, clippy PASS, parity-rust PASS, rust PASS (42m26s —
+  the guest-pin red is GONE), scheduler PASS, supply-chain PASS,
+  wheel + install-and-gate PASS. Ultrathink Muse Review check
+  (run 47912297131) concluded success on this head.
+- SOLE REMAINING RED: test job — 1 failed / 21773 passed / 314 skipped:
+  tests/test_ci_workflows.py::test_real_workflow_passes_the_policy
+  [muse-review.yml] (4 policy violations against swarm's own
+  muse-review.yml; first: top-level permissions must equal
+  {contents: read}).
+- PRE-EXISTING, receipted: main's own latest ci run on e61d397
+  (47904312304) fails the SAME single test with the SAME assertion;
+  every other job green there too. PR #120 touches no workflow file.
+  The old head's second failure (my guard-seam pin) is gone — the pin
+  update rides in the rebased commits, as designed.
+- Caller pin note: swarm's muse-review.yml still pins REVIEWER_REF
+  8ab7e8df (gate-branch Bot-cutover driver). It has NOT advanced since
+  ultrathink PR #455 landed the review programme on ultrathink main
+  (owner-directed merge, squash 086123d2). Pin advancement is a
+  separate deliberate bump, out of this re-verification's scope.
+- DECISION NARROWED: PR #120 was NOT merged (no merge over red without
+  the operator's exception call). The exception question is now a
+  single named pre-existing failure — the muse-review.yml policy test
+  on main — with the genuine 5/5 (recorded local-review workaround,
+  identical diff) standing. SPE-46167 stays open until #120 merges.
+
+## SWU-1 part 1 — PR #120 RE-VERIFICATION after main moved (2026-12-08)
+- Ground moved since the hold: PR #121 (serde_json 1.0.154 -> 1.0.157,
+  RUSTSEC-2026-0649/0650) merged 1335257; PR #122 re-pinned the sandbox
+  guest digest, merged e61d397. The guest re-pin repair proposed as
+  SWU-1's unblocking step already happened as a side effect of the
+  RustSec fix.
+- PR #120 branch swu/swu-1-workpool-object REBASED onto origin/main
+  e61d397: 2fea05e8 -> 129d107, zero conflicts (the 3 programme commits
+  replayed clean; no file content changed). Force-pushed with lease.
+- CI on final head 129d107 (ci run 47912297129, wheel run 47912296889):
+  browser PASS, clippy PASS, parity-rust PASS, rust PASS (42m26s —
+  the guest-pin red is GONE), scheduler PASS, supply-chain PASS,
+  wheel + install-and-gate PASS. Ultrathink Muse Review check
+  (run 47912297131) concluded success on this head.
+- SOLE REMAINING RED: test job — 1 failed / 21773 passed / 314 skipped:
+  tests/test_ci_workflows.py::test_real_workflow_passes_the_policy
+  [muse-review.yml] (4 policy violations against swarm's own
+  muse-review.yml; first: top-level permissions must equal
+  {contents: read}).
+- PRE-EXISTING, receipted: main's own latest ci run on e61d397
+  (47904312304) fails the SAME single test with the SAME assertion;
+  every other job green there too. PR #120 touches no workflow file.
+  The old head's second failure (the guard-seam pin) is gone — the pin
+  update rides in the rebased commits, as designed.
+- Caller pin note: swarm's muse-review.yml still pins REVIEWER_REF
+  8ab7e8df (gate-branch Bot-cutover driver). It has NOT advanced since
+  ultrathink PR #455 landed the review programme on ultrathink main
+  (owner-directed merge, squash 086123d2). Pin advancement is a
+  separate deliberate bump, out of this re-verification's scope.
+- DECISION NARROWED: PR #120 was NOT merged (no merge over red without
+  the operator's exception call). The exception question is now a
+  single named pre-existing failure — the muse-review.yml policy test
+  on main — with the genuine 5/5 (recorded local-review workaround,
+  identical diff) standing. SPE-46167 stays open until #120 merges.
