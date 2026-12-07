@@ -70,3 +70,41 @@ One real decomposed task runs as a workpool with >= 3 concurrent lanes,
 capacity honoured under a lowered cap, a loop-back re-opening exactly the
 dependent lanes, pool state re-derived identically after a restart — all
 shown from the pool's own record. PRs at genuine Muse Review 5/5 + CI green.
+
+## PR 2 design (mapped 2026-12-08 against the real seams)
+
+Formation — scripts/orch_plan.py `run()`:
+- After the creation transaction (fresh path) and on the reuse path, form the
+  pool: pool_id = f"pool-{prefix}"; lanes = the plan's task ids; waves =
+  the custom path's compile_graph waves (suffixes mapped to full task ids)
+  or graph_intake.schedule_waves over the plan tasks' depends_on otherwise.
+- capacity: new --pool-capacity arg; default = the widest wave (the plan's
+  natural parallelism). graph_id = args.graph_id.
+- plan["workpool"] and result["workpool"] carry {pool_id, capacity, waves,
+  state}. Formation failure propagates (loud) — tasks persist and a re-run
+  takes the reuse path, which forms the pool then (self-healing, no silent
+  loss). create_workpool is idempotent, so both paths are safe.
+
+Execution — new swarm/workpool_runtime.py:
+- sync_pool(store, pool_id) -> Workpool: derive the pool state from lane
+  states and walk the FSM (BFS over TRANSITIONS) firing transition_workpool
+  per step. Derivation (task LEGAL_TRANSITIONS terminal set = {DONE,
+  CANCELLED} — FAILED is NOT terminal, it has a RETRY successor):
+  * any lane in {CLAIMED, IN_PROGRESS, IN_REVIEW, CHANGES_REQUESTED} -> RUNNING
+  * else any non-terminal lane -> DISPATCHING
+  * else (all lanes DONE/CANCELLED) -> COMPLETED, via JOINING
+    (all_lanes_terminal then join_complete; cancellations stay visible in
+    lane states — join_complete means "the join evaluated")
+  * no lanes -> stays FORMED; HELD is sticky (sync never derives out of it);
+    pool FAIL stays an explicit actor event (runner error paths), never
+    derived from lane states.
+  * no legal path -> SwarmError(E_CONTRACT): a real inconsistency, surfaced.
+- swarm_run.py calls sync_pool at three existing sync points only (thin
+  wiring): when a correlation's run starts, after each task result is
+  applied, and at run end. The runner's own scheduling/admission is
+  untouched in this PR; capacity enforcement = the pool's recorded capacity
+  is passed as the run's max-parallel ceiling when the run targets the
+  pool's correlation (verify against resolve_max_parallel at build time).
+- Loop-back proof: a lane returning from DONE-adjacent rework
+  (CHANGES_REQUESTED -> IN_PROGRESS) while the pool sits in JOINING derives
+  DISPATCHING, and the walk fires loop_back — the F1 events name it.
