@@ -39,6 +39,33 @@ BLOCKING_PLAN = """# Blocking plan
 - AC: evidence must be non-empty
 """
 
+X1_PLAN = """# X1 PLAN — Store-aware degradation
+
+## Discuss (locked)
+- Source: INTEROPERABILITY program prompt §X1; Fabric W1 (check_frontier, fabric-absent line) and W7 (span tee) landed; W6 waiting taxonomy exists.
+- Store roles (law): Timescale=index, Greptime=ledger, Dragonfly/Redis=cache only, Hindsight=memory, LightRAG=docs recall (currently down — live fixture), TEI=embeddings, devnet=anchor.
+
+- Dependency named: Substrate store-health/capability surface (health gate 4B/4C). Swarm consumes graph_health reply per-store states when present; otherwise derives per-function state from its own call outcomes (mcp_call_outcome). No fork of Substrate work.
+
+## Design
+- New module swarm/store_capabilities.py (sole owner of the map):
+  - FUNCTIONS = (index,ledger,cache,memory,docs,embeddings,anchor), states up/degraded/down/unknown.
+  - refresh(env, health_reply=None): parse graph_health reply per-store states when present; else unknown.
+  - report_outcome(function, ok, kind): failure signals update that function's state; success recovers toward up.
+  - for_planning() / labels for orch_status + handover.
+- Tee spool: when ledger down, tee() spools locally with ledger-pending marks; drain_spool() posts + reconciles on recovery.
+- Consumers: fabric.check_frontier reports WHICH function unavailable; recall.fetch_pack serves stale-marked packs when memory/docs down; orch_status + bar render capability state; handover records degradations used.
+
+## Tests (new files, per unit)
+- tests/test_store_capabilities.py: map parse from health reply; outcome-driven transitions; no-hot-poll.
+- Tee spool tests (extend tests/test_substrate_tee.py fixtures or new file — owner decides, one file): ledger-down spools with marks; recovery drains with reconciliation marks.
+- Consumer tests: per-store kill fixtures — run completes with exactly declared degradations; handover lists them; frontier line names the function.
+- LightRAG-down live fixture: docs recall degrades to Hindsight-only with the mark.
+
+## Acceptance
+Per prompt §X1 Done: real run during the current LightRAG outage shows per-function degradation in its handover. CI green; PR to main, Greptile skip recorded.
+"""
+
 
 @pytest.fixture
 def state_dir(tmp_path):
@@ -127,9 +154,9 @@ def test_ledger_seq_citations_verify(state_dir):
     assert out["gate_evidence"]["refs"], out["gate_evidence"]
 
 
-def test_real_plan_x1_end_to_end_with_checker_rework(state_dir):
-    plan_path = REPO / ".planning/phases/X1-store-aware-degradation/PLAN.md"
-    assert plan_path.exists()
+def test_real_plan_x1_end_to_end_with_checker_rework(state_dir, tmp_path):
+    plan_path = tmp_path / "X1-PLAN.md"
+    plan_path.write_text(X1_PLAN, encoding="utf-8")
 
     def executor(unit, attempt):
         if attempt == 1:
