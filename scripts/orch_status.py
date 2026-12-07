@@ -284,14 +284,9 @@ def _status(ctx) -> dict:
     store = _open_read_store(ctx.root)
     tasks = store.list(correlation_id=corr) if store is not None else []
     where = {"db": str(db), "swarm_dir": str(db.parent)}  # D-04: absolute, cwd-independent
-    # SP-8 additive convergence: the loop's derived live state, fail-open. A
-    # missing store yields the stale-labelled document, never an exception.
-    try:
-        from swarm import live_truth as _live_truth
-
-        live_doc, live_stale, _live_reason = _live_truth.derive_live_truth_or_stale(ctx.root, correlation_id=corr)
-    except Exception:  # noqa: BLE001 - the derived live view never breaks the status route
-        live_doc, live_stale = None, True
+    # Parity law (SW-1): the default _status wire is frozen against the Rust
+    # engine and byte-identical to origin/main — the derived live view lives
+    # only in the Python-only --cross-project surface (and swarm_live).
     if not tasks or store is None:  # no Task Store file yet (none is created), or no task for this correlation
         try:  # X4 presence (advisory): no lanes, so the block is static; never fails status
             import time as _presence_time
@@ -305,8 +300,6 @@ def _status(ctx) -> dict:
             "tasks": [],
             "capabilities": _capability_state(),
             "presence": _empty_presence,
-            "live": live_doc,
-            "live_stale": live_stale,
             **where,
             "summary": "no tasks (run orch_plan.py first)",
         }
@@ -372,8 +365,6 @@ def _status(ctx) -> dict:
         "events": event_count,
         "capabilities": _capability_state(),
         "presence": presence,
-        "live": live_doc,
-        "live_stale": live_stale,
         **where,
         "summary": "\n".join(lines),
     }

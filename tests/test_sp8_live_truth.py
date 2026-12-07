@@ -299,20 +299,35 @@ def test_orch_status_cross_project_cli(tmp_path, monkeypatch):
 
 
 def test_orch_status_and_swarm_live_converge_on_derived_state(tmp_path, monkeypatch):
-    """Both readers report the same running/queued shape from the Task Store."""
+    """Scoped convergence: the default wire stays byte-stable (no live keys);
+    the opt-in --cross-project surface and swarm_live carry the derived view."""
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
     store = _seed_store(tmp_path)
     store.close()
     live = _live_path(tmp_path)
     assert live.exists()
-    live.unlink()  # force the derive path for both readers
+    live.unlink()  # force the derive path for the derived readers
 
     r1 = run_script("orch_status.py", "--root", str(tmp_path), "--correlation-id", "c1", "--json",
                     env={"SWARM_DIR": str(tmp_path / ".swarm")})
     assert r1.returncode == 0, r1.stderr
     status = json.loads(r1.stdout)
-    assert status["live_stale"] is False
-    assert {r["task_id"]: r["state"] for r in status["live"]["runs"]} == {"T-run": "running", "T-q": "queued"}
+    # Parity law (SW-1): the default wire carries no live/live_stale keys and
+    # equals the control dict (the frozen origin/main key set) exactly.
+    assert "live" not in status and "live_stale" not in status
+    control_keys = {"agent", "script", "status", "correlation_id", "tasks", "counts", "escalated",
+                    "complete", "events", "capabilities", "presence", "db", "swarm_dir", "summary"}
+    assert set(status) == control_keys
+    assert {r["task_id"]: r["state"] for r in status["tasks"]} == {"T-run": "IN_PROGRESS", "T-q": "PLANNED"}
+
+    r1b = run_script("orch_status.py", "--root", str(tmp_path), "--cross-project", "--json",
+                     env={"SWARM_DIR": str(tmp_path / ".swarm")})
+    assert r1b.returncode == 0, r1b.stderr
+    cross = json.loads(r1b.stdout)
+    assert cross["stale"] is False
+    graphs = {g["correlation_id"]: g for g in cross["graphs"]}
+    assert graphs["c1"]["running"] == ["T-run"]
+    assert graphs["c2"]["blocked"] == [{"task_id": "T-blocked", "state": "BLOCKED", "unmet_deps": ["T-b"]}]
 
     r2 = run_script("swarm_live.py", "--root", str(tmp_path), "--correlation-id", "c1", "--json",
                     env={"SWARM_DIR": str(tmp_path / ".swarm")})
