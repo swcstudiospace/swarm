@@ -63,6 +63,8 @@ jobs:
           EVENT_PR: ${{ github.event.pull_request.number }}
           INPUT_PR: ${{ inputs.pr_number }}
           INPUT_REF: ${{ inputs.head_ref }}
+          INPUT_SHA: ${{ inputs.head_sha }}
+          INPUT_AUTHOR: ${{ inputs.head_author }}
           EVENT_REF: ${{ github.event.pull_request.head.ref }}
           EVENT_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_AUTHOR: ${{ github.event.pull_request.user.login }}
@@ -70,10 +72,21 @@ jobs:
           set -euo pipefail
           pr="${EVENT_PR:-$INPUT_PR}"
           ref="${EVENT_REF:-$INPUT_REF}"
-          sha="${EVENT_SHA:-}"
-          author="${EVENT_AUTHOR:-}"
+          sha="${EVENT_SHA:-$INPUT_SHA}"
+          author="${EVENT_AUTHOR:-$INPUT_AUTHOR}"
           if [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
-            read -r ref sha author <<< "$(gh pr view "$pr" --json headRefName,headRefOid,author --jq '[.headRefName, .headRefOid, .author.login] | @tsv')"
+            if ! pr_tsv="$(gh pr view "$pr" --json headRefName,headRefOid,author --jq '[.headRefName, .headRefOid, .author.login] | @tsv')"; then
+              echo "could not resolve PR #$pr with gh" >&2
+              exit 1
+            fi
+            read -r resolved_ref resolved_sha resolved_author <<< "$pr_tsv"
+            if [ -z "$ref" ]; then ref="$resolved_ref"; fi
+            if [ -z "$sha" ]; then sha="$resolved_sha"; fi
+            if [ -z "$author" ]; then author="$resolved_author"; fi
+          fi
+          if [ -z "$pr" ] || [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
+            echo "unresolved PR coordinates: number, ref, sha and author must all be non-empty" >&2
+            exit 1
           fi
           echo "number=$pr" >> "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -88,7 +101,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: latest
+          bun-version: "1.4.0"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -169,52 +182,39 @@ jobs:
       # as fixer changes, so both are excluded from this clone's git status.
       - name: Exclude reviewer artifacts from the target tree
         run: |
-          printf '.muse-reviewer/\nmuse-review.json\n' >> .git/info/exclude
+          printf '.muse-reviewer/\nmuse-review.json\nmanifest.json\nmuse-download\nmuse-sha.txt\n' >> .git/info/exclude
 
       - name: Install reviewer dependencies
         working-directory: .muse-reviewer
         run: bun install --frozen-lockfile
 
-      # Subscription auth for the headless CLI is its credentials FILE, not an
-      # env var: the muse CLI reads ~/.config/muse/auth.json and does not read
-      # MUSE_OAUTH_TOKEN (verified against the CLI itself on 2026-12-08: an env
-      # token with no login file gives the identical "missing meta credentials"
-      # error, and a dummy file in the CLI's own schema is accepted and taken
-      # to the subscription login path). Materialize the file here from the
-      # MUSE_OAUTH_TOKEN secret, in the schema the CLI writes itself
-      # (schema_version 1; providers.meta; mechanism "oauth" selects the login
-      # path; api_key is schema-required and carries the same token), mode
-      # 0600, runner-ephemeral. The secret stays masked and is never echoed;
-      # the file is never committed or uploaded. Without the secret the step
-      # is a no-op note and the driver still fails closed (REQ-MR-04).
+      # Subscription auth for the headless CLI is its credentials FILE: the
+      # muse CLI reads ~/.config/muse/auth.json and does not read
+      # MUSE_OAUTH_TOKEN (verified against the CLI itself on 2026-12-08). The
+      # owner enrolled the org secret MUSE_AUTH_JSON - the contents of a real
+      # `muse login` auth.json from the subscription host, proven portable
+      # (a scratch-HOME copy reports the subscription tier in `muse usage`
+      # and answers `muse exec`). Materialize it here at mode 0600,
+      # runner-ephemeral; the value comes only from the secrets context
+      # (masked), is never echoed, committed or uploaded. The preflight fails
+      # the job closed when the file does not authenticate. Without the
+      # secret the step is a no-op note and the driver still fails closed
+      # (REQ-MR-04). MUSE_OAUTH_TOKEN remains the driver's own token gate.
       - name: Install Muse credentials
         env:
-          MUSE_OAUTH_TOKEN: ${{ secrets.MUSE_OAUTH_TOKEN }}
+          MUSE_AUTH_JSON: ${{ secrets.MUSE_AUTH_JSON }}
         run: |
-          if [ -n "$MUSE_OAUTH_TOKEN" ]; then
+          if [ -n "$MUSE_AUTH_JSON" ]; then
             mkdir -p "$HOME/.config/muse"
-            python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          token = os.environ["MUSE_OAUTH_TOKEN"]
-          auth = {
-              "schema_version": 1,
-              "providers": {
-                  "meta": {
-                      "access_token": token,
-                      "api_key": token,
-                      "mechanism": "oauth",
-                      "obtained_via": "device_code",
-                      "subs_active": True,
-                  }
-              },
-          }
-          Path(os.path.expanduser("~/.config/muse/auth.json")).write_text(json.dumps(auth))
-          PY
+            printf '%s' "$MUSE_AUTH_JSON" > "$HOME/.config/muse/auth.json"
             chmod 600 "$HOME/.config/muse/auth.json"
-            echo "Muse credentials file materialized from the MUSE_OAUTH_TOKEN secret."
+            if ! "$RUNNER_TEMP/bin/muse" usage >/dev/null 2>&1; then
+              echo "muse preflight failed: the enrolled credentials did not authenticate" >&2
+              exit 1
+            fi
+            echo "Muse credentials installed from the MUSE_AUTH_JSON secret; preflight ok."
           else
-            echo "No MUSE_OAUTH_TOKEN secret: the review child will fail closed unless the runner already holds a Muse login."
+            echo "No MUSE_AUTH_JSON secret: the review child will fail closed unless the runner already holds a Muse login."
           fi
 
       # The gate end to end (reviewer checkout's src/ship/muse-ci.ts, run with
