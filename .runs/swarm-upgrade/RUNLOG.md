@@ -142,3 +142,42 @@
      fix commit 48ba701a. Round 3 re-review on 48ba701a: see next entry.
 - CI on the rebased head: the supply-chain failure was RUSTSEC-2026-0649/0650,
   pre-existing on main and fixed by #121 — the rebase picks the fix up.
+
+## Execution log — SWU-1 part 1, CI + review close-out (2026-12-08 ~06:20–07:10 AEDT)
+
+- Review round 3 (head 48ba701a, after the ValueError fix): genuine 5/5,
+  no comments (local reproduction, fixed reviewer b36bc9d8).
+- CI run 47897404068 on 48ba701a: PASS browser, clippy, install-and-gate,
+  parity-rust (17m6s), scheduler (13m1s), supply-chain (serde fix #121
+  confirmed working), wheel. FAIL: (a) Ultrathink Muse Review — the known
+  gate defect, no score, replaced by the local genuine 5/5 above;
+  (b) rust (33m50s) — gsd-adapter/gsd-sandbox sandbox_engine tests: the
+  guest built by the pinned toolchain does not verify against the committed
+  pin crates/gsd-sandbox/guest-module.sha256 (849f57f5...); every
+  verified-guest test fails, every pin-mismatch-failover test passes.
+  PRE-EXISTING: ci.yml has failed on main's last 4 runs (f6de8a2 and
+  1335257 included), rust job red on main. PR #120 touches no Rust/WASM.
+  Repair = rebuild guest under toolchain 1.98.1 + re-pin (SWU-7 territory;
+  needs a build to obtain the true digest — VPS disk blocks local cargo).
+  (c) test (43m30s): 2 failed / 21768 passed — one is MY guard-seam pin
+  (test_table_ids_still_pinned_and_versions_match; the pin's purpose is to
+  force deliberate updates) and one is pre-existing
+  (test_ci_workflows muse-review.yml policy; reproduced failing on a
+  pristine origin/main worktree, receipt /tmp/maincheck.log on the VPS).
+- Guard pin updated (swarm.workpool v1 added to the pinned tuple/dict),
+  commit 2fea05e8; the four affected test files pass locally (59 tests).
+  Review round 4 on the new head 2fea05e8: genuine 5/5, no comments.
+  Fresh CI run 47905969895 in flight at report time; expected shape: all
+  green except the review check (defect), rust (pre-existing guest pin),
+  and the test job's single pre-existing muse-review.yml failure.
+- MERGE HELD for a parent/owner decision: merging over (b)+(c-pre-existing)
+  is a documented-exception call above this session's authority (the brief
+  sanctions only the review-defect workaround). Recommendation in the
+  boundary report: approve the exception for #120 (every PR-caused check is
+  green; both reds are main's own, with receipts), or sequence a guest
+  re-pin repair PR first — which also unblocks every later SWU PR.
+- Notion mirror COMPLETE: 41 pages (program + 10 issues + 30 sub-issues),
+  Sub-Items relations linked; page map in .runs/swarm-upgrade/notion-pages.json.
+- Baseline full-suite pytest on pristine main (started Phase 0) still
+  running on the loaded host at last check; CI receipts supersede it.
+- SWU-1 sub-issue (a) SPE-46167 is the part-1 scope; it closes when #120 merges.
