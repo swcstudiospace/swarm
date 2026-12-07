@@ -119,12 +119,15 @@ def test_every_catalogue_name_evaluates_without_raising():
 # --- conformance ------------------------------------------------------------------
 
 def test_table_ids_still_pinned_and_versions_match():
-    assert loop_contract.TABLE_IDS == ("swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.workbook")
+    assert loop_contract.TABLE_IDS == (
+        "swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.workbook", "swarm.workpool",
+    )
     assert loop_contract.TABLE_VERSIONS == {
         "swarm.taskstore": "1",
         "swarm.lifecycle": "1",
         "swarm.workflow": "1",
         "swarm.workbook": "2",
+        "swarm.workpool": "1",
     }
     tables = loop_contract.extract_tables()
     assert set(tables) == set(loop_contract.TABLE_IDS)
