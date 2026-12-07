@@ -43,7 +43,7 @@ concurrency:
 jobs:
   muse-review:
     name: Ultrathink Muse Review
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     # The driver's write grants, job-scoped: push fix-loop commits, post the
     # verdict check run, arm auto-merge. Everything else stays read/none.
