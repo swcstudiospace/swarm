@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -142,11 +143,13 @@ def test_gate_factory_default_is_the_registered_one() -> None:
 def test_missing_binary_fails(tmp_path: Path) -> None:
     missing = tmp_path / "nope" / "gsd_engine"
     result = subprocess.run(
-        [sys.executable, str(CHECK_SCRIPT), "--bin", str(missing), "--root", str(tmp_path)],
+        [sys.executable, str(CHECK_SCRIPT), "--bin", str(missing), "--root", str(tmp_path), "--json"],
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 1, result.stderr
-    assert "missing" in result.stderr and "cargo build -p gsd-adapter --bin gsd_engine" in result.stderr
+    body = json.loads(result.stdout)
+    assert body["status"] == "fail"
+    assert "missing" in body["message"] and "cargo build -p gsd-adapter --bin gsd_engine" in body["message"]
 
 
 def test_non_executable_binary_fails(tmp_path: Path) -> None:
@@ -154,11 +157,13 @@ def test_non_executable_binary_fails(tmp_path: Path) -> None:
     binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     os.chmod(binary, 0o644)
     result = subprocess.run(
-        [sys.executable, str(CHECK_SCRIPT), "--bin", str(binary), "--root", str(tmp_path)],
+        [sys.executable, str(CHECK_SCRIPT), "--bin", str(binary), "--root", str(tmp_path), "--json"],
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 1, result.stderr
-    assert "not executable" in result.stderr
+    body = json.loads(result.stdout)
+    assert body["status"] == "fail"
+    assert "not executable" in body["message"]
 
 
 def _fake_binary_and_rust(tmp_path: Path, binary_newer: bool) -> Path:
@@ -177,18 +182,22 @@ def _fake_binary_and_rust(tmp_path: Path, binary_newer: bool) -> Path:
 def test_stale_binary_fails(tmp_path: Path) -> None:
     binary = _fake_binary_and_rust(tmp_path, binary_newer=False)
     result = subprocess.run(
-        [sys.executable, str(CHECK_SCRIPT), "--bin", str(binary), "--root", str(tmp_path)],
+        [sys.executable, str(CHECK_SCRIPT), "--bin", str(binary), "--root", str(tmp_path), "--json"],
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 1, result.stderr
-    assert "stale" in result.stderr
+    body = json.loads(result.stdout)
+    assert body["status"] == "fail"
+    assert "stale" in body["message"]
 
 
 def test_fresh_executable_binary_passes(tmp_path: Path) -> None:
     binary = _fake_binary_and_rust(tmp_path, binary_newer=True)
     result = subprocess.run(
-        [sys.executable, str(CHECK_SCRIPT), "--bin", str(binary), "--root", str(tmp_path)],
+        [sys.executable, str(CHECK_SCRIPT), "--bin", str(binary), "--root", str(tmp_path), "--json"],
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    assert str(binary) in result.stdout
+    body = json.loads(result.stdout)
+    assert body["status"] == "ok"
+    assert body["binary"] == str(binary)
