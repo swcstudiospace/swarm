@@ -1,7 +1,7 @@
 {
  "contract": "loop-contract",
  "contract_version": "1",
- "digest": "49649d2591caef006686268c6914c4ad46f076c5fb340cab5f2ac05cbdb252ef",
+ "digest": "9d042ab71bd6ca77b353c397042ab8f3bfe3704a8bc90d1945c51df255470083",
  "guards": {
   "fsm.fail-closed": {
    "description": "Unknown states and unlisted (from, to) pairs are refused with no state change (swarm.fsm.allowed / require_legal; every table's callers).",
@@ -974,6 +974,124 @@
      "verification",
      "passed_with_recorded_debt"
     ]
+   ],
+   "version": "1"
+  },
+  "swarm.workpool": {
+   "digest": "db76a09d3b7901232ca5d013e33e295f00e37fd081c65690183bfd0c87949a89",
+   "events": [
+    "all_lanes_terminal",
+    "begin_dispatch",
+    "cancel",
+    "fail",
+    "hold",
+    "join_complete",
+    "lane_running",
+    "loop_back",
+    "resume"
+   ],
+   "kind": "event-transitions",
+   "states": [
+    "cancelled",
+    "completed",
+    "dispatching",
+    "failed",
+    "formed",
+    "held",
+    "joining",
+    "running"
+   ],
+   "terminal": [
+    "cancelled",
+    "completed",
+    "failed"
+   ],
+   "transitions": [
+    {
+     "event": "all_lanes_terminal",
+     "from": "dispatching",
+     "to": "joining"
+    },
+    {
+     "event": "cancel",
+     "from": "dispatching",
+     "to": "cancelled"
+    },
+    {
+     "event": "fail",
+     "from": "dispatching",
+     "to": "failed"
+    },
+    {
+     "event": "hold",
+     "from": "dispatching",
+     "to": "held"
+    },
+    {
+     "event": "lane_running",
+     "from": "dispatching",
+     "to": "running"
+    },
+    {
+     "event": "begin_dispatch",
+     "from": "formed",
+     "to": "dispatching"
+    },
+    {
+     "event": "cancel",
+     "from": "formed",
+     "to": "cancelled"
+    },
+    {
+     "event": "cancel",
+     "from": "held",
+     "to": "cancelled"
+    },
+    {
+     "event": "resume",
+     "from": "held",
+     "to": "dispatching"
+    },
+    {
+     "event": "fail",
+     "from": "joining",
+     "to": "failed"
+    },
+    {
+     "event": "join_complete",
+     "from": "joining",
+     "to": "completed"
+    },
+    {
+     "event": "loop_back",
+     "from": "joining",
+     "to": "dispatching"
+    },
+    {
+     "event": "all_lanes_terminal",
+     "from": "running",
+     "to": "joining"
+    },
+    {
+     "event": "cancel",
+     "from": "running",
+     "to": "cancelled"
+    },
+    {
+     "event": "fail",
+     "from": "running",
+     "to": "failed"
+    },
+    {
+     "event": "hold",
+     "from": "running",
+     "to": "held"
+    },
+    {
+     "event": "loop_back",
+     "from": "running",
+     "to": "dispatching"
+    }
    ],
    "version": "1"
   }
