@@ -229,4 +229,11 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           HEAD_REF: ${{ steps.pr.outputs.ref }}
           PR_AUTHOR_LOGIN: ${{ steps.pr.outputs.author }}
+          # Muse Code Review App identity (identity cutover): when the org
+          # secrets exist, the driver posts the verdict check run, the verdict
+          # comment and the fix pushes as muse-code-review[bot]; when they
+          # are absent it keeps the workflow-token identity, so this file
+          # can land before the secrets do.
+          MUSE_BOT_APP_ID: ${{ secrets.MUSE_BOT_APP_ID }}
+          MUSE_BOT_PRIVATE_KEY: ${{ secrets.MUSE_BOT_PRIVATE_KEY }}
         run: bun ./.muse-reviewer/src/ship/muse-ci.ts
