@@ -1,0 +1,313 @@
+Program our codebases code quality and programming patterns State-of-the-Art, Best-in-Class, Production-Grade and Enterprise-Ready. Please program our Linear Issues and Sub Issues through Notion for GSD-Cores Phases on outstanding Milestones. Please ask our blocking questions through HITL and merge our code to the Main branch via PR's using Muse Code Review to achieve 5/5 Confidence Scores with all Green CI's.
+
+================================================================================
+PROJECT: agent-swarm — UPGRADE PROGRAM (SWU-1..SWU-10): workpools that work,
+workbook-first dispatch, and the Anda-era fabric — Swarm upgraded to leverage
+what Realm, Ultrathink, Substrate and Anda Brain have become
+REPO: agent-swarm (swcstudiospace/swarm). Executed by Muse sessions on the
+VPS (Omp is NOT used), dedicated worktree /root/wt/swarm-upgrade, program
+branch feat/swarm-upgrade-program, merging to main via PRs. GSD-Core owns the
+outer loop (milestone, phases, discuss as the only question layer,
+plan-checker + verify-work gates); poteto-mode executes inside each phase.
+Ship rule: Muse Code Review to a GENUINE 5/5 AND all CI green; Greptile
+skipped (standing policy, recorded). Built / wired / live are three different
+claims — every SUMMARY states which one it is making.
+================================================================================
+
+--------------------------------------------------------------------------------
+1. FORENSIC STATE (verified live 2026-12-08 against origin/main f6de8a2;
+   correct the record if wrong)
+--------------------------------------------------------------------------------
+- FOUR programs have landed on main since 2026-11-28: the ten-phase upgrade
+  (Prompt 2), the Fabric program 2B (W1–W8), the Interoperability program 2C
+  (X1–X10), the FSM program (SW-1..SW-10, PRs #96–#111, closeout hash
+  ae17a759…), AND the Specialisation program 2D (SP-1..SP-10, PRs #112–#114,
+  branches sp/v25-*). This program does not renumber or redo any of them; it
+  builds the layer they left unbuilt, minimal, or local-only — named per item.
+- THE WORKPOOL DOES NOT EXIST as an engine object. The word survives only as
+  an Omp-session concept ("workpool child" in the swarm-orchestrate skill —
+  an Omp subagent context) and one line in docs/graph-intake.md. In the
+  engine, telemetry.py projects a run as ONE pool record whose pool_id is a
+  synonym for the correlation id, and parallelism is scheduler waves over
+  taskstore tasks. There is no object that owns decomposition (task ->
+  subtask DAG), concurrent lane execution against capacity, per-lane FSM
+  state and join semantics. The operator's described capability — decompose,
+  then run subtasks concurrently in parallel, tracked — is SWU-1.
+- WORKBOOKS ARE OPT-IN, NOT A PRE-FLIGHT. orch_plan resolves workbook refs
+  and briefs can carry a "Required workbooks" header (W2); steps are Loop
+  Contract citizens (SW-8); pstack bundles run as gate lanes (SP-2). But
+  nothing in the dispatch path enforces the operator's sequence — select
+  subagent, run its poteto-mode workbook, THEN use tools and skills. A lane
+  can reach tool-bearing work without its workbook pre-flight ever opening.
+  That mechanism is SWU-2.
+- ANDA BRAIN: ZERO Swarm-side presence (every grep hit is a false positive:
+  "standalone", "mandatory"). Substrate-side, the Cognitive Nexus exists
+  (substrate PR #291; its Wave B live-wiring PR is substrate's own program)
+  and is reached only through Substrate's surfaces. SWU-3 builds Swarm's
+  consumption — Nexus-routed recall in dispatch packs, salient-memory
+  commits from runs — fail-open, provenance-labelled. LIVE status depends on
+  Substrate's Nexus enablement + the substrate-mcp redeploy; until then
+  SWU-3 is built + wired against the contract, and says so.
+- PROFILE STORES ARE LOCAL, BY THEIR OWN ADMISSION. SP-2's pstack verdict
+  cache "degrades to a local dict fallback (backend == local-fallback)" —
+  DragonflyDB is named, never used. Lane lessons stay profile-local:
+  lane_lessons.offer (the governed Substrate write-back) "is not used".
+  SP-6's frontier cache is likewise unmeasured against the real plane.
+  SWU-4 wires these to the fabric planes that actually exist.
+- CONFIDENCE ROUTES NOTHING in Swarm. Confidence exists only as a handover
+  verification field (0..1 schema). Agent selection is capability -> agent;
+  outcome history informs wave ORDER (W1.2) but never WHO gets a node, and
+  no confidence floor can raise an HTIL question. SWU-5.
+- REALM LANES ARE CONTRACT-PROVEN, NOT SPAWN-WIRED. swarm/realm.py's own
+  header: exec_in_sandbox "is NOT wired into the interactive session spawn
+  in this slice. Wiring into the session spawn is the UAT step." SWU-6 is
+  that step, coordinated with the connection program's WS1 (per-project
+  Realm sandboxes for Muse sessions — in flight in parallel).
+- THE ENGINE: SP-7 landed the cited-decisions registry (engine_defaults.py
+  — every Route.default is now a recorded decision) and CI builds
+  gsd_engine per run with a freshness gate (scripts/check_engine_binary.py).
+  But NO route defaults to Rust, the binary is not installed at any stable
+  host path, and on the host every default route still answers in Python.
+  The PyO3 _native path remains the real Rust surface, under the SW-1 law:
+  the effects stay Python (Rust returns an effects manifest; Python
+  replays it). SWU-7 finishes the plug-in, data-first.
+- HTIL: Swarm models HTIL waits and burn (W4.3, SW-9's waiting-on-bus) and
+  Substrate hosts the shared bus (F6). The answer-consumption half — a bus
+  answer driving a scheduler transition — plus Ultrathink-uplift-origin
+  plan intake, is SWU-8.
+- DOGFOOD DEBT STILL OPEN: SP-9 built the self-hosting machinery
+  (self_host.py, project_state.py) but the main checkout's
+  .planning/STATE.md is STILL the 2026-11-28 v2.4 fossil. SWU-10 pays it.
+- CONNECTION PROGRAM (Wave B, parallel): WS3 LANDED 2026-12-08 —
+  custom.swarm admits swarm_dispatch / swarm_transition / swarm_ingest, so
+  Muse dispatches are recordable in the Task Store with a completed
+  proof run (correlation muse-ws3-20261208-proof1). This program builds on
+  that binding; it does not duplicate it. WS2 is deployment-blocked on a
+  substrate-mcp redeploy (their coordination, not this program's scope).
+- HOST REALITY: VPS root disk 98% full (~8.7 GiB free, below the
+  cargo-freeze-guard's 10 GiB freeze threshold). Local cargo builds are
+  effectively frozen; Rust builds happen in CI. The Python suite runs
+  locally (native extension present). Disk pressure is reported, never
+  "fixed" by deleting anything outside this repo's own build output.
+- STORE ROLES (Substrate ADR law, unchanged): TimescaleDB = coordination
+  index (plain Postgres, no hypertables without rehearsal); GreptimeDB =
+  append-only hash-chained ledger (agent_events) + anchors; DragonflyDB =
+  cache only (closed cache classes); Hindsight = derived memory; LightRAG =
+  docs recall (ADR 0013 still the owner's, pending); Solana devnet =
+  roots/counts only, never content. Swarm touches stores ONLY through
+  Substrate's surfaces — no direct clients, no Swarm-held keys.
+
+--------------------------------------------------------------------------------
+2. HOW TO WORK (gsd-poteto, standing)
+--------------------------------------------------------------------------------
+- GSD-CORE owns structure: this program is one milestone, phases SWU-1..10
+  in dependency order, one PLAN per phase, discuss as the only question
+  layer, plan-checker and verify-work as the only gates. Linear issues +
+  sub-issues (project P-SPE-13) mirrored as Notion pages (Agent Task Graph).
+- POTETO-MODE executes inside each phase: playbook matched per plan,
+  principles applied by name (prove-it-works, fix-root-causes,
+  explain-the-number, sequence-verifiable-units,
+  test-behaviour-not-implementation, guard-the-context-window,
+  make-operations-idempotent, separate-before-serializing-shared-state),
+  deslop before commit, no-comments before review.
+- ONE-WRITER / FAIL-OPEN laws stand: Ultrathink's FSM is phase truth,
+  Swarm's taskstore is task truth, Substrate records and serves; every
+  fabric/Realm integration degrades Swarm when absent — it never halts it,
+  and the degraded mode is named in the phase that builds it.
+- HONESTY: no claim of done without the command and its exit code (PD-1);
+  no gate, test or parity harness weakened to go green (PD-3); no secrets
+  in code, logs or reports (PD-4); destructive acts only via HITL (PD-5).
+  Blocking questions go through HITL to the operator immediately — scope
+  is never parked silently.
+- BATTERY per PR: ruff, full pytest, coverage floors, registry checks
+  (tool/skill/docs drift), bun TS suites, cargo legs in CI — i.e. ci.yml
+  green in full, plus Muse Review at a genuine 5/5. The review Bot waits
+  for green CI before merging (owner's ruling 2026-12-08).
+
+--------------------------------------------------------------------------------
+3. THE TEN ENHANCEMENTS (dependency order)
+--------------------------------------------------------------------------------
+SWU-1 THE WORKPOOL, FIRST-CLASS (the operator's headline; foundation).
+  A named, persisted Workpool object in the engine: created at intake from
+  a task or graph (graph_compiler DAG), it owns decomposition (task ->
+  subtask DAG with typed refusals inherited from graph intake), capacity
+  (host-admission-aware, Phase-3 machinery), lanes (one per runnable
+  subtask, each a taskstore task under the pool), per-lane FSM state
+  emitted in the F1 Loop Contract envelope, and join semantics (wave
+  barriers, declared loop-backs re-opening the right lanes). The pool has
+  its own lifecycle FSM (formed -> dispatching -> running -> joining ->
+  completed / held / failed) registered in the Loop Contract registry.
+  Scheduler waves become the pool's execution cadence — an evolution of
+  the wave scheduler, not a replacement. Telemetry/live view project FROM
+  pool records: pool_id stops being a synonym for correlation_id (a
+  correlation may hold several pools).
+  Done when: one real decomposed task runs as a workpool with >= 3
+  concurrent lanes, capacity honoured under a lowered cap, a loop-back
+  re-opening exactly the dependent lanes, pool state re-derived identically
+  after a restart — all shown from the pool's own record.
+
+SWU-2 WORKBOOK-FIRST DISPATCH (the poteto pre-flight, enforced).
+  The operator's sequence as a mechanism in the dispatch path: selecting a
+  subagent for a node issues a dispatch ticket binding (agent, node
+  archetype, poteto-mode workbook). The workbook is resolved from
+  Substrate's registry with digest verification (W2 contract); its
+  pre-flight steps must reach check-passed before the lane's tool/skill
+  surface is released — the claim gains a tools-released state that only
+  the pre-flight can open. A tool-bearing result ingested before release
+  is refused with a typed finding naming the unopened step. Mandatory for
+  pstack-profile work; other profiles opt in per archetype. Delta rework
+  inherits W2 semantics (passed steps stand by digest).
+  Done when: one real pstack-shaped unit runs select -> workbook
+  pre-flight -> tools released -> completion, a pre-release ingest is
+  refused on record, and the gate verdict cites the pre-flight.
+
+SWU-3 ANDA BRAIN IN THE LOOP (Nexus-routed dispatch intelligence).
+  Swarm-side consumption of Substrate's Cognitive Nexus, through
+  Substrate's surfaces only: (a) dispatch-time recall — the assignment
+  pack blends Hindsight lessons, LightRAG doc recall and Nexus-routed
+  recall (Substrate's Nexus composition) with per-source provenance on
+  every item; (b) salient-memory commit — run outcomes crossing a salience
+  bar (failures, loop-backs, gate rejections, first-of-kind successes) are
+  offered as Nexus salient memories through Substrate's commit path,
+  hash-only payloads per ADR 0004/0006; (c) capability-map degradation
+  (X1 pattern): Nexus dark or fabric absent = today's packs, evented.
+  Done when: fixture + contract proofs pass, packs carry Nexus provenance
+  labels, salience fixtures commit exactly the crossing outcomes — and,
+  if Substrate's Nexus is live by then, one real Nexus-routed pack is
+  shown; if not, the SUMMARY says built + wired, not live, and names the
+  substrate-side dependency.
+
+SWU-4 FABRIC-BACKED PROFILE STORES (SP-2/SP-6 made real).
+  Wire the named-but-local fallbacks to the real planes, through
+  Substrate's surfaces: (a) the pstack verdict cache moves to the
+  DragonflyDB cache class (generation invalidation exactly as SP-2
+  designed; the local dict remains only as the declared, evented degraded
+  mode); (b) lane lessons are written back through the governed path
+  (lane_lessons.offer) so they land in Hindsight and are recallable by
+  later sessions, not just this process; (c) the frontier cache is
+  measured against the real cache plane — hit rate, staleness bound and
+  wave-latency effect published per run (SP-6's missing numbers).
+  Done when: a second run of the same diff is measurably cheaper on a
+  fabric cache hit; a lesson written in run one is recalled in run two's
+  pack through the fabric (not the local store); the frontier numbers are
+  in the phase SUMMARY.
+
+SWU-5 CONFIDENCE-ROUTED SUBAGENT SELECTION.
+  Selection consumes evidence: per-agent / per-archetype outcome history
+  (the cross-project corpus through Substrate, plus local taskstore
+  history) and the run's confidence signals (handover verification
+  confidence, first-pass gate rates) route each node — high-confidence
+  pairs fast-path; low-confidence pairs get a stronger or paired agent, a
+  mandatory workbook with stricter gates (SWU-2), or — below a confidence
+  floor on a high-blast node (blast_radius) — an HTIL question before
+  dispatch. Every routing decision lands in the plan record with its
+  evidence (explain-the-number); routing is advisory to the FSM, never a
+  side channel around it.
+  Done when: fixture histories flip a routing decision both ways, a
+  floor breach raises the HTIL item, and one real run's plan record shows
+  a confidence-driven choice with its numbers.
+
+SWU-6 REALM LANES, WIRED INTO SPAWN (W3's open step, finished).
+  exec_in_sandbox wired into the session spawn path: a workpool lane with
+  a sandbox requirement executes inside the Realm sandbox over Realm's
+  MCP surface; Realm checkpoint pairs become joint restore points a
+  rework loop can roll back to (SP-5's design, made provable); the
+  evidence join (task -> sandbox session -> graph) is emitted to the tee.
+  Fail-closed semantics unchanged: an inactive sandbox is a typed
+  REALM_NOT_ACTIVE lane failure — never a silent host fallback. Placement
+  coordinates with the connection program's WS1 sandboxes where they
+  exist; otherwise the existing agent-swarm project sandbox is the proof
+  ground. Realm is consumed through its MCP/CLI seams only, never modified.
+  Done when: one real sandboxed lane runs end-to-end — placed, executed
+  in-sandbox, looped back to a checkpoint pair, closed with its evidence
+  chain followable in the records (the W3 done-gate, met live).
+
+SWU-7 THE ENGINE, HONESTLY PLUGGED IN (gsd_engine as a host runtime).
+  Finish SP-7: (a) the CI-built gsd_engine is installed to a stable host
+  path, SHA-256 pinned (GSD_ENGINE_BIN_SHA256 enforced for all routes —
+  the Prompt-2 Phase 2.4 design); a missing or mismatched binary on a
+  rust-default route is a loud E-DEP event, never a silent fallback;
+  (b) exactly the routes the in-repo shadow data names as hot (expected:
+  frontier computation, envelope validation, trace assembly — verified
+  against the data, not assumed) flip to rust-default under the
+  effects-manifest discipline (the effects stay Python); (c) before/after
+  latency published from engine.route telemetry for a real run. Any named
+  path the data does not support stays python by recorded decision.
+  Done when: the digest for one real run names the engine per route, the
+  flipped routes answer in Rust with parity green, and the pin refuses a
+  corrupted binary on record.
+
+SWU-8 HTIL BUS, FULLY JOINED + ULTRATHINK UPLIFT INTAKE (F6 completed).
+  (a) Swarm's blocking questions (SWU-5 confidence floors, workbook
+  ambiguities, gate approvals, admission questions) publish to Substrate's
+  shared HTIL bus with shape fingerprints, and answers routed back drive
+  scheduler transitions (resume / rework / escalate) as contract events —
+  waiting-on-bus with its burn in the live view (SW-9 taxonomy, made
+  live). (b) Uplift intake: a swarm plan may originate from an Ultrathink
+  uplift session (the client-driven loop); plan records cite the uplift
+  session id + graph id, closing the trace uplift -> graph -> workpool
+  (SWU-1) -> lanes.
+  Done when: an HTIL round-trip (question -> bus -> answer -> transition)
+  is demonstrated on a real run, and one plan record cites its uplift
+  session end-to-end.
+
+SWU-9 WORKPOOL OBSERVABILITY (five-layer trace + scorecard v2).
+  (a) Workpool events join the five-layer loop trace (F4) as first-class
+  spans — pool formed, lane claimed, pre-flight passed, tools released,
+  join, loop-back — envelope-native, so Substrate's assembly needs no
+  adaptation for them. (b) Scorecard v2 extends SW-10 per workpool:
+  decomposition quality (predicted vs actual lane count), parallelism
+  efficiency (effective vs offered), pre-flight catch rate (SWU-2),
+  confidence-routing accuracy (SWU-5 decisions vs outcomes), Nexus pack
+  usefulness (SWU-3 packs vs first-pass gate rate). Published per
+  milestone, from the corpus, like SW-10.
+  Done when: one workpool run's trace shows all five layers with pool
+  spans, and the scorecard v2 computes real numbers for this program's
+  own runs.
+
+SWU-10 DEVNET-ANCHORED WORKPOOL PROOFS, TO THE GATE + SELF-HOSTED
+  CLOSEOUT. (a) A workpool closeout produces the F5 train-format closeout
+  hash and a Solana-citable run proof (X6/X7 machinery) — machinery and
+  dry-run only, exactly like SB-6/UT-8: NOTHING is submitted to devnet;
+  the first real submit remains the operator's open decision (SPE-45268).
+  (b) The dogfood debt paid in fact: this program's milestone executes as
+  a Swarm graph, .planning/STATE.md is regenerated by the self_host
+  machinery and verified against git truth, and the program closeout is
+  reported FROM the graph + scorecard v2 (SWU-9) — including the list of
+  places the machinery could not carry its own program, filed as findings.
+  Done when: the closeout hash verifies against the train format, STATE.md
+  on disk describes THIS milestone truthfully, and the closeout report is
+  generated from the graph record.
+
+--------------------------------------------------------------------------------
+4. OUT OF SCOPE / STANDING RULES
+--------------------------------------------------------------------------------
+- No duplication of SW-1..10, W1–W8, X1–X10, SP-1..SP-10: this program
+  consumes their landings and names dependencies where they are pending.
+- No direct store clients, no Swarm-held keys, no devnet submissions from
+  Swarm's hand (SWU-10 builds to the gate only; SPE-45268 stands).
+- ADR 0013 remains the operator's decision; LightRAG's role is its current
+  one, worked within. Substrate's Nexus enablement and the substrate-mcp
+  redeploy are Substrate's program — SWU-3 builds against their contract.
+- Realm's seam law stands: MCP server + CLI only; Realm's tree is never
+  edited from this program. Sibling trees change only through their own
+  programs.
+- The capability policy bounds in agents.json (10–15 tools/skills) are a
+  safety property, not a tuning knob.
+- Local cargo builds are avoided while the host disk sits below the
+  freeze-guard threshold; Rust verification rides CI.
+
+--------------------------------------------------------------------------------
+5. DEFINITION OF DONE
+--------------------------------------------------------------------------------
+- All ten enhancements shipped as GSD phases: Linear issues + sub-issues
+  mirrored in Notion, PRs merged to main at genuine Muse Review 5/5 with
+  all CI green, Greptile skipped and recorded, VERIFICATION per phase,
+  SUMMARYs stating what was not done and which of built/wired/live applies.
+- Workpools are real: tasks decompose into subtask DAGs and run
+  concurrently in tracked lanes under a pool FSM (SWU-1); subagents are
+  chosen on evidence (SWU-5) and run their poteto workbooks before their
+  tools are released (SWU-2); the fabric's stores and Anda Brain are
+  consumed, not just named (SWU-3, SWU-4); sandboxed lanes execute where
+  they claim to (SWU-6); the engine question has a measured answer
+  (SWU-7); and the program's own closeout is its proof (SWU-9, SWU-10).
