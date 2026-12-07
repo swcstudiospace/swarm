@@ -54,7 +54,7 @@ jobs:
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
-      REVIEWER_REF: "9b612eb94113d0008704cc812bb01fda453cbe43"
+      REVIEWER_REF: "8ab7e8df7fa8b5919ceed64c6638de7e48e0e3c1"
     steps:
       - name: Resolve pull request
         id: pr
