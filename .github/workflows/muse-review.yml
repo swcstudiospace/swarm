@@ -54,7 +54,7 @@ jobs:
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
-      REVIEWER_REF: "8ab7e8df7fa8b5919ceed64c6638de7e48e0e3c1"
+      REVIEWER_REF: "9925625cdf0559091a2beccf32ba45c1f5d238f3"
     steps:
       - name: Resolve pull request
         id: pr
@@ -75,7 +75,11 @@ jobs:
           sha="${EVENT_SHA:-$INPUT_SHA}"
           author="${EVENT_AUTHOR:-$INPUT_AUTHOR}"
           if [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
-            if ! pr_tsv="$(gh pr view "$pr" --json headRefName,headRefOid,author --jq '[.headRefName, .headRefOid, .author.login] | @tsv')"; then
+            # No checkout exists yet at this step, so gh cannot infer the repo
+            # from a git remote: name it explicitly (the runner always sets
+            # GITHUB_REPOSITORY) or the call dies with "not a git repository"
+            # on workflow_dispatch runs that rely on this fallback.
+            if ! pr_tsv="$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json headRefName,headRefOid,author --jq '[.headRefName, .headRefOid, .author.login] | @tsv')"; then
               echo "could not resolve PR #$pr with gh" >&2
               exit 1
             fi
