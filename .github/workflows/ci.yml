@@ -62,6 +62,8 @@ jobs:
           cargo build -p gsd-taskwriter --example gate_issue_apply --release --locked
           echo "GATE_ISSUE_APPLY_BIN=$target_dir/release/examples/gate_issue_apply" >> "$GITHUB_ENV"
           echo "GSD_ENGINE_BIN=$target_dir/release/gsd_engine" >> "$GITHUB_ENV"
+      - name: engine binary present and fresh
+        run: python3 scripts/check_engine_binary.py
       - name: ruff
         run: ruff check .
       - name: pytest

@@ -22,7 +22,7 @@ from swarm.errors import ErrorCode, SwarmError  # noqa: E402
 from swarm.paths import swarm_dir  # noqa: E402
 from swarm.runlog import digest_events  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
-from swarm import telemetry  # noqa: E402
+from swarm import live_truth, telemetry  # noqa: E402
 
 _ACTIVE = ("running", "handing_off", "starting", "queued", "waiting")
 _MARK = {"running": "●", "handing_off": "⇄", "starting": "○", "queued": "○", "waiting": "◌", "completed": "✓",
@@ -44,21 +44,25 @@ def _sample() -> dict:
 
 
 def _current(root: Path, correlation_id: str | None) -> tuple[dict, str]:
-    """(snapshot, source): a fresh live.json (elapsed extrapolated by its age) or one derived from the Task Store."""
+    """(snapshot, source): a fresh live.json (elapsed extrapolated by its age) or one derived from the Task Store; when
+    derivation is unavailable, a minimal document labelled stale (never presented as live)."""
     now = SYSTEM_CLOCK.wall()
-    doc = telemetry.read_live(root)
-    if doc is not None and (correlation_id is None or doc.get("correlation_id") == correlation_id):
+    doc, source, _stale = live_truth.read_truth(root, correlation_id=correlation_id, clock=SYSTEM_CLOCK)
+    if source == "live.json":
+        # Regenerated live.json is canonical bytes (sorted keys), so a fresh
+        # file loads with `correlation_id` first; keep the historical wire
+        # shape (`schema` first) for the frame printer and its consumers.
+        doc = {"schema": doc["schema"], **{k: v for k, v in doc.items() if k != "schema"}}
+    if source == "live.json":
         age = max(0.0, now - float(doc["updated_wall"]))
-        if age <= 3 * telemetry.heartbeat_default():
-            for r in doc["runs"]:
-                if r["state"] in _ACTIVE:  # consumer-side extrapolation; wall-based because the producer is another process
-                    r["elapsed_s"] += age
-                    r["state_elapsed_s"] += age
-                    if r.get("since_activity_s") is not None:
-                        r["since_activity_s"] += age
-            doc["swarm"]["elapsed_s"] += age if doc["swarm"]["state"] == "running" else 0.0
-            return doc, "live.json"
-    return telemetry.derive_snapshot(root, clock=SYSTEM_CLOCK, correlation_id=correlation_id), "task-store"
+        for r in doc["runs"]:
+            if r["state"] in _ACTIVE:  # consumer-side extrapolation; wall-based because the producer is another process
+                r["elapsed_s"] += age
+                r["state_elapsed_s"] += age
+                if r.get("since_activity_s") is not None:
+                    r["since_activity_s"] += age
+        doc["swarm"]["elapsed_s"] += age if doc["swarm"]["state"] == "running" else 0.0
+    return doc, source
 
 def _host_section() -> dict:
     """Read-only host snapshot + admission thresholds, computed fail-open (never raises).

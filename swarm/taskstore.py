@@ -1253,16 +1253,16 @@ class TaskStore:
         return self.get(task_id)
 
     def _notify_committed(self) -> None:
-        """Post-commit observer: refresh `live.json` (best effort). Skipped inside an enclosing transaction() (not yet
+        """Post-commit observer: regenerate `live.json` from the store (best effort). Skipped inside an enclosing transaction() (not yet
         committed) and never raises; it runs after the write lock is released."""
         with self._tx_lock:
             if self._tx_depth:
                 self._live_dirty = True  # refreshed by the outermost transaction() once it has committed
                 return
         try:
-            from . import telemetry  # lazy: keeps taskstore import cost unchanged
+            from . import live_truth  # lazy: keeps taskstore import cost unchanged
 
-            telemetry.refresh_live(db_path=self.path, conn=self.conn)  # the commit is visible to the connection that made it
+            live_truth.regenerate_live(db_path=self.path, conn=self.conn)  # the commit is visible to the connection that made it
         except Exception:  # noqa: BLE001 - observer must never fail a committed transition
             import logging
 
