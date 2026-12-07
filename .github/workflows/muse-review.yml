@@ -7,9 +7,11 @@
 # Mechanics follow the W1 reference workflow in ultrathink (the CI driver
 # src/ship/muse-ci.ts: review, cap-10 fix loop, verdict check run, GitHub
 # auto-merge), which supersedes the pre-W1 blueprint step list in two named
-# ways: permissions are the driver's set (contents: write for fix pushes,
-# pull-requests: write for merge arming - not the blueprint's read-only
-# set), and the token gate is the reference's note-plus-fail-closed driver
+# ways: the driver's write grants (contents: write for fix pushes, checks:
+# write for the verdict, pull-requests: write for merge arming) sit at job
+# level under a read-only top level - the shape ultrathink's workflow
+# policy (W-R2/W-R4) requires - instead of the blueprint's single read-only
+# set, and the token gate is the reference's note-plus-fail-closed driver
 # (the driver adopts the PR author's enrolled token when no shared secret
 # exists, and exits 2 before any review when neither exists, REQ-MR-04).
 name: Muse Review
@@ -29,9 +31,9 @@ on:
         type: string
 
 permissions:
-  contents: write
-  checks: write
-  pull-requests: write
+  contents: read
+  checks: read
+  pull-requests: read
 
 # A newer push to a pull request cancels its superseded run.
 concurrency:
@@ -43,6 +45,12 @@ jobs:
     name: Ultrathink Muse Review
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    # The driver's write grants, job-scoped: push fix-loop commits, post the
+    # verdict check run, arm auto-merge. Everything else stays read/none.
+    permissions:
+      contents: write
+      checks: write
+      pull-requests: write
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
@@ -142,7 +150,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           install -m0755 muse-download "$RUNNER_TEMP/bin/muse"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          muse --version
+          "$RUNNER_TEMP/bin/muse" --version
 
       # The reviewer source: a second checkout of swcstudiospace/ultrathink at
       # the pinned ref. The repo is public, so the default token reads it; if
