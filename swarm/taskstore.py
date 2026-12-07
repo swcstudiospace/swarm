@@ -1253,20 +1253,21 @@ class TaskStore:
         return self.get(task_id)
 
     def _notify_committed(self) -> None:
-        """Post-commit observer: regenerate `live.json` from the store (best effort). Skipped inside an enclosing transaction() (not yet
-        committed) and never raises; it runs after the write lock is released."""
+        """Post-commit observer. Skipped inside an enclosing transaction() (not yet committed) and never raises; it runs after the write lock is released.
+
+        Intentionally writes nothing: a write-effect here (e.g. regenerating
+        `live.json` on every transition) would need Rust-leg parity mirroring
+        to satisfy the effects manifest (SW-1) — a deferred contract extension.
+        Live truth is served derive-on-read (`swarm.live_truth` derives from
+        the Task Store on every request; `live_truth.regenerate` remains an
+        operator-triggered atomic write). The hook itself stays so the
+        deferred write-effect can be re-attached without re-plumbing the
+        transaction observer."""
         with self._tx_lock:
             if self._tx_depth:
                 self._live_dirty = True  # refreshed by the outermost transaction() once it has committed
                 return
-        try:
-            from . import live_truth  # lazy: keeps taskstore import cost unchanged
-
-            live_truth.regenerate_live(db_path=self.path, conn=self.conn)  # the commit is visible to the connection that made it
-        except Exception:  # noqa: BLE001 - observer must never fail a committed transition
-            import logging
-
-            logging.getLogger("swarm.telemetry").warning("live.json refresh failed", exc_info=True)
+        return
 
     def _apply(self, task_id: str, from_state: TaskState, to_state: TaskState, actor: str, reason: str,
                correlation_id: str | None = None, **extra: object) -> None:

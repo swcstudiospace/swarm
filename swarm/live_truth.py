@@ -3,10 +3,17 @@
 SP-8. `.swarm/live.json` was a fossil (pre-SW-9, frozen at plan time): readers
 trusted a file nobody regenerated. This module derives the same
 `swarm.live.v1` document `swarm.telemetry.derive_snapshot` builds from Task
-Store rows + the events tail, canonicalises it, and regenerates `live.json`
-atomically (temp sibling + `os.replace` via `swarm.atomic_file`) on every
-committed transition. A reader therefore sees the old or the new complete
-document, never a torn one.
+Store rows + the events tail and canonicalises it. Truth is served
+derive-on-read: `derive_live_truth_or_stale` / `read_truth` /
+`cross_project_view` are pure reads (no writes on any request path), so
+they cannot diverge in effects between the Python and Rust legs (SW-1).
+
+`regenerate` (alias `regenerate_live`) is the operator-triggered atomic
+write: it derives the truth and writes `live.json` via a temp sibling +
+`os.replace` (`swarm.atomic_file.write_text_atomic`), so a reader sees the
+old or the new complete document, never a torn one. It is NOT called from
+the Task Store transition hook: a transition write-effect would need the
+Rust leg to declare the same effect (deferred contract extension).
 
 Truth rules:
 
@@ -17,18 +24,19 @@ Truth rules:
 * **Stale is labelled, never live.** When derivation is unavailable (no
   Task Store, unreadable store, any derivation error) the answer is a
   minimal valid document flagged `stale: true` with `stale_reason` and
-  `stale_at`; callers must not present it as live.
+  `stale_at`; callers must not present it as live. The stale path never
+  raises and never writes.
 * **Scheduler-fresh wins.** A fresh scheduler-produced `live.json`
   (`producer == "scheduler"`, alive pid, within 3 heartbeats) is richer
   and is never clobbered by a derived write — same rule as
   `telemetry.refresh_live`.
-* **Fail-open.** Regeneration never raises out of the transition path.
+* **Fail-open.** `regenerate` never raises; read paths never raise.
 
 Cross-project (`cross_project_view`) answers one question across active
 graphs — running, waiting with reasons + foreign attribution, blocked —
 assembled from the Task Store grouped by correlation and explained by the
 SW-9 `swarm.waiting` explainer and the `swarm.fabric` frontier surface.
-It never reads `live.json` files.
+It never reads `live.json` files and writes nothing.
 """
 
 from __future__ import annotations
@@ -160,19 +168,25 @@ def derive_live_truth_or_stale(
 ) -> tuple[dict[str, Any], bool, str | None]:
     """`(doc, stale, reason)`: the derived document, or a stale-labelled one.
 
-    Never raises. `stale=False` means the document is the loop's real state
-    as of `derived_at`; `stale=True` means derivation was unavailable and
-    the document is an empty, labelled placeholder.
+    Pure read: writes nothing, on any path. Never raises — including when
+    building the stale document with the caller's clock fails (the stale
+    document is then rebuilt with the system clock). `stale=False` means
+    the document is the loop's real state as of `derived_at`; `stale=True`
+    means derivation was unavailable and the document is an empty,
+    labelled placeholder.
     """
     try:
         return derive_live_truth(
             root, db_path=db_path, correlation_id=correlation_id, clock=clock, conn=conn
         ), False, None
     except Exception as exc:  # noqa: BLE001 - the stale label is the honest answer
-        return stale_live_doc(f"{type(exc).__name__}: {exc}", correlation_id=correlation_id, clock=clock), True, str(exc)
+        try:
+            return stale_live_doc(f"{type(exc).__name__}: {exc}", correlation_id=correlation_id, clock=clock), True, str(exc)
+        except Exception:  # noqa: BLE001 - steel-man: a broken caller clock must not raise out of a read
+            return stale_live_doc(f"{type(exc).__name__}: {exc}", correlation_id=correlation_id, clock=SYSTEM_CLOCK), True, str(exc)
 
 
-def regenerate_live(
+def regenerate(
     root: str | Path | None = None,
     *,
     db_path: str | Path | None = None,
@@ -180,11 +194,19 @@ def regenerate_live(
     clock: Clock = SYSTEM_CLOCK,
     conn: sqlite3.Connection | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Derive the truth and write `live.json` atomically. `(doc, wrote)`.
+    """Operator-triggered atomic write of `live.json` from derived truth. `(doc, wrote)`.
+
+    This is the ONLY write in this module, and it is never called from a
+    request/read path or from the Task Store transition hook (see the
+    module docstring: a transition write-effect needs Rust-leg parity
+    mirroring, a deferred contract extension). Call it explicitly
+    (operator / scheduler refresh) when a materialised `live.json` is
+    wanted; readers otherwise derive on read.
 
     Fail-open: any error returns the stale-labelled document and `False`.
     A fresh scheduler document is never clobbered (returns the derived
     document and `False`); the file keeps the scheduler's richer content.
+    The write itself is `write_text_atomic` (temp sibling + `os.replace`).
     """
     doc, stale, _reason = derive_live_truth_or_stale(
         root, db_path=db_path, correlation_id=correlation_id, clock=clock, conn=conn
@@ -200,9 +222,13 @@ def regenerate_live(
         sdir.mkdir(parents=True, exist_ok=True)
         write_text_atomic(target, canonical_bytes(doc).decode("utf-8"))
         return doc, True
-    except Exception:  # noqa: BLE001 - observer path: a projection must never break a transition
-        log.warning("regenerate_live failed", exc_info=True)
+    except Exception:  # noqa: BLE001 - operator path: a projection must never break its caller
+        log.warning("regenerate failed", exc_info=True)
         return doc, False
+
+
+# Back-compat alias: the pre-parity name for the operator-triggered write.
+regenerate_live = regenerate
 
 
 def read_truth(
@@ -213,15 +239,24 @@ def read_truth(
 ) -> tuple[dict[str, Any], str, bool]:
     """`(doc, source, stale)` for readers: fresh `live.json`, else re-derived.
 
+    Pure read: writes nothing, on any path, and never raises — a malformed
+    or unreadable `live.json` falls through to derivation (and then to the
+    stale label), never out of this function.
     `source` is `"live.json"` (a fresh file), `"task-store"` (derived now)
     or `"stale"` (derivation unavailable; the document is labelled stale
     and must not be presented as live). No elapsed extrapolation — the
     consumer (the bar/CLI) owns that.
     """
-    doc = telemetry.read_live(root)
+    try:
+        doc = telemetry.read_live(root)
+    except Exception:  # noqa: BLE001 - an unreadable file is not a fresh file; derive instead
+        doc = None
     if doc is not None and (correlation_id is None or doc.get("correlation_id") == correlation_id):
-        age = max(0.0, clock.wall() - float(doc["updated_wall"]))
-        if age <= 3 * telemetry.heartbeat_default():
+        try:
+            age = max(0.0, clock.wall() - float(doc["updated_wall"]))
+        except Exception:  # noqa: BLE001 - malformed fresh file: fall through to derivation
+            age = None
+        if age is not None and age <= 3 * telemetry.heartbeat_default():
             return doc, "live.json", False
     derived, stale, _reason = derive_live_truth_or_stale(root, correlation_id=correlation_id, clock=clock)
     return derived, ("stale" if stale else "task-store"), stale
@@ -292,13 +327,17 @@ def cross_project_view(
 ) -> dict[str, Any]:
     """One answer across active graphs: running, waiting (+reasons), blocked.
 
-    Assembled from the Task Store grouped by correlation, explained by
-    `swarm.waiting` (SW-9 foreign attribution) and `swarm.fabric` frontier
-    verdicts — never from `live.json` files. Machine-parseable; the
-    `summary` lines are the human view. Never raises: a missing store
-    yields an empty, stale-labelled answer.
+    Pure read: writes nothing. Assembled from the Task Store (opened
+    read-only) grouped by correlation, explained by `swarm.waiting`
+    (SW-9 foreign attribution) and `swarm.fabric` frontier verdicts —
+    never from `live.json` files. Machine-parseable; the `summary`
+    lines are the human view. Never raises: a missing store yields an
+    empty, stale-labelled answer.
     """
-    now = clock.wall()
+    try:
+        now = clock.wall()
+    except Exception:  # noqa: BLE001 - a broken clock must not raise out of a read
+        now = 0.0
     try:
         from .taskstore import TaskStore
 
