@@ -14,6 +14,17 @@
 # set, and the token gate is the reference's note-plus-fail-closed driver
 # (the driver adopts the PR author's enrolled token when no shared secret
 # exists, and exits 2 before any review when neither exists, REQ-MR-04).
+#
+# Swarm policy deltas (this repo only; tests/test_ci_workflows.py is swarm
+# law and has no counterpart in the other caller repos): this installed
+# caller deliberately diverges from the org template in four named ways -
+# (1) top-level permissions are exactly {contents: read} (the job below
+# re-declares every grant it needs, so nothing is lost); (2) the job timeout
+# is this repo's universal 120-minute cap, not the template's 360; (3) the
+# job carries the fork-PR guard every swarm job carries; (4) the job opens
+# with checkout + scripts/ci_host_facts.sh, and the Resolve step and the
+# pinned-head checkout follow as steps 2 and 3. A future template sync into
+# this repo must re-apply these four deltas or the policy test fails.
 name: Muse Review
 
 on:
@@ -32,8 +43,6 @@ on:
 
 permissions:
   contents: read
-  checks: read
-  pull-requests: read
 
 # A newer push to a pull request cancels its superseded run.
 concurrency:
@@ -43,8 +52,9 @@ concurrency:
 jobs:
   muse-review:
     name: Ultrathink Muse Review
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 120
     # The driver's write grants, job-scoped: push fix-loop commits, post the
     # verdict check run, arm auto-merge. Everything else stays read/none.
     permissions:
@@ -54,8 +64,15 @@ jobs:
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
-      REVIEWER_REF: "8ab7e8df7fa8b5919ceed64c6638de7e48e0e3c1"
+      REVIEWER_REF: "9925625cdf0559091a2beccf32ba45c1f5d238f3"
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: host facts
+        run: scripts/ci_host_facts.sh
+
       - name: Resolve pull request
         id: pr
         env:
@@ -75,7 +92,11 @@ jobs:
           sha="${EVENT_SHA:-$INPUT_SHA}"
           author="${EVENT_AUTHOR:-$INPUT_AUTHOR}"
           if [ -z "$ref" ] || [ -z "$sha" ] || [ -z "$author" ]; then
-            if ! pr_tsv="$(gh pr view "$pr" --json headRefName,headRefOid,author --jq '[.headRefName, .headRefOid, .author.login] | @tsv')"; then
+            # No checkout exists yet at this step, so gh cannot infer the repo
+            # from a git remote: name it explicitly (the runner always sets
+            # GITHUB_REPOSITORY) or the call dies with "not a git repository"
+            # on workflow_dispatch runs that rely on this fallback.
+            if ! pr_tsv="$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json headRefName,headRefOid,author --jq '[.headRefName, .headRefOid, .author.login] | @tsv')"; then
               echo "could not resolve PR #$pr with gh" >&2
               exit 1
             fi
