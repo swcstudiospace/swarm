@@ -251,3 +251,43 @@
   single named pre-existing failure — the muse-review.yml policy test
   on main — with the genuine 5/5 (recorded local-review workaround,
   identical diff) standing. SPE-46167 stays open until #120 merges.
+
+## SWU-1 - workflow-policy fix landed via PR #123; PR #120 merged (2026-12-08)
+- PR #120 FINAL STATE: MERGED by muse-code-review[bot]
+  2026-12-07T20:32:22Z, merge commit 82fb5e7 - the SWU-1 workpool
+  content is on main. The merge landed during the re-verification
+  window under the then-pinned driver (REVIEWER_REF 8ab7e8df); the
+  policy red remained on main after it (ci run 47912558893 on 82fb5e7:
+  failure, the same single policy test). The closing condition recorded
+  for SPE-46167 (#120 merges) is met.
+- THE FIX (owner-directed 2026-12-08, "can you fix this?"): the 4
+  policy violations fixed at the root in swarm's installed caller,
+  folded into PR #123 (the caller-sync PR) as commit 32f9635; the full
+  record is in the PR #123 body. World determination: the policy is
+  swarm repo law, not org law (the test governs swarm's own ci.yml /
+  wheel.yml conventions; substrate and realm carry no such test and
+  merged the same template byte-identical). The org template is
+  unchanged; swarm's installed caller now deliberately diverges from
+  it (md5 6ad3c3995f3a45e350dbdd232566f5c0 vs template
+  b1ab73b4670a22b023a58574d6b44d37) by four named deltas, recorded in
+  the caller file's header so a future template sync re-applies them:
+  (1) top-level permissions exactly {contents: read} (the job
+  re-declares its write grants; no capability lost); (2) job timeout
+  360 -> 120 (swarm's universal cap; the fix loop stays
+  convergence-bounded); (3) the fork-PR guard; (4) the job opens with
+  checkout + scripts/ci_host_facts.sh, Resolve and the pinned-head
+  checkout follow as steps 2 and 3.
+- LOCAL RECEIPTS: tests/test_ci_workflows.py 25 passed (mutation
+  tests included; the test file is untouched, no rule weakened).
+  actionlint finding set identical to the pre-change file.
+- PR #123 MERGED by muse-code-review[bot] 2026-12-08T00:39:40Z,
+  merge commit 2c91b54: genuine 5/5, round 1, 0 findings; full CI
+  green on head 32f9635 (test, rust, clippy, parity-rust, browser,
+  supply-chain, wheel, install-and-gate, scheduler all success);
+  merge tree identical to the CI-green branch tree. The run is the
+  live proof of the aligned caller: opener checkout, host facts,
+  Resolve and pinned-head checkout all succeeded; the newly pinned
+  driver (REVIEWER_REF 9925625c) waited out the full CI and
+  auto-merge completed with no hand touch.
+- Swarm main's muse-review.yml is now the policy-compliant caller.
+  The pre-existing policy red on main is extinguished at the root.
