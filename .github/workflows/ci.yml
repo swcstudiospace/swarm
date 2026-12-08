@@ -10,10 +10,11 @@ permissions:
 
 jobs:
   test:
-    # Every job runs on a GitHub-hosted runner (ubuntu-24.04). The repository is public, so hosted
-    # standard runners are free. The fork-PR condition on each job below is unchanged.
+    # Migration Phase 2 (2026-12-08): the test and rust jobs run on the self-hosted VPS runner
+    # ([self-hosted, vps]); the remaining jobs stay on GitHub-hosted ubuntu-24.04. The fork-PR
+    # condition on each job below is unchanged.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, vps]
     # The full suite takes about 65-70 minutes (64 min on GitHub-hosted, 69 min on the old pool). Bound it well
     # above that, so a stuck test fails the job instead of holding a runner for GitHub's 6-hour default.
     timeout-minutes: 120
@@ -28,6 +29,12 @@ jobs:
         with:
           python-version: "3.12"
       - uses: oven-sh/setup-bun@v2
+      - name: rustup (explicit, for the self-hosted runner)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       # A plain `pip install` can fall back to the user site
       # (~/.local). tests/conftest.py points HOME at a temp dir for every test, so the scripts the tests
       # spawn with sys.executable could not see pytest, PyYAML or cryptography there (149 failures on main).
@@ -45,8 +52,12 @@ jobs:
       # gsd-proto's build script runs prost-build, which needs protoc (same as the scheduler job).
       - name: protoc
         run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          if command -v protoc >/dev/null 2>&1; then
+            protoc --version
+          else
+            sudo apt-get update
+            sudo apt-get install -y protobuf-compiler
+          fi
       # The parity, graph, engine-selection and envelope tests run the Rust legs: they need the
       # native extension importable and the gsd_engine binary present, like the scheduler job builds.
       # Without them those tests fail (pre-existing main red); the full suite cannot go green.
@@ -98,7 +109,7 @@ jobs:
   # links it). scripts/ci_rust_toolchain.sh installs the toolchain pinned in rust-toolchain.toml.
   rust:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, vps]
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -107,14 +118,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: rustup (explicit, for the self-hosted runner)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: pinned Rust toolchain
         run: scripts/ci_rust_toolchain.sh
       # gsd-proto's build script runs prost-build, which needs protoc. The Omega pool had it installed; a hosted image does not.
       - name: protoc
         run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
-          protoc --version
+          if command -v protoc >/dev/null 2>&1; then
+            protoc --version
+          else
+            sudo apt-get update
+            sudo apt-get install -y protobuf-compiler
+            protoc --version
+          fi
       # cargo metadata --offline (the key tests) needs every crate in the lockfile, including those for other targets, so fetch them all first.
       - name: cargo registry (locked)
         run: cargo fetch --locked

@@ -1,6 +1,7 @@
-"""Policy for the GitHub workflows: every job runs on GitHub-hosted ubuntu-24.04, with a read-only token, a bounded job
-time and no swallowed failures. Jobs outside wheel.yml also carry the fork-PR guard and start with checkout and the
-host-facts step (see STEPS_EXEMPT).
+"""Policy for the GitHub workflows: every job runs on GitHub-hosted ubuntu-24.04, except the jobs named in
+VPS_JOBS, which run on the self-hosted VPS runner ([self-hosted, vps]) since Migration Phase 2 (2026-12-08).
+Every job carries a read-only token, a bounded job time and no swallowed failures. Jobs outside wheel.yml also
+carry the fork-PR guard and start with checkout and the host-facts step (see STEPS_EXEMPT).
 
 A small checker works on the parsed YAML. The real workflows must pass it, and every rule is proven to bite: a mutated
 deep copy of the real document must fail with that rule's violation.
@@ -21,6 +22,11 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 
 HOSTED = "ubuntu-24.04"
 SELF_HOSTED = ["self-hosted", "linux", "x64", "omega-ci"]
+VPS = ["self-hosted", "vps"]
+# Jobs migrated to the self-hosted VPS runner (Migration Phase 2, 2026-12-08, owner-directed):
+# the Muse Review gate job and the ci.yml test/rust jobs. Every other job stays on HOSTED, and
+# any other self-hosted label set (e.g. the old omega-ci pool in SELF_HOSTED) is still a violation.
+VPS_JOBS = {("ci.yml", "test"), ("ci.yml", "rust"), ("muse-review.yml", "muse-review")}
 GUARD = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
 MAX_TIMEOUT_MINUTES = 120
 HOST_FACTS = "scripts/ci_host_facts.sh"
@@ -52,8 +58,9 @@ def check_workflow(path: Path, document: Document) -> list[str]:
             violations.append(f"{where}: timeout: timeout-minutes must be an integer from 1 to {MAX_TIMEOUT_MINUTES}, got {timeout!r}")
         if "continue-on-error" in job or any("continue-on-error" in step for step in steps):
             violations.append(f"{where}: continue-on-error: failures must not be swallowed")
-        if job.get("runs-on") != HOSTED:
-            violations.append(f"{where}: runs-on: runs-on must equal {HOSTED!r}, got {job.get('runs-on')!r}")
+        expected_runs_on = VPS if (name, job_name) in VPS_JOBS else HOSTED
+        if job.get("runs-on") != expected_runs_on:
+            violations.append(f"{where}: runs-on: runs-on must equal {expected_runs_on!r}, got {job.get('runs-on')!r}")
         if name in STEPS_EXEMPT:
             continue
 
