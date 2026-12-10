@@ -61,6 +61,25 @@ def test_fsm_map_reads_the_registry():
     assert not fsm_map.is_possible(("DONE", "running", "executing", "executing"))
 
 
+def test_fsm_allowlist_matches_registry_tables():
+    # E7: the table-allowlist derives from the real registry tables, which
+    # stay the single source; the denylist is gone (empty schema slot).
+    doc = loop_contract.load_registry()
+    assert doc["mapping"]["impossible"] == []
+    assert fsm_map.impossible == frozenset()
+    assert fsm_map.TASK_STATES == set(doc["tables"]["swarm.taskstore"]["states"])
+    assert fsm_map.RUN_STATES == set(doc["tables"]["swarm.lifecycle"]["states"])
+    assert fsm_map.ALLOWLIST == {
+        (task, row["run"], row["stage"], row["lifecycle"])
+        for task, row in doc["mapping"]["rows"].items()
+    }
+    for task, run, stage, lifecycle in fsm_map.ALLOWLIST:
+        assert task in doc["tables"]["swarm.taskstore"]["states"]
+        assert run in doc["tables"]["swarm.lifecycle"]["states"]
+        assert fsm_map.is_possible((task, run, stage, lifecycle)) is True
+    assert not (set(fsm_map.ALLOWLIST) & set(tuple(c) for c in doc["mapping"]["impossible"]))
+
+
 # --- envelope walk (the local F3 corpus) -------------------------------------
 
 def test_envelope_walk_every_transition_of_every_table():
