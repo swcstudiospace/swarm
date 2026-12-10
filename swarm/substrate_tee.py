@@ -116,6 +116,7 @@ TYPE_KINDS: dict[str, str] = {
     "orch_status.effects_lost": "warning",  # a Rust-served transition committed but its effects were not all replayed (orch_status)
     "orch_plan.effects_lost": "warning",  # a Rust-served plan committed but its plan.updated replay was lost (orch_plan)
     "escalation.request": "warning",  # rework loops / attempts exhausted: a human is needed
+    "ledger.refused": "warning",  # Phase 4: a record offered for ledgering failed verification and was NOT ledgered (swarm.verified_ledger, local record only)
     "security.dev_key": "warning",  # an envelope was signed with the development key
     # the runner's substrate leases (substrate_lease.py); grants, releases and completions are written by the server itself
     "lease.denied": "note",  # another holder has the node: the task waits, nothing went wrong
