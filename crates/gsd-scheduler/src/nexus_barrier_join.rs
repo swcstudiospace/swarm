@@ -954,6 +954,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_participant_is_a_value_the_caller_can_retry_to_success() {
+        // Attempt 1: "bad" fails. The join reports the failure as a value — sibling DONE,
+        // join PartialSuccess — and holds no retry state of its own: retry belongs to the
+        // caller (see module docs).
+        let join = "join";
+        let stage0 = stage_reply_topic(join, 0);
+        let failing = FakeNexus::with(
+            vec![
+                ("ok", stage0.clone(), ok(5, "fine")),
+                ("bad", stage0, fail(1, "boom")),
+            ],
+            false,
+        );
+        let plan = plan(vec![vec![task("ok", "x"), task("bad", "x")]]);
+        let first = run(&failing, &plan, config(5_000))
+            .await
+            .expect("join runs");
+        assert_eq!(first.failed, vec!["bad".to_string()]);
+        assert!(first.partial_timeouts.is_empty());
+        assert_eq!(first.terminal, JoinTerminal::PartialSuccess);
+        assert_eq!(
+            record(&first.stages[0], "bad").outcome,
+            TaskOutcome::Failed {
+                code: "E-INTERNAL",
+                message: "boom".to_string(),
+            }
+        );
+        assert_eq!(
+            record(&first.stages[0], "ok").outcome,
+            TaskOutcome::Completed
+        );
+
+        // Attempt 2 (caller retry): the same plan with "bad" recovered completes.
+        let stage0_retry = stage_reply_topic(join, 0);
+        let succeeding = FakeNexus::with(
+            vec![
+                ("ok", stage0_retry.clone(), ok(5, "fine")),
+                ("bad", stage0_retry, ok(1, "recovered")),
+            ],
+            false,
+        );
+        let second = run(&succeeding, &plan, config(5_000))
+            .await
+            .expect("caller retry runs");
+        assert!(second.failed.is_empty());
+        assert!(second.partial_timeouts.is_empty());
+        assert_eq!(second.terminal, JoinTerminal::Complete);
+        assert_eq!(
+            second.stages[0].outputs.get("bad").map(Vec::as_slice),
+            Some(b"recovered".as_slice())
+        );
+    }
+
+    #[tokio::test]
     async fn merge_order_is_declared_key_order_regardless_of_arrival() {
         async fn ordered_run(delays_ms: [u64; 5]) -> (NexusJoinReport, Vec<String>) {
             let ids = ["t0", "t1", "t2", "t3", "t4"];
