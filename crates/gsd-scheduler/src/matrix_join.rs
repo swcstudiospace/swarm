@@ -764,6 +764,23 @@ mod tests {
         assert_eq!(dispatched.load(Ordering::SeqCst), 0, "no task may dispatch");
     }
 
+    #[tokio::test]
+    async fn declarations_matching_the_pin_run_the_batch() {
+        let mut fx = batch(0, vec![task("a", &[]), task("b", &[])]);
+        fx.engines.insert("a".to_string(), Engine::Rust);
+        fx.engines.insert("b".to_string(), Engine::Rust);
+        let dispatched = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&dispatched);
+        let report = run_matrix_join(Engine::Rust, fx, config(), permits(), move |_t: Task| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok::<(), TaskFailure>(()) }
+        })
+        .await
+        .expect("a batch declared on the pinned engine runs");
+        assert_eq!(dispatched.load(Ordering::SeqCst), 2);
+        assert_eq!(report.log.records().len(), 2);
+    }
+
     #[test]
     fn log_orders_by_stage_before_depth_creation_and_id() {
         let rec = |stage: u32, depth: usize, creation: usize, id: &str| CompletionRecord {

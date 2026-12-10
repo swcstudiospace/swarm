@@ -1,0 +1,1268 @@
+openapi: 3.1.0
+info:
+  title: GSD Quality Gate API
+  version: 1.5.0
+  description: Read-only quality, parity, sweep, WIP-recovery and CI-gate status for the
+    v2.4 Rust/WASM core programme. Python is the canonical oracle for every parity
+    verdict; the Rust core is admitted only with parity evidence. Merges require an
+    all-green CI verdict from this API (AC-15). 1.1.0 (T2484-arch) adds the Graph
+    Engineering surface (inventory, wire codes, submit/wait dispatch, pack parity,
+    adds the graph-engineering specialization (validation, ready order, bindings,
+    parity coverage, orchestrate, quality crates) with no change to prior operations.
+    1.3.0 (Tb26b-arch) adds the tracker-mirror surface (mirrors, parent links, lock
+    manifests, pattern gate, scheduler ready, ready-order recompute) with no change
+    to prior operations.
+    1.4.0 (T6dc4-arch) adds the self-improving creator surface (creator requests,
+    gaps, register, revise, specialists, creator gate) with no change to prior
+    operations.
+    1.5.0 (T5059-arch) adds the enterprise surface (pattern catalog, GSD phase mirrors, graph status, shared shelf, improvement proposals, promotion gate) with no change to prior operations.
+  contact:
+    name: A03 Solution Architect
+x-engine-default: python
+x-p95-seconds: 1.0
+x-p50-seconds: 1.0
+x-p95-ms: 300
+x-ready-order-p95-ms: 100
+x-binding-total: 394
+x-binding-native: 18
+x-binding-gaps: 376
+x-parity-entries: 376
+x-retry-samples: 10
+x-quality-crates: 22
+x-worker-cap: 30
+x-worker-ceiling: 32
+x-secret-span-leaks-max: 0
+x-credential-findings-max: 0
+x-wcag-22-aa-percent: 100
+x-en-us-percent: 100
+x-secret-findings-max: 0
+x-tracker-phases: 12
+x-tracker-linear-issues: 12
+x-tracker-notion-pages: 12
+x-tracker-parent-links: 12
+x-tracker-orphaned-max: 0
+x-lock-drift-max: 0
+x-pattern-violations-max: 0
+x-scheduler-ready-default: 4
+x-scheduler-stalled-max: 0
+x-ready-order-divergences-max: 0
+x-ready-order-paired-runs: 1
+x-creator-agents: 30
+x-creator-gaps: 10
+x-creator-divergences-max: 0
+x-creator-high-severity-max: 0
+x-creator-worker-cap: 30
+x-specialist-tools-min: 10
+x-specialist-tools-max: 15
+x-pattern-entries: 1
+x-pattern-high-severity-max: 0
+x-gsd-phases: 12
+x-gsd-linear-issues: 12
+x-gsd-notion-pages: 12
+x-gsd-orphaned-max: 0
+x-graph-status-nodes: 10
+x-graph-status-links: 12
+x-graph-status-p95-ms: 100
+x-shelf-agents: 30
+x-shelf-duplicate-rows-max: 0
+x-shelf-duplicate-requests-max: 0
+x-proposal-sessions: 10
+x-proposal-dangling-max: 0
+x-promotion-high-severity-max: 0
+servers:
+  - url: http://localhost:0/v1
+    description: Local harness (contract-first; implementations bind it)
+paths:
+  /quality/gates/{gateId}:
+    get:
+      operationId: getQualityGate
+      summary: Read one quality gate verdict
+      parameters:
+        - name: gateId
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Gate identifier (AC-11 lint-scan, AC-12 sweep-report, AC-15 ci-gate)
+      responses:
+        '200':
+          description: Gate verdict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GateVerdict'
+        '404':
+          description: Unknown gate
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /quality/parity/{module}:
+    get:
+      operationId: getParityStatus
+      summary: Read Rust-vs-Python-oracle parity for one module
+      parameters:
+        - name: module
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Parity status (divergence cases must be 0, AC-5)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParityStatus'
+        '404':
+          description: Unknown module
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /quality/sweep/{sweepId}:
+    get:
+      operationId: getSweepStatus
+      summary: Read whole-repo quality sweep progress
+      parameters:
+        - name: sweepId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Sweep status (AC-11, AC-12)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SweepStatus'
+  /quality/wip/inventory:
+    get:
+      operationId: getWipInventory
+      summary: Inventory untracked quality tests in the dirty tree
+      responses:
+        '200':
+          description: WIP inventory (AC-1)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WipInventory'
+  /quality/ci/{prNumber}:
+    get:
+      operationId: getCiVerdict
+      summary: Read all-green CI verdict for one pull request
+      parameters:
+        - name: prNumber
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: CI gate verdict (AC-15)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CiVerdict'
+  /quality/engine:
+    get:
+      operationId: getEngineDefault
+      summary: Read the default engine
+      responses:
+        '200':
+          description: Engine default; python unless an approval record exists (AC-6, AC-16)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EngineDefault'
+  /graph/inventory:
+    get:
+      operationId: getGraphInventory
+      summary: Inventory of principal capabilities vs native coverage (AC-17, AC-18)
+      responses:
+        '200':
+          description: Inventory; principal_total 394, native 18, gaps 376
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphInventory'
+  /graph/codes:
+    get:
+      operationId: getWireCodes
+      summary: Shared wire error codes and retry policy (AC-19, AC-20)
+      responses:
+        '200':
+          description: 7 codes; median retry divergence 0 ms
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WireCodes'
+  /graph/dispatch:
+    post:
+      operationId: submitDispatch
+      summary: Submit dispatch and return after acceptance (AC-25)
+      responses:
+        '202':
+          description: Accepted; no completion observed at return
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DispatchReceipt'
+        '429':
+          description: Worker cap reached (E-CAPACITY, AC-23)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /graph/dispatch/{taskId}:
+    get:
+      operationId: waitDispatch
+      summary: Wait for accepted dispatch completion (AC-26)
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Completion record for one task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DispatchReceipt'
+        '404':
+          description: Unknown task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /graph/packs/{packId}/parity:
+    get:
+      operationId: getPackParity
+      summary: Per-pack engine parity (AC-27, AC-29)
+      parameters:
+        - name: packId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Parity; divergence cases must be 0
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PackParity'
+        '404':
+          description: Unknown pack
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /graph/engine/selector:
+    get:
+      operationId: getEngineSelector
+      summary: Engine selector and rollback (AC-28, AC-38)
+      responses:
+        '200':
+          description: Selector; python default with one-step rollback
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EngineSelector'
+  /graph/validation:
+    get:
+      operationId: validateGraph
+      summary: Validate subtask graph predecessors, cycles and dangling links (AC-39)
+      responses:
+        '200':
+          description: Validation; cycles 0 and dangling 0 for 10 subtasks with 12 links
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphValidation'
+  /graph/order:
+    post:
+      operationId: computeReadyOrder
+      summary: Compute ready order for a graph (AC-40); p95 budget 100 ms (NFR-P3)
+      responses:
+        '200':
+          description: Ready order with one start node and 0 violations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadyOrder'
+        '429':
+          description: Worker cap reached (E-CAPACITY)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /graph/bindings:
+    get:
+      operationId: getBindings
+      summary: Binding inventory per agent (AC-41, AC-42); 18 bound, 376 gaps, 30 agents
+      responses:
+        '200':
+          description: Bindings counted with 0 uncounted and 0 missing agents
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BindingInventory'
+  /graph/parity/coverage:
+    get:
+      operationId: getParityCoverage
+      summary: Full parity coverage over 376 entries (AC-43, AC-44)
+      responses:
+        '200':
+          description: Coverage; 0 divergences, median retry 0 ms, 0 secret leaks (NFR-S3)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParityCoverage'
+  /graph/orchestrate:
+    post:
+      operationId: submitOrchestrate
+      summary: Handle ultrathink orchestrate with 3 artifacts (AC-45, AC-46)
+      responses:
+        '202':
+          description: Orchestrate receipt for 1 correlation id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrchestrateReceipt'
+  /graph/quality/crates:
+    get:
+      operationId: getQualityCrates
+      summary: Quality across 22 crates in 2 languages (AC-47, AC-48)
+      responses:
+        '200':
+          description: Quality; 0 findings across 22 crates with exit 0
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QualityCrates'
+  /trackers/mirrors:
+    get:
+      operationId: listTrackerMirrors
+      summary: List Linear and Notion mirrors of the 12 outstanding phases (AC-49, AC-50)
+      responses:
+        '200':
+          description: Mirrors; 12 issues and 12 pages with 1 link per issue
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerMirrors'
+  /trackers/parent-links:
+    get:
+      operationId: getParentLinks
+      summary: Phase sub-issue parent links and orphan count (AC-51, AC-52)
+      responses:
+        '200':
+          description: Parent links; 12 links with 0 orphaned and 0 reversed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ParentLinks'
+  /trackers/locks:
+    get:
+      operationId: getLockManifestStatus
+      summary: Locked manifest drift and dependency deny verdict (AC-53, AC-54)
+      responses:
+        '200':
+          description: Locks; 0 drift findings with 1 deny verdict recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LockManifestStatus'
+  /trackers/pattern-gate:
+    get:
+      operationId: getPatternGateVerdict
+      summary: Pattern rule violations and promotion refusal (AC-55, AC-56)
+      responses:
+        '200':
+          description: Pattern gate; 0 violations with exit 0 and refusal while violations remain
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PatternGateVerdict'
+  /trackers/scheduler-ready:
+    get:
+      operationId: getSchedulerReady
+      summary: Scheduler ready and stalled tasks at run start (AC-57, AC-58)
+      responses:
+        '200':
+          description: Ready work; 4 ready tasks with 0 stalled and 1 idle slot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SchedulerReady'
+  /trackers/ready-order/recompute:
+    post:
+      operationId: recomputeReadyOrder
+      summary: Recompute ready order after 1 completion with 30-worker cap (AC-59, AC-60, NFR-P4)
+      responses:
+        '200':
+          description: Recomputed order; 0 divergences with wall-clock parity on 1 paired run
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerReadyOrder'
+        '429':
+          description: Worker cap reached (E-CAPACITY)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /creator/requests:
+    post:
+      operationId: submitCreatorRequest
+      summary: Request 1 missing capability from 1 of 30 agents with 1 verdict record (AC-61, AC-62)
+      responses:
+        '202':
+          description: Creator request recorded; 1 verdict record with 0 lost requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatorRequest'
+  /creator/gaps:
+    get:
+      operationId: listCreatorGaps
+      summary: List sessions with 0 matching tools as gap records (AC-63, AC-64)
+      responses:
+        '200':
+          description: Gaps; 10 gap records with 0 uncounted and 0 dangling links
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatorGaps'
+  /creator/capabilities:
+    post:
+      operationId: registerCapability
+      summary: Enter 1 new capability in the register with 1 owner and 1 test record (AC-65, AC-66)
+      responses:
+        '202':
+          description: Register row recorded; 1 test record with 0 missing owners and 0 duplicate rows
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CapabilityRegister'
+        '429':
+          description: Worker cap reached (E-CAPACITY)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /creator/capabilities/{capabilityId}/revise:
+    post:
+      operationId: reviseCapability
+      summary: Revise 1 existing capability from 1 session pattern with 0 regressions (AC-67, AC-68, NFR-P5)
+      parameters:
+        - name: capabilityId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '202':
+          description: Revision recorded; 0 divergences with wall-clock parity on 1 paired run
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CapabilityRevision'
+        '404':
+          description: Unknown capability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /creator/specialists:
+    post:
+      operationId: createSpecialist
+      summary: Create 1 new agent for 1 domain with 1 capability set and 1 owner record (AC-69, AC-70)
+      responses:
+        '202':
+          description: Specialist created; 30 workers remain active with 0 spawns beyond 30
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpecialistRecord'
+        '429':
+          description: Worker cap reached (E-CAPACITY)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /creator/runs/{runId}/gate:
+    get:
+      operationId: getCreatorGate
+      summary: Creator run gate with 0 high-severity findings required for promotion (AC-71, AC-72, NFR-S5, NFR-C3)
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Creator gate verdict; promotion refused with 1 refusal record while findings remain
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatorRun'
+        '404':
+          description: Unknown creator run
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /patterns/catalog:
+    get:
+      operationId: getPatternCatalog
+      summary: Read 1 versioned pattern catalog entry with 1 owner and 1 review record (AC-73, AC-74)
+      responses:
+        '200':
+          description: Pattern catalog; 0 high-severity violations across 1 scan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PatternCatalog'
+  /trackers/gsd-phases:
+    get:
+      operationId: listGsdPhaseMirrors
+      summary: List 12 outstanding GSD phases as Linear issues and Notion pages (AC-75, AC-76)
+      responses:
+        '200':
+          description: GSD mirrors; 12 issues with 0 duplicate titles and 0 orphaned sub-issues
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GsdPhaseMirrors'
+  /graph/status:
+    get:
+      operationId: getGraphStatus
+      summary: Read task graph ready order, stalled nodes and owner per node (AC-77, AC-78, NFR-P6)
+      responses:
+        '200':
+          description: Graph status; 1 start node with 0 violations and 0 stalled unreported
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphStatus'
+  /shelf/search:
+    get:
+      operationId: searchToolShelf
+      summary: Search 1 shared shelf of approved tools for 1 capability (AC-79, AC-80)
+      parameters:
+        - name: capability
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Capability to search on the shared shelf
+      responses:
+        '200':
+          description: Tool shelf row; 1 catalog row with 0 duplicate rows and 0 duplicate requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ToolShelfSearch'
+  /creator/proposals:
+    get:
+      operationId: listImprovementProposals
+      summary: List improvement proposals captured from sessions with 0 matching tools (AC-81, AC-82)
+      responses:
+        '200':
+          description: Proposals; 10 proposals with 0 uncounted gaps and 0 dangling links
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImprovementProposals'
+  /creator/promotions/{proposalId}/gate:
+    get:
+      operationId: getPromotionGate
+      summary: Promotion gate for 1 proposed tool or new agent on quality, safety and evidence (AC-83, AC-84, NFR-S6)
+      parameters:
+        - name: proposalId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Promotion gate; refused with 1 refusal record on 1 high-severity finding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PromotionGate'
+        '404':
+          description: Unknown proposal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+components:
+  schemas:
+    GateVerdict:
+      type: object
+      required: [gate_id, status, high_severity_findings]
+      properties:
+        gate_id:
+          type: string
+        status:
+          type: string
+          enum: [passed, failed, pending]
+        high_severity_findings:
+          type: integer
+          minimum: 0
+        credential_findings:
+          type: integer
+          minimum: 0
+          description: NFR-S1 budget is 0
+        secret_findings:
+          type: integer
+          minimum: 0
+          description: NFR-C1 budget is 0
+    ParityStatus:
+      type: object
+      required: [module, oracle, divergence_cases]
+      properties:
+        module:
+          type: string
+        oracle:
+          type: string
+          enum: [python]
+        divergence_cases:
+          type: integer
+          minimum: 0
+        verdict:
+          type: string
+          enum: [passed, blocked]
+    SweepStatus:
+      type: object
+      required: [sweep_id, paths_with_verdicts, paths_total]
+      properties:
+        sweep_id:
+          type: string
+        paths_with_verdicts:
+          type: integer
+          minimum: 0
+        paths_total:
+          type: integer
+          minimum: 0
+        wcag_22_aa_percent:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: NFR-A1 target is 100
+        en_us_percent:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: NFR-I1 target is 100
+    WipInventory:
+      type: object
+      required: [files]
+      properties:
+        files:
+          type: array
+          items:
+            type: object
+            required: [path, verdict]
+            properties:
+              path:
+                type: string
+              verdict:
+                type: string
+              recovered:
+                type: boolean
+    CiVerdict:
+      type: object
+      required: [pr_number, all_green]
+      properties:
+        pr_number:
+          type: integer
+        all_green:
+          type: boolean
+          description: True only when every required CI job is green
+        credential_findings:
+          type: integer
+          minimum: 0
+    EngineDefault:
+      type: object
+      required: [engine]
+      properties:
+        engine:
+          type: string
+          enum: [python]
+        approval_record:
+          type: string
+          nullable: true
+    Problem:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+    GraphInventory:
+      type: object
+      required: [principal_total, native_symbols, gaps, shared_total]
+      properties:
+        principal_total:
+          type: integer
+          minimum: 394
+        native_symbols:
+          type: integer
+          minimum: 0
+        gaps:
+          type: integer
+          minimum: 0
+        shared_total:
+          type: integer
+          minimum: 25
+    WireCodes:
+      type: object
+      required: [codes, retry_median_divergence_ms]
+      properties:
+        codes:
+          type: array
+          items:
+            type: string
+        retry_median_divergence_ms:
+          type: integer
+          minimum: 0
+    DispatchReceipt:
+      type: object
+      required: [task_id, accepted]
+      properties:
+        task_id:
+          type: string
+        accepted:
+          type: boolean
+        completed:
+          type: boolean
+    PackParity:
+      type: object
+      required: [pack_id, divergence_cases]
+      properties:
+        pack_id:
+          type: string
+        divergence_cases:
+          type: integer
+          minimum: 0
+    EngineSelector:
+      type: object
+      required: [engine, pure_python, rollback_steps]
+      properties:
+        engine:
+          type: string
+          enum: [python]
+        pure_python:
+          type: boolean
+        rollback_steps:
+          type: integer
+          minimum: 1
+    GraphValidation:
+      type: object
+      required: [subtasks, predecessor_links, cycles, dangling_links]
+      properties:
+        subtasks:
+          type: integer
+          minimum: 10
+        predecessor_links:
+          type: integer
+          minimum: 12
+        cycles:
+          type: integer
+          minimum: 0
+        dangling_links:
+          type: integer
+          minimum: 0
+    ReadyOrder:
+      type: object
+      required: [nodes, start_node, violations]
+      properties:
+        nodes:
+          type: integer
+          minimum: 5
+        start_node:
+          type: string
+        violations:
+          type: integer
+          minimum: 0
+        p95_ms:
+          type: number
+          minimum: 0
+          description: NFR-P3 budget is 100
+    BindingInventory:
+      type: object
+      required: [principal_total, native_symbols, gaps, agents, uncounted, missing_agents]
+      properties:
+        principal_total:
+          type: integer
+          minimum: 394
+        native_symbols:
+          type: integer
+          minimum: 18
+        gaps:
+          type: integer
+          minimum: 376
+        agents:
+          type: integer
+          minimum: 30
+        uncounted:
+          type: integer
+          minimum: 0
+        missing_agents:
+          type: integer
+          minimum: 0
+    ParityCoverage:
+      type: object
+      required: [entries, divergence_cases, retry_samples, retry_median_divergence_ms, secret_leaks]
+      properties:
+        entries:
+          type: integer
+          minimum: 376
+        divergence_cases:
+          type: integer
+          minimum: 0
+        retry_samples:
+          type: integer
+          minimum: 10
+        retry_median_divergence_ms:
+          type: integer
+          minimum: 0
+        secret_leaks:
+          type: integer
+          minimum: 0
+          description: NFR-S3 budget is 0
+    OrchestrateReceipt:
+      type: object
+      required: [correlation_id, task_id, record_count]
+      properties:
+        correlation_id:
+          type: string
+        task_id:
+          type: string
+        record_count:
+          type: integer
+          minimum: 3
+    QualityCrates:
+      type: object
+      required: [crates, findings, exit_code]
+      properties:
+        crates:
+          type: integer
+          minimum: 22
+        findings:
+          type: integer
+          minimum: 0
+        exit_code:
+          type: integer
+          minimum: 0
+    TrackerMirrors:
+      type: object
+      required: [phases_total, linear_issues, notion_pages, duplicate_titles, missing_links]
+      properties:
+        phases_total:
+          type: integer
+          minimum: 12
+        linear_issues:
+          type: integer
+          minimum: 12
+        notion_pages:
+          type: integer
+          minimum: 12
+        duplicate_titles:
+          type: integer
+          minimum: 0
+        missing_links:
+          type: integer
+          minimum: 0
+    ParentLinks:
+      type: object
+      required: [sub_issues, parent_links, orphaned, reversed_links]
+      properties:
+        sub_issues:
+          type: integer
+          minimum: 12
+        parent_links:
+          type: integer
+          minimum: 12
+        orphaned:
+          type: integer
+          minimum: 0
+        reversed_links:
+          type: integer
+          minimum: 0
+    LockManifestStatus:
+      type: object
+      required: [lock_drift_findings, high_severity_findings, deny_verdicts_recorded]
+      properties:
+        lock_drift_findings:
+          type: integer
+          minimum: 0
+          description: NFR-S4 budget is 0 for the merge diff
+        high_severity_findings:
+          type: integer
+          minimum: 0
+        deny_verdicts_recorded:
+          type: integer
+          minimum: 1
+    PatternGateVerdict:
+      type: object
+      required: [high_severity_violations, exit_code, promotion_refused_while_violations]
+      properties:
+        high_severity_violations:
+          type: integer
+          minimum: 0
+          description: Promotion is refused while violations remain (AC-56)
+        exit_code:
+          type: integer
+          minimum: 0
+        promotion_refused_while_violations:
+          type: boolean
+    SchedulerReady:
+      type: object
+      required: [ready_tasks, stalled_tasks, idle_slots, tasks_lost]
+      properties:
+        ready_tasks:
+          type: integer
+          minimum: 4
+        stalled_tasks:
+          type: integer
+          minimum: 0
+        idle_slots:
+          type: integer
+          minimum: 1
+        tasks_lost:
+          type: integer
+          minimum: 0
+    TrackerReadyOrder:
+      type: object
+      required: [nodes, predecessor_links, start_node, violations, divergence_cases, paired_runs, wall_clock_parity, active_workers, worker_cap, stalled_tasks]
+      properties:
+        nodes:
+          type: integer
+          minimum: 8
+        predecessor_links:
+          type: integer
+          minimum: 7
+        start_node:
+          type: string
+        violations:
+          type: integer
+          minimum: 0
+        divergence_cases:
+          type: integer
+          minimum: 0
+          description: NFR-P4 budget is 0 divergences on 1 ready-order call with 30 agents
+        paired_runs:
+          type: integer
+          minimum: 1
+        wall_clock_parity:
+          type: boolean
+        active_workers:
+          type: integer
+          minimum: 0
+        worker_cap:
+          type: integer
+          minimum: 30
+        stalled_tasks:
+          type: integer
+          minimum: 0
+    CreatorRequest:
+      type: object
+      required: [request_id, agent_id, creator_entries, verdict_records, lost_requests]
+      properties:
+        request_id:
+          type: string
+        agent_id:
+          type: string
+        creator_entries:
+          type: integer
+          minimum: 30
+          description: AC-62 30 creator entries with 0 missing agents
+        verdict_records:
+          type: integer
+          minimum: 1
+        lost_requests:
+          type: integer
+          minimum: 0
+    CreatorGaps:
+      type: object
+      required: [sessions_checked, gap_records, uncounted_gaps, dangling_links]
+      properties:
+        sessions_checked:
+          type: integer
+          minimum: 10
+        gap_records:
+          type: integer
+          minimum: 10
+          description: AC-63 10 gap records with 0 uncounted gaps
+        uncounted_gaps:
+          type: integer
+          minimum: 0
+        dangling_links:
+          type: integer
+          minimum: 0
+          description: AC-64 1 session link points to 1 gap with 0 dangling links
+    CapabilityRegister:
+      type: object
+      required: [capability_id, owner, test_records, missing_owners, duplicate_rows]
+      properties:
+        capability_id:
+          type: string
+        owner:
+          type: string
+        test_records:
+          type: integer
+          minimum: 1
+          description: AC-65 1 register row with 1 test record
+        missing_owners:
+          type: integer
+          minimum: 0
+        duplicate_rows:
+          type: integer
+          minimum: 0
+          description: AC-66 0 duplicate register rows
+    CapabilityRevision:
+      type: object
+      required: [capability_id, regressions, improvement_records, divergence_cases, paired_runs, wall_clock_parity]
+      properties:
+        capability_id:
+          type: string
+        regressions:
+          type: integer
+          minimum: 0
+          description: AC-67 0 regressions with 1 improvement record
+        improvement_records:
+          type: integer
+          minimum: 1
+        divergence_cases:
+          type: integer
+          minimum: 0
+          description: NFR-P5 budget is 0 divergences on 1 creator run with 30 session records (AC-68)
+        paired_runs:
+          type: integer
+          minimum: 1
+        wall_clock_parity:
+          type: boolean
+    SpecialistRecord:
+      type: object
+      required: [agent_id, domain, capability_set, owner_records, active_workers, worker_cap, spawns_beyond_cap]
+      properties:
+        agent_id:
+          type: string
+        domain:
+          type: string
+        capability_set:
+          type: integer
+          minimum: 10
+        owner_records:
+          type: integer
+          minimum: 1
+          description: AC-69 1 owner record for 1 new agent
+        active_workers:
+          type: integer
+          minimum: 30
+        worker_cap:
+          type: integer
+          minimum: 30
+        spawns_beyond_cap:
+          type: integer
+          minimum: 0
+          description: AC-70 0 spawns beyond 30
+    CreatorRun:
+      type: object
+      required: [run_id, high_severity_findings, promotions, refusal_records, credential_findings, secret_findings, high_severity_violations, exit_code]
+      properties:
+        run_id:
+          type: string
+        high_severity_findings:
+          type: integer
+          minimum: 0
+          description: AC-71 0 high-severity findings required for promotion
+        promotions:
+          type: integer
+          minimum: 0
+        refusal_records:
+          type: integer
+          minimum: 1
+          description: AC-71 promotion refused with 1 refusal record
+        credential_findings:
+          type: integer
+          minimum: 0
+          description: NFR-S5 budget is 0 credential findings in merge diff
+        secret_findings:
+          type: integer
+          minimum: 0
+          description: NFR-C3 budget is 0 secrets in spec artifacts
+        high_severity_violations:
+          type: integer
+          minimum: 0
+          description: AC-72 0 high-severity violations remain with exit 0
+        exit_code:
+          type: integer
+          minimum: 0
+    PatternCatalog:
+      type: object
+      required: [codebase, catalog_entries, owners, review_records, high_severity_violations]
+      properties:
+        codebase:
+          type: string
+        catalog_entries:
+          type: integer
+          minimum: 1
+          description: AC-73 1 catalog entry per codebase
+        owners:
+          type: integer
+          minimum: 1
+          description: AC-73 1 owner per entry
+        review_records:
+          type: integer
+          minimum: 1
+          description: AC-73 1 review record per entry
+        high_severity_violations:
+          type: integer
+          minimum: 0
+          description: AC-74 0 high-severity violations across 1 scan
+    GsdPhaseMirrors:
+      type: object
+      required: [phases_total, linear_issues, notion_pages, duplicate_titles, sub_issues, orphaned_sub_issues]
+      properties:
+        phases_total:
+          type: integer
+          minimum: 12
+        linear_issues:
+          type: integer
+          minimum: 12
+          description: AC-75 12 Linear issues with 0 duplicate titles
+        notion_pages:
+          type: integer
+          minimum: 12
+        duplicate_titles:
+          type: integer
+          minimum: 0
+        sub_issues:
+          type: integer
+          minimum: 12
+          description: AC-76 12 sub-issues with 0 orphaned
+        orphaned_sub_issues:
+          type: integer
+          minimum: 0
+    GraphStatus:
+      type: object
+      required: [nodes, predecessor_links, start_node, violations, stalled_nodes, stalled_unreported, owners, active_workers, worker_cap, p95_ms]
+      properties:
+        nodes:
+          type: integer
+          minimum: 10
+        predecessor_links:
+          type: integer
+          minimum: 12
+          description: AC-77 10 nodes with 12 predecessor links
+        start_node:
+          type: string
+        violations:
+          type: integer
+          minimum: 0
+        stalled_nodes:
+          type: integer
+          minimum: 0
+        stalled_unreported:
+          type: integer
+          minimum: 0
+          description: AC-78 0 stalled tasks unreported with 30 workers active
+        owners:
+          type: integer
+          minimum: 30
+          description: AC-78 owner for every node across 30 workers
+        active_workers:
+          type: integer
+          minimum: 30
+        worker_cap:
+          type: integer
+          minimum: 30
+        p95_ms:
+          type: number
+          minimum: 0
+          description: NFR-P6 budget is 100
+    ToolShelfSearch:
+      type: object
+      required: [capability, catalog_rows, duplicate_rows, reuse_records, duplicate_requests, agents]
+      properties:
+        capability:
+          type: string
+        catalog_rows:
+          type: integer
+          minimum: 1
+          description: AC-79 1 catalog row per capability
+        duplicate_rows:
+          type: integer
+          minimum: 0
+        reuse_records:
+          type: integer
+          minimum: 1
+          description: AC-80 1 reuse record with 0 duplicate requests
+        duplicate_requests:
+          type: integer
+          minimum: 0
+        agents:
+          type: integer
+          minimum: 30
+          description: AC-79 shared shelf searchable by 30 agents
+    ImprovementProposals:
+      type: object
+      required: [sessions_checked, proposals, uncounted_gaps, dangling_links]
+      properties:
+        sessions_checked:
+          type: integer
+          minimum: 10
+        proposals:
+          type: integer
+          minimum: 10
+          description: AC-81 10 proposals with 0 uncounted gaps
+        uncounted_gaps:
+          type: integer
+          minimum: 0
+        dangling_links:
+          type: integer
+          minimum: 0
+          description: AC-82 1 proposal points to 1 session with 0 dangling links
+    PromotionGate:
+      type: object
+      required: [proposal_id, high_severity_findings, promotions, refusal_records, approval_records, test_records, credential_findings, secret_findings]
+      properties:
+        proposal_id:
+          type: string
+        high_severity_findings:
+          type: integer
+          minimum: 0
+          description: AC-83 promotion refused on 1 high-severity finding
+        promotions:
+          type: integer
+          minimum: 0
+        refusal_records:
+          type: integer
+          minimum: 1
+          description: AC-83 1 refusal record
+        approval_records:
+          type: integer
+          minimum: 1
+          description: AC-84 1 approval record with 1 test record
+        test_records:
+          type: integer
+          minimum: 1
+        credential_findings:
+          type: integer
+          minimum: 0
+          description: NFR-S6 budget is 0 credential findings in 1 merge diff
+        secret_findings:
+          type: integer
+          minimum: 0
+          description: NFR-C4 budget is 0 secrets in spec artifacts
