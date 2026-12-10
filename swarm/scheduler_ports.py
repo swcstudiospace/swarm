@@ -33,6 +33,7 @@ __all__ = [
     "SYSTEM_CLOCK", "Clock", "FakeClock",
     "WorkflowStage", "PhaseVerdict", "HoldKind", "AwaitingKind",
     "PhaseStatePort", "TrackerPort", "SyncPort", "StateFilePort",
+    "STAGE_TRANSITIONS", "VERDICT_TRANSITIONS", "HOLD_TRANSITIONS",
     "LEGAL_TRANSITIONS", "is_legal_transition", "is_done_eligible",
     "order_frontier", "FrontierEntry", "dead_end_blocked",
 ]
@@ -79,43 +80,68 @@ class AwaitingKind(str, Enum):
     EXTERNAL_APPROVAL = "external_approval"
 
 
-# §4.3 normative transition table (stage transitions only; verdict guards
-# are enforced by phase_state_store). "*" expansion is explicit below.
-LEGAL_TRANSITIONS: frozenset[tuple[str, str]] = frozenset({
+# §4.3 normative transition table, partitioned by target namespace into three
+# explicit tables. The split is presentational (adapters, not a behavior
+# change): STAGE_TRANSITIONS carries WorkflowStage -> WorkflowStage moves,
+# VERDICT_TRANSITIONS carries moves parking into a PhaseVerdict value, and
+# HOLD_TRANSITIONS carries moves parking into a hold value (blocked_hold is
+# the only HoldKind the §4.3 table names). LEGAL_TRANSITIONS is their union,
+# so is_legal_transition keeps identical semantics.
+# Verdict entry guards (passed needs evidence.verifier_digest as 64 hex,
+# passed_with_recorded_debt needs non-empty user-accepted debt[],
+# human_needed needs awaiting{kind, detail}) and hold-exit guards (leaving
+# blocked_hold/conflict_hold needs ruling_ref; a held phase is never
+# runnable) are NOT enforced by these tables: the real gate is
+# swarm.phase_state_store (PhaseStateStore._check_guards and
+# PhaseStateStore.transition_phase). "*" expansion is explicit below.
+STAGE_TRANSITIONS: frozenset[tuple[str, str]] = frozenset({
     ("undiscussed", "discussing"),
     ("discussing", "discussed"),
-    ("discussing", "human_needed"),
     ("discussed", "planning"),
     ("planning", "planned"),
     ("planned", "executing"),
     ("executing", "verification"),
-    ("verification", "passed"),
-    ("verification", "passed_with_recorded_debt"),
-    ("verification", "gaps_found"),
     ("gaps_found", "verification"),
     ("human_needed", "verification"),
     ("blocked_hold", "verification"),
     ("failed", "executing"),
-    # "* -> gaps_found / human_needed / blocked_hold" (§4.3):
-    ("undiscussed", "gaps_found"), ("undiscussed", "human_needed"),
-    ("undiscussed", "blocked_hold"),
-    ("discussing", "gaps_found"), ("discussing", "blocked_hold"),
-    ("discussed", "gaps_found"), ("discussed", "human_needed"),
-    ("discussed", "blocked_hold"),
-    ("planning", "gaps_found"), ("planning", "human_needed"),
-    ("planning", "blocked_hold"),
-    ("planned", "gaps_found"), ("planned", "human_needed"),
-    ("planned", "blocked_hold"),
-    ("executing", "gaps_found"), ("executing", "human_needed"),
-    ("executing", "blocked_hold"),
-    ("verification", "human_needed"), ("verification", "blocked_hold"),
-    ("done-hold", "gaps_found"), ("done-hold", "human_needed"),
-    ("done-hold", "blocked_hold"),
-    # Verdict-rest states park back to verification via human_needed loop:
-    ("gaps_found", "human_needed"), ("gaps_found", "blocked_hold"),
-    ("human_needed", "blocked_hold"), ("failed", "gaps_found"),
-    ("failed", "human_needed"), ("failed", "blocked_hold"),
 })
+VERDICT_TRANSITIONS: frozenset[tuple[str, str]] = frozenset({
+    ("discussing", "human_needed"),
+    ("verification", "passed"),
+    ("verification", "passed_with_recorded_debt"),
+    ("verification", "gaps_found"),
+    # "* -> gaps_found / human_needed" (§4.3):
+    ("undiscussed", "gaps_found"), ("undiscussed", "human_needed"),
+    ("discussing", "gaps_found"),
+    ("discussed", "gaps_found"), ("discussed", "human_needed"),
+    ("planning", "gaps_found"), ("planning", "human_needed"),
+    ("planned", "gaps_found"), ("planned", "human_needed"),
+    ("executing", "gaps_found"), ("executing", "human_needed"),
+    ("verification", "human_needed"),
+    ("done-hold", "gaps_found"), ("done-hold", "human_needed"),
+    # Verdict-rest states park back via the human_needed loop:
+    ("gaps_found", "human_needed"),
+    ("failed", "gaps_found"), ("failed", "human_needed"),
+})
+HOLD_TRANSITIONS: frozenset[tuple[str, str]] = frozenset({
+    # "* -> blocked_hold" (§4.3):
+    ("undiscussed", "blocked_hold"),
+    ("discussing", "blocked_hold"),
+    ("discussed", "blocked_hold"),
+    ("planning", "blocked_hold"),
+    ("planned", "blocked_hold"),
+    ("executing", "blocked_hold"),
+    ("verification", "blocked_hold"),
+    ("done-hold", "blocked_hold"),
+    # Verdict-rest states park into blocked_hold:
+    ("gaps_found", "blocked_hold"),
+    ("human_needed", "blocked_hold"),
+    ("failed", "blocked_hold"),
+})
+LEGAL_TRANSITIONS: frozenset[tuple[str, str]] = (
+    STAGE_TRANSITIONS | VERDICT_TRANSITIONS | HOLD_TRANSITIONS
+)
 
 
 def is_legal_transition(from_state: str, to_state: str) -> bool:
