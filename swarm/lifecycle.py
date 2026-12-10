@@ -8,6 +8,7 @@ from __future__ import annotations
 from enum import Enum
 
 from .errors import ErrorCode, SwarmError
+from .fsm import allowed as _fsm_allowed
 
 
 class RunState(str, Enum):
@@ -92,6 +93,15 @@ _WAIT_KIND_REQUIRED: dict[RunEvent, str] = {
     RunEvent.PLANE_RESOLVED: WAIT_PLANE,
 }
 
+#: E3: fsm-native projection of TRANSITIONS (state -> legal events), derived
+#: programmatically so TRANSITIONS stays the single source of truth. It backs only the
+#: pair-membership sub-check in can_transition; wait_kind gating and the SwarmError
+#: contract in next_state are unchanged (require_legal raises ValueError and knows no
+#: wait_kind, so it cannot serve as that guard).
+_FSM_EVENT_TABLE: dict[RunState, frozenset[RunEvent]] = {
+    st: frozenset(ev for (src, ev) in TRANSITIONS if src is st) for st in RunState
+}
+
 
 def _coerce_state(state: RunState | str) -> RunState:
     try:
@@ -139,7 +149,7 @@ def can_transition(state: RunState | str, event: RunEvent | str, *, wait_kind: s
         _check_wait_kind(wait_kind)
     except SwarmError:
         return False
-    if (st, ev) not in TRANSITIONS:
+    if not _fsm_allowed(_FSM_EVENT_TABLE, st, ev):
         return False
     if st is RunState.WAITING:
         need = _WAIT_KIND_REQUIRED.get(ev)

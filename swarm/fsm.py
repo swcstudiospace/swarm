@@ -7,7 +7,7 @@ pattern with their own table instead of branching on state-name strings.
 
 Initial/terminal convention: entry is creation, not a transition — the
 initial state has no incoming edge in the table. A state whose entry maps
-to an empty frozenset has no outgoing edges and is terminal: terminal
+to an empty collection has no outgoing edges and is terminal: terminal
 states are never re-exited, and retry is a fresh entry at the initial
 state, never a backwards transition.
 
@@ -31,14 +31,14 @@ Pure stdlib, no repo imports: importing this module has no side effects.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 __all__ = ["TransitionTable", "allowed", "require_legal", "is_terminal"]
 
 #: State -> allowed successor states. Each state maps to a (possibly empty)
-#: frozenset; an empty frozenset means terminal (no outgoing edges).
-TransitionTable = Mapping[Any, frozenset[Any]]
+#: collection; an empty collection means terminal (no outgoing edges).
+TransitionTable = Mapping[Any, Collection[Any]]
 
 
 def allowed(table: TransitionTable, frm: Any, to: Any) -> bool:
