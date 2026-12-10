@@ -1107,6 +1107,22 @@ mod tests {
         assert_eq!(fake.published(), 0);
     }
 
+    #[tokio::test]
+    async fn declarations_matching_the_pin_run_the_join() {
+        let topic = stage_reply_topic("join", 0);
+        let fake = FakeNexus::with(vec![("a", topic, ok(1, "a-out"))], false);
+        let plan = plan_with_engines(vec![vec![task("a", "x")]], &[("a", Engine::Rust)]);
+        let report = run(&fake, &plan, config(1_000))
+            .await
+            .expect("a join declared on the pinned engine runs");
+        assert!(report.failed.is_empty());
+        assert!(report.partial_timeouts.is_empty());
+        assert_eq!(
+            record(&report.stages[0], "a").outcome,
+            TaskOutcome::Completed
+        );
+    }
+
     #[test]
     fn join_is_pinned_to_rust_by_default() {
         assert_eq!(NexusJoinConfig::default().engine, Engine::Rust);

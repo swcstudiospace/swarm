@@ -2277,6 +2277,31 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn matrix_declarations_matching_the_pin_are_collected() -> TestResult {
+        let session = shared(bound_state(&[("th1", "t1")], 1).await?);
+        let (_control, signal) = cancel_channel();
+        let ctx = context(&session, 15, CancelTiming::default(), signal);
+        let mut ledger = CompletionLedger::default();
+        let mut declared = batch(0, &["t1"]);
+        declared.engines = HashMap::from([("t1".to_string(), Engine::Rust)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let done = collect_matrix_completions(
+            &ctx,
+            &mut ledger,
+            declared,
+            DispatchConfig::default(),
+            semaphores(),
+            counting(Arc::clone(&calls)),
+        )
+        .await?;
+        assert_eq!(done.not_started, Vec::<String>::new());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(phase(&session, "th1")?, ThreadPhase::Succeeded);
+        Ok(())
+    }
+
     #[test]
     fn every_terminal_this_module_writes_is_legal_from_running() {
         for to in [
