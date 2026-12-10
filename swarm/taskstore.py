@@ -21,6 +21,7 @@ from typing import Any, cast
 
 from .envelope import insecure_dev_key, real_key_configured
 from .errors import SwarmError, ErrorCode
+from .fsm import allowed as _fsm_allowed, require_legal as _fsm_require_legal
 from .paths import swarm_dir
 from .gates import validate_verdict
 from .workpool import PoolEvent, PoolState, Workpool, next_state as _pool_next_state
@@ -1303,10 +1304,15 @@ class TaskStore:
         with self.transaction():
             task = self.get(task_id)
             from_state = TaskState(task["state"])
-            if to_state not in LEGAL_TRANSITIONS[from_state]:
+            try:
+                # E3: shared fail-closed guard (swarm.fsm) behind LEGAL_TRANSITIONS. The ValueError
+                # channel is translated so the outward contract stays byte-identical (SwarmError /
+                # E_CONTRACT with the exact message below); the table stays the single source of truth.
+                _fsm_require_legal(LEGAL_TRANSITIONS, from_state, to_state)
+            except ValueError:
                 raise SwarmError(
                     ErrorCode.E_CONTRACT, f"illegal transition {from_state.value} → {to_state.value} for {task_id}", task_id=task_id
-                )
+                ) from None
             extra = {}
             if to_state is S.CHANGES_REQUESTED:
                 loops = task["rework_loops"] + 1
@@ -1325,7 +1331,7 @@ class TaskStore:
                     to_state, reason = S.ESCALATED, f"rework loops exhausted ({loops - 1}); {reason}"
                     if prior:
                         extra["notes"] = json.dumps(notes)
-                    if S.ESCALATED not in LEGAL_TRANSITIONS[from_state]:
+                    if not _fsm_allowed(LEGAL_TRANSITIONS, from_state, S.ESCALATED):
                         # IN_REVIEW → CHANGES_REQUESTED → ESCALATED in one audited step
                         self._apply(task_id, from_state, S.CHANGES_REQUESTED, actor, "rework cap reached",
                                     correlation_id=task["correlation_id"])

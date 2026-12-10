@@ -16,11 +16,12 @@ import random
 import pytest
 
 from swarm import fsm, fsm_map, stage_projection
+from swarm.errors import ErrorCode, SwarmError
 from swarm.lifecycle import TRANSITIONS as RUN_TRANSITIONS
-from swarm.lifecycle import RunState, allowed_events, next_state
+from swarm.lifecycle import RunEvent, RunState, _FSM_EVENT_TABLE as RUN_FSM_EVENT_TABLE, allowed_events, can_transition, next_state
 from swarm.scheduler_ports import HoldKind, PhaseVerdict, WorkflowStage
 from swarm.scheduler_ports import LEGAL_TRANSITIONS as STAGE_TRANSITIONS
-from swarm.taskstore import LEGAL_TRANSITIONS as TASK_TRANSITIONS
+from swarm.taskstore import LEGAL_TRANSITIONS as TASK_TRANSITIONS, TaskState
 
 SEED = 20261204
 
@@ -225,3 +226,53 @@ def test_htil_burn_is_deterministic_and_pure():
     assert fsm_map.htil_burn("h-1", "p1", 900, 900)["burn_s"] == 0
     assert fsm_map.htil_burn("h-2", "p0", 1_500, 900) == {"htil_id": "h-2", "burn_s": 600, "sla_class": "p0"}
     assert fsm_map.htil_burn("h-1", "p1", 1_000, 900) != fsm_map.htil_burn("h-1", "p1", 1_000, 950)
+
+
+def test_shared_guard_agrees_with_taskstore_table_on_every_pair():
+    # E3: swarm.fsm is the guard behind LEGAL_TRANSITIONS — exhaustive proof that
+    # allowed()/require_legal() decide exactly what the table membership decides.
+    assert set(TASK_TRANSITIONS) == set(TaskState)  # the table covers every state
+    for frm in TaskState:
+        for to in TaskState:
+            expected = to in TASK_TRANSITIONS[frm]
+            assert fsm.allowed(TASK_TRANSITIONS, frm, to) is expected, (frm, to)
+            if expected:
+                assert fsm.require_legal(TASK_TRANSITIONS, frm, to) is None, (frm, to)
+            else:
+                with pytest.raises(ValueError):
+                    fsm.require_legal(TASK_TRANSITIONS, frm, to)
+
+
+def test_shared_guard_fails_closed_on_unknown_task_states():
+    assert fsm.allowed(TASK_TRANSITIONS, "BOGUS", TaskState.DONE) is False
+    assert fsm.allowed(TASK_TRANSITIONS, TaskState.CREATED, "BOGUS") is False
+    with pytest.raises(ValueError):
+        fsm.require_legal(TASK_TRANSITIONS, "BOGUS", TaskState.DONE)
+
+
+def test_shared_guard_agrees_with_lifecycle_pair_membership():
+    # E3: the derived event table says exactly what TRANSITIONS says, for every
+    # state/event pair — the membership sub-check in can_transition is identical.
+    for st in RunState:
+        for ev in RunEvent:
+            assert fsm.allowed(RUN_FSM_EVENT_TABLE, st, ev) == ((st, ev) in RUN_TRANSITIONS), (st, ev)
+
+
+def test_shared_guard_terminal_run_states_have_no_exits():
+    for st in (RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED, RunState.TIMED_OUT):
+        assert fsm.is_terminal(RUN_FSM_EVENT_TABLE, st) is True, st
+        for ev in RunEvent:
+            assert fsm.allowed(RUN_FSM_EVENT_TABLE, st, ev) is False, (st, ev)
+            assert can_transition(st, ev) is False, (st, ev)
+
+
+def test_lifecycle_wait_kind_gate_survives_shared_guard():
+    # E3: the wait_kind dimension lives outside the fsm table — the pair is listed
+    # yet illegal for the wrong kind, so lifecycle keeps its own check and its
+    # SwarmError/E_CONTRACT contract around the shared membership guard.
+    assert fsm.allowed(RUN_FSM_EVENT_TABLE, RunState.WAITING, RunEvent.DEPS_SATISFIED) is True
+    assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="input") is False
+    assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="dependency") is True
+    with pytest.raises(SwarmError) as excinfo:
+        next_state(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="input")
+    assert excinfo.value.code == ErrorCode.E_CONTRACT

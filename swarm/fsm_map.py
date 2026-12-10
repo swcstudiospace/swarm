@@ -17,13 +17,16 @@ they exist (``run`` mirrors ``swarm.lifecycle.from_task_state`` with
 ``timed_out`` / stage ``discussed`` are noted in the row comments, not in
 second rows).
 
-``impossible`` is the dual list: an explicit frozenset of
-``(task, run, stage, lifecycle)`` combinations the table forbids (terminal
-tasks with active representations, premature terminal claims, failed or
-blocked tasks shown as completed, and stage/lifecycle representations that
-skip the task's furthest reached phase). ``is_possible`` fails closed: a
-combination is possible iff every component is a known value and the tuple
-is not in ``impossible``.
+``ALLOWLIST`` is the table-allowlist: the set of canonical
+``(task, run, stage, lifecycle)`` tuples, one per mapping row, with task
+components drawn from the ``swarm.taskstore`` registry table states and run
+components drawn from the ``swarm.lifecycle`` registry table states.
+``is_possible`` fails closed: a combination is possible iff it is exactly a
+canonical row (membership in ``ALLOWLIST``); anything else -- malformed,
+unknown, or merely off the canonical path -- returns False, never raises.
+The ``impossible`` denylist is gone from the decision path: the name and
+the registry ``mapping.impossible`` key stay as an empty schema slot so the
+mapping format (and ``TABLE_VERSION``) does not change.
 
 Restart persistence: persist the ``(table_version, task_state)`` pair and
 re-derive readiness from the row pinned by that version (see
@@ -37,9 +40,7 @@ from collections.abc import Mapping, Sequence
 from enum import Enum
 from typing import Any
 
-from .lifecycle import RunState
 from .scheduler_ports import WorkflowStage
-from .taskstore import LEGAL_TRANSITIONS
 from . import loop_contract
 
 __all__ = [
@@ -49,6 +50,7 @@ __all__ = [
     "WORKFLOW_STAGES",
     "LIFECYCLES",
     "MAPPING",
+    "ALLOWLIST",
     "impossible",
     "is_possible",
     "readiness",
@@ -62,11 +64,13 @@ __all__ = [
 _REGISTRY = loop_contract.load_registry()
 TABLE_VERSION = str(_REGISTRY["mapping"]["version"])
 
-#: Task states: exactly the keys of `swarm.taskstore.LEGAL_TRANSITIONS`.
-TASK_STATES: frozenset[str] = frozenset(s.value for s in LEGAL_TRANSITIONS)
+#: Task states: exactly the `swarm.taskstore` registry table states (the
+#: single source; pinned equal to the live table by the loop-contract test).
+TASK_STATES: frozenset[str] = frozenset(_REGISTRY["tables"]["swarm.taskstore"]["states"])
 
-#: Run states: exactly `swarm.lifecycle.RunState` values.
-RUN_STATES: frozenset[str] = frozenset(s.value for s in RunState)
+#: Run states: exactly the `swarm.lifecycle` registry table states (the
+#: single source; pinned equal to the live table by the loop-contract test).
+RUN_STATES: frozenset[str] = frozenset(_REGISTRY["tables"]["swarm.lifecycle"]["states"])
 
 #: Workflow stages: exactly `swarm.scheduler_ports.WorkflowStage` values.
 WORKFLOW_STAGES: frozenset[str] = frozenset(s.value for s in WorkflowStage)
@@ -93,10 +97,21 @@ MAPPING: dict[str, dict[str, str]] = {
     str(task): dict(row) for task, row in _REGISTRY["mapping"]["rows"].items()
 }
 
-#: Explicitly forbidden (task, run, stage, lifecycle) combinations.
-#: Curated by category; never contains a canonical MAPPING row.
+#: Former denylist, now an empty schema slot. The curated `impossible`
+#: list is gone: `is_possible` consults only the `ALLOWLIST` table below,
+#: and the registry `mapping.impossible` key carries an empty array so the
+#: mapping format -- and therefore `TABLE_VERSION` -- does not change.
 impossible: frozenset[tuple[str, str, str, str]] = frozenset(
     tuple(combo) for combo in _REGISTRY["mapping"]["impossible"]
+)
+
+#: The table-allowlist: exactly the canonical `(task, run, stage,
+#: lifecycle)` tuples, one per `MAPPING` row. The registry mapping rows are
+#: the single source; every entry's task component is a `swarm.taskstore`
+#: table state and every run component a `swarm.lifecycle` table state
+#: (pinned by the loop-contract conformance test).
+ALLOWLIST: frozenset[tuple[str, str, str, str]] = frozenset(
+    (task, row["run"], row["stage"], row["lifecycle"]) for task, row in MAPPING.items()
 )
 
 #: Reserved for a future fabric-identity reference. The burn helper below is
@@ -115,8 +130,9 @@ def is_possible(combo: Any) -> bool:
 
     ``combo`` is a ``(task, run, stage, lifecycle)`` tuple (or list), or a
     mapping with those four keys. Fail-closed like ``swarm.fsm.allowed``:
-    a malformed combination, an unknown component value, or a tuple listed
-    in ``impossible`` returns False, never raises.
+    a malformed combination, an unknown component value, or a tuple off the
+    canonical path returns False, never raises. The verdict is pure
+    table-allowlist membership in ``ALLOWLIST``; no denylist is consulted.
     """
     if isinstance(combo, Mapping):
         combo = tuple(combo.get(key) for key in ("task", "run", "stage", "lifecycle"))
@@ -125,12 +141,7 @@ def is_possible(combo: Any) -> bool:
     parts = [_plain(part) for part in combo]
     if len(parts) != 4 or any(part is None for part in parts):
         return False
-    task, run, stage, lifecycle = parts
-    if task not in TASK_STATES or run not in RUN_STATES:
-        return False
-    if stage not in WORKFLOW_STAGES or lifecycle not in LIFECYCLES:
-        return False
-    return (task, run, stage, lifecycle) not in impossible
+    return tuple(parts) in ALLOWLIST
 
 
 def readiness(task_state: Any) -> dict[str, str]:

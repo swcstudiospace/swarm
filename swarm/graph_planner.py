@@ -36,14 +36,21 @@ from typing import Any
 
 __all__ = [
     "Assignment",
+    "BlockedNode",
+    "Blocker",
     "CycleError",
     "DuplicateNodeError",
     "FileConflictError",
+    "Frontier",
     "GraphError",
+    "GraphHealth",
     "GraphPlanner",
     "Plan",
+    "TERMINAL_NODE_STATES",
     "TaskNode",
     "UnknownDependencyError",
+    "frontier",
+    "graph_health",
     "plan_graph",
     "topological_waves",
     "validate_graph",
@@ -117,6 +124,78 @@ class Plan:
             object.__setattr__(self, "order", tuple(n for wave in self.waves for n in wave))
         if not self.branches:
             object.__setattr__(self, "branches", {n: a.branch for n, a in self.assignments.items()})
+
+TERMINAL_NODE_STATES: frozenset[str] = frozenset(
+    {
+        # Rust scheduler terminals (crates/gsd-sched-core/src/graph/state.rs).
+        "succeeded",
+        "failed",
+        "cancelled",
+        "timed_out",
+        "skipped",
+        # Substrate loop done-words (packages/graph/src/frontier.ts TERMINAL_STATES).
+        "complete",
+        "completed",
+        "done",
+        "shipped",
+        "passed",
+        "verified",
+    }
+)
+"""Node states that mean finished: the union of the Rust scheduler terminals
+in ``crates/gsd-sched-core/src/graph/state.rs`` (``succeeded``, ``failed``,
+``cancelled``, ``timed_out``, ``skipped``) and the substrate loop done-words
+in ``packages/graph/src/frontier.ts`` (``complete``, ``completed``, ``done``,
+``shipped``, ``passed``, ``verified``). States are matched after
+``strip().lower()`` normalisation; any other state string is non-terminal.
+"""
+
+
+@dataclass(frozen=True)
+class Blocker:
+    """One direct dependency keeping a node blocked, with its current state.
+
+    Unlike the substrate frontier there is no age: this planner owns no
+    timestamps, so no clock-derived fields are carried.
+    """
+
+    node_id: str
+    state: str
+
+
+@dataclass(frozen=True)
+class BlockedNode:
+    """A non-terminal node that cannot start yet, with its direct blockers."""
+
+    node_id: str
+    blockers: tuple[Blocker, ...]
+
+
+@dataclass(frozen=True)
+class Frontier:
+    """Every node classified exactly once: ``ready``, ``blocked`` or ``terminal``.
+
+    No clock/age fields: the planner owns no timestamps (the substrate
+    frontier measures blocker ages from state history; that omission is
+    deliberate here).
+    """
+
+    ready: tuple[str, ...]
+    blocked: tuple[BlockedNode, ...]
+    terminal: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class GraphHealth:
+    """Whole-graph counts: ``ready_count + blocked_count + terminal_count == total``.
+
+    Counts only: the substrate loopback count is planner-out-of-scope.
+    """
+
+    total: int
+    ready_count: int
+    blocked_count: int
+    terminal_count: int
 
 
 def _as_str_tuple(value: Any, what: str) -> tuple[str, ...]:
@@ -330,6 +409,80 @@ def plan_graph(nodes: Iterable[Any]) -> Plan:
     )
 
 
+def _node_states(
+    nodes: list[TaskNode], states: Mapping[str, str] | None
+) -> dict[str, str]:
+    """Normalised state per node id; a missing node defaults to ``'queued'``.
+
+    Normalisation is ``strip().lower()`` (the substrate convention). Unknown
+    state strings are kept as-is (normalised) and are simply non-terminal:
+    they never raise.
+    """
+    out: dict[str, str] = {}
+    for node in nodes:
+        raw: Any = "queued" if states is None else states.get(node.id, "queued")
+        if raw is None:
+            out[node.id] = "queued"
+        elif isinstance(raw, str):
+            out[node.id] = raw.strip().lower()
+        else:
+            out[node.id] = str(raw).strip().lower()
+    return out
+
+
+def frontier(
+    nodes: Iterable[Any], states: Mapping[str, str] | None = None
+) -> Frontier:
+    """Classify every node exactly once as ready, blocked or terminal.
+
+    Validates via :func:`_normalise` only (duplicates and unknown
+    dependencies refuse exactly as elsewhere); cycles and file conflicts
+    are not consulted. ``states`` maps node id to its current state string;
+    a missing node defaults to ``'queued'``. A non-terminal node is ready
+    when all of its dependencies are terminal, otherwise blocked with its
+    non-terminal direct dependencies as blockers (in dependency order).
+    Ordering is deterministic: ready by ``_sort_key`` (priority descending,
+    then id), blocked and terminal by node id.
+    """
+    coerced = _normalise(nodes)
+    state_by_id = _node_states(coerced, states)
+    terminal: list[str] = []
+    ready_nodes: list[TaskNode] = []
+    blocked: list[BlockedNode] = []
+    for node in coerced:
+        if state_by_id[node.id] in TERMINAL_NODE_STATES:
+            terminal.append(node.id)
+            continue
+        blockers = tuple(
+            Blocker(node_id=dep, state=state_by_id[dep])
+            for dep in node.dependencies
+            if state_by_id[dep] not in TERMINAL_NODE_STATES
+        )
+        if blockers:
+            blocked.append(BlockedNode(node_id=node.id, blockers=blockers))
+        else:
+            ready_nodes.append(node)
+    ready_nodes.sort(key=_sort_key)
+    return Frontier(
+        ready=tuple(node.id for node in ready_nodes),
+        blocked=tuple(sorted(blocked, key=lambda b: b.node_id)),
+        terminal=tuple(sorted(terminal)),
+    )
+
+
+def graph_health(
+    nodes: Iterable[Any], states: Mapping[str, str] | None = None
+) -> GraphHealth:
+    """Whole-graph counts over :func:`frontier` (see :class:`GraphHealth`)."""
+    result = frontier(nodes, states)
+    return GraphHealth(
+        total=len(result.ready) + len(result.blocked) + len(result.terminal),
+        ready_count=len(result.ready),
+        blocked_count=len(result.blocked),
+        terminal_count=len(result.terminal),
+    )
+
+
 class GraphPlanner:
     """Thin reusable wrapper around :func:`plan_graph`."""
 
@@ -341,3 +494,13 @@ class GraphPlanner:
 
     def validate(self, nodes: Iterable[Any]) -> tuple[TaskNode, ...]:
         return validate_graph(nodes)
+
+    def frontier(
+        self, nodes: Iterable[Any], states: Mapping[str, str] | None = None
+    ) -> Frontier:
+        return frontier(nodes, states)
+
+    def graph_health(
+        self, nodes: Iterable[Any], states: Mapping[str, str] | None = None
+    ) -> GraphHealth:
+        return graph_health(nodes, states)

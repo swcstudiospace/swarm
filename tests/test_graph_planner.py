@@ -4,13 +4,20 @@ from __future__ import annotations
 import pytest
 
 from swarm.graph_planner import (
+    BlockedNode,
+    Blocker,
     CycleError,
     DuplicateNodeError,
     FileConflictError,
+    Frontier,
     GraphError,
+    GraphHealth,
     GraphPlanner,
     TaskNode,
+    TERMINAL_NODE_STATES,
     UnknownDependencyError,
+    frontier,
+    graph_health,
     plan_graph,
     topological_waves,
 )
@@ -217,3 +224,147 @@ def test_sequential_fallback_flattens_waves_with_same_order() -> None:
     assert plan.order == tuple(n for wave in plan.waves for n in wave)
     # Flattened singletons preserve order and cost the sum (CW1 §7 fallback).
     assert sequential_makespan >= plan.makespan
+
+
+# --- frontier / graph_health (E10) ---
+
+
+def test_frontier_empty_graph() -> None:
+    assert frontier([]) == Frontier(ready=(), blocked=(), terminal=())
+    assert graph_health([]) == GraphHealth(total=0, ready_count=0, blocked_count=0, terminal_count=0)
+
+
+def test_frontier_no_deps_are_ready() -> None:
+    result = frontier([{"id": "b"}, {"id": "a"}])
+    assert result.ready == ("a", "b")
+    assert result.blocked == ()
+    assert result.terminal == ()
+
+
+def test_frontier_chain_blocked_with_named_blocker_state() -> None:
+    nodes = [
+        {"id": "a"},
+        {"id": "b", "dependencies": ["a"]},
+        {"id": "c", "dependencies": ["b"]},
+    ]
+    result = frontier(nodes, {"a": "in_progress"})
+    assert result.ready == ("a",)
+    assert result.blocked == (
+        BlockedNode(node_id="b", blockers=(Blocker(node_id="a", state="in_progress"),)),
+        BlockedNode(node_id="c", blockers=(Blocker(node_id="b", state="queued"),)),
+    )
+    assert result.terminal == ()
+
+
+def test_frontier_terminal_dep_unblocks() -> None:
+    nodes = [{"id": "a"}, {"id": "b", "dependencies": ["a"]}]
+    result = frontier(nodes, {"a": "succeeded"})
+    assert result.terminal == ("a",)
+    assert result.ready == ("b",)
+    assert result.blocked == ()
+
+
+def test_frontier_unknown_state_is_non_terminal() -> None:
+    nodes = [{"id": "a"}, {"id": "b", "dependencies": ["a"]}]
+    result = frontier(nodes, {"a": "mystery-state"})
+    assert result.terminal == ()
+    assert result.ready == ("a",)
+    assert result.blocked == (
+        BlockedNode(node_id="b", blockers=(Blocker(node_id="a", state="mystery-state"),)),
+    )
+
+
+def test_frontier_state_case_and_whitespace_normalised() -> None:
+    nodes = [
+        {"id": "a"},
+        {"id": "b", "dependencies": ["a"]},
+        {"id": "c", "dependencies": ["b"]},
+    ]
+    result = frontier(nodes, {"a": "  SUCCEEDED ", "b": " Running "})
+    assert result.terminal == ("a",)
+    assert result.ready == ("b",)
+    assert result.blocked == (
+        BlockedNode(node_id="c", blockers=(Blocker(node_id="b", state="running"),)),
+    )
+
+
+def test_terminal_states_union_rust_and_substrate_words() -> None:
+    assert {
+        "succeeded", "failed", "cancelled", "timed_out", "skipped",
+        "complete", "completed", "done", "shipped", "passed", "verified",
+    } == TERMINAL_NODE_STATES
+    # Every listed word classifies its node terminal (and unblocks dependents).
+    for word in sorted(TERMINAL_NODE_STATES):
+        result = frontier(
+            [{"id": "a"}, {"id": "b", "dependencies": ["a"]}], {"a": word}
+        )
+        assert result.terminal == ("a",), word
+        assert result.ready == ("b",), word
+
+
+def test_frontier_ordering_ready_by_sort_key_blocked_terminal_by_id() -> None:
+    nodes = [
+        {"id": "low", "priority": 0},
+        {"id": "high", "priority": 10},
+        {"id": "mid", "priority": 5},
+        {"id": "z-term"},
+        {"id": "a-term"},
+        {"id": "dep1"},
+        {"id": "dep2"},
+        {"id": "m-blocked", "dependencies": ["dep2", "dep1"]},
+        {"id": "a-blocked", "dependencies": ["dep1"]},
+    ]
+    states = {"z-term": "done", "a-term": "failed", "dep1": "running", "dep2": "queued"}
+    result = frontier(nodes, states)
+    # Ready uses _sort_key: priority desc, then id (dep1/dep2/low all priority 0).
+    assert result.ready == ("high", "mid", "dep1", "dep2", "low")
+    assert result.terminal == ("a-term", "z-term")
+    assert [b.node_id for b in result.blocked] == ["a-blocked", "m-blocked"]
+    # Blockers stay in dependency order, not sorted.
+    m_blocked = result.blocked[1]
+    assert [bl.node_id for bl in m_blocked.blockers] == ["dep2", "dep1"]
+
+
+def test_frontier_every_node_classified_exactly_once() -> None:
+    nodes = [
+        {"id": "a"},
+        {"id": "b", "dependencies": ["a"]},
+        {"id": "c", "dependencies": ["b"]},
+        {"id": "d"},
+    ]
+    result = frontier(nodes, {"a": "passed", "d": "cancelled"})
+    classified = list(result.ready) + [b.node_id for b in result.blocked] + list(result.terminal)
+    assert sorted(classified) == ["a", "b", "c", "d"]
+    assert len(classified) == len(set(classified))
+
+
+def test_graph_health_invariant_and_counts() -> None:
+    nodes = [
+        {"id": "a"},
+        {"id": "b", "dependencies": ["a"]},
+        {"id": "c", "dependencies": ["b"]},
+        {"id": "d"},
+    ]
+    health = graph_health(nodes, {"a": "done", "d": "timed_out"})
+    assert health == GraphHealth(total=4, ready_count=1, blocked_count=1, terminal_count=2)
+    assert health.ready_count + health.blocked_count + health.terminal_count == health.total
+
+
+def test_frontier_and_health_refuse_duplicates_and_unknown_deps_unchanged() -> None:
+    with pytest.raises(DuplicateNodeError, match="dup"):
+        frontier([{"id": "dup"}, {"id": "dup"}])
+    with pytest.raises(DuplicateNodeError, match="dup"):
+        graph_health([{"id": "dup"}, {"id": "dup"}])
+    with pytest.raises(UnknownDependencyError, match="ghost"):
+        frontier([{"id": "a", "dependencies": ["ghost"]}])
+    with pytest.raises(UnknownDependencyError, match="ghost"):
+        graph_health([{"id": "a", "dependencies": ["ghost"]}])
+
+
+def test_graph_planner_frontier_and_health_delegate() -> None:
+    planner = GraphPlanner()
+    nodes = [{"id": "a"}, {"id": "b", "dependencies": ["a"]}]
+    states = {"a": "verified"}
+    assert planner.frontier(nodes, states) == frontier(nodes, states)
+    assert planner.graph_health(nodes, states) == graph_health(nodes, states)
+    assert planner.frontier(nodes) == frontier(nodes)

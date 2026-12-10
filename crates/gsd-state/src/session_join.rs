@@ -408,17 +408,8 @@ where
         .map(|task| task_id_of(task).to_string())
         .collect();
     let keys: Vec<JoinKey> = ids.iter().map(|id| ctx.key(id, batch.stage)).collect();
-    let replayed: HashSet<String> = ids
-        .iter()
-        .zip(&keys)
-        .filter(|(_, key)| ledger.contains(key))
-        .map(|(id, _)| id.clone())
-        .collect();
-    let fresh: Vec<String> = ids
-        .iter()
-        .filter(|id| !replayed.contains(*id))
-        .cloned()
-        .collect();
+    let tagged: Vec<(String, JoinKey)> = ids.iter().cloned().zip(keys.iter().cloned()).collect();
+    let (replayed, fresh) = partition_replayed(&*ledger, tagged);
     prepare_fresh(&ctx.session, &fresh, ctx.attempt)?;
 
     let run = Arc::new(RunState {
@@ -532,7 +523,12 @@ where
         .zip(&plan.stages)
         .map(|(stage, tasks)| ctx.key(&participant_key(tasks), stage))
         .collect();
-    if stage_keys.iter().any(|key| ledger.contains(key)) {
+    let tagged: Vec<(String, JoinKey)> = stage_keys
+        .iter()
+        .map(|key| (key.task_id.clone(), key.clone()))
+        .collect();
+    let (replayed, _fresh) = partition_replayed(&*ledger, tagged);
+    if !replayed.is_empty() {
         return Ok(JoinCompletion::deduplicated(&stage_keys));
     }
 
@@ -707,9 +703,35 @@ async fn forced_after(cancel: CancelSignal, cooperative: Duration) {
     }
 }
 
+/// Splits one join run's tagged keys into replays and fresh tags: the single dedup-before-refusal path.
+///
+/// A key already in `ledger` is a replay: it runs no worker and reports [`Emit::Deduplicated`],
+/// even on a retry attempt and even when its thread has since left IDLE. Only the fresh remainder
+/// reaches [`prepare_fresh`], so a retried-but-collected key never becomes [`JoinError::NotIdle`].
+/// Both facts are preserved: the replayed tags (dedup fact) are returned for `Deduplicated`
+/// emission, and the fresh tags still face the not-idle refusal (not-idle fact: thread + phase)
+/// in `prepare_fresh`. Both join paths split here before any thread is checked or reset.
+fn partition_replayed(
+    ledger: &CompletionLedger,
+    tagged: Vec<(String, JoinKey)>,
+) -> (HashSet<String>, Vec<String>) {
+    let mut replayed = HashSet::new();
+    let mut fresh = Vec::new();
+    for (tag, key) in tagged {
+        if ledger.contains(&key) {
+            replayed.insert(tag);
+        } else {
+            fresh.push(tag);
+        }
+    }
+    (replayed, fresh)
+}
+
 /// Refuses unless every task in `ids` is bound to a thread that is IDLE. On a retry attempt (`attempt` above 1),
 /// a thread that ended `CANCELLED_TIMED_OUT`, or `FAILED` by a timeout, is first returned to IDLE through its
 /// retry reset. Every thread is checked before any is reset, so a refusal changes nothing.
+/// Keys already collected never reach this check: both join paths split replays out first in
+/// [`partition_replayed`], so a retried-but-collected key is deduplicated, not refused.
 fn prepare_fresh(session: &Mutex<SessionState>, ids: &[String], attempt: u32) -> JoinResult<()> {
     let mut guard = session.lock();
     let mut resets = Vec::new();
@@ -851,6 +873,11 @@ fn apply_terminal_to_task(
 
 /// Maps a completion outcome to its terminal phase. A rate-limited task ends `FAILED`, like a failed one; its verdict
 /// stays on the record.
+///
+/// An `E-TIMEOUT` failure ends `FAILED` with reason `timed_out`, as a matrix task stopped at the window
+/// does. That code is set only by the nexus barrier join on a straggler — matrix worker failures carry
+/// `E-INTERNAL` — so folding the old `nexus_terminal_for` arm in here changes no reachable matrix case:
+/// a matrix timeout always arrives through `forced`/`cooperative`, which still win over the outcome code.
 fn terminal_for(outcome: &TaskOutcome, forced: bool, cooperative: bool) -> Terminal {
     if forced {
         return Terminal::Cancelled(TerminalReason::TimedOut);
@@ -860,19 +887,17 @@ fn terminal_for(outcome: &TaskOutcome, forced: bool, cooperative: bool) -> Termi
     }
     match outcome {
         TaskOutcome::Completed => Terminal::Succeeded,
+        TaskOutcome::Failed { code, .. } if *code == PARTIAL_JOIN_TIMEOUT => {
+            Terminal::Cancelled(TerminalReason::TimedOut)
+        }
         TaskOutcome::Failed { .. } | TaskOutcome::RateLimited { .. } => Terminal::Failed,
     }
 }
 
-/// Maps a nexus record to its terminal. An `E-TIMEOUT` straggler ends `FAILED` (`timed_out`), as a matrix
-/// task stopped at the window does. Every other outcome maps as in [`terminal_for`].
+/// Maps a nexus record to its terminal by delegating to [`terminal_for`]: a nexus run has no cancel
+/// window of its own, so both flags are false and an `E-TIMEOUT` straggler takes the shared timeout arm.
 fn nexus_terminal_for(outcome: &TaskOutcome) -> Terminal {
-    match outcome {
-        TaskOutcome::Failed { code, .. } if *code == PARTIAL_JOIN_TIMEOUT => {
-            Terminal::Cancelled(TerminalReason::TimedOut)
-        }
-        other => terminal_for(other, false, false),
-    }
+    terminal_for(outcome, false, false)
 }
 
 fn task_id_of(task: &Task) -> &str {
@@ -2300,6 +2325,88 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(phase(&session, "th1")?, ThreadPhase::Succeeded);
         Ok(())
+    }
+
+    #[test]
+    fn replayed_keys_split_out_before_the_not_idle_check() {
+        let mut ledger = CompletionLedger::default();
+        let collected_key = JoinKey {
+            task_id: "t1".to_string(),
+            stage: 0,
+            join_seq: 7,
+            attempt: 2,
+        };
+        assert_eq!(
+            ledger.emit(
+                collected_key.clone(),
+                CompletionLog::from_records(Vec::new())
+            ),
+            Emit::Collected
+        );
+        let fresh_key = JoinKey {
+            task_id: "t2".to_string(),
+            ..collected_key.clone()
+        };
+        let (replayed, fresh) = partition_replayed(
+            &ledger,
+            vec![
+                ("t1".to_string(), collected_key),
+                ("t2".to_string(), fresh_key),
+            ],
+        );
+        assert_eq!(replayed, HashSet::from(["t1".to_string()]));
+        assert_eq!(fresh, vec!["t2".to_string()]);
+    }
+
+    #[test]
+    fn merged_terminal_mapping_keeps_the_straggler_arm_and_flag_precedence() {
+        let straggler = TaskOutcome::Failed {
+            code: "E-TIMEOUT",
+            message: "partial-join timeout".to_string(),
+        };
+        // The nexus straggler arm survived the merge: it ends FAILED with reason `timed_out`,
+        // exactly like a matrix task stopped at the window.
+        assert_eq!(
+            terminal_for(&straggler, false, false),
+            Terminal::Cancelled(TerminalReason::TimedOut)
+        );
+        assert_eq!(
+            nexus_terminal_for(&straggler),
+            terminal_for(&straggler, false, false)
+        );
+        // The cancel-window flags still win over the outcome code.
+        assert_eq!(
+            terminal_for(&straggler, true, false),
+            Terminal::Cancelled(TerminalReason::TimedOut)
+        );
+        assert_eq!(
+            terminal_for(&straggler, false, true),
+            Terminal::Cancelled(TerminalReason::Cancelled)
+        );
+        // Every other outcome maps as before.
+        assert_eq!(
+            terminal_for(&TaskOutcome::Completed, false, false),
+            Terminal::Succeeded
+        );
+        assert_eq!(
+            terminal_for(
+                &TaskOutcome::Failed {
+                    code: "E-INTERNAL",
+                    message: "boom".to_string(),
+                },
+                false,
+                false
+            ),
+            Terminal::Failed
+        );
+        assert_eq!(
+            terminal_for(
+                &TaskOutcome::RateLimited { retry_after: None },
+                false,
+                false
+            ),
+            Terminal::Failed
+        );
     }
 
     #[test]

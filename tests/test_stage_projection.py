@@ -11,6 +11,9 @@ import pytest
 
 from swarm import stage_projection, telemetry
 from swarm.errors import ErrorCode, SwarmError
+from swarm.scheduler_ports import (
+    HOLD_TRANSITIONS, STAGE_TRANSITIONS, VERDICT_TRANSITIONS, WorkflowStage,
+)
 
 
 def _pool(**overrides):
@@ -178,3 +181,12 @@ def test_non_list_phase_order_raises_e_input_and_leaves_pool_unchanged(record):
         stage_projection.project(pool, record)
     assert ei.value.code is ErrorCode.E_INPUT
     assert pool["workflow_stage_projection"] == "plan"
+
+def test_scheduler_stage_split_keeps_projection_vocabulary_stable():
+    # E9: verdict/hold parking never mints a WorkflowStage value, so the
+    # FSM-wins projection only ever sees WorkflowStage vocabulary on the
+    # stage axis; entry/exit guards live in swarm.phase_state_store.
+    stages = {s.value for s in WorkflowStage}
+    assert {dst for _, dst in STAGE_TRANSITIONS} <= stages
+    parked = {dst for _, dst in VERDICT_TRANSITIONS | HOLD_TRANSITIONS}
+    assert not (parked & stages)

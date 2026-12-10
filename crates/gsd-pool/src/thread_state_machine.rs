@@ -81,8 +81,16 @@ mod tests {
     }
 
     #[test]
-    fn self_transition_is_rejected() {
+    fn self_transition_is_rejected_except_blocked_reblock() {
         for phase in ALL_PHASES {
+            if phase == ThreadPhase::Blocked {
+                // Re-block without a spurious resume: the documented self-loop.
+                assert!(
+                    matches!(transition(phase, phase), Ok(ThreadPhase::Blocked)),
+                    "BLOCKED -> BLOCKED must be accepted"
+                );
+                continue;
+            }
             assert!(
                 matches!(transition(phase, phase), Err(PoolError::InvalidState(_))),
                 "{} -> {} must be rejected",
