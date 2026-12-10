@@ -1000,6 +1000,27 @@ mod tests {
         Ok(())
     }
 
+    /// Failover first, then replay over the failed-over route: the replay is identical to the
+    /// failover answer and to host Rust, and the pin fault stays recorded. No timing assertions.
+    #[test]
+    fn replay_after_failover_returns_the_identical_host_answer() -> TestResult {
+        let root = TempDir::new().map_err(|e| e.to_string())?;
+        let swarm = root.path().join(".swarm");
+        block(seed(&swarm, 3))??;
+        let broken = SandboxEngine::with_module(GUEST_MODULE.0, WRONG_PIN).map_err(message)?;
+        let host = host()?;
+
+        let read = call(root.path(), &swarm, &["--json"]);
+        let failover_answer = broken.orch_status(&read);
+        assert_eq!(&failover_answer, &host.orch_status(&read));
+        assert_eq!(broken.failover(), Some(ErrorCode::Dep));
+
+        let replay = broken.orch_status(&read);
+        assert_eq!(&replay, &failover_answer);
+        assert_eq!(broken.failover(), Some(ErrorCode::Dep));
+        Ok(())
+    }
+
     #[test]
     fn pin_mismatch_fails_health_at_the_identity_check() -> TestResult {
         let broken = SandboxEngine::with_module(GUEST_MODULE.0, WRONG_PIN).map_err(message)?;
