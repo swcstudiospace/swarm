@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS capability_bindings (
 );
 CREATE TABLE IF NOT EXISTS parity_coverage (
   id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL,
-  pack_id TEXT, native_outcome TEXT, python_outcome TEXT,
+  pack_id TEXT NOT NULL, native_outcome TEXT, python_outcome TEXT,
   diverged INTEGER DEFAULT 0, retry_divergence_ms INTEGER DEFAULT 0,
   secret_leak INTEGER DEFAULT 0, ts REAL,
   UNIQUE (entry_id, pack_id)

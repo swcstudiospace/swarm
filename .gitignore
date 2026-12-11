@@ -11,5 +11,4 @@ swarm/_native*.so
 
 # Root runtime ledger and local lockfiles: live/keep-local state, never commit (docs/design/PR-SLICING.md)
 /events.jsonl
-/uv.lock
 /rust/Cargo.lock
