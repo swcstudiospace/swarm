@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tool shelf</title>
+<link rel="stylesheet" href="../src/tokens.css">
+</head>
+<body>
+<main>
+<h1>Tool shelf</h1>
+<section aria-labelledby="shelf-search-h">
+  <h2 id="shelf-search-h">Shelf search</h2>
+  <p>Shelf search: 0 agents, 1 shared shelf; capability search returns 0 catalog row.</p>
+  <div>
+    <label for="shelf-search-input">Shelf search</label>
+    <input id="shelf-search-input" name="shelf-search" type="search" value="">
+  </div>
+</section>
+<section aria-labelledby="shelf-table-h">
+  <h2 id="shelf-table-h">Shelf table</h2>
+  <p class="text-muted">Duplicate rows: 0; duplicate requests: 0; reuse records: 0.</p>
+</section>
+<section aria-labelledby="proposal-table-h">
+  <h2 id="proposal-table-h">Proposal table</h2>
+  <p>Proposals: 0 sessions, 0 proposals; uncounted gaps: 0; dangling links: 0.</p>
+  <div class="alert" role="status"><p>Uncounted gaps: 0. Sessions not yet captured are listed here and never auto-dismiss.</p></div>
+</section>
+<section aria-labelledby="view-evidence-button-h">
+  <h2 id="view-evidence-button-h">Evidence</h2>
+  <button type="button" data-action="view-evidence">View evidence</button>
+</section>
+</main>
+</body>
+</html>
