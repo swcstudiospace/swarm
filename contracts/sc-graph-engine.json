@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm:data:SC-GraphEngine:1.0.0",
+  "title": "SC-GraphEngine",
+  "description": "Entity fields persisted by migration M-2026-002 (V0002__graph_engine.sql) for the graph-engineering specialization (API-GsdQualityGate 1.2.0, AC-39..AC-48). Context: new contract_id with no prior version and no consumers; SC-TaskStore is unchanged by this migration. Consumers pin this file by sha256 digest per blueprint v2.6 section 6.",
+  "type": "object",
+  "required": ["correlation_id", "node_id", "predecessor_id", "agent_id", "capability", "engine", "entry_id", "crate_id", "language"],
+  "properties": {
+    "correlation_id": {"type": "string", "description": "Graph scope; UNIQUE in orchestrate_receipts, one receipt per correlation (AC-45, AC-46)"},
+    "node_id": {"type": "string", "description": "Subtask node; edges form the predecessor graph (AC-39, AC-40)"},
+    "predecessor_id": {"type": "string", "description": "Direct predecessor of node_id"},
+    "priority": {"type": "number", "description": "Ready-order priority (AC-40)"},
+    "ts": {"type": "number", "description": "Write timestamp (REAL seconds, Task Store convention)"},
+    "agent_id": {"type": "string", "description": "Agent owning the capability (30 rows, AC-41, AC-42)"},
+    "capability": {"type": "string", "description": "Capability name; 394 entries total"},
+    "engine": {"type": "string", "description": "python (default), native or omp"},
+    "native_symbol": {"type": "string", "description": "Bound swarm._native symbol when native (25 bound, 369 gaps)"},
+    "bound": {"type": "integer", "description": "1 when the capability is bound to this engine"},
+    "entry_id": {"type": "string", "description": "Parity entry; 369 entries (AC-43, AC-44)"},
+    "pack_id": {"type": "string", "description": "Agent or shared pack id"},
+    "native_outcome": {"type": "string", "description": "Canonical native result"},
+    "python_outcome": {"type": "string", "description": "Canonical Python-oracle result"},
+    "diverged": {"type": "integer", "description": "1 when outcomes diverge; budget 0 (AC-43)"},
+    "retry_divergence_ms": {"type": "integer", "description": "Absolute retry-timing divergence; budget median 0 ms (AC-44)"},
+    "secret_leak": {"type": "integer", "description": "1 when a secret span leaked; budget 0 (NFR-S3)"},
+    "task_id": {"type": "string", "description": "Orchestrate task row reference"},
+    "plan_uri": {"type": "string", "description": "Plan artifact reference; PII-indirect (unverified)"},
+    "result_uri": {"type": "string", "description": "Result artifact reference; PII-indirect (unverified)"},
+    "crate_id": {"type": "string", "description": "Rust crate; 22 crates (AC-47, AC-48)"},
+    "language": {"type": "string", "description": "rust or python"},
+    "findings": {"type": "integer", "description": "Format/lint/type findings; budget 0"}
+  },
+  "fields_classified": {
+    "plan_uri": "PII-indirect",
+    "result_uri": "PII-indirect"
+  },
+  "compatibility": "BACKWARD",
+  "format": "json-schema",
+  "version": "1.0.0",
+  "migration": "M-2026-002"
+}

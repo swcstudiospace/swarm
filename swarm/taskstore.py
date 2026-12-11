@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS capability_bindings (
 );
 CREATE TABLE IF NOT EXISTS parity_coverage (
   id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL,
-  pack_id TEXT, native_outcome TEXT, python_outcome TEXT,
+  pack_id TEXT NOT NULL, native_outcome TEXT, python_outcome TEXT,
   diverged INTEGER DEFAULT 0, retry_divergence_ms INTEGER DEFAULT 0,
   secret_leak INTEGER DEFAULT 0, ts REAL,
   UNIQUE (entry_id, pack_id)
@@ -647,7 +647,7 @@ class TaskStore:
     def record_parity_coverage(
         self,
         entry_id: str,
-        pack_id: str | None,
+        pack_id: str,
         native_outcome: str,
         python_outcome: str,
         diverged: int,
