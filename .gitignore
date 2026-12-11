@@ -8,3 +8,8 @@ target/
 
 # PyO3 extension copied into the tree by an editable or in-place build (maturin develop, pip install -e .)
 swarm/_native*.so
+
+# Root runtime ledger and local lockfiles: live/keep-local state, never commit (docs/design/PR-SLICING.md)
+/events.jsonl
+/uv.lock
+/rust/Cargo.lock
