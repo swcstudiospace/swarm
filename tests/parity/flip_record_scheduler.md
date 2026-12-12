@@ -95,3 +95,40 @@ Numbering follows `.planning/phases/14.4-rust-scheduler-runtime-and-default-flip
 | Witness files (`SWARM_SCHEDULER_WITNESS`, for example `witness-python.txt`) | not recorded |
 | No-gain decision | not recorded |
 | Quiet-host qualification (1-minute load below 1.5 for ten minutes) | not reached |
+
+## Evidence inventory — 2026-12-11 (appended; no status changed)
+
+Existence and pointer check only, performed 2026-12-11. No tests, builds or gates were run for this appendix, and no run output is claimed from file existence alone. Every criterion row 1–12 above keeps its existing `pending` status; this section flips nothing and claims no pass, no speed-up and no S6 or S7 completion. A pointer below means the named file or recorded historical statement exists; `MISSING` means the evidence the criterion asks to attach is not present in the tree checked.
+
+### Default engine and S5/S6/S7 state
+
+| Item | State on 2026-12-11 |
+|---|---|
+| Default engine | Still `python`. `scripts/swarm_run.py:2397` reads `SCHEDULER_DEFAULT_ENGINE = "python"`; the selector is `scheduler_engine()` at `scripts/swarm_run.py:2444`, with `_native_scheduler()` immediately after it. The inline comment at line 2397 states only the separately approved S7 change flips it to `rust`. |
+| S5 | Pending, not green. `tests/parity/records/14.4/` does not exist (only `14.3/` and `14.5/` are present under `tests/parity/records/`), so `tests/parity/records/14.4/scheduler-s5.md` is MISSING and the pipeline rows for S5.1, S5.2, S5.4 and Local S5 above remain pending. |
+| S6 | Pending, blocked on a qualifying quiet window. `tests/perf/baseline.md:3` records only the two 2026-10-25 moderate-load runs and states neither is a quiet-host baseline; `tests/perf/baseline.md:65` records the later run as contended (mean load 11.04, at or above 4.0 for 39 of 41 readings). No new 14.4 section exists in that file, and `.planning/a2-quiet-run/` holds only that Python-only moderate-load material (`quiet-run.txt`, `load-during.txt`). |
+| S7 | Pending, blocked on the S6 verdict and explicit user approval. No flip approval is recorded in `.planning/STATE.md`; the D-P47 entries there state that an explicit default-flip approval is still required and that S7 needs separate explicit approval and exercised rollback. **A user ruling is still required before any flip: the default stays `python` until that ruling is recorded.** |
+
+### Per-criterion evidence pointers (rows 1–12)
+
+| # | Existing evidence pointer | Missing |
+|---|---|---|
+| 1 | Historical pointer only: `.planning/milestones/v2.4-phases/14.4-rust-scheduler-runtime-and-default-flip/14.4-VERIFICATION.md:64` records fmt and clippy clean and `cargo test` 213 passed on `81cb52a` (2026-10-29); `crates/gsd-sched-core` exists in the tree. | MISSING: current-tree fmt and clippy output with exit codes attached to this record. |
+| 2 | `tests/parity/test_scheduler_parity.py` exists; historical pointer at `14.4-VERIFICATION.md:65` (237 tests, 0 skipped, JUnit read 2026-10-29, extension built by `maturin develop`). | MISSING: current run output with exit codes and skip count attached to this record. |
+| 3 | `tests/parity/test_scheduler_binding.py` exists (its docstring at line 1 names the frozen 14.4 scheduler boundary) and `swarm/_native.pyi` exists; historical S1.4-only pointer at `14.4-VERIFICATION.md:66`, which also records that the S3.1 names were never built at that checkpoint. | MISSING: current strict-mypy and stubtest output (or a recorded stubtest gap) attached to this record. |
+| 4 | Selector implementation pointer: `scripts/swarm_run.py:2397` (default constant), `scripts/swarm_run.py:2444` (`scheduler_engine()`, including the `E-INPUT` refusal and `SWARM_PURE_PYTHON=1` precedence) and `_native_scheduler()` after it (the `E-DEP` refusal before any claim); selector test file `tests/test_scheduler_engine_rig.py` exists, cited at line 36 above. | MISSING: recorded selector-test run output with exit codes attached to this record; the code and test-file pointers are not run evidence. |
+| 5 | `tests/test_scheduler_continuous.py` exists; the 15-of-49 mapping file `14.4-INPROCESS.md` exists in the 14.4 phase directory; historical pointer at `14.4-VERIFICATION.md:68` records only the Python leg at the D-P26 checkpoint. | MISSING: both-leg (`python` and `rust`) run output with 0 failures and 0 skips, the native-entry marker assertion, and `tests/parity/records/14.4/scheduler-s5.md`. |
+| 6 | `tests/test_scheduler_ports.py` now exists (25.4K in the tree; its docstring at line 1 describes the real native binding driven through `swarm.rust_scheduler` with fake ports). This supersedes the historical note at `14.4-VERIFICATION.md:69` that the file was never written. | MISSING: recorded run output for this file on both engines; no ports-parity result is attached to this record. |
+| 7 | `tests/parity/test_scheduler_threads.py` exists (14.4K in the tree; its docstring at line 1 describes the native loop thread driven through `swarm.rust_scheduler.RustScheduler`). | MISSING: recorded cancel and signal runs on the Rust leg (timeout, SIGINT, SIGTERM, force; exit 128+signum; no orphan; no flag left) and the S5.4 stuck-worker, delayed-loop/GIL and idle-final-drain handshake results. |
+| 8 | `tests/parity/test_scheduler_threads.py` exists as above; historical pointer at `14.4-VERIFICATION.md:71` records the core pool, selection and decision-loop thread tests inside the 213 passing crate tests at the D-P26 checkpoint. | MISSING: recorded current run of the threads file and the Rust fake-port robustness results (worker panic and Python exception failing only their task with `E-INTERNAL`; 8 to 32 workers under stress; no Rust lock held across a Python call). |
+| 9 | Historical benchmark material exists: `tests/perf/scheduler_engines.py`, `tests/perf/run.sh` and `tests/perf/records/14.4/scheduler-engines-results.txt` (the D-P26 benchmark, host load 23 to 61, per `14.4-VERIFICATION.md:72`); `tests/perf/baseline.md:54-55` records the moderate-load A2 figures and mean load 11.04. | MISSING: paired Python/Rust pass-latency output for this flip (50 and 500 ready tasks; 12-task fixture) with host load recorded, a new 14.4 section in `tests/perf/baseline.md`, paired quiet-host A2 records in `.planning/a2-quiet-run/`, and any paired p50/p95 verdict strictly below 1.00. No speed-up is claimed. |
+| 10 | MISSING | MISSING: quiet-host paired A2 (S6), a STATE.md entry recording explicit user flip approval, the one-place default change, and post-flip `GSD_ENGINE=python` and `SWARM_PURE_PYTHON=1` runs. The default constant is unchanged at `scripts/swarm_run.py:2397`. |
+| 11 | Historical partial pointers only, at `14.4-VERIFICATION.md:74`: pieces run at the D-P26 checkpoint (strict mypy, stubtest, clippy for the three crates, ruff on touched files), explicitly deferred to Phase 15 for the full list. | MISSING: current gate outputs with exit codes for this record (ruff, strict mypy, registries, `_check_pins.py`, full pytest, `bun test tests/ts`, `cd omp && bun run test`, parity harness on both legs, `cargo test --workspace --locked`). |
+| 12 | `docs/operations-runbook.md:290` holds the section `## Select the scheduler engine`; `AGENTS.md:35` names `swarm._native.run_scheduler` and the `GSD_ENGINE=rust` opt-in; `AGENTS.md:341` lists the native exports including `run_scheduler`. | MISSING: a recorded link-check result for this record; the texts above are pointers, not verified evidence. |
+
+### Closing statement
+
+- No criterion row above changed status in this appendix; rows 1–12 remain `pending`.
+- S5 is not recorded green, S6 has no qualifying quiet-host verdict, and S7 has not happened.
+- The default engine is still `python` (`scripts/swarm_run.py:2397`, `SCHEDULER_DEFAULT_ENGINE`).
+- **The user ruling on flipping the default is still required.** Until it is recorded in `.planning/STATE.md` after a qualifying S6, this record stays NOT FLIPPED.
