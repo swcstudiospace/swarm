@@ -27,6 +27,14 @@ HOST_FACTS = "scripts/ci_host_facts.sh"
 # wheel.yml builds the manylinux wheel inside a Docker container and its install job starts from downloaded artifacts,
 # so it has neither the fork guard nor the checkout-then-host-facts shape. Its jobs still meet every other rule.
 STEPS_EXEMPT = {"wheel.yml"}
+# muse-review.yml is the ADR-0021 fleet template (identical edits in every
+# caller repo; live-proven driver in ultrathink PR #500): its checkout step
+# depends on the preceding PR-resolve step's outputs (steps.pr.outputs.sha),
+# so checkout cannot be step 0, and its fix loop needs timeout-minutes 360.
+# Only the timeout cap and the step0/step1 host-steps shape are exempted;
+# runs-on, the fork guard, continue-on-error and script-ref still apply.
+TIMEOUT_360_OK = {"muse-review.yml"}
+HOST_STEPS_EXEMPT = {"muse-review.yml"}
 REQUIRED_CI_JOBS = ["test", "rust", "clippy", "parity-rust", "browser", "supply-chain"]
 BROWSER_SKIP = "vars.BROWSER_GATE != 'skip'"
 SCRIPT_REF = re.compile(r"(?<![\w./-])scripts/[\w./-]*\w")
@@ -48,8 +56,9 @@ def check_workflow(path: Path, document: Document) -> list[str]:
         steps: list[dict[str, Any]] = job.get("steps") or []
 
         timeout = job.get("timeout-minutes")
-        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 0 < timeout <= MAX_TIMEOUT_MINUTES:
-            violations.append(f"{where}: timeout: timeout-minutes must be an integer from 1 to {MAX_TIMEOUT_MINUTES}, got {timeout!r}")
+        timeout_max = 360 if name in TIMEOUT_360_OK else MAX_TIMEOUT_MINUTES
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout not in range(1, timeout_max + 1):
+            violations.append(f"{where}: timeout: timeout-minutes must be an integer from 1 to {timeout_max}, got {timeout!r}")
         if "continue-on-error" in job or any("continue-on-error" in step for step in steps):
             violations.append(f"{where}: continue-on-error: failures must not be swallowed")
         if job.get("runs-on") != HOSTED:
@@ -61,7 +70,7 @@ def check_workflow(path: Path, document: Document) -> list[str]:
             violations.append(f"{where}: guard: the job's if must contain the fork guard")
         first = str(steps[0].get("uses", "")) if steps else ""
         second = str(steps[1].get("run", "")) if len(steps) > 1 else ""
-        if not first.startswith("actions/checkout") or HOST_FACTS not in second:
+        if name not in HOST_STEPS_EXEMPT and (not first.startswith("actions/checkout") or HOST_FACTS not in second):
             violations.append(f"{where}: host-steps: step 0 must be actions/checkout and step 1 must run {HOST_FACTS}")
 
     if name == "ci.yml":
