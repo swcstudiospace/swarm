@@ -45,8 +45,6 @@ on:
 
 permissions:
   contents: read
-  checks: read
-  pull-requests: read
 
 # A newer push to a pull request cancels its superseded run.
 concurrency:
