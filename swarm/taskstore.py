@@ -385,12 +385,15 @@ class TaskStore:
         table keeps NULL pack_id rows, which never match ON CONFLICT(entry_id, pack_id)
         (NULL != NULL) and silently duplicate on every upsert. Rebuild in one transaction:
         copy rows ordered by id with pack_id coalesced NULL->'' (INSERT OR REPLACE: the later
-        row wins a coalesced conflict), then swap tables. No-op when already NOT NULL."""
+        row wins a coalesced conflict), then swap tables. No-op when already NOT NULL.
+        A legacy '' pack row and a NULL pack row for the same entry likewise coalesce to one
+        row (later id wins) — defined merge semantics, not silent loss beyond that collision."""
         with self.transaction():
             cols = {r[1]: r for r in self.conn.execute("PRAGMA table_info(parity_coverage)")}
             pack = cols.get("pack_id")
             if pack is None or pack[3]:  # absent, or already NOT NULL (fresh schema / migrated)
                 return
+            self.conn.execute("DROP TABLE IF EXISTS parity_coverage_new")
             self.conn.execute(
                 "CREATE TABLE parity_coverage_new ("
                 " id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL,"
@@ -686,7 +689,8 @@ class TaskStore:
         retry_divergence_ms: int,
         secret_leak: int,
     ) -> None:
-        """Upsert one parity-coverage row (one row per entry/pack)."""
+        """Upsert one parity-coverage row (one row per entry/pack). A None pack_id from a
+        legacy/dynamic caller coalesces to '' (the migration sentinel) instead of failing NOT NULL."""
         self.conn.execute(
             "INSERT INTO parity_coverage (entry_id, pack_id, native_outcome, python_outcome, diverged, retry_divergence_ms, secret_leak, ts)"
             " VALUES (?,?,?,?,?,?,?,?)"
@@ -694,7 +698,7 @@ class TaskStore:
             " native_outcome=excluded.native_outcome, python_outcome=excluded.python_outcome,"
             " diverged=excluded.diverged, retry_divergence_ms=excluded.retry_divergence_ms,"
             " secret_leak=excluded.secret_leak, ts=excluded.ts",
-            (entry_id, pack_id, native_outcome, python_outcome, int(diverged), int(retry_divergence_ms), int(secret_leak), time.time()),
+            (entry_id, pack_id or "", native_outcome, python_outcome, int(diverged), int(retry_divergence_ms), int(secret_leak), time.time()),
         )
         self._commit()
 
