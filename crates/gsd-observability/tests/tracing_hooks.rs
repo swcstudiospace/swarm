@@ -56,12 +56,14 @@ fn event() -> GraphEvent {
 
 #[test]
 fn graph_event_emit_reaches_the_tracing_subscriber() {
+    // A scoped `with_default` does not rebuild the global callsite interest cache, so a
+    // parallel no-subscriber emit can leave this callsite disabled (0 records). Setting
+    // the process-global default rebuilds interest; scoped tests below still shadow it.
     let collector = Collector::default();
     let subscriber = Registry::default().with(collector.clone());
+    let _ = tracing::subscriber::set_global_default(subscriber);
 
-    tracing::subscriber::with_default(subscriber, || {
-        event().emit();
-    });
+    event().emit();
 
     assert_eq!(
         collector.events(),
