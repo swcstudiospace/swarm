@@ -2,8 +2,8 @@
  * `/swarm-status <correlation-id>` (14.7 Wave 1, Task 4): a read-only host view of one plan. It makes exactly one
  * bridge call, `orch_status` with `--correlation-id`, and shows its summary. It never falls back to the latest
  * correlation, writes nothing, and starts no model turn (no sendUserMessage, no provider call).
- * /swarm-health (no arguments) and /swarm-results (one correlation id) are the same read-only shape (Wave 2):
- * health reads the latest correlation, results never falls back to it on a parse error.
+ * /swarm-health (no arguments) and /swarm-results (one correlation id) are the same read-only shape (14.7 AC-02):
+ * health reads the latest correlation pointer, results never falls back to it on a parse error.
  */
 import type { Bridge, BridgeResult } from "./bridge.ts";
 import type { CommandContext, CommandDefinition } from "./omp-api.ts";
