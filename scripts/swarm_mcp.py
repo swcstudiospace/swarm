@@ -217,10 +217,11 @@ def _swarm_results(page: Page) -> dict[str, Any] | str:
 
 
 def _swarm_health() -> dict[str, Any] | str:
-    """Latest-correlation health as structuredContent, or the reason the read failed.
+    """Latest-pointer health as structuredContent, or the reason the read failed.
     Counts only: task rows are not returned wholesale (paging/projection stays with
-    swarm_status/swarm_results). correlation_id is the backend latest pointer and may
-    be null when no pointer exists (direct-seeded stores), even with tasks present."""
+    swarm_status/swarm_results). correlation_id is the backend latest pointer verbatim
+    (null when no pointer exists, e.g. direct-seeded stores); latest_pointer_present
+    makes that distinction machine-readable. No filesystem paths are disclosed."""
     payload = _read_payload(None)
     if isinstance(payload, str):
         return payload
@@ -228,8 +229,8 @@ def _swarm_health() -> dict[str, Any] | str:
     if not isinstance(tasks, list):
         return "backend payload malformed: tasks missing"
     correlation_id = payload.get("correlation_id")
-    result: dict[str, Any] = {"status": "ok", "correlation_id": correlation_id, "task_count": len(tasks),
-                              "swarm_dir": payload.get("swarm_dir"), "db": payload.get("db")}
+    result: dict[str, Any] = {"status": "ok", "correlation_id": correlation_id,
+                              "latest_pointer_present": correlation_id is not None, "task_count": len(tasks)}
     if isinstance(payload.get("summary"), str):
         result["summary"] = payload["summary"]
     return result

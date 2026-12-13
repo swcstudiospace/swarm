@@ -146,6 +146,9 @@ Observed behaviour of the handler (`omp/src/swarm_status.ts`):
   commit `b1d1e5a`.)
 
 ## Wave 2 is absent (AC-14.7-07..16 unbuilt)
+- Terminology: "Wave 2" in the contract means the admission/runner plans
+  W2-01..W2-04 (AC-14.7-07..16). The health/results surfaces added
+  2026-12-13 are Wave-1 AC-14.7-02 completion, not Wave 2.
 
 - The phase contract records Wave 2 as four plans (14.7-W2-01 to
   14.7-W2-04), every one "NOT STARTED", and states "Wave 2 has no code
