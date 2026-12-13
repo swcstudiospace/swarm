@@ -232,7 +232,7 @@ def _swarm_health() -> dict[str, Any] | str:
     result: dict[str, Any] = {"status": "ok", "correlation_id": correlation_id,
                               "latest_pointer_present": correlation_id is not None, "task_count": len(tasks)}
     if isinstance(payload.get("summary"), str):
-        result["summary"] = payload["summary"]
+        result["summary"] = _clean(payload["summary"])
     return result
 
 
