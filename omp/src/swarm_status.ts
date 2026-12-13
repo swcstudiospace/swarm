@@ -101,7 +101,16 @@ function taskLine(task: unknown): string {
   if (typeof id === "string" || typeof id === "number") parts.push(String(id));
   if (typeof row.state === "string") parts.push(row.state);
   if ("outputs" in row && row.outputs !== undefined) {
-    parts.push(`outputs=${typeof row.outputs === "string" ? row.outputs : JSON.stringify(row.outputs)}`);
+    const outputs = row.outputs;
+    const shown =
+      typeof outputs === "string"
+        ? outputs
+        : Array.isArray(outputs)
+          ? outputs.length
+          : outputs && typeof outputs === "object"
+            ? Object.keys(outputs).length
+            : JSON.stringify(outputs);
+    parts.push(`outputs=${shown}`);
   }
   return parts.length ? parts.join(" ") : JSON.stringify(row);
 }
