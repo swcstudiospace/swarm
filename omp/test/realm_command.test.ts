@@ -40,10 +40,10 @@ test("refuses unknown subcommands and extra tokens with the usage", () => {
   }
 });
 
-test("registers realm beside /swarm and /swarm-status, which stay registered", () => {
+test("registers realm beside /swarm, /swarm-status, /swarm-health and /swarm-results, which stay registered", () => {
   const pi = fakePi();
   pi.load(createSwarmExtension({ bridge: async () => ({ exitCode: 0, json: {}, swarmDir: "" }) }));
-  expect([...pi.commands.keys()].sort()).toEqual(["realm", "swarm", "swarm-status"]);
+  expect([...pi.commands.keys()].sort()).toEqual(["realm", "swarm", "swarm-health", "swarm-results", "swarm-status"]);
 });
 
 test.each([["", "status"], ["status", "status"], ["up", "up"], ["down", "down"]] as const)(
