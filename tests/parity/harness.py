@@ -12,8 +12,10 @@ written under the repository's .swarm/. Standard library only.
   python3 tests/parity/harness.py          text table; exit 0 only when all twelve cases pass
   python3 tests/parity/harness.py --json   the case table as JSON
 
-The Rust leg is an explicit mode, never detected from the environment (U12.9):
-  GSD_ENGINE_BIN=<built gsd_engine> python3 tests/parity/harness.py --rust [--backend host|sandbox]
+The Rust leg is explicit: `--rust`, or the engine selector `GSD_ENGINE=rust` (mirroring
+`route_table.rs select_engine`: unset/empty/`python` is Python only, `rust` runs both engines, any
+other value exits 2 naming the allowed values):
+  GSD_ENGINE_BIN=/built/gsd_engine python3 tests/parity/harness.py --rust [--backend host|sandbox]
 Under --rust each orch_status leg (happy_path, transition, gate_pass_fail_major --history, validation_error, empty,
 large) runs the Python truth (GSD_ENGINE=python, named explicitly so a Rust default cannot move it), then the same argv
 plus --json on the gsd_engine binary from the same restored state, as the SDK bridge sends it (the binary passes argv
@@ -31,8 +33,8 @@ or fell back from the sandbox backend, and the answer came from the fallback) or
 every check on the truth leg, the default selector while its default is Python, and the static checks). The evidence
 is the answer shape, the exit code, the stderr, and a marker the harness's recording wrapper around GSD_ENGINE_BIN
 leaves when the selector actually started the binary. --json-out PATH writes the per-check results and the served_by
-counts as one JSON object. Without --rust, GSD_ENGINE_BIN is ignored. --rust with GSD_ENGINE_BIN unset, not a file, or
-not executable, or a binary that cannot be started, exits 1 with a message. Nothing is skipped silently.
+counts as one JSON object. Without --rust or GSD_ENGINE=rust, GSD_ENGINE_BIN is ignored. The Rust leg (either
+spelling) with GSD_ENGINE_BIN unset, not a file, or not executable, or a binary that cannot be started, exits 1 with a message. Nothing is skipped silently.
 
 The twelfth case, transition_matrix (Phase 14.5, U3.2c), runs the cells of tests/parity/_write_matrix.py (the 351 transition vectors
 from the real TaskStore plus dry-run, id, grammar and lease cells) through `orch_status --transition` on the Python script and, under
@@ -79,6 +81,23 @@ LARGE_TASKS = 200
 # classifier case checks that it does, so changing either side fails a check instead of moving the leg's answer.
 SELECTOR_FALLBACK_CODES = frozenset({"E-INTERNAL", "E-DEP", "E-CAPACITY", "E-CONTRACT", "E-INPUT"})
 BACKENDS = ("host", "sandbox")
+
+ENGINE_ENV = "GSD_ENGINE"
+ALLOWED_ENGINES = ("python", "rust")
+
+
+def select_engine(raw: Optional[str] = None) -> str:
+    """The harness engine from GSD_ENGINE, mirroring `route_table.rs select_engine`/`parse_engine`.
+
+    `raw` None reads the environment. Unset or empty is the default row, `python`; `python` and `rust` are explicit.
+    Any other value raises ValueError naming the allowed values (the value itself is never echoed, as in Rust).
+    """
+    value = os.environ.get(ENGINE_ENV) if raw is None else raw
+    if value is None or value == "":
+        return "python"
+    if value in ALLOWED_ENGINES:
+        return value
+    raise ValueError("GSD_ENGINE must be 'python' or 'rust'")
 
 # Unit R3b makes the binary print this one line to stderr when the sandbox backend faulted and host Rust answered. It
 # is parsed in failover_code() and nowhere else; the line is built from the code only.
@@ -1296,7 +1315,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="A1 parity runner: 12 cases (11 read-only, the --transition matrix), Python as truth.")
     parser.add_argument("--json", action="store_true", help="print the case table as JSON")
     parser.add_argument("--rust", action="store_true",
-                        help="also compare each orch_status leg with the gsd_engine binary at GSD_ENGINE_BIN")
+                        help="also compare each orch_status leg with the gsd_engine binary at GSD_ENGINE_BIN "
+                             "(or set GSD_ENGINE=rust, the engine selector)")
     parser.add_argument("--backend", choices=BACKENDS, default=None,
                         help="GSD_RUST_BACKEND for the Rust-served legs under --rust (default host)")
     parser.add_argument("--sandbox-write", action="store_true",
@@ -1305,14 +1325,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--json-out", metavar="PATH", default=None,
                         help="write the per-check results and the served_by counts to PATH as one JSON object")
     args = parser.parse_args(argv)
-    if args.backend is not None and not args.rust:
-        parser.error("--backend applies to the Rust leg: pass --rust")
+    try:
+        selected_engine = select_engine()
+    except ValueError as exc:
+        print(f"parity: {exc}", file=sys.stderr)
+        return 2
+    # --rust is the harness's explicit CLI request for both engines; the selector alone requests it too.
+    rust = args.rust or selected_engine == "rust"
+    if args.backend is not None and not rust:
+        parser.error("--backend applies to the Rust leg: pass --rust or set GSD_ENGINE=rust")
     if args.sandbox_write and args.backend != "sandbox":
         parser.error("--sandbox-write names a sandbox-backend binary: pass --rust --backend sandbox")
     backend = args.backend or "host"
     try:
-        rust_bin = _rust_binary() if args.rust else None
-        if args.rust:
+        rust_bin = _rust_binary() if rust else None
+        if rust:
             _require_native_extension()
         results = [run_case(case, rust_bin, backend, args.sandbox_write) for case in CASES]
     except RustLegUnavailable as exc:
@@ -1321,7 +1348,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.json_out is not None:
         try:
             Path(args.json_out).write_text(
-                json.dumps(summarize(results, rust=args.rust, backend=backend), indent=2) + "\n", encoding="utf-8")
+                json.dumps(summarize(results, rust=rust, backend=backend), indent=2) + "\n", encoding="utf-8")
         except OSError as exc:
             print(f"parity: cannot write {args.json_out}: {exc.strerror or type(exc).__name__}", file=sys.stderr)
             return 1
