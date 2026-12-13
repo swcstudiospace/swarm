@@ -328,7 +328,7 @@ def test_swarm_health_returns_latest_correlation_as_structured_content(mcp, seed
     assert structured["status"] == "ok", structured
     # Latest-mode correlation comes from the .swarm/latest_correlation pointer, which the
     # direct-seeded fixture never writes; backend truthfully reports None there.
-    assert structured["correlation_id"] in (None, CORR), structured
+    assert structured["correlation_id"] is None, structured
     assert structured["task_count"] == len(seeded_tasks), structured
     assert "tasks" not in structured, structured
 

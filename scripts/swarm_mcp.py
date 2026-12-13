@@ -93,7 +93,8 @@ def _tool_descriptor(name: str = TOOL_NAME) -> dict[str, Any]:
     results = name == RESULTS_TOOL_NAME
     return {
         "name": name,
-        "description": ("Task results of one correlation from the Swarm task store, one page per call. Read-only."
+        "description": ("Task results of one correlation from the Swarm task store, one page per call. Read-only. "
+                        "Same payload as swarm_status; compact rendering is the OMP /swarm-results presentation."
                         if results else
                         "Task rows of one correlation from the Swarm task store, one page per call. Read-only."),
         "inputSchema": {
@@ -227,8 +228,6 @@ def _swarm_health() -> dict[str, Any] | str:
     if not isinstance(tasks, list):
         return "backend payload malformed: tasks missing"
     correlation_id = payload.get("correlation_id")
-    if not correlation_id and tasks and isinstance(tasks[0], dict):
-        correlation_id = tasks[0].get("correlation_id")
     result: dict[str, Any] = {"status": "ok", "correlation_id": correlation_id, "task_count": len(tasks),
                               "swarm_dir": payload.get("swarm_dir"), "db": payload.get("db")}
     if isinstance(payload.get("summary"), str):

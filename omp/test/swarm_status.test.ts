@@ -148,11 +148,11 @@ test("parses results arguments like status, with its own usage and refusals", ()
   }
 });
 
-test("health makes exactly one orch_status bridge call with --json and shows health plus summary", async () => {
+test("health makes exactly one orch_status bridge call (bridge adds --json) and shows health plus summary", async () => {
   const cwd = tmpDir();
   const { log, pi, command } = session(OK, "swarm-health");
   await command.handler("", commandCtx(cwd, [], { log }));
-  expect(bridgeCalls(log)).toEqual([expect.objectContaining({ script: "orch_status", args: ["--json"], cwd })]);
+  expect(bridgeCalls(log)).toEqual([expect.objectContaining({ script: "orch_status", args: [], cwd })]);
   expect(notices(log)).toEqual([{ call: "notify", message: `health: ok\n${SUMMARY}`, level: "info" }]);
   expect(log.map((entry) => entry.call)).not.toContain("sendUserMessage");
   expect(pi.runtimeCalls).not.toContain("sendUserMessage");

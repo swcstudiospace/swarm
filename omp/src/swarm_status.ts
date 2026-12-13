@@ -79,7 +79,7 @@ export function swarmHealthCommand(bridge: Bridge): CommandDefinition {
       if ("error" in parsed) return show(ctx, parsed.error, "warning", "/swarm-health");
       let res: BridgeResult;
       try {
-        res = await bridge({ script: "orch_status", args: ["--json"], cwd: ctx.cwd });
+        res = await bridge({ script: "orch_status", args: [], cwd: ctx.cwd });
       } catch (err) {
         return show(ctx, `/swarm-health: ${err instanceof Error ? err.message : String(err)}`, "error", "/swarm-health");
       }
