@@ -470,3 +470,77 @@ def test_new_ops_answer_without_store(tmp_path):
     status, body = call(ctx, "POST", "/graph/orchestrate", {"correlation_id": "c-nostore"})
     assert status == 202
     assert body["record_count"] == 3
+
+
+def test_parity_coverage_migration_tightens_pack_id_on_legacy_db(tmp_path):
+    """F-4: a pre-tightening parity_coverage (nullable pack_id, NULL rows) is rebuilt
+    NOT NULL on open: NULLs coalesce to '', the later row wins, upserts work, reopen no-ops."""
+    import sqlite3
+
+    db = tmp_path / "tasks.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE parity_coverage ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL,"
+        " pack_id TEXT, native_outcome TEXT, python_outcome TEXT,"
+        " diverged INTEGER DEFAULT 0, retry_divergence_ms INTEGER DEFAULT 0,"
+        " secret_leak INTEGER DEFAULT 0, ts REAL,"
+        " UNIQUE (entry_id, pack_id))"
+    )
+    conn.executemany(
+        "INSERT INTO parity_coverage (entry_id, pack_id, native_outcome, python_outcome, diverged, retry_divergence_ms, secret_leak, ts)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("entry-1", None, "native-old", "python-old", 0, 5, 0, 100.0),
+            ("entry-1", None, "native-new", "python-new", 1, 7, 0, 200.0),
+            ("entry-2", "pack-a", "native-a", "python-a", 0, 0, 1, 300.0),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    def pack_notnull(store):
+        return {r[1]: r[3] for r in store.conn.execute("PRAGMA table_info(parity_coverage)")}["pack_id"]
+
+    def rows(store):
+        return [
+            dict(r)
+            for r in store.conn.execute(
+                "SELECT entry_id, pack_id, native_outcome, python_outcome, diverged,"
+                " retry_divergence_ms, secret_leak, ts FROM parity_coverage ORDER BY id"
+            )
+        ]
+
+    store = TaskStore(db)
+    try:
+        assert pack_notnull(store) == 1
+        got = rows(store)
+        assert [(r["entry_id"], r["pack_id"]) for r in got] == [("entry-1", ""), ("entry-2", "pack-a")]
+        # later NULL-pack row wins the coalesce; the normal row is preserved exactly
+        assert got[0]["native_outcome"] == "native-new" and got[0]["diverged"] == 1 and got[0]["ts"] == 200.0
+        assert got[1] == {
+            "entry_id": "entry-2",
+            "pack_id": "pack-a",
+            "native_outcome": "native-a",
+            "python_outcome": "python-a",
+            "diverged": 0,
+            "retry_divergence_ms": 0,
+            "secret_leak": 1,
+            "ts": 300.0,
+        }
+        # upsert post-migration keys on (entry_id, pack_id) instead of duplicating
+        store.record_parity_coverage("entry-1", "", "native-up", "python-up", 0, 1, 0)
+        store.record_parity_coverage("entry-2", "pack-a", "native-b", "python-b", 0, 2, 0)
+        after = rows(store)
+        assert len(after) == 2
+        assert after[0]["native_outcome"] == "native-up" and after[1]["native_outcome"] == "native-b"
+    finally:
+        store.close()
+
+    # idempotent: a second open finds pack_id already NOT NULL and changes nothing
+    store = TaskStore(db)
+    try:
+        assert pack_notnull(store) == 1
+        assert rows(store) == after
+    finally:
+        store.close()

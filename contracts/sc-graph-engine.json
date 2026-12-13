@@ -4,7 +4,7 @@
   "title": "SC-GraphEngine",
   "description": "Entity fields persisted by migration M-2026-002 (V0002__graph_engine.sql) for the graph-engineering specialization (API-GsdQualityGate 1.2.0, AC-39..AC-48). Context: new contract_id with no prior version and no consumers; SC-TaskStore is unchanged by this migration. Consumers pin this file by sha256 digest per blueprint v2.6 section 6.",
   "type": "object",
-  "required": ["correlation_id", "node_id", "predecessor_id", "agent_id", "capability", "engine", "entry_id", "crate_id", "language"],
+  "required": ["correlation_id", "node_id", "predecessor_id", "agent_id", "capability", "engine", "entry_id", "pack_id", "crate_id", "language"],
   "properties": {
     "correlation_id": {"type": "string", "description": "Graph scope; UNIQUE in orchestrate_receipts, one receipt per correlation (AC-45, AC-46)"},
     "node_id": {"type": "string", "description": "Subtask node; edges form the predecessor graph (AC-39, AC-40)"},

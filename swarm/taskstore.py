@@ -335,6 +335,7 @@ class TaskStore:
         self._tune_journal()
         self.conn.executescript(_SCHEMA)
         self._migrate_verdicts()
+        self._migrate_parity_coverage()
 
     def close(self) -> None:
         self.conn.close()
@@ -377,6 +378,37 @@ class TaskStore:
                 if "duplicate column" not in str(e):
                     raise
         self._commit()
+
+    def _migrate_parity_coverage(self) -> None:
+        """F-4: rebuild a legacy nullable-pack_id parity_coverage table with pack_id NOT NULL.
+        CREATE TABLE IF NOT EXISTS in _SCHEMA is a no-op on existing DBs, so a pre-tightening
+        table keeps NULL pack_id rows, which never match ON CONFLICT(entry_id, pack_id)
+        (NULL != NULL) and silently duplicate on every upsert. Rebuild in one transaction:
+        copy rows ordered by id with pack_id coalesced NULL->'' (INSERT OR REPLACE: the later
+        row wins a coalesced conflict), then swap tables. No-op when already NOT NULL."""
+        with self.transaction():
+            cols = {r[1]: r for r in self.conn.execute("PRAGMA table_info(parity_coverage)")}
+            pack = cols.get("pack_id")
+            if pack is None or pack[3]:  # absent, or already NOT NULL (fresh schema / migrated)
+                return
+            self.conn.execute(
+                "CREATE TABLE parity_coverage_new ("
+                " id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id TEXT NOT NULL,"
+                " pack_id TEXT NOT NULL, native_outcome TEXT, python_outcome TEXT,"
+                " diverged INTEGER DEFAULT 0, retry_divergence_ms INTEGER DEFAULT 0,"
+                " secret_leak INTEGER DEFAULT 0, ts REAL,"
+                " UNIQUE (entry_id, pack_id))"
+            )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO parity_coverage_new"
+                " (id, entry_id, pack_id, native_outcome, python_outcome, diverged,"
+                " retry_divergence_ms, secret_leak, ts)"
+                " SELECT id, entry_id, COALESCE(pack_id, ''), native_outcome, python_outcome,"
+                " diverged, retry_divergence_ms, secret_leak, ts"
+                " FROM parity_coverage ORDER BY id ASC"
+            )
+            self.conn.execute("DROP TABLE parity_coverage")
+            self.conn.execute("ALTER TABLE parity_coverage_new RENAME TO parity_coverage")
 
     def _commit(self) -> None:
         """Commit unless inside transaction(); the outermost transaction() commits."""
