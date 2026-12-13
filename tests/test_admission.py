@@ -183,3 +183,69 @@ def test_read_only_store_without_admission_tables_degrades(tmp_path: Path) -> No
         assert store.current_generation("c-1") == 0
     finally:
         store.close()
+
+def test_same_key_under_different_correlation_conflicts(tmp_path: Path) -> None:
+    path = tmp_path / "tasks.db"
+    store = TaskStore(path)
+    try:
+        store.admit(key="k-1", correlation_id="corr-a", payload={"x": 1})
+        with pytest.raises(SwarmError):
+            store.admit(key="k-1", correlation_id="corr-b", payload={"x": 1})
+        assert store.get_admission("k-1")["correlation_id"] == "corr-a"
+    finally:
+        store.close()
+
+
+def test_str_and_dict_payloads_hash_identically(tmp_path: Path) -> None:
+    path = tmp_path / "tasks.db"
+    store = TaskStore(path)
+    try:
+        first = store.admit(key="k-1", correlation_id="corr-a", payload='{"x": 1}')
+        second = store.admit(key="k-1", correlation_id="corr-a", payload={"x": 1})
+        assert first["created"] is True and second["created"] is False
+        assert first["payload_hash"] == second["payload_hash"]
+    finally:
+        store.close()
+
+
+def test_tuple_nesting_counts_toward_depth(tmp_path: Path) -> None:
+    path = tmp_path / "tasks.db"
+    store = TaskStore(path)
+    try:
+        deep: object = []
+        for _ in range(33):
+            deep = (deep,)
+        with pytest.raises(SwarmError):
+            store.admit(key="k-1", correlation_id="corr-a", payload={"x": deep})
+        assert store.get_admission("k-1") is None
+    finally:
+        store.close()
+
+
+def test_writes_on_read_only_store_raise_typed_error(tmp_path: Path) -> None:
+    path = tmp_path / "tasks.db"
+    TaskStore(path).close()
+    store = TaskStore(path, read_only=True)
+    try:
+        with pytest.raises(SwarmError):
+            store.admit(key="k-1", correlation_id="corr-a", payload={"x": 1})
+        with pytest.raises(SwarmError):
+            store.request_cancel(correlation_id="corr-a")
+        with pytest.raises(SwarmError):
+            store.claim_ownership(correlation_id="corr-a", owner="a01")
+    finally:
+        store.close()
+
+
+def test_empty_correlation_rejected_by_cancel_and_ownership(tmp_path: Path) -> None:
+    path = tmp_path / "tasks.db"
+    store = TaskStore(path)
+    try:
+        with pytest.raises(SwarmError):
+            store.request_cancel(correlation_id="")
+        with pytest.raises(SwarmError):
+            store.claim_ownership(correlation_id="", owner="a01")
+        with pytest.raises(SwarmError):
+            store.current_generation("")
+    finally:
+        store.close()

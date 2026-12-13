@@ -1752,7 +1752,7 @@ class TaskStore:
                 level = depth + 1
                 deepest = max(deepest, level)
                 stack.extend((v, level) for v in item.values())
-            elif isinstance(item, list):
+            elif isinstance(item, (list, tuple)):
                 level = depth + 1
                 deepest = max(deepest, level)
                 stack.extend((v, level) for v in item)
@@ -1788,6 +1788,7 @@ class TaskStore:
                 raise SwarmError(ErrorCode.E_INPUT, "admission payload malformed") from exc
             if cls._admission_depth(parsed) > 32:
                 raise SwarmError(ErrorCode.E_INPUT, "admission payload too deep")
+            raw = json.dumps(parsed, separators=(",", ":"), sort_keys=True).encode("utf-8")
         return raw
 
     @staticmethod
@@ -1814,6 +1815,16 @@ class TaskStore:
         ).fetchone()
         return found
 
+    def _require_writable(self) -> None:
+        if int(self.conn.execute("PRAGMA query_only").fetchone()[0]):
+            raise SwarmError(ErrorCode.E_INPUT, "admission writes require a writable store")
+
+    @staticmethod
+    def _require_correlation(correlation_id: object) -> str:
+        if not isinstance(correlation_id, str) or not correlation_id:
+            raise SwarmError(ErrorCode.E_INPUT, "admission correlation_id must be non-empty")
+        return correlation_id
+
     def admit(self, *, key: str, correlation_id: str, payload: bytes | str | dict[str, Any] | builtins.list[Any]) -> dict[str, Any]:
         """Idempotently admit `payload` under `key` for `correlation_id` (writable store only).
 
@@ -1827,11 +1838,14 @@ class TaskStore:
         if not isinstance(correlation_id, str) or not correlation_id:
             raise SwarmError(ErrorCode.E_INPUT, "admission correlation_id must be non-empty")
         raw = self._admission_payload_bytes(payload)
+        self._require_writable()
         payload_hash = hashlib.sha256(raw).hexdigest()
         now = time.time()
         with self.transaction():
             existing = self._fetch_admission(key)
             if existing is not None:
+                if existing["correlation_id"] != correlation_id:
+                    raise SwarmError(ErrorCode.E_INPUT, "idempotency key belongs to a different correlation")
                 if existing["payload_hash"] != payload_hash:
                     raise SwarmError(ErrorCode.E_INPUT, "idempotency key reused with different payload")
                 return self._admission_receipt(existing, created=False)
@@ -1857,6 +1871,8 @@ class TaskStore:
             row = self._fetch_admission(key)
             if row is None:
                 raise SwarmError(ErrorCode.E_INTERNAL, "admission row vanished after conflict")
+            if row["correlation_id"] != correlation_id:
+                raise SwarmError(ErrorCode.E_INPUT, "idempotency key belongs to a different correlation")
             if row["payload_hash"] != payload_hash:
                 raise SwarmError(ErrorCode.E_INPUT, "idempotency key reused with different payload")
             return self._admission_receipt(row, created=False)
@@ -1885,6 +1901,8 @@ class TaskStore:
         (reason is first-write-wins) and flip its ADMITTED rows to CANCELLED.
         Idempotent. Returns correlation_id, already_cancelled and cancelled_keys
         (rows flipped by this call)."""
+        self._require_correlation(correlation_id)
+        self._require_writable()
         now = time.time()
         with self.transaction():
             cur = self.conn.execute(
@@ -1905,6 +1923,8 @@ class TaskStore:
     def claim_ownership(self, *, correlation_id: str, owner: str = "") -> int:
         """Fence `correlation_id` to `owner` (writable store only): bump its
         generation (starting at 1) and return the new generation."""
+        self._require_correlation(correlation_id)
+        self._require_writable()
         with self.transaction():
             self.conn.execute(
                 "INSERT INTO admission_generations (correlation_id, generation, owner) VALUES (?,1,?)"
@@ -1920,6 +1940,7 @@ class TaskStore:
     def current_generation(self, correlation_id: str) -> int:
         """Current fencing generation for `correlation_id`, or 0 when none.
         Returns 0 on a read_only store whose file predates the admission tables."""
+        self._require_correlation(correlation_id)
         if not self._has_table("admission_generations"):
             return 0
         row = self.conn.execute(
@@ -1930,6 +1951,7 @@ class TaskStore:
     def assert_generation(self, *, correlation_id: str, generation: int) -> None:
         """Raise E_INPUT (no conflict-specific ErrorCode exists) when `generation`
         is not the current generation for `correlation_id`."""
+        self._require_correlation(correlation_id)
         current = self.current_generation(correlation_id)
         if int(generation) != current:
             raise SwarmError(
