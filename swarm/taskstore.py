@@ -1952,6 +1952,8 @@ class TaskStore:
         """Raise E_INPUT (no conflict-specific ErrorCode exists) when `generation`
         is not the current generation for `correlation_id`."""
         self._require_correlation(correlation_id)
+        if isinstance(generation, bool) or not isinstance(generation, int):
+            raise SwarmError(ErrorCode.E_INPUT, "generation must be an int")
         current = self.current_generation(correlation_id)
         if int(generation) != current:
             raise SwarmError(
