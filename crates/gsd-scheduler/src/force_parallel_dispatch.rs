@@ -546,6 +546,26 @@ mod tests {
         }
     }
 
+    fn timestamp_of(stamps: &[(String, Instant)], id: &str) -> Instant {
+        stamps
+            .iter()
+            .find(|(done, _)| done == id)
+            .map(|(_, at)| *at)
+            .expect("a timestamp per dispatched task")
+    }
+
+    /// Every dispatched task carries both instants, with its dispatch before its own completion.
+    fn assert_dispatch_and_completion_stamps(report: &DispatchReport) {
+        assert_eq!(report.dispatched_at.len(), report.dispatch_order.len());
+        assert_eq!(report.completed_at.len(), report.outcomes.len());
+        for (id, dispatched) in &report.dispatched_at {
+            assert!(
+                dispatched.lt(&timestamp_of(&report.completed_at, id)),
+                "{id}: dispatched after it completed"
+            );
+        }
+    }
+
     #[test]
     fn order_is_priority_then_depth_then_creation() {
         // A(P0 root), B(P1 root), C(P0 root), D(P0 depends on A): P0 first, then depth, then index.
@@ -647,6 +667,7 @@ mod tests {
             .all(|(_, o)| *o == TaskOutcome::Completed));
         assert!(peak.load(Ordering::SeqCst) <= 30);
         assert_eq!(report.max_in_flight, 30);
+        assert_dispatch_and_completion_stamps(&report);
     }
 
     #[tokio::test]
@@ -1191,6 +1212,16 @@ mod tests {
         assert!(at("start:b") < at("end:c"), "b must overlap c: {log:?}");
         assert!(report.undispatched.is_empty());
         assert_eq!(report.max_in_flight, 2);
+        assert_dispatch_and_completion_stamps(&report);
+        // The recorded instants carry the same serialisation and overlap as the event log above.
+        let dispatched = |id: &str| timestamp_of(&report.dispatched_at, id);
+        let completed = |id: &str| timestamp_of(&report.completed_at, id);
+        assert!(
+            completed("a").le(&dispatched("b")),
+            "b dispatched before a completed"
+        );
+        assert!(dispatched("c").lt(&completed("a")), "c must overlap a");
+        assert!(dispatched("b").le(&completed("c")), "b must overlap c");
     }
 
     #[tokio::test]
@@ -1240,6 +1271,7 @@ mod tests {
                 "n={n} requested={requested}"
             );
             assert_eq!(report.outcomes.len(), n);
+            assert_dispatch_and_completion_stamps(&report);
             assert!(report.undispatched.is_empty());
         }
     }

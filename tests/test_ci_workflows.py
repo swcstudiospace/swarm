@@ -70,7 +70,10 @@ def check_workflow(path: Path, document: Document) -> list[str]:
             violations.append(f"{where}: guard: the job's if must contain the fork guard")
         first = str(steps[0].get("uses", "")) if steps else ""
         second = str(steps[1].get("run", "")) if len(steps) > 1 else ""
-        if name not in HOST_STEPS_EXEMPT and (not first.startswith("actions/checkout") or HOST_FACTS not in second):
+        if name in HOST_STEPS_EXEMPT:
+            if not any(HOST_FACTS in str(step.get("run", "")) for step in steps):
+                violations.append(f"{where}: host-steps: must run {HOST_FACTS} somewhere (exempt from step order only)")
+        elif not first.startswith("actions/checkout") or HOST_FACTS not in second:
             violations.append(f"{where}: host-steps: step 0 must be actions/checkout and step 1 must run {HOST_FACTS}")
 
     if name == "ci.yml":

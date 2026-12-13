@@ -1,0 +1,68 @@
+# Traceability — T3742-req
+
+- US-1 -> AC-1, AC-2
+- US-2 -> AC-3, AC-4
+- US-3 -> AC-5, AC-6
+- US-4 -> AC-7, AC-8
+- US-5 -> AC-9, AC-10
+- US-6 -> AC-11, AC-12
+- US-7 -> AC-13, AC-14
+- US-8 -> AC-15, AC-16
+- NFR-P1 -> A08.load
+- NFR-S1 -> A10.scan
+- NFR-A1 -> A08.check
+- NFR-I1 -> A08.check
+- NFR-C1 -> A10.scan
+- US-9 -> AC-17, AC-18
+- US-10 -> AC-19, AC-20
+- US-11 -> AC-21, AC-22
+- US-12 -> AC-23, AC-24
+- US-13 -> AC-25, AC-26
+- US-14 -> AC-27, AC-28
+- US-15 -> AC-29, AC-30
+- US-16 -> AC-31, AC-32
+- US-17 -> AC-33, AC-34
+- US-18 -> AC-35, AC-36
+- US-19 -> AC-37, AC-38
+- NFR-P2 -> A08.load
+- NFR-S2 -> A10.scan
+- US-20 -> AC-39, AC-40
+- US-21 -> AC-41, AC-42
+- US-22 -> AC-43, AC-44
+- US-23 -> AC-45, AC-46
+- US-24 -> AC-47, AC-48
+- NFR-P3 -> A08.load
+- NFR-S3 -> A10.scan
+- US-25 -> AC-49, AC-50
+- US-26 -> AC-51, AC-52
+- US-27 -> AC-53, AC-54
+- US-28 -> AC-55, AC-56
+- US-29 -> AC-57, AC-58
+- US-30 -> AC-59, AC-60
+- NFR-P4 -> A08.load
+- NFR-S4 -> A10.scan
+- NFR-A2 -> A08.check
+- NFR-I2 -> A08.check
+- NFR-C2 -> A10.scan
+- US-31 -> AC-61, AC-62
+- US-32 -> AC-63, AC-64
+- US-33 -> AC-65, AC-66
+- US-34 -> AC-67, AC-68
+- US-35 -> AC-69, AC-70
+- US-36 -> AC-71, AC-72
+- NFR-P5 -> A08.load
+- NFR-S5 -> A10.scan
+- NFR-A3 -> A08.check
+- NFR-I3 -> A08.check
+- NFR-C3 -> A10.scan
+- US-37 -> AC-73, AC-74
+- US-38 -> AC-75, AC-76
+- US-39 -> AC-77, AC-78
+- US-40 -> AC-79, AC-80
+- US-41 -> AC-81, AC-82
+- US-42 -> AC-83, AC-84
+- NFR-P6 -> A08.load
+- NFR-S6 -> A10.scan
+- NFR-A4 -> A08.check
+- NFR-I4 -> A08.check
+- NFR-C4 -> A10.scan

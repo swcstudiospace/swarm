@@ -132,3 +132,8 @@ Existence and pointer check only, performed 2026-12-11. No tests, builds or gate
 - S5 is not recorded green, S6 has no qualifying quiet-host verdict, and S7 has not happened.
 - The default engine is still `python` (`scripts/swarm_run.py:2397`, `SCHEDULER_DEFAULT_ENGINE`).
 - **The user ruling on flipping the default is still required.** Until it is recorded in `.planning/STATE.md` after a qualifying S6, this record stays NOT FLIPPED.
+
+## User ruling 2026-12-11 (HITL)
+
+- Ruling: accept Python-default as `pass_with_recorded_debt` — Phase 14.4 closes with S5/S6/S7 flip evidence owed; no default flip claimed or made. Default remains python (`scripts/swarm_run.py:2397`).
+- This appendix and rows 1-12 statuses are unchanged by the ruling; evidence owed remains as inventoried above.
