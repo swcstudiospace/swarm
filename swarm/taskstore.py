@@ -8,6 +8,7 @@ which is validated and applied by the orchestrator scripts.
 from __future__ import annotations
 import threading
 import builtins
+import hashlib
 import json
 import logging
 import os
@@ -115,6 +116,19 @@ CREATE TABLE IF NOT EXISTS parity_coverage (
 CREATE TABLE IF NOT EXISTS orchestrate_receipts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, correlation_id TEXT NOT NULL UNIQUE,
   task_id TEXT, plan_uri TEXT, result_uri TEXT, ts REAL
+);
+CREATE TABLE IF NOT EXISTS admissions (
+  idempotency_key TEXT PRIMARY KEY, correlation_id TEXT NOT NULL,
+  payload_hash TEXT NOT NULL, generation INTEGER NOT NULL, state TEXT NOT NULL,
+  owner TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cancelled_correlations (
+  correlation_id TEXT PRIMARY KEY, reason TEXT NOT NULL DEFAULT '',
+  requested_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS admission_generations (
+  correlation_id TEXT PRIMARY KEY, generation INTEGER NOT NULL,
+  owner TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS quality_snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT, crate_id TEXT NOT NULL,
@@ -1722,3 +1736,202 @@ class TaskStore:
             notes.setdefault("feedback", []).append(entry)
             self.update(task_id, notes=json.dumps(notes))
         return self.get(task_id)
+
+    # ---- admissions (W1 AC-07/08/09/11) ----------------------------------
+    # Writes require a writable store. On a read_only store the admission
+    # tables may not exist (schema runs only on writable open), so the read
+    # APIs degrade to None/[]/0 via a table-exists guard instead of a sqlite error.
+    @staticmethod
+    def _admission_depth(value: object) -> int:
+        """Iterative nesting depth: scalar 0, []/{} 1, each nested level adds 1."""
+        deepest = 0
+        stack: list[tuple[object, int]] = [(value, 0)]
+        while stack:
+            item, depth = stack.pop()
+            if isinstance(item, dict):
+                level = depth + 1
+                deepest = max(deepest, level)
+                stack.extend((v, level) for v in item.values())
+            elif isinstance(item, list):
+                level = depth + 1
+                deepest = max(deepest, level)
+                stack.extend((v, level) for v in item)
+        return deepest
+
+    @classmethod
+    def _admission_payload_bytes(cls, payload: bytes | str | dict | list) -> bytes:
+        """Normalize payload to bytes and validate before any txn write:
+        oversize (>1_000_000 bytes), malformed JSON (bytes/str starting with {/[),
+        or nesting deeper than 32 each raise E_INPUT."""
+        if isinstance(payload, (dict, list)):
+            try:
+                raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise SwarmError(ErrorCode.E_INPUT, "admission payload malformed") from exc
+            if len(raw) > 1_000_000:
+                raise SwarmError(ErrorCode.E_INPUT, "admission payload oversize")
+            if cls._admission_depth(payload) > 32:
+                raise SwarmError(ErrorCode.E_INPUT, "admission payload too deep")
+            return raw
+        if isinstance(payload, str):
+            raw = payload.encode("utf-8")
+        elif isinstance(payload, bytes):
+            raw = payload
+        else:
+            raise SwarmError(ErrorCode.E_INPUT, "admission payload malformed: unsupported payload type")
+        if len(raw) > 1_000_000:
+            raise SwarmError(ErrorCode.E_INPUT, "admission payload oversize")
+        if raw.strip()[:1] in (b"{", b"["):
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+                raise SwarmError(ErrorCode.E_INPUT, "admission payload malformed") from exc
+            if cls._admission_depth(parsed) > 32:
+                raise SwarmError(ErrorCode.E_INPUT, "admission payload too deep")
+        return raw
+
+    @staticmethod
+    def _admission_receipt(row: sqlite3.Row, *, created: bool) -> dict[str, Any]:
+        return {
+            "key": row["idempotency_key"],
+            "correlation_id": row["correlation_id"],
+            "payload_hash": row["payload_hash"],
+            "generation": row["generation"],
+            "state": row["state"],
+            "owner": row["owner"],
+            "created": created,
+            "created_at": row["created_at"],
+        }
+
+    def _has_table(self, name: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone() is not None
+
+    def _fetch_admission(self, key: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM admissions WHERE idempotency_key=?", (key,)
+        ).fetchone()
+
+    def admit(self, *, key: str, correlation_id: str, payload: bytes | str | dict | list) -> dict[str, Any]:
+        """Idempotently admit `payload` under `key` for `correlation_id` (writable store only).
+
+        Returns a receipt dict with key, correlation_id, payload_hash, generation,
+        state, owner, created and created_at. Re-admitting the same key with the
+        same payload returns the stored row with created=False (even when that row
+        was CANCELLED); the same key with a different payload raises E_INPUT.
+        A new key under a cancelled correlation raises E_INPUT."""
+        if not isinstance(key, str) or not key:
+            raise SwarmError(ErrorCode.E_INPUT, "admission key must be non-empty")
+        if not isinstance(correlation_id, str) or not correlation_id:
+            raise SwarmError(ErrorCode.E_INPUT, "admission correlation_id must be non-empty")
+        raw = self._admission_payload_bytes(payload)
+        payload_hash = hashlib.sha256(raw).hexdigest()
+        now = time.time()
+        with self.transaction():
+            existing = self._fetch_admission(key)
+            if existing is not None:
+                if existing["payload_hash"] != payload_hash:
+                    raise SwarmError(ErrorCode.E_INPUT, "idempotency key reused with different payload")
+                return self._admission_receipt(existing, created=False)
+            if self.conn.execute(
+                "SELECT 1 FROM cancelled_correlations WHERE correlation_id=?", (correlation_id,)
+            ).fetchone() is not None:
+                raise SwarmError(ErrorCode.E_INPUT, "correlation cancelled")
+            gen_row = self.conn.execute(
+                "SELECT generation, owner FROM admission_generations WHERE correlation_id=?", (correlation_id,)
+            ).fetchone()
+            generation = int(gen_row["generation"]) if gen_row is not None else 0
+            owner = str(gen_row["owner"] or "") if gen_row is not None else ""
+            cur = self.conn.execute(
+                "INSERT INTO admissions (idempotency_key, correlation_id, payload_hash, generation, state, owner, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(idempotency_key) DO NOTHING",
+                (key, correlation_id, payload_hash, generation, "ADMITTED", owner, now, now),
+            )
+            if cur.rowcount == 1:
+                row = self._fetch_admission(key)
+                if row is None:
+                    raise SwarmError(ErrorCode.E_INTERNAL, "admission row vanished after insert")
+                return self._admission_receipt(row, created=True)
+            row = self._fetch_admission(key)
+            if row is None:
+                raise SwarmError(ErrorCode.E_INTERNAL, "admission row vanished after conflict")
+            if row["payload_hash"] != payload_hash:
+                raise SwarmError(ErrorCode.E_INPUT, "idempotency key reused with different payload")
+            return self._admission_receipt(row, created=False)
+
+    def get_admission(self, key: str) -> dict[str, Any] | None:
+        """Receipt for `key` (same shape as admit, with created=False), or None.
+        Returns None on a read_only store whose file predates the admissions tables."""
+        if not self._has_table("admissions"):
+            return None
+        row = self._fetch_admission(key)
+        return self._admission_receipt(row, created=False) if row is not None else None
+
+    def list_admissions(self, correlation_id: str) -> list[dict[str, Any]]:
+        """Receipts for `correlation_id` ordered by created_at, key (created=False shape).
+        Returns [] on a read_only store whose file predates the admissions tables."""
+        if not self._has_table("admissions"):
+            return []
+        rows = self.conn.execute(
+            "SELECT * FROM admissions WHERE correlation_id=? ORDER BY created_at, idempotency_key",
+            (correlation_id,),
+        ).fetchall()
+        return [self._admission_receipt(r, created=False) for r in rows]
+
+    def request_cancel(self, *, correlation_id: str, reason: str = "") -> dict[str, Any]:
+        """Cancel `correlation_id` (writable store only): record the first cancel
+        (reason is first-write-wins) and flip its ADMITTED rows to CANCELLED.
+        Idempotent. Returns correlation_id, already_cancelled and cancelled_keys
+        (rows flipped by this call)."""
+        now = time.time()
+        with self.transaction():
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO cancelled_correlations (correlation_id, reason, requested_at) VALUES (?,?,?)",
+                (correlation_id, reason or "", now),
+            )
+            already_cancelled = cur.rowcount == 0
+            cur = self.conn.execute(
+                "UPDATE admissions SET state='CANCELLED', updated_at=? WHERE correlation_id=? AND state='ADMITTED'",
+                (now, correlation_id),
+            )
+            return {
+                "correlation_id": correlation_id,
+                "already_cancelled": already_cancelled,
+                "cancelled_keys": int(cur.rowcount or 0),
+            }
+
+    def claim_ownership(self, *, correlation_id: str, owner: str = "") -> int:
+        """Fence `correlation_id` to `owner` (writable store only): bump its
+        generation (starting at 1) and return the new generation."""
+        with self.transaction():
+            self.conn.execute(
+                "INSERT INTO admission_generations (correlation_id, generation, owner) VALUES (?,1,?)"
+                " ON CONFLICT(correlation_id) DO UPDATE SET"
+                " generation=admission_generations.generation+1, owner=excluded.owner",
+                (correlation_id, owner or ""),
+            )
+            row = self.conn.execute(
+                "SELECT generation FROM admission_generations WHERE correlation_id=?", (correlation_id,)
+            ).fetchone()
+            return int(row["generation"]) if row is not None else 0
+
+    def current_generation(self, correlation_id: str) -> int:
+        """Current fencing generation for `correlation_id`, or 0 when none.
+        Returns 0 on a read_only store whose file predates the admission tables."""
+        if not self._has_table("admission_generations"):
+            return 0
+        row = self.conn.execute(
+            "SELECT generation FROM admission_generations WHERE correlation_id=?", (correlation_id,)
+        ).fetchone()
+        return int(row["generation"]) if row is not None else 0
+
+    def assert_generation(self, *, correlation_id: str, generation: int) -> None:
+        """Raise E_INPUT (no conflict-specific ErrorCode exists) when `generation`
+        is not the current generation for `correlation_id`."""
+        current = self.current_generation(correlation_id)
+        if int(generation) != current:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"stale generation {generation} for correlation {correlation_id}: current generation is {current}",
+            )

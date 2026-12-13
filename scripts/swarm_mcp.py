@@ -17,6 +17,7 @@ logic, never writes to the task store, and reads no signing material.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import selectors
@@ -229,8 +230,13 @@ def _swarm_health() -> dict[str, Any] | str:
     if not isinstance(tasks, list):
         return "backend payload malformed: tasks missing"
     correlation_id = payload.get("correlation_id")
+    try:
+        native_ready = importlib.util.find_spec("swarm._native") is not None
+    except Exception:
+        native_ready = False
     result: dict[str, Any] = {"status": "ok", "correlation_id": correlation_id,
-                              "latest_pointer_present": correlation_id is not None, "task_count": len(tasks)}
+                              "latest_pointer_present": correlation_id is not None, "task_count": len(tasks),
+                              "backend_ready": True, "native_ready": native_ready}
     if isinstance(payload.get("summary"), str):
         result["summary"] = _clean(payload["summary"])
     return result
@@ -354,6 +360,9 @@ def read_request(stream: Any) -> Any:
 
 
 def main(argv: list[str]) -> int:
+    if os.environ.get("SWARM_CHILD") == "1" or "SWARM_AGENT_SESSION" in os.environ:
+        sys.stderr.write("swarm_mcp: refusing to start inside a swarm child session\n")
+        return 2
     if "--dry-run" in argv:
         print(json.dumps({"status": "ok", "agent": "A01", "script": "swarm_mcp", "dry_run": True,
                           "protocol_versions": list(PROTOCOL_VERSIONS), "server": SERVER_INFO}))

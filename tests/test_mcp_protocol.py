@@ -382,3 +382,34 @@ def test_swarm_results_text_only_revision_returns_text_without_structured_conten
     assert text, result
     for task_id, _state in seeded_tasks:
         assert task_id in text, text
+
+
+def _spawn_refused(server_env: dict[str, str], extra_env: dict[str, str]) -> subprocess.CompletedProcess[bytes]:
+    """Spawns the server with a child-session marker: it must refuse before serving."""
+    env = {**server_env, **extra_env}
+    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": initialize_params(PROTO_STRUCTURED)}).encode() + b"\n"
+    return subprocess.run(server_argv(), input=request, capture_output=True, env=env, cwd=str(ROOT), timeout=10)
+
+
+def test_zero_start_refuses_when_swarm_child(server_env):
+    proc = _spawn_refused(server_env, {"SWARM_CHILD": "1"})
+    assert proc.returncode == 2, proc
+    assert b"protocolVersion" not in proc.stdout, proc.stdout
+    assert proc.stderr.strip(), proc
+
+
+def test_zero_start_refuses_when_swarm_agent_session_set(server_env):
+    proc = _spawn_refused(server_env, {"SWARM_AGENT_SESSION": "session-1"})
+    assert proc.returncode == 2, proc
+    assert b"protocolVersion" not in proc.stdout, proc.stdout
+    assert proc.stderr.strip(), proc
+
+
+def test_swarm_health_reports_backend_and_native_readiness(mcp, seeded_tasks):
+    initialize_session(mcp, PROTO_STRUCTURED)
+    result = _tool_result(call_tool(mcp, HEALTH_TOOL, {}, id=31))
+    assert not result.get("isError"), result
+    structured = result["structuredContent"]
+    assert structured["backend_ready"] is True, structured
+    assert isinstance(structured["native_ready"], bool), structured
