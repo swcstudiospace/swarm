@@ -145,10 +145,22 @@ Observed behaviour of the handler (`omp/src/swarm_status.ts`):
   (`omp/src/swarm_status.ts` header; `scripts/swarm_mcp.py` docstring;
   commit `b1d1e5a`.)
 
-## Wave 2 is absent (AC-14.7-07..16 unbuilt)
+## Wave 2 status (AC-14.7-07..16 partially implemented 2026-12-13)
 - Terminology: "Wave 2" in the contract means the admission/runner plans
   W2-01..W2-04 (AC-14.7-07..16). The health/results surfaces added
   2026-12-13 are Wave-1 AC-14.7-02 completion, not Wave 2.
+- Implemented 2026-12-13 (store/MCP layer): admission receipts with
+  single-transaction dedupe (`TaskStore.admit`, AC-14.7-07), pre-admission
+  validation caps (1MB payload / depth 32, AC-14.7-09), durable
+  cancellation linearization (`request_cancel`, AC-14.7-11), generation
+  fencing API (`claim_ownership`/`assert_generation`, AC-14.7-08 store
+  layer), zero automatic MCP starts in child contexts (`SWARM_CHILD=1` /
+  `SWARM_AGENT_SESSION` refuse exit 2, AC-14.7-13), health
+  backend/native readiness fields (AC-14.7-16 status part), serial/parallel
+  measurements artifact (AC-14.7-17, phase evidence). Runner dispatch
+  (AC-14.7-10), owner lifetime (AC-14.7-12), launch authority (AC-14.7-14)
+  and pumps (AC-14.7-15) rest on existing bridge/scheduler machinery
+  cited in the phase verification addendum; full-lifetime proofs remain.
 
 - The phase contract records Wave 2 as four plans (14.7-W2-01 to
   14.7-W2-04), every one "NOT STARTED", and states "Wave 2 has no code
