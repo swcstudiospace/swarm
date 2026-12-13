@@ -1759,7 +1759,7 @@ class TaskStore:
         return deepest
 
     @classmethod
-    def _admission_payload_bytes(cls, payload: bytes | str | dict | list) -> bytes:
+    def _admission_payload_bytes(cls, payload: bytes | str | dict[str, Any] | builtins.list[Any]) -> bytes:
         """Normalize payload to bytes and validate before any txn write:
         oversize (>1_000_000 bytes), malformed JSON (bytes/str starting with {/[),
         or nesting deeper than 32 each raise E_INPUT."""
@@ -1809,11 +1809,12 @@ class TaskStore:
         ).fetchone() is not None
 
     def _fetch_admission(self, key: str) -> sqlite3.Row | None:
-        return self.conn.execute(
+        found: sqlite3.Row | None = self.conn.execute(
             "SELECT * FROM admissions WHERE idempotency_key=?", (key,)
         ).fetchone()
+        return found
 
-    def admit(self, *, key: str, correlation_id: str, payload: bytes | str | dict | list) -> dict[str, Any]:
+    def admit(self, *, key: str, correlation_id: str, payload: bytes | str | dict[str, Any] | builtins.list[Any]) -> dict[str, Any]:
         """Idempotently admit `payload` under `key` for `correlation_id` (writable store only).
 
         Returns a receipt dict with key, correlation_id, payload_hash, generation,
@@ -1868,7 +1869,7 @@ class TaskStore:
         row = self._fetch_admission(key)
         return self._admission_receipt(row, created=False) if row is not None else None
 
-    def list_admissions(self, correlation_id: str) -> list[dict[str, Any]]:
+    def list_admissions(self, correlation_id: str) -> builtins.list[dict[str, Any]]:
         """Receipts for `correlation_id` ordered by created_at, key (created=False shape).
         Returns [] on a read_only store whose file predates the admissions tables."""
         if not self._has_table("admissions"):
