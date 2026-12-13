@@ -38,6 +38,8 @@ server_argv = _client.server_argv
 CORR = "corr-w0-mcp-contract"
 TASK_IDS = ("T-w0-alpha", "T-w0-beta")
 TOOL = "swarm_status"  # placeholder name (DA-09); the assertions do not depend on the final name
+HEALTH_TOOL = "swarm_health"
+RESULTS_TOOL = "swarm_results"
 PROTO_STRUCTURED = "2025-06-18"  # revision with structuredContent
 PROTO_TEXT_ONLY = "2024-11-05"  # revision whose tool results are text content only
 PROTO_UNKNOWN = "1999-01-01"  # a revision no server speaks
@@ -300,3 +302,83 @@ def test_stdout_carries_only_jsonrpc_and_server_exits_zero_on_stdin_eof(mcp):
     exit_status = mcp.wait_exit(timeout_s=5.0)
     assert exit_status == 0, f"exit {exit_status}; stderr:\n{mcp.stderr_text()}"
     assert not mcp.stray, mcp.stray
+
+
+def test_tools_list_names_health_status_and_results_with_accurate_schemas(mcp):
+    initialize_session(mcp, PROTO_STRUCTURED)
+    tools = mcp.request("tools/list")["result"]["tools"]
+    assert sorted(tool["name"] for tool in tools) == [HEALTH_TOOL, RESULTS_TOOL, TOOL], tools
+    by_name = {tool["name"]: tool for tool in tools}
+    health_schema = by_name[HEALTH_TOOL]["inputSchema"]
+    assert health_schema == {"type": "object", "properties": {}, "required": [], "additionalProperties": False}, health_schema
+    for name in (TOOL, RESULTS_TOOL):
+        schema = by_name[name]["inputSchema"]
+        assert schema["type"] == "object", schema
+        assert schema["required"] == ["correlation_id"], schema
+        assert schema["properties"]["correlation_id"]["type"] == "string", schema
+        assert schema["additionalProperties"] is False, schema
+
+
+def test_swarm_health_returns_latest_correlation_as_structured_content(mcp, seeded_tasks):
+    initialize_session(mcp, PROTO_STRUCTURED)
+    result = _tool_result(call_tool(mcp, HEALTH_TOOL, {}, id=30))
+    assert not result.get("isError"), result
+    assert "structuredContent" in result, result
+    structured = result["structuredContent"]
+    assert structured["status"] == "ok", structured
+    # Latest-mode correlation comes from the .swarm/latest_correlation pointer, which the
+    # direct-seeded fixture never writes; backend truthfully reports None there.
+    assert structured["correlation_id"] is None, structured
+    assert structured["task_count"] == len(seeded_tasks), structured
+    assert "tasks" not in structured, structured
+
+
+def test_swarm_health_rejects_any_argument_as_invalid_params(mcp, seeded_tasks):
+    initialize_session(mcp, PROTO_STRUCTURED)
+    response = call_tool(mcp, HEALTH_TOOL, {"correlation_id": CORR}, id=31)
+    assert "result" not in response, response
+    assert response["error"]["code"] == JSONRPC_INVALID_PARAMS, response
+
+
+def test_swarm_results_returns_the_same_payload_shape_as_swarm_status(mcp, seeded_tasks):
+    initialize_session(mcp, PROTO_STRUCTURED)
+    status_result = _tool_result(call_tool(mcp, TOOL, {"correlation_id": CORR}, id=32))
+    results_result = _tool_result(call_tool(mcp, RESULTS_TOOL, {"correlation_id": CORR}, id=33))
+    assert not results_result.get("isError"), results_result
+    assert "structuredContent" in results_result, results_result
+    structured = results_result["structuredContent"]
+    assert set(structured) == set(status_result["structuredContent"]), structured
+    assert structured["correlation_id"] == CORR, structured
+    assert _pairs(structured["tasks"]) == seeded_tasks, structured
+    assert structured["tasks"] == status_result["structuredContent"]["tasks"], structured
+    text = _text(results_result)
+    for task_id in TASK_IDS:
+        assert task_id in text, text
+
+
+def test_swarm_results_for_a_correlation_with_no_tasks_is_an_explicit_empty_result(mcp, seeded_tasks):
+    """An unknown correlation is an empty answer, not an error, and not a silent fallback to the latest correlation."""
+    initialize_session(mcp, PROTO_STRUCTURED)
+    result = _tool_result(call_tool(mcp, RESULTS_TOOL, {"correlation_id": "corr-w0-nowhere"}, id=34))
+    assert not result.get("isError"), result
+    assert result["structuredContent"]["tasks"] == [], result
+    assert result["structuredContent"]["correlation_id"] == "corr-w0-nowhere", result
+
+
+def test_swarm_results_requires_a_correlation_id(mcp, seeded_tasks):
+    initialize_session(mcp, PROTO_STRUCTURED)
+    response = call_tool(mcp, RESULTS_TOOL, {}, id=35)
+    assert "result" not in response, response
+    assert response["error"]["code"] == JSONRPC_INVALID_PARAMS, response
+
+
+def test_swarm_results_text_only_revision_returns_text_without_structured_content(mcp, seeded_tasks):
+    initialize = initialize_session(mcp, PROTO_TEXT_ONLY)
+    assert initialize["result"]["protocolVersion"] == PROTO_TEXT_ONLY, initialize
+    result = _tool_result(call_tool(mcp, RESULTS_TOOL, {"correlation_id": CORR}))
+    assert not result.get("isError"), result
+    assert "structuredContent" not in result, result
+    text = _text(result)
+    assert text, result
+    for task_id, _state in seeded_tasks:
+        assert task_id in text, text

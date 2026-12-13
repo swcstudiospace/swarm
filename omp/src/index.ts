@@ -15,7 +15,7 @@ import { appendEngagement, engagementRecord, runtimeContext, swarmContext } from
 import type { BeforeAgentStartResult, ExtensionContext, ExtensionFactory } from "./omp-api.ts";
 import { realmCommand } from "./realm_command.ts";
 import { type BarEvent, createSwarmBar, type SwarmBarOptions } from "./swarm_bar.ts";
-import { swarmStatusCommand } from "./swarm_status.ts";
+import { swarmHealthCommand, swarmResultsCommand, swarmStatusCommand } from "./swarm_status.ts";
 import { buildTools } from "./tools.ts";
 
 function taskResult(event: unknown): { toolCallId: string | undefined; isError: boolean } | undefined {
@@ -43,8 +43,10 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
     for (const tool of buildTools(scoped)) pi.registerTool(tool);
     // ORCH-03 (D-11): the same scoped bridge, so session_shutdown also sweeps the command's python child
     pi.registerCommand("swarm", swarmCommand(pi, scoped, {}));
-    // swarm-status: a read-only view of one correlation through orch_status (no writes, no model turn)
+    // swarm-status, swarm-health and swarm-results: read-only orch_status views (no writes, no model turn)
     pi.registerCommand("swarm-status", swarmStatusCommand(scoped));
+    pi.registerCommand("swarm-health", swarmHealthCommand(scoped));
+    pi.registerCommand("swarm-results", swarmResultsCommand(scoped));
     // /realm: the session workspace's Realm connection (status by default); the CLI runs inside the handler only
     pi.registerCommand("realm", realmCommand());
     // The bar is display-only: nothing it does may change a decision or throw into the host.

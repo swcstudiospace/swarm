@@ -7,9 +7,10 @@ arrives; cancellations are accepted and ignored here.
 
 Protocol revisions: 2025-06-18 (structured tool output) and 2024-11-05 (text tool output only).
 
-Tools: one read-only tool, `swarm_status`. Its answer comes from the canonical read route scripts/orch_status.py, run as a child
-process with an explicit --correlation-id and --json, an environment allowlist, a timeout and a stdout cap. This module holds no
-projection, lifecycle or approval logic, never writes to the task store, and reads no signing material.
+Tools: three read-only tools, `swarm_status`, `swarm_health` and `swarm_results`. Their answers come from the canonical read route
+scripts/orch_status.py, run as a child process with an explicit --correlation-id and --json (or --json alone for the latest
+correlation), an environment allowlist, a timeout and a stdout cap. This module holds no projection, lifecycle or approval
+logic, never writes to the task store, and reads no signing material.
 
 `--dry-run --json` prints a status record and exits 0 without reading stdin (the repo's script contract).
 """
@@ -37,6 +38,8 @@ PROTOCOL_VERSIONS = (STRUCTURED_REVISION, "2024-11-05")  # newest first; an unkn
 SERVER_INFO = {"name": "agent-swarm", "version": "0.1.0"}
 
 TOOL_NAME = "swarm_status"
+HEALTH_TOOL_NAME = "swarm_health"
+RESULTS_TOOL_NAME = "swarm_results"
 MAX_LINE_BYTES = 65536  # content of one request line, not counting its newline
 MAX_JSON_DEPTH = 32
 BACKEND_TIMEOUT_S = 10.0
@@ -80,10 +83,20 @@ def _initialize(session: Session, rid: Any, params: object) -> dict[str, Any]:
     return _result(rid, {"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": dict(SERVER_INFO)})
 
 
-def _tool_descriptor() -> dict[str, Any]:
+def _tool_descriptor(name: str = TOOL_NAME) -> dict[str, Any]:
+    if name == HEALTH_TOOL_NAME:
+        return {
+            "name": HEALTH_TOOL_NAME,
+            "description": "Health of the Swarm task store at the latest correlation. Read-only.",
+            "inputSchema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+        }
+    results = name == RESULTS_TOOL_NAME
     return {
-        "name": TOOL_NAME,
-        "description": "Task rows of one correlation from the Swarm task store, one page per call. Read-only.",
+        "name": name,
+        "description": ("Task results of one correlation from the Swarm task store, one page per call. Read-only. "
+                        "Same payload as swarm_status; compact rendering is the OMP /swarm-results presentation."
+                        if results else
+                        "Task rows of one correlation from the Swarm task store, one page per call. Read-only."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -96,6 +109,10 @@ def _tool_descriptor() -> dict[str, Any]:
             "additionalProperties": False,
         },
     }
+
+
+def _tool_descriptors() -> list[dict[str, Any]]:
+    return [_tool_descriptor(), _tool_descriptor(HEALTH_TOOL_NAME), _tool_descriptor(RESULTS_TOOL_NAME)]
 
 
 class _Overflow(Exception):
@@ -130,12 +147,15 @@ def _capture_stdout(proc: subprocess.Popen[bytes], deadline: float) -> bytes:
                 raise _Overflow
 
 
-def _run_backend(correlation_id: str) -> tuple[int, bytes] | str:
-    """Runs the read route for one correlation: (exit status, stdout), or the reason it could not finish. The child's stderr is
-    inherited, so its diagnostics go to this server's stderr and never to the protocol stdout."""
+def _run_backend(correlation_id: str | None) -> tuple[int, bytes] | str:
+    """Runs the read route for one correlation (or the latest when it is None): (exit status, stdout), or the reason it could not
+    finish. The child's stderr is inherited, so its diagnostics go to this server's stderr and never to the protocol stdout."""
     try:
-        proc = subprocess.Popen([sys.executable, str(ORCH_STATUS), f"--correlation-id={correlation_id}", "--json"],
-                                env=_child_env(), cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        command = [sys.executable, str(ORCH_STATUS)]
+        if correlation_id is not None:
+            command.append(f"--correlation-id={correlation_id}")
+        command.append("--json")
+        proc = subprocess.Popen(command, env=_child_env(), cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     except OSError as exc:
         return f"orch_status could not start ({type(exc).__name__})"
     deadline = time.monotonic() + BACKEND_TIMEOUT_S
@@ -160,8 +180,8 @@ def _clean(text: str) -> str:
     return "".join(ch if ch.isprintable() else " " for ch in text)[:SUMMARY_MAX_CHARS]
 
 
-def _read_payload(correlation_id: str) -> dict[str, Any] | str:
-    """The orch_status --json answer for one correlation, or a sanitized reason the answer is unavailable."""
+def _read_payload(correlation_id: str | None) -> dict[str, Any] | str:
+    """The orch_status --json answer for one correlation (or the latest when it is None), or a sanitized reason it is unavailable."""
     ran = _run_backend(correlation_id)
     if isinstance(ran, str):
         return ran
@@ -191,6 +211,30 @@ def _swarm_status(page: Page) -> dict[str, Any] | str:
         return payload
     return project_page(page, payload)
 
+def _swarm_results(page: Page) -> dict[str, Any] | str:
+    """One page of task results as structuredContent: the same payload shape, paging and correlation binding as swarm_status."""
+    return _swarm_status(page)
+
+
+def _swarm_health() -> dict[str, Any] | str:
+    """Latest-pointer health as structuredContent, or the reason the read failed.
+    Counts only: task rows are not returned wholesale (paging/projection stays with
+    swarm_status/swarm_results). correlation_id is the backend latest pointer verbatim
+    (null when no pointer exists, e.g. direct-seeded stores); latest_pointer_present
+    makes that distinction machine-readable. No filesystem paths are disclosed."""
+    payload = _read_payload(None)
+    if isinstance(payload, str):
+        return payload
+    tasks = payload.get("tasks")
+    if not isinstance(tasks, list):
+        return "backend payload malformed: tasks missing"
+    correlation_id = payload.get("correlation_id")
+    result: dict[str, Any] = {"status": "ok", "correlation_id": correlation_id,
+                              "latest_pointer_present": correlation_id is not None, "task_count": len(tasks)}
+    if isinstance(payload.get("summary"), str):
+        result["summary"] = _clean(payload["summary"])
+    return result
+
 
 def _error_result(text: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "isError": True}
@@ -199,12 +243,21 @@ def _error_result(text: str) -> dict[str, Any]:
 def _tools_call(session: Session, rid: Any, params: object) -> dict[str, Any]:
     if not isinstance(params, dict) or not isinstance(params.get("name"), str):
         return _error(rid, INVALID_PARAMS, "tools/call requires a string name")
-    if params["name"] != TOOL_NAME:
+    name = params["name"]
+    if name == HEALTH_TOOL_NAME:
+        arguments = params.get("arguments", {})
+        if not isinstance(arguments, dict):
+            return _error(rid, INVALID_PARAMS, "arguments must be an object")
+        if arguments:
+            return _error(rid, INVALID_PARAMS, "swarm_health accepts no arguments")
+        answer: dict[str, Any] | str = _swarm_health()
+    elif name in (TOOL_NAME, RESULTS_TOOL_NAME):
+        page = parse_page(params.get("arguments", {}))
+        if isinstance(page, str):
+            return _error(rid, INVALID_PARAMS, page)
+        answer = _swarm_status(page) if name == TOOL_NAME else _swarm_results(page)
+    else:
         return _error(rid, INVALID_PARAMS, "unknown tool")
-    page = parse_page(params.get("arguments", {}))
-    if isinstance(page, str):
-        return _error(rid, INVALID_PARAMS, page)
-    answer = _swarm_status(page)
     if isinstance(answer, str):
         return _result(rid, _error_result(answer))  # an authority or backend failure is a tool result, not a protocol error
     return _result(rid, success_result(answer, session.protocol_version == STRUCTURED_REVISION))
@@ -218,7 +271,7 @@ def _request(session: Session, rid: Any, method: str, params: object) -> dict[st
     if method == "ping":
         return _result(rid, {})
     if method == "tools/list":
-        return _result(rid, {"tools": [_tool_descriptor()]})
+        return _result(rid, {"tools": _tool_descriptors()})
     if method == "tools/call":
         return _tools_call(session, rid, params)
     return _error(rid, METHOD_NOT_FOUND, f"method not found: {method}")
