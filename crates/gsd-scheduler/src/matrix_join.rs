@@ -219,6 +219,10 @@ where
 /// appear before it. Tasks that are absent from it are reported as undispatched. Each task runs in
 /// its own spawned task, so a panic fails only that task, as in the dispatcher. The worker must be
 /// deterministic for the log to match the original run.
+///
+/// A batch whose declared engines straddle both engines is refused with `E-CONTRACT` before any
+/// task runs, as in [`run_matrix_join`]. Replay has no pin of its own, so the first declared engine
+/// is the pin and a task with no declaration runs on it.
 pub async fn replay_matrix_join<W, Fut>(
     batch: MatrixBatch,
     recorded_order: &[String],
@@ -228,6 +232,17 @@ where
     W: Fn(Task) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<(), TaskFailure>> + Send + 'static,
 {
+    let pin = batch
+        .tasks
+        .iter()
+        .find_map(|task| batch.engines.get(task_id_of(task)).copied())
+        .unwrap_or(Engine::Rust);
+    let guard = JoinAffinityGuard::new(format!("matrix-stage-{}", batch.stage), pin);
+    let step_engines = batch
+        .tasks
+        .iter()
+        .map(|task| batch.engines.get(task_id_of(task)).copied().unwrap_or(pin));
+    guard.check_steps(step_engines)?;
     let built = build_dag_from(&batch.tasks, &[])?;
     let metas = join_metadata(&batch, &built)?;
     let creation_order: Vec<String> = built
@@ -778,6 +793,42 @@ mod tests {
         .await
         .expect("a batch declared on the pinned engine runs");
         assert_eq!(dispatched.load(Ordering::SeqCst), 2);
+        assert_eq!(report.log.records().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn replay_task_on_other_engine_refuses_batch_before_dispatch() {
+        let mut fx = batch(0, vec![task("a", &[]), task("b", &[])]);
+        fx.engines.insert("a".to_string(), Engine::Rust);
+        fx.engines.insert("b".to_string(), Engine::Python);
+        let dispatched = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&dispatched);
+        let result =
+            replay_matrix_join(fx, &["a".to_string(), "b".to_string()], move |_t: Task| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            })
+            .await;
+        match result {
+            Err(SchedulerError::Other(message)) => {
+                assert!(
+                    message.starts_with("E-CONTRACT"),
+                    "unexpected refusal: {message}"
+                );
+            }
+            other => panic!("expected E-CONTRACT refusal, got {other:?}"),
+        }
+        assert_eq!(dispatched.load(Ordering::SeqCst), 0, "no task may dispatch");
+        // Replay has no pin of its own: a batch declared wholly on one engine replays on it.
+        let mut fx = batch(0, vec![task("a", &[]), task("b", &[])]);
+        fx.engines.insert("a".to_string(), Engine::Python);
+        fx.engines.insert("b".to_string(), Engine::Python);
+        let report =
+            replay_matrix_join(fx, &["a".to_string(), "b".to_string()], |_t: Task| async {
+                Ok(())
+            })
+            .await
+            .expect("a batch declared on one engine replays");
         assert_eq!(report.log.records().len(), 2);
     }
 
