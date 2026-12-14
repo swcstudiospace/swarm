@@ -158,7 +158,7 @@ def test_ac15_clean_strips_control_chars_and_truncates_to_summary_max():
     raw = "ok\x00tab\tnewline\nesc\x1b[31mred\x07del\x7fend café"
     cleaned = mcp._clean(raw)
     assert cleaned == "ok tab newline esc [31mred del end café"
-    assert all(ch.isprintable() for ch in cleaned)
+    assert all(ch == " " or ch.isprintable() for ch in cleaned)
 
     long = mcp._clean("a\x00" * 400)
     assert len(long) == mcp.SUMMARY_MAX_CHARS == 512
