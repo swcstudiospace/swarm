@@ -803,11 +803,12 @@ mod tests {
         fx.engines.insert("b".to_string(), Engine::Python);
         let dispatched = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&dispatched);
-        let result = replay_matrix_join(fx, &["a".to_string(), "b".to_string()], move |_t: Task| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            async { Ok(()) }
-        })
-        .await;
+        let result =
+            replay_matrix_join(fx, &["a".to_string(), "b".to_string()], move |_t: Task| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            })
+            .await;
         match result {
             Err(SchedulerError::Other(message)) => {
                 assert!(
@@ -822,11 +823,12 @@ mod tests {
         let mut fx = batch(0, vec![task("a", &[]), task("b", &[])]);
         fx.engines.insert("a".to_string(), Engine::Python);
         fx.engines.insert("b".to_string(), Engine::Python);
-        let report = replay_matrix_join(fx, &["a".to_string(), "b".to_string()], |_t: Task| async {
-            Ok(())
-        })
-        .await
-        .expect("a batch declared on one engine replays");
+        let report =
+            replay_matrix_join(fx, &["a".to_string(), "b".to_string()], |_t: Task| async {
+                Ok(())
+            })
+            .await
+            .expect("a batch declared on one engine replays");
         assert_eq!(report.log.records().len(), 2);
     }
 
