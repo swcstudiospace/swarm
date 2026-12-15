@@ -23,6 +23,7 @@ _STATUSES: frozenset[str] = frozenset(
 _CHILD_TAGS: frozenset[str] = frozenset(
     {"STATUS", "TOOL", "CORRELATION", "RESULT", "ERROR", "EVIDENCE"}
 )
+_CHILD_ORDER: tuple[str, ...] = ("STATUS", "TOOL", "CORRELATION", "RESULT", "ERROR", "EVIDENCE")
 _LEAF_TAGS: frozenset[str] = frozenset(
     {"STATUS", "TOOL", "CORRELATION", "RESULT", "ERROR"}
 )
@@ -115,10 +116,16 @@ def render_envelope(
     return rendered
 
 
-def _max_depth(elem: ET.Element, depth: int) -> int:
-    deepest = depth
-    for child in elem:
-        deepest = max(deepest, _max_depth(child, depth + 1))
+def _max_depth(root: ET.Element) -> int:
+    deepest = 0
+    stack: list[tuple[ET.Element, int]] = [(root, 1)]
+    while stack:
+        elem, depth = stack.pop()
+        deepest = max(deepest, depth)
+        if deepest > MAX_DEPTH:
+            return deepest
+        for child in elem:
+            stack.append((child, depth + 1))
     return deepest
 
 
@@ -155,16 +162,21 @@ def parse_envelope(xml_text: str) -> dict[str, object]:
         raise EnvelopeMalformed("root element must be TOOL_ENVELOPE")
     if root.get("version") != "1":
         raise EnvelopeMalformed("unsupported envelope version")
-    if _max_depth(root, 1) > MAX_DEPTH:
+    if _max_depth(root) > MAX_DEPTH:
         raise EnvelopeMalformed("envelope exceeds MAX_DEPTH")
     if root.text and root.text.strip():
         raise EnvelopeMalformed("unexpected text in TOOL_ENVELOPE")
     seen: dict[str, ET.Element] = {}
+    last_index = -1
     for child in root:
         if child.tag not in _CHILD_TAGS:
             raise EnvelopeMalformed("unknown child element: " + child.tag)
         if child.tag in seen:
             raise EnvelopeMalformed("duplicate child element: " + child.tag)
+        index = _CHILD_ORDER.index(child.tag)
+        if index <= last_index:
+            raise EnvelopeMalformed("child element out of order: " + child.tag)
+        last_index = index
         if child.tail and child.tail.strip():
             raise EnvelopeMalformed("unexpected text after " + child.tag)
         seen[child.tag] = child

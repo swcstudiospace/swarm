@@ -124,3 +124,27 @@ def test_excess_depth_raises():
     )
     with pytest.raises(EnvelopeError):
         parse_envelope(hand_made)
+
+
+def test_deeply_nested_raises_malformed_not_recursion():
+    nested = "<A>" * 5000 + "deep" + "</A>" * 5000
+    hand_made = (
+        "<TOOL_ENVELOPE version=\"1\">"
+        "<STATUS>succeeded</STATUS>"
+        "<TOOL name=\"t\"/>"
+        "<RESULT>" + nested + "</RESULT>"
+        "</TOOL_ENVELOPE>"
+    )
+    with pytest.raises(EnvelopeError):
+        parse_envelope(hand_made)
+
+
+def test_out_of_order_children_raise():
+    hand_made = (
+        "<TOOL_ENVELOPE version=\"1\">"
+        "<TOOL name=\"t\"/>"
+        "<STATUS>succeeded</STATUS>"
+        "</TOOL_ENVELOPE>"
+    )
+    with pytest.raises(EnvelopeError):
+        parse_envelope(hand_made)

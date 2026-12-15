@@ -1,19 +1,19 @@
 {
-  "briefHash": "6b9165ce779bd15a7af8d95c96f093065861350340f6a357d6a32ee3606078be",
+  "briefHash": "d6a6cf84ea749016efa1638b60ab5f84308ba4ab12c3856cc0de6080370ce689",
   "verdict": {
-    "briefHash": "6b9165ce779bd15a7af8d95c96f093065861350340f6a357d6a32ee3606078be",
+    "briefHash": "d6a6cf84ea749016efa1638b60ab5f84308ba4ab12c3856cc0de6080370ce689",
     "repo": "swcstudiospace/swarm",
-    "pr": 147,
-    "headSha": "ebd9babc686de25ab5f20aa1e9143e28e8292448",
+    "pr": 148,
+    "headSha": "136480f428a9f80e6010a06f58246d7c157381cb",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
-      "openMinors": 2,
+      "openMajors": 2,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1,
+      "minorDeduction": 0,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -24,17 +24,13 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 147,
-        "headSha": "ebd9babc686de25ab5f20aa1e9143e28e8292448",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/lib.rs"
-        },
-        "title": "Library fail-open auth combined with accept-all budget and a tiny fixed pool gives a local or SSRF caller complete pool ownership and durable denial of service when a deployment uses router(): router(",
-        "body": "Library fail-open auth combined with accept-all budget and a tiny fixed pool gives a local or SSRF caller complete pool ownership and durable denial of service when a deployment uses router(): router() maps a missing or empty GSD_SERVER_TOKEN to None and check_auth then returns success, while AcceptAllBudget never refuses a reservation and the pool is capped at 2 threads with a single worker. The standalone binary in main.rs now fails fast without a token, but router() and router_with_token(None) remain public fail-open entry points used by tests and any embedding deployment. The attacker does not need session ownership because thread, message and session IDs are caller-supplied and only charset-checked.\n\nChain: 1. Deployment builds its server with router(pool) or router_with_token(pool, None); GSD_SERVER_TOKEN is unset or empty so router() stores token=None and check_auth returns None to proceed. 2. AcceptAllBudget::reserve always returns Ok, so no governor, quota or per-session charging limits the caller. 3. Attacker reaching the loopback socket via a local process or SSRF POSTs /threads with predictable IDs, squatting both of the 2 thread slots so legitimate creation returns 409 Conflict. 4. Attacker repeatedly POSTs /threads/{id}/messages with arbitrary session_id values; valid_id only checks length and [A-Za-z0-9_-] and never binds the session to the caller. 5. Ticket storage grows toward MAX_TICKETS=1024 and only prunes on submit with a 300s TTL, while per-thread queues and the 2-thread cap make legitimate submits return 429, yielding persistent pool exhaustion and ticket-map denial until the TTL or a restart.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: AcceptAllBudget reserve and release both unconditionally return Ok, and main.rs and tests configure ChatRuntimeConfig with max_threads=2, workers=1 and per_thread_queue=8\" is not driver-verifiable and does not lift the ceiling",
+        "pr": 148,
+        "headSha": "136480f428a9f80e6010a06f58246d7c157381cb",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/tool_envelope.py render_envelope/_attrs emits caller-controlled correlation and error dict keys verbatim as XML attribute names without validation, so arbitrary keys can break attribute syntax a",
+        "body": "swarm/tool_envelope.py render_envelope/_attrs emits caller-controlled correlation and error dict keys verbatim as XML attribute names without validation, so arbitrary keys can break attribute syntax and inject malformed XML; docs allow only phase/step/worker/attempt and code/category/retryable/side_effects.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -45,17 +41,13 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 147,
-        "headSha": "ebd9babc686de25ab5f20aa1e9143e28e8292448",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/lib.rs"
-        },
-        "title": "Even with a valid shared bearer token, the design provides no per-session authorization for result reads or thread cancellation, and result reads are destructive. A single token authenticates every ca",
-        "body": "Even with a valid shared bearer token, the design provides no per-session authorization for result reads or thread cancellation, and result reads are destructive. A single token authenticates every caller equally, session_id is only supplied at submit time and is never checked on GET or DELETE, and thread and message IDs are caller-chosen and predictable. This allows any token holder, or any unauthenticated caller on the fail-open router path, who guesses or learns IDs to steal echoed payloads, make the victim's ticket disappear, and cancel the victim thread.\n\nChain: 1. Victim creates thread t-1 and submits msg m-1 with payload data; server stores the ticket keyed only by (thread_id, msg_id) and retains no caller or session binding for later reads. 2. Attacker knowing or guessing t-1 and m-1 (tests use exactly these predictable values) calls GET /threads/t-1/messages/m-1/result with the shared token, or with no token on the router() path. 3. The handler checks only valid_id and token presence, clones the ticket, waits up to 2s, returns the echoed payload, and then removes the ticket from the map, so the victim's subsequent poll returns 404 unknown ticket. 4. Independently, the attacker calls DELETE /threads/t-1; the handler checks only valid_id, calls cancel_thread, and evicts all victim tickets, cancelling queued and in-flight work. 5. Repeating thread creation with the victim's predictable IDs returns 409 for the victim, combining data theft, ticket consumption and cancellation into cross-session impersonation and denial.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: valid_id only enforces non-empty, <=128 chars and [A-Za-z0-9_-], get_result removes the ticket after Ok, Failed or Cancelled completion without any session check, and delete_thread evicts every ticket for the thread after cancel\" is not driver-verifiable and does not lift the ceiling",
+        "pr": 148,
+        "headSha": "136480f428a9f80e6010a06f58246d7c157381cb",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/tool_envelope.py parse_envelope._max_depth recurses over XML depth; nesting beyond Python recursion limit (about 1000 levels, within the 1MB size limit) raises RecursionError instead of Envelope",
+        "body": "swarm/tool_envelope.py parse_envelope._max_depth recurses over XML depth; nesting beyond Python recursion limit (about 1000 levels, within the 1MB size limit) raises RecursionError instead of EnvelopeMalformed, violating the contract that every rejection raises EnvelopeError/ValueError.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -68,12 +60,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "12 parts across 17 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 5 confidence 0.92"
+        "detail": "score 3 confidence 0.8"
       },
       {
         "stage": "claude",
@@ -83,7 +75,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -93,12 +85,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (17 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "0 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -202,17 +194,17 @@
         }
       ]
     },
-    "synthesisAt": 1797326009499,
-    "signature": "a34b96b1ac36ecdc21ba94071073d91afb85380f744ac149c921273e495c2a84"
+    "synthesisAt": 1797340220248,
+    "signature": "9773f280479a95c28a2257b2391bff4cb247521fda4b02a9acdf9363269e3ef0"
   },
   "panelScore": {
-    "score": 4,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 2,
+    "openMajors": 2,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -220,13 +212,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 1,
+    "openMajors": 1,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -244,22 +236,24 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (17 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement"
+      "detail": "1 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-server/src/lib.rs|security|Even with a valid shared bearer token, the design provides no per-session authorization for result reads or thread cance",
-      "crates/gsd-server/src/lib.rs|security|Library fail-open auth combined with accept-all budget and a tiny fixed pool gives a local or SSRF caller complete pool "
+      "|correctness|swarm/tool_envelope.py parse_envelope._max_depth recurses over XML depth; nesting beyond Python recursion limit (about 1",
+      "|correctness|swarm/tool_envelope.py render_envelope/_attrs emits caller-controlled correlation and error dict keys verbatim as XML at"
     ],
     "incumbentOnly": [
-      "docs/rust-server.md|pattern-consistency|Running examples omit the required GSD_SERVER_TOKEN: main.rs fails fast when the token is unset or empty, so `cargo run "
+      "swarm/tool_envelope.py|correctness|The parser stores children in `seen` without validating the canonical child order, so envelopes with children in non-ren",
+      "swarm/tool_envelope.py|security|Depth limit is checked only after parsing and via unbounded recursion, so a deeply nested envelope crashes the receiver ",
+      "swarm/tool_envelope.py|security|_max_depth recurses over input-controlled nesting, so a deeply nested envelope still under the byte cap can raise Recurs"
     ]
   },
   "perLens": [
@@ -272,9 +266,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 2,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -286,9 +280,9 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -300,7 +294,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-147-ebd9babc686d",
+    "runId": "ci-swcstudiospace/swarm-148-136480f428a9",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
