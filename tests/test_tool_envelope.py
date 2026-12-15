@@ -148,3 +148,15 @@ def test_out_of_order_children_raise():
     )
     with pytest.raises(EnvelopeError):
         parse_envelope(hand_made)
+
+
+@pytest.mark.parametrize("key", ["extra", "a b", 'x">', "category"])
+def test_unknown_correlation_keys_raise_value_error(key):
+    with pytest.raises(ValueError):
+        render_envelope(tool_name="t", status="succeeded", correlation={key: "v"})
+
+
+@pytest.mark.parametrize("key", ["extra", "a b", 'category="hitl-blocker" x'])
+def test_unknown_error_keys_raise_value_error(key):
+    with pytest.raises(ValueError):
+        render_envelope(tool_name="t", status="failed", error={**_ERROR, key: "v"})

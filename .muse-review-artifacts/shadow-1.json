@@ -1,19 +1,19 @@
 {
-  "briefHash": "d6a6cf84ea749016efa1638b60ab5f84308ba4ab12c3856cc0de6080370ce689",
+  "briefHash": "bb4f6c790be774933ebbdf3fa32aa3fed9943a8325807aeccbc60886d2d989eb",
   "verdict": {
-    "briefHash": "d6a6cf84ea749016efa1638b60ab5f84308ba4ab12c3856cc0de6080370ce689",
+    "briefHash": "bb4f6c790be774933ebbdf3fa32aa3fed9943a8325807aeccbc60886d2d989eb",
     "repo": "swcstudiospace/swarm",
     "pr": 148,
-    "headSha": "136480f428a9f80e6010a06f58246d7c157381cb",
+    "headSha": "d068a9a82bd5924ead8fe449704129063847e21a",
     "round": 1,
     "score": {
-      "score": 3,
+      "score": 3.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 2,
-      "openMinors": 0,
+      "openMajors": 1,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 148,
-        "headSha": "136480f428a9f80e6010a06f58246d7c157381cb",
+        "headSha": "d068a9a82bd5924ead8fe449704129063847e21a",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/tool_envelope.py render_envelope/_attrs emits caller-controlled correlation and error dict keys verbatim as XML attribute names without validation, so arbitrary keys can break attribute syntax a",
-        "body": "swarm/tool_envelope.py render_envelope/_attrs emits caller-controlled correlation and error dict keys verbatim as XML attribute names without validation, so arbitrary keys can break attribute syntax and inject malformed XML; docs allow only phase/step/worker/attempt and code/category/retryable/side_effects.",
+        "title": "swarm/tool_envelope.py: render_envelope passes caller-controlled correlation and error dict keys through _ordered into _attrs without validating attribute names, so a key like 'a b' or 'x\"><' breaks a",
+        "body": "swarm/tool_envelope.py: render_envelope passes caller-controlled correlation and error dict keys through _ordered into _attrs without validating attribute names, so a key like 'a b' or 'x\"><' breaks attribute syntax and yields malformed XML; docs allow only phase/step/worker/attempt and code/category/retryable/side_effects, but extra keys are emitted verbatim instead of rejected or dropped.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +42,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 148,
-        "headSha": "136480f428a9f80e6010a06f58246d7c157381cb",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/tool_envelope.py parse_envelope._max_depth recurses over XML depth; nesting beyond Python recursion limit (about 1000 levels, within the 1MB size limit) raises RecursionError instead of Envelope",
-        "body": "swarm/tool_envelope.py parse_envelope._max_depth recurses over XML depth; nesting beyond Python recursion limit (about 1000 levels, within the 1MB size limit) raises RecursionError instead of EnvelopeMalformed, violating the contract that every rejection raises EnvelopeError/ValueError.",
+        "headSha": "d068a9a82bd5924ead8fe449704129063847e21a",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/tool_envelope.py"
+        },
+        "title": "render_envelope emits arbitrary caller-supplied dict keys from correlation and error verbatim as XML attribute names, allowing forged attributes on CORRELATION/ERROR elements that receivers trust for ",
+        "body": "render_envelope emits arbitrary caller-supplied dict keys from correlation and error verbatim as XML attribute names, allowing forged attributes on CORRELATION/ERROR elements that receivers trust for retry/blocker decisions.\n\nChain: 1. Attacker influences tool metadata/error fields copied into correlation or error dicts (untrusted caller-controlled keys). 2. render_envelope calls _ordered() which appends any key not in the allowlist (sorted) without name validation and _attrs() emits ' '+name+'='+quoteattr(value) verbatim. 3. A key like 'category=\"hitl-blocker\" x' renders as valid XML category=\"hitl-blocker\" x=\"value\", forging an attribute while bypassing render value validation (category/retryable/side_effects checks only read dict.get). 4. Receiver parse_envelope returns dict(attrib) verbatim for correlation/error and branches on forged category/retryable/side_effects, causing wrong retry, suppressed human escalation, or incorrect side-effects handling; keys with quotes/spaces otherwise break XML syntax into malformed envelopes.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _ordered() explicitly extends with sorted arbitrary keys beyond phase/step/worker/attempt and code/category/retryable/side_effects allowlists, and render validates only values for the three enumerated fields, never key names.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -60,12 +64,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 6 files"
+        "detail": "5 parts across 7 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 3 confidence 0.8"
+        "detail": "score 3 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -75,7 +79,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -85,12 +89,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "1 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -194,17 +198,17 @@
         }
       ]
     },
-    "synthesisAt": 1797340220248,
-    "signature": "9773f280479a95c28a2257b2391bff4cb247521fda4b02a9acdf9363269e3ef0"
+    "synthesisAt": 1797340623892,
+    "signature": "93823f2cbb5c852d8199a55b3be5650df56b123c9b0dd35dafa0324c6e1e8cb4"
   },
   "panelScore": {
-    "score": 3,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 0,
+    "openMajors": 1,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -212,13 +216,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 1,
-    "openMinors": 2,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -236,7 +240,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -247,13 +251,12 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "|correctness|swarm/tool_envelope.py parse_envelope._max_depth recurses over XML depth; nesting beyond Python recursion limit (about 1",
-      "|correctness|swarm/tool_envelope.py render_envelope/_attrs emits caller-controlled correlation and error dict keys verbatim as XML at"
+      "swarm/tool_envelope.py|security|render_envelope emits arbitrary caller-supplied dict keys from correlation and error verbatim as XML attribute names, al",
+      "|correctness|swarm/tool_envelope.py: render_envelope passes caller-controlled correlation and error dict keys through _ordered into _"
     ],
     "incumbentOnly": [
-      "swarm/tool_envelope.py|correctness|The parser stores children in `seen` without validating the canonical child order, so envelopes with children in non-ren",
-      "swarm/tool_envelope.py|security|Depth limit is checked only after parsing and via unbounded recursion, so a deeply nested envelope crashes the receiver ",
-      "swarm/tool_envelope.py|security|_max_depth recurses over input-controlled nesting, so a deeply nested envelope still under the byte cap can raise Recurs"
+      "swarm/tool_envelope.py|correctness|_ordered appends any correlation/error dict keys not in the documented allowlists (phase/step/worker/attempt and code/ca",
+      "swarm/tool_envelope.py|security|swarm/tool_envelope.py render_envelope/_attrs emits caller-controlled correlation and error dict keys verbatim as XML at"
     ]
   },
   "perLens": [
@@ -266,7 +269,7 @@
     },
     {
       "lens": "ember",
-      "raised": 2,
+      "raised": 1,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -280,9 +283,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -294,7 +297,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-148-136480f428a9",
+    "runId": "ci-swcstudiospace/swarm-148-d068a9a82bd5",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

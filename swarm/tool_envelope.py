@@ -56,9 +56,10 @@ def _attrs(pairs: list[tuple[str, str]]) -> str:
 
 
 def _ordered(values: dict[str, str], order: tuple[str, ...]) -> list[tuple[str, str]]:
-    pairs: list[tuple[str, str]] = [(k, values[k]) for k in order if values.get(k)]
-    pairs.extend((k, values[k]) for k in sorted(values) if k not in order and values[k] != "")
-    return pairs
+    for key in values:
+        if key not in order:
+            raise ValueError("unknown attribute name: " + repr(key))
+    return [(k, values[k]) for k in order if values.get(k)]
 
 
 def render_envelope(
