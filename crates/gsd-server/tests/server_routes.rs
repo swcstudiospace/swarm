@@ -118,16 +118,36 @@ async fn health_thread_message_result_and_delete_round_trip() {
 }
 
 /// Sends one request like [`call`], with a bearer `Authorization` header.
-async fn call_auth(router: Router, method: &str, uri: &str, body: Option<Value>, token: &str) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri).header("authorization", format!("Bearer {token}"));
+async fn call_auth(
+    router: Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    token: &str,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
     let body = match body {
-        Some(value) => { builder = builder.header("content-type", "application/json"); Body::from(value.to_string()) }
+        Some(value) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(value.to_string())
+        }
         None => Body::empty(),
     };
-    let response = router.oneshot(builder.body(body).expect("request builds")).await.expect("router responds");
+    let response = router
+        .oneshot(builder.body(body).expect("request builds"))
+        .await
+        .expect("router responds");
     let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body collects");
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body collects");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 #[tokio::test]
@@ -142,7 +162,8 @@ async fn token_router_rejects_unauthenticated_and_accepts_bearer() {
         "POST",
         "/threads",
         Some(json!({ "id": "t-1", "subagent_type": "coder" })),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     // With the bearer token the same request succeeds.
     let (status, body) = call_auth(
@@ -151,7 +172,8 @@ async fn token_router_rejects_unauthenticated_and_accepts_bearer() {
         "/threads",
         Some(json!({ "id": "t-1", "subagent_type": "coder" })),
         "secret",
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(body["id"], "t-1");
     // A wrong token is still 401.
@@ -161,7 +183,8 @@ async fn token_router_rejects_unauthenticated_and_accepts_bearer() {
         "/threads/t-1/messages",
         Some(json!({ "msg_id": "m-1", "session_id": "s-1", "payload": "hello" })),
         "nope",
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
@@ -174,19 +197,27 @@ async fn delete_unknown_thread_keeps_tickets_pollable() {
         "POST",
         "/threads",
         Some(json!({ "id": "t-1", "subagent_type": "coder" })),
-    ).await;
+    )
+    .await;
     let (status, _) = call(
         router.clone(),
         "POST",
         "/threads/t-1/messages",
         Some(json!({ "msg_id": "m-1", "session_id": "s-1", "payload": "hello" })),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     // Cancelling a thread the pool never opened fails; the stored ticket for
     // the real thread must survive so it can still be polled.
     let (status, _) = call(router.clone(), "DELETE", "/threads/unknown-th", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = call(router.clone(), "GET", "/threads/t-1/messages/m-1/result", None).await;
+    let (status, _) = call(
+        router.clone(),
+        "GET",
+        "/threads/t-1/messages/m-1/result",
+        None,
+    )
+    .await;
     assert_ne!(status, StatusCode::NOT_FOUND);
 }
 
@@ -199,7 +230,8 @@ async fn duplicate_submit_reports_already_accepted_and_stays_pollable() {
         "POST",
         "/threads",
         Some(json!({ "id": "t-1", "subagent_type": "coder" })),
-    ).await;
+    )
+    .await;
     let req = Some(json!({ "msg_id": "m-1", "session_id": "s-1", "payload": "hello" }));
     let (status, body) = call(router.clone(), "POST", "/threads/t-1/messages", req.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -211,9 +243,17 @@ async fn duplicate_submit_reports_already_accepted_and_stays_pollable() {
     assert_eq!(body["outcome"], "AlreadyAccepted");
     let mut result = Value::Null;
     for _ in 0..40 {
-        let (status, body) = call(router.clone(), "GET", "/threads/t-1/messages/m-1/result", None).await;
+        let (status, body) = call(
+            router.clone(),
+            "GET",
+            "/threads/t-1/messages/m-1/result",
+            None,
+        )
+        .await;
         result = body;
-        if status == StatusCode::OK { break; }
+        if status == StatusCode::OK {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(result["payload"], "hello");

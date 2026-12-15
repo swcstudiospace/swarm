@@ -309,7 +309,10 @@ async fn submit_message(
     if let Some(ticket) = submitted.ticket {
         tickets.insert(
             (thread_id.clone(), req.msg_id.clone()),
-            TicketEntry { ticket, created_at: Instant::now() },
+            TicketEntry {
+                ticket,
+                created_at: Instant::now(),
+            },
         );
     }
     Ok((
@@ -331,11 +334,16 @@ async fn get_result(
         return resp;
     }
     if !valid_id(&thread_id) || !valid_id(&msg_id) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid id" })));
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid id" })),
+        );
     }
     let ticket = {
         let tickets = state.tickets.lock().unwrap();
-        tickets.get(&(thread_id.clone(), msg_id.clone())).map(|e| e.ticket.clone())
+        tickets
+            .get(&(thread_id.clone(), msg_id.clone()))
+            .map(|e| e.ticket.clone())
     };
     let ticket = match ticket {
         Some(ticket) => ticket,
@@ -381,7 +389,10 @@ async fn delete_thread(
         return Err(resp);
     }
     if !valid_id(&thread_id) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid id" }))));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid id" })),
+        ));
     }
     // Evict only after a successful cancel: evicting first would strand
     // tickets unpollable when `cancel_thread` refuses (e.g. unknown thread).

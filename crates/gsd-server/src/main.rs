@@ -36,7 +36,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // The standalone binary always requires bearer auth: fail fast when the
     // token is unset or empty instead of serving unauthenticated.
-    let token = std::env::var("GSD_SERVER_TOKEN").ok().filter(|s| !s.is_empty());
+    let token = std::env::var("GSD_SERVER_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
     let Some(token) = token else {
         return Err("GSD_SERVER_TOKEN must be set to a non-empty value".into());
     };
