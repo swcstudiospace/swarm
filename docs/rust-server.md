@@ -21,15 +21,19 @@ was queued, `"AlreadyAccepted"` when the same message id was already accepted on
 
 ## Running
 
+The standalone binary requires a non-empty `GSD_SERVER_TOKEN` and exits with an error when it is unset or empty — set it before starting:
+
 ```sh
-cargo run -p gsd-server
+GSD_SERVER_TOKEN=secret cargo run -p gsd-server
 ```
 
 The server binds `127.0.0.1` on `$GSD_SERVER_PORT` (default `7878`):
 
 ```sh
-GSD_SERVER_PORT=9000 cargo run -p gsd-server
+GSD_SERVER_PORT=9000 GSD_SERVER_TOKEN=secret cargo run -p gsd-server
 ```
+
+All routes except `GET /health` require `Authorization: Bearer [REDACTED]<token>`; requests without it get `401`.
 
 The standalone binary uses a one-worker pool with an accept-all budget port (see below).
 
