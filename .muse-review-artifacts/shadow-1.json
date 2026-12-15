@@ -1,16 +1,16 @@
 {
-  "briefHash": "a6472c644a77ace002942ddc53db43b272ea1f56482457624eb332903e165eda",
+  "briefHash": "cb8f08bdfcb244a95d96e056d6113a6cd68b40ed5a3382a8a1963399def889f7",
   "verdict": {
-    "briefHash": "a6472c644a77ace002942ddc53db43b272ea1f56482457624eb332903e165eda",
+    "briefHash": "cb8f08bdfcb244a95d96e056d6113a6cd68b40ed5a3382a8a1963399def889f7",
     "repo": "swcstudiospace/swarm",
     "pr": 147,
-    "headSha": "0c59a12aa2b4190024a2acfe34c4e6c52641353e",
+    "headSha": "27ae98f9346a47db6da77415d176476ed9600a99",
     "round": 1,
     "score": {
-      "score": 3.5,
+      "score": 1.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 1,
+      "openMajors": 3,
       "openMinors": 1,
       "openNits": 0,
       "minorDeduction": 0.5,
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 147,
-        "headSha": "0c59a12aa2b4190024a2acfe34c4e6c52641353e",
+        "headSha": "27ae98f9346a47db6da77415d176476ed9600a99",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/lib.rs router() exposes POST /threads, POST messages, GET result, and DELETE thread with no authentication while session/thread/message ids are caller-controlled and AcceptAllBud",
-        "body": "crates/gsd-server/src/lib.rs router() exposes POST /threads, POST messages, GET result, and DELETE thread with no authentication while session/thread/message ids are caller-controlled and AcceptAllBudget reserves unconditionally; 127.0.0.1 binding limits this to local/SSRF callers who can poll or cancel any thread (DoS/echo data only, hence minor)",
+        "title": "crates/gsd-server/src/main.rs uses router(pool) which returns no token when GSD_SERVER_TOKEN is unset/empty, so the standalone binary runs all POST /threads, POST messages, GET result, DELETE routes u",
+        "body": "crates/gsd-server/src/main.rs uses router(pool) which returns no token when GSD_SERVER_TOKEN is unset/empty, so the standalone binary runs all POST /threads, POST messages, GET result, DELETE routes unauthenticated, contradicting router_with_token docs and AcceptAllBudget comment that bearer auth on loopback is required; any local/SSRF caller can spoof thread/message/session ids, read echoed payloads, and cancel threads.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,7 +42,41 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 147,
-        "headSha": "0c59a12aa2b4190024a2acfe34c4e6c52641353e",
+        "headSha": "27ae98f9346a47db6da77415d176476ed9600a99",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "crates/gsd-server/src/lib.rs submit_message calls pool.submit before checking MAX_TICKETS; when prune_tickets still leaves map at capacity it returns 429 after the message is already enqueued, discard",
+        "body": "crates/gsd-server/src/lib.rs submit_message calls pool.submit before checking MAX_TICKETS; when prune_tickets still leaves map at capacity it returns 429 after the message is already enqueued, discarding the ticket and leaving an orphaned execution with no pollable result (pool exhaustion / lost ticket).",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 147,
+        "headSha": "27ae98f9346a47db6da77415d176476ed9600a99",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "crates/gsd-server/src/lib.rs uses state.tickets.lock().unwrap() in submit/get_result/delete (and prune_tickets holds the lock while calling Ticket::wait), so a poisoned mutex panics the handler (DoS) ",
+        "body": "crates/gsd-server/src/lib.rs uses state.tickets.lock().unwrap() in submit/get_result/delete (and prune_tickets holds the lock while calling Ticket::wait), so a poisoned mutex panics the handler (DoS) and prune blocks other handlers during wait.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 147,
+        "headSha": "27ae98f9346a47db6da77415d176476ed9600a99",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
@@ -51,9 +85,9 @@
           "lineStart": 119,
           "side": "RIGHT"
         },
-        "title": "Unauthenticated gsd-server HTTP API combined with caller-controlled identifiers and an accept-all budget enables cross-session spoofing, data disclosure, cancellation, and pool exhaustion. Any local p",
-        "body": "Unauthenticated gsd-server HTTP API combined with caller-controlled identifiers and an accept-all budget enables cross-session spoofing, data disclosure, cancellation, and pool exhaustion. Any local process or SSRF primitive that can reach 127.0.0.1 can impersonate any session, read echoed payloads, delete victim threads, and monopolize the 1-worker/2-thread pool with no budget or tenant check.\n\nChain: 1. router() registers POST /threads, POST /threads/{id}/messages, GET .../result, DELETE /threads/{id} with no auth middleware. 2. Thread/msg/session IDs are caller-supplied and used verbatim as pool keys and ticket keys. 3. AcceptAllBudget reserves/releases unconditionally and pool config is 1 worker / 2 threads / queue 8. 4. Attacker (local or SSRF-reachable via 127.0.0.1:7878) creates threads with guessed IDs, submits messages with victim session_id, polls GET /threads/{victim}/messages/{guessable msg}/result to read echoed payload, or DELETEs victim thread to cancel work. 5. Repeating thread creation exhausts max_threads and blocks legitimate callers (429) and long-poll waits (2s spawn_blocking) consume runtime.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal: main.rs binds identical unauthenticated router to 127.0.0.1 with AcceptAllBudget and minimal pool config, and docs/rust-server.md confirms no auth/isolation enforcement\" is not driver-verifiable and does not lift the ceiling",
+        "title": "router() silently disables bearer auth when GSD_SERVER_TOKEN is unset/empty while standalone main.rs expects authentication via AcceptAllBudget pool (max 2 threads, 1 worker). Any local process or SSR",
+        "body": "router() silently disables bearer auth when GSD_SERVER_TOKEN is unset/empty while standalone main.rs expects authentication via AcceptAllBudget pool (max 2 threads, 1 worker). Any local process or SSRF able to reach 127.0.0.1:7878 can own the pool: create threads with attacker-chosen IDs, submit messages with arbitrary session_id/msg_id (valid_id only restricts charset, not ownership), poll GET /threads/{id}/messages/{msg_id}/result to read echoed payloads, DELETE victim threads, and exhaust pool via thread squatting. Comment claims standalone binary always requires token; implementation falls back to no auth.\n\nChain: 1. main.rs binds 127.0.0.1:7878 with ChatRuntimeConfig{max_threads:2} and AcceptAllBudget. 2. lib.rs router() reads GSD_SERVER_TOKEN else token=None, check_auth returns None when token absent, so no auth. 3. POST /threads, POST messages, GET result, DELETE expose pool with caller-controlled thread/msg/session ids, valid_id only checks charset. 4. Local/SSRF attacker POSTs threads to squat predictable ids (409 blocks victim) and submits messages with victim session_id. 5. Attacker GETs result to exfiltrate echoed payload and DELETEs victim thread to cancel work; repeating create/send exhausts 2-thread pool and 1024-ticket map, causing 429/pending DoS for legitimate callers.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal in diff: main.rs pool config max_threads=2 with AcceptAllBudget plus lib.rs comment stating standalone binary always requires a token while router() falls back to token=None when GSD_SERVER_TOKEN unset/empty\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -71,7 +105,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 4 confidence 0.8"
+        "detail": "score 3 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -200,14 +234,14 @@
         }
       ]
     },
-    "synthesisAt": 1797325202269,
-    "signature": "571f59db74b6a2537b9fa5b5e1e453a055adb697d0c74d66587f415765b97b14"
+    "synthesisAt": 1797325693625,
+    "signature": "57ff03bae335aa17fdf9ca8d8bca4835e03139fb69cb5615347379a2d16c8e34"
   },
   "panelScore": {
-    "score": 3.5,
+    "score": 1.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
+    "openMajors": 3,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
@@ -218,10 +252,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3.5,
+    "score": 2.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 1,
     "openMinors": 3,
     "openNits": 0,
     "minorDeduction": 1.5,
@@ -253,13 +287,16 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-server/src/lib.rs|security|Unauthenticated gsd-server HTTP API combined with caller-controlled identifiers and an accept-all budget enables cross-s",
-      "|correctness|crates/gsd-server/src/lib.rs router() exposes POST /threads, POST messages, GET result, and DELETE thread with no authen"
+      "crates/gsd-server/src/lib.rs|security|router() silently disables bearer auth when GSD_SERVER_TOKEN is unset/empty while standalone main.rs expects authenticat",
+      "|correctness|crates/gsd-server/src/lib.rs submit_message calls pool.submit before checking MAX_TICKETS; when prune_tickets still leav",
+      "|correctness|crates/gsd-server/src/lib.rs uses state.tickets.lock().unwrap() in submit/get_result/delete (and prune_tickets holds the",
+      "|correctness|crates/gsd-server/src/main.rs uses router(pool) which returns no token when GSD_SERVER_TOKEN is unset/empty, so the stan"
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/lib.rs|runtime|Tickets map grows unbounded: submit inserts a ticket per accepted message and entries are only removed when a result is ",
-      "crates/gsd-server/src/lib.rs|security|All thread-lifecycle, message-submission, result-polling and cancellation routes are registered without any authenticati",
-      "crates/gsd-server/src/lib.rs|security|Unauthenticated localhost HTTP server trusts caller-supplied thread/message/session identifiers and uses an accept-all b"
+      "crates/gsd-server/src/lib.rs|correctness|Ticket-cap admission is checked after pool.submit succeeds: on cap the handler returns 429 but the message is already en",
+      "crates/gsd-server/src/lib.rs|correctness|delete_thread evicts all tickets for the thread before cancel_thread runs, so if cancel_thread errors the handler return",
+      "crates/gsd-server/src/lib.rs|security|Fail-open bearer auth combined with caller-controlled IDs and accept-all budget enables local/SSRF cross-session spoofin",
+      "crates/gsd-server/src/main.rs|security|Standalone binary serves unauthenticated when GSD_SERVER_TOKEN is unset or empty: router() maps a missing token to None "
     ]
   },
   "perLens": [
@@ -272,7 +309,7 @@
     },
     {
       "lens": "ember",
-      "raised": 1,
+      "raised": 3,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -300,7 +337,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-147-0c59a12aa2b4",
+    "runId": "ci-swcstudiospace/swarm-147-27ae98f9346a",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

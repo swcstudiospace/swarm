@@ -130,8 +130,11 @@ struct AppState {
 }
 
 /// Builds the HTTP router around `pool`, reading the bearer token from
-/// `GSD_SERVER_TOKEN` when set. Production should use [`router_with_token`]
-/// with an explicit token so a missing credential fails fast.
+/// `GSD_SERVER_TOKEN` when set. In-process tests use this; the standalone
+/// binary uses [`router_with_token`] and fails fast when the token is unset
+/// or empty. Callers that need a hard auth guarantee should prefer
+/// [`router_with_token`] with an explicit token so a missing credential
+/// fails fast rather than serving unauthenticated.
 pub fn router(pool: Arc<ChatPool>) -> Router {
     let token = std::env::var("GSD_SERVER_TOKEN")
         .ok()
@@ -282,6 +285,21 @@ async fn submit_message(
         req.session_id,
         req.payload.into_bytes(),
     );
+    // Ticket-cap admission is checked before `submit`, holding the tickets
+    // lock across submit + store so the check and the insert are atomic: a
+    // cap refusal must not leave an enqueued message with no stored ticket
+    // (which would make a retry `AlreadyAccepted` with nothing pollable).
+    // A re-submit whose ticket is already stored consumes no new slot.
+    let mut tickets = state.tickets.lock().unwrap();
+    prune_tickets(&mut tickets);
+    if !tickets.contains_key(&(thread_id.clone(), req.msg_id.clone()))
+        && tickets.len() >= MAX_TICKETS
+    {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many pending tickets" })),
+        ));
+    }
     let submitted = state.pool.submit(msg).map_err(chat_error_response)?;
     let outcome = match submitted.outcome {
         SubmitOutcome::Enqueued { .. } => "Enqueued",
@@ -289,14 +307,6 @@ async fn submit_message(
     }
     .to_string();
     if let Some(ticket) = submitted.ticket {
-        let mut tickets = state.tickets.lock().unwrap();
-        prune_tickets(&mut tickets);
-        if tickets.len() >= MAX_TICKETS {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({ "error": "too many pending tickets" })),
-            ));
-        }
         tickets.insert(
             (thread_id.clone(), req.msg_id.clone()),
             TicketEntry { ticket, created_at: Instant::now() },
@@ -373,15 +383,17 @@ async fn delete_thread(
     if !valid_id(&thread_id) {
         return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid id" }))));
     }
+    // Evict only after a successful cancel: evicting first would strand
+    // tickets unpollable when `cancel_thread` refuses (e.g. unknown thread).
+    let report = state
+        .pool
+        .cancel_thread(&thread_id)
+        .map_err(chat_error_response)?;
     state
         .tickets
         .lock()
         .unwrap()
         .retain(|(tid, _), _| tid != &thread_id);
-    let report = state
-        .pool
-        .cancel_thread(&thread_id)
-        .map_err(chat_error_response)?;
     let to_resp = |refs: Vec<gsd_pool::MessageRef>| {
         refs.into_iter()
             .map(|r| MessageRefResp {

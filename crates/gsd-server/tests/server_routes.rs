@@ -116,3 +116,105 @@ async fn health_thread_message_result_and_delete_round_trip() {
     assert_eq!(body["removed"], json!([]));
     assert_eq!(body["signalled"], json!([]));
 }
+
+/// Sends one request like [`call`], with a bearer `Authorization` header.
+async fn call_auth(router: Router, method: &str, uri: &str, body: Option<Value>, token: &str) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri).header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(value) => { builder = builder.header("content-type", "application/json"); Body::from(value.to_string()) }
+        None => Body::empty(),
+    };
+    let response = router.oneshot(builder.body(body).expect("request builds")).await.expect("router responds");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body collects");
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn token_router_rejects_unauthenticated_and_accepts_bearer() {
+    let pool = Arc::new(ChatPool::new(config(), Arc::new(AcceptAllBudget)).expect("pool starts"));
+    let router = gsd_server::router_with_token(pool, Some(Arc::new("secret".to_string())));
+    // Health stays open; everything else is 401 without the bearer token.
+    let (status, _) = call(router.clone(), "GET", "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        router.clone(),
+        "POST",
+        "/threads",
+        Some(json!({ "id": "t-1", "subagent_type": "coder" })),
+    ).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // With the bearer token the same request succeeds.
+    let (status, body) = call_auth(
+        router.clone(),
+        "POST",
+        "/threads",
+        Some(json!({ "id": "t-1", "subagent_type": "coder" })),
+        "secret",
+    ).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["id"], "t-1");
+    // A wrong token is still 401.
+    let (status, _) = call_auth(
+        router.clone(),
+        "POST",
+        "/threads/t-1/messages",
+        Some(json!({ "msg_id": "m-1", "session_id": "s-1", "payload": "hello" })),
+        "nope",
+    ).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn delete_unknown_thread_keeps_tickets_pollable() {
+    let pool = Arc::new(ChatPool::new(config(), Arc::new(AcceptAllBudget)).expect("pool starts"));
+    let router = gsd_server::router(pool);
+    let _ = call(
+        router.clone(),
+        "POST",
+        "/threads",
+        Some(json!({ "id": "t-1", "subagent_type": "coder" })),
+    ).await;
+    let (status, _) = call(
+        router.clone(),
+        "POST",
+        "/threads/t-1/messages",
+        Some(json!({ "msg_id": "m-1", "session_id": "s-1", "payload": "hello" })),
+    ).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    // Cancelling a thread the pool never opened fails; the stored ticket for
+    // the real thread must survive so it can still be polled.
+    let (status, _) = call(router.clone(), "DELETE", "/threads/unknown-th", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(router.clone(), "GET", "/threads/t-1/messages/m-1/result", None).await;
+    assert_ne!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn duplicate_submit_reports_already_accepted_and_stays_pollable() {
+    let pool = Arc::new(ChatPool::new(config(), Arc::new(AcceptAllBudget)).expect("pool starts"));
+    let router = gsd_server::router(pool);
+    let _ = call(
+        router.clone(),
+        "POST",
+        "/threads",
+        Some(json!({ "id": "t-1", "subagent_type": "coder" })),
+    ).await;
+    let req = Some(json!({ "msg_id": "m-1", "session_id": "s-1", "payload": "hello" }));
+    let (status, body) = call(router.clone(), "POST", "/threads/t-1/messages", req.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["outcome"], "Enqueued");
+    // A duplicate submit is deduplicated, not re-enqueued, and must not
+    // orphan the first ticket.
+    let (status, body) = call(router.clone(), "POST", "/threads/t-1/messages", req).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["outcome"], "AlreadyAccepted");
+    let mut result = Value::Null;
+    for _ in 0..40 {
+        let (status, body) = call(router.clone(), "GET", "/threads/t-1/messages/m-1/result", None).await;
+        result = body;
+        if status == StatusCode::OK { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(result["payload"], "hello");
+}
