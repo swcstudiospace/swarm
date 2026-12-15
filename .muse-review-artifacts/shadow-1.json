@@ -1,19 +1,19 @@
 {
-  "briefHash": "86309fb03fe5d0ca7245064acad76be56f9b88b48f5c31756b104c0eed03f851",
+  "briefHash": "adf0b43d2afa75ff2f4c7d6e990bbea49d90a839120d3dad8ca1d269a85eff88",
   "verdict": {
-    "briefHash": "86309fb03fe5d0ca7245064acad76be56f9b88b48f5c31756b104c0eed03f851",
+    "briefHash": "adf0b43d2afa75ff2f4c7d6e990bbea49d90a839120d3dad8ca1d269a85eff88",
     "repo": "swcstudiospace/swarm",
-    "pr": 146,
-    "headSha": "0fbafcf56e681cb4e5268e31e11ba55911f76e44",
+    "pr": 147,
+    "headSha": "769b6a71de7bee6aea4e6b4800f60080eccccfbc",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,17 +22,39 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 147,
+        "headSha": "769b6a71de7bee6aea4e6b4800f60080eccccfbc",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "crates/gsd-server/src/lib.rs"
+        },
+        "title": "gsd-server exposes thread lifecycle, message submission, result polling and cancellation over unauthenticated HTTP with no tenant isolation.",
+        "body": "gsd-server exposes thread lifecycle, message submission, result polling and cancellation over unauthenticated HTTP with no tenant isolation.\n\nChain: 1. Router() registers POST /threads, POST /threads/{id}/messages, GET .../result and DELETE /threads/{id} with no auth middleware. 2. Thread/msg IDs and session_id are caller-supplied and used verbatim for pool calls and ticket keys. 3. AcceptAllBudget reserves/releases unconditionally so no governor limits the caller. 4. A local (or SSRF-reachable) attacker spoofs any session_id, submits messages, then polls GET /threads/{victim}/messages/{msg}/result to read the echoed payload, or DELETEs victim threads to cancel queued/in-flight work, exhausting the 1-worker/2-thread pool.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signals: main.rs binds the same unauthenticated router to 127.0.0.1:GSD_SERVER_PORT and docs/rust-server.md documents no authentication or isolation while confirming AcceptAllBudget\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "5 parts across 5 files"
+        "detail": "11 parts across 16 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 5 confidence 0.9"
+        "detail": "score 5 confidence 0.92"
       },
       {
         "stage": "claude",
@@ -42,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +74,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (16 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "1 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +183,17 @@
         }
       ]
     },
-    "synthesisAt": 1797216867158,
-    "signature": "87834ea4afb1b6b894abb698d3c3991b6f6739cadc37678506da4bdde0d6bafb"
+    "synthesisAt": 1797324585224,
+    "signature": "17cb33b0a1c5f0e95aac5dd8b315be9b60c7e2722a198c44bbae3ca212d18e36"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +203,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 1,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,19 +227,24 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (16 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement"
+      "detail": "1 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "crates/gsd-server/src/lib.rs|security|gsd-server exposes thread lifecycle, message submission, result polling and cancellation over unauthenticated HTTP with "
+    ],
     "incumbentOnly": [
-      "tests/test_mcp_hardening_proofs.py|test-quality|The always-failing assertion `assert all(ch.isprintable() for ch in cleaned)` cannot pass: `cleaned` contains ASCII spac"
+      "crates/gsd-server/src/lib.rs|correctness|get_result maps any spawn_blocking JoinError to 202 pending, masking an internal panic or cancellation as in-progress in",
+      "crates/gsd-server/src/lib.rs|runtime|Tickets map is only inserted into and never evicted, including on thread deletion, so memory grows unbounded with every ",
+      "crates/gsd-server/src/lib.rs|security|Unauthenticated HTTP API with caller-controlled thread, message and session identifiers and an accept-all budget lets an",
+      "crates/gsd-server/src/main.rs|correctness|An invalid GSD_SERVER_PORT value is silently ignored and the server falls back to 7878 instead of failing, binding an un"
     ]
   },
   "perLens": [
@@ -244,9 +271,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -258,7 +285,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-146-0fbafcf56e68",
+    "runId": "ci-swcstudiospace/swarm-147-769b6a71de7b",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

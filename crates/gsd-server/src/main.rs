@@ -24,10 +24,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let pool = Arc::new(ChatPool::new(config, Arc::new(AcceptAllBudget))?);
 
-    let port: u16 = std::env::var("GSD_SERVER_PORT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(7878);
+    let port: u16 = match std::env::var("GSD_SERVER_PORT") {
+        Ok(value) => value
+            .parse()
+            .map_err(|e| format!("invalid GSD_SERVER_PORT {value:?}: {e}"))?,
+        Err(std::env::VarError::NotPresent) => 7878,
+        Err(e) => return Err(Box::new(e)),
+    };
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!(port, "gsd-server listening");
     axum::serve(listener, router(pool)).await?;

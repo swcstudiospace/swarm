@@ -215,15 +215,38 @@ async fn get_result(
     // `Ticket::wait` blocks the calling thread; keep it off the async runtime.
     let waited = tokio::task::spawn_blocking(move || ticket.wait(Duration::from_secs(2))).await;
     match waited {
-        Ok(Some(Completed::Ok(bytes))) => (
-            StatusCode::OK,
-            Json(json!({ "payload": String::from_utf8_lossy(&bytes).into_owned() })),
-        ),
+        Ok(Some(Completed::Ok(bytes))) => {
+            state
+                .tickets
+                .lock()
+                .unwrap()
+                .remove(&(thread_id, msg_id));
+            (
+                StatusCode::OK,
+                Json(json!({ "payload": String::from_utf8_lossy(&bytes).into_owned() })),
+            )
+        }
         Ok(Some(Completed::Failed(err))) => {
+            state
+                .tickets
+                .lock()
+                .unwrap()
+                .remove(&(thread_id, msg_id));
             (StatusCode::OK, Json(json!({ "failed": err.to_string() })))
         }
-        Ok(Some(Completed::Cancelled)) => (StatusCode::OK, Json(json!({ "cancelled": true }))),
-        _ => (StatusCode::ACCEPTED, Json(json!({ "pending": true }))),
+        Ok(Some(Completed::Cancelled)) => {
+            state
+                .tickets
+                .lock()
+                .unwrap()
+                .remove(&(thread_id, msg_id));
+            (StatusCode::OK, Json(json!({ "cancelled": true })))
+        }
+        Ok(None) => (StatusCode::ACCEPTED, Json(json!({ "pending": true }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        ),
     }
 }
 
@@ -231,6 +254,11 @@ async fn delete_thread(
     State(state): State<AppState>,
     Path(thread_id): Path<String>,
 ) -> Result<(StatusCode, Json<CancelResp>), (StatusCode, Json<Value>)> {
+    state
+        .tickets
+        .lock()
+        .unwrap()
+        .retain(|(tid, _), _| tid != &thread_id);
     let report = state
         .pool
         .cancel_thread(&thread_id)
