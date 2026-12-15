@@ -29,7 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .parse()
             .map_err(|e| format!("invalid GSD_SERVER_PORT {value:?}: {e}"))?,
         Err(std::env::VarError::NotPresent) => 7878,
-        Err(e) => return Err(Box::new(e)),
+        Err(e) => return Err(Box::<dyn std::error::Error>::from(e)),
     };
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!(port, "gsd-server listening");

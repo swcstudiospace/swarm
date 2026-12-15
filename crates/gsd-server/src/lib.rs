@@ -201,7 +201,7 @@ async fn get_result(
 ) -> (StatusCode, Json<Value>) {
     let ticket = {
         let tickets = state.tickets.lock().unwrap();
-        tickets.get(&(thread_id, msg_id)).cloned()
+        tickets.get(&(thread_id.clone(), msg_id.clone())).cloned()
     };
     let ticket = match ticket {
         Some(ticket) => ticket,
@@ -216,30 +216,18 @@ async fn get_result(
     let waited = tokio::task::spawn_blocking(move || ticket.wait(Duration::from_secs(2))).await;
     match waited {
         Ok(Some(Completed::Ok(bytes))) => {
-            state
-                .tickets
-                .lock()
-                .unwrap()
-                .remove(&(thread_id, msg_id));
+            state.tickets.lock().unwrap().remove(&(thread_id, msg_id));
             (
                 StatusCode::OK,
                 Json(json!({ "payload": String::from_utf8_lossy(&bytes).into_owned() })),
             )
         }
         Ok(Some(Completed::Failed(err))) => {
-            state
-                .tickets
-                .lock()
-                .unwrap()
-                .remove(&(thread_id, msg_id));
+            state.tickets.lock().unwrap().remove(&(thread_id, msg_id));
             (StatusCode::OK, Json(json!({ "failed": err.to_string() })))
         }
         Ok(Some(Completed::Cancelled)) => {
-            state
-                .tickets
-                .lock()
-                .unwrap()
-                .remove(&(thread_id, msg_id));
+            state.tickets.lock().unwrap().remove(&(thread_id, msg_id));
             (StatusCode::OK, Json(json!({ "cancelled": true })))
         }
         Ok(None) => (StatusCode::ACCEPTED, Json(json!({ "pending": true }))),
