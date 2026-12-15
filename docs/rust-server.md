@@ -35,6 +35,12 @@ GSD_SERVER_PORT=9000 GSD_SERVER_TOKEN=secret cargo run -p gsd-server
 
 All routes except `GET /health` require `Authorization: Bearer [REDACTED]<token>`; requests without it get `401`.
 
+On `Ctrl-C` the server stops accepting new connections and drains in-flight requests, then shuts
+the pool down with a five-second grace and exits. Messages that finish within the grace are
+flushed; queued messages that have not started are dropped, and messages still running are
+abandoned — their tickets complete as failed with `ShuttingDown`. The shutdown report's
+`flushed`, `dropped`, `abandoned`, and `cancelled` counts are logged before exit.
+
 The standalone binary uses a one-worker pool with an accept-all budget port (see below).
 
 ## No signing keys

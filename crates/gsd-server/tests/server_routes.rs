@@ -258,3 +258,45 @@ async fn duplicate_submit_reports_already_accepted_and_stays_pollable() {
     }
     assert_eq!(result["payload"], "hello");
 }
+
+#[tokio::test]
+async fn unknown_ticket_result_is_not_found() {
+    let pool = Arc::new(ChatPool::new(config(), Arc::new(AcceptAllBudget)).expect("pool starts"));
+    let router = gsd_server::router(pool);
+    let (status, _) = call(
+        router.clone(),
+        "POST",
+        "/threads",
+        Some(json!({ "id": "t-1", "subagent_type": "coder" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    // A message id never submitted on an open thread has no ticket to poll.
+    let (status, body) = call(
+        router.clone(),
+        "GET",
+        "/threads/t-1/messages/m-never/result",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "unknown ticket");
+}
+
+#[tokio::test]
+async fn submit_to_unknown_thread_is_bad_request() {
+    let pool = Arc::new(ChatPool::new(config(), Arc::new(AcceptAllBudget)).expect("pool starts"));
+    let router = gsd_server::router(pool);
+    // Nothing was opened: `pool.submit` refuses with `UnknownThread`, which
+    // the error mapping sends to `400` (only `ThreadExists`, `Capacity` and
+    // `ShuttingDown` have dedicated statuses).
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        "/threads/nope/messages",
+        Some(json!({ "msg_id": "m-1", "session_id": "s-1", "payload": "hello" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].is_string());
+}
