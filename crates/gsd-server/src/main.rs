@@ -9,6 +9,7 @@
 //! the listen port and the bearer token.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gsd_pool::{ChatPool, ChatRuntimeConfig};
 use gsd_server::{router_with_token, AcceptAllBudget};
@@ -44,6 +45,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!(port, "gsd-server listening");
-    axum::serve(listener, router_with_token(pool, Some(Arc::new(token)))).await?;
+    axum::serve(
+        listener,
+        router_with_token(pool.clone(), Some(Arc::new(token))),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
+    // Serve has drained in-flight requests and stopped accepting new ones.
+    // Shut the pool down with a short grace so running messages can finish
+    // (or are reported), then log the report counts field-wise before exit.
+    let report = pool.shutdown(Duration::from_secs(5));
+    tracing::info!(
+        flushed = report.flushed.len(),
+        dropped = report.dropped.len(),
+        abandoned = report.abandoned.len(),
+        cancelled = report.cancelled.len(),
+        "gsd-server pool drained on shutdown"
+    );
     Ok(())
 }
