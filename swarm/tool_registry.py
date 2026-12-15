@@ -319,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     docs.add_argument("--check", action="store_true", help="fail when committed docs disagree")
     gen = sub.add_parser("gen-tests", help="write tests/generated/test_tool_contracts.py")
     gen.add_argument("--check", action="store_true", help="fail when the generated test disagrees")
+    sub.add_parser("xml", help="print XML tool catalog")
     args = parser.parse_args(argv)
 
     if args.cmd == "check":
@@ -337,6 +338,12 @@ def main(argv: list[str] | None = None) -> int:
         result = call_tool(args.name, args.caller, payload)
         print(json.dumps(result, sort_keys=True))
         return 0 if result.get("state") in ("SUCCESS", "PARTIAL_SUCCESS") else 1
+    if args.cmd == "xml":
+        from swarm.tool_xml import render_tool_xml
+
+        tools = [tool for _container, tool in iter_entries(load_document()) if isinstance(tool, dict)]
+        print(render_tool_xml(tools))
+        return 0
     if args.cmd == "docs":
         from swarm.tool_generate import write_docs
 

@@ -1,0 +1,24 @@
+[package]
+name = "gsd-server"
+version = "0.1.0"
+edition = "2021"
+description = "HTTP front end for the GSD-Core chat-thread pool: thread lifecycle and message submission over axum"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/swcstudiospace/agent-swarm"
+categories = ["concurrency", "development-tools", "web-programming::http-server"]
+keywords = ["thread-pool", "subagent", "http", "chat"]
+
+[dependencies]
+axum = { version = "0.7", features = ["json"] }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+gsd-pool = { path = "../gsd-pool" }
+gsd-proto = { path = "../gsd-proto" }
+
+[dev-dependencies]
+axum = { version = "0.7", features = ["json"] }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tower = { version = "0.4", features = ["util"] }

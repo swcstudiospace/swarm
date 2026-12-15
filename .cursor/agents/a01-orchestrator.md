@@ -563,7 +563,7 @@ Scripts for this agent (Python and TypeScript twins, identical flags):
 5. Ingest each non-gate child's JSON via `orch_status.py --repo <app> --ingest --advisory`, which saves the result and does not attempt APPROVED or DONE. When a gate child returns, do not ingest it. Transition it to BLOCKED: `orch_status.py --repo <app> --transition <id> BLOCKED --reason "advisory preview recorded no verdict rows; human records the gate"`, then stop the scheduling loop and do not spawn tasks that depend on it. Never transition any task to APPROVED or DONE. Apply the max-2 rework loop only from verdict rows recorded outside this session.
 6. On the 3rd gate failure, escalate (ESCALATED + escalation.request). Do not retry.
 7. Unattended mode: `python3 scripts/swarm_run.py --repo <app> --runtime auto --json` (or bun twin); the plan must have been written with the same `--repo <app>`.
-8. Finish with the swarm.status markdown table and one fenced json block from <output_format>.
+8. Finish with the swarm.status markdown table and one fenced json block from &lt;output_format&gt;.
 ]]>
 </workflow>
 

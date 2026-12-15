@@ -101,6 +101,11 @@
       "via": "gsd_engine"
     },
     {
+      "crate": "gsd-server",
+      "door": "none",
+      "via": ""
+    },
+    {
       "crate": "gsd-state",
       "door": "engine",
       "via": "gsd_engine"
@@ -124,6 +129,7 @@
     }
   ],
   "unwired": [
-    "gsd-guest"
+    "gsd-guest",
+    "gsd-server"
   ]
 }
