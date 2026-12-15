@@ -8,11 +8,11 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -27,6 +27,8 @@ use serde_json::{json, Value};
 /// Budget port that accepts every reservation. The standalone server carries
 /// no governor, so nothing is ever refused; a deployment that needs budget
 /// enforcement supplies its own [`BudgetPort`] to [`ChatPool::new`] instead.
+/// The accept-all port is only safe behind bearer auth on loopback (see
+/// [`router_with_token`]); without it any local process could exhaust the pool.
 pub struct AcceptAllBudget;
 
 impl BudgetPort for AcceptAllBudget {
@@ -37,6 +39,20 @@ impl BudgetPort for AcceptAllBudget {
     fn release(&self, _reservation: &BudgetReservation) -> Result<(), BudgetRefusal> {
         Ok(())
     }
+}
+
+/// Maximum live tickets retained in server state. Completed entries are
+/// evicted on every submit; the cap bounds memory when callers never poll.
+const MAX_TICKETS: usize = 1024;
+
+/// How long an unpolled ticket is retained before it is evicted on the next
+/// submit. Balances leak-bounding against long-running messages.
+const TICKET_TTL: Duration = Duration::from_secs(300);
+
+/// One stored ticket plus when it was accepted, for TTL eviction.
+struct TicketEntry {
+    ticket: Ticket,
+    created_at: Instant,
 }
 
 /// Request body for `POST /threads`.
@@ -107,14 +123,32 @@ pub struct CancelResp {
 #[derive(Clone)]
 struct AppState {
     pool: Arc<ChatPool>,
-    tickets: Arc<Mutex<HashMap<(String, String), Ticket>>>,
+    tickets: Arc<Mutex<HashMap<(String, String), TicketEntry>>>,
+    /// Bearer token required on every route except `GET /health`.
+    /// `None` disables auth (localhost dev only); production sets it.
+    token: Option<Arc<String>>,
 }
 
-/// Builds the HTTP router around `pool`.
+/// Builds the HTTP router around `pool`, reading the bearer token from
+/// `GSD_SERVER_TOKEN` when set. Production should use [`router_with_token`]
+/// with an explicit token so a missing credential fails fast.
 pub fn router(pool: Arc<ChatPool>) -> Router {
+    let token = std::env::var("GSD_SERVER_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(Arc::new);
+    router_with_token(pool, token)
+}
+
+/// Builds the HTTP router around `pool`, requiring `Authorization: Bearer
+/// <token>` on every route except `GET /health` when `token` is `Some`.
+/// Pass `None` only for in-process tests; the standalone binary always
+/// requires a token so no local process can spoof or read other threads.
+pub fn router_with_token(pool: Arc<ChatPool>, token: Option<Arc<String>>) -> Router {
     let state = AppState {
         pool,
         tickets: Arc::new(Mutex::new(HashMap::new())),
+        token,
     };
     Router::new()
         .route("/health", get(health))
@@ -123,6 +157,62 @@ pub fn router(pool: Arc<ChatPool>) -> Router {
         .route("/threads/:id/messages/:msg_id/result", get(get_result))
         .route("/threads/:id", delete(delete_thread))
         .with_state(state)
+}
+
+/// Returns `true` when `s` is a safe id: non-empty, at most 128 bytes, and
+/// only `[A-Za-z0-9_-]`. Rejects `..`, `/`, whitespace and control chars that
+/// could traverse paths or spoof other threads.
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Checks `Authorization: Bearer <token>` when the server requires a token.
+/// Returns `Some(response)` when the check fails, else `None` to proceed.
+fn check_auth(state: &AppState, headers: &HeaderMap) -> Option<(StatusCode, Json<Value>)> {
+    let Some(expected) = &state.token else {
+        return None;
+    };
+    let provided = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let ok = provided
+        .strip_prefix("Bearer ")
+        .is_some_and(|t| constant_time_eq(t, expected));
+    if ok {
+        None
+    } else {
+        Some((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        ))
+    }
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Evicts completed tickets and expired entries. A ticket counts as
+/// completed when `wait(ZERO)` returns `Some`; this also bounds the map
+/// when callers submit without ever polling the result.
+fn prune_tickets(map: &mut HashMap<(String, String), TicketEntry>) {
+    let now = Instant::now();
+    map.retain(|_, entry| {
+        let completed = entry.ticket.wait(Duration::ZERO).is_some();
+        !completed && now.duration_since(entry.created_at) < TICKET_TTL
+    });
 }
 
 /// Maps a pool error to its HTTP status and `{"error": ...}` body. The three
@@ -146,8 +236,18 @@ async fn health() -> Json<HealthResp> {
 
 async fn create_thread(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<OpenThreadReq>,
 ) -> Result<(StatusCode, Json<CreatedThreadResp>), (StatusCode, Json<Value>)> {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return Err(resp);
+    }
+    if !valid_id(&req.id) || !valid_id(&req.subagent_type) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid id" })),
+        ));
+    }
     state
         .pool
         .open_thread(
@@ -163,9 +263,19 @@ async fn create_thread(
 
 async fn submit_message(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(thread_id): Path<String>,
     Json(req): Json<SubmitReq>,
 ) -> Result<(StatusCode, Json<SubmitResp>), (StatusCode, Json<Value>)> {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return Err(resp);
+    }
+    if !valid_id(&thread_id) || !valid_id(&req.msg_id) || !valid_id(&req.session_id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid id" })),
+        ));
+    }
     let msg = ChatMessage::new(
         req.msg_id.clone(),
         thread_id.clone(),
@@ -179,11 +289,18 @@ async fn submit_message(
     }
     .to_string();
     if let Some(ticket) = submitted.ticket {
-        state
-            .tickets
-            .lock()
-            .unwrap()
-            .insert((thread_id.clone(), req.msg_id.clone()), ticket);
+        let mut tickets = state.tickets.lock().unwrap();
+        prune_tickets(&mut tickets);
+        if tickets.len() >= MAX_TICKETS {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "too many pending tickets" })),
+            ));
+        }
+        tickets.insert(
+            (thread_id.clone(), req.msg_id.clone()),
+            TicketEntry { ticket, created_at: Instant::now() },
+        );
     }
     Ok((
         StatusCode::ACCEPTED,
@@ -197,11 +314,18 @@ async fn submit_message(
 
 async fn get_result(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((thread_id, msg_id)): Path<(String, String)>,
 ) -> (StatusCode, Json<Value>) {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    if !valid_id(&thread_id) || !valid_id(&msg_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid id" })));
+    }
     let ticket = {
         let tickets = state.tickets.lock().unwrap();
-        tickets.get(&(thread_id.clone(), msg_id.clone())).cloned()
+        tickets.get(&(thread_id.clone(), msg_id.clone())).map(|e| e.ticket.clone())
     };
     let ticket = match ticket {
         Some(ticket) => ticket,
@@ -240,8 +364,15 @@ async fn get_result(
 
 async fn delete_thread(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(thread_id): Path<String>,
 ) -> Result<(StatusCode, Json<CancelResp>), (StatusCode, Json<Value>)> {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return Err(resp);
+    }
+    if !valid_id(&thread_id) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid id" }))));
+    }
     state
         .tickets
         .lock()
