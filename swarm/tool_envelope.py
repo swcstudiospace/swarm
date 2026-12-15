@@ -1,0 +1,214 @@
+"""Strict XML envelope for a single tool invocation result (spec n4)."""
+from __future__ import annotations
+
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape, quoteattr
+
+__all__ = [
+    "MAX_DEPTH",
+    "MAX_ENVELOPE_BYTES",
+    "EnvelopeError",
+    "EnvelopeMalformed",
+    "EnvelopeTooLarge",
+    "parse_envelope",
+    "render_envelope",
+]
+
+MAX_ENVELOPE_BYTES = 1_048_576
+MAX_DEPTH = 20
+
+_STATUSES: frozenset[str] = frozenset(
+    {"succeeded", "failed", "timed_out", "cancelled", "rejected"}
+)
+_CHILD_TAGS: frozenset[str] = frozenset(
+    {"STATUS", "TOOL", "CORRELATION", "RESULT", "ERROR", "EVIDENCE"}
+)
+_LEAF_TAGS: frozenset[str] = frozenset(
+    {"STATUS", "TOOL", "CORRELATION", "RESULT", "ERROR"}
+)
+_CORRELATION_ORDER: tuple[str, ...] = ("phase", "step", "worker", "attempt")
+_ERROR_ATTR_ORDER: tuple[str, ...] = ("code", "category", "retryable", "side_effects")
+_ERROR_CATEGORIES: frozenset[str] = frozenset({"retryable", "needs-fix", "hitl-blocker"})
+_ERROR_RETRYABLE: frozenset[str] = frozenset({"true", "false"})
+_ERROR_SIDE_EFFECTS: frozenset[str] = frozenset(
+    {"none", "applied", "not-applied", "unknown"}
+)
+_FORBIDDEN_MARKERS: tuple[str, ...] = tuple(
+    chr(60) + marker for marker in ("!doctype", "!entity", "![")
+)
+
+
+class EnvelopeError(ValueError):
+    """Base error for envelope rendering/parsing failures."""
+
+
+class EnvelopeTooLarge(EnvelopeError):
+    """Envelope exceeds MAX_ENVELOPE_BYTES."""
+
+
+class EnvelopeMalformed(EnvelopeError):
+    """Envelope is not well-formed or violates the strict shape."""
+
+
+def _attrs(pairs: list[tuple[str, str]]) -> str:
+    return "".join(" " + name + "=" + quoteattr(value) for name, value in pairs if value != "")
+
+
+def _ordered(values: dict[str, str], order: tuple[str, ...]) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = [(k, values[k]) for k in order if values.get(k)]
+    pairs.extend((k, values[k]) for k in sorted(values) if k not in order and values[k] != "")
+    return pairs
+
+
+def render_envelope(
+    *,
+    tool_name: str,
+    owner: str = "",
+    status: str,
+    result: str | None = None,
+    error: dict[str, str] | None = None,
+    correlation: dict[str, str] | None = None,
+    evidence: list[tuple[str, str]] | None = None,
+) -> str:
+    if status not in _STATUSES:
+        raise ValueError("invalid status: " + repr(status))
+    if status == "succeeded" and error is not None:
+        raise ValueError("error must not be supplied when status is succeeded")
+    if status != "succeeded" and not error:
+        raise ValueError("error is required when status is not succeeded")
+    if error:
+        category = error.get("category", "")
+        if category and category not in _ERROR_CATEGORIES:
+            raise ValueError("invalid error category: " + repr(category))
+        retryable = error.get("retryable", "")
+        if retryable and retryable not in _ERROR_RETRYABLE:
+            raise ValueError("invalid error retryable: " + repr(retryable))
+        side_effects = error.get("side_effects", "")
+        if side_effects and side_effects not in _ERROR_SIDE_EFFECTS:
+            raise ValueError("invalid error side_effects: " + repr(side_effects))
+    lines: list[str] = []
+    lines.append("<TOOL_ENVELOPE version=\"1\">")
+    lines.append("  <STATUS>" + escape(status) + "</STATUS>")
+    lines.append("  <TOOL" + _attrs([("name", tool_name), ("owner", owner)]) + "/>")
+    if correlation:
+        pairs = _ordered(correlation, _CORRELATION_ORDER)
+        if pairs:
+            lines.append("  <CORRELATION" + _attrs(pairs) + "/>")
+    if result is not None:
+        lines.append("  <RESULT>" + escape(result) + "</RESULT>")
+    if error:
+        error_attrs = {k: v for k, v in error.items() if k != "message"}
+        message = error.get("message", "")
+        lines.append(
+            "  <ERROR" + _attrs(_ordered(error_attrs, _ERROR_ATTR_ORDER)) + ">"
+            + escape(message) + "</ERROR>"
+        )
+    if evidence:
+        lines.append("  <EVIDENCE>")
+        for kind, ref in evidence:
+            lines.append("    <ITEM" + _attrs([("kind", kind), ("ref", ref)]) + "/>")
+        lines.append("  </EVIDENCE>")
+    lines.append("</TOOL_ENVELOPE>")
+    rendered = "\n".join(lines)
+    if len(rendered.encode("utf-8")) > MAX_ENVELOPE_BYTES:
+        raise EnvelopeTooLarge("envelope exceeds MAX_ENVELOPE_BYTES")
+    return rendered
+
+
+def _max_depth(elem: ET.Element, depth: int) -> int:
+    deepest = depth
+    for child in elem:
+        deepest = max(deepest, _max_depth(child, depth + 1))
+    return deepest
+
+
+def _require_leaf(elem: ET.Element) -> None:
+    if len(elem):
+        raise EnvelopeMalformed("unexpected child element in " + elem.tag)
+
+
+def _require_blank_container_text(elem: ET.Element) -> None:
+    if elem.text and elem.text.strip():
+        raise EnvelopeMalformed("unexpected text in " + elem.tag)
+    if elem.tail and elem.tail.strip():
+        raise EnvelopeMalformed("unexpected text after " + elem.tag)
+
+
+def parse_envelope(xml_text: str) -> dict[str, object]:
+    if not isinstance(xml_text, str) or not xml_text.strip():
+        raise EnvelopeMalformed("envelope must be a non-empty string")
+    try:
+        raw = xml_text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise EnvelopeMalformed("envelope is not encodable as UTF-8") from exc
+    if len(raw) > MAX_ENVELOPE_BYTES:
+        raise EnvelopeTooLarge("envelope exceeds MAX_ENVELOPE_BYTES")
+    lowered = xml_text.lower()
+    for marker in _FORBIDDEN_MARKERS:
+        if marker in lowered:
+            raise EnvelopeMalformed("forbidden markup in envelope")
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as exc:
+        raise EnvelopeMalformed("envelope is not well-formed XML") from exc
+    if root.tag != "TOOL_ENVELOPE":
+        raise EnvelopeMalformed("root element must be TOOL_ENVELOPE")
+    if root.get("version") != "1":
+        raise EnvelopeMalformed("unsupported envelope version")
+    if _max_depth(root, 1) > MAX_DEPTH:
+        raise EnvelopeMalformed("envelope exceeds MAX_DEPTH")
+    if root.text and root.text.strip():
+        raise EnvelopeMalformed("unexpected text in TOOL_ENVELOPE")
+    seen: dict[str, ET.Element] = {}
+    for child in root:
+        if child.tag not in _CHILD_TAGS:
+            raise EnvelopeMalformed("unknown child element: " + child.tag)
+        if child.tag in seen:
+            raise EnvelopeMalformed("duplicate child element: " + child.tag)
+        if child.tail and child.tail.strip():
+            raise EnvelopeMalformed("unexpected text after " + child.tag)
+        seen[child.tag] = child
+    if "STATUS" not in seen or "TOOL" not in seen:
+        raise EnvelopeMalformed("envelope requires STATUS and TOOL")
+    for tag in _LEAF_TAGS:
+        leaf = seen.get(tag)
+        if leaf is not None:
+            _require_leaf(leaf)
+    for tag in ("TOOL", "CORRELATION"):
+        container = seen.get(tag)
+        if container is not None:
+            _require_blank_container_text(container)
+    status = (seen["STATUS"].text or "").strip()
+    if status not in _STATUSES:
+        raise EnvelopeMalformed("invalid status: " + repr(status))
+    error_elem = seen.get("ERROR")
+    if status == "succeeded" and error_elem is not None:
+        raise EnvelopeMalformed("ERROR is forbidden when status is succeeded")
+    if status != "succeeded" and error_elem is None:
+        raise EnvelopeMalformed("ERROR is required when status is not succeeded")
+    evidence_elem = seen.get("EVIDENCE")
+    evidence: list[dict[str, str]] = []
+    if evidence_elem is not None:
+        _require_blank_container_text(evidence_elem)
+        for item in evidence_elem:
+            if item.tag != "ITEM":
+                raise EnvelopeMalformed("unknown EVIDENCE child: " + item.tag)
+            _require_leaf(item)
+            _require_blank_container_text(item)
+            evidence.append({"kind": item.get("kind", ""), "ref": item.get("ref", "")})
+    result_elem = seen.get("RESULT")
+    result_text: str | None = (result_elem.text or "") if result_elem is not None else None
+    error_dict: dict[str, str] | None = None
+    if error_elem is not None:
+        error_dict = dict(error_elem.attrib)
+        error_dict["message"] = error_elem.text or ""
+    correlation_elem = seen.get("CORRELATION")
+    tool_elem = seen["TOOL"]
+    return {
+        "status": status,
+        "tool": {"name": tool_elem.get("name", ""), "owner": tool_elem.get("owner", "")},
+        "correlation": dict(correlation_elem.attrib) if correlation_elem is not None else {},
+        "result": result_text,
+        "error": error_dict,
+        "evidence": evidence,
+    }
