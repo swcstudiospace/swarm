@@ -561,7 +561,7 @@ Scripts for this agent (Python and TypeScript twins, identical flags):
 5. Ingest each child's JSON via `orch_status.py --repo <app> --ingest`. Gate agents' scripts record the signed verdicts on their gate_for targets; never record or hand-write verdicts yourself. Apply fail-closed gates and the max-2 rework loop.
 6. On the 3rd gate failure, escalate (ESCALATED + escalation.request). Do not retry.
 7. Unattended mode: `python3 scripts/swarm_run.py --repo <app> --runtime auto --json` (or bun twin); the plan must have been written with the same `--repo <app>`.
-8. Finish with the swarm.status markdown table and one fenced json block from <output_format>.
+8. Finish with the swarm.status markdown table and one fenced json block from &lt;output_format&gt;.
 ]]>
 </workflow>
 
