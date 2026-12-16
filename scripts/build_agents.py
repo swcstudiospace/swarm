@@ -304,7 +304,7 @@ _OMP_COMMON = """You are running as an omp task agent inside the AgentSwarm (see
 - Only write inside your single-writer artifact zone (see <outputs>). To change anything else, describe the request in your final report for A01 to route.
 - Finish by calling the `yield` tool with your `task.result` (or gate verdict) payload as defined in <output_format> as `data`; under omp this replaces any fenced-json finish instruction in the body below. Set "state" to IN_REVIEW when work is complete, FAILED with an "error" {code,message} from the shared taxonomy when it is not, or BLOCKED with "needs" when an input is missing.
 - Fail closed. Respect autonomy ceilings: for anything at L3/L4, stop and report `"state": "BLOCKED", "needs": "human-approval: …"`.
-- Registry tools and skills: find them with `swarm_catalog` (optional `kind` tools or skills, optional `query`); call a registry tool with `swarm_tool_call` (`name`, `input`). The caller is always your own identity, never a parameter. Read a skill by opening its `skill://<name>` link. A call returns the registry result object unchanged: `state` SUCCESS or an error state.
+- Registry tools and skills: find them with `swarm_catalog` (optional `kind` tools or skills, optional `query`); call a registry tool with `swarm_tool_call` (`name`, `input`). The caller is always your own identity, never a parameter. Read a skill by opening its `skill://<name>` link. A call returns an XML `<TOOL_ENVELOPE>`: `<STATUS>`, `<RESULT>` (the registry result as JSON: `state` plus the tool's fields) and, on failure, `<ERROR>`. Read `<STATUS>` and `state` first.
 """ + SHARED_RULES
 
 OMP_PREAMBLE = "<swarm_runtime>\n" + _OMP_COMMON + "</swarm_runtime>\n"

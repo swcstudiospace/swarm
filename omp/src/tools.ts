@@ -548,9 +548,11 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
     name: "swarm_tool_call",
     label: "Swarm tool call",
     description:
-      "Call one registry tool you are permitted to use (see swarm_catalog) with a JSON input object. Returns the " +
-      "registry result object unchanged: state SUCCESS, INVALID_INPUT, UNAUTHORIZED, DEPENDENCY_UNAVAILABLE, TIMEOUT " +
-      "or PARTIAL_SUCCESS plus the tool's fields; read `state` before using any field. READ tools work in plan " +
+      "Call one registry tool you are permitted to use (see swarm_catalog) with a JSON input object. Returns a strict " +
+      "XML <TOOL_ENVELOPE>: <STATUS> (succeeded, or rejected/failed/timed_out), <RESULT> holding the registry result " +
+      "object unchanged as JSON (state SUCCESS, INVALID_INPUT, UNAUTHORIZED, DEPENDENCY_UNAVAILABLE, TIMEOUT or " +
+      "PARTIAL_SUCCESS plus the tool's fields) and, on any failure, <ERROR code=...>; read <STATUS> and `state` before " +
+      "using any field. READ tools work in plan " +
       "mode; a WRITE tool is refused there. The caller is your own agent identity and cannot be changed.",
     parameters: {
       type: "object",
@@ -577,7 +579,10 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
       if (inPlanMode(ctx)) args.push("--plan-mode");
       const res = await bridge({ script: "swarm_tool", args, cwd: ctx.cwd, signal });
       const result = isObject(res.json.result) ? res.json.result : res.json;
-      return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+      // python's default output format adds an XML TOOL_ENVELOPE that carries the whole result: it is what the model
+      // reads. `details` keeps the plain result object for hosts and tests; with no envelope the JSON is the content.
+      const envelope = typeof res.json.envelope === "string" && res.json.envelope !== "" ? res.json.envelope : undefined;
+      return { content: [{ type: "text", text: envelope ?? JSON.stringify(result) }], details: result };
     },
   });
 

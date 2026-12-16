@@ -507,6 +507,10 @@ Only a run with hundreds of ready tasks that all declare `notes.claims` gains fr
 | `SWARM_HANDOVER_MAX_BYTES` | 16384 | `swarm/handover.py` | Size cap of one handover |
 | `SWARM_HANDOVER_STALE_S` | 21600 | `swarm/handover.py` | Age after which a handover is `stale` |
 | `SWARM_TOOL_OUTPUT_MAX_BYTES` | 262144 | `swarm/tool_registry.py` | Largest registry result in bytes (strict JSON, compact UTF-8); an oversized result is withheld as `PARTIAL_SUCCESS`; clamped to 4096..16777216, a malformed value means the default |
+| `SWARM_TOOL_OUTPUT_FORMAT` | `xml` for `scripts/swarm_tool.py call` (the agent path), `json` for `python3 -m swarm.tool_registry call` | `swarm/tool_envelope.py` | `xml` adds a strict `TOOL_ENVELOPE` (the whole result in `RESULT`, `ERROR` on any failure) that the omp `swarm_tool_call` shows the model; `json` omits it. `SWARM_TOOL_OUTPUT_FORMAT=json` is the rollback; an unknown value is an input error ([tool-envelope.md](tool-envelope.md)) |
+| `SWARM_TOOL_USAGE_GATE` | off | `swarm/tool_usage.py`, `swarm/loop_guard.py` | `off`, `warn` or `on`. `warn` reports a session that made fewer registry calls than its task owes; `on` also sends that session back into the same attempt with a correction (up to `SWARM_LOOP_MAX_REPROMPTS`) and, if it stays short, rejects the result as `tool-not-used` |
+| `SWARM_LOOP_MAX_REPROMPTS` | 2 | `scripts/swarm_run.py` | Corrections allowed after the first session when the gate is `on`; `0` reports the shortfall without re-prompting; a malformed value is an input error |
+| `SWARM_LOOP_DEADLINE_S` | 2 x task timeout | `scripts/swarm_run.py` | Wall-clock budget of the whole re-prompt loop, checked before each correction |
 | `SWARM_BAR` | on | `omp/src/swarm_bar.ts` | `off` disables the bar and its token chips |
 | `SWARM_BAR_LINGER_S` / `SWARM_BAR_FAIL_LINGER_S` | 20 / 600 | bar | How long a finished / failed row stays |
 | `SWARM_BAR_REDUCED_MOTION` | unset | bar | `1` freezes the spinner |

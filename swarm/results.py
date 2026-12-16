@@ -322,6 +322,30 @@ def _record_key(store: TaskStore, tid: str, *, attempt: int, digest: str, reply:
     store.set_notes(tid, ingest_keys=kept[-INGEST_KEYS_BOUND:])
 
 
+def _usage_since(store: TaskStore, tid: str) -> float:
+    """The task's latest claim: calls made before a rework loop do not satisfy the next one."""
+    row = store.conn.execute(
+        "SELECT MAX(ts) FROM transitions WHERE task_id=? AND to_state=?", (tid, S.IN_PROGRESS.value)
+    ).fetchone()
+    return float(row[0]) if row and row[0] is not None else 0.0
+
+
+def _usage_spent_elsewhere(store: TaskStore, task: dict[str, Any]) -> frozenset[str]:
+    """`msg_id`s of the calls the plan's other tasks already spent: a call counts for one task only."""
+    spent: set[str] = set()
+    for _other_id, raw in store.conn.execute(
+        "SELECT task_id, notes FROM tasks WHERE correlation_id=? AND task_id<>?",
+        (task["correlation_id"], task["task_id"]),
+    ):
+        try:
+            ids = (json.loads(raw) if raw else {}).get("tool_usage_spent")
+        except ValueError:
+            ids = None
+        if isinstance(ids, list):
+            spent.update(str(i) for i in ids)
+    return frozenset(spent)
+
+
 def _tool_usage_findings(store: TaskStore, task: dict[str, Any], agent_id: str, emit: Emit) -> list[dict[str, Any]]:
     """`tool-not-used` findings for an IN_REVIEW result (`swarm.tool_usage`). `off` costs nothing; `warn` reports the
     shortfall in the run log and returns no finding; `on` returns the finding so the intake gate rejects the result."""
@@ -332,29 +356,15 @@ def _tool_usage_findings(store: TaskStore, task: dict[str, Any], agent_id: str, 
     from .tool_registry import load_document
 
     tid = task["task_id"]
-    row = store.conn.execute(
-        "SELECT MAX(ts) FROM transitions WHERE task_id=? AND to_state=?", (tid, S.IN_PROGRESS.value)
-    ).fetchone()
-    since = float(row[0]) if row and row[0] is not None else 0.0
-    spent_elsewhere: set[str] = set()
-    for other_id, raw in store.conn.execute(
-        "SELECT task_id, notes FROM tasks WHERE correlation_id=? AND task_id<>?", (task["correlation_id"], tid)
-    ):
-        try:
-            ids = (json.loads(raw) if raw else {}).get("tool_usage_spent")
-        except ValueError:
-            ids = None
-        if isinstance(ids, list):
-            spent_elsewhere.update(str(i) for i in ids)
     spent: list[str] = []
     findings = tool_usage.evaluate(
-        exclude=frozenset(spent_elsewhere),
+        exclude=_usage_spent_elsewhere(store, task),
         spent=spent,
         agent_id=agent_id,
         capability=str(task["capability"]),
         task_id=tid,
         correlation_id=str(task["correlation_id"]),
-        since=since,
+        since=_usage_since(store, tid),
         events=runlog.read_events(correlation_id=task["correlation_id"], event_type="swarm.tool.call",
                                   state_dir=store.path.parent),
         permitted=tool_usage.permitted_tools(load_document(), agent_id),
@@ -366,6 +376,36 @@ def _tool_usage_findings(store: TaskStore, task: dict[str, Any], agent_id: str, 
         emit("tool.usage.warn", {"task_id": tid, "agent": agent_id, "finding": findings[0]["kind"]})
         return []
     return findings
+
+
+class UsageProbe:
+    """What one task owes the tool-use gate, and how much of it the run log already shows, for the in-loop
+    re-prompt (`swarm.loop_guard`). It counts with the same predicate as the intake gate and records nothing, so a
+    call it sees is still unspent when `_tool_usage_findings` runs at intake."""
+
+    def __init__(self, store: TaskStore, task: dict[str, Any], agent_id: str) -> None:
+        from .tool_registry import load_document
+
+        self._store, self._task, self._agent = store, task, agent_id
+        self.tools = tool_usage.permitted_tools(load_document(), agent_id)
+        owed = tool_usage.min_calls(tool_usage.load_policy(), agent_id, str(task["capability"]))
+        self.needed = owed if self.tools else 0  # no permitted tool: exempt, as `evaluate` has it (F-2)
+
+    def have(self) -> int:
+        from . import runlog
+
+        task = self._task
+        calls = tool_usage.qualifying_calls(
+            runlog.read_events(correlation_id=task["correlation_id"], event_type="swarm.tool.call",
+                               state_dir=self._store.path.parent),
+            agent_id=self._agent,
+            correlation_id=str(task["correlation_id"]),
+            task_id=task["task_id"],
+            permitted=self.tools,
+            since=_usage_since(self._store, task["task_id"]),
+            exclude=_usage_spent_elsewhere(self._store, task),
+        )
+        return len(calls)
 
 
 def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, result: dict[str, Any], meta: dict[str, Any],

@@ -57,6 +57,15 @@ it, a receiver parses it and branches on `status`/`error` without guessing.
 `parse_envelope` returns `status`, `tool`, `correlation`, `result`, `error`,
 and `evidence` as plain dicts/lists.
 
+## Default and rollback
+
+The agent call path (`scripts/swarm_tool.py call`, which the omp `swarm_tool_call` runs) returns the envelope under
+`envelope` by default, next to the plain `result`; omp shows the model the envelope and keeps `result` in `details`.
+`--output-format json` or `SWARM_TOOL_OUTPUT_FORMAT=json` turns it off. `python3 -m swarm.tool_registry call` stays JSON
+unless asked. A failure carries the whole result as canonical JSON in `RESULT` as well as the structured `ERROR`, because
+`ERROR` has no place for a failure's own fields (`field`, `reason`, `target`): without them an agent could not correct
+the call. `tests/test_loop_harness.py` pins that an agent learns the same from a result in either format.
+
 ## Relationship to the tool catalog
 
 `swarm/tool_xml.py` renders a `TOOL_CATALOG` describing every registered tool

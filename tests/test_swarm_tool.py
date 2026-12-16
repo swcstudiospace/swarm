@@ -100,6 +100,23 @@ def test_call_returns_the_registry_object_unchanged(capsys, monkeypatch):
     assert out["result"] == tool_registry.call_tool("be_route_norm", "A05", {"path": "/users/:id/"})
 
 
+def test_call_adds_an_xml_envelope_by_default_and_json_opts_out(capsys, monkeypatch):
+    from swarm.tool_envelope import parse_envelope
+
+    args = ("call", "--caller", "A05", "--name", "be_route_norm", "--input", '{"path": "/users/:id/"}')
+    monkeypatch.delenv("SWARM_TOOL_OUTPUT_FORMAT", raising=False)
+    code, out = _run(capsys, monkeypatch, *args)
+    assert code == 0
+    parsed = parse_envelope(out["envelope"])
+    assert parsed["status"] == "succeeded" and json.loads(parsed["result"]) == out["result"]  # the envelope loses nothing
+
+    code, out = _run(capsys, monkeypatch, *args, "--output-format", "json")
+    assert code == 0 and "envelope" not in out
+    monkeypatch.setenv("SWARM_TOOL_OUTPUT_FORMAT", "json")  # the documented rollback
+    code, out = _run(capsys, monkeypatch, *args)
+    assert code == 0 and "envelope" not in out
+
+
 def test_call_failures_are_data_with_exit_1(capsys, monkeypatch):
     code, out = _run(capsys, monkeypatch, "call", "--caller", "A05", "--name", "req_gwt_check", "--input", '{"text": "x"}')
     assert code == 1 and out["status"] == "fail"

@@ -316,6 +316,29 @@ test("swarm_catalog and swarm_tool_call: registered, one bridge call, caller fro
   expect(calls).toEqual([]);
 });
 
+test("swarm_tool_call shows the model the XML envelope python adds, keeps the result object in details, and falls back to JSON without one", async () => {
+  const { createSwarmExtension } = await loadEntry();
+  const repo = gitRepo();
+  const registryResult = { state: "INVALID_INPUT", field: "path", message: "missing required field path" };
+  const envelope = `<TOOL_ENVELOPE version="1">\n  <STATUS>rejected</STATUS>\n  <TOOL name="be_route_norm" owner="A05"/>\n` +
+    `  <RESULT>${JSON.stringify(registryResult)}</RESULT>\n  <ERROR code="INVALID_INPUT">missing required field path</ERROR>\n</TOOL_ENVELOPE>`;
+  let withEnvelope = true;
+  const pi = fakePi();
+  pi.load(createSwarmExtension({ bridge: async () => ({
+    exitCode: 1, json: { status: "fail", result: registryResult, ...(withEnvelope ? { envelope } : {}) }, swarmDir: "",
+  }) }));
+  const ctx = agentCtx(repo, "a05-backend");
+  const call = pi.tool("swarm_tool_call");
+
+  const xml = await callTool(call, { name: "be_route_norm", input: {} }, ctx);
+  expect(xml.content[0].text).toBe(envelope);
+  expect(xml.details).toEqual(registryResult);
+
+  withEnvelope = false;
+  const plain = await callTool(call, { name: "be_route_norm", input: {} }, ctx);
+  expect(JSON.parse(plain.content[0].text)).toEqual(registryResult);
+});
+
 test("swarm_tool_call passes --plan-mode only in plan mode; both tools stay usable there", async () => {
   const { createSwarmExtension } = await loadEntry();
   const repo = gitRepo();

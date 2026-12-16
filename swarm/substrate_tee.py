@@ -92,6 +92,8 @@ TYPE_KINDS: dict[str, str] = {
     "stage.drift": "note",  # FSM stage projection corrected to the FSM (stage_projection.emit_drift)
     "task.transition": "note",  # A01 moved a task between states (orch_status --transition)
     "tool.usage.warn": "note",  # tool-use gate in warn mode saw a shortfall (swarm.results, SWARM_TOOL_USAGE_GATE=warn)
+    "loop.reprompt": "note",  # the in-loop re-prompt sent a session back for missing tool calls (swarm.loop_guard)
+    "loop.terminal": "note",  # how a re-prompted or short session ended (swarm.loop_guard Terminal)
     "loop.transition": "note",  # F1 loop-contract transition record (swarm.loop_contract, SW-1)
     "gate.assessment": "note",  # SW-6 ledger-binding assessment of a recorded verdict (swarm.ledger_gates via taskstore.record_verdict)
     "graph.child_loopback": "note",  # SW-4 child-graph loop-back declared at the parent task (swarm.nested_graphs)
