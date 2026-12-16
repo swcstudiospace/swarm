@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "default_min_calls": 1,
+  "exempt_agents": ["A01"],
+  "per_capability_min_calls": {}
+}

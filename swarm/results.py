@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import intake_gate
+from . import tool_usage
 from . import workbook as _workbook
 from .errors import SwarmError, ErrorCode
 from .gates import BLOCKING_SEVERITY, SEVERITIES, derive_verdict
@@ -321,6 +322,37 @@ def _record_key(store: TaskStore, tid: str, *, attempt: int, digest: str, reply:
     store.set_notes(tid, ingest_keys=kept[-INGEST_KEYS_BOUND:])
 
 
+def _tool_usage_findings(store: TaskStore, task: dict[str, Any], agent_id: str, emit: Emit) -> list[dict[str, Any]]:
+    """`tool-not-used` findings for an IN_REVIEW result (`swarm.tool_usage`). `off` costs nothing; `warn` reports the
+    shortfall in the run log and returns no finding; `on` returns the finding so the intake gate rejects the result."""
+    mode = tool_usage.gate_mode()
+    if mode == "off":
+        return []
+    from . import runlog
+    from .tool_registry import load_document
+
+    tid = task["task_id"]
+    row = store.conn.execute(
+        "SELECT MAX(ts) FROM transitions WHERE task_id=? AND to_state=?", (tid, S.IN_PROGRESS.value)
+    ).fetchone()
+    since = float(row[0]) if row and row[0] is not None else 0.0
+    findings = tool_usage.evaluate(
+        agent_id=agent_id,
+        capability=str(task["capability"]),
+        task_id=tid,
+        correlation_id=str(task["correlation_id"]),
+        since=since,
+        events=runlog.read_events(correlation_id=task["correlation_id"], event_type="swarm.tool.call",
+                                  state_dir=store.path.parent),
+        permitted=tool_usage.permitted_tools(load_document(), agent_id),
+        policy=tool_usage.load_policy(),
+    )
+    if findings and mode == "warn":
+        emit("tool.usage.warn", {"task_id": tid, "agent": agent_id, "finding": findings[0]["kind"]})
+        return []
+    return findings
+
+
 def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, result: dict[str, Any], meta: dict[str, Any],
                  emit: Emit, mode: str) -> str:
     """Apply a validated result to the assigned task only; returns the task's new state."""
@@ -383,7 +415,7 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
     # it is moved on to CHANGES_REQUESTED with no outputs/artifacts and no replay key written, so the
     # identical result resubmitted after rework is evaluated (and counted) again.
     if target is S.IN_REVIEW and not task["notes_json"].get("gate"):
-        intake_findings = intake_gate.evaluate(result)
+        intake_findings = intake_gate.evaluate(result) + _tool_usage_findings(store, task, agent_id, emit)
         if derive_verdict(intake_findings) == "fail":
             kinds = [f["kind"] for f in intake_findings]
             sig = intake_gate.signature(intake_findings)
