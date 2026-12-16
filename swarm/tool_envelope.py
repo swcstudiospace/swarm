@@ -1,7 +1,9 @@
 """Strict XML envelope for a single tool invocation result (spec n4)."""
 from __future__ import annotations
 
+import json
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from xml.sax.saxutils import escape, quoteattr
 
 __all__ = [
@@ -10,7 +12,9 @@ __all__ = [
     "EnvelopeError",
     "EnvelopeMalformed",
     "EnvelopeTooLarge",
+    "output_format",
     "parse_envelope",
+    "render_call_result",
     "render_envelope",
 ]
 
@@ -225,3 +229,90 @@ def parse_envelope(xml_text: str) -> dict[str, object]:
         "error": error_dict,
         "evidence": evidence,
     }
+
+
+OUTPUT_FORMATS: frozenset[str] = frozenset({"json", "xml"})
+
+# Registry call state -> (envelope status, error category, retryable, side_effects).
+_STATE_MAP: dict[str, tuple[str, str, str, str]] = {
+    "TIMEOUT": ("timed_out", "retryable", "true", "unknown"),
+    "INVALID_INPUT": ("rejected", "needs-fix", "false", "none"),
+    "UNAUTHORIZED": ("rejected", "hitl-blocker", "false", "none"),
+    "DEPENDENCY_UNAVAILABLE": ("failed", "retryable", "true", "unknown"),
+}
+_OK_STATES: frozenset[str] = frozenset({"SUCCESS", "PARTIAL_SUCCESS"})
+
+
+def output_format(explicit: str | None = None, env: Mapping[str, str] | None = None) -> str:
+    """Resolve the tool output format: an explicit value wins over `SWARM_TOOL_OUTPUT_FORMAT`; default `json`.
+
+    An unknown value raises ValueError instead of silently falling back, so a typo cannot change the wire format.
+    """
+    import os
+
+    source = env if env is not None else os.environ
+    value = explicit if explicit else source.get("SWARM_TOOL_OUTPUT_FORMAT", "") or "json"
+    value = value.strip().lower()
+    if value not in OUTPUT_FORMATS:
+        raise ValueError("invalid output format: " + repr(value) + " (expected json or xml)")
+    return value
+
+
+def render_call_result(
+    name: str,
+    caller: str,
+    result: Mapping[str, object],
+    *,
+    correlation_id: str = "",
+) -> str:
+    """Render one registry call result (the dict `tool_registry.call_tool` returns) as a TOOL_ENVELOPE.
+
+    One adapter derives the envelope from the existing JSON result, so no tool body changes. SUCCESS and
+    PARTIAL_SUCCESS are `succeeded` with the canonical JSON in RESULT (an `output_withheld` PARTIAL_SUCCESS keeps its
+    routing fields); every other state maps to a failure status with the structured ERROR taxonomy. A result whose
+    envelope would exceed MAX_ENVELOPE_BYTES is withheld, never truncated.
+    """
+    state = result.get("state")
+    state_text = state if isinstance(state, str) and state else "DEPENDENCY_UNAVAILABLE"
+    evidence: list[tuple[str, str]] = [("caller", caller)]
+    if correlation_id:
+        evidence.append(("correlation", correlation_id))
+    if state_text in _OK_STATES:
+        body = json.dumps(dict(result), sort_keys=True, separators=(",", ":"), allow_nan=False)
+        try:
+            return render_envelope(
+                tool_name=name, owner=caller, status="succeeded", result=body, evidence=evidence
+            )
+        except EnvelopeTooLarge:
+            withheld = {
+                "state": "PARTIAL_SUCCESS",
+                "completed_fraction": 0.0,
+                "output_withheld": True,
+                "output_bytes": len(body.encode("utf-8")),
+                "limit_bytes": MAX_ENVELOPE_BYTES,
+                "message": "result exceeds the envelope limit; narrow the input",
+            }
+            return render_envelope(
+                tool_name=name,
+                owner=caller,
+                status="succeeded",
+                result=json.dumps(withheld, sort_keys=True, separators=(",", ":")),
+                evidence=evidence,
+            )
+    status, category, retryable, side_effects = _STATE_MAP.get(
+        state_text, ("failed", "needs-fix", "false", "unknown")
+    )
+    message = result.get("message")
+    return render_envelope(
+        tool_name=name,
+        owner=caller,
+        status=status,
+        error={
+            "code": state_text,
+            "category": category,
+            "retryable": retryable,
+            "side_effects": side_effects,
+            "message": message if isinstance(message, str) else "",
+        },
+        evidence=evidence,
+    )

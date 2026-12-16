@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm import tool_registry  # noqa: E402
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
+from swarm.tool_envelope import output_format, render_call_result  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 
 try:
@@ -39,6 +40,8 @@ def add_args(p) -> None:
     p.add_argument("--query", default=None, help="catalog: case-insensitive words matched against name and purpose")
     p.add_argument("--name", default=None, help="call: registered tool name")
     p.add_argument("--input", default="{}", help="call: JSON object payload")
+    p.add_argument("--output-format", choices=("json", "xml"), default=None,
+                   help="call: add an XML TOOL_ENVELOPE to the result (default: SWARM_TOOL_OUTPUT_FORMAT, else json)")
     p.add_argument("--plan-mode", action="store_true", help="call: the host is read-only; refuse any tool above tier READ")
 
 
@@ -142,8 +145,15 @@ def run(args, ctx) -> dict:
                              "so it was not called. Leave plan mode to run it; READ tools still work")
     result = tool_registry.call_tool(args.name, agent["id"], payload, data=data)
     status = "ok" if result.get("state") in OK_STATES else "fail"
-    return {"status": status, "caller": agent["id"], "name": args.name, "result": result,
-            "summary": f"{args.name}: {result.get('state')}"}
+    out = {"status": status, "caller": agent["id"], "name": args.name, "result": result,
+           "summary": f"{args.name}: {result.get('state')}"}
+    try:
+        fmt = output_format(args.output_format)
+    except ValueError as exc:
+        raise SwarmError(ErrorCode.E_INPUT, str(exc)) from exc
+    if fmt == "xml":
+        out["envelope"] = render_call_result(args.name, agent["id"], result)
+    return out
 
 
 if __name__ == "__main__":
