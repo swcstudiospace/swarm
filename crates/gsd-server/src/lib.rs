@@ -7,12 +7,15 @@
 //! it only ever talks to the pool.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::{
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Path, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -23,6 +26,7 @@ use gsd_pool::{
 use gsd_proto::gsd::v1::SubagentType;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 /// Budget port that accepts every reservation. The standalone server carries
 /// no governor, so nothing is ever refused; a deployment that needs budget
@@ -119,9 +123,67 @@ pub struct CancelResp {
     pub signalled: Vec<MessageRefResp>,
 }
 
+/// Hard upper bound on `ServerConfig::max_in_flight`; larger requests are
+/// rejected by [`ServerConfig::validate`] so a typo cannot disable admission.
+pub const MAX_IN_FLIGHT_CAP: usize = 65_536;
+
+/// Admission and timeout limits for the HTTP front end.
+///
+/// Concurrency model: handlers run on the tokio multi-thread runtime; blocking
+/// pool calls use `spawn_blocking`. `max_in_flight` bounds concurrently
+/// admitted requests (everything except `GET /health`); the next request is
+/// refused immediately with `503` + `Retry-After` instead of queueing without
+/// bound. Per-thread message ordering is owned by `gsd_pool` (a thread's queue
+/// is FIFO); the server adds no reordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerConfig {
+    /// Maximum concurrently admitted requests.
+    pub max_in_flight: usize,
+    /// Per-request deadline; exceeded requests answer `504`.
+    pub request_timeout: Duration,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            max_in_flight: 256,
+            request_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Rejects a config that would disable admission or time out instantly.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_in_flight == 0 || self.max_in_flight > MAX_IN_FLIGHT_CAP {
+            return Err(format!(
+                "max_in_flight must be in 1..={MAX_IN_FLIGHT_CAP}, got {}",
+                self.max_in_flight
+            ));
+        }
+        if self.request_timeout.is_zero() {
+            return Err("request_timeout must be non-zero".into());
+        }
+        Ok(())
+    }
+}
+
+/// Monotonic request counters exposed by `GET /v1/metrics`.
+#[derive(Default)]
+struct Metrics {
+    admitted: AtomicU64,
+    rejected: AtomicU64,
+    in_flight: AtomicU64,
+    completed: AtomicU64,
+    timed_out: AtomicU64,
+}
+
 /// Server state shared by every route.
 #[derive(Clone)]
 struct AppState {
+    metrics: Arc<Metrics>,
+    admission: Arc<Semaphore>,
+    config: ServerConfig,
     pool: Arc<ChatPool>,
     tickets: Arc<Mutex<HashMap<(String, String), TicketEntry>>>,
     /// Bearer token required on every route except `GET /health`.
@@ -148,7 +210,24 @@ pub fn router(pool: Arc<ChatPool>) -> Router {
 /// Pass `None` only for in-process tests; the standalone binary always
 /// requires a token so no local process can spoof or read other threads.
 pub fn router_with_token(pool: Arc<ChatPool>, token: Option<Arc<String>>) -> Router {
+    router_with_config(pool, token, ServerConfig::default())
+}
+
+/// Like [`router_with_token`] with explicit admission/timeout limits.
+///
+/// # Panics
+/// Panics when `config` fails [`ServerConfig::validate`]; the binary validates
+/// first so this only fires on programmer error.
+pub fn router_with_config(
+    pool: Arc<ChatPool>,
+    token: Option<Arc<String>>,
+    config: ServerConfig,
+) -> Router {
+    config.validate().expect("invalid ServerConfig");
     let state = AppState {
+        metrics: Arc::new(Metrics::default()),
+        admission: Arc::new(Semaphore::new(config.max_in_flight)),
+        config,
         pool,
         tickets: Arc::new(Mutex::new(HashMap::new())),
         token,
@@ -159,7 +238,66 @@ pub fn router_with_token(pool: Arc<ChatPool>, token: Option<Arc<String>>) -> Rou
         .route("/threads/:id/messages", post(submit_message))
         .route("/threads/:id/messages/:msg_id/result", get(get_result))
         .route("/threads/:id", delete(delete_thread))
+        .route("/v1/metrics", get(metrics))
+        .layer(middleware::from_fn_with_state(state.clone(), admit))
         .with_state(state)
+}
+
+/// Admission middleware: bounded concurrency plus a per-request deadline.
+/// `GET /health` bypasses it so liveness probes still answer under load.
+async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if req.uri().path() == "/health" {
+        return next.run(req).await;
+    }
+    let Ok(permit) = state.admission.clone().try_acquire_owned() else {
+        state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+        let mut resp = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "server at capacity" })),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return resp;
+    };
+    state.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+    state.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
+    let outcome = tokio::time::timeout(state.config.request_timeout, next.run(req)).await;
+    state.metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+    drop(permit);
+    match outcome {
+        Ok(resp) => {
+            state.metrics.completed.fetch_add(1, Ordering::Relaxed);
+            resp
+        }
+        Err(_) => {
+            state.metrics.timed_out.fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({ "error": "request timed out" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `GET /v1/metrics`: monotonic counters plus the current in-flight gauge.
+async fn metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return Err(resp);
+    }
+    let m = &state.metrics;
+    Ok(Json(json!({
+        "admitted": m.admitted.load(Ordering::Relaxed),
+        "rejected": m.rejected.load(Ordering::Relaxed),
+        "in_flight": m.in_flight.load(Ordering::Relaxed),
+        "completed": m.completed.load(Ordering::Relaxed),
+        "timed_out": m.timed_out.load(Ordering::Relaxed),
+        "max_in_flight": state.config.max_in_flight,
+    })))
 }
 
 /// Returns `true` when `s` is a safe id: non-empty, at most 128 bytes, and
@@ -207,15 +345,17 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-/// Evicts completed tickets and expired entries. A ticket counts as
-/// completed when `wait(ZERO)` returns `Some`; this also bounds the map
-/// when callers submit without ever polling the result.
+/// Evicts TTL-expired tickets. Completed-but-unpolled tickets are kept so a
+/// slow client's result is never dropped by another client's submit; they are
+/// reclaimed only under cap pressure (a completed ticket counts as completed
+/// when `wait(ZERO)` returns `Some`), which still bounds the map when callers
+/// submit without ever polling.
 fn prune_tickets(map: &mut HashMap<(String, String), TicketEntry>) {
     let now = Instant::now();
-    map.retain(|_, entry| {
-        let completed = entry.ticket.wait(Duration::ZERO).is_some();
-        !completed && now.duration_since(entry.created_at) < TICKET_TTL
-    });
+    map.retain(|_, entry| now.duration_since(entry.created_at) < TICKET_TTL);
+    if map.len() >= MAX_TICKETS {
+        map.retain(|_, entry| entry.ticket.wait(Duration::ZERO).is_none());
+    }
 }
 
 /// Maps a pool error to its HTTP status and `{"error": ...}` body. The three
@@ -420,4 +560,131 @@ async fn delete_thread(
             signalled: to_resp(report.signalled),
         }),
     ))
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use axum::body::Body;
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+
+    fn test_state(config: ServerConfig) -> AppState {
+        let pool_config = gsd_pool::ChatRuntimeConfig {
+            workers: 1,
+            per_thread_queue: 8,
+            dedupe_window: 16,
+            max_threads: 2,
+            warm_pool_size: 1,
+            drop_grace_ms: 100,
+        };
+        AppState {
+            metrics: Arc::new(Metrics::default()),
+            admission: Arc::new(Semaphore::new(config.max_in_flight)),
+            config,
+            pool: Arc::new(ChatPool::new(pool_config, Arc::new(AcceptAllBudget)).unwrap()),
+            tickets: Arc::new(Mutex::new(HashMap::new())),
+            token: None,
+        }
+    }
+
+    fn get_req(uri: &str) -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[test]
+    fn config_validation_rejects_zero_and_oversized() {
+        let ok = ServerConfig::default();
+        assert!(ok.validate().is_ok());
+        assert!(ServerConfig {
+            max_in_flight: 0,
+            ..ok
+        }
+        .validate()
+        .is_err());
+        assert!(ServerConfig {
+            max_in_flight: MAX_IN_FLIGHT_CAP + 1,
+            ..ok
+        }
+        .validate()
+        .is_err());
+        assert!(ServerConfig {
+            request_timeout: Duration::ZERO,
+            ..ok
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn full_admission_sheds_with_503_retry_after_and_health_bypasses() {
+        let state = test_state(ServerConfig {
+            max_in_flight: 1,
+            request_timeout: Duration::from_secs(30),
+        });
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (e, r) = (entered.clone(), release.clone());
+        let app = Router::new()
+            .route(
+                "/slow",
+                get(move || {
+                    let (e, r) = (e.clone(), r.clone());
+                    async move {
+                        e.notify_one();
+                        r.notified().await;
+                        "done"
+                    }
+                }),
+            )
+            .route("/health", get(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(state.clone(), admit));
+
+        let held = tokio::spawn(app.clone().oneshot(get_req("/slow")));
+        entered.notified().await;
+
+        let shed = app.clone().oneshot(get_req("/slow")).await.unwrap();
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(shed.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let health = app.clone().oneshot(get_req("/health")).await.unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(state.metrics.in_flight.load(Ordering::Relaxed), 1);
+
+        release.notify_one();
+        assert_eq!(held.await.unwrap().unwrap().status(), StatusCode::OK);
+        let m = &state.metrics;
+        assert_eq!(m.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(m.admitted.load(Ordering::Relaxed), 1);
+        assert_eq!(m.rejected.load(Ordering::Relaxed), 1);
+        assert_eq!(m.completed.load(Ordering::Relaxed), 1);
+        // Capacity is released: the next request is admitted again.
+        release.notify_one();
+        let again = app.oneshot(get_req("/slow")).await.unwrap();
+        assert_eq!(again.status(), StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_request_times_out_with_504_and_frees_its_permit() {
+        let state = test_state(ServerConfig {
+            max_in_flight: 1,
+            request_timeout: Duration::from_millis(50),
+        });
+        let app = Router::new()
+            .route(
+                "/hang",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    "never"
+                }),
+            )
+            .layer(middleware::from_fn_with_state(state.clone(), admit));
+        let resp = app.clone().oneshot(get_req("/hang")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(state.metrics.timed_out.load(Ordering::Relaxed), 1);
+        assert_eq!(state.metrics.in_flight.load(Ordering::Relaxed), 0);
+        assert_eq!(state.admission.available_permits(), 1);
+    }
 }
