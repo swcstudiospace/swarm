@@ -372,18 +372,21 @@ impl SwarmSurface {
             .ok_or("agents manifest has no `agents` array")?
         {
             let Some(id) = agent.get("id").and_then(Value::as_str) else {
-                continue;
+                return Err("agents manifest: agent entry missing string `id`".into());
             };
-            let capabilities = agent
-                .get("capabilities")
-                .and_then(Value::as_array)
-                .map(|caps| {
-                    caps.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+            if id.is_empty() {
+                return Err("agents manifest: agent entry has empty `id`".into());
+            }
+            let Some(caps) = agent.get("capabilities").and_then(Value::as_array) else {
+                return Err(format!("agents manifest: agent {id} missing `capabilities` array"));
+            };
+            let mut capabilities = Vec::with_capacity(caps.len());
+            for cap in caps {
+                let Some(cap) = cap.as_str() else {
+                    return Err(format!("agents manifest: agent {id} has non-string capability"));
+                };
+                capabilities.push(cap.to_string());
+            }
             agents.insert(id.to_string(), AgentBinding { capabilities });
         }
         if agents.is_empty() {
@@ -685,11 +688,22 @@ impl SwarmSurface {
                 format!("task store write failed: {e}"),
             ));
         }
+        // Creation audit row (from_state NULL, as TaskStore.create logs) first
+        // so AUTOINCREMENT order has CREATED before the walk.
+        sqlx::query(
+            "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) \
+             VALUES (?, NULL, 'CREATED', 'system', 'created', ?)",
+        )
+        .bind(&req.task_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SwarmError::new("E_UNAVAILABLE", format!("task store write failed: {e}")))?;
         // The orch_plan creation walk, each step audited in `transitions`.
         let mut state = "CREATED";
         for (to, reason) in [
-            ("VALIDATED", "brief validated by A01"),
-            ("PLANNED", "dispatched via gsd-server swarm surface"),
+            ("VALIDATED", format!("brief validated by {}", req.agent)),
+            ("PLANNED", "dispatched via gsd-server swarm surface".to_string()),
         ] {
             if !legal_transition(state, to) {
                 let _ = tx.rollback().await;
@@ -712,12 +726,13 @@ impl SwarmSurface {
             })?;
             sqlx::query(
                 "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) \
-                 VALUES (?, ?, ?, 'A01', ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?)",
             )
             .bind(&req.task_id)
             .bind(state)
             .bind(to)
-            .bind(reason)
+            .bind(&req.agent)
+            .bind(&reason)
             .bind(now_s())
             .execute(&mut *tx)
             .await
@@ -726,16 +741,6 @@ impl SwarmSurface {
             })?;
             state = to;
         }
-        // Creation audit row (from_state NULL, as TaskStore.create logs).
-        sqlx::query(
-            "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) \
-             VALUES (?, NULL, 'CREATED', 'system', 'created', ?)",
-        )
-        .bind(&req.task_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| SwarmError::new("E_UNAVAILABLE", format!("task store write failed: {e}")))?;
         if let Some(target) = &req.initial_transition {
             sqlx::query(
                 "UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?",
@@ -751,11 +756,12 @@ impl SwarmSurface {
             })?;
             sqlx::query(
                 "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) \
-                 VALUES (?, ?, ?, 'A01', 'initial transition requested at dispatch', ?)",
+                 VALUES (?, ?, ?, ?, 'initial transition requested at dispatch', ?)",
             )
             .bind(&req.task_id)
             .bind(state)
             .bind(target)
+            .bind(&req.agent)
             .bind(now_s())
             .execute(&mut *tx)
             .await
@@ -796,16 +802,24 @@ impl SwarmSurface {
             self.record_refusal(&err);
             return Err(err);
         }
+        let actor = task.agent_id.clone().unwrap_or_else(|| "system".to_string());
         let Some(pool) = &self.pool else {
-            return Err(SwarmError::new(
+            let err = SwarmError::new(
                 "E_UNAVAILABLE",
                 "transition failed closed: task store unavailable",
-            ));
+            );
+            self.record_refusal(&err);
+            return Err(err);
         };
-        let mut tx = pool.begin().await.map_err(|e| {
-            SwarmError::new("E_UNAVAILABLE", format!("task store unavailable: {e}"))
-        })?;
-        let cur = sqlx::query(
+        let mut tx = match pool.begin().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                let err = SwarmError::new("E_UNAVAILABLE", format!("task store unavailable: {e}"));
+                self.record_refusal(&err);
+                return Err(err);
+            }
+        };
+        let cur = match sqlx::query(
             "UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ? AND state = ?",
         )
         .bind(to_state)
@@ -814,54 +828,86 @@ impl SwarmSurface {
         .bind(&task.state)
         .execute(&mut *tx)
         .await
-        .map_err(|e| SwarmError::new("E_UNAVAILABLE", format!("task store write failed: {e}")))?;
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let err =
+                    SwarmError::new("E_UNAVAILABLE", format!("task store write failed: {e}"));
+                self.record_refusal(&err);
+                return Err(err);
+            }
+        };
         if cur.rows_affected() != 1 {
             let _ = tx.rollback().await;
-            return Err(SwarmError::new(
+            let err = SwarmError::new(
                 "E_CONFLICT",
                 format!("concurrent transition on {task_id}"),
-            ));
+            );
+            self.record_refusal(&err);
+            return Err(err);
         }
-        sqlx::query(
+        if let Err(e) = sqlx::query(
             "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) \
-             VALUES (?, ?, ?, 'A01', ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(task_id)
         .bind(&task.state)
         .bind(to_state)
+        .bind(&actor)
         .bind(reason)
         .bind(now_s())
         .execute(&mut *tx)
         .await
-        .map_err(|e| SwarmError::new("E_UNAVAILABLE", format!("task store write failed: {e}")))?;
-        tx.commit().await.map_err(|e| {
-            SwarmError::new("E_UNAVAILABLE", format!("task store commit failed: {e}"))
-        })?;
+        {
+            let err = SwarmError::new("E_UNAVAILABLE", format!("task store write failed: {e}"));
+            self.record_refusal(&err);
+            return Err(err);
+        }
+        if let Err(e) = tx.commit().await {
+            let err =
+                SwarmError::new("E_UNAVAILABLE", format!("task store commit failed: {e}"));
+            self.record_refusal(&err);
+            return Err(err);
+        }
         self.get_task(task_id).await
     }
 
     /// Reads one task's state from the Task Store.
     pub async fn get_task(&self, task_id: &str) -> Result<TaskResp, SwarmError> {
         if !valid_task_id(task_id) {
-            return Err(SwarmError::new(
+            let err = SwarmError::new(
                 "E_INPUT",
                 format!("invalid task_id {task_id:?}"),
-            ));
+            );
+            self.record_refusal(&err);
+            return Err(err);
         }
         let Some(pool) = &self.pool else {
-            return Err(SwarmError::new(
+            let err = SwarmError::new(
                 "E_UNAVAILABLE",
                 "task read failed closed: task store unavailable",
-            ));
+            );
+            self.record_refusal(&err);
+            return Err(err);
         };
-        let row: Option<TaskRowTuple> = sqlx::query_as(
+        let row: Option<TaskRowTuple> = match sqlx::query_as(
             "SELECT task_id, correlation_id, capability, agent_id, title, state, attempt, \
                  risk_class, priority, acceptance FROM tasks WHERE task_id = ?",
         )
         .bind(task_id)
         .fetch_optional(pool)
         .await
-        .map_err(|e| SwarmError::new("E_UNAVAILABLE", format!("task store read failed: {e}")))?;
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let err = SwarmError::new(
+                    "E_UNAVAILABLE",
+                    format!("task store read failed: {e}"),
+                );
+                self.record_refusal(&err);
+                return Err(err);
+            }
+        };
         let Some((
             task_id,
             correlation_id,
@@ -875,10 +921,12 @@ impl SwarmSurface {
             acceptance,
         )) = row
         else {
-            return Err(SwarmError::new(
+            let err = SwarmError::new(
                 "E_NOT_FOUND",
                 format!("unknown task {task_id}"),
-            ));
+            );
+            self.record_refusal(&err);
+            return Err(err);
         };
         Ok(TaskResp {
             task_id,
