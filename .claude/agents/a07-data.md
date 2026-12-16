@@ -613,3 +613,156 @@ Sequence 3 (failure recovery, reversibility marker unavailable):
 </EXAMPLES>
 
 </agent>
+
+<registry_tools agent="A07" count="33">
+  <tool name="data_contract_field_compat" tier="READ" timeout_s="5">
+    <purpose>Classify field-set changes between two data contract versions as breaking or additive for BACKWARD compatibility.</purpose>
+    <required_input>before:array</required_input>
+    <required_input>after:array</required_input>
+  </tool>
+  <tool name="data_destructive_ddl_scan" tier="READ" timeout_s="5">
+    <purpose>Classify destructive DDL statements (DROP TABLE, SCHEMA, DATABASE, TRUNCATE, DROP COLUMN, column TYPE change) in migration SQL so L4 approval can be routed.</purpose>
+    <required_input>sql:string</required_input>
+  </tool>
+  <tool name="data_down_present" tier="READ" timeout_s="5">
+    <purpose>Report whether migration text contains a down or reversible marker.</purpose>
+    <required_input>sql:string</required_input>
+  </tool>
+  <tool name="data_explain_regression_check" tier="READ" timeout_s="5">
+    <purpose>Compare baseline and shadow EXPLAIN cost or time per query against the percentage regression budget (default 20) before shadow_tested is set.</purpose>
+    <required_input>queries:array</required_input>
+  </tool>
+  <tool name="data_fk_cycle_check" tier="READ" timeout_s="5">
+    <purpose>Detect a cycle in supplied table-to-table foreign-key edges so migration ordering and cascade deletes can be reviewed.</purpose>
+    <required_input>edges:array</required_input>
+  </tool>
+  <tool name="data_index_name_check" tier="READ" timeout_s="5">
+    <purpose>Check CREATE INDEX names against the prefix_table_suffix convention, lowercase rule and 63-character identifier limit.</purpose>
+    <required_input>sql:string</required_input>
+    <required_input>prefix:string</required_input>
+  </tool>
+  <tool name="data_lock_risk_scan" tier="READ" timeout_s="5">
+    <purpose>Flag DDL that takes blocking locks on populated tables (index build without CONCURRENTLY, validating FOREIGN KEY or CHECK, SET NOT NULL, column-level UNIQUE, PRIMARY KEY or REFERENCES in ADD COLUMN, also inside DO blocks) and check that a lock_timeout is in effect at each of them so requires_lock_timeout_s can be confirmed.</purpose>
+    <required_input>sql:string</required_input>
+  </tool>
+  <tool name="data_migration_version_order" tier="READ" timeout_s="5">
+    <purpose>Check migration version ids are unique and strictly increasing in the supplied order, using natural numeric comparison.</purpose>
+    <required_input>versions:array</required_input>
+  </tool>
+  <tool name="data_not_null_default_check" tier="READ" timeout_s="5">
+    <purpose>Flag ALTER TABLE ADD COLUMN definitions that are NOT NULL or PRIMARY KEY without a DEFAULT, which fail or rewrite populated tables.</purpose>
+    <required_input>sql:string</required_input>
+  </tool>
+  <tool name="data_pii_tag_coverage" tier="READ" timeout_s="5">
+    <purpose>Compute the share of PII-flagged columns that carry an allowed classification tag and list the untagged PII columns.</purpose>
+    <required_input>columns:array</required_input>
+    <required_input>allowed_tags:array</required_input>
+  </tool>
+  <tool name="data_reversible_pair_check" tier="READ" timeout_s="5">
+    <purpose>Pair up/down and Flyway V/U migration files by name and report missing or orphan reverse scripts.</purpose>
+    <required_input>filenames:array</required_input>
+  </tool>
+  <tool name="data_row_count_reconcile" tier="READ" timeout_s="5">
+    <purpose>Reconcile a before row count and an after row count against a declared delta and report the drift.</purpose>
+    <required_input>before:integer</required_input>
+    <required_input>after:integer</required_input>
+    <required_input>delta:integer</required_input>
+  </tool>
+  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
+    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
+    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
+    <required_input>path:string</required_input>
+  </tool>
+  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
+    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
+    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_dod_check" tier="READ" timeout_s="10">
+    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
+    <required_input>result:object</required_input>
+  </tool>
+  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
+    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>reason_code:string</required_input>
+    <required_input>summary:string</required_input>
+  </tool>
+  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
+    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
+    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_read" tier="READ" timeout_s="15">
+    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
+    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>digest:string</required_input>
+  </tool>
+  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
+    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
+    <required_input>document:object</required_input>
+  </tool>
+  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
+    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
+    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>to_agent:string</required_input>
+    <required_input>goal:string</required_input>
+  </tool>
+  <tool name="shared_lease_state" tier="READ" timeout_s="15">
+    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
+    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
+    <required_input>level:string</required_input>
+    <required_input>message:string</required_input>
+  </tool>
+  <tool name="shared_open_findings" tier="READ" timeout_s="15">
+    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_open_questions" tier="READ" timeout_s="15">
+    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_route_check" tier="READ" timeout_s="30">
+    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
+    <required_input>sender:string</required_input>
+    <required_input>recipient:string</required_input>
+    <required_input>message_type:string</required_input>
+  </tool>
+  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
+    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
+    <required_input>correlation_id:string</required_input>
+  </tool>
+  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
+    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
+    <required_input>correlation_id:string</required_input>
+    <required_input>key:string</required_input>
+    <required_input>value:object</required_input>
+  </tool>
+  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
+    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>kind:string</required_input>
+    <required_input>step:string</required_input>
+  </tool>
+</registry_tools>
+<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>

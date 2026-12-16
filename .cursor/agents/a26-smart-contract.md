@@ -497,3 +497,200 @@ Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
 </agent>
+
+<registry_tools agent="A26" count="37">
+  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
+    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
+    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
+    <required_input>path:string</required_input>
+  </tool>
+  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
+    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
+    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_check_plan" tier="READ" timeout_s="30">
+    <purpose>Name the lint, typecheck, and test commands code_checks would run for this repo.</purpose>
+    <required_input>scan:boolean</required_input>
+  </tool>
+  <tool name="shared_dod_check" tier="READ" timeout_s="10">
+    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
+    <required_input>result:object</required_input>
+  </tool>
+  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
+    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>reason_code:string</required_input>
+    <required_input>summary:string</required_input>
+  </tool>
+  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
+    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_git_head" tier="READ" timeout_s="30">
+    <purpose>Return the git sha and branch that the build record hands to release.</purpose>
+    <required_input>scan:boolean</required_input>
+  </tool>
+  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
+    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_read" tier="READ" timeout_s="15">
+    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
+    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>digest:string</required_input>
+  </tool>
+  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
+    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
+    <required_input>document:object</required_input>
+  </tool>
+  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
+    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
+    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>to_agent:string</required_input>
+    <required_input>goal:string</required_input>
+  </tool>
+  <tool name="shared_lease_state" tier="READ" timeout_s="15">
+    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
+    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
+    <required_input>level:string</required_input>
+    <required_input>message:string</required_input>
+  </tool>
+  <tool name="shared_open_findings" tier="READ" timeout_s="15">
+    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_open_questions" tier="READ" timeout_s="15">
+    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_route_check" tier="READ" timeout_s="30">
+    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
+    <required_input>sender:string</required_input>
+    <required_input>recipient:string</required_input>
+    <required_input>message_type:string</required_input>
+  </tool>
+  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
+    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
+    <required_input>correlation_id:string</required_input>
+  </tool>
+  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
+    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
+    <required_input>correlation_id:string</required_input>
+    <required_input>key:string</required_input>
+    <required_input>value:object</required_input>
+  </tool>
+  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
+    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>kind:string</required_input>
+    <required_input>step:string</required_input>
+  </tool>
+  <tool name="shared_toolchain" tier="READ" timeout_s="30">
+    <purpose>Detect which language toolchains are present, as code_checks does for backend and frontend.</purpose>
+    <required_input>scan:boolean</required_input>
+  </tool>
+  <tool name="sol_abi_diff" tier="READ" timeout_s="5">
+    <purpose>Diff two ABIs for breaking changes: removed or re-typed functions and events, mutability and return-type changes, flipped indexed flags.</purpose>
+    <required_input>old_abi:array</required_input>
+    <required_input>new_abi:array</required_input>
+  </tool>
+  <tool name="sol_access_matrix" tier="READ" timeout_s="30">
+    <purpose>Build the guard matrix of state-changing functions in Solidity source and flag unprotected writers by name risk.</purpose>
+    <required_input>source:string</required_input>
+  </tool>
+  <tool name="sol_deploy_plan_check" tier="READ" timeout_s="5">
+    <purpose>Pre-flight a deployment plan without executing it: chain-id guard, network class, simulation, constructor args, verification, owner, signer, RPC URL and human approval.</purpose>
+    <required_input>chain_id:integer</required_input>
+    <required_input>expected_chain_id:integer</required_input>
+    <required_input>network_kind:string</required_input>
+    <required_input>script_asserts_chain_id:boolean</required_input>
+    <required_input>simulated:boolean</required_input>
+    <required_input>broadcast:boolean</required_input>
+    <required_input>verify_source:boolean</required_input>
+    <required_input>constructor_types:array</required_input>
+    <required_input>constructor_args:array</required_input>
+    <required_input>owner_kind:string</required_input>
+    <required_input>signer_kind:string</required_input>
+    <required_input>is_proxy_upgrade:boolean</required_input>
+    <required_input>human_approval:boolean</required_input>
+  </tool>
+  <tool name="sol_eip712_typehash" tier="READ" timeout_s="5">
+    <purpose>Compute an EIP-712 type hash and domain separator for contract constants and check encodeType order, closure and domain replay fields.</purpose>
+    <required_input>encode_type:string</required_input>
+  </tool>
+  <tool name="sol_erc_conformance" tier="READ" timeout_s="5">
+    <purpose>Check an ABI against ERC-20, 721, 1155, 4626 or 2612: required functions, mutability, returns, event indexing and ERC-165 ids.</purpose>
+    <required_input>standard:string</required_input>
+    <required_input>abi:array</required_input>
+  </tool>
+  <tool name="sol_event_coverage" tier="READ" timeout_s="30">
+    <purpose>Find state-changing public functions that emit no event (directly or through same-source callees) and gate on a coverage minimum.</purpose>
+    <required_input>source:string</required_input>
+    <required_input>min_coverage_pct:number</required_input>
+  </tool>
+  <tool name="sol_gas_regression" tier="READ" timeout_s="5">
+    <purpose>Compare per-function gas with a baseline against a percentage budget, a minimum delta and an absolute ceiling.</purpose>
+    <required_input>baseline:array</required_input>
+    <required_input>current:array</required_input>
+    <required_input>max_regression_pct:number</required_input>
+  </tool>
+  <tool name="sol_natspec_coverage" tier="READ" timeout_s="30">
+    <purpose>Measure NatSpec completeness of public functions, events and errors: notice, one param per argument, one return per value.</purpose>
+    <required_input>source:string</required_input>
+    <required_input>min_coverage_pct:number</required_input>
+  </tool>
+  <tool name="sol_pragma_policy" tier="READ" timeout_s="5">
+    <purpose>Review solidity pragmas for pinning, a minimum compiler version and known medium-or-worse compiler bugs for the declared build.</purpose>
+    <required_input>pragmas:array</required_input>
+    <required_input>min_version:string</required_input>
+    <required_input>require_pinned:boolean</required_input>
+    <required_input>via_ir:boolean</required_input>
+    <required_input>optimizer_enabled:boolean</required_input>
+  </tool>
+  <tool name="sol_selector_check" tier="READ" timeout_s="5">
+    <purpose>Compute 4-byte selectors, event topics and the ERC-165 id from canonical signatures and flag selector collisions, proxy clashes and wrong selector constants.</purpose>
+    <required_input>functions:array</required_input>
+  </tool>
+  <tool name="sol_storage_layout" tier="READ" timeout_s="5">
+    <purpose>Check an upgrade's solc storage layouts for moved, retyped, removed or colliding variables and safe appends or gap use.</purpose>
+    <required_input>old_layout:array</required_input>
+    <required_input>new_layout:array</required_input>
+  </tool>
+  <tool name="sol_test_gate" tier="READ" timeout_s="5">
+    <purpose>Gate contract tests on lcov-style coverage, failing and skipped tests, fuzz runs and invariant tests.</purpose>
+    <required_input>files:array</required_input>
+    <required_input>min_line_pct:number</required_input>
+    <required_input>min_branch_pct:number</required_input>
+    <required_input>tests_total:integer</required_input>
+    <required_input>tests_failed:integer</required_input>
+    <required_input>tests_skipped:integer</required_input>
+    <required_input>fuzz_tests:integer</required_input>
+    <required_input>fuzz_runs:integer</required_input>
+    <required_input>invariant_tests:integer</required_input>
+    <required_input>require_invariants:boolean</required_input>
+  </tool>
+  <tool name="sol_upgrade_safety" tier="READ" timeout_s="30">
+    <purpose>Scan Solidity source for proxy-implementation hazards: constructor state, initializer guards, selfdestruct, delegatecall, immutables, storage gap, UUPS authorization.</purpose>
+    <required_input>source:string</required_input>
+    <required_input>pattern:string</required_input>
+  </tool>
+</registry_tools>
+<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>

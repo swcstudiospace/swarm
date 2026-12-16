@@ -634,3 +634,168 @@ Sequence 3, failure recovery (git head unavailable):
 </EXAMPLES>
 
 </agent>
+
+<registry_tools agent="A11" count="35">
+  <tool name="devops_build_systems" tier="READ" timeout_s="5">
+    <purpose>List build-system markers devops_build_record finds at the repo root.</purpose>
+    <required_input>scan:boolean</required_input>
+  </tool>
+  <tool name="devops_change_gate" tier="READ" timeout_s="5">
+    <purpose>Decide whether an environment change may proceed, requiring a change ticket, blast-radius note, and rollback plan for production.</purpose>
+    <required_input>env_tier:string</required_input>
+  </tool>
+  <tool name="devops_ci_kind" tier="READ" timeout_s="5">
+    <purpose>Classify a path as a CI or IaC manifest the way devops_ci_check.py does.</purpose>
+    <required_input>rel:string</required_input>
+  </tool>
+  <tool name="devops_cost_overrun" tier="READ" timeout_s="5">
+    <purpose>Compare an environment's actual cost with its modeled budget and flag overruns above 120 percent for auto-downscale.</purpose>
+    <required_input>modeled_cost:number</required_input>
+    <required_input>actual_cost:number</required_input>
+  </tool>
+  <tool name="devops_deploy_gate" tier="READ" timeout_s="5">
+    <purpose>Combine the A10 verdict, freeze window, drift freeze, provenance check and environment tier into allow, block or needs-human-approval, failing closed.</purpose>
+    <required_input>security_verdict:string</required_input>
+    <required_input>frozen:boolean</required_input>
+    <required_input>drift_frozen:boolean</required_input>
+    <required_input>provenance_ok:boolean</required_input>
+    <required_input>env_tier:string</required_input>
+  </tool>
+  <tool name="devops_drift_count" tier="READ" timeout_s="5">
+    <purpose>Count GitOps drift between desired and actual state keys and choose the reconcile action under the three-reconcile freeze rule.</purpose>
+    <required_input>desired:array</required_input>
+    <required_input>actual:array</required_input>
+    <required_input>drift_streak:integer</required_input>
+  </tool>
+  <tool name="devops_env_tier" tier="READ" timeout_s="5">
+    <purpose>Classify an environment name as ephemeral, staging, or production and derive its autonomy level, as the A11 tier rules do.</purpose>
+    <required_input>env_name:string</required_input>
+  </tool>
+  <tool name="devops_freeze_window" tier="READ" timeout_s="5">
+    <purpose>Test whether a deploy timestamp falls inside any supplied freeze window, using UTC instants with start inclusive and end exclusive.</purpose>
+    <required_input>now:string</required_input>
+    <required_input>windows:array</required_input>
+  </tool>
+  <tool name="devops_image_tag_check" tier="READ" timeout_s="5">
+    <purpose>Flag container image references that are not pinned by digest or an immutable version tag, rejecting latest and other mutable tags.</purpose>
+    <required_input>image_ref:string</required_input>
+  </tool>
+  <tool name="devops_provenance_gate" tier="READ" timeout_s="5">
+    <purpose>Self-gate a build.artifact record: reject without a provenance attestation, a sha256 tree digest or a digest-pinned image, and warn on a dirty tree.</purpose>
+    <required_input>record:object</required_input>
+  </tool>
+  <tool name="devops_rollback_target" tier="READ" timeout_s="5">
+    <purpose>After an IaC apply failure choose retry, rollback or escalate and name the newest last-good state snapshot, under the retry-once rule.</purpose>
+    <required_input>snapshots:array</required_input>
+    <required_input>attempts:integer</required_input>
+  </tool>
+  <tool name="devops_tf_blast_radius" tier="READ" timeout_s="5">
+    <purpose>Summarise terraform show -json resource_changes into create, update, delete and replace counts and a note for devops_change_gate blast_radius.</purpose>
+    <required_input>resource_changes:array</required_input>
+  </tool>
+  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
+    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
+    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
+    <required_input>path:string</required_input>
+  </tool>
+  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
+    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
+    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_dod_check" tier="READ" timeout_s="10">
+    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
+    <required_input>result:object</required_input>
+  </tool>
+  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
+    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>reason_code:string</required_input>
+    <required_input>summary:string</required_input>
+  </tool>
+  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
+    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_git_head" tier="READ" timeout_s="30">
+    <purpose>Return the git sha and branch that the build record hands to release.</purpose>
+    <required_input>scan:boolean</required_input>
+  </tool>
+  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
+    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_read" tier="READ" timeout_s="15">
+    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
+    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>digest:string</required_input>
+  </tool>
+  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
+    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
+    <required_input>document:object</required_input>
+  </tool>
+  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
+    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
+    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>to_agent:string</required_input>
+    <required_input>goal:string</required_input>
+  </tool>
+  <tool name="shared_lease_state" tier="READ" timeout_s="15">
+    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
+    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
+    <required_input>level:string</required_input>
+    <required_input>message:string</required_input>
+  </tool>
+  <tool name="shared_open_findings" tier="READ" timeout_s="15">
+    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_open_questions" tier="READ" timeout_s="15">
+    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_route_check" tier="READ" timeout_s="30">
+    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
+    <required_input>sender:string</required_input>
+    <required_input>recipient:string</required_input>
+    <required_input>message_type:string</required_input>
+  </tool>
+  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
+    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
+    <required_input>correlation_id:string</required_input>
+  </tool>
+  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
+    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
+    <required_input>correlation_id:string</required_input>
+    <required_input>key:string</required_input>
+    <required_input>value:object</required_input>
+  </tool>
+  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
+    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>kind:string</required_input>
+    <required_input>step:string</required_input>
+  </tool>
+  <tool name="shared_verdict" tier="READ" timeout_s="30">
+    <purpose>Derive pass or fail from finding severities using the same rule as the gate scripts.</purpose>
+    <required_input>severities:array</required_input>
+  </tool>
+</registry_tools>
+<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>

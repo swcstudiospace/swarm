@@ -481,3 +481,166 @@ Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
 </agent>
+
+<registry_tools agent="A21" count="33">
+  <tool name="k8s_addon_compatibility" tier="READ" timeout_s="5">
+    <purpose>Check CNI, CSI, ingress and DNS add-on supported Kubernetes ranges along an upgrade path and find when each must be upgraded.</purpose>
+    <required_input>current_version:string</required_input>
+    <required_input>target_version:string</required_input>
+    <required_input>addons:array</required_input>
+  </tool>
+  <tool name="k8s_autoscaler_sanity" tier="READ" timeout_s="5">
+    <purpose>Check HPA, VPA, Cluster Autoscaler and Karpenter bounds: missing requests, VPA conflicts, saturation and pool ceilings.</purpose>
+    <required_input>hpas:array</required_input>
+  </tool>
+  <tool name="k8s_cert_expiry" tier="READ" timeout_s="5">
+    <purpose>Bucket control-plane certificates by time to expiry (expired, critical, warning, notice, ok) with stricter limits for CAs.</purpose>
+    <required_input>now:string</required_input>
+    <required_input>certs:array</required_input>
+  </tool>
+  <tool name="k8s_deprecated_api_scan" tier="READ" timeout_s="5">
+    <purpose>Find resources whose apiVersion is removed by a target Kubernetes minor or by the next ones, from a curated removal table.</purpose>
+    <required_input>target_version:string</required_input>
+    <required_input>resources:array</required_input>
+  </tool>
+  <tool name="k8s_drain_feasibility" tier="READ" timeout_s="5">
+    <purpose>Decide whether draining nodes can evict their pods under the PodDisruptionBudgets: free, throttled in waves, or blocked.</purpose>
+    <required_input>pdbs:array</required_input>
+  </tool>
+  <tool name="k8s_etcd_health" tier="READ" timeout_s="5">
+    <purpose>Assess etcd health from database size versus quota, leader churn, WAL fsync and backend commit latency and member quorum.</purpose>
+    <required_input>db_size_bytes:integer</required_input>
+    <required_input>leader_changes_15m:integer</required_input>
+    <required_input>wal_fsync_p99_ms:number</required_input>
+    <required_input>members:array</required_input>
+  </tool>
+  <tool name="k8s_fleet_drift" tier="READ" timeout_s="5">
+    <purpose>Compare cluster versions with the latest minor and a support policy: lag, upstream support, and higher environments leading lower ones.</purpose>
+    <required_input>latest_version:string</required_input>
+    <required_input>clusters:array</required_input>
+  </tool>
+  <tool name="k8s_maintenance_window" tier="READ" timeout_s="5">
+    <purpose>Check that a proposed change fits entirely inside a weekly maintenance window and avoids blackouts, and find the next compliant start.</purpose>
+    <required_input>proposed_start:string</required_input>
+    <required_input>duration_minutes:integer</required_input>
+    <required_input>windows:array</required_input>
+  </tool>
+  <tool name="k8s_nodepool_capacity" tier="READ" timeout_s="5">
+    <purpose>Check each node pool's workload requests against allocatable capacity with N+k node-failure headroom and recommend a node count.</purpose>
+    <required_input>pools:array</required_input>
+    <required_input>workloads:array</required_input>
+  </tool>
+  <tool name="k8s_quota_fit" tier="READ" timeout_s="5">
+    <purpose>Check that a workload passes LimitRange defaults and limits and fits the namespace ResourceQuota, and how many replicas fit.</purpose>
+    <required_input>replicas:integer</required_input>
+    <required_input>containers:array</required_input>
+  </tool>
+  <tool name="k8s_upgrade_plan" tier="READ" timeout_s="5">
+    <purpose>Order a cluster upgrade: preflight, one control-plane hop per minor, add-ons, then node pools smallest first with surge batches.</purpose>
+    <required_input>current_version:string</required_input>
+    <required_input>target_version:string</required_input>
+    <required_input>node_pools:array</required_input>
+  </tool>
+  <tool name="k8s_version_skew" tier="READ" timeout_s="5">
+    <purpose>Check kube-apiserver, kubelet, kube-proxy, controller-manager, scheduler and kubectl versions against the upstream skew policy.</purpose>
+    <required_input>apiserver_versions:array</required_input>
+    <required_input>components:array</required_input>
+  </tool>
+  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
+    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
+    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
+    <required_input>path:string</required_input>
+  </tool>
+  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
+    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
+    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_dod_check" tier="READ" timeout_s="10">
+    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
+    <required_input>result:object</required_input>
+  </tool>
+  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
+    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>reason_code:string</required_input>
+    <required_input>summary:string</required_input>
+  </tool>
+  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
+    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
+    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_read" tier="READ" timeout_s="15">
+    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
+    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>digest:string</required_input>
+  </tool>
+  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
+    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
+    <required_input>document:object</required_input>
+  </tool>
+  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
+    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
+    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>to_agent:string</required_input>
+    <required_input>goal:string</required_input>
+  </tool>
+  <tool name="shared_lease_state" tier="READ" timeout_s="15">
+    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
+    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
+    <required_input>level:string</required_input>
+    <required_input>message:string</required_input>
+  </tool>
+  <tool name="shared_open_findings" tier="READ" timeout_s="15">
+    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_open_questions" tier="READ" timeout_s="15">
+    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
+    <required_input>task_id:string</required_input>
+  </tool>
+  <tool name="shared_route_check" tier="READ" timeout_s="30">
+    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
+    <required_input>sender:string</required_input>
+    <required_input>recipient:string</required_input>
+    <required_input>message_type:string</required_input>
+  </tool>
+  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
+    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
+    <required_input>correlation_id:string</required_input>
+  </tool>
+  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
+    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
+    <required_input>correlation_id:string</required_input>
+    <required_input>key:string</required_input>
+    <required_input>value:object</required_input>
+  </tool>
+  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
+    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
+    <required_input>task_id:string</required_input>
+    <required_input>kind:string</required_input>
+    <required_input>step:string</required_input>
+  </tool>
+</registry_tools>
+<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>
