@@ -16,6 +16,7 @@ TOKEN = "s3cret"
 class Stub(BaseHTTPRequestHandler):
     pending_polls = 0
     seen_auth: list[str | None] = []
+    seen_paths: list[str] = []
 
     def log_message(self, *a):  # noqa: D401
         return
@@ -30,6 +31,7 @@ class Stub(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _auth(self):
+        Stub.seen_paths.append(self.path)
         Stub.seen_auth.append(self.headers.get("Authorization"))
         if self.path != "/health" and self.headers.get("Authorization") != f"Bearer {TOKEN}":
             self._send(401, {"error": "unauthorized"})
@@ -153,3 +155,47 @@ def test_token_required_and_from_env():
     assert c._base == "http://localhost:9"
     with pytest.raises(SwarmError):
         GsdServerClient.from_env({})
+
+
+@pytest.mark.parametrize("payload", [{"x": "NaNish"}, {"x": None}, {"x": [1]}])
+def test_malformed_metrics_is_e_contract(client, monkeypatch, payload):
+    monkeypatch.setattr(client, "_request", lambda *a, **k: (200, payload))
+    with pytest.raises(SwarmError) as e:
+        client.metrics()
+    assert e.value.code is ErrorCode.E_CONTRACT
+
+
+@pytest.mark.parametrize("payload", [{"removed": None, "signalled": []}, {"removed": {"a": 1}, "signalled": []}, {"removed": [], "signalled": "x"}])
+def test_malformed_cancel_is_e_contract(client, monkeypatch, payload):
+    monkeypatch.setattr(client, "_request", lambda *a, **k: (200, payload))
+    with pytest.raises(SwarmError) as e:
+        client.cancel_thread("t1")
+    assert e.value.code is ErrorCode.E_CONTRACT
+
+
+@pytest.mark.parametrize(("kw", "id"), [({"timeout_s": 0}, "/threads/a%2Fb%3Fc%23d/messages/m%2Fe/result"), ({"poll_s": 0}, "/threads/a%2Fb%3Fc%23d/messages/m%2Fe/result")])
+def test_thread_and_msg_id_are_quoted(client, kw, id):
+    Stub.seen_paths.clear()
+    Stub.pending_polls = 0
+    client.result("a/b?c#d", "m/e")
+    assert id in Stub.seen_paths
+
+
+def test_wait_result_rejects_non_positive_args(client):
+    with pytest.raises(SwarmError) as e:
+        client.wait_result("t", "m-pending", timeout_s=0)
+    assert e.value.code is ErrorCode.E_INPUT
+    with pytest.raises(SwarmError) as e:
+        client.wait_result("t", "m-pending", poll_s=0)
+    assert e.value.code is ErrorCode.E_INPUT
+
+
+def test_redirects_are_not_followed(client, monkeypatch):
+    import urllib.error
+    import urllib.request
+    from swarm.gsd_server_client import _NoRedirectHandler
+
+    req = urllib.request.Request("http://127.0.0.1/threads/t/messages/m/result")
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _NoRedirectHandler().http_error_302(req, None, 302, "Found", {}, "http://example.com/")
+    assert e.value.code == 302

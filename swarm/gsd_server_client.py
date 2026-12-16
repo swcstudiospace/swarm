@@ -48,6 +48,19 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: the loopback check covers only the original host."""
+
+    def _reject(self, req, fp, code, msg, headers, *args, **kwargs):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = _reject
+    http_error_302 = _reject
+    http_error_303 = _reject
+    http_error_307 = _reject
+    http_error_308 = _reject
+
+
 class GsdServerClient:
     def __init__(self, base_url: str = DEFAULT_URL, token: str | None = None, *, timeout_s: float = 10.0) -> None:
         parsed = urllib.parse.urlsplit(base_url)
@@ -60,6 +73,7 @@ class GsdServerClient:
         self._base = base_url.rstrip("/")
         self._token = token
         self._timeout = timeout_s
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> GsdServerClient:
@@ -76,7 +90,7 @@ class GsdServerClient:
         if auth:
             req.add_header("Authorization", "Bearer " + self._token)
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:  # noqa: S310 - loopback http only, checked in __init__
+            with self._opener.open(req, timeout=self._timeout) as resp:  # noqa: S310 - loopback http only, checked in __init__
                 status, raw = resp.status, resp.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
             status, raw = exc.code, exc.read(MAX_RESPONSE_BYTES + 1)
@@ -113,7 +127,10 @@ class GsdServerClient:
         status, body = self._request("GET", "/v1/metrics")
         if status != 200 or not isinstance(body, dict):
             self._raise_for(status, body, "metrics")
-        return {k: int(v) for k, v in body.items()}
+        try:
+            return {k: int(v) for k, v in body.items()}
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server metrics has non-integer values") from exc
 
     def open_thread(self, thread_id: str, subagent_type: str) -> None:
         status, body = self._request("POST", "/threads", {"id": thread_id, "subagent_type": subagent_type})
@@ -123,7 +140,9 @@ class GsdServerClient:
     def submit(self, thread_id: str, *, msg_id: str, session_id: str, payload: str) -> str:
         """Returns the server's outcome name (`Enqueued` or `AlreadyAccepted`)."""
         status, body = self._request(
-            "POST", f"/threads/{thread_id}/messages", {"msg_id": msg_id, "session_id": session_id, "payload": payload}
+            "POST",
+            f"/threads/{urllib.parse.quote(thread_id, safe='')}/messages",
+            {"msg_id": msg_id, "session_id": session_id, "payload": payload},
         )
         if status not in (200, 202) or not isinstance(body, dict):
             self._raise_for(status, body, f"submit {thread_id}/{msg_id}")
@@ -131,7 +150,10 @@ class GsdServerClient:
 
     def result(self, thread_id: str, msg_id: str) -> Outcome | None:
         """One poll: the terminal Outcome, or None while pending."""
-        status, body = self._request("GET", f"/threads/{thread_id}/messages/{msg_id}/result")
+        status, body = self._request(
+            "GET",
+            f"/threads/{urllib.parse.quote(thread_id, safe='')}/messages/{urllib.parse.quote(msg_id, safe='')}/result",
+        )
         if status == 202:
             return None
         if status != 200 or not isinstance(body, dict):
@@ -145,6 +167,10 @@ class GsdServerClient:
         raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server result has no payload, failed or cancelled member")
 
     def wait_result(self, thread_id: str, msg_id: str, *, timeout_s: float = 30.0, poll_s: float = 0.05) -> Outcome:
+        if timeout_s <= 0:
+            raise SwarmError(ErrorCode.E_INPUT, "timeout_s must be positive")
+        if poll_s <= 0:
+            raise SwarmError(ErrorCode.E_INPUT, "poll_s must be positive")
         deadline = time.monotonic() + timeout_s
         while True:
             outcome = self.result(thread_id, msg_id)
@@ -156,7 +182,10 @@ class GsdServerClient:
 
     def cancel_thread(self, thread_id: str) -> dict[str, int]:
         """Cancels a thread; returns how many queued messages were removed and in-flight ones signalled."""
-        status, body = self._request("DELETE", f"/threads/{thread_id}")
+        status, body = self._request("DELETE", f"/threads/{urllib.parse.quote(thread_id, safe='')}")
         if status != 200 or not isinstance(body, dict):
             self._raise_for(status, body, f"cancel {thread_id}")
-        return {"removed": len(body.get("removed", [])), "signalled": len(body.get("signalled", []))}
+        removed, signalled = body.get("removed", []), body.get("signalled", [])
+        if not isinstance(removed, list) or not isinstance(signalled, list):
+            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server cancel response has non-list members")
+        return {"removed": len(removed), "signalled": len(signalled)}

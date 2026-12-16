@@ -1,16 +1,16 @@
 {
-  "briefHash": "bb4f6c790be774933ebbdf3fa32aa3fed9943a8325807aeccbc60886d2d989eb",
+  "briefHash": "8843c4efaa204edda446e1af8bc03b0cc62a56da3a3c2aafb772cc1c53317fd7",
   "verdict": {
-    "briefHash": "bb4f6c790be774933ebbdf3fa32aa3fed9943a8325807aeccbc60886d2d989eb",
+    "briefHash": "8843c4efaa204edda446e1af8bc03b0cc62a56da3a3c2aafb772cc1c53317fd7",
     "repo": "swcstudiospace/swarm",
-    "pr": 148,
-    "headSha": "d068a9a82bd5924ead8fe449704129063847e21a",
+    "pr": 154,
+    "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
     "round": 1,
     "score": {
-      "score": 3.5,
+      "score": 0,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 1,
+      "openMajors": 5,
       "openMinors": 1,
       "openNits": 0,
       "minorDeduction": 0.5,
@@ -24,13 +24,13 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 148,
-        "headSha": "d068a9a82bd5924ead8fe449704129063847e21a",
+        "pr": 154,
+        "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/tool_envelope.py: render_envelope passes caller-controlled correlation and error dict keys through _ordered into _attrs without validating attribute names, so a key like 'a b' or 'x\"><' breaks a",
-        "body": "swarm/tool_envelope.py: render_envelope passes caller-controlled correlation and error dict keys through _ordered into _attrs without validating attribute names, so a key like 'a b' or 'x\"><' breaks attribute syntax and yields malformed XML; docs allow only phase/step/worker/attempt and code/category/retryable/side_effects, but extra keys are emitted verbatim instead of rejected or dropped.",
+        "title": "thread_id/msg_id are interpolated into request paths without URL quoting in submit(), result(), and cancel_thread(); IDs containing /, ?, #, %2F, or whitespace change the route/query or make urllib ra",
+        "body": "thread_id/msg_id are interpolated into request paths without URL quoting in submit(), result(), and cancel_thread(); IDs containing /, ?, #, %2F, or whitespace change the route/query or make urllib raise, so use urllib.parse.quote(..., safe='').",
         "disposition": {
           "status": "open",
           "round": 1
@@ -41,17 +41,85 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 148,
-        "headSha": "d068a9a82bd5924ead8fe449704129063847e21a",
+        "pr": 154,
+        "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "metrics() calls int(v) and cancel_thread() calls len(...) on server-controlled JSON without type checks; non-convertible or non-list values raise raw ValueError/TypeError, or silently miscount dict/st",
+        "body": "metrics() calls int(v) and cancel_thread() calls len(...) on server-controlled JSON without type checks; non-convertible or non-list values raise raw ValueError/TypeError, or silently miscount dict/string lengths, instead of SwarmError E_CONTRACT.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 154,
+        "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "wait_result() does not validate timeout_s/poll_s and sleeps the full poll_s past the deadline, then polls again before raising E_TIMEOUT; a negative poll_s raises ValueError from time.sleep, zero busy",
+        "body": "wait_result() does not validate timeout_s/poll_s and sleeps the full poll_s past the deadline, then polls again before raising E_TIMEOUT; a negative poll_s raises ValueError from time.sleep, zero busy-loops, and a large poll_s overshoots the timeout.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 154,
+        "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "_request() only maps URLError/TimeoutError/OSError; http.client.HTTPException such as IncompleteRead/BadStatusLine and ValueError for an invalid port or URL escape as raw exceptions instead of E_DEP/E",
+        "body": "_request() only maps URLError/TimeoutError/OSError; http.client.HTTPException such as IncompleteRead/BadStatusLine and ValueError for an invalid port or URL escape as raw exceptions instead of E_DEP/E_CONTRACT.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 154,
+        "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "submit() returns '' when a 200/202 body lacks outcome, silently masking a contract violation instead of raising E_CONTRACT the way result() does for malformed bodies.",
+        "body": "submit() returns '' when a 200/202 body lacks outcome, silently masking a contract violation instead of raising E_CONTRACT the way result() does for malformed bodies.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 154,
+        "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/tool_envelope.py"
+          "path": "swarm/gsd_server_client.py"
         },
-        "title": "render_envelope emits arbitrary caller-supplied dict keys from correlation and error verbatim as XML attribute names, allowing forged attributes on CORRELATION/ERROR elements that receivers trust for ",
-        "body": "render_envelope emits arbitrary caller-supplied dict keys from correlation and error verbatim as XML attribute names, allowing forged attributes on CORRELATION/ERROR elements that receivers trust for retry/blocker decisions.\n\nChain: 1. Attacker influences tool metadata/error fields copied into correlation or error dicts (untrusted caller-controlled keys). 2. render_envelope calls _ordered() which appends any key not in the allowlist (sorted) without name validation and _attrs() emits ' '+name+'='+quoteattr(value) verbatim. 3. A key like 'category=\"hitl-blocker\" x' renders as valid XML category=\"hitl-blocker\" x=\"value\", forging an attribute while bypassing render value validation (category/retryable/side_effects checks only read dict.get). 4. Receiver parse_envelope returns dict(attrib) verbatim for correlation/error and branches on forged category/retryable/side_effects, causing wrong retry, suppressed human escalation, or incorrect side-effects handling; keys with quotes/spaces otherwise break XML syntax into malformed envelopes.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _ordered() explicitly extends with sorted arbitrary keys beyond phase/step/worker/attempt and code/category/retryable/side_effects allowlists, and render validates only values for the three enumerated fields, never key names.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "The loopback-only guarantee is only enforced on the initial base_url, after which the default urllib opener follows redirects to arbitrary hosts while forwarding the bearer token, defeating the stated",
+        "body": "The loopback-only guarantee is only enforced on the initial base_url, after which the default urllib opener follows redirects to arbitrary hosts while forwarding the bearer token, defeating the stated invariant that non-loopback hosts are refused by construction.\n\nChain: 1. GsdServerClient.__init__ accepts only an http:// URL whose hostname is 'localhost' or a loopback IP, and requires GSD_SERVER_TOKEN. 2. _request calls urllib.request.urlopen with the default opener (no redirect restriction, no re-validation of the redirected host/scheme, no Authorization stripping). 3. The loopback server - or a spoofed service bound to the loopback port when the real server is down, or any response the server can be induced to emit - returns 301/302/307/308 with Location pointing at a non-loopback target, e.g. an attacker host or a cloud metadata/internal address. 4. urlopen's HTTPRedirectHandler follows it, copying the original request headers (including 'Authorization: Bearer <token>') onto the cross-origin request (and re-sending the JSON payload on 307/308), so the client process itself performs the request to the attacker-chosen host, discloses the bearer token and message payload, and returns/errors on the attacker's response - a full SSRF plus credential exfiltration that the initial-URL check was supposed to make impossible.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: code inspection shows the loopback check runs only in __init__ on the initial URL while _request uses bare urllib.request.urlopen, whose stdlib redirect handler follows absolute cross-host redirects and copies original headers to the new request.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -64,12 +132,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "5 parts across 7 files"
+        "detail": "2 parts across 2 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 3 confidence 0.85"
+        "detail": "score 3 confidence 0.8"
       },
       {
         "stage": "claude",
@@ -89,7 +157,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -198,14 +266,14 @@
         }
       ]
     },
-    "synthesisAt": 1797340623892,
-    "signature": "93823f2cbb5c852d8199a55b3be5650df56b123c9b0dd35dafa0324c6e1e8cb4"
+    "synthesisAt": 1797406771996,
+    "signature": "577fca964c7238c0b2cd45fe1f07bf3736702656cf1a36146f502b2477f786ed"
   },
   "panelScore": {
-    "score": 3.5,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
+    "openMajors": 5,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
@@ -216,13 +284,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3.5,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 1,
-    "openMinors": 1,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -240,23 +308,30 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "0 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/tool_envelope.py|security|render_envelope emits arbitrary caller-supplied dict keys from correlation and error verbatim as XML attribute names, al",
-      "|correctness|swarm/tool_envelope.py: render_envelope passes caller-controlled correlation and error dict keys through _ordered into _"
+      "swarm/gsd_server_client.py|security|The loopback-only guarantee is only enforced on the initial base_url, after which the default urllib opener follows redi",
+      "|correctness|_request() only maps URLError/TimeoutError/OSError; http.client.HTTPException such as IncompleteRead/BadStatusLine and V",
+      "|correctness|metrics() calls int(v) and cancel_thread() calls len(...) on server-controlled JSON without type checks; non-convertible",
+      "|correctness|submit() returns '' when a 200/202 body lacks outcome, silently masking a contract violation instead of raising E_CONTRA",
+      "|correctness|thread_id/msg_id are interpolated into request paths without URL quoting in submit(), result(), and cancel_thread(); IDs",
+      "|correctness|wait_result() does not validate timeout_s/poll_s and sleeps the full poll_s past the deadline, then polls again before r"
     ],
     "incumbentOnly": [
-      "swarm/tool_envelope.py|correctness|_ordered appends any correlation/error dict keys not in the documented allowlists (phase/step/worker/attempt and code/ca",
-      "swarm/tool_envelope.py|security|swarm/tool_envelope.py render_envelope/_attrs emits caller-controlled correlation and error dict keys verbatim as XML at"
+      "swarm/gsd_server_client.py|correctness|len(body.get(\"removed\", [])) raises TypeError if the server sends null or another non-sequence for 'removed'/'signalled'",
+      "swarm/gsd_server_client.py|correctness|timeout_s/poll_s are unvalidated here (the constructor's positive-timeout check does not cover this parameter): a negati",
+      "swarm/gsd_server_client.py|correctness|{k: int(v) for k, v in body.items()} raises a raw ValueError (non-numeric string) or TypeError (null/list) on a malforme",
+      "swarm/gsd_server_client.py|security|The default urllib opener follows redirects without re-validating the target, so the loopback-only guarantee checked in ",
+      "swarm/gsd_server_client.py|security|thread_id/msg_id are interpolated into the request path with f-strings (lines 126, 134, 159) without URL encoding. An ID"
     ]
   },
   "perLens": [
@@ -269,7 +344,7 @@
     },
     {
       "lens": "ember",
-      "raised": 1,
+      "raised": 5,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -297,7 +372,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-148-d068a9a82bd5",
+    "runId": "ci-swcstudiospace/swarm-154-c3e9643668c8",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
