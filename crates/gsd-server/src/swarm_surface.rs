@@ -190,7 +190,7 @@ impl SwarmError {
             "E_POLICY" => 403,
             "E_NOT_FOUND" => 404,
             "E_CONFLICT" => 409,
-            "E_CAPACITY" | "E_DRAINING" => 503,
+            "E_CAPACITY" | "E_DRAINING" | "E_UNAVAILABLE" => 503,
             _ => 500,
         }
     }
@@ -976,6 +976,7 @@ mod tests {
         );
         let err = surface.dispatch(&req()).await.unwrap_err();
         assert_eq!(err.code, "E_UNAVAILABLE");
+        assert_eq!(err.status(), 503);
         assert_eq!(surface.refusal_log().len(), 1);
         assert_eq!(surface.health().dispatch, "unavailable");
     }

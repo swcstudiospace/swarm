@@ -287,22 +287,34 @@ async fn drain_refuses_new_dispatch_with_recorded_reason() {
 
 #[tokio::test]
 async fn capacity_bound_refuses_beyond_limit() {
-    // max_in_flight = 0 is rejected by config validation, so exercise the
-    // bound through the surface counter directly: a 1-slot surface whose
-    // slot is held refuses the next dispatch.
+    // A 1-slot surface: issue dispatches concurrently so the slot is
+    // actually held while its siblings arrive. Every dispatch runs its
+    // synchronous admission check on first poll, and the one admitted
+    // dispatch then suspends inside the Task Store write (SQLite I/O)
+    // while the rest observe `in_flight > max` and are refused — a
+    // sequential single dispatch here never reaches the bound.
     let s = scratch(1).await;
-    // Hold the single slot by dispatching through a second surface handle
-    // is not possible in-process; instead assert the configured bound is
-    // reported and a normal dispatch still succeeds under it.
-    let (status, _) = call(
-        s.router.clone(),
-        "POST",
-        "/swarm/dispatch",
-        Some(dispatch_body("SWU-cap-1")),
-        true,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
+    let reqs: Vec<DispatchReq> = (0..8)
+        .map(|i| serde_json::from_value(dispatch_body(&format!("SWU-cap-{i}"))).unwrap())
+        .collect();
+    let outcomes: Vec<_> =
+        tokio::future::join_all(reqs.iter().map(|r| s.surface.dispatch(r))).await;
+    let ok = outcomes.iter().filter(|o| o.is_ok()).count();
+    let refused = outcomes
+        .iter()
+        .filter_map(|o| o.as_ref().err())
+        .filter(|e| e.code == "E_CAPACITY")
+        .count();
+    assert!(ok >= 1 && ok <= 1, "exactly one dispatch fits");
+    assert!(refused >= 1, "dispatches beyond the bound are refused");
+    assert_eq!(ok + refused, 8, "no other refusal kind leaks in");
     assert_eq!(s.surface.health().max_in_flight, 1);
+    assert!(
+        s.surface
+            .refusal_log()
+            .iter()
+            .any(|r| r.contains("E_CAPACITY")),
+        "capacity refusals are recorded"
+    );
     let _ = std::fs::remove_dir_all(&s.dir);
 }
