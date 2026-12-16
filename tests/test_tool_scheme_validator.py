@@ -226,6 +226,41 @@ def test_live_inventory_report_covers_every_tool():
     assert report["layers"]["result"]["nonconforming"] == 0
 
 
+def test_catalog_nested_element_is_named():
+    text = render_tool_xml([_tool()]).replace("<PURPOSE>Normalize an HTTP path template.</PURPOSE>", "<PURPOSE><FIELD>x</FIELD></PURPOSE>")
+    problems = validate_catalog_xml(text)
+    assert any("mis-nested element" in p and "FIELD" in p for p in problems["be_route_norm"])
+
+
+def test_catalog_inventory_level_problem_surfaced_in_report():
+    report = conformance_report([_tool()], {"A05": _prompt_text()})
+    # Simulate a catalog document-level failure by checking the raw validator path:
+    problems = validate_catalog_xml('<TOOL_CATALOG count="9"><TOOL name="be_route_norm" owner="A05" side_effect_tier="READ" timeout_s="5" idempotency="idempotent"><PURPOSE>x</PURPOSE><INPUT_SCHEMA>{}</INPUT_SCHEMA><OUTPUT_SCHEMA>{}</OUTPUT_SCHEMA><ERRORS>[]</ERRORS><ENTRYPOINT>a</ENTRYPOINT><HANDLER>b</HANDLER></TOOL></TOOL_CATALOG>')
+    assert problems["<TOOL_CATALOG>"]
+
+
+def test_prompt_inventory_presence_parses_xml_not_regex():
+    text = _prompt_text().replace('<TOOL name="be_route_norm" owner="A05">', '<TOOL owner="A05" name=\'be_route_norm\'>')
+    report = conformance_report([_tool()], {"A05": text})
+    assert not any("no <TOOL> entry" in p for p in report["nonconforming"].get("be_route_norm", []))
+
+
+def test_unnamed_tool_problems_surfaced_under_inventory_key():
+    kids = [c for c in CHILDREN if c != "OUTPUTS"]
+    body = "".join(f"<{tag}>x</{tag}>" for tag in kids)
+    text = f'<TOOL_INVENTORY count="1">\n<TOOL owner="A05">\n{body}\n</TOOL>\n</TOOL_INVENTORY>'
+    problems = validate_prompt_inventories([text])
+    assert any("no name attribute" in p for p in problems["<TOOL_INVENTORY>"])
+    assert any("missing tag <OUTPUTS>" in p for p in problems["<TOOL_INVENTORY>"])
+
+
+def test_duplicate_agent_prefix_files_both_validated():
+    good = _prompt_text()
+    bad = _inventory([c for c in CHILDREN if c != "OUTPUTS"])  # missing OUTPUTS
+    report = conformance_report([_tool()], {"A05-src": good, "A05-gen": bad})
+    assert any("missing tag <OUTPUTS>" in p for p in report["inventory_problems"] + report["nonconforming"].get("be_route_norm", []))
+
+
 def test_validate_scheme_cli_is_report_only():
     env = dict(os.environ)
     env["SWARM_PURE_PYTHON"] = "1"

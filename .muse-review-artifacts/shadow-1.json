@@ -1,71 +1,38 @@
 {
-  "briefHash": "dfebc8e954c94d532049d5b9314a0352b4785edf338fec4935ec4a65c3a6758e",
+  "briefHash": "7eac948a2aa63348b303d0632536475d076969b00d57626455068dc437755729",
   "verdict": {
-    "briefHash": "dfebc8e954c94d532049d5b9314a0352b4785edf338fec4935ec4a65c3a6758e",
+    "briefHash": "7eac948a2aa63348b303d0632536475d076969b00d57626455068dc437755729",
     "repo": "swcstudiospace/swarm",
-    "pr": 151,
-    "headSha": "ff8df7142810470c2e0bb1478a5583f0371618dc",
+    "pr": 156,
+    "headSha": "0f7ce29fe10158bb841f77ecb102d369fbd52fb0",
     "round": 1,
     "score": {
-      "score": 3,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 2,
+      "openMajors": 0,
       "openMinors": 0,
       "openNits": 0,
       "minorDeduction": 0,
-      "caps": [],
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 151,
-        "headSha": "ff8df7142810470c2e0bb1478a5583f0371618dc",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "scripts/swarm_tool.py resolves output_format after call_tool, so an invalid SWARM_TOOL_OUTPUT_FORMAT still executes the tool before raising E_INPUT; validate before the call as tool_registry does.",
-        "body": "scripts/swarm_tool.py resolves output_format after call_tool, so an invalid SWARM_TOOL_OUTPUT_FORMAT still executes the tool before raising E_INPUT; validate before the call as tool_registry does.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 151,
-        "headSha": "ff8df7142810470c2e0bb1478a5583f0371618dc",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/tool_envelope.py render_call_result SUCCESS path uses json.dumps with allow_nan=False without handling ValueError/TypeError for NaN or non-JSON-serializable results; that exception is uncaught i",
-        "body": "swarm/tool_envelope.py render_call_result SUCCESS path uses json.dumps with allow_nan=False without handling ValueError/TypeError for NaN or non-JSON-serializable results; that exception is uncaught in both CLIs instead of mapping to a failure envelope.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 4 files"
+        "detail": "3 parts across 5 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 4 confidence 0.85"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -85,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -94,8 +61,8 @@
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -194,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1797406737835,
-    "signature": "c40d0b361826d99cd61271a8c31b24f645c45e58c4a951f70b5fed0dc74c4e47"
+    "synthesisAt": 1797461154051,
+    "signature": "c26b5f14bacd1b98998e02329b9045e949369bff06017510fc1cadefe49fed86"
   },
   "panelScore": {
-    "score": 3,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
+    "openMajors": 0,
     "openMinors": 0,
     "openNits": 0,
     "minorDeduction": 0,
-    "caps": [],
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2.5,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 1,
+    "openMajors": 1,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -236,7 +205,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -246,14 +215,13 @@
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "|correctness|scripts/swarm_tool.py resolves output_format after call_tool, so an invalid SWARM_TOOL_OUTPUT_FORMAT still executes the ",
-      "|correctness|swarm/tool_envelope.py render_call_result SUCCESS path uses json.dumps with allow_nan=False without handling ValueError/"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "scripts/swarm_tool.py|correctness|output_format is resolved after call_tool executes, so an invalid SWARM_TOOL_OUTPUT_FORMAT still invokes the tool (with ",
-      "swarm/tool_envelope.py|correctness|The success branch catches EnvelopeTooLarge from render_envelope and withholds, but the error branch does not. An oversi",
-      "swarm/tool_envelope.py|correctness|json.dumps(..., allow_nan=False) on the success path raises ValueError on NaN/Infinity and TypeError on non-JSON-seriali"
+      "swarm/tool_registry.py|correctness|The validate-scheme CLI keys prompts by `prompt_file.stem.split(\"-\",1)[0]`, overwriting earlier files that share the sam",
+      "swarm/tool_xml.py|correctness|Catalog inventory-level problems are silently dropped. validate_catalog_xml reports issues under \"<TOOL_CATALOG>\" (count",
+      "swarm/tool_xml.py|correctness|In validate_prompt_inventories an unnamed TOOL maps all per-tool problems to the pseudo-key \"?\". conformance_report only",
+      "swarm/tool_xml.py|correctness|conformance_report determines inventory presence with regex `<TOOL name=\"([^\"]+)\"` instead of using the parsed XML. It r",
+      "swarm/tool_xml.py|correctness|validate_catalog_xml explicitly suppresses nested-element violations from _grammar_problems via `if \"mis-nested element\""
     ]
   },
   "perLens": [
@@ -266,9 +234,9 @@
     },
     {
       "lens": "ember",
-      "raised": 2,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -294,7 +262,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-151-ff8df7142810",
+    "runId": "ci-swcstudiospace/swarm-156-0f7ce29fe101",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

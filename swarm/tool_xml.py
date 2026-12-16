@@ -201,6 +201,7 @@ ENVELOPE_CHILDREN: tuple[str, ...] = ("STATUS", "TOOL", "CORRELATION", "RESULT",
 ENVELOPE_REQUIRED: tuple[str, ...] = ("STATUS", "TOOL")
 
 INVENTORY_KEY = "<TOOL_INVENTORY>"
+CATALOG_KEY = "<TOOL_CATALOG>"
 
 
 def _grammar_problems(tool_name: str, layer: str, elem: Any, grammar: tuple[str, ...]) -> list[str]:
@@ -291,13 +292,15 @@ def validate_prompt_inventories(texts: Iterable[str]) -> dict[str, list[str]]:
         if root.get("count") != str(len(tool_elems)):
             add(INVENTORY_KEY, f"prompt layer: TOOL_INVENTORY count={root.get('count')!r} but {len(tool_elems)} TOOL elements")
         for elem in tool_elems:
-            name = elem.get("name") or "?"
-            if not elem.get("name"):
+            raw_name = elem.get("name")
+            if not raw_name:
                 add(INVENTORY_KEY, "prompt layer: a TOOL element has no name attribute")
+            key = raw_name or INVENTORY_KEY
+            display = raw_name or "?"
             if not elem.get("owner"):
-                add(name, f"prompt layer: tool {name!r} is missing the owner attribute")
-            for problem in _grammar_problems(name, "prompt layer", elem, PROMPT_TOOL_CHILDREN):
-                add(name, problem)
+                add(key, f"prompt layer: tool {display!r} is missing the owner attribute")
+            for problem in _grammar_problems(display, "prompt layer", elem, PROMPT_TOOL_CHILDREN):
+                add(key, problem)
     return problems
 
 
@@ -311,38 +314,38 @@ def validate_catalog_xml(xml_text: str) -> dict[str, list[str]]:
         problems.setdefault(key, []).append(problem)
 
     if LT + "!DOCTYPE" in xml_text or LT + "!ENTITY" in xml_text:
-        add("<TOOL_CATALOG>", "catalog layer: DTD/ENTITY declarations are forbidden")
+        add(CATALOG_KEY, "catalog layer: DTD/ENTITY declarations are forbidden")
         return problems
     try:
         root = ET.fromstring(xml_text.encode("utf-8"))
     except ET.ParseError as exc:
-        add("<TOOL_CATALOG>", f"catalog layer: TOOL_CATALOG is not well-formed XML ({exc})")
+        add(CATALOG_KEY, f"catalog layer: TOOL_CATALOG is not well-formed XML ({exc})")
         return problems
     if root.tag != "TOOL_CATALOG":
-        add("<TOOL_CATALOG>", f"catalog layer: root element is <{root.tag}>, expected <TOOL_CATALOG>")
+        add(CATALOG_KEY, f"catalog layer: root element is <{root.tag}>, expected <TOOL_CATALOG>")
         return problems
     tool_elems = []
     for child in root:
         if child.tag == "TOOL":
             tool_elems.append(child)
         else:
-            add("<TOOL_CATALOG>", f"catalog layer: unknown tag <{child.tag}> inside <TOOL_CATALOG>")
+            add(CATALOG_KEY, f"catalog layer: unknown tag <{child.tag}> inside <TOOL_CATALOG>")
     if root.get("count") != str(len(tool_elems)):
-        add("<TOOL_CATALOG>", f"catalog layer: TOOL_CATALOG count={root.get('count')!r} but {len(tool_elems)} TOOL elements")
+        add(CATALOG_KEY, f"catalog layer: TOOL_CATALOG count={root.get('count')!r} but {len(tool_elems)} TOOL elements")
     for elem in tool_elems:
-        name = elem.get("name") or "?"
-        if not elem.get("name"):
-            add("<TOOL_CATALOG>", "catalog layer: a TOOL element has no name attribute")
+        raw_name = elem.get("name")
+        if not raw_name:
+            add(CATALOG_KEY, "catalog layer: a TOOL element has no name attribute")
+        key = raw_name or CATALOG_KEY
+        display = raw_name or "?"
         for attr in CATALOG_TOOL_ATTRS:
             if attr not in elem.attrib:
-                add(name, f"catalog layer: tool {name!r} is missing attribute {attr!r}")
-        for problem in _grammar_problems(name, "catalog layer", elem, CATALOG_TOOL_CHILDREN):
-            if "mis-nested element" in problem:
-                continue  # schema payloads are JSON text; element children cannot occur in a render
-            add(name, problem)
+                add(key, f"catalog layer: tool {display!r} is missing attribute {attr!r}")
+        for problem in _grammar_problems(display, "catalog layer", elem, CATALOG_TOOL_CHILDREN):
+            add(key, problem)
         purpose = elem.find("PURPOSE")
         if purpose is not None and not (purpose.text or "").strip():
-            add(name, f"catalog layer: tool {name!r} has an empty <PURPOSE>")
+            add(key, f"catalog layer: tool {display!r} has an empty <PURPOSE>")
     return problems
 
 
@@ -431,6 +434,8 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
             add(key, problem)
             if key in by_name:
                 layer_bad["catalog"].add(key)
+        if key == CATALOG_KEY:
+            layer_bad["catalog"].update(by_name)
 
     # Prompt layer: TOOL_INVENTORY grammar per tool, plus each agent's
     # registry_tools block via the prompt-layer validator from #153.
@@ -440,24 +445,35 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
     for text in prompt_texts.values():
         block = _extract_block(text, "TOOL_INVENTORY")
         if block is not None:
-            import re
+            import xml.etree.ElementTree as ET
 
-            in_inventory.update(re.findall(LT + 'TOOL name="([^"]+)"', block))
+            try:
+                root = ET.fromstring(block.encode("utf-8"))
+            except ET.ParseError:
+                continue
+            if root.tag != "TOOL_INVENTORY":
+                continue
+            for elem in root:
+                if elem.tag == "TOOL":
+                    name = elem.get("name")
+                    if name:
+                        in_inventory.add(name)
     for key, found in inventory_problems.items():
         for problem in found:
             add(key, problem)
             if key in by_name:
                 layer_bad["prompt"].add(key)
     block_problems: dict[str, list[str]] = {}
-    for agent_id, text in sorted(prompt_texts.items()):
+    for prompt_key, text in sorted(prompt_texts.items()):
         if LT + "registry_tools " not in text:
             continue
+        agent_id = prompt_key.split("-", 1)[0] if "-" in prompt_key else prompt_key
         expected = sorted(
             name for name, tool in by_name.items() if agent_id in (tool.get("permitted_callers") or [])
         )
         found = validate_agent_tools_xml(text, agent_id, expected)
         if found:
-            block_problems[agent_id] = found
+            block_problems[prompt_key] = found
             for problem in found:
                 add(INVENTORY_KEY, f"prompt layer: registry_tools block: {problem}")
     for name in by_name:
@@ -497,7 +513,7 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
             for layer, bad in sorted(layer_bad.items())
         },
         "prompt_block_problems": block_problems,
-        "inventory_problems": problems.get(INVENTORY_KEY, []),
+        "inventory_problems": problems.get(INVENTORY_KEY, []) + problems.get(CATALOG_KEY, []),
         "conforming": conforming,
         "nonconforming": nonconforming,
     }
