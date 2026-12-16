@@ -143,14 +143,14 @@ def run(args, ctx) -> dict:
         if tier != tool_registry.DEFAULT_TIER:
             raise SwarmError(ErrorCode.E_POLICY, f"{args.name} is a {tier} tool; the host is in plan mode (read-only), "
                              "so it was not called. Leave plan mode to run it; READ tools still work")
-    result = tool_registry.call_tool(args.name, agent["id"], payload, data=data)
-    status = "ok" if result.get("state") in OK_STATES else "fail"
-    out = {"status": status, "caller": agent["id"], "name": args.name, "result": result,
-           "summary": f"{args.name}: {result.get('state')}"}
     try:
         fmt = output_format(args.output_format)
     except ValueError as exc:
         raise SwarmError(ErrorCode.E_INPUT, str(exc)) from exc
+    result = tool_registry.call_tool(args.name, agent["id"], payload, data=data)
+    status = "ok" if result.get("state") in OK_STATES else "fail"
+    out = {"status": status, "caller": agent["id"], "name": args.name, "result": result,
+           "summary": f"{args.name}: {result.get('state')}"}
     if fmt == "xml":
         out["envelope"] = render_call_result(args.name, agent["id"], result)
     return out

@@ -278,7 +278,22 @@ def render_call_result(
     if correlation_id:
         evidence.append(("correlation", correlation_id))
     if state_text in _OK_STATES:
-        body = json.dumps(dict(result), sort_keys=True, separators=(",", ":"), allow_nan=False)
+        try:
+            body = json.dumps(dict(result), sort_keys=True, separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            return render_envelope(
+                tool_name=name,
+                owner=caller,
+                status="failed",
+                error={
+                    "code": "DEPENDENCY_UNAVAILABLE",
+                    "category": "retryable",
+                    "retryable": "true",
+                    "side_effects": "unknown",
+                    "message": "result is not JSON-serializable (" + type(exc).__name__ + ")",
+                },
+                evidence=evidence,
+            )
         try:
             return render_envelope(
                 tool_name=name, owner=caller, status="succeeded", result=body, evidence=evidence
@@ -303,16 +318,20 @@ def render_call_result(
         state_text, ("failed", "needs-fix", "false", "unknown")
     )
     message = result.get("message")
-    return render_envelope(
-        tool_name=name,
-        owner=caller,
-        status=status,
-        error={
-            "code": state_text,
-            "category": category,
-            "retryable": retryable,
-            "side_effects": side_effects,
-            "message": message if isinstance(message, str) else "",
-        },
-        evidence=evidence,
-    )
+    error: dict[str, str] = {
+        "code": state_text,
+        "category": category,
+        "retryable": retryable,
+        "side_effects": side_effects,
+        "message": message if isinstance(message, str) else "",
+    }
+    try:
+        return render_envelope(tool_name=name, owner=caller, status=status, error=error, evidence=evidence)
+    except EnvelopeTooLarge:
+        return render_envelope(
+            tool_name=name,
+            owner=caller,
+            status=status,
+            error={**error, "message": "error message exceeds the envelope limit; narrow the input"},
+            evidence=evidence,
+        )
