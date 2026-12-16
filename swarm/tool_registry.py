@@ -322,6 +322,9 @@ def main(argv: list[str] | None = None) -> int:
     gen = sub.add_parser("gen-tests", help="write tests/generated/test_tool_contracts.py")
     gen.add_argument("--check", action="store_true", help="fail when the generated test disagrees")
     sub.add_parser("xml", help="print XML tool catalog")
+    scheme = sub.add_parser("validate-scheme", help="report XML tag scheme conformance per tool (report-only; never fails on non-conformance)")
+    scheme.add_argument("--format", choices=("text", "json"), default="text")
+    scheme.add_argument("--prompts-dir", default=None, help="agent prompt directory (default: the repo prompts/ directory)")
     args = parser.parse_args(argv)
 
     if args.cmd == "check":
@@ -352,6 +355,18 @@ def main(argv: list[str] | None = None) -> int:
 
         tools = [tool for _container, tool in iter_entries(load_document()) if isinstance(tool, dict)]
         print(render_tool_xml(tools))
+        return 0
+    if args.cmd == "validate-scheme":
+        from swarm.tool_xml import conformance_report, render_conformance_report
+
+        tools = [tool for _container, tool in iter_entries(load_document()) if isinstance(tool, dict)]
+        prompts_dir = Path(args.prompts_dir) if args.prompts_dir else ROOT / "prompts"
+        prompt_texts: dict[str, str] = {}
+        if prompts_dir.is_dir():
+            for prompt_file in sorted(prompts_dir.glob("*.md")):
+                prompt_texts[prompt_file.stem.split("-", 1)[0]] = prompt_file.read_text(encoding="utf-8")
+        report = conformance_report(tools, prompt_texts)
+        print(json.dumps(report, indent=2, sort_keys=True) if args.format == "json" else render_conformance_report(report))
         return 0
     if args.cmd == "docs":
         from swarm.tool_generate import write_docs
