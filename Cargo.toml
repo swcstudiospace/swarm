@@ -93,10 +93,10 @@ mime = "0.3"
 httparse = "1.9"
 http = "1.2"
 http-body = "1.0"
-hyper = { version = "1.3", features = ["full", "http1", "http2", "tcp", "client", "server"] }
-tower = { version = "0.5", features = ["util", "layer", "limit", "timeout", "retry", "buffer", "load", "balance"] }
-tower-http = { version = "0.6", features = ["add-origin", "cors", "trace", "decompression", "compression", "auth", "classify", "set-header", "request-id", "propagate-header"] }
-axum = { version = "0.7", features = ["router", "handler", "extract", "response", "json", "form", "query", "multipart", "ws", "body", "routing", "middleware", "serve", "error", "extension", "http", "json", "body"] }
+hyper = { version = "1.3", features = ["full", "http1", "http2", "client", "server"] }
+tower = { version = "0.5", features = ["util", "limit", "timeout", "retry", "buffer", "load", "balance"] }
+tower-http = { version = "0.6", features = ["auth", "cors", "trace", "set-header", "request-id", "propagate-header", "compression-gzip", "decompression-gzip"] }
+axum = { version = "0.7", default-features = false, features = ["json", "http1", "tokio"] }
 socket2 = "0.5"
 mio = "1"
 nix = { version = "0.28", features = ["net", "fs", "process", "term", "signal"] }
