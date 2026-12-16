@@ -41,6 +41,11 @@ pub const DEFAULT_DRAIN_GRACE_S: u64 = 30;
 /// memory without limit. The refusal count exposed on `/health` stays
 /// exact; the log keeps only the most recent reasons.
 pub const MAX_REFUSAL_LOG_ENTRIES: usize = 1024;
+/// Per-entry bound for the refusal log: validation errors echo
+/// caller-controlled fields verbatim, so an unbounded reason could carry
+/// a whole request body into memory. Reasons are truncated to this many
+/// bytes when recorded.
+pub const MAX_REFUSAL_REASON_BYTES: usize = 512;
 
 /// The subset of the Task Store schema this surface owns writes for: the
 /// `tasks` and `transitions` tables exactly as `swarm/taskstore.py` defines
@@ -316,6 +321,32 @@ pub struct SwarmSurface {
     refusal_log: Mutex<Vec<String>>,
 }
 
+/// Decrements the in-flight counter when dropped, so a dropped dispatch
+/// future (e.g. the handler is aborted mid-write after a client
+/// disconnect) still releases its admission slot.
+struct InFlightGuard<'a> {
+    counter: &'a AtomicU64,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Truncates `s` to at most `max_bytes` bytes on a UTF-8 boundary,
+/// appending an ellipsis marker when truncation occurred.
+fn truncate_reason(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes.saturating_sub("…".len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
 fn now_s() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -476,7 +507,10 @@ impl SwarmSurface {
         if log.len() >= MAX_REFUSAL_LOG_ENTRIES {
             log.remove(0);
         }
-        log.push(format!("{}: {}", err.code, err.message));
+        log.push(truncate_reason(
+            &format!("{}: {}", err.code, err.message),
+            MAX_REFUSAL_REASON_BYTES,
+        ));
     }
 
     /// Records a body that never became a [`DispatchReq`] (malformed JSON,
@@ -661,8 +695,13 @@ impl SwarmSurface {
             self.record_refusal(&err);
             return Err(err);
         }
+        // Guard held across the await: dropping the future aborts
+        // `record_dispatch` but still releases the slot via `Drop`.
+        let _in_flight_guard = InFlightGuard {
+            counter: &self.in_flight,
+        };
         let result = self.record_dispatch(pool, req).await;
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        drop(_in_flight_guard);
         if let Err(err) = &result {
             self.record_refusal(err);
         }
@@ -1049,6 +1088,37 @@ mod tests {
         );
         assert!(log.iter().any(|r| r.contains("refusal 10")));
         assert!(!log.iter().any(|r| r.contains("refusal 0")));
+    }
+
+    #[test]
+    fn in_flight_guard_releases_slot_on_drop() {
+        // F-3: a dropped dispatch future must still release its slot.
+        let counter = AtomicU64::new(1);
+        let guard = InFlightGuard { counter: &counter };
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        drop(guard);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn refusal_log_truncates_oversized_reasons() {
+        // F-4: caller-controlled fields echoed into a reason must not
+        // blow up log memory; entries stay within the per-entry bound.
+        let surface = SwarmSurface::unavailable(
+            SwarmConfig {
+                store_path: PathBuf::from("/nonexistent/tasks.db"),
+                agents_path: PathBuf::from("/nonexistent/agents.json"),
+                max_in_flight: 4,
+                drain_grace: Duration::from_secs(30),
+            },
+            agents(),
+        );
+        let huge = "x".repeat(100_000);
+        surface.record_refusal(&SwarmError::new("E_INPUT", huge));
+        let log = surface.refusal_log();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].len() <= MAX_REFUSAL_REASON_BYTES);
+        assert_eq!(surface.refusals.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
