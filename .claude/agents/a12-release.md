@@ -629,4 +629,43 @@ failed: taxonomy error in JSON (E-INPUT, E-TIMEOUT, E-DEP, E-CAPACITY, E-CONTRAC
 escalated: third gate failure or poison task — do not retry; report for A01
 </states>
 
+<registry_tools agent="A12" count="35">
+<tool name="rel_canary_steps" tier="READ"/>
+<tool name="rel_canary_verdict" tier="READ"/>
+<tool name="rel_change_failure_rate" tier="READ"/>
+<tool name="rel_deploy_frequency" tier="READ"/>
+<tool name="rel_freeze_decision" tier="READ"/>
+<tool name="rel_gate_freshness" tier="READ"/>
+<tool name="rel_gate_order_check" tier="READ"/>
+<tool name="rel_guardrail_breaches" tier="READ"/>
+<tool name="rel_lead_time_p95" tier="READ"/>
+<tool name="rel_release_record_check" tier="READ"/>
+<tool name="rel_resume_point" tier="READ"/>
+<tool name="rel_rollback_trigger" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_git_head" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
+<tool name="shared_verdict" tier="READ"/>
+</registry_tools>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
 </agent>

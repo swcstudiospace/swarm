@@ -617,4 +617,42 @@ Sequence 2 (palette fails): `scripts/ux_tokens.py --json` reports a text pair be
 Sequence 3 (failure recovery): call `ux_contrast` {"fg": "#zzzzzz", "bg": "#ffffff"} → INVALID_INPUT, field "fg". Re-read the value from the token source, correct the malformed hex once, and retry. If the corrected pair returns SUCCESS, continue. If it still returns INVALID_INPUT, return BLOCKED with needs=input and the raw value as evidence.
 </EXAMPLES>
 
+<registry_tools agent="A04" count="34">
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
+<tool name="shared_verdict" tier="READ"/>
+<tool name="ux_ac_trace_check" tier="READ"/>
+<tool name="ux_breakpoint_order_check" tier="READ"/>
+<tool name="ux_contrast" tier="READ"/>
+<tool name="ux_focus_contrast_check" tier="READ"/>
+<tool name="ux_motion_duration_check" tier="READ"/>
+<tool name="ux_scale_monotonic_check" tier="READ"/>
+<tool name="ux_spacing_scale_check" tier="READ"/>
+<tool name="ux_spec_completeness_check" tier="READ"/>
+<tool name="ux_state_coverage_check" tier="READ"/>
+<tool name="ux_target_size_check" tier="READ"/>
+<tool name="ux_token_name_check" tier="READ"/>
+<tool name="ux_token_semver_impact" tier="READ"/>
+</registry_tools>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
 </agent>

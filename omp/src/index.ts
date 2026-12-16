@@ -12,7 +12,6 @@ import { swarmCommand } from "./commands.ts";
 import { callingAgent, inPlanMode, sessionAgent } from "./context.ts";
 import { GUARD_ERROR_PREFIX, type GuardFacts, guardToolCall, inSwarm, ORCHESTRATOR, parseSignerDenyPaths } from "./guard.ts";
 import { appendEngagement, engagementRecord, runtimeContext, swarmContext } from "./hooks.ts";
-import type { BeforeAgentStartResult, ExtensionContext, ExtensionFactory } from "./omp-api.ts";
 import { realmCommand } from "./realm_command.ts";
 import { type BarEvent, createSwarmBar, type SwarmBarOptions } from "./swarm_bar.ts";
 import { swarmHealthCommand, swarmResultsCommand, swarmStatusCommand } from "./swarm_status.ts";

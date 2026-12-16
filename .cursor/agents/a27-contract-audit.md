@@ -491,4 +491,43 @@ Poison task: repeated validation failure — quarantine + A01 escalation.
 Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
+<registry_tools agent="A27" count="35">
+<tool name="audit_classify_vulnerability" tier="READ"/>
+<tool name="audit_dedupe_findings" tier="READ"/>
+<tool name="audit_fix_verification" tier="READ"/>
+<tool name="audit_flashloan_profit" tier="READ"/>
+<tool name="audit_fuzz_adequacy" tier="READ"/>
+<tool name="audit_invariant_coverage" tier="READ"/>
+<tool name="audit_oracle_risk" tier="READ"/>
+<tool name="audit_reentrancy_order" tier="READ"/>
+<tool name="audit_report_completeness" tier="READ"/>
+<tool name="audit_role_centralization" tier="READ"/>
+<tool name="audit_score_severity" tier="READ"/>
+<tool name="audit_signature_replay" tier="READ"/>
+<tool name="audit_vault_inflation" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
+<tool name="shared_verdict" tier="READ"/>
+</registry_tools>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
 </agent>

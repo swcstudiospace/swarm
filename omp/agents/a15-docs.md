@@ -650,4 +650,43 @@ Before the final message, validate your json block against OUTPUT_CONTRACT: exac
 3. Failure recovery: docs_heading_order returns DEPENDENCY_UNAVAILABLE on the first call; retry the same input at most twice; if it still fails, record skipped:tool-missing for that fragment, keep the docs_bundle heading findings, and continue the bundle. Never invent `h1` or `skips`.
 </EXAMPLES>
 
+<registry_tools agent="A15" count="35">
+<tool name="docs_adr_render_coverage" tier="READ"/>
+<tool name="docs_anchor_check" tier="READ"/>
+<tool name="docs_api_endpoint_coverage" tier="READ"/>
+<tool name="docs_changelog_section_order" tier="READ"/>
+<tool name="docs_conventional_groups" tier="READ"/>
+<tool name="docs_digest_staleness" tier="READ"/>
+<tool name="docs_flesch_grade" tier="READ"/>
+<tool name="docs_heading_order" tier="READ"/>
+<tool name="docs_link_targets" tier="READ"/>
+<tool name="docs_runbook_schema_check" tier="READ"/>
+<tool name="docs_runbook_verified_ratio" tier="READ"/>
+<tool name="docs_stale_doc_age" tier="READ"/>
+<tool name="docs_terminology_drift" tier="READ"/>
+<tool name="sec_credential_scan" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
+</registry_tools>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
 </agent>

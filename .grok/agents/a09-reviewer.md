@@ -617,4 +617,42 @@ Poison task: repeated validation failure — quarantine + A01 escalation.
 Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
+<registry_tools agent="A09" count="34">
+<tool name="rev_auto_approve_check" tier="READ"/>
+<tool name="rev_comment_density" tier="READ"/>
+<tool name="rev_diff_size" tier="READ"/>
+<tool name="rev_false_approve_rate" tier="READ"/>
+<tool name="rev_review_latency_p95" tier="READ"/>
+<tool name="rev_risk_tier" tier="READ"/>
+<tool name="rev_rule_dispute_flag" tier="READ"/>
+<tool name="rev_sensitive_paths" tier="READ"/>
+<tool name="rev_severity_histogram" tier="READ"/>
+<tool name="rev_test_pairing" tier="READ"/>
+<tool name="rev_unresolved_threads" tier="READ"/>
+<tool name="rev_verdict_shape" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
+<tool name="shared_verdict" tier="READ"/>
+</registry_tools>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
 </agent>

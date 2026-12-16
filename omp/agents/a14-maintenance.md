@@ -639,4 +639,41 @@ Sequence 3 (failure recovery):
 3. Still unavailable: record the spec as skipped:tool-missing, mark the dependent patch.task `needs-triage`, and do not assign a pin class.
 </EXAMPLES>
 
+<registry_tools agent="A14" count="33">
+<tool name="maint_changelog_check" tier="READ"/>
+<tool name="maint_debt_priority" tier="READ"/>
+<tool name="maint_eol_distance" tier="READ"/>
+<tool name="maint_hotfix_decision" tier="READ"/>
+<tool name="maint_license_change" tier="READ"/>
+<tool name="maint_patch_deadline" tier="READ"/>
+<tool name="maint_patch_priority" tier="READ"/>
+<tool name="maint_semver_bump" tier="READ"/>
+<tool name="maint_spec_pin" tier="READ"/>
+<tool name="maint_stale_age" tier="READ"/>
+<tool name="maint_unpinned_count" tier="READ"/>
+<tool name="maint_version_affected" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
+</registry_tools>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
 </agent>

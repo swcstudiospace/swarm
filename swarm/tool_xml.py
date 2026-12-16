@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from typing import Any
 from xml.sax.saxutils import escape, quoteattr
 
-__all__ = ["render_tool_xml"]
+__all__ = ["render_agent_tools_xml", "render_tool_xml", "validate_agent_tools_xml"]
 
 LT = chr(60)
 GT = chr(62)
@@ -79,3 +79,73 @@ def _main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(_main())
+
+
+def render_agent_tools_xml(agent_id: str, tools: Iterable[object]) -> str:
+    """One agent's registry tools as a compact, deterministic XML block for its system prompt.
+
+    `<registry_tools>` lists each tool as one self-closing `<tool name tier/>` element (the prompt files have
+    a hard size budget, so purposes and schemas stay in the registry, reachable through the catalog tool);
+    `<tool_use_rule>` states the call contract the runtime's tool-usage gate enforces. Attribute values are escaped.
+    """
+    items = [tool for tool in (_as_tool(item) for item in tools) if tool is not None]
+    items.sort(key=lambda tool: str(tool.get("name") or ""))
+    lines = [LT + "registry_tools agent=" + quoteattr(agent_id) + ' count="' + str(len(items)) + '"' + GT]
+    for tool in items:
+        tier = tool.get("side_effect_tier")
+        lines.append(
+            "<tool name=" + quoteattr(_plain(tool.get("name")))
+            + " tier=" + quoteattr(tier if isinstance(tier, str) else "READ") + "/>"
+        )
+    lines.append(LT + "/registry_tools" + GT)
+    lines.append(
+        LT + "tool_use_rule" + GT
+        + "Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one "
+        "successful call to a listed tool must be recorded for this task, or the result is sent back for rework. "
+        "Never fabricate a tool result."
+        + LT + "/tool_use_rule" + GT
+    )
+    return "\n".join(lines)
+
+
+def validate_agent_tools_xml(text: str, agent_id: str, expected: Iterable[str]) -> list[str]:
+    """Problems in the `<registry_tools>` block of a generated agent prompt; [] when valid.
+
+    Checks (fail closed): the block exists exactly once and parses as well-formed XML with no DTD or entity
+    declarations; its `agent` matches; every tool has a non-empty `name` and `tier`; tool names are unique
+    and equal `expected`; `count` matches; and the `<tool_use_rule>` element follows the block.
+    """
+    import xml.etree.ElementTree as ET
+
+    open_tag, close_tag = LT + "registry_tools ", LT + "/registry_tools" + GT
+    if text.count(open_tag) != 1 or text.count(close_tag) != 1:
+        return [f"{agent_id}: expected exactly one registry_tools block"]
+    if LT + "!DOCTYPE" in text or LT + "!ENTITY" in text:
+        return [f"{agent_id}: DTD/ENTITY declarations are forbidden"]
+    start = text.index(open_tag)
+    end = text.index(close_tag) + len(close_tag)
+    try:
+        root = ET.fromstring(text[start:end])
+    except ET.ParseError as exc:
+        return [f"{agent_id}: registry_tools is not well-formed XML ({exc})"]
+    problems: list[str] = []
+    if root.get("agent") != agent_id:
+        problems.append(f"{agent_id}: registry_tools agent={root.get('agent')!r}")
+    names: list[str] = []
+    for tool in root.findall("tool"):
+        name = tool.get("name") or ""
+        names.append(name)
+        if not name:
+            problems.append(f"{agent_id}: a tool has no name")
+        if not tool.get("tier"):
+            problems.append(f"{agent_id}: {name or '?'} has no tier")
+    if len(names) != len(set(names)):
+        problems.append(f"{agent_id}: duplicate tool names")
+    wanted = sorted(expected)
+    if sorted(names) != wanted:
+        problems.append(f"{agent_id}: tool set differs from the registry (block {len(names)}, registry {len(wanted)})")
+    if root.get("count") != str(len(names)):
+        problems.append(f"{agent_id}: count={root.get('count')!r} but {len(names)} tools")
+    if LT + "tool_use_rule" + GT not in text[end:]:
+        problems.append(f"{agent_id}: tool_use_rule missing after registry_tools")
+    return problems
