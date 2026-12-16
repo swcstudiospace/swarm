@@ -109,7 +109,8 @@ def qualifying_calls(
     for ev in events:
         if ev.get("type") != "swarm.tool.call" or ev.get("correlation_id") != correlation_id:
             continue
-        if ev.get("msg_id") in exclude:  # already spent on another task of this plan
+        msg_id = ev.get("msg_id")
+        if not msg_id or msg_id in exclude:  # unidentifiable rows cannot be spent on one task; excluded rows are spent
             continue
         if ev.get("task_id") not in (None, "", task_id):
             continue

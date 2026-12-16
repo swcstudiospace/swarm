@@ -12,8 +12,9 @@ TOOL = "be_route_norm"  # registered, permitted_callers includes A05 and A06
 OTHER = "fe_a11y_probe_does_not_exist"
 
 
-def _ev(ts: str, *, tool: str = TOOL, caller: str = AGENT, state: str = "SUCCESS", task_id=None, corr: str = "c") -> dict:
-    return {"type": "swarm.tool.call", "ts": ts, "correlation_id": corr, "task_id": task_id,
+def _ev(ts: str, *, tool: str = TOOL, caller: str = AGENT, state: str = "SUCCESS", task_id=None, corr: str = "c",
+        msg_id="m-ev") -> dict:
+    return {"type": "swarm.tool.call", "ts": ts, "correlation_id": corr, "task_id": task_id, "msg_id": msg_id,
             "payload": {"tool": tool, "caller": caller, "state": state}}
 
 
@@ -50,6 +51,23 @@ def test_calls_before_the_latest_claim_do_not_count_after_rework():
     events = [_ev("2026-12-16T09:59:59Z"), _ev("2026-12-16T10:00:01Z")]
     assert _count(events) == 1
     assert _count(events, since=SINCE + 5) == 0
+
+
+def test_calls_without_msg_id_do_not_count_and_an_identified_call_is_spent_once():
+    """A row with missing/None/empty msg_id cannot be recorded in `spent`, so it must never qualify:
+    otherwise it would satisfy every task of the plan in turn. An identified call is spent on one task only."""
+    anon = _ev(T0, msg_id=None)
+    missing = {k: v for k, v in anon.items() if k != "msg_id"}
+    assert _count([anon]) == 0
+    assert _count([missing]) == 0
+    assert _count([_ev(T0, msg_id="")]) == 0
+    identified = _ev(T0, msg_id="m-spent")
+    spent: list[str] = []
+    kw = dict(agent_id=AGENT, task_id="T-1", correlation_id="c", since=SINCE, events=[identified], permitted=[TOOL],
+              policy=POLICY)
+    assert tool_usage.evaluate(capability="docs.bundle", spent=spent, **kw) == []
+    assert spent == ["m-spent"]
+    assert _count([identified], exclude=frozenset(spent)) == 0
 
 
 def test_per_capability_minimum_and_exempt_agents():

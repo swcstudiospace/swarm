@@ -1,22 +1,20 @@
 {
-  "briefHash": "3ee070fb952034cf7130d01cb3db6f3061c07d6acdf77ece78d78fc34a571957",
+  "briefHash": "24525a6a83e357cc43d5502e24ed9acaa1c3b3b2c3169d9006643c303756b1eb",
   "verdict": {
-    "briefHash": "3ee070fb952034cf7130d01cb3db6f3061c07d6acdf77ece78d78fc34a571957",
+    "briefHash": "24525a6a83e357cc43d5502e24ed9acaa1c3b3b2c3169d9006643c303756b1eb",
     "repo": "swcstudiospace/swarm",
     "pr": 152,
-    "headSha": "46aaf33297fb06dc3c3aa78e55f4f8677be32646",
+    "headSha": "b01b08f6af9c6fac953b08c96b0b577b14a79fbb",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 3.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
+      "openMajors": 1,
       "openMinors": 1,
       "openNits": 0,
       "minorDeduction": 0.5,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
@@ -27,16 +25,33 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 152,
-        "headSha": "46aaf33297fb06dc3c3aa78e55f4f8677be32646",
+        "headSha": "b01b08f6af9c6fac953b08c96b0b577b14a79fbb",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/tool_usage.py qualifying_calls/evaluate: rows without msg_id can qualify (ev.get('msg_id') is None never matches exclude) but evaluate only records spent for c.get('msg_id'), so a single msg_id-",
+        "body": "swarm/tool_usage.py qualifying_calls/evaluate: rows without msg_id can qualify (ev.get('msg_id') is None never matches exclude) but evaluate only records spent for c.get('msg_id'), so a single msg_id-less swarm.tool.call row can satisfy multiple tasks in the same correlation, violating the documented 'spent on one task only' guarantee in evaluate docstring and _tool_usage_findings exclude logic; tests show msg_id-less rows are valid inputs (test _ev helper).",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 152,
+        "headSha": "b01b08f6af9c6fac953b08c96b0b577b14a79fbb",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/tool_usage.py"
         },
-        "title": "The new gate treats `swarm.tool.call` run-log rows as proof that a registry tool was invoked, but acceptance is based solely on self-asserted fields in that ledger (`caller`, `tool`, `state`, optional",
-        "body": "The new gate treats `swarm.tool.call` run-log rows as proof that a registry tool was invoked, but acceptance is based solely on self-asserted fields in that ledger (`caller`, `tool`, `state`, optional `msg_id`, timestamp) with no registry-side invocation record, signature, or execution receipt in the checks shown. The assignment prompt also discloses the exact minimum and permitted tool names. A lazy or prompt-injected agent can therefore fabricate a SUCCESS/PARTIAL_SUCCESS row for a permitted tool (or omit `msg_id`, so `tool_usage_spent` is never populated and the same row can be replayed across tasks), and be accepted at IN_REVIEW without ever calling the registry tool.\n\nChain: 1) Attacker-controlled agent learns the required count and permitted tools from the assignment prompt/finding. 2) Instead of invoking the registry tool, it emits or replays a `swarm.tool.call`-shaped run-log row naming itself as caller, a permitted tool, and SUCCESS/PARTIAL_SUCCESS, timed after the task claim and with no or a reused `msg_id`. 3) `qualifying_calls`/`evaluate` count the row because they check only the row's self-asserted payload, correlation, timestamp, and permitted-tool name. 4) `_tool_usage_findings` returns no blocking finding, so intake accepts the result at IN_REVIEW.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: `qualifying_calls` in swarm/tool_usage.py validates only the untrusted ledger row fields, while `evaluate` records spend only from optional `msg_id` values; no independent registry execution evidence is consulted.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Gate accepts self-asserted ledger rows and the single-task spend lock is skipped for rows that omit msg_id (qualifying_calls tolerates a missing msg_id and evaluate only appends to spent when c.get('m",
+        "body": "Gate accepts self-asserted ledger rows and the single-task spend lock is skipped for rows that omit msg_id (qualifying_calls tolerates a missing msg_id and evaluate only appends to spent when c.get('msg_id') is truthy). A single forged swarm.tool.call row with task_id=null/empty and no msg_id therefore satisfies every IN_REVIEW in the same correlation_id whose claim timestamp it follows, while the ledger records no tool_usage_spent entry for it, bypassing the intended per-task reuse prevention that the registry emit path relies on. Earlier calls are also reusable across tasks because qualifying_calls attributes rows with no task_id to any task in the correlation. This defeats the new intake control without any registry tool invocation.\n\nChain: 1. Attacker-controlled or prompt-injected agent learns the required count and permitted tool names from the assignment prompt (required_tools_note lists them verbatim). 2. Instead of calling the registry tool, it appends one swarm.tool.call-shaped row to the run-log ledger for the active correlation_id with payload {caller=<self>, tool=<permitted>, state=SUCCESS}, ts at/after the latest IN_PROGRESS transition, task_id omitted/null, and msg_id omitted. 3. _tool_usage_findings reads the ledger via runlog.read_events and passes it to tool_usage.evaluate; qualifying_calls counts the row for the current task (caller/tool/state checks, correlation match, task_id in (None, '', task_id), stamp >= floored claim time, msg_id not in exclude). evaluate sees seen>=needed and appends nothing to spent (no msg_id), so the caller writes no tool_usage_spent note. 4. For the next task in the same correlation, spent_elsewhere again lacks any id for that row, exclude is still empty for it, the same row qualifies again, and _tool_usage_findings returns no finding, so apply_result advances the task to IN_REVIEW. Repeating 3–4 lets one forged row satisfy the gate for the whole plan.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: qualifying_calls explicitly accepts ev.get('task_id') in (None, '', task_id) and missing msg_id, while evaluate records spend only from optional msg_id values, so task_id-less and msg_id-less rows can never be attributed or excluded on a later task.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -49,12 +64,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 6 files"
+        "detail": "4 parts across 7 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 5 confidence 0.9"
+        "detail": "score 4 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -74,7 +89,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -183,33 +198,31 @@
         }
       ]
     },
-    "synthesisAt": 1797410815403,
-    "signature": "9c5f79ade2abdb8dfcc68148709434b6aebeed424abdeb93c087bb090ad4d90d"
+    "synthesisAt": 1797411582198,
+    "signature": "9a8fce2a524856d91897a7b9844a57be84d3253d5fb7b513658ad3ca1b81e4e8"
   },
   "panelScore": {
-    "score": 4,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 1,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 1,
-    "openMinors": 2,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -227,7 +240,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -238,12 +251,12 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/tool_usage.py|security|The new gate treats `swarm.tool.call` run-log rows as proof that a registry tool was invoked, but acceptance is based so"
+      "swarm/tool_usage.py|security|Gate accepts self-asserted ledger rows and the single-task spend lock is skipped for rows that omit msg_id (qualifying_c",
+      "|correctness|swarm/tool_usage.py qualifying_calls/evaluate: rows without msg_id can qualify (ev.get('msg_id') is None never matches e"
     ],
     "incumbentOnly": [
-      "swarm/tool_usage.py|correctness|Assignment prompt shows required_tools_note in warn mode too (gate_mode() != 'off' includes 'warn'), but the note states",
-      "swarm/tool_usage.py|correctness|When the agent has no permitted registry tools but the policy still requires calls (needed>0, names empty), required_too",
-      "swarm/tool_usage.py|security|The tool-use gate promises a call is spent on one task only (swarm/tool_usage.py evaluate docstring, swarm/results.py _t"
+      "swarm/tool_usage.py|correctness|qualifying_calls/evaluate only exclude/record msg_id; a qualifying swarm.tool.call row with missing/empty msg_id is coun",
+      "swarm/tool_usage.py|security|Tool-use acceptance rests entirely on self-asserted run-log fields (caller, tool, state, correlation/task, timestamp) th"
     ]
   },
   "perLens": [
@@ -256,9 +269,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -284,7 +297,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-152-46aaf33297fb",
+    "runId": "ci-swcstudiospace/swarm-152-b01b08f6af9c",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
