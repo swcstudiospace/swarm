@@ -606,12 +606,13 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
         bundle_note = ""
     recall_note = recall_section(task, store)
     tool_note = ""
-    if tool_usage.gate_mode() != "off" and not notes.get("gate"):
+    _mode = tool_usage.gate_mode()
+    if _mode != "off" and not notes.get("gate"):
         from swarm.tool_registry import load_document
 
         tool_note = tool_usage.required_tools_note(
             agent["id"], str(task["capability"]), tool_usage.permitted_tools(load_document(), agent["id"]),
-            tool_usage.load_policy())
+            tool_usage.load_policy(), mode=_mode)
     fabric_line = fabric_frontier_line(repo, task["correlation_id"], notes)
     fabric_note = f"{fabric_line}\n" if fabric_line else ""
     return (

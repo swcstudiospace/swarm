@@ -1,20 +1,22 @@
 {
-  "briefHash": "bb4f6c790be774933ebbdf3fa32aa3fed9943a8325807aeccbc60886d2d989eb",
+  "briefHash": "3ee070fb952034cf7130d01cb3db6f3061c07d6acdf77ece78d78fc34a571957",
   "verdict": {
-    "briefHash": "bb4f6c790be774933ebbdf3fa32aa3fed9943a8325807aeccbc60886d2d989eb",
+    "briefHash": "3ee070fb952034cf7130d01cb3db6f3061c07d6acdf77ece78d78fc34a571957",
     "repo": "swcstudiospace/swarm",
-    "pr": 148,
-    "headSha": "d068a9a82bd5924ead8fe449704129063847e21a",
+    "pr": 152,
+    "headSha": "46aaf33297fb06dc3c3aa78e55f4f8677be32646",
     "round": 1,
     "score": {
-      "score": 3.5,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 1,
+      "openMajors": 0,
       "openMinors": 1,
       "openNits": 0,
       "minorDeduction": 0.5,
-      "caps": [],
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
@@ -24,34 +26,17 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 148,
-        "headSha": "d068a9a82bd5924ead8fe449704129063847e21a",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/tool_envelope.py: render_envelope passes caller-controlled correlation and error dict keys through _ordered into _attrs without validating attribute names, so a key like 'a b' or 'x\"><' breaks a",
-        "body": "swarm/tool_envelope.py: render_envelope passes caller-controlled correlation and error dict keys through _ordered into _attrs without validating attribute names, so a key like 'a b' or 'x\"><' breaks attribute syntax and yields malformed XML; docs allow only phase/step/worker/attempt and code/category/retryable/side_effects, but extra keys are emitted verbatim instead of rejected or dropped.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 148,
-        "headSha": "d068a9a82bd5924ead8fe449704129063847e21a",
+        "pr": 152,
+        "headSha": "46aaf33297fb06dc3c3aa78e55f4f8677be32646",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/tool_envelope.py"
+          "path": "swarm/tool_usage.py"
         },
-        "title": "render_envelope emits arbitrary caller-supplied dict keys from correlation and error verbatim as XML attribute names, allowing forged attributes on CORRELATION/ERROR elements that receivers trust for ",
-        "body": "render_envelope emits arbitrary caller-supplied dict keys from correlation and error verbatim as XML attribute names, allowing forged attributes on CORRELATION/ERROR elements that receivers trust for retry/blocker decisions.\n\nChain: 1. Attacker influences tool metadata/error fields copied into correlation or error dicts (untrusted caller-controlled keys). 2. render_envelope calls _ordered() which appends any key not in the allowlist (sorted) without name validation and _attrs() emits ' '+name+'='+quoteattr(value) verbatim. 3. A key like 'category=\"hitl-blocker\" x' renders as valid XML category=\"hitl-blocker\" x=\"value\", forging an attribute while bypassing render value validation (category/retryable/side_effects checks only read dict.get). 4. Receiver parse_envelope returns dict(attrib) verbatim for correlation/error and branches on forged category/retryable/side_effects, causing wrong retry, suppressed human escalation, or incorrect side-effects handling; keys with quotes/spaces otherwise break XML syntax into malformed envelopes.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _ordered() explicitly extends with sorted arbitrary keys beyond phase/step/worker/attempt and code/category/retryable/side_effects allowlists, and render validates only values for the three enumerated fields, never key names.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "The new gate treats `swarm.tool.call` run-log rows as proof that a registry tool was invoked, but acceptance is based solely on self-asserted fields in that ledger (`caller`, `tool`, `state`, optional",
+        "body": "The new gate treats `swarm.tool.call` run-log rows as proof that a registry tool was invoked, but acceptance is based solely on self-asserted fields in that ledger (`caller`, `tool`, `state`, optional `msg_id`, timestamp) with no registry-side invocation record, signature, or execution receipt in the checks shown. The assignment prompt also discloses the exact minimum and permitted tool names. A lazy or prompt-injected agent can therefore fabricate a SUCCESS/PARTIAL_SUCCESS row for a permitted tool (or omit `msg_id`, so `tool_usage_spent` is never populated and the same row can be replayed across tasks), and be accepted at IN_REVIEW without ever calling the registry tool.\n\nChain: 1) Attacker-controlled agent learns the required count and permitted tools from the assignment prompt/finding. 2) Instead of invoking the registry tool, it emits or replays a `swarm.tool.call`-shaped run-log row naming itself as caller, a permitted tool, and SUCCESS/PARTIAL_SUCCESS, timed after the task claim and with no or a reused `msg_id`. 3) `qualifying_calls`/`evaluate` count the row because they check only the row's self-asserted payload, correlation, timestamp, and permitted-tool name. 4) `_tool_usage_findings` returns no blocking finding, so intake accepts the result at IN_REVIEW.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: `qualifying_calls` in swarm/tool_usage.py validates only the untrusted ledger row fields, while `evaluate` records spend only from optional `msg_id` values; no independent registry execution evidence is consulted.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -64,12 +49,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "5 parts across 7 files"
+        "detail": "3 parts across 6 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 3 confidence 0.85"
+        "detail": "score 5 confidence 0.9"
       },
       {
         "stage": "claude",
@@ -89,7 +74,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -198,31 +183,33 @@
         }
       ]
     },
-    "synthesisAt": 1797340623892,
-    "signature": "93823f2cbb5c852d8199a55b3be5650df56b123c9b0dd35dafa0324c6e1e8cb4"
+    "synthesisAt": 1797410815403,
+    "signature": "9c5f79ade2abdb8dfcc68148709434b6aebeed424abdeb93c087bb090ad4d90d"
   },
   "panelScore": {
-    "score": 3.5,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
+    "openMajors": 0,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
-    "caps": [],
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3.5,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 1,
-    "openMinors": 1,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -240,7 +227,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -251,12 +238,12 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/tool_envelope.py|security|render_envelope emits arbitrary caller-supplied dict keys from correlation and error verbatim as XML attribute names, al",
-      "|correctness|swarm/tool_envelope.py: render_envelope passes caller-controlled correlation and error dict keys through _ordered into _"
+      "swarm/tool_usage.py|security|The new gate treats `swarm.tool.call` run-log rows as proof that a registry tool was invoked, but acceptance is based so"
     ],
     "incumbentOnly": [
-      "swarm/tool_envelope.py|correctness|_ordered appends any correlation/error dict keys not in the documented allowlists (phase/step/worker/attempt and code/ca",
-      "swarm/tool_envelope.py|security|swarm/tool_envelope.py render_envelope/_attrs emits caller-controlled correlation and error dict keys verbatim as XML at"
+      "swarm/tool_usage.py|correctness|Assignment prompt shows required_tools_note in warn mode too (gate_mode() != 'off' includes 'warn'), but the note states",
+      "swarm/tool_usage.py|correctness|When the agent has no permitted registry tools but the policy still requires calls (needed>0, names empty), required_too",
+      "swarm/tool_usage.py|security|The tool-use gate promises a call is spent on one task only (swarm/tool_usage.py evaluate docstring, swarm/results.py _t"
     ]
   },
   "perLens": [
@@ -269,9 +256,9 @@
     },
     {
       "lens": "ember",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -297,7 +284,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-148-d068a9a82bd5",
+    "runId": "ci-swcstudiospace/swarm-152-46aaf33297fb",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

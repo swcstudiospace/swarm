@@ -143,9 +143,10 @@ def evaluate(
     A call is spent on one task only: `exclude` holds the `msg_id`s already spent elsewhere in the plan, and on success
     the `msg_id`s this task spent are appended to `spent` (when given) so the caller can record them."""
     needed = min_calls(policy, agent_id, capability)
-    if needed == 0:
-        return []
     tools = sorted(set(permitted))
+    if needed == 0 or not tools:
+        # No permitted tools => exempt (F-2): the agent can never make a qualifying call, so do not set it up to fail.
+        return []
     calls = qualifying_calls(
         events, agent_id=agent_id, correlation_id=correlation_id, task_id=task_id, permitted=tools, since=since,
         exclude=exclude,
@@ -167,16 +168,24 @@ def evaluate(
     ]
 
 
-def required_tools_note(agent_id: str, capability: str, tools: Iterable[str], policy: Mapping[str, Any]) -> str:
-    """The assignment-prompt section naming the required tool calls; '' when the agent owes none."""
+def required_tools_note(agent_id: str, capability: str, tools: Iterable[str], policy: Mapping[str, Any], mode: str = "on") -> str:
+    """The assignment-prompt section naming the required tool calls; '' when the agent owes none.
+
+    `mode` is the gate mode (`off`/`warn`/`on`); the consequence sentence matches it: `warn` reports but does not block.
+    An agent with no permitted tools is exempt (evaluate() returns no finding), so no note is emitted for it either."""
     needed = min_calls(policy, agent_id, capability)
     names = sorted(set(tools))
     if needed == 0 or not names:
+        # `not names` is exempt (F-2): the agent cannot make a qualifying call, so quiet is correct.
         return ""
     listed = ", ".join(names[:12]) + (", ..." if len(names) > 12 else "")
+    consequence = (
+        "A shortfall is reported but does not block IN_REVIEW.\n"
+        if mode == "warn"
+        else "A result with no recorded tool call is sent back for rework.\n"
+    )
     return (
         "\n## Required tool use\n"
         f"Before reporting IN_REVIEW, make at least {needed} successful registry call(s) with `swarm_tool_call` "
-        f"(find them with `swarm_catalog`). Your tools: {listed}. A result with no recorded tool call is sent back "
-        "for rework.\n"
+        f"(find them with `swarm_catalog`). Your tools: {listed}. {consequence}"
     )

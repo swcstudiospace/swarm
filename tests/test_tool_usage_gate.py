@@ -85,6 +85,27 @@ def test_required_tools_note_names_tools_and_is_empty_for_exempt():
     assert tool_usage.required_tools_note("A01", "docs.bundle", [TOOL], POLICY) == ""
 
 
+def test_agent_with_no_permitted_tools_is_exempt():
+    """F-2: an agent owed calls but permitted no tools can never qualify; evaluate exempts it and the note stays empty."""
+    ev = [_ev(T0)]
+    kw = dict(agent_id=AGENT, task_id="T-1", correlation_id="c", since=SINCE, events=[], permitted=[], policy=POLICY)
+    assert tool_usage.evaluate(capability="docs.bundle", **kw) == []
+    assert tool_usage.evaluate(capability="code.backend", **kw) == []
+    # even with calls they made before being de-permitted, no finding is possible
+    assert tool_usage.evaluate(capability="docs.bundle", **{**kw, "events": ev}) == []
+    assert tool_usage.required_tools_note(AGENT, "docs.bundle", [], POLICY) == ""
+
+
+def test_required_tools_note_consequence_matches_mode():
+    """F-3: the note must not promise a block when the gate is warn."""
+    on_note = tool_usage.required_tools_note(AGENT, "docs.bundle", [TOOL], POLICY, mode="on")
+    warn_note = tool_usage.required_tools_note(AGENT, "docs.bundle", [TOOL], POLICY, mode="warn")
+    assert "sent back for rework" in on_note
+    assert "sent back for rework" not in warn_note
+    assert "does not block IN_REVIEW" in warn_note
+    assert TOOL in warn_note
+
+
 # ---- integration through apply_result ---------------------------------------------------------------------------------
 
 class Rig:
