@@ -92,6 +92,7 @@ from swarm.manifest import get_agent, by_capability  # noqa: E402
 from swarm.blast_radius import join_result_text, lane_section, prepare_slice_worktree, take_agent_slot  # noqa: E402
 from swarm.envelope import build_envelope, sign_envelope  # noqa: E402
 from swarm.paths import swarm_dir, latest_correlation, logging_paths  # noqa: E402
+from swarm import tool_usage  # noqa: E402
 from swarm.runlog import log_phase  # noqa: E402  # logger unit: phases
 from swarm.errors import SwarmError, ErrorCode, ErrorHandler  # noqa: E402
 from swarm.gates import SEVERITIES  # noqa: E402
@@ -604,6 +605,14 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
         workbook_note += bundle_note
         bundle_note = ""
     recall_note = recall_section(task, store)
+    tool_note = ""
+    _mode = tool_usage.gate_mode()
+    if _mode != "off" and not notes.get("gate"):
+        from swarm.tool_registry import load_document
+
+        tool_note = tool_usage.required_tools_note(
+            agent["id"], str(task["capability"]), tool_usage.permitted_tools(load_document(), agent["id"]),
+            tool_usage.load_policy(), mode=_mode)
     fabric_line = fabric_frontier_line(repo, task["correlation_id"], notes)
     fabric_note = f"{fabric_line}\n" if fabric_line else ""
     return (
@@ -622,7 +631,7 @@ Swarm runtime lives at {ROOT} (scripts: `python3 {ROOT}/scripts/<script>.py --ro
 
 ## Upstream artifacts
 {upstream_context(store, task)}{handoffs}{handover_note}
-{gate_note}{rework}
+{gate_note}{rework}{tool_note}
 
 Execute the task per your agent instructions and finish with your summary and the single ```json result block."""
     )
