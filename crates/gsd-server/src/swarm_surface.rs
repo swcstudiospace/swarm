@@ -36,6 +36,11 @@ pub const MAX_IN_FLIGHT_CEILING: u32 = 32;
 /// Default drain grace for the swarm surface (design section A: swarm tasks
 /// are longer than chat turns, so the chat pool's 5s becomes 30s here).
 pub const DEFAULT_DRAIN_GRACE_S: u64 = 30;
+/// Upper bound on the in-memory refusal log: the oldest entries are evicted
+/// past this so a caller spamming invalid dispatches cannot grow server
+/// memory without limit. The refusal count exposed on `/health` stays
+/// exact; the log keeps only the most recent reasons.
+pub const MAX_REFUSAL_LOG_ENTRIES: usize = 1024;
 
 /// The subset of the Task Store schema this surface owns writes for: the
 /// `tasks` and `transitions` tables exactly as `swarm/taskstore.py` defines
@@ -467,10 +472,25 @@ impl SwarmSurface {
 
     fn record_refusal(&self, err: &SwarmError) {
         self.refusals.fetch_add(1, Ordering::Relaxed);
-        self.refusal_log
-            .lock()
-            .unwrap()
-            .push(format!("{}: {}", err.code, err.message));
+        let mut log = self.refusal_log.lock().unwrap();
+        if log.len() >= MAX_REFUSAL_LOG_ENTRIES {
+            log.remove(0);
+        }
+        log.push(format!("{}: {}", err.code, err.message));
+    }
+
+    /// Records a body that never became a [`DispatchReq`] (malformed JSON,
+    /// missing/wrong-typed fields, wrong content type) as a typed `E_INPUT`
+    /// refusal, so boundary parse failures get the same `{error, code}`
+    /// body and audit entry as every other refusal instead of the
+    /// extractor's default reply. Returns the error to send.
+    pub fn record_malformed_body(&self, detail: &str) -> SwarmError {
+        let err = SwarmError::new(
+            "E_INPUT",
+            format!("malformed dispatch request: {detail}"),
+        );
+        self.record_refusal(&err);
+        err
     }
 
     /// Begins drain: new dispatches are refused with a recorded typed error;
@@ -1005,6 +1025,30 @@ mod tests {
         let mut bad = req();
         bad.initial_transition = Some("DONE".into());
         assert_eq!(surface.validate(&bad).unwrap_err().code, "E_CONTRACT");
+    }
+
+    #[test]
+    fn refusal_log_evicts_oldest_past_cap() {
+        let surface = SwarmSurface::unavailable(
+            SwarmConfig {
+                store_path: PathBuf::from("/nonexistent/tasks.db"),
+                agents_path: PathBuf::from("/nonexistent/agents.json"),
+                max_in_flight: 4,
+                drain_grace: Duration::from_secs(30),
+            },
+            agents(),
+        );
+        for i in 0..(MAX_REFUSAL_LOG_ENTRIES + 10) {
+            surface.record_refusal(&SwarmError::new("E_INPUT", format!("refusal {i}")));
+        }
+        let log = surface.refusal_log();
+        assert_eq!(log.len(), MAX_REFUSAL_LOG_ENTRIES);
+        assert_eq!(
+            surface.refusals.load(Ordering::Relaxed),
+            (MAX_REFUSAL_LOG_ENTRIES + 10) as u64
+        );
+        assert!(log.iter().any(|r| r.contains("refusal 10")));
+        assert!(!log.iter().any(|r| r.contains("refusal 0")));
     }
 
     #[tokio::test]

@@ -105,6 +105,25 @@ async fn call(
     )
 }
 
+async fn call_raw(router: Router, uri: &str, raw: &str) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("authorization", "Bearer [REDACTED]")
+        .header("content-type", "application/json")
+        .body(Body::from(raw.to_string()))
+        .expect("request builds");
+    let response = router.oneshot(request).await.expect("router responds");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body collects");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
 fn dispatch_body(task_id: &str) -> Value {
     json!({
         "task_id": task_id,
@@ -180,6 +199,33 @@ async fn dispatch_records_task_and_get_reads_it_back() {
     let (status, body) = call(s.router.clone(), "GET", "/swarm/tasks/SWU-nope", None, true).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["code"], "E_NOT_FOUND");
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[tokio::test]
+async fn malformed_body_is_a_typed_recorded_refusal() {
+    let s = scratch(4).await;
+    // Unparseable JSON: the extractor default would be a plain-text 400;
+    // the surface must answer with its typed {error, code} body instead,
+    // and record the refusal like every other one.
+    let (status, body) = call_raw(s.router.clone(), "/swarm/dispatch", "{").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "E_INPUT");
+    // Valid JSON missing required fields hits the same typed refusal.
+    let (status, body) = call_raw(
+        s.router.clone(),
+        "/swarm/dispatch",
+        r#"{"task_id": "SWU-raw-1"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "E_INPUT");
+    assert!(s
+        .surface
+        .refusal_log()
+        .iter()
+        .any(|r| r.contains("E_INPUT")));
+    assert_eq!(s.surface.health().refusals, 2);
     let _ = std::fs::remove_dir_all(&s.dir);
 }
 

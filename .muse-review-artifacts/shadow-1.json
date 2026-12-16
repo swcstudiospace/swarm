@@ -1,95 +1,28 @@
 {
-  "briefHash": "55a18efdd961e7b3035e831f99dd926a850083dd191a5c503407e15139bdf5b3",
+  "briefHash": "cf9fdd8172f4066d7e50c65382581bfcbf73330940157413019f9d5a277be40f",
   "verdict": {
-    "briefHash": "55a18efdd961e7b3035e831f99dd926a850083dd191a5c503407e15139bdf5b3",
+    "briefHash": "cf9fdd8172f4066d7e50c65382581bfcbf73330940157413019f9d5a277be40f",
     "repo": "swcstudiospace/swarm",
     "pr": 157,
-    "headSha": "2d4f78988dd9fb4228a529840fb4fe9085dc826c",
+    "headSha": "3717cfa045ee869677621591b89ee2cedfd0ec3f",
     "round": 1,
     "score": {
-      "score": 1,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 4,
+      "openMajors": 0,
       "openMinors": 0,
       "openNits": 0,
       "minorDeduction": 0,
-      "caps": [],
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "2d4f78988dd9fb4228a529840fb4fe9085dc826c",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "record_dispatch inserts the NULL->CREATED transition row after the CREATED->VALIDATED and VALIDATED->PLANNED rows, so rows ordered by id show CREATED last instead of first, breaking the claimed orch_p",
-        "body": "record_dispatch inserts the NULL->CREATED transition row after the CREATED->VALIDATED and VALIDATED->PLANNED rows, so rows ordered by id show CREATED last instead of first, breaking the claimed orch_plan audit order",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "2d4f78988dd9fb4228a529840fb4fe9085dc826c",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "get_task returns E_INPUT / E_UNAVAILABLE / E_NOT_FOUND without record_refusal, so those refusals never increment health refusals or enter refusal_log despite the module promise that every refusal is r",
-        "body": "get_task returns E_INPUT / E_UNAVAILABLE / E_NOT_FOUND without record_refusal, so those refusals never increment health refusals or enter refusal_log despite the module promise that every refusal is recorded",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "2d4f78988dd9fb4228a529840fb4fe9085dc826c",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "SwarmSurface::open silently continues past manifest agent entries without an id and defaults missing capabilities to empty via unwrap_or_default instead of failing closed as its header promises",
-        "body": "SwarmSurface::open silently continues past manifest agent entries without an id and defaults missing capabilities to empty via unwrap_or_default instead of failing closed as its header promises",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "2d4f78988dd9fb4228a529840fb4fe9085dc826c",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "transition returns E_UNAVAILABLE when pool is None without record_refusal, same undercount as get_task and inconsistent with dispatch's refusal recording",
-        "body": "transition returns E_UNAVAILABLE when pool is None without record_refusal, same undercount as get_task and inconsistent with dispatch's refusal recording",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
@@ -99,7 +32,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 2 confidence 0.85"
+        "detail": "score 5 confidence 0.92"
       },
       {
         "stage": "claude",
@@ -128,8 +61,8 @@
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -228,28 +161,30 @@
         }
       ]
     },
-    "synthesisAt": 1797462318850,
-    "signature": "7dc3459604864dae4f6f6d62a0bed980bcfe62af311807d59abbbd61c6c9e674"
+    "synthesisAt": 1797465116661,
+    "signature": "9f89442e5cf4863635389be3d5ebfdfadc6a57ecbd64f06b9066eb490051a9bc"
   },
   "panelScore": {
-    "score": 1,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
+    "openMajors": 0,
     "openMinors": 0,
     "openNits": 0,
     "minorDeduction": 0,
-    "caps": [],
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
+    "openMajors": 0,
     "openMinors": 4,
     "openNits": 0,
     "minorDeduction": 2,
@@ -280,19 +215,12 @@
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "|correctness|SwarmSurface::open silently continues past manifest agent entries without an id and defaults missing capabilities to emp",
-      "|correctness|get_task returns E_INPUT / E_UNAVAILABLE / E_NOT_FOUND without record_refusal, so those refusals never increment health ",
-      "|correctness|record_dispatch inserts the NULL->CREATED transition row after the CREATED->VALIDATED and VALIDATED->PLANNED rows, so ro",
-      "|correctness|transition returns E_UNAVAILABLE when pool is None without record_refusal, same undercount as get_task and inconsistent "
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-server/src/swarm_surface.rs|correctness|Audit inserts hardcode actor 'A01' and reason 'brief validated by A01' regardless of req.agent, so dispatches assigned t",
-      "crates/gsd-server/src/swarm_surface.rs|correctness|SwarmSurface::open silently skips agent entries without an id (continue) and defaults missing capabilities to empty whil",
-      "crates/gsd-server/src/swarm_surface.rs|correctness|get_task returns E_INPUT/E_NOT_FOUND/E_UNAVAILABLE without calling record_refusal, and transition's store-error paths do",
-      "crates/gsd-server/src/swarm_surface.rs|correctness|record_dispatch inserts the NULL->CREATED creation audit row after the CREATED->VALIDATED and VALIDATED->PLANNED rows, s",
-      "crates/gsd-server/src/swarm_surface.rs|security|Any bearer-token caller can dispatch to any agent on the manifest and, via initial_transition, move a new task PLANNED->",
-      "crates/gsd-server/src/swarm_surface.rs|security|GET /swarm/tasks/{id} discloses task existence and metadata to any bearer-token holder, but its refusals (E_INPUT / E_NO"
+      "crates/gsd-server/src/lib.rs|correctness|Malformed JSON or missing/wrong-typed DispatchReq fields are rejected by Axum's Json extractor before swarm_dispatch run",
+      "crates/gsd-server/src/swarm_surface.rs|runtime|record_refusal pushes a formatted string into refusal_log on every refusal with no bound or eviction, while production c",
+      "crates/gsd-server/src/swarm_surface.rs|security|Single server-wide bearer token is not bound to any agent or caller principal, but dispatch trusts the client-supplied `",
+      "crates/gsd-server/src/swarm_surface.rs|security|Task ids are fully caller-chosen and globally unique via INSERT, while in-flight admission is a single global counter (d"
     ]
   },
   "perLens": [
@@ -305,9 +233,9 @@
     },
     {
       "lens": "ember",
-      "raised": 4,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -333,7 +261,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-157-2d4f78988dd9",
+    "runId": "ci-swcstudiospace/swarm-157-3717cfa045ee",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

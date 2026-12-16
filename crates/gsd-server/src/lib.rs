@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::{
-    extract::{Path, Request, State},
+    extract::{rejection::JsonRejection, Path, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -415,7 +415,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResp> {
 async fn swarm_dispatch(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<swarm_surface::DispatchReq>,
+    payload: Result<Json<swarm_surface::DispatchReq>, JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
     if let Some(resp) = check_auth(&state, &headers) {
         return resp;
@@ -425,6 +425,16 @@ async fn swarm_dispatch(
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "swarm surface not configured", "code": "E_UNAVAILABLE" })),
         );
+    };
+    let req = match payload {
+        Ok(Json(req)) => req,
+        Err(rejection) => {
+            let err = swarm.record_malformed_body(&rejection.to_string());
+            return (
+                StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                Json(swarm_surface::error_body(&err)),
+            );
+        }
     };
     match swarm.dispatch(&req).await {
         Ok(resp) => (
