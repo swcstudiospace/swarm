@@ -1,16 +1,16 @@
 {
-  "briefHash": "624b3293dee45e42dae4494c078ec012b877d18d517ce0e865e30e50a9473762",
+  "briefHash": "9c0fce3212261bd7a2a9f3dcde111a130f8d1806d7374c257a55324d3926378c",
   "verdict": {
-    "briefHash": "624b3293dee45e42dae4494c078ec012b877d18d517ce0e865e30e50a9473762",
+    "briefHash": "9c0fce3212261bd7a2a9f3dcde111a130f8d1806d7374c257a55324d3926378c",
     "repo": "swcstudiospace/swarm",
     "pr": 154,
-    "headSha": "c2c9e52d02164a6cd5485d78e7c1da322a567ed3",
+    "headSha": "f747bd878d93852d30df0a8b13db70e7a4cff14b",
     "round": 1,
     "score": {
-      "score": 2,
+      "score": 0,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
+      "openMajors": 5,
       "openMinors": 0,
       "openNits": 0,
       "minorDeduction": 0,
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 154,
-        "headSha": "c2c9e52d02164a6cd5485d78e7c1da322a567ed3",
+        "headSha": "f747bd878d93852d30df0a8b13db70e7a4cff14b",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/gsd_server_client.py submit(): return str(body.get(\"outcome\", \"\")) returns '' when 200/202 body lacks outcome, masking contract violation instead of raising SwarmError E_CONTRACT as result() doe",
-        "body": "swarm/gsd_server_client.py submit(): return str(body.get(\"outcome\", \"\")) returns '' when 200/202 body lacks outcome, masking contract violation instead of raising SwarmError E_CONTRACT as result() does for malformed bodies.",
+        "title": "swarm/gsd_server_client.py GsdServerClient.__init__ uses urllib.request.build_opener(_NoRedirectHandler()) which includes the default ProxyHandler honoring http_proxy env, so loopback requests carryin",
+        "body": "swarm/gsd_server_client.py GsdServerClient.__init__ uses urllib.request.build_opener(_NoRedirectHandler()) which includes the default ProxyHandler honoring http_proxy env, so loopback requests carrying the Bearer token can be proxied off-host, breaking the loopback-only guarantee and leaking the token; it should disable proxies (ProxyHandler({})).",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 154,
-        "headSha": "c2c9e52d02164a6cd5485d78e7c1da322a567ed3",
+        "headSha": "f747bd878d93852d30df0a8b13db70e7a4cff14b",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/gsd_server_client.py _request(): only catches URLError/TimeoutError/OSError; http.client.HTTPException such as IncompleteRead/BadStatusLine from opener.open/resp.read and ValueError for invalid ",
-        "body": "swarm/gsd_server_client.py _request(): only catches URLError/TimeoutError/OSError; http.client.HTTPException such as IncompleteRead/BadStatusLine from opener.open/resp.read and ValueError for invalid port/URL escape as raw exceptions instead of SwarmError E_DEP/E_CONTRACT.",
+        "title": "swarm/gsd_server_client.py cancel_thread() defaults missing members to [] via body.get(\"removed\", [])/body.get(\"signalled\", []), so a 200 body omitting removed/signalled returns {'removed': 0, 'signal",
+        "body": "swarm/gsd_server_client.py cancel_thread() defaults missing members to [] via body.get(\"removed\", [])/body.get(\"signalled\", []), so a 200 body omitting removed/signalled returns {'removed': 0, 'signalled': 0} instead of SwarmError E_CONTRACT, masking the contract violation inconsistently with submit/result strictness.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,12 +59,46 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 154,
-        "headSha": "c2c9e52d02164a6cd5485d78e7c1da322a567ed3",
+        "headSha": "f747bd878d93852d30df0a8b13db70e7a4cff14b",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/gsd_server_client.py wait_result(): checks deadline then sleeps full poll_s and polls again before raising E_TIMEOUT, overshooting deadline by up to poll_s and potentially returning outcome afte",
-        "body": "swarm/gsd_server_client.py wait_result(): checks deadline then sleeps full poll_s and polls again before raising E_TIMEOUT, overshooting deadline by up to poll_s and potentially returning outcome after timeout.",
+        "title": "swarm/gsd_server_client.py result() returns Outcome via str(body[\"payload\"])/str(body[\"failed\"]) without a type check, so payload=None becomes the literal 'None' and non-string payloads/failures becom",
+        "body": "swarm/gsd_server_client.py result() returns Outcome via str(body[\"payload\"])/str(body[\"failed\"]) without a type check, so payload=None becomes the literal 'None' and non-string payloads/failures become Python repr instead of E_CONTRACT, unlike submit() outcome validation.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 154,
+        "headSha": "f747bd878d93852d30df0a8b13db70e7a4cff14b",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/gsd_server_client.py metrics() coerces values with int(v), silently accepting floats (truncating e.g. 3.9 to 3), numeric strings and bools instead of rejecting non-int JSON values with E_CONTRAC",
+        "body": "swarm/gsd_server_client.py metrics() coerces values with int(v), silently accepting floats (truncating e.g. 3.9 to 3), numeric strings and bools instead of rejecting non-int JSON values with E_CONTRACT.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 154,
+        "headSha": "f747bd878d93852d30df0a8b13db70e7a4cff14b",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/gsd_server_client.py wait_result() and __init__ validate timeout_s/poll_s with `<= 0`, which NaN passes (NaN <= 0 is False); wait_result then sets deadline=NaN and `time.monotonic() >= deadline`",
+        "body": "swarm/gsd_server_client.py wait_result() and __init__ validate timeout_s/poll_s with `<= 0`, which NaN passes (NaN <= 0 is False); wait_result then sets deadline=NaN and `time.monotonic() >= deadline` is always False, polling forever instead of raising E_INPUT.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -82,7 +116,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 3 confidence 0.85"
+        "detail": "score 4 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -211,14 +245,14 @@
         }
       ]
     },
-    "synthesisAt": 1797407556363,
-    "signature": "f78a7ea09c81f91ea276487dde9b2a80726f1d5fc0522a17c05054cde39e757d"
+    "synthesisAt": 1797408752973,
+    "signature": "f0b7c66f0572af56b6e503f1a3b5e86ccd07f10ff01c05a4585c5b15828aec8c"
   },
   "panelScore": {
-    "score": 2,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
+    "openMajors": 5,
     "openMinors": 0,
     "openNits": 0,
     "minorDeduction": 0,
@@ -229,14 +263,16 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1.5,
+    "score": 2,
     "rubricVersion": "v2",
-    "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 3,
+    "openBlockers": 1,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1.5,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "1 open blocker(s): capped at 2/5"
+    ],
     "missingStages": [],
     "stagesComplete": true
   },
@@ -264,16 +300,14 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "|correctness|swarm/gsd_server_client.py _request(): only catches URLError/TimeoutError/OSError; http.client.HTTPException such as Inc",
-      "|correctness|swarm/gsd_server_client.py submit(): return str(body.get(\"outcome\", \"\")) returns '' when 200/202 body lacks outcome, mas",
-      "|correctness|swarm/gsd_server_client.py wait_result(): checks deadline then sleeps full poll_s and polls again before raising E_TIMEO"
+      "|correctness|swarm/gsd_server_client.py GsdServerClient.__init__ uses urllib.request.build_opener(_NoRedirectHandler()) which include",
+      "|correctness|swarm/gsd_server_client.py cancel_thread() defaults missing members to [] via body.get(\"removed\", [])/body.get(\"signalle",
+      "|correctness|swarm/gsd_server_client.py metrics() coerces values with int(v), silently accepting floats (truncating e.g. 3.9 to 3), n",
+      "|correctness|swarm/gsd_server_client.py result() returns Outcome via str(body[\"payload\"])/str(body[\"failed\"]) without a type check, s",
+      "|correctness|swarm/gsd_server_client.py wait_result() and __init__ validate timeout_s/poll_s with `<= 0`, which NaN passes (NaN <= 0 "
     ],
     "incumbentOnly": [
-      "swarm/gsd_server_client.py|correctness|_request() catches only URLError/TimeoutError/OSError, so http.client.HTTPException such as IncompleteRead/BadStatusLine",
-      "swarm/gsd_server_client.py|correctness|metrics()/submit()/result()/cancel_thread() delegate 'success status but non-dict body' to _raise_for(), which maps HTTP",
-      "swarm/gsd_server_client.py|correctness|submit() returns str(body.get('outcome', '')) so a 200/202 body missing outcome returns undocumented '' (non-string outc",
-      "swarm/gsd_server_client.py|correctness|wait_result() checks the deadline, then sleeps the full poll_s and calls result() again before re-checking, so total wai",
-      "tests/test_gsd_server_client.py|test-quality|test_redirects_are_not_followed invokes _NoRedirectHandler.http_error_302 directly and never drives GsdServerClient._req"
+      "tests/test_gsd_server_client.py|test-quality|test_thread_and_msg_id_are_quoted fails as written: client.result(\"a/b?c#d\", \"m/e\") requests /threads/a%2Fb%3Fc%23d/mess"
     ]
   },
   "perLens": [
@@ -286,7 +320,7 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 5,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -314,7 +348,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-154-c2c9e52d0216",
+    "runId": "ci-swcstudiospace/swarm-154-f747bd878d93",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

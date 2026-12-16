@@ -61,6 +61,8 @@ class Stub(BaseHTTPRequestHandler):
             self._send(202, {"pending": True})
         elif self.path.endswith("/m-bad/result"):
             self._send(200, {"weird": 1})
+        elif self.path == "/threads/a%2Fb%3Fc%23d/messages/m%2Fe/result":
+            self._send(200, {"payload": "done"})
         else:
             self._send(404, {"error": "unknown ticket"})
 
@@ -175,12 +177,10 @@ def test_malformed_cancel_is_e_contract(client, monkeypatch, payload):
     assert e.value.code is ErrorCode.E_CONTRACT
 
 
-@pytest.mark.parametrize(("kw", "id"), [({"timeout_s": 0}, "/threads/a%2Fb%3Fc%23d/messages/m%2Fe/result"), ({"poll_s": 0}, "/threads/a%2Fb%3Fc%23d/messages/m%2Fe/result")])
-def test_thread_and_msg_id_are_quoted(client, kw, id):
+def test_thread_and_msg_id_are_quoted(client):
     Stub.seen_paths.clear()
-    Stub.pending_polls = 0
     client.result("a/b?c#d", "m/e")
-    assert id in Stub.seen_paths
+    assert "/threads/a%2Fb%3Fc%23d/messages/m%2Fe/result" in Stub.seen_paths
 
 
 def test_wait_result_rejects_non_positive_args(client):
