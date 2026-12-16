@@ -53,7 +53,7 @@ def _is_loopback(host: str) -> bool:
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse redirects: the loopback check covers only the original host."""
 
-    def _reject(self, req, fp, code, msg, headers, *args, **kwargs):
+    def _reject(self, req: Any, fp: Any, code: int, msg: str, headers: Any, *args: Any, **kwargs: Any) -> Any:
         raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
 
     http_error_301 = _reject
