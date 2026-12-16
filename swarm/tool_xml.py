@@ -243,7 +243,7 @@ def _extract_block(text: str, root_tag: str) -> str | None:
     close_marker = LT + "/" + root_tag + GT
     end = text.find(close_marker, start)
     if end < 0:
-        return None
+        return text[start:]
     return text[start:end + len(close_marker)]
 
 
@@ -396,6 +396,14 @@ def validate_result_envelope(xml_text: str) -> list[str]:
                     f"(appears after <{ENVELOPE_CHILDREN[before]}>; scheme order is STATUS, TOOL, CORRELATION, RESULT, ERROR, EVIDENCE)"
                 )
                 break
+    status_elem = next((c for c in root if c.tag == "STATUS"), None)
+    status_text = (status_elem.text or "").strip() if status_elem is not None else ""
+    has_error = "ERROR" in seen
+    if status_text:
+        if status_text == "succeeded" and has_error:
+            problems.append("result layer: ERROR is forbidden when STATUS is succeeded")
+        elif status_text != "succeeded" and not has_error:
+            problems.append("result layer: ERROR is required when STATUS is not succeeded")
     try:
         parse_envelope(xml_text)
     except EnvelopeError as exc:
@@ -434,14 +442,13 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
             add(key, problem)
             if key in by_name:
                 layer_bad["catalog"].add(key)
-        if key == CATALOG_KEY:
-            layer_bad["catalog"].update(by_name)
 
     # Prompt layer: TOOL_INVENTORY grammar per tool, plus each agent's
     # registry_tools block via the prompt-layer validator from #153.
     prompt_texts = prompt_texts or {}
     inventory_problems = validate_prompt_inventories(prompt_texts.values())
     in_inventory: set[str] = set()
+    inventory_parsed_ok = False
     for text in prompt_texts.values():
         block = _extract_block(text, "TOOL_INVENTORY")
         if block is not None:
@@ -453,6 +460,7 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
                 continue
             if root.tag != "TOOL_INVENTORY":
                 continue
+            inventory_parsed_ok = True
             for elem in root:
                 if elem.tag == "TOOL":
                     name = elem.get("name")
@@ -478,6 +486,8 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
                 add(INVENTORY_KEY, f"prompt layer: registry_tools block: {problem}")
     for name in by_name:
         if name not in in_inventory:
+            if prompt_texts and not inventory_parsed_ok:
+                continue
             add(name, "prompt layer: no <TOOL> entry in any agent prompt TOOL_INVENTORY")
             layer_bad["prompt"].add(name)
 

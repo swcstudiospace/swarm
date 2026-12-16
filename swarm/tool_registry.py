@@ -364,7 +364,10 @@ def main(argv: list[str] | None = None) -> int:
         prompt_texts: dict[str, str] = {}
         if prompts_dir.is_dir():
             for prompt_file in sorted(prompts_dir.glob("*.md")):
-                prompt_texts[prompt_file.stem] = prompt_file.read_text(encoding="utf-8")
+                try:
+                    prompt_texts[prompt_file.name] = prompt_file.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    prompt_texts[prompt_file.name] = ""
         report = conformance_report(tools, prompt_texts)
         print(json.dumps(report, indent=2, sort_keys=True) if args.format == "json" else render_conformance_report(report))
         return 0

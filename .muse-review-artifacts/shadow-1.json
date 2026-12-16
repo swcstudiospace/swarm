@@ -1,10 +1,10 @@
 {
-  "briefHash": "7eac948a2aa63348b303d0632536475d076969b00d57626455068dc437755729",
+  "briefHash": "6dbac45922aa28db4e8e104c86a7afc81b3b4e1e9422eeb2c28c15cbb6065968",
   "verdict": {
-    "briefHash": "7eac948a2aa63348b303d0632536475d076969b00d57626455068dc437755729",
+    "briefHash": "6dbac45922aa28db4e8e104c86a7afc81b3b4e1e9422eeb2c28c15cbb6065968",
     "repo": "swcstudiospace/swarm",
     "pr": 156,
-    "headSha": "0f7ce29fe10158bb841f77ecb102d369fbd52fb0",
+    "headSha": "5506395a558371a013263e55923658300456580a",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,12 +27,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 5 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 5 confidence 0.88"
       },
       {
         "stage": "claude",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1797461154051,
-    "signature": "c26b5f14bacd1b98998e02329b9045e949369bff06017510fc1cadefe49fed86"
+    "synthesisAt": 1797461338336,
+    "signature": "20a4a5f2cedd6c8cfa3bbdf245171a859419f8a03952907d29ee91ba9c3bdff0"
   },
   "panelScore": {
     "score": 4,
@@ -184,10 +184,10 @@
     "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 4,
+    "openMajors": 2,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +205,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -217,11 +217,10 @@
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "swarm/tool_registry.py|correctness|The validate-scheme CLI keys prompts by `prompt_file.stem.split(\"-\",1)[0]`, overwriting earlier files that share the sam",
-      "swarm/tool_xml.py|correctness|Catalog inventory-level problems are silently dropped. validate_catalog_xml reports issues under \"<TOOL_CATALOG>\" (count",
-      "swarm/tool_xml.py|correctness|In validate_prompt_inventories an unnamed TOOL maps all per-tool problems to the pseudo-key \"?\". conformance_report only",
-      "swarm/tool_xml.py|correctness|conformance_report determines inventory presence with regex `<TOOL name=\"([^\"]+)\"` instead of using the parsed XML. It r",
-      "swarm/tool_xml.py|correctness|validate_catalog_xml explicitly suppresses nested-element violations from _grammar_problems via `if \"mis-nested element\""
+      "swarm/tool_registry.py|correctness|validate-scheme CLI keys prompt_texts by prompt_file.stem, so generated copies sharing an agent prefix (e.g. A05-....md ",
+      "swarm/tool_xml.py|correctness|_extract_block grabs first TOOL_INVENTORY block via text.find; a truncated block without its closing tag returns None an",
+      "swarm/tool_xml.py|correctness|conformance_report marks layer_bad['catalog'] for every tool when a CATALOG_KEY problem exists (layer_bad['catalog'].upd",
+      "swarm/tool_xml.py|correctness|validate_result_envelope only checks STATUS/TOOL required and order over seen tags; it never checks ERROR present exactl"
     ]
   },
   "perLens": [
@@ -262,7 +261,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-156-0f7ce29fe101",
+    "runId": "ci-swcstudiospace/swarm-156-5506395a5583",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
