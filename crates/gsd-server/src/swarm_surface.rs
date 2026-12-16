@@ -378,12 +378,16 @@ impl SwarmSurface {
                 return Err("agents manifest: agent entry has empty `id`".into());
             }
             let Some(caps) = agent.get("capabilities").and_then(Value::as_array) else {
-                return Err(format!("agents manifest: agent {id} missing `capabilities` array"));
+                return Err(format!(
+                    "agents manifest: agent {id} missing `capabilities` array"
+                ));
             };
             let mut capabilities = Vec::with_capacity(caps.len());
             for cap in caps {
                 let Some(cap) = cap.as_str() else {
-                    return Err(format!("agents manifest: agent {id} has non-string capability"));
+                    return Err(format!(
+                        "agents manifest: agent {id} has non-string capability"
+                    ));
                 };
                 capabilities.push(cap.to_string());
             }
@@ -703,7 +707,10 @@ impl SwarmSurface {
         let mut state = "CREATED";
         for (to, reason) in [
             ("VALIDATED", format!("brief validated by {}", req.agent)),
-            ("PLANNED", "dispatched via gsd-server swarm surface".to_string()),
+            (
+                "PLANNED",
+                "dispatched via gsd-server swarm surface".to_string(),
+            ),
         ] {
             if !legal_transition(state, to) {
                 let _ = tx.rollback().await;
@@ -802,7 +809,10 @@ impl SwarmSurface {
             self.record_refusal(&err);
             return Err(err);
         }
-        let actor = task.agent_id.clone().unwrap_or_else(|| "system".to_string());
+        let actor = task
+            .agent_id
+            .clone()
+            .unwrap_or_else(|| "system".to_string());
         let Some(pool) = &self.pool else {
             let err = SwarmError::new(
                 "E_UNAVAILABLE",
@@ -831,18 +841,14 @@ impl SwarmSurface {
         {
             Ok(v) => v,
             Err(e) => {
-                let err =
-                    SwarmError::new("E_UNAVAILABLE", format!("task store write failed: {e}"));
+                let err = SwarmError::new("E_UNAVAILABLE", format!("task store write failed: {e}"));
                 self.record_refusal(&err);
                 return Err(err);
             }
         };
         if cur.rows_affected() != 1 {
             let _ = tx.rollback().await;
-            let err = SwarmError::new(
-                "E_CONFLICT",
-                format!("concurrent transition on {task_id}"),
-            );
+            let err = SwarmError::new("E_CONFLICT", format!("concurrent transition on {task_id}"));
             self.record_refusal(&err);
             return Err(err);
         }
@@ -864,8 +870,7 @@ impl SwarmSurface {
             return Err(err);
         }
         if let Err(e) = tx.commit().await {
-            let err =
-                SwarmError::new("E_UNAVAILABLE", format!("task store commit failed: {e}"));
+            let err = SwarmError::new("E_UNAVAILABLE", format!("task store commit failed: {e}"));
             self.record_refusal(&err);
             return Err(err);
         }
@@ -875,10 +880,7 @@ impl SwarmSurface {
     /// Reads one task's state from the Task Store.
     pub async fn get_task(&self, task_id: &str) -> Result<TaskResp, SwarmError> {
         if !valid_task_id(task_id) {
-            let err = SwarmError::new(
-                "E_INPUT",
-                format!("invalid task_id {task_id:?}"),
-            );
+            let err = SwarmError::new("E_INPUT", format!("invalid task_id {task_id:?}"));
             self.record_refusal(&err);
             return Err(err);
         }
@@ -900,10 +902,7 @@ impl SwarmSurface {
         {
             Ok(v) => v,
             Err(e) => {
-                let err = SwarmError::new(
-                    "E_UNAVAILABLE",
-                    format!("task store read failed: {e}"),
-                );
+                let err = SwarmError::new("E_UNAVAILABLE", format!("task store read failed: {e}"));
                 self.record_refusal(&err);
                 return Err(err);
             }
@@ -921,10 +920,7 @@ impl SwarmSurface {
             acceptance,
         )) = row
         else {
-            let err = SwarmError::new(
-                "E_NOT_FOUND",
-                format!("unknown task {task_id}"),
-            );
+            let err = SwarmError::new("E_NOT_FOUND", format!("unknown task {task_id}"));
             self.record_refusal(&err);
             return Err(err);
         };

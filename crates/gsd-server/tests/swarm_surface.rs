@@ -297,15 +297,23 @@ async fn capacity_bound_refuses_beyond_limit() {
     let reqs: Vec<DispatchReq> = (0..8)
         .map(|i| serde_json::from_value(dispatch_body(&format!("SWU-cap-{i}"))).unwrap())
         .collect();
-    let outcomes: Vec<_> =
-        tokio::future::join_all(reqs.iter().map(|r| s.surface.dispatch(r))).await;
+    let mut handles = Vec::new();
+    for r in &reqs {
+        let surface = s.surface.clone();
+        let r = r.clone();
+        handles.push(tokio::spawn(async move { surface.dispatch(&r).await }));
+    }
+    let mut outcomes = Vec::new();
+    for h in handles {
+        outcomes.push(h.await.expect("dispatch task panicked"));
+    }
     let ok = outcomes.iter().filter(|o| o.is_ok()).count();
     let refused = outcomes
         .iter()
         .filter_map(|o| o.as_ref().err())
         .filter(|e| e.code == "E_CAPACITY")
         .count();
-    assert!(ok >= 1 && ok <= 1, "exactly one dispatch fits");
+    assert!(ok == 1, "exactly one dispatch fits");
     assert!(refused >= 1, "dispatches beyond the bound are refused");
     assert_eq!(ok + refused, 8, "no other refusal kind leaks in");
     assert_eq!(s.surface.health().max_in_flight, 1);
