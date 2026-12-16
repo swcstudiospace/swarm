@@ -16,6 +16,7 @@ TOKEN = "s3cret"
 class Stub(BaseHTTPRequestHandler):
     pending_polls = 0
     seen_auth: list[str | None] = []
+    seen_paths: list[str] = []
 
     def log_message(self, *a):  # noqa: D401
         return
@@ -30,6 +31,7 @@ class Stub(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _auth(self):
+        Stub.seen_paths.append(self.path)
         Stub.seen_auth.append(self.headers.get("Authorization"))
         if self.path != "/health" and self.headers.get("Authorization") != f"Bearer {TOKEN}":
             self._send(401, {"error": "unauthorized"})
@@ -41,6 +43,8 @@ class Stub(BaseHTTPRequestHandler):
             return
         if self.path == "/health":
             self._send(200, {"status": "ok"})
+        elif self.path == "/redirect":
+            self._send(302, {"error": "redirect"}, {"Location": "/health"})
         elif self.path == "/v1/metrics":
             self._send(200, {"admitted": 3, "in_flight": 1})
         elif self.path.endswith("/m-pending/result"):
@@ -57,6 +61,8 @@ class Stub(BaseHTTPRequestHandler):
             self._send(202, {"pending": True})
         elif self.path.endswith("/m-bad/result"):
             self._send(200, {"weird": 1})
+        elif self.path == "/threads/a%2Fb%3Fc%23d/messages/m%2Fe/result":
+            self._send(200, {"payload": "done"})
         else:
             self._send(404, {"error": "unknown ticket"})
 
@@ -153,3 +159,44 @@ def test_token_required_and_from_env():
     assert c._base == "http://localhost:9"
     with pytest.raises(SwarmError):
         GsdServerClient.from_env({})
+
+
+@pytest.mark.parametrize("payload", [{"x": "NaNish"}, {"x": None}, {"x": [1]}])
+def test_malformed_metrics_is_e_contract(client, monkeypatch, payload):
+    monkeypatch.setattr(client, "_request", lambda *a, **k: (200, payload))
+    with pytest.raises(SwarmError) as e:
+        client.metrics()
+    assert e.value.code is ErrorCode.E_CONTRACT
+
+
+@pytest.mark.parametrize("payload", [{"removed": None, "signalled": []}, {"removed": {"a": 1}, "signalled": []}, {"removed": [], "signalled": "x"}])
+def test_malformed_cancel_is_e_contract(client, monkeypatch, payload):
+    monkeypatch.setattr(client, "_request", lambda *a, **k: (200, payload))
+    with pytest.raises(SwarmError) as e:
+        client.cancel_thread("t1")
+    assert e.value.code is ErrorCode.E_CONTRACT
+
+
+def test_thread_and_msg_id_are_quoted(client):
+    Stub.seen_paths.clear()
+    client.result("a/b?c#d", "m/e")
+    assert "/threads/a%2Fb%3Fc%23d/messages/m%2Fe/result" in Stub.seen_paths
+
+
+def test_wait_result_rejects_non_positive_args(client):
+    with pytest.raises(SwarmError) as e:
+        client.wait_result("t", "m-pending", timeout_s=0)
+    assert e.value.code is ErrorCode.E_INPUT
+    with pytest.raises(SwarmError) as e:
+        client.wait_result("t", "m-pending", poll_s=0)
+    assert e.value.code is ErrorCode.E_INPUT
+
+
+def test_redirects_are_not_followed(client):
+    Stub.seen_paths.clear()
+    Stub.seen_auth.clear()
+    status, body = client._request("GET", "/redirect")
+    assert status == 302
+    assert body == {"error": "redirect"}
+    assert Stub.seen_paths == ["/redirect"]
+    assert Stub.seen_auth == [f"Bearer {TOKEN}"]

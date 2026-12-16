@@ -12,8 +12,10 @@ statuses onto the swarm error taxonomy so callers can tell "full, retry" from "r
 """
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
+import math
 import os
 import time
 import urllib.error
@@ -48,6 +50,19 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: the loopback check covers only the original host."""
+
+    def _reject(self, req, fp, code, msg, headers, *args, **kwargs):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = _reject
+    http_error_302 = _reject
+    http_error_303 = _reject
+    http_error_307 = _reject
+    http_error_308 = _reject
+
+
 class GsdServerClient:
     def __init__(self, base_url: str = DEFAULT_URL, token: str | None = None, *, timeout_s: float = 10.0) -> None:
         parsed = urllib.parse.urlsplit(base_url)
@@ -55,11 +70,12 @@ class GsdServerClient:
             raise SwarmError(ErrorCode.E_POLICY, f"gsd-server is loopback-only; refusing {base_url!r}")
         if not token:
             raise SwarmError(ErrorCode.E_POLICY, "GSD_SERVER_TOKEN is required: the server fails closed without bearer auth")
-        if timeout_s <= 0:
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise SwarmError(ErrorCode.E_INPUT, "timeout_s must be positive")
         self._base = base_url.rstrip("/")
         self._token = token
         self._timeout = timeout_s
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> GsdServerClient:
@@ -76,11 +92,15 @@ class GsdServerClient:
         if auth:
             req.add_header("Authorization", "Bearer " + self._token)
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:  # noqa: S310 - loopback http only, checked in __init__
+            with self._opener.open(req, timeout=self._timeout) as resp:  # noqa: S310 - loopback http only, checked in __init__
                 status, raw = resp.status, resp.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
-            status, raw = exc.code, exc.read(MAX_RESPONSE_BYTES + 1)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            status = exc.code
+            try:
+                raw = exc.read(MAX_RESPONSE_BYTES + 1)
+            except (http.client.HTTPException, ValueError, TimeoutError, OSError) as read_exc:
+                raise SwarmError(ErrorCode.E_DEP, f"gsd-server unreachable: {read_exc}") from read_exc
+        except (urllib.error.URLError, http.client.HTTPException, ValueError, TimeoutError, OSError) as exc:
             raise SwarmError(ErrorCode.E_DEP, f"gsd-server unreachable: {exc}") from exc
         if len(raw) > MAX_RESPONSE_BYTES:
             raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server response exceeds 1 MiB")
@@ -111,9 +131,13 @@ class GsdServerClient:
 
     def metrics(self) -> dict[str, int]:
         status, body = self._request("GET", "/v1/metrics")
-        if status != 200 or not isinstance(body, dict):
+        if status != 200:
             self._raise_for(status, body, "metrics")
-        return {k: int(v) for k, v in body.items()}
+        if not isinstance(body, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server metrics has non-dict body")
+        if any(type(v) is not int for v in body.values()):
+            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server metrics has non-integer values")
+        return dict(body)
 
     def open_thread(self, thread_id: str, subagent_type: str) -> None:
         status, body = self._request("POST", "/threads", {"id": thread_id, "subagent_type": subagent_type})
@@ -123,28 +147,48 @@ class GsdServerClient:
     def submit(self, thread_id: str, *, msg_id: str, session_id: str, payload: str) -> str:
         """Returns the server's outcome name (`Enqueued` or `AlreadyAccepted`)."""
         status, body = self._request(
-            "POST", f"/threads/{thread_id}/messages", {"msg_id": msg_id, "session_id": session_id, "payload": payload}
+            "POST",
+            f"/threads/{urllib.parse.quote(thread_id, safe='')}/messages",
+            {"msg_id": msg_id, "session_id": session_id, "payload": payload},
         )
-        if status not in (200, 202) or not isinstance(body, dict):
+        if status not in (200, 202):
             self._raise_for(status, body, f"submit {thread_id}/{msg_id}")
-        return str(body.get("outcome", ""))
+        if not isinstance(body, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT, f"submit {thread_id}/{msg_id} has non-dict body")
+        outcome = body.get("outcome")
+        if not isinstance(outcome, str) or not outcome:
+            raise SwarmError(ErrorCode.E_CONTRACT, f"submit {thread_id}/{msg_id} response has no string outcome")
+        return outcome
 
     def result(self, thread_id: str, msg_id: str) -> Outcome | None:
         """One poll: the terminal Outcome, or None while pending."""
-        status, body = self._request("GET", f"/threads/{thread_id}/messages/{msg_id}/result")
+        status, body = self._request(
+            "GET",
+            f"/threads/{urllib.parse.quote(thread_id, safe='')}/messages/{urllib.parse.quote(msg_id, safe='')}/result",
+        )
         if status == 202:
             return None
-        if status != 200 or not isinstance(body, dict):
+        if status != 200:
             self._raise_for(status, body, f"result {thread_id}/{msg_id}")
+        if not isinstance(body, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT, f"result {thread_id}/{msg_id} has non-dict body")
         if "payload" in body:
-            return Outcome("ok", payload=str(body["payload"]))
+            if not isinstance(body["payload"], str):
+                raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server result payload is not a string")
+            return Outcome("ok", payload=body["payload"])
         if "failed" in body:
-            return Outcome("failed", error=str(body["failed"]))
+            if not isinstance(body["failed"], str):
+                raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server result failed is not a string")
+            return Outcome("failed", error=body["failed"])
         if body.get("cancelled"):
             return Outcome("cancelled")
         raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server result has no payload, failed or cancelled member")
 
     def wait_result(self, thread_id: str, msg_id: str, *, timeout_s: float = 30.0, poll_s: float = 0.05) -> Outcome:
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise SwarmError(ErrorCode.E_INPUT, "timeout_s must be positive")
+        if not math.isfinite(poll_s) or poll_s <= 0:
+            raise SwarmError(ErrorCode.E_INPUT, "poll_s must be positive")
         deadline = time.monotonic() + timeout_s
         while True:
             outcome = self.result(thread_id, msg_id)
@@ -152,11 +196,18 @@ class GsdServerClient:
                 return outcome
             if time.monotonic() >= deadline:
                 raise SwarmError(ErrorCode.E_TIMEOUT, f"result {thread_id}/{msg_id} still pending after {timeout_s}s")
-            time.sleep(poll_s)
+            time.sleep(min(poll_s, deadline - time.monotonic()))
 
     def cancel_thread(self, thread_id: str) -> dict[str, int]:
         """Cancels a thread; returns how many queued messages were removed and in-flight ones signalled."""
-        status, body = self._request("DELETE", f"/threads/{thread_id}")
-        if status != 200 or not isinstance(body, dict):
+        status, body = self._request("DELETE", f"/threads/{urllib.parse.quote(thread_id, safe='')}")
+        if status != 200:
             self._raise_for(status, body, f"cancel {thread_id}")
-        return {"removed": len(body.get("removed", [])), "signalled": len(body.get("signalled", []))}
+        if not isinstance(body, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT, f"cancel {thread_id} has non-dict body")
+        if "removed" not in body or "signalled" not in body:
+            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server cancel response missing removed/signalled members")
+        removed, signalled = body["removed"], body["signalled"]
+        if not isinstance(removed, list) or not isinstance(signalled, list):
+            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server cancel response has non-list members")
+        return {"removed": len(removed), "signalled": len(signalled)}
