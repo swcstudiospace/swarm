@@ -43,6 +43,8 @@ class Stub(BaseHTTPRequestHandler):
             return
         if self.path == "/health":
             self._send(200, {"status": "ok"})
+        elif self.path == "/redirect":
+            self._send(302, {"error": "redirect"}, {"Location": "/health"})
         elif self.path == "/v1/metrics":
             self._send(200, {"admitted": 3, "in_flight": 1})
         elif self.path.endswith("/m-pending/result"):
@@ -190,12 +192,11 @@ def test_wait_result_rejects_non_positive_args(client):
     assert e.value.code is ErrorCode.E_INPUT
 
 
-def test_redirects_are_not_followed(client, monkeypatch):
-    import urllib.error
-    import urllib.request
-    from swarm.gsd_server_client import _NoRedirectHandler
-
-    req = urllib.request.Request("http://127.0.0.1/threads/t/messages/m/result")
-    with pytest.raises(urllib.error.HTTPError) as e:
-        _NoRedirectHandler().http_error_302(req, None, 302, "Found", {}, "http://example.com/")
-    assert e.value.code == 302
+def test_redirects_are_not_followed(client):
+    Stub.seen_paths.clear()
+    Stub.seen_auth.clear()
+    status, body = client._request("GET", "/redirect")
+    assert status == 302
+    assert body == {"error": "redirect"}
+    assert Stub.seen_paths == ["/redirect"]
+    assert Stub.seen_auth == [f"Bearer {TOKEN}"]

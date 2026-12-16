@@ -1,19 +1,19 @@
 {
-  "briefHash": "8843c4efaa204edda446e1af8bc03b0cc62a56da3a3c2aafb772cc1c53317fd7",
+  "briefHash": "624b3293dee45e42dae4494c078ec012b877d18d517ce0e865e30e50a9473762",
   "verdict": {
-    "briefHash": "8843c4efaa204edda446e1af8bc03b0cc62a56da3a3c2aafb772cc1c53317fd7",
+    "briefHash": "624b3293dee45e42dae4494c078ec012b877d18d517ce0e865e30e50a9473762",
     "repo": "swcstudiospace/swarm",
     "pr": 154,
-    "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
+    "headSha": "c2c9e52d02164a6cd5485d78e7c1da322a567ed3",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 2,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 5,
-      "openMinors": 1,
+      "openMajors": 3,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 0.5,
+      "minorDeduction": 0,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 154,
-        "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
+        "headSha": "c2c9e52d02164a6cd5485d78e7c1da322a567ed3",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "thread_id/msg_id are interpolated into request paths without URL quoting in submit(), result(), and cancel_thread(); IDs containing /, ?, #, %2F, or whitespace change the route/query or make urllib ra",
-        "body": "thread_id/msg_id are interpolated into request paths without URL quoting in submit(), result(), and cancel_thread(); IDs containing /, ?, #, %2F, or whitespace change the route/query or make urllib raise, so use urllib.parse.quote(..., safe='').",
+        "title": "swarm/gsd_server_client.py submit(): return str(body.get(\"outcome\", \"\")) returns '' when 200/202 body lacks outcome, masking contract violation instead of raising SwarmError E_CONTRACT as result() doe",
+        "body": "swarm/gsd_server_client.py submit(): return str(body.get(\"outcome\", \"\")) returns '' when 200/202 body lacks outcome, masking contract violation instead of raising SwarmError E_CONTRACT as result() does for malformed bodies.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 154,
-        "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
+        "headSha": "c2c9e52d02164a6cd5485d78e7c1da322a567ed3",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "metrics() calls int(v) and cancel_thread() calls len(...) on server-controlled JSON without type checks; non-convertible or non-list values raise raw ValueError/TypeError, or silently miscount dict/st",
-        "body": "metrics() calls int(v) and cancel_thread() calls len(...) on server-controlled JSON without type checks; non-convertible or non-list values raise raw ValueError/TypeError, or silently miscount dict/string lengths, instead of SwarmError E_CONTRACT.",
+        "title": "swarm/gsd_server_client.py _request(): only catches URLError/TimeoutError/OSError; http.client.HTTPException such as IncompleteRead/BadStatusLine from opener.open/resp.read and ValueError for invalid ",
+        "body": "swarm/gsd_server_client.py _request(): only catches URLError/TimeoutError/OSError; http.client.HTTPException such as IncompleteRead/BadStatusLine from opener.open/resp.read and ValueError for invalid port/URL escape as raw exceptions instead of SwarmError E_DEP/E_CONTRACT.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,67 +59,12 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 154,
-        "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
+        "headSha": "c2c9e52d02164a6cd5485d78e7c1da322a567ed3",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "wait_result() does not validate timeout_s/poll_s and sleeps the full poll_s past the deadline, then polls again before raising E_TIMEOUT; a negative poll_s raises ValueError from time.sleep, zero busy",
-        "body": "wait_result() does not validate timeout_s/poll_s and sleeps the full poll_s past the deadline, then polls again before raising E_TIMEOUT; a negative poll_s raises ValueError from time.sleep, zero busy-loops, and a large poll_s overshoots the timeout.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 154,
-        "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "_request() only maps URLError/TimeoutError/OSError; http.client.HTTPException such as IncompleteRead/BadStatusLine and ValueError for an invalid port or URL escape as raw exceptions instead of E_DEP/E",
-        "body": "_request() only maps URLError/TimeoutError/OSError; http.client.HTTPException such as IncompleteRead/BadStatusLine and ValueError for an invalid port or URL escape as raw exceptions instead of E_DEP/E_CONTRACT.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 154,
-        "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "submit() returns '' when a 200/202 body lacks outcome, silently masking a contract violation instead of raising E_CONTRACT the way result() does for malformed bodies.",
-        "body": "submit() returns '' when a 200/202 body lacks outcome, silently masking a contract violation instead of raising E_CONTRACT the way result() does for malformed bodies.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 154,
-        "headSha": "c3e9643668c86ee80064acd480b3666aa5083aac",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/gsd_server_client.py"
-        },
-        "title": "The loopback-only guarantee is only enforced on the initial base_url, after which the default urllib opener follows redirects to arbitrary hosts while forwarding the bearer token, defeating the stated",
-        "body": "The loopback-only guarantee is only enforced on the initial base_url, after which the default urllib opener follows redirects to arbitrary hosts while forwarding the bearer token, defeating the stated invariant that non-loopback hosts are refused by construction.\n\nChain: 1. GsdServerClient.__init__ accepts only an http:// URL whose hostname is 'localhost' or a loopback IP, and requires GSD_SERVER_TOKEN. 2. _request calls urllib.request.urlopen with the default opener (no redirect restriction, no re-validation of the redirected host/scheme, no Authorization stripping). 3. The loopback server - or a spoofed service bound to the loopback port when the real server is down, or any response the server can be induced to emit - returns 301/302/307/308 with Location pointing at a non-loopback target, e.g. an attacker host or a cloud metadata/internal address. 4. urlopen's HTTPRedirectHandler follows it, copying the original request headers (including 'Authorization: Bearer <token>') onto the cross-origin request (and re-sending the JSON payload on 307/308), so the client process itself performs the request to the attacker-chosen host, discloses the bearer token and message payload, and returns/errors on the attacker's response - a full SSRF plus credential exfiltration that the initial-URL check was supposed to make impossible.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: code inspection shows the loopback check runs only in __init__ on the initial URL while _request uses bare urllib.request.urlopen, whose stdlib redirect handler follows absolute cross-host redirects and copies original headers to the new request.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "swarm/gsd_server_client.py wait_result(): checks deadline then sleeps full poll_s and polls again before raising E_TIMEOUT, overshooting deadline by up to poll_s and potentially returning outcome afte",
+        "body": "swarm/gsd_server_client.py wait_result(): checks deadline then sleeps full poll_s and polls again before raising E_TIMEOUT, overshooting deadline by up to poll_s and potentially returning outcome after timeout.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -132,12 +77,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "2 parts across 2 files"
+        "detail": "3 parts across 3 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 3 confidence 0.8"
+        "detail": "score 3 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -147,7 +92,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -157,12 +102,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement"
+        "detail": "0 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -266,17 +211,17 @@
         }
       ]
     },
-    "synthesisAt": 1797406771996,
-    "signature": "577fca964c7238c0b2cd45fe1f07bf3736702656cf1a36146f502b2477f786ed"
+    "synthesisAt": 1797407556363,
+    "signature": "f78a7ea09c81f91ea276487dde9b2a80726f1d5fc0522a17c05054cde39e757d"
   },
   "panelScore": {
-    "score": 0,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 5,
-    "openMinors": 1,
+    "openMajors": 3,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 0,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -284,13 +229,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 1.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 4,
+    "openMajors": 2,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -308,7 +253,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -319,19 +264,16 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/gsd_server_client.py|security|The loopback-only guarantee is only enforced on the initial base_url, after which the default urllib opener follows redi",
-      "|correctness|_request() only maps URLError/TimeoutError/OSError; http.client.HTTPException such as IncompleteRead/BadStatusLine and V",
-      "|correctness|metrics() calls int(v) and cancel_thread() calls len(...) on server-controlled JSON without type checks; non-convertible",
-      "|correctness|submit() returns '' when a 200/202 body lacks outcome, silently masking a contract violation instead of raising E_CONTRA",
-      "|correctness|thread_id/msg_id are interpolated into request paths without URL quoting in submit(), result(), and cancel_thread(); IDs",
-      "|correctness|wait_result() does not validate timeout_s/poll_s and sleeps the full poll_s past the deadline, then polls again before r"
+      "|correctness|swarm/gsd_server_client.py _request(): only catches URLError/TimeoutError/OSError; http.client.HTTPException such as Inc",
+      "|correctness|swarm/gsd_server_client.py submit(): return str(body.get(\"outcome\", \"\")) returns '' when 200/202 body lacks outcome, mas",
+      "|correctness|swarm/gsd_server_client.py wait_result(): checks deadline then sleeps full poll_s and polls again before raising E_TIMEO"
     ],
     "incumbentOnly": [
-      "swarm/gsd_server_client.py|correctness|len(body.get(\"removed\", [])) raises TypeError if the server sends null or another non-sequence for 'removed'/'signalled'",
-      "swarm/gsd_server_client.py|correctness|timeout_s/poll_s are unvalidated here (the constructor's positive-timeout check does not cover this parameter): a negati",
-      "swarm/gsd_server_client.py|correctness|{k: int(v) for k, v in body.items()} raises a raw ValueError (non-numeric string) or TypeError (null/list) on a malforme",
-      "swarm/gsd_server_client.py|security|The default urllib opener follows redirects without re-validating the target, so the loopback-only guarantee checked in ",
-      "swarm/gsd_server_client.py|security|thread_id/msg_id are interpolated into the request path with f-strings (lines 126, 134, 159) without URL encoding. An ID"
+      "swarm/gsd_server_client.py|correctness|_request() catches only URLError/TimeoutError/OSError, so http.client.HTTPException such as IncompleteRead/BadStatusLine",
+      "swarm/gsd_server_client.py|correctness|metrics()/submit()/result()/cancel_thread() delegate 'success status but non-dict body' to _raise_for(), which maps HTTP",
+      "swarm/gsd_server_client.py|correctness|submit() returns str(body.get('outcome', '')) so a 200/202 body missing outcome returns undocumented '' (non-string outc",
+      "swarm/gsd_server_client.py|correctness|wait_result() checks the deadline, then sleeps the full poll_s and calls result() again before re-checking, so total wai",
+      "tests/test_gsd_server_client.py|test-quality|test_redirects_are_not_followed invokes _NoRedirectHandler.http_error_302 directly and never drives GsdServerClient._req"
     ]
   },
   "perLens": [
@@ -344,7 +286,7 @@
     },
     {
       "lens": "ember",
-      "raised": 5,
+      "raised": 3,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -358,9 +300,9 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -372,7 +314,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-154-c3e9643668c8",
+    "runId": "ci-swcstudiospace/swarm-154-c2c9e52d0216",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
