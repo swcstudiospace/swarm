@@ -15,6 +15,7 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import json
+import math
 import os
 import time
 import urllib.error
@@ -69,12 +70,12 @@ class GsdServerClient:
             raise SwarmError(ErrorCode.E_POLICY, f"gsd-server is loopback-only; refusing {base_url!r}")
         if not token:
             raise SwarmError(ErrorCode.E_POLICY, "GSD_SERVER_TOKEN is required: the server fails closed without bearer auth")
-        if timeout_s <= 0:
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise SwarmError(ErrorCode.E_INPUT, "timeout_s must be positive")
         self._base = base_url.rstrip("/")
         self._token = token
         self._timeout = timeout_s
-        self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> GsdServerClient:
@@ -134,10 +135,9 @@ class GsdServerClient:
             self._raise_for(status, body, "metrics")
         if not isinstance(body, dict):
             raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server metrics has non-dict body")
-        try:
-            return {k: int(v) for k, v in body.items()}
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server metrics has non-integer values") from exc
+        if any(type(v) is not int for v in body.values()):
+            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server metrics has non-integer values")
+        return dict(body)
 
     def open_thread(self, thread_id: str, subagent_type: str) -> None:
         status, body = self._request("POST", "/threads", {"id": thread_id, "subagent_type": subagent_type})
@@ -173,17 +173,21 @@ class GsdServerClient:
         if not isinstance(body, dict):
             raise SwarmError(ErrorCode.E_CONTRACT, f"result {thread_id}/{msg_id} has non-dict body")
         if "payload" in body:
-            return Outcome("ok", payload=str(body["payload"]))
+            if not isinstance(body["payload"], str):
+                raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server result payload is not a string")
+            return Outcome("ok", payload=body["payload"])
         if "failed" in body:
-            return Outcome("failed", error=str(body["failed"]))
+            if not isinstance(body["failed"], str):
+                raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server result failed is not a string")
+            return Outcome("failed", error=body["failed"])
         if body.get("cancelled"):
             return Outcome("cancelled")
         raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server result has no payload, failed or cancelled member")
 
     def wait_result(self, thread_id: str, msg_id: str, *, timeout_s: float = 30.0, poll_s: float = 0.05) -> Outcome:
-        if timeout_s <= 0:
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise SwarmError(ErrorCode.E_INPUT, "timeout_s must be positive")
-        if poll_s <= 0:
+        if not math.isfinite(poll_s) or poll_s <= 0:
             raise SwarmError(ErrorCode.E_INPUT, "poll_s must be positive")
         deadline = time.monotonic() + timeout_s
         while True:
@@ -201,7 +205,9 @@ class GsdServerClient:
             self._raise_for(status, body, f"cancel {thread_id}")
         if not isinstance(body, dict):
             raise SwarmError(ErrorCode.E_CONTRACT, f"cancel {thread_id} has non-dict body")
-        removed, signalled = body.get("removed", []), body.get("signalled", [])
+        if "removed" not in body or "signalled" not in body:
+            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server cancel response missing removed/signalled members")
+        removed, signalled = body["removed"], body["signalled"]
         if not isinstance(removed, list) or not isinstance(signalled, list):
             raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server cancel response has non-list members")
         return {"removed": len(removed), "signalled": len(signalled)}
