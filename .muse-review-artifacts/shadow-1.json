@@ -1,19 +1,19 @@
 {
-  "briefHash": "e4e548662df97e91e646fcdd46606d4ed3da7ff7804f4353d3f0eeaaf5a1be14",
+  "briefHash": "dfebc8e954c94d532049d5b9314a0352b4785edf338fec4935ec4a65c3a6758e",
   "verdict": {
-    "briefHash": "e4e548662df97e91e646fcdd46606d4ed3da7ff7804f4353d3f0eeaaf5a1be14",
+    "briefHash": "dfebc8e954c94d532049d5b9314a0352b4785edf338fec4935ec4a65c3a6758e",
     "repo": "swcstudiospace/swarm",
-    "pr": 154,
-    "headSha": "d61ff3f0cbae4f0aea4bb0d4f6b4c079ce8e7b89",
+    "pr": 151,
+    "headSha": "ff8df7142810470c2e0bb1478a5583f0371618dc",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 5,
-      "openMinors": 2,
+      "openMajors": 2,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1,
+      "minorDeduction": 0,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -24,13 +24,13 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 154,
-        "headSha": "d61ff3f0cbae4f0aea4bb0d4f6b4c079ce8e7b89",
+        "pr": 151,
+        "headSha": "ff8df7142810470c2e0bb1478a5583f0371618dc",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/gsd_server_client.py GsdServerClient.__init__ uses urllib.request.build_opener(_NoRedirectHandler()) which retains the default ProxyHandler honoring http_proxy, so loopback requests carrying the",
-        "body": "swarm/gsd_server_client.py GsdServerClient.__init__ uses urllib.request.build_opener(_NoRedirectHandler()) which retains the default ProxyHandler honoring http_proxy, so loopback requests carrying the Bearer token can be proxied off-host; disable proxies with ProxyHandler({}).",
+        "title": "scripts/swarm_tool.py resolves output_format after call_tool, so an invalid SWARM_TOOL_OUTPUT_FORMAT still executes the tool before raising E_INPUT; validate before the call as tool_registry does.",
+        "body": "scripts/swarm_tool.py resolves output_format after call_tool, so an invalid SWARM_TOOL_OUTPUT_FORMAT still executes the tool before raising E_INPUT; validate before the call as tool_registry does.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -41,106 +41,13 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 154,
-        "headSha": "d61ff3f0cbae4f0aea4bb0d4f6b4c079ce8e7b89",
+        "pr": 151,
+        "headSha": "ff8df7142810470c2e0bb1478a5583f0371618dc",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/gsd_server_client.py result() uses str(body[\"payload\"])/str(body[\"failed\"]) without a type check, so payload=None becomes 'None' and non-string values become Python repr instead of E_CONTRACT, u",
-        "body": "swarm/gsd_server_client.py result() uses str(body[\"payload\"])/str(body[\"failed\"]) without a type check, so payload=None becomes 'None' and non-string values become Python repr instead of E_CONTRACT, unlike submit() outcome validation.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 154,
-        "headSha": "d61ff3f0cbae4f0aea4bb0d4f6b4c079ce8e7b89",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/gsd_server_client.py metrics() uses int(v) coercion, silently accepting floats (3.9 -> 3), bools and numeric strings instead of rejecting non-int JSON values with E_CONTRACT.",
-        "body": "swarm/gsd_server_client.py metrics() uses int(v) coercion, silently accepting floats (3.9 -> 3), bools and numeric strings instead of rejecting non-int JSON values with E_CONTRACT.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 154,
-        "headSha": "d61ff3f0cbae4f0aea4bb0d4f6b4c079ce8e7b89",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/gsd_server_client.py wait_result() and __init__ validate timeout_s/poll_s with <= 0, which NaN passes; deadline=NaN makes time.monotonic() >= deadline always False, polling forever instead of ra",
-        "body": "swarm/gsd_server_client.py wait_result() and __init__ validate timeout_s/poll_s with <= 0, which NaN passes; deadline=NaN makes time.monotonic() >= deadline always False, polling forever instead of raising E_INPUT.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 154,
-        "headSha": "d61ff3f0cbae4f0aea4bb0d4f6b4c079ce8e7b89",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/gsd_server_client.py cancel_thread() uses body.get(\"removed\", [])/body.get(\"signalled\", []) defaults, so a 200 omitting those members returns {'removed': 0, 'signalled': 0} instead of E_CONTRACT",
-        "body": "swarm/gsd_server_client.py cancel_thread() uses body.get(\"removed\", [])/body.get(\"signalled\", []) defaults, so a 200 omitting those members returns {'removed': 0, 'signalled': 0} instead of E_CONTRACT, masking the contract violation.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 154,
-        "headSha": "d61ff3f0cbae4f0aea4bb0d4f6b4c079ce8e7b89",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/gsd_server_client.py"
-        },
-        "title": "GsdServerClient loopback-only guarantee is bypassed via proxy environment: __init__ enforces _is_loopback and _NoRedirectHandler refuses redirects, but build_opener() includes default ProxyHandler hon",
-        "body": "GsdServerClient loopback-only guarantee is bypassed via proxy environment: __init__ enforces _is_loopback and _NoRedirectHandler refuses redirects, but build_opener() includes default ProxyHandler honoring http_proxy, so Bearer token may be sent off-host to a proxy.\n\nChain: 1. Attacker influences http_proxy/HTTP_PROXY env (CI/container config, lower-trust than token). 2. Client validates http://127.0.0.1:... as loopback, then build_opener(_NoRedirectHandler()) retains default ProxyHandler. 3. _request adds 'Authorization: Bearer <token>' and opener routes via proxy, disclosing token and request/response in cleartext to proxy. 4. Token holder can impersonate client to gsd-server (submit/cancel/read results) if they can reach it via proxy/local access, defeating loopback+bearer model.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: module docstring and _is_loopback claim localhost-only by construction and _NoRedirectHandler docstring shows intent to keep traffic on original loopback host, but opener construction never disables ProxyHandler/uses ProxyHandler({}).\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 154,
-        "headSha": "d61ff3f0cbae4f0aea4bb0d4f6b4c079ce8e7b89",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/gsd_server_client.py"
-        },
-        "title": "NaN timeout_s/poll_s bypass validation in __init__/wait_result and cause unbounded polling: 'timeout_s <= 0'/'poll_s <= 0' is False for NaN, deadline becomes NaN, 'time.monotonic() >= deadline' is alw",
-        "body": "NaN timeout_s/poll_s bypass validation in __init__/wait_result and cause unbounded polling: 'timeout_s <= 0'/'poll_s <= 0' is False for NaN, deadline becomes NaN, 'time.monotonic() >= deadline' is always False, so wait_result never times out.\n\nChain: 1. Caller/config supplies timeout_s=float('nan') (e.g. parsed JSON/config value, not hard-coded). 2. NaN <= 0 is False so E_INPUT not raised. 3. deadline=monotonic()+NaN=NaN and sleep uses min(poll_s, NaN) = poll_s, looping on result() indefinitely. 4. Worker/thread hangs forever hammering server, exhausting scheduler capacity (DoS) instead of E_TIMEOUT.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: same <=0 guard pattern in both __init__ and wait_result plus explicit deadline comparison makes NaN pass both checks and breaks timeout invariant.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "swarm/tool_envelope.py render_call_result SUCCESS path uses json.dumps with allow_nan=False without handling ValueError/TypeError for NaN or non-JSON-serializable results; that exception is uncaught i",
+        "body": "swarm/tool_envelope.py render_call_result SUCCESS path uses json.dumps with allow_nan=False without handling ValueError/TypeError for NaN or non-JSON-serializable results; that exception is uncaught in both CLIs instead of mapping to a failure envelope.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -153,12 +60,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 3 files"
+        "detail": "3 parts across 4 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 1 confidence 0.85"
+        "detail": "score 4 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -168,7 +75,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -178,12 +85,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "0 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -287,17 +194,17 @@
         }
       ]
     },
-    "synthesisAt": 1797409650630,
-    "signature": "d17b124e10c6600f67668abd37ea68ff2c9d7373e50dc61bb19cc505e3a68b3f"
+    "synthesisAt": 1797406737835,
+    "signature": "c40d0b361826d99cd61271a8c31b24f645c45e58c4a951f70b5fed0dc74c4e47"
   },
   "panelScore": {
-    "score": 0,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 5,
-    "openMinors": 2,
+    "openMajors": 2,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -305,10 +212,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0.5,
+    "score": 2.5,
     "rubricVersion": "v2",
-    "openBlockers": 1,
-    "openMajors": 4,
+    "openBlockers": 0,
+    "openMajors": 2,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
@@ -329,32 +236,24 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "0 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/gsd_server_client.py|security|GsdServerClient loopback-only guarantee is bypassed via proxy environment: __init__ enforces _is_loopback and _NoRedirec",
-      "swarm/gsd_server_client.py|security|NaN timeout_s/poll_s bypass validation in __init__/wait_result and cause unbounded polling: 'timeout_s <= 0'/'poll_s <= ",
-      "|correctness|swarm/gsd_server_client.py GsdServerClient.__init__ uses urllib.request.build_opener(_NoRedirectHandler()) which retains",
-      "|correctness|swarm/gsd_server_client.py cancel_thread() uses body.get(\"removed\", [])/body.get(\"signalled\", []) defaults, so a 200 omi",
-      "|correctness|swarm/gsd_server_client.py metrics() uses int(v) coercion, silently accepting floats (3.9 -> 3), bools and numeric strin",
-      "|correctness|swarm/gsd_server_client.py result() uses str(body[\"payload\"])/str(body[\"failed\"]) without a type check, so payload=None ",
-      "|correctness|swarm/gsd_server_client.py wait_result() and __init__ validate timeout_s/poll_s with <= 0, which NaN passes; deadline=Na"
+      "|correctness|scripts/swarm_tool.py resolves output_format after call_tool, so an invalid SWARM_TOOL_OUTPUT_FORMAT still executes the ",
+      "|correctness|swarm/tool_envelope.py render_call_result SUCCESS path uses json.dumps with allow_nan=False without handling ValueError/"
     ],
     "incumbentOnly": [
-      "swarm/gsd_server_client.py|correctness|cancel_thread defaults missing members to [] via body.get(\"removed\", [])/body.get(\"signalled\", []), so a 200 body that o",
-      "swarm/gsd_server_client.py|correctness|metrics coerces values with int(v), silently accepting floats (truncating e.g. 3.9 to 3), numeric strings and bools inst",
-      "swarm/gsd_server_client.py|correctness|result returns Outcome via str(body[\"payload\"])/str(body[\"failed\"]) without a type check, so payload=null becomes the li",
-      "swarm/gsd_server_client.py|correctness|wait_result and __init__ validate timeout_s/poll_s with <= 0, which NaN passes (NaN <= 0 is False); wait_result then set",
-      "swarm/gsd_server_client.py|security|GsdServerClient advertises localhost-only + bearer auth, but its HTTP opener inherits the system ProxyHandler, so ambien",
-      "swarm/gsd_server_client.py|security|GsdServerClient.__init__ uses urllib.request.build_opener(_NoRedirectHandler()) which retains the default ProxyHandler h"
+      "scripts/swarm_tool.py|correctness|output_format is resolved after call_tool executes, so an invalid SWARM_TOOL_OUTPUT_FORMAT still invokes the tool (with ",
+      "swarm/tool_envelope.py|correctness|The success branch catches EnvelopeTooLarge from render_envelope and withholds, but the error branch does not. An oversi",
+      "swarm/tool_envelope.py|correctness|json.dumps(..., allow_nan=False) on the success path raises ValueError on NaN/Infinity and TypeError on non-JSON-seriali"
     ]
   },
   "perLens": [
@@ -367,7 +266,7 @@
     },
     {
       "lens": "ember",
-      "raised": 5,
+      "raised": 2,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -381,9 +280,9 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -395,7 +294,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-154-d61ff3f0cbae",
+    "runId": "ci-swcstudiospace/swarm-151-ff8df7142810",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
