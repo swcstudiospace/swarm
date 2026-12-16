@@ -1,19 +1,19 @@
 {
-  "briefHash": "24525a6a83e357cc43d5502e24ed9acaa1c3b3b2c3169d9006643c303756b1eb",
+  "briefHash": "dfebc8e954c94d532049d5b9314a0352b4785edf338fec4935ec4a65c3a6758e",
   "verdict": {
-    "briefHash": "24525a6a83e357cc43d5502e24ed9acaa1c3b3b2c3169d9006643c303756b1eb",
+    "briefHash": "dfebc8e954c94d532049d5b9314a0352b4785edf338fec4935ec4a65c3a6758e",
     "repo": "swcstudiospace/swarm",
-    "pr": 152,
-    "headSha": "b01b08f6af9c6fac953b08c96b0b577b14a79fbb",
+    "pr": 151,
+    "headSha": "ff8df7142810470c2e0bb1478a5583f0371618dc",
     "round": 1,
     "score": {
-      "score": 3.5,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 1,
-      "openMinors": 1,
+      "openMajors": 2,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 0.5,
+      "minorDeduction": 0,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -24,13 +24,13 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 152,
-        "headSha": "b01b08f6af9c6fac953b08c96b0b577b14a79fbb",
+        "pr": 151,
+        "headSha": "ff8df7142810470c2e0bb1478a5583f0371618dc",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/tool_usage.py qualifying_calls/evaluate: rows without msg_id can qualify (ev.get('msg_id') is None never matches exclude) but evaluate only records spent for c.get('msg_id'), so a single msg_id-",
-        "body": "swarm/tool_usage.py qualifying_calls/evaluate: rows without msg_id can qualify (ev.get('msg_id') is None never matches exclude) but evaluate only records spent for c.get('msg_id'), so a single msg_id-less swarm.tool.call row can satisfy multiple tasks in the same correlation, violating the documented 'spent on one task only' guarantee in evaluate docstring and _tool_usage_findings exclude logic; tests show msg_id-less rows are valid inputs (test _ev helper).",
+        "title": "scripts/swarm_tool.py resolves output_format after call_tool, so an invalid SWARM_TOOL_OUTPUT_FORMAT still executes the tool before raising E_INPUT; validate before the call as tool_registry does.",
+        "body": "scripts/swarm_tool.py resolves output_format after call_tool, so an invalid SWARM_TOOL_OUTPUT_FORMAT still executes the tool before raising E_INPUT; validate before the call as tool_registry does.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -41,17 +41,13 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 152,
-        "headSha": "b01b08f6af9c6fac953b08c96b0b577b14a79fbb",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/tool_usage.py"
-        },
-        "title": "Gate accepts self-asserted ledger rows and the single-task spend lock is skipped for rows that omit msg_id (qualifying_calls tolerates a missing msg_id and evaluate only appends to spent when c.get('m",
-        "body": "Gate accepts self-asserted ledger rows and the single-task spend lock is skipped for rows that omit msg_id (qualifying_calls tolerates a missing msg_id and evaluate only appends to spent when c.get('msg_id') is truthy). A single forged swarm.tool.call row with task_id=null/empty and no msg_id therefore satisfies every IN_REVIEW in the same correlation_id whose claim timestamp it follows, while the ledger records no tool_usage_spent entry for it, bypassing the intended per-task reuse prevention that the registry emit path relies on. Earlier calls are also reusable across tasks because qualifying_calls attributes rows with no task_id to any task in the correlation. This defeats the new intake control without any registry tool invocation.\n\nChain: 1. Attacker-controlled or prompt-injected agent learns the required count and permitted tool names from the assignment prompt (required_tools_note lists them verbatim). 2. Instead of calling the registry tool, it appends one swarm.tool.call-shaped row to the run-log ledger for the active correlation_id with payload {caller=<self>, tool=<permitted>, state=SUCCESS}, ts at/after the latest IN_PROGRESS transition, task_id omitted/null, and msg_id omitted. 3. _tool_usage_findings reads the ledger via runlog.read_events and passes it to tool_usage.evaluate; qualifying_calls counts the row for the current task (caller/tool/state checks, correlation match, task_id in (None, '', task_id), stamp >= floored claim time, msg_id not in exclude). evaluate sees seen>=needed and appends nothing to spent (no msg_id), so the caller writes no tool_usage_spent note. 4. For the next task in the same correlation, spent_elsewhere again lacks any id for that row, exclude is still empty for it, the same row qualifies again, and _tool_usage_findings returns no finding, so apply_result advances the task to IN_REVIEW. Repeating 3–4 lets one forged row satisfy the gate for the whole plan.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: qualifying_calls explicitly accepts ev.get('task_id') in (None, '', task_id) and missing msg_id, while evaluate records spend only from optional msg_id values, so task_id-less and msg_id-less rows can never be attributed or excluded on a later task.\" is not driver-verifiable and does not lift the ceiling",
+        "pr": 151,
+        "headSha": "ff8df7142810470c2e0bb1478a5583f0371618dc",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/tool_envelope.py render_call_result SUCCESS path uses json.dumps with allow_nan=False without handling ValueError/TypeError for NaN or non-JSON-serializable results; that exception is uncaught i",
+        "body": "swarm/tool_envelope.py render_call_result SUCCESS path uses json.dumps with allow_nan=False without handling ValueError/TypeError for NaN or non-JSON-serializable results; that exception is uncaught in both CLIs instead of mapping to a failure envelope.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -64,7 +60,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 7 files"
+        "detail": "3 parts across 4 files"
       },
       {
         "stage": "ember",
@@ -79,7 +75,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -89,12 +85,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement"
+        "detail": "0 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -198,17 +194,17 @@
         }
       ]
     },
-    "synthesisAt": 1797411582198,
-    "signature": "9a8fce2a524856d91897a7b9844a57be84d3253d5fb7b513658ad3ca1b81e4e8"
+    "synthesisAt": 1797406737835,
+    "signature": "c40d0b361826d99cd61271a8c31b24f645c45e58c4a951f70b5fed0dc74c4e47"
   },
   "panelScore": {
-    "score": 3.5,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 1,
+    "openMajors": 2,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 0,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -216,10 +212,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3.5,
+    "score": 2.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
+    "openMajors": 2,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
@@ -240,23 +236,24 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "0 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/tool_usage.py|security|Gate accepts self-asserted ledger rows and the single-task spend lock is skipped for rows that omit msg_id (qualifying_c",
-      "|correctness|swarm/tool_usage.py qualifying_calls/evaluate: rows without msg_id can qualify (ev.get('msg_id') is None never matches e"
+      "|correctness|scripts/swarm_tool.py resolves output_format after call_tool, so an invalid SWARM_TOOL_OUTPUT_FORMAT still executes the ",
+      "|correctness|swarm/tool_envelope.py render_call_result SUCCESS path uses json.dumps with allow_nan=False without handling ValueError/"
     ],
     "incumbentOnly": [
-      "swarm/tool_usage.py|correctness|qualifying_calls/evaluate only exclude/record msg_id; a qualifying swarm.tool.call row with missing/empty msg_id is coun",
-      "swarm/tool_usage.py|security|Tool-use acceptance rests entirely on self-asserted run-log fields (caller, tool, state, correlation/task, timestamp) th"
+      "scripts/swarm_tool.py|correctness|output_format is resolved after call_tool executes, so an invalid SWARM_TOOL_OUTPUT_FORMAT still invokes the tool (with ",
+      "swarm/tool_envelope.py|correctness|The success branch catches EnvelopeTooLarge from render_envelope and withholds, but the error branch does not. An oversi",
+      "swarm/tool_envelope.py|correctness|json.dumps(..., allow_nan=False) on the success path raises ValueError on NaN/Infinity and TypeError on non-JSON-seriali"
     ]
   },
   "perLens": [
@@ -269,7 +266,7 @@
     },
     {
       "lens": "ember",
-      "raised": 1,
+      "raised": 2,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -283,9 +280,9 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -297,7 +294,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-152-b01b08f6af9c",
+    "runId": "ci-swcstudiospace/swarm-151-ff8df7142810",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
