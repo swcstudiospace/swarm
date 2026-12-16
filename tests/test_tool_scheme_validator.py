@@ -233,7 +233,7 @@ def test_catalog_nested_element_is_named():
 
 
 def test_catalog_inventory_level_problem_surfaced_in_report():
-    report = conformance_report([_tool()], {"A05": _prompt_text()})
+    conformance_report([_tool()], {"A05": _prompt_text()})
     # Simulate a catalog document-level failure by checking the raw validator path:
     problems = validate_catalog_xml('<TOOL_CATALOG count="9"><TOOL name="be_route_norm" owner="A05" side_effect_tier="READ" timeout_s="5" idempotency="idempotent"><PURPOSE>x</PURPOSE><INPUT_SCHEMA>{}</INPUT_SCHEMA><OUTPUT_SCHEMA>{}</OUTPUT_SCHEMA><ERRORS>[]</ERRORS><ENTRYPOINT>a</ENTRYPOINT><HANDLER>b</HANDLER></TOOL></TOOL_CATALOG>')
     assert problems["<TOOL_CATALOG>"]
