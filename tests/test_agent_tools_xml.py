@@ -40,26 +40,25 @@ def _block(**over):
 
 
 def test_hostile_text_is_escaped_and_valid():
-    text = _block(purpose='x</purpose><injected a="1"/>& "q"', name='n"ame')
+    text = _block(name='n"ame<injected a="1"/>&')
     assert "<injected" not in text
-    assert validate_agent_tools_xml(text, "A05", ['n"ame']) == []
+    assert validate_agent_tools_xml(text, "A05", ['n"ame<injected a="1"/>&']) == []
 
 
-def test_required_inputs_rendered():
-    assert "<required_input>path:string</required_input>" in _block()
+def test_block_stays_within_the_prompt_size_budget():
+    assert len(_block()) < 600
 
 
 @pytest.mark.parametrize(
     ("mutate", "fragment"),
     [
         (lambda t: t.replace("</registry_tools>", ""), "exactly one"),
-        (lambda t: t.replace("<purpose>", "<purpose x=", 1), "well-formed"),
+        (lambda t: t.replace("<tool ", "<tool x=", 1), "well-formed"),
         (lambda t: t.replace('agent="A05"', 'agent="A06"', 1), "agent="),
         (lambda t: t.replace('count="1"', 'count="2"'), "count="),
         (lambda t: t.replace("<tool_use_rule>", "<x>", 1), "tool_use_rule"),
         (lambda t: "<!DOCTYPE x>" + t, "DTD"),
         (lambda t: t.replace('tier="READ"', 'tier=""'), "no tier"),
-        (lambda t: t.replace("does &lt;b&gt; &amp; more", ""), "no purpose"),
     ],
 )
 def test_validator_rejects_malformed_blocks(mutate, fragment):
@@ -69,3 +68,11 @@ def test_validator_rejects_malformed_blocks(mutate, fragment):
 
 def test_validator_flags_registry_drift():
     assert any("differs" in p for p in validate_agent_tools_xml(_block(), "A05", ["t1", "t2"]))
+
+
+def test_prompt_sources_are_in_sync_with_the_registry():
+    import subprocess
+    import sys
+
+    done = subprocess.run([sys.executable, "scripts/_write_tool_blocks.py", "--check"], cwd=ROOT, capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr

@@ -481,221 +481,45 @@ Poison task: repeated validation failure — quarantine + A01 escalation.
 Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
-</agent>
-
 <registry_tools agent="A29" count="37">
-  <tool name="dapp_approval_risk" tier="READ" timeout_s="5">
-    <purpose>Rate the token approvals a flow requests: unlimited allowances, blanket NFT approvals, unknown spenders, excess over need, revokes.</purpose>
-    <required_input>approvals:array</required_input>
-    <required_input>known_spenders:array</required_input>
-  </tool>
-  <tool name="dapp_chain_config_check" tier="READ" timeout_s="5">
-    <purpose>Check EIP-3085 wallet_addEthereumChain parameters: hex chain id, https RPC and explorer URLs without embedded keys, native currency, mainnet flag.</purpose>
-    <required_input>chain_id:string</required_input>
-    <required_input>chain_name:string</required_input>
-    <required_input>native_name:string</required_input>
-    <required_input>native_symbol:string</required_input>
-    <required_input>native_decimals:integer</required_input>
-    <required_input>rpc_urls:array</required_input>
-    <required_input>explorer_urls:array</required_input>
-  </tool>
-  <tool name="dapp_ens_name_check" tier="READ" timeout_s="5">
-    <purpose>Check an ENS name: ASCII normalization form, homograph and invisible characters, EIP-137 namehash, reverse-record forward verification.</purpose>
-    <required_input>name:string</required_input>
-  </tool>
-  <tool name="dapp_gas_buffer_check" tier="READ" timeout_s="5">
-    <purpose>Check the gas limit a UI submits: headroom over eth_estimateGas, block and protocol gas caps, estimate age and balance coverage of value plus gas_limit times maxFeePerGas.</purpose>
-    <required_input>estimated_gas:integer</required_input>
-    <required_input>gas_limit:integer</required_input>
-    <required_input>block_gas_limit:integer</required_input>
-    <required_input>contract_call:boolean</required_input>
-    <required_input>max_fee_per_gas_wei:integer</required_input>
-    <required_input>value_wei:integer</required_input>
-    <required_input>balance_wei:integer</required_input>
-    <required_input>estimate_age_seconds:integer</required_input>
-  </tool>
-  <tool name="dapp_permit_check" tier="READ" timeout_s="5">
-    <purpose>Pre-sign check of an ERC-2612 or Permit2 permit: owner, spender allowlist, amount, exact on-chain nonce, deadline and domain binding.</purpose>
-    <required_input>kind:string</required_input>
-    <required_input>owner:string</required_input>
-    <required_input>spender:string</required_input>
-    <required_input>token:string</required_input>
-    <required_input>connected_account:string</required_input>
-    <required_input>domain_verifying_contract:string</required_input>
-    <required_input>value:string</required_input>
-    <required_input>nonce:string</required_input>
-    <required_input>current_nonce:string</required_input>
-    <required_input>deadline:string</required_input>
-    <required_input>known_spenders:array</required_input>
-    <required_input>domain_chain_id:integer</required_input>
-    <required_input>expected_chain_id:integer</required_input>
-    <required_input>now:string</required_input>
-  </tool>
-  <tool name="dapp_provider_error_map" tier="READ" timeout_s="5">
-    <purpose>Map an EIP-1193 or JSON-RPC provider error code and message to a UX category, message class and action, decoding Solidity revert data.</purpose>
-    <required_input>code:integer</required_input>
-  </tool>
-  <tool name="dapp_rpc_fallback_check" tier="READ" timeout_s="5">
-    <purpose>Check a client RPC fallback setup: failure-domain diversity, quorum arithmetic, timeouts, retries, key-free https URLs and worst-case failover time.</purpose>
-    <required_input>providers:array</required_input>
-    <required_input>quorum:integer</required_input>
-    <required_input>backoff_ms:integer</required_input>
-    <required_input>ui_budget_ms:integer</required_input>
-  </tool>
-  <tool name="dapp_signing_request_scan" tier="READ" timeout_s="5">
-    <purpose>Scan pending signing and transaction requests, displayed links and hard-coded addresses for phishing indicators and decode approval calldata.</purpose>
-    <required_input>requests:array</required_input>
-    <required_input>known_contracts:array</required_input>
-    <required_input>expected_domains:array</required_input>
-    <required_input>link_urls:array</required_input>
-    <required_input>hardcoded_addresses:array</required_input>
-  </tool>
-  <tool name="dapp_siwe_check" tier="READ" timeout_s="5">
-    <purpose>Check an EIP-4361 Sign-In with Ethereum message: grammar, domain binding, address checksum, chain, nonce and validity window.</purpose>
-    <required_input>message:string</required_input>
-    <required_input>expected_domain:string</required_input>
-    <required_input>expected_chain_id:integer</required_input>
-    <required_input>now:string</required_input>
-  </tool>
-  <tool name="dapp_tx_state_machine" tier="READ" timeout_s="5">
-    <purpose>Validate a transaction lifecycle history: allowed transitions, simulate-then-confirm policy, replaced and dropped handling, stuck detection.</purpose>
-    <required_input>events:array</required_input>
-    <required_input>now:string</required_input>
-  </tool>
-  <tool name="dapp_typed_data_check" tier="READ" timeout_s="5">
-    <purpose>Check an EIP-712 eth_signTypedData_v4 payload for type closure, domain chain id and contract binding, value types, deadline and nonce.</purpose>
-    <required_input>typed_data_json:string</required_input>
-    <required_input>expected_chain_id:integer</required_input>
-    <required_input>now:string</required_input>
-  </tool>
-  <tool name="dapp_userop_check" tier="READ" timeout_s="5">
-    <purpose>Check an ERC-4337 UserOperation for EntryPoint v0.6/v0.7: fee ordering, gas limits, calldata gas floor, init code, paymaster data and prefund.</purpose>
-    <required_input>entry_point_version:string</required_input>
-    <required_input>sender:string</required_input>
-    <required_input>nonce:string</required_input>
-    <required_input>call_gas_limit:string</required_input>
-    <required_input>verification_gas_limit:string</required_input>
-    <required_input>pre_verification_gas:string</required_input>
-    <required_input>max_fee_per_gas:string</required_input>
-    <required_input>max_priority_fee_per_gas:string</required_input>
-    <required_input>init_code:string</required_input>
-    <required_input>call_data:string</required_input>
-    <required_input>paymaster_and_data:string</required_input>
-    <required_input>signature:string</required_input>
-  </tool>
-  <tool name="dapp_wallet_matrix" tier="READ" timeout_s="5">
-    <purpose>Build the wallet capability matrix against required RPC methods and chains and validate EIP-6963 announcements, EIP-1193 reachability and WalletConnect version.</purpose>
-    <required_input>wallets:array</required_input>
-    <required_input>required_methods:array</required_input>
-    <required_input>required_chain_ids:array</required_input>
-  </tool>
-  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
-    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
-    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
-    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
-    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_check_plan" tier="READ" timeout_s="30">
-    <purpose>Name the lint, typecheck, and test commands code_checks would run for this repo.</purpose>
-    <required_input>scan:boolean</required_input>
-  </tool>
-  <tool name="shared_dod_check" tier="READ" timeout_s="10">
-    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
-    <required_input>result:object</required_input>
-  </tool>
-  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
-    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>reason_code:string</required_input>
-    <required_input>summary:string</required_input>
-  </tool>
-  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
-    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_git_head" tier="READ" timeout_s="30">
-    <purpose>Return the git sha and branch that the build record hands to release.</purpose>
-    <required_input>scan:boolean</required_input>
-  </tool>
-  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
-    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_read" tier="READ" timeout_s="15">
-    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
-    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>digest:string</required_input>
-  </tool>
-  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
-    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
-    <required_input>document:object</required_input>
-  </tool>
-  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
-    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
-    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>to_agent:string</required_input>
-    <required_input>goal:string</required_input>
-  </tool>
-  <tool name="shared_lease_state" tier="READ" timeout_s="15">
-    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
-    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
-    <required_input>level:string</required_input>
-    <required_input>message:string</required_input>
-  </tool>
-  <tool name="shared_open_findings" tier="READ" timeout_s="15">
-    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_open_questions" tier="READ" timeout_s="15">
-    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_route_check" tier="READ" timeout_s="30">
-    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
-    <required_input>sender:string</required_input>
-    <required_input>recipient:string</required_input>
-    <required_input>message_type:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
-    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
-    <required_input>correlation_id:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
-    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
-    <required_input>correlation_id:string</required_input>
-    <required_input>key:string</required_input>
-    <required_input>value:object</required_input>
-  </tool>
-  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
-    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>kind:string</required_input>
-    <required_input>step:string</required_input>
-  </tool>
-  <tool name="shared_toolchain" tier="READ" timeout_s="30">
-    <purpose>Detect which language toolchains are present, as code_checks does for backend and frontend.</purpose>
-    <required_input>scan:boolean</required_input>
-  </tool>
+<tool name="dapp_approval_risk" tier="READ"/>
+<tool name="dapp_chain_config_check" tier="READ"/>
+<tool name="dapp_ens_name_check" tier="READ"/>
+<tool name="dapp_gas_buffer_check" tier="READ"/>
+<tool name="dapp_permit_check" tier="READ"/>
+<tool name="dapp_provider_error_map" tier="READ"/>
+<tool name="dapp_rpc_fallback_check" tier="READ"/>
+<tool name="dapp_signing_request_scan" tier="READ"/>
+<tool name="dapp_siwe_check" tier="READ"/>
+<tool name="dapp_tx_state_machine" tier="READ"/>
+<tool name="dapp_typed_data_check" tier="READ"/>
+<tool name="dapp_userop_check" tier="READ"/>
+<tool name="dapp_wallet_matrix" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_check_plan" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_git_head" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
+<tool name="shared_toolchain" tier="READ"/>
 </registry_tools>
-<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
+</agent>

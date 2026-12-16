@@ -490,205 +490,42 @@ Poison task: repeated validation failure — quarantine + A01 escalation.
 Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
-</agent>
-
 <registry_tools agent="A30" count="34">
-  <tool name="custody_audit_trail" tier="READ" timeout_s="5">
-    <purpose>Verify a custody audit trail: contiguous sequence, SHA-256 hash chain, ordered timestamps, who and what, independent approvals.</purpose>
-    <required_input>events:array</required_input>
-    <required_input>approval_required_actions:array</required_input>
-    <required_input>min_approvals:integer</required_input>
-  </tool>
-  <tool name="custody_ceremony_checklist" tier="READ" timeout_s="5">
-    <purpose>Score a key-ceremony record against the checklist for its type: done, evidence reference and witnesses per item.</purpose>
-    <required_input>ceremony_type:string</required_input>
-    <required_input>min_witnesses:integer</required_input>
-    <required_input>items:array</required_input>
-  </tool>
-  <tool name="custody_key_rotation" tier="READ" timeout_s="5">
-    <purpose>Compare each key's age since creation or last rotation with its maximum age: overdue, due soon or ok.</purpose>
-    <required_input>as_of:string</required_input>
-    <required_input>warn_days:integer</required_input>
-    <required_input>keys:array</required_input>
-  </tool>
-  <tool name="custody_multisig_policy" tier="READ" timeout_s="5">
-    <purpose>Check an m-of-n multisig: threshold sanity, signer diversity by entity, region and device, and value-tiered signature requirements.</purpose>
-    <required_input>threshold:integer</required_input>
-    <required_input>signers:array</required_input>
-  </tool>
-  <tool name="custody_recovery_drill" tier="READ" timeout_s="5">
-    <purpose>Check recovery drill recency, outcome and recovery time per required scenario: never, failed, over target, overdue or current.</purpose>
-    <required_input>as_of:string</required_input>
-    <required_input>max_age_days:integer</required_input>
-    <required_input>target_rto_minutes:number</required_input>
-    <required_input>required_scenarios:array</required_input>
-    <required_input>drills:array</required_input>
-  </tool>
-  <tool name="custody_sanctions_screening" tier="READ" timeout_s="5">
-    <purpose>Check sanctions screening records: list freshness at screening time, screening age and the action taken for each match state.</purpose>
-    <required_input>as_of:string</required_input>
-    <required_input>max_list_age_hours:integer</required_input>
-    <required_input>max_screening_age_hours:integer</required_input>
-    <required_input>screenings:array</required_input>
-  </tool>
-  <tool name="custody_secret_scan" tier="READ" timeout_s="20">
-    <purpose>Scan supplied file contents for private-key material and report path, line, kind and length only, never the value.</purpose>
-    <required_input>files:array</required_input>
-  </tool>
-  <tool name="custody_shard_distribution" tier="READ" timeout_s="5">
-    <purpose>Check a t-of-n secret-share distribution: loss and compromise tolerance and quorum independence by custodian, organization and country.</purpose>
-    <required_input>threshold:integer</required_input>
-    <required_input>shards:array</required_input>
-  </tool>
-  <tool name="custody_signer_policy_lint" tier="READ" timeout_s="5">
-    <purpose>Lint a signer policy: limits, allowlist enforcement, new-address cool-off, velocity, approval expiry and policy-change quorum.</purpose>
-    <required_input>per_tx_limit_usd:number</required_input>
-    <required_input>daily_limit_usd:number</required_input>
-    <required_input>balance_usd:number</required_input>
-    <required_input>velocity_max_tx_per_hour:integer</required_input>
-    <required_input>allowlist_enforced:boolean</required_input>
-    <required_input>allowlist_cooloff_seconds:integer</required_input>
-    <required_input>allowlist_reattest_days:integer</required_input>
-    <required_input>signing_threshold:integer</required_input>
-    <required_input>policy_change_approvals:integer</required_input>
-    <required_input>approval_expiry_seconds:integer</required_input>
-  </tool>
-  <tool name="custody_timelock_check" tier="READ" timeout_s="5">
-    <purpose>Check a governance or treasury timelock: delay versus value at risk and response time, cancel path, admin role and expiry window.</purpose>
-    <required_input>delay_seconds:integer</required_input>
-    <required_input>value_at_risk_usd:number</required_input>
-    <required_input>delay_bands:array</required_input>
-    <required_input>response_seconds:integer</required_input>
-    <required_input>canceller_count:integer</required_input>
-    <required_input>guardian_can_cancel:boolean</required_input>
-    <required_input>admin_renounced:boolean</required_input>
-    <required_input>execution_window_seconds:integer</required_input>
-  </tool>
-  <tool name="custody_travel_rule" tier="READ" timeout_s="5">
-    <purpose>Check FATF Recommendation 16 originator and beneficiary data completeness for a transfer above the regime's threshold (comparison selects at_or_above or above); below it a missing name or account is reported as info.</purpose>
-    <required_input>amount:number</required_input>
-    <required_input>threshold:number</required_input>
-    <required_input>comparison:string</required_input>
-    <required_input>originator_name:string</required_input>
-    <required_input>originator_account:string</required_input>
-    <required_input>originator_identifier_kind:string</required_input>
-    <required_input>originator_identifier:string</required_input>
-    <required_input>beneficiary_name:string</required_input>
-    <required_input>beneficiary_account:string</required_input>
-  </tool>
-  <tool name="custody_tx_policy_eval" tier="READ" timeout_s="5">
-    <purpose>Evaluate a transaction descriptor against custody policy and return allow, hold or deny with reasons; it never signs.</purpose>
-    <required_input>chain_id:integer</required_input>
-    <required_input>to:string</required_input>
-    <required_input>value_usd:number</required_input>
-    <required_input>operation:string</required_input>
-    <required_input>selector:string</required_input>
-    <required_input>approvals:integer</required_input>
-    <required_input>destination_listed_seconds:integer</required_input>
-    <required_input>spent_24h_usd:number</required_input>
-    <required_input>tx_count_1h:integer</required_input>
-    <required_input>policy:object</required_input>
-  </tool>
-  <tool name="custody_wallet_tier_caps" tier="READ" timeout_s="5">
-    <purpose>Check hot, warm and cold wallet balances against percentage and absolute caps and a minimum cold share; report what to sweep.</purpose>
-    <required_input>tiers:array</required_input>
-    <required_input>min_cold_pct:number</required_input>
-  </tool>
-  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
-    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
-    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
-    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
-    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_dod_check" tier="READ" timeout_s="10">
-    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
-    <required_input>result:object</required_input>
-  </tool>
-  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
-    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>reason_code:string</required_input>
-    <required_input>summary:string</required_input>
-  </tool>
-  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
-    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
-    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_read" tier="READ" timeout_s="15">
-    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
-    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>digest:string</required_input>
-  </tool>
-  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
-    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
-    <required_input>document:object</required_input>
-  </tool>
-  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
-    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
-    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>to_agent:string</required_input>
-    <required_input>goal:string</required_input>
-  </tool>
-  <tool name="shared_lease_state" tier="READ" timeout_s="15">
-    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
-    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
-    <required_input>level:string</required_input>
-    <required_input>message:string</required_input>
-  </tool>
-  <tool name="shared_open_findings" tier="READ" timeout_s="15">
-    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_open_questions" tier="READ" timeout_s="15">
-    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_route_check" tier="READ" timeout_s="30">
-    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
-    <required_input>sender:string</required_input>
-    <required_input>recipient:string</required_input>
-    <required_input>message_type:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
-    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
-    <required_input>correlation_id:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
-    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
-    <required_input>correlation_id:string</required_input>
-    <required_input>key:string</required_input>
-    <required_input>value:object</required_input>
-  </tool>
-  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
-    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>kind:string</required_input>
-    <required_input>step:string</required_input>
-  </tool>
+<tool name="custody_audit_trail" tier="READ"/>
+<tool name="custody_ceremony_checklist" tier="READ"/>
+<tool name="custody_key_rotation" tier="READ"/>
+<tool name="custody_multisig_policy" tier="READ"/>
+<tool name="custody_recovery_drill" tier="READ"/>
+<tool name="custody_sanctions_screening" tier="READ"/>
+<tool name="custody_secret_scan" tier="READ"/>
+<tool name="custody_shard_distribution" tier="READ"/>
+<tool name="custody_signer_policy_lint" tier="READ"/>
+<tool name="custody_timelock_check" tier="READ"/>
+<tool name="custody_travel_rule" tier="READ"/>
+<tool name="custody_tx_policy_eval" tier="READ"/>
+<tool name="custody_wallet_tier_caps" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
 </registry_tools>
-<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
+</agent>

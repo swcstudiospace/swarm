@@ -488,226 +488,42 @@ Poison task: repeated validation failure — quarantine + A01 escalation.
 Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
-</agent>
-
 <registry_tools agent="A28" count="34">
-  <tool name="chain_backfill_plan" tier="READ" timeout_s="5">
-    <purpose>Backfill plan: getLogs window sized to provider block-range and result caps, request count, duration, catch-up against the moving head and bisect depth.</purpose>
-    <required_input>from_block:integer</required_input>
-    <required_input>to_block:integer</required_input>
-    <required_input>max_block_range:integer</required_input>
-    <required_input>max_logs_per_response:integer</required_input>
-    <required_input>est_logs_per_block:number</required_input>
-    <required_input>requests_per_chunk:integer</required_input>
-    <required_input>workers:integer</required_input>
-    <required_input>request_latency_ms:number</required_input>
-    <required_input>provider_rate_limit_rps:number</required_input>
-    <required_input>block_time_s:number</required_input>
-  </tool>
-  <tool name="chain_bridge_monitor" tier="READ" timeout_s="5">
-    <purpose>Lock-and-mint bridge health: overdue in-flight messages, delivery lag p95, collateral invariant (minted must not exceed locked) and pause advice.</purpose>
-    <required_input>as_of:string</required_input>
-    <required_input>max_lag_minutes:number</required_input>
-    <required_input>pause_overdue_ratio:number</required_input>
-    <required_input>paused:boolean</required_input>
-    <required_input>locked_amount:string</required_input>
-    <required_input>minted_amount:string</required_input>
-    <required_input>messages:array</required_input>
-  </tool>
-  <tool name="chain_client_diversity" tier="READ" timeout_s="5">
-    <purpose>Share concentration of one client layer (execution or consensus) by node count: more than 1/3 minor, more than 1/2 major, 2/3 or more blocker, plus HHI.</purpose>
-    <required_input>layer:string</required_input>
-    <required_input>clients:array</required_input>
-  </tool>
-  <tool name="chain_confirmation_depth" tier="READ" timeout_s="5">
-    <purpose>Confirmations, block tag and worst-case wait for a finality model (Nakamoto depth, Ethereum safe or finalized, BFT) from value at risk and loss tolerance.</purpose>
-    <required_input>finality_model:string</required_input>
-    <required_input>value_at_risk_usd:number</required_input>
-    <required_input>loss_tolerance_usd:number</required_input>
-    <required_input>block_time_s:number</required_input>
-    <required_input>attacker_share:number</required_input>
-    <required_input>observed_max_reorg_blocks:integer</required_input>
-  </tool>
-  <tool name="chain_fee_policy" tier="READ" timeout_s="5">
-    <purpose>EIP-1559 fee policy: exact next base fee, projected and worst-case base fee, capped max and priority fee, runway in full blocks.</purpose>
-    <required_input>latest_base_fee_gwei:number</required_input>
-    <required_input>latest_gas_used:integer</required_input>
-    <required_input>gas_limit:integer</required_input>
-    <required_input>elasticity_multiplier:integer</required_input>
-    <required_input>base_fee_change_denominator:integer</required_input>
-    <required_input>horizon_blocks:integer</required_input>
-    <required_input>assumed_fullness:number</required_input>
-    <required_input>priority_fee_gwei:number</required_input>
-    <required_input>priority_cap_gwei:number</required_input>
-    <required_input>max_fee_cap_gwei:number</required_input>
-  </tool>
-  <tool name="chain_indexer_lag" tier="READ" timeout_s="5">
-    <purpose>Indexer freshness from head and indexed block samples: lag in blocks and seconds, trend, catch-up ETA and SLO breach.</purpose>
-    <required_input>samples:array</required_input>
-    <required_input>block_time_s:number</required_input>
-    <required_input>freshness_slo_s:number</required_input>
-  </tool>
-  <tool name="chain_l2_withdrawal_window" tier="READ" timeout_s="5">
-    <purpose>Rollup withdrawal timeline (batch post, proof, challenge window, L1 finality): ready time, current stage, wait against policy.</purpose>
-    <required_input>rollup_type:string</required_input>
-    <required_input>initiated_at:string</required_input>
-    <required_input>as_of:string</required_input>
-    <required_input>batch_post_delay_min:number</required_input>
-    <required_input>proof_delay_hours:number</required_input>
-    <required_input>challenge_window_hours:number</required_input>
-    <required_input>l1_finality_min:number</required_input>
-    <required_input>max_wait_hours:number</required_input>
-  </tool>
-  <tool name="chain_mempool_privacy" tier="READ" timeout_s="5">
-    <purpose>Routing for MEV exposure: public mempool, private relay or sequencer, sandwich loss bound from slippage, slippage cap and missing protections.</purpose>
-    <required_input>network_kind:string</required_input>
-    <required_input>tx_kind:string</required_input>
-    <required_input>value_usd:number</required_input>
-    <required_input>slippage_bps:integer</required_input>
-    <required_input>max_acceptable_loss_usd:number</required_input>
-    <required_input>private_route_available:boolean</required_input>
-    <required_input>revert_protection:boolean</required_input>
-    <required_input>has_deadline:boolean</required_input>
-    <required_input>submitted_route:string</required_input>
-  </tool>
-  <tool name="chain_network_guard" tier="READ" timeout_s="5">
-    <purpose>Network guard: chain id class versus environment, endpoint chain id and the approval level an operation needs; unknown chain ids count as mainnet.</purpose>
-    <required_input>environment:string</required_input>
-    <required_input>operation:string</required_input>
-    <required_input>target_chain_id:integer</required_input>
-    <required_input>mainnet_approved:boolean</required_input>
-    <required_input>approved_level:string</required_input>
-  </tool>
-  <tool name="chain_node_sizing" tier="READ" timeout_s="5">
-    <purpose>Disk runway and 80% provisioning target, memory, cores, uplink, IOPS headroom and disk class of a node against the ethereum.org floors.</purpose>
-    <required_input>node_type:string</required_input>
-    <required_input>sync_mode:string</required_input>
-    <required_input>validating:boolean</required_input>
-    <required_input>disk_kind:string</required_input>
-    <required_input>disk_used_gb:number</required_input>
-    <required_input>disk_provisioned_gb:number</required_input>
-    <required_input>growth_gb_per_day:number</required_input>
-    <required_input>horizon_days:integer</required_input>
-    <required_input>memory_gb:number</required_input>
-    <required_input>cpu_cores:integer</required_input>
-    <required_input>uplink_mbps:number</required_input>
-    <required_input>peak_iops:number</required_input>
-    <required_input>provisioned_iops:number</required_input>
-  </tool>
-  <tool name="chain_rpc_failover_plan" tier="READ" timeout_s="5">
-    <purpose>RPC provider order by p95 latency among providers inside error, lag and archive limits, with hedge delay, capacity and N-1 survival.</purpose>
-    <required_input>providers:array</required_input>
-    <required_input>demand_rps:number</required_input>
-    <required_input>max_error_rate_pct:number</required_input>
-    <required_input>max_lag_blocks:integer</required_input>
-    <required_input>need_archive:boolean</required_input>
-  </tool>
-  <tool name="chain_stuck_transactions" tier="READ" timeout_s="5">
-    <purpose>Per account nonce gaps, transactions queued behind them, underpriced or aged pending transactions and minimum replacement bids (10% bump).</purpose>
-    <required_input>as_of:string</required_input>
-    <required_input>base_fee_gwei:number</required_input>
-    <required_input>stuck_after_minutes:integer</required_input>
-    <required_input>accounts:array</required_input>
-  </tool>
-  <tool name="chain_validator_slashing_risk" tier="READ" timeout_s="5">
-    <purpose>Slashing exposure by validator key label: one key active twice, missing slashing protection, standby failover without history or wait.</purpose>
-    <required_input>instances:array</required_input>
-  </tool>
-  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
-    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
-    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
-    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
-    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_dod_check" tier="READ" timeout_s="10">
-    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
-    <required_input>result:object</required_input>
-  </tool>
-  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
-    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>reason_code:string</required_input>
-    <required_input>summary:string</required_input>
-  </tool>
-  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
-    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
-    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_read" tier="READ" timeout_s="15">
-    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
-    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>digest:string</required_input>
-  </tool>
-  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
-    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
-    <required_input>document:object</required_input>
-  </tool>
-  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
-    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
-    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>to_agent:string</required_input>
-    <required_input>goal:string</required_input>
-  </tool>
-  <tool name="shared_lease_state" tier="READ" timeout_s="15">
-    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
-    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
-    <required_input>level:string</required_input>
-    <required_input>message:string</required_input>
-  </tool>
-  <tool name="shared_open_findings" tier="READ" timeout_s="15">
-    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_open_questions" tier="READ" timeout_s="15">
-    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_route_check" tier="READ" timeout_s="30">
-    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
-    <required_input>sender:string</required_input>
-    <required_input>recipient:string</required_input>
-    <required_input>message_type:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
-    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
-    <required_input>correlation_id:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
-    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
-    <required_input>correlation_id:string</required_input>
-    <required_input>key:string</required_input>
-    <required_input>value:object</required_input>
-  </tool>
-  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
-    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>kind:string</required_input>
-    <required_input>step:string</required_input>
-  </tool>
+<tool name="chain_backfill_plan" tier="READ"/>
+<tool name="chain_bridge_monitor" tier="READ"/>
+<tool name="chain_client_diversity" tier="READ"/>
+<tool name="chain_confirmation_depth" tier="READ"/>
+<tool name="chain_fee_policy" tier="READ"/>
+<tool name="chain_indexer_lag" tier="READ"/>
+<tool name="chain_l2_withdrawal_window" tier="READ"/>
+<tool name="chain_mempool_privacy" tier="READ"/>
+<tool name="chain_network_guard" tier="READ"/>
+<tool name="chain_node_sizing" tier="READ"/>
+<tool name="chain_rpc_failover_plan" tier="READ"/>
+<tool name="chain_stuck_transactions" tier="READ"/>
+<tool name="chain_validator_slashing_risk" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
 </registry_tools>
-<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
+</agent>

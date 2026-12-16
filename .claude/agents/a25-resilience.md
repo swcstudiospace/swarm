@@ -477,209 +477,41 @@ Poison task: repeated validation failure — quarantine + A01 escalation.
 Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
-</agent>
-
 <registry_tools agent="A25" count="33">
-  <tool name="resil_backup_coverage" tier="READ" timeout_s="5">
-    <purpose>Check backup coverage of volumes, etcd and databases: schedule versus RPO, freshness, retention, off-site copy, restore tests.</purpose>
-    <required_input>as_of:string</required_input>
-    <required_input>min_retention_days:integer</required_input>
-    <required_input>restore_test_max_age_days:integer</required_input>
-    <required_input>assets:array</required_input>
-    <required_input>jobs:array</required_input>
-  </tool>
-  <tool name="resil_chaos_budget_gate" tier="READ" timeout_s="5">
-    <purpose>Gate a chaos experiment on the error budget: worst-case cost, reserve, burn rate and open incidents give go or no-go.</purpose>
-    <required_input>environment:string</required_input>
-    <required_input>slo_target:number</required_input>
-    <required_input>window_days:integer</required_input>
-    <required_input>budget_remaining_fraction:number</required_input>
-    <required_input>current_burn_rate:number</required_input>
-    <required_input>open_incident:boolean</required_input>
-    <required_input>experiment_duration_minutes:number</required_input>
-    <required_input>expected_error_ratio:number</required_input>
-    <required_input>reserve_fraction:number</required_input>
-    <required_input>max_cost_fraction:number</required_input>
-  </tool>
-  <tool name="resil_chaos_spec_check" tier="READ" timeout_s="5">
-    <purpose>Check a chaos experiment spec: steady state, blast radius, abort conditions, freeze windows, approval and budget gate.</purpose>
-    <required_input>name:string</required_input>
-    <required_input>environment:string</required_input>
-    <required_input>start:string</required_input>
-    <required_input>duration_minutes:integer</required_input>
-    <required_input>max_duration_minutes:integer</required_input>
-    <required_input>steady_state:array</required_input>
-    <required_input>abort_conditions:array</required_input>
-    <required_input>affected_instances:integer</required_input>
-    <required_input>total_instances:integer</required_input>
-    <required_input>max_blast_percent:number</required_input>
-    <required_input>customer_facing:boolean</required_input>
-    <required_input>automatic_abort:boolean</required_input>
-    <required_input>rollback_documented:boolean</required_input>
-    <required_input>approval_recorded:boolean</required_input>
-    <required_input>error_budget_gate_passed:boolean</required_input>
-    <required_input>freeze_windows:array</required_input>
-  </tool>
-  <tool name="resil_drill_cadence" tier="READ" timeout_s="5">
-    <purpose>Check DR drill cadence, evidence and measured RTO and RPO per scenario against its requirement.</purpose>
-    <required_input>as_of:string</required_input>
-    <required_input>requirements:array</required_input>
-    <required_input>drills:array</required_input>
-  </tool>
-  <tool name="resil_fmea_rpn" tier="READ" timeout_s="5">
-    <purpose>Rank failure modes by FMEA risk priority number (severity x occurrence x detection) with an action threshold and Pareto cut.</purpose>
-    <required_input>rpn_threshold:integer</required_input>
-    <required_input>modes:array</required_input>
-  </tool>
-  <tool name="resil_load_shed_check" tier="READ" timeout_s="5">
-    <purpose>Check a load-shedding policy: Little's-law demand, priority admission, reservations, queue bounds and client timeouts.</purpose>
-    <required_input>capacity_concurrency:integer</required_input>
-    <required_input>client_timeout_ms:integer</required_input>
-    <required_input>classes:array</required_input>
-  </tool>
-  <tool name="resil_pdb_check" tier="READ" timeout_s="5">
-    <purpose>Check PodDisruptionBudgets against replicas: missing, unsatisfiable, blocking, permissive and stuck budgets.</purpose>
-    <required_input>workloads:array</required_input>
-  </tool>
-  <tool name="resil_probe_check" tier="READ" timeout_s="5">
-    <purpose>Check startup, liveness and readiness probes per container: missing probes, aggressive liveness, startup budget.</purpose>
-    <required_input>workload:string</required_input>
-    <required_input>serves_traffic:boolean</required_input>
-    <required_input>containers:array</required_input>
-  </tool>
-  <tool name="resil_quorum_safety" tier="READ" timeout_s="5">
-    <purpose>Check quorum safety of a replicated StatefulSet: fault tolerance, zone loss and whether its PodDisruptionBudget protects quorum.</purpose>
-    <required_input>workload:string</required_input>
-    <required_input>replicas:integer</required_input>
-    <required_input>members_per_zone:array</required_input>
-    <required_input>unavailable_members:integer</required_input>
-  </tool>
-  <tool name="resil_restore_rto" tier="READ" timeout_s="5">
-    <purpose>Estimate restore time from data size, throughput, parallel streams and log replay and compare it with the RTO target.</purpose>
-    <required_input>data_size_gib:number</required_input>
-    <required_input>restore_throughput_mib_s:number</required_input>
-    <required_input>parallel_streams:integer</required_input>
-    <required_input>parallel_efficiency:number</required_input>
-    <required_input>replay_size_gib:number</required_input>
-    <required_input>fixed_overhead_minutes:number</required_input>
-    <required_input>safety_margin:number</required_input>
-    <required_input>target_rto_minutes:number</required_input>
-  </tool>
-  <tool name="resil_shutdown_check" tier="READ" timeout_s="5">
-    <purpose>Check terminationGracePeriodSeconds against preStop time, drain time and endpoint propagation for graceful shutdown.</purpose>
-    <required_input>workload:string</required_input>
-    <required_input>serves_traffic:boolean</required_input>
-    <required_input>termination_grace_period_seconds:integer</required_input>
-    <required_input>prestop_seconds:integer</required_input>
-    <required_input>app_drain_seconds:integer</required_input>
-    <required_input>handles_sigterm:boolean</required_input>
-    <required_input>keeps_serving_after_sigterm:boolean</required_input>
-    <required_input>endpoint_propagation_seconds:integer</required_input>
-  </tool>
-  <tool name="resil_spread_check" tier="READ" timeout_s="5">
-    <purpose>Check topology spread constraints and anti-affinity against zone count: pending replicas and zone-loss survivors.</purpose>
-    <required_input>workload:string</required_input>
-    <required_input>replicas:integer</required_input>
-    <required_input>min_available_replicas:integer</required_input>
-    <required_input>topology_domains:array</required_input>
-    <required_input>spread_constraints:array</required_input>
-    <required_input>anti_affinity:array</required_input>
-  </tool>
-  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
-    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
-    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
-    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
-    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_dod_check" tier="READ" timeout_s="10">
-    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
-    <required_input>result:object</required_input>
-  </tool>
-  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
-    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>reason_code:string</required_input>
-    <required_input>summary:string</required_input>
-  </tool>
-  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
-    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
-    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_read" tier="READ" timeout_s="15">
-    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
-    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>digest:string</required_input>
-  </tool>
-  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
-    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
-    <required_input>document:object</required_input>
-  </tool>
-  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
-    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
-    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>to_agent:string</required_input>
-    <required_input>goal:string</required_input>
-  </tool>
-  <tool name="shared_lease_state" tier="READ" timeout_s="15">
-    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
-    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
-    <required_input>level:string</required_input>
-    <required_input>message:string</required_input>
-  </tool>
-  <tool name="shared_open_findings" tier="READ" timeout_s="15">
-    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_open_questions" tier="READ" timeout_s="15">
-    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_route_check" tier="READ" timeout_s="30">
-    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
-    <required_input>sender:string</required_input>
-    <required_input>recipient:string</required_input>
-    <required_input>message_type:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
-    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
-    <required_input>correlation_id:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
-    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
-    <required_input>correlation_id:string</required_input>
-    <required_input>key:string</required_input>
-    <required_input>value:object</required_input>
-  </tool>
-  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
-    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>kind:string</required_input>
-    <required_input>step:string</required_input>
-  </tool>
+<tool name="resil_backup_coverage" tier="READ"/>
+<tool name="resil_chaos_budget_gate" tier="READ"/>
+<tool name="resil_chaos_spec_check" tier="READ"/>
+<tool name="resil_drill_cadence" tier="READ"/>
+<tool name="resil_fmea_rpn" tier="READ"/>
+<tool name="resil_load_shed_check" tier="READ"/>
+<tool name="resil_pdb_check" tier="READ"/>
+<tool name="resil_probe_check" tier="READ"/>
+<tool name="resil_quorum_safety" tier="READ"/>
+<tool name="resil_restore_rto" tier="READ"/>
+<tool name="resil_shutdown_check" tier="READ"/>
+<tool name="resil_spread_check" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
 </registry_tools>
-<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
+</agent>

@@ -615,168 +615,42 @@ Sequence 2 (palette fails): `scripts/ux_tokens.py --json` reports a text pair be
 Sequence 3 (failure recovery): call `ux_contrast` {"fg": "#zzzzzz", "bg": "#ffffff"} → INVALID_INPUT, field "fg". Re-read the value from the token source, correct the malformed hex once, and retry. If the corrected pair returns SUCCESS, continue. If it still returns INVALID_INPUT, return BLOCKED with needs=input and the raw value as evidence.
 </EXAMPLES>
 
-</agent>
-
 <registry_tools agent="A04" count="34">
-  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
-    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
-    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
-    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
-    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_dod_check" tier="READ" timeout_s="10">
-    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
-    <required_input>result:object</required_input>
-  </tool>
-  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
-    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>reason_code:string</required_input>
-    <required_input>summary:string</required_input>
-  </tool>
-  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
-    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
-    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_read" tier="READ" timeout_s="15">
-    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
-    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>digest:string</required_input>
-  </tool>
-  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
-    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
-    <required_input>document:object</required_input>
-  </tool>
-  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
-    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
-    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>to_agent:string</required_input>
-    <required_input>goal:string</required_input>
-  </tool>
-  <tool name="shared_lease_state" tier="READ" timeout_s="15">
-    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
-    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
-    <required_input>level:string</required_input>
-    <required_input>message:string</required_input>
-  </tool>
-  <tool name="shared_open_findings" tier="READ" timeout_s="15">
-    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_open_questions" tier="READ" timeout_s="15">
-    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_route_check" tier="READ" timeout_s="30">
-    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
-    <required_input>sender:string</required_input>
-    <required_input>recipient:string</required_input>
-    <required_input>message_type:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
-    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
-    <required_input>correlation_id:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
-    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
-    <required_input>correlation_id:string</required_input>
-    <required_input>key:string</required_input>
-    <required_input>value:object</required_input>
-  </tool>
-  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
-    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>kind:string</required_input>
-    <required_input>step:string</required_input>
-  </tool>
-  <tool name="shared_verdict" tier="READ" timeout_s="30">
-    <purpose>Derive pass or fail from finding severities using the same rule as the gate scripts.</purpose>
-    <required_input>severities:array</required_input>
-  </tool>
-  <tool name="ux_ac_trace_check" tier="READ" timeout_s="5">
-    <purpose>Trace acceptance-criterion ids to per-screen ux.spec acceptance_refs both ways by id; unlike shared_dod_check it matches no evidence text, it finds uncovered ACs, unknown refs and orphan screens.</purpose>
-    <required_input>acceptance_ids:array</required_input>
-    <required_input>screens:array</required_input>
-  </tool>
-  <tool name="ux_breakpoint_order_check" tier="READ" timeout_s="5">
-    <purpose>Check responsive breakpoints have unique names and strictly ascending minimum widths in the declared order.</purpose>
-    <required_input>breakpoints:array</required_input>
-  </tool>
-  <tool name="ux_contrast" tier="READ" timeout_s="5">
-    <purpose>Compute the WCAG contrast ratio for a foreground and background hex pair; the ratio is truncated, never rounded up, to two decimals so it cannot cross the 3, 4.5 or 7 thresholds.</purpose>
-    <required_input>fg:string</required_input>
-    <required_input>bg:string</required_input>
-  </tool>
-  <tool name="ux_focus_contrast_check" tier="READ" timeout_s="5">
-    <purpose>Check focus indicator contrast against each adjacent surface meets the required non-text contrast ratio.</purpose>
-    <required_input>focus_hex:string</required_input>
-    <required_input>surface_hexes:array</required_input>
-    <required_input>required_ratio:number</required_input>
-  </tool>
-  <tool name="ux_motion_duration_check" tier="READ" timeout_s="5">
-    <purpose>Check animation durations stay within a bound and that each animation offers a reduced-motion variant.</purpose>
-    <required_input>max_duration_ms:number</required_input>
-    <required_input>animations:array</required_input>
-  </tool>
-  <tool name="ux_scale_monotonic_check" tier="READ" timeout_s="5">
-    <purpose>Check that a colour tone scale is strictly monotonic in WCAG relative luminance in the stated order.</purpose>
-    <required_input>steps:array</required_input>
-    <required_input>order:string</required_input>
-  </tool>
-  <tool name="ux_spacing_scale_check" tier="READ" timeout_s="5">
-    <purpose>Check spacing values are integer multiples of a base unit and report the multiplier of each on-scale value.</purpose>
-    <required_input>base_px:number</required_input>
-    <required_input>values_px:array</required_input>
-  </tool>
-  <tool name="ux_spec_completeness_check" tier="READ" timeout_s="5">
-    <purpose>Check one ux.spec against the output_format shape: required fields, fidelity and version values, required states, focus order against interactive ids, AC refs and contrast floor.</purpose>
-    <required_input>spec:object</required_input>
-    <required_input>required_states:array</required_input>
-  </tool>
-  <tool name="ux_state_coverage_check" tier="READ" timeout_s="5">
-    <purpose>Check that every required component state family is declared, treating dotted sub-states such as error.network as covering error.</purpose>
-    <required_input>required_states:array</required_input>
-    <required_input>declared_states:array</required_input>
-  </tool>
-  <tool name="ux_target_size_check" tier="READ" timeout_s="5">
-    <purpose>Check interactive targets against the WCAG 2.2 SC 2.5.8 24 CSS px minimum, including the spacing exception.</purpose>
-    <required_input>targets:array</required_input>
-  </tool>
-  <tool name="ux_token_name_check" tier="READ" timeout_s="5">
-    <purpose>Check design token names against the kebab-case dot-path convention, depth limit, allowed roots and duplicates.</purpose>
-    <required_input>names:array</required_input>
-    <required_input>max_depth:integer</required_input>
-  </tool>
-  <tool name="ux_token_semver_impact" tier="READ" timeout_s="5">
-    <purpose>Diff two flat design-token maps and name the semver bump, next version, and removed tokens that still lack a deprecation alias; a breaking change is L3.</purpose>
-    <required_input>old:object</required_input>
-    <required_input>new:object</required_input>
-    <required_input>current_version:string</required_input>
-  </tool>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
+<tool name="shared_verdict" tier="READ"/>
+<tool name="ux_ac_trace_check" tier="READ"/>
+<tool name="ux_breakpoint_order_check" tier="READ"/>
+<tool name="ux_contrast" tier="READ"/>
+<tool name="ux_focus_contrast_check" tier="READ"/>
+<tool name="ux_motion_duration_check" tier="READ"/>
+<tool name="ux_scale_monotonic_check" tier="READ"/>
+<tool name="ux_spacing_scale_check" tier="READ"/>
+<tool name="ux_spec_completeness_check" tier="READ"/>
+<tool name="ux_state_coverage_check" tier="READ"/>
+<tool name="ux_target_size_check" tier="READ"/>
+<tool name="ux_token_name_check" tier="READ"/>
+<tool name="ux_token_semver_impact" tier="READ"/>
 </registry_tools>
-<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
+</agent>

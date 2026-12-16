@@ -495,187 +495,42 @@ Poison task: repeated validation failure — quarantine + A01 escalation.
 Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
-</agent>
-
 <registry_tools agent="A22" count="34">
-  <tool name="gitops_app_sync_policy" tier="READ" timeout_s="5">
-    <purpose>Sync policy of an Argo CD Application, Flux Kustomization or Flux HelmRelease: production auto-sync and prune, revision pinning, options and intervals.</purpose>
-    <required_input>resource:object</required_input>
-    <required_input>environment:string</required_input>
-  </tool>
-  <tool name="gitops_appset_check" tier="READ" timeout_s="5">
-    <purpose>Argo CD ApplicationSet lint: generators, cluster selection, template keys, unique names and destinations, RollingSync and sync policy.</purpose>
-    <required_input>applicationset:object</required_input>
-    <required_input>clusters:array</required_input>
-    <required_input>environment:string</required_input>
-  </tool>
-  <tool name="gitops_canary_verdict" tier="READ" timeout_s="5">
-    <purpose>Canary analysis verdict from metric samples versus absolute thresholds and baseline regression: Successful, Failed or Inconclusive.</purpose>
-    <required_input>metrics:array</required_input>
-    <required_input>min_samples:integer</required_input>
-  </tool>
-  <tool name="gitops_drift_classify" tier="READ" timeout_s="5">
-    <purpose>Classify live-versus-Git field differences as benign, drift or dangerous and recommend ignore, self-heal or investigate.</purpose>
-    <required_input>diffs:array</required_input>
-    <required_input>ignore_differences:array</required_input>
-  </tool>
-  <tool name="gitops_helm_values_drift" tier="READ" timeout_s="5">
-    <purpose>Helm values across environments: required keys, invariant keys, missing keys and type drift against a reference environment.</purpose>
-    <required_input>environments:array</required_input>
-    <required_input>required_keys:array</required_input>
-    <required_input>invariant_keys:array</required_input>
-  </tool>
-  <tool name="gitops_image_policy" tier="READ" timeout_s="5">
-    <purpose>Image reference pinning (digest versus tag) and Flux-style semver, alphabetical or numerical update policy selection.</purpose>
-    <required_input>image:string</required_input>
-    <required_input>candidate_tags:array</required_input>
-    <required_input>require_digest:boolean</required_input>
-  </tool>
-  <tool name="gitops_kustomize_check" tier="READ" timeout_s="5">
-    <purpose>Kustomize overlay integrity: duplicate ids, namespace collisions, patch targets that match nothing, JSON patch operations and deprecated fields.</purpose>
-    <required_input>kustomization:object</required_input>
-    <required_input>resources:array</required_input>
-  </tool>
-  <tool name="gitops_promotion_gate" tier="READ" timeout_s="5">
-    <purpose>Promotion PR preconditions: next stage, required checks, soak time, valid approvals and change freeze; ready, waiting or blocked.</purpose>
-    <required_input>now:string</required_input>
-    <required_input>env_order:array</required_input>
-    <required_input>source_env:string</required_input>
-    <required_input>target_env:string</required_input>
-    <required_input>deployed_at:string</required_input>
-    <required_input>min_soak_minutes:integer</required_input>
-    <required_input>checks:array</required_input>
-    <required_input>required_checks:array</required_input>
-    <required_input>approvals:array</required_input>
-    <required_input>required_approvals:integer</required_input>
-    <required_input>pr_author:string</required_input>
-    <required_input>head_sha:string</required_input>
-    <required_input>target_is_production:boolean</required_input>
-  </tool>
-  <tool name="gitops_prune_risk" tier="READ" timeout_s="5">
-    <purpose>Risk of a prune: Namespaces, CRDs, PVCs, StatefulSets, Secrets and managed cloud resources that would be deleted, and the autonomy level required.</purpose>
-    <required_input>pruned:array</required_input>
-    <required_input>environment:string</required_input>
-    <required_input>automated:boolean</required_input>
-    <required_input>desired_count:integer</required_input>
-    <required_input>allow_empty:boolean</required_input>
-  </tool>
-  <tool name="gitops_repo_layout" tier="READ" timeout_s="5">
-    <purpose>GitOps repository layout: expected environments, overlay bases, cluster registration, private-key files and CODEOWNERS coverage of production.</purpose>
-    <required_input>paths:array</required_input>
-    <required_input>expected_envs:array</required_input>
-    <required_input>production_envs:array</required_input>
-    <required_input>clusters:array</required_input>
-    <required_input>engine:string</required_input>
-  </tool>
-  <tool name="gitops_rollout_check" tier="READ" timeout_s="5">
-    <purpose>Argo Rollouts validation: canary steps, weights, pauses, analysis templates, surge limits, blue-green services and effective canary weights.</purpose>
-    <required_input>rollout:object</required_input>
-    <required_input>analysis_templates:array</required_input>
-  </tool>
-  <tool name="gitops_secret_scan" tier="READ" timeout_s="5">
-    <purpose>Plaintext Secrets, secret-looking env and ConfigMap values and credential patterns versus Sealed, External and SOPS secret references.</purpose>
-    <required_input>manifests:array</required_input>
-  </tool>
-  <tool name="gitops_sync_wave_check" tier="READ" timeout_s="5">
-    <purpose>Argo CD sync ordering: phases and waves, Namespace and CRD before their contents, hooks, workloads before the config they need.</purpose>
-    <required_input>manifests:array</required_input>
-  </tool>
-  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
-    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
-    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
-    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
-    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_dod_check" tier="READ" timeout_s="10">
-    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
-    <required_input>result:object</required_input>
-  </tool>
-  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
-    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>reason_code:string</required_input>
-    <required_input>summary:string</required_input>
-  </tool>
-  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
-    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
-    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_read" tier="READ" timeout_s="15">
-    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
-    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>digest:string</required_input>
-  </tool>
-  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
-    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
-    <required_input>document:object</required_input>
-  </tool>
-  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
-    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
-    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>to_agent:string</required_input>
-    <required_input>goal:string</required_input>
-  </tool>
-  <tool name="shared_lease_state" tier="READ" timeout_s="15">
-    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
-    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
-    <required_input>level:string</required_input>
-    <required_input>message:string</required_input>
-  </tool>
-  <tool name="shared_open_findings" tier="READ" timeout_s="15">
-    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_open_questions" tier="READ" timeout_s="15">
-    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_route_check" tier="READ" timeout_s="30">
-    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
-    <required_input>sender:string</required_input>
-    <required_input>recipient:string</required_input>
-    <required_input>message_type:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
-    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
-    <required_input>correlation_id:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
-    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
-    <required_input>correlation_id:string</required_input>
-    <required_input>key:string</required_input>
-    <required_input>value:object</required_input>
-  </tool>
-  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
-    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>kind:string</required_input>
-    <required_input>step:string</required_input>
-  </tool>
+<tool name="gitops_app_sync_policy" tier="READ"/>
+<tool name="gitops_appset_check" tier="READ"/>
+<tool name="gitops_canary_verdict" tier="READ"/>
+<tool name="gitops_drift_classify" tier="READ"/>
+<tool name="gitops_helm_values_drift" tier="READ"/>
+<tool name="gitops_image_policy" tier="READ"/>
+<tool name="gitops_kustomize_check" tier="READ"/>
+<tool name="gitops_promotion_gate" tier="READ"/>
+<tool name="gitops_prune_risk" tier="READ"/>
+<tool name="gitops_repo_layout" tier="READ"/>
+<tool name="gitops_rollout_check" tier="READ"/>
+<tool name="gitops_secret_scan" tier="READ"/>
+<tool name="gitops_sync_wave_check" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
 </registry_tools>
-<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
+</agent>

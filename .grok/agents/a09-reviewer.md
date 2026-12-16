@@ -617,170 +617,42 @@ Poison task: repeated validation failure — quarantine + A01 escalation.
 Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
-</agent>
-
 <registry_tools agent="A09" count="34">
-  <tool name="rev_auto_approve_check" tier="READ" timeout_s="5">
-    <purpose>Apply the L2 auto-approve thresholds (diff under 100 lines, no restricted paths, SAST clean, tests present, first-pass rate above 90 percent) and name each failed criterion.</purpose>
-    <required_input>added:integer</required_input>
-    <required_input>deleted:integer</required_input>
-    <required_input>changed_paths:array</required_input>
-    <required_input>sast_findings:integer</required_input>
-    <required_input>tests_present:boolean</required_input>
-    <required_input>first_pass_pct:number</required_input>
-  </tool>
-  <tool name="rev_comment_density" tier="READ" timeout_s="5">
-    <purpose>Measure the share of non-blank added source lines that are comment lines, excluding preprocessor and shebang directives.</purpose>
-    <required_input>added_lines:array</required_input>
-  </tool>
-  <tool name="rev_diff_size" tier="READ" timeout_s="5">
-    <purpose>Report whether an added plus deleted line count exceeds the review split budget.</purpose>
-    <required_input>added:integer</required_input>
-    <required_input>deleted:integer</required_input>
-    <required_input>max_lines:integer</required_input>
-  </tool>
-  <tool name="rev_false_approve_rate" tier="READ" timeout_s="5">
-    <purpose>Compute the percentage of approved reviews later linked to defects and compare it with the false-approve target.</purpose>
-    <required_input>approved_count:integer</required_input>
-    <required_input>defects_found_later:integer</required_input>
-    <required_input>target_pct:number</required_input>
-  </tool>
-  <tool name="rev_review_latency_p95" tier="READ" timeout_s="5">
-    <purpose>Compute the nearest-rank P95 of supplied review durations in minutes and compare it with the review latency target.</purpose>
-    <required_input>durations_min:array</required_input>
-    <required_input>target_min:number</required_input>
-  </tool>
-  <tool name="rev_risk_tier" tier="READ" timeout_s="5">
-    <purpose>Derive risk_tier low, medium or high: high when co_sign_required or max_severity is critical or blocker; medium when any restricted category is present, diff_lines is at least 100 (the auto-approve size threshold) or blocking_count is above 0; else low.</purpose>
-    <required_input>categories:array</required_input>
-    <required_input>diff_lines:integer</required_input>
-    <required_input>blocking_count:integer</required_input>
-    <required_input>max_severity:string</required_input>
-    <required_input>co_sign_required:boolean</required_input>
-  </tool>
-  <tool name="rev_rule_dispute_flag" tier="READ" timeout_s="5">
-    <purpose>Flag review rules that one producer disputed on at least threshold distinct pull requests (default 2) for standards review; counts are per rule and producer, and a repeated rule, pr and producer dispute counts once.</purpose>
-    <required_input>disputes:array</required_input>
-  </tool>
-  <tool name="rev_sensitive_paths" tier="READ" timeout_s="5">
-    <purpose>Classify changed paths into restricted categories (contracts, auth, payments, migrations, PII, IaC) and report whether co-sign is required.</purpose>
-    <required_input>paths:array</required_input>
-  </tool>
-  <tool name="rev_severity_histogram" tier="READ" timeout_s="5">
-    <purpose>Count finding severities on the gate scale (info, minor, major, critical, blocker), the blocking count at major and above, and the highest severity present.</purpose>
-    <required_input>severities:array</required_input>
-  </tool>
-  <tool name="rev_test_pairing" tier="READ" timeout_s="5">
-    <purpose>Pair changed source files with test files by stem, report the test-to-source ratio and list source files with no matching test.</purpose>
-    <required_input>changed_paths:array</required_input>
-  </tool>
-  <tool name="rev_unresolved_threads" tier="READ" timeout_s="5">
-    <purpose>Count review threads still open, including open blocking threads, and report whether no blocking thread remains unresolved.</purpose>
-    <required_input>threads:array</required_input>
-  </tool>
-  <tool name="rev_verdict_shape" tier="READ" timeout_s="5">
-    <purpose>Check the final review json block against the output contract (gate review, verdict pass or fail with approve, request_changes and block normalized, blocking and non_blocking item fields, risk_tier, mode, co_sign_required, expires_s up to 172800) and list every field error.</purpose>
-    <required_input>block:object</required_input>
-  </tool>
-  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
-    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
-    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
-    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
-    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_dod_check" tier="READ" timeout_s="10">
-    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
-    <required_input>result:object</required_input>
-  </tool>
-  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
-    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>reason_code:string</required_input>
-    <required_input>summary:string</required_input>
-  </tool>
-  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
-    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
-    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_read" tier="READ" timeout_s="15">
-    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
-    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>digest:string</required_input>
-  </tool>
-  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
-    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
-    <required_input>document:object</required_input>
-  </tool>
-  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
-    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
-    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>to_agent:string</required_input>
-    <required_input>goal:string</required_input>
-  </tool>
-  <tool name="shared_lease_state" tier="READ" timeout_s="15">
-    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
-    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
-    <required_input>level:string</required_input>
-    <required_input>message:string</required_input>
-  </tool>
-  <tool name="shared_open_findings" tier="READ" timeout_s="15">
-    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_open_questions" tier="READ" timeout_s="15">
-    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_route_check" tier="READ" timeout_s="30">
-    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
-    <required_input>sender:string</required_input>
-    <required_input>recipient:string</required_input>
-    <required_input>message_type:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
-    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
-    <required_input>correlation_id:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
-    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
-    <required_input>correlation_id:string</required_input>
-    <required_input>key:string</required_input>
-    <required_input>value:object</required_input>
-  </tool>
-  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
-    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>kind:string</required_input>
-    <required_input>step:string</required_input>
-  </tool>
-  <tool name="shared_verdict" tier="READ" timeout_s="30">
-    <purpose>Derive pass or fail from finding severities using the same rule as the gate scripts.</purpose>
-    <required_input>severities:array</required_input>
-  </tool>
+<tool name="rev_auto_approve_check" tier="READ"/>
+<tool name="rev_comment_density" tier="READ"/>
+<tool name="rev_diff_size" tier="READ"/>
+<tool name="rev_false_approve_rate" tier="READ"/>
+<tool name="rev_review_latency_p95" tier="READ"/>
+<tool name="rev_risk_tier" tier="READ"/>
+<tool name="rev_rule_dispute_flag" tier="READ"/>
+<tool name="rev_sensitive_paths" tier="READ"/>
+<tool name="rev_severity_histogram" tier="READ"/>
+<tool name="rev_test_pairing" tier="READ"/>
+<tool name="rev_unresolved_threads" tier="READ"/>
+<tool name="rev_verdict_shape" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
+<tool name="shared_verdict" tier="READ"/>
 </registry_tools>
-<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
+</agent>

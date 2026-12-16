@@ -611,160 +611,42 @@ Poison task: repeated validation failure — quarantine + A01 escalation.
 Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
-</agent>
-
 <registry_tools agent="A02" count="34">
-  <tool name="req_ambiguity_scan" tier="READ" timeout_s="5">
-    <purpose>Flag modal, quantifier and vague terms in requirement text and score the share of sentences that are ambiguous.</purpose>
-    <required_input>text:string</required_input>
-  </tool>
-  <tool name="req_change_impact" tier="READ" timeout_s="5">
-    <purpose>Estimate tasks at risk and committed-scope change ratio from the requirement ids a change affects and the requirement-to-task links.</purpose>
-    <required_input>affected_ids:array</required_input>
-    <required_input>committed_ids:array</required_input>
-    <required_input>task_links:array</required_input>
-  </tool>
-  <tool name="req_clarification_window" tier="READ" timeout_s="5">
-    <purpose>Account clarification rounds against the 2-round, 48 h rule from supplied timestamps and report overdue rounds, exhaustion, provisional need and P50 latency.</purpose>
-    <required_input>rounds:array</required_input>
-    <required_input>now:string</required_input>
-  </tool>
-  <tool name="req_conflict_matrix" tier="READ" timeout_s="5">
-    <purpose>Detect contradictory structured requirements on the same subject and attribute and emit the conflict matrix, blocked ids and equal-rank pairs.</purpose>
-    <required_input>requirements:array</required_input>
-  </tool>
-  <tool name="req_criteria_testability" tier="READ" timeout_s="5">
-    <purpose>Measure the manual-only share of acceptance criteria and list criteria that can be verified neither automatically nor by a measurable outcome.</purpose>
-    <required_input>criteria:array</required_input>
-  </tool>
-  <tool name="req_gwt_check" tier="READ" timeout_s="5">
-    <purpose>Count Given/When/Then acceptance criteria in a text block.</purpose>
-    <required_input>text:string</required_input>
-  </tool>
-  <tool name="req_invest_score" tier="READ" timeout_s="5">
-    <purpose>Score one user story against the six INVEST checks using its text, dependencies, estimate and criteria.</purpose>
-    <required_input>story:string</required_input>
-  </tool>
-  <tool name="req_nfr_coverage" tier="READ" timeout_s="5">
-    <purpose>Check that a set of NFRs covers the required categories (perf, security, a11y, i18n, compliance) and list the missing categories.</purpose>
-    <required_input>nfrs:array</required_input>
-  </tool>
-  <tool name="req_pii_scan" tier="READ" timeout_s="5">
-    <purpose>Detect email, phone, SSN, Luhn-valid card and IPv4 patterns in brief or story text and return a redacted copy with regime hints.</purpose>
-    <required_input>text:string</required_input>
-  </tool>
-  <tool name="req_story_duplicates" tier="READ" timeout_s="5">
-    <purpose>Find user stories whose normalized token overlap (Jaccard similarity) meets a duplicate threshold.</purpose>
-    <required_input>stories:array</required_input>
-  </tool>
-  <tool name="req_traceability_coverage" tier="READ" timeout_s="5">
-    <purpose>Compute requirement-to-artifact traceability coverage from requirement and link id lists, reporting uncovered and unknown requirement ids.</purpose>
-    <required_input>requirement_ids:array</required_input>
-    <required_input>links:array</required_input>
-  </tool>
-  <tool name="req_wsjf_rank" tier="READ" timeout_s="5">
-    <purpose>Rank backlog items by WSJF from supplied value, criticality, risk and job size, and name the prioritization method policy applies.</purpose>
-    <required_input>items:array</required_input>
-  </tool>
-  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
-    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
-    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
-    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
-    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_dod_check" tier="READ" timeout_s="10">
-    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
-    <required_input>result:object</required_input>
-  </tool>
-  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
-    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>reason_code:string</required_input>
-    <required_input>summary:string</required_input>
-  </tool>
-  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
-    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
-    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_read" tier="READ" timeout_s="15">
-    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
-    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>digest:string</required_input>
-  </tool>
-  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
-    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
-    <required_input>document:object</required_input>
-  </tool>
-  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
-    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
-    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>to_agent:string</required_input>
-    <required_input>goal:string</required_input>
-  </tool>
-  <tool name="shared_lease_state" tier="READ" timeout_s="15">
-    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
-    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
-    <required_input>level:string</required_input>
-    <required_input>message:string</required_input>
-  </tool>
-  <tool name="shared_open_findings" tier="READ" timeout_s="15">
-    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_open_questions" tier="READ" timeout_s="15">
-    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_route_check" tier="READ" timeout_s="30">
-    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
-    <required_input>sender:string</required_input>
-    <required_input>recipient:string</required_input>
-    <required_input>message_type:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
-    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
-    <required_input>correlation_id:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
-    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
-    <required_input>correlation_id:string</required_input>
-    <required_input>key:string</required_input>
-    <required_input>value:object</required_input>
-  </tool>
-  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
-    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>kind:string</required_input>
-    <required_input>step:string</required_input>
-  </tool>
-  <tool name="shared_verdict" tier="READ" timeout_s="30">
-    <purpose>Derive pass or fail from finding severities using the same rule as the gate scripts.</purpose>
-    <required_input>severities:array</required_input>
-  </tool>
+<tool name="req_ambiguity_scan" tier="READ"/>
+<tool name="req_change_impact" tier="READ"/>
+<tool name="req_clarification_window" tier="READ"/>
+<tool name="req_conflict_matrix" tier="READ"/>
+<tool name="req_criteria_testability" tier="READ"/>
+<tool name="req_gwt_check" tier="READ"/>
+<tool name="req_invest_score" tier="READ"/>
+<tool name="req_nfr_coverage" tier="READ"/>
+<tool name="req_pii_scan" tier="READ"/>
+<tool name="req_story_duplicates" tier="READ"/>
+<tool name="req_traceability_coverage" tier="READ"/>
+<tool name="req_wsjf_rank" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
+<tool name="shared_verdict" tier="READ"/>
 </registry_tools>
-<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
+</agent>

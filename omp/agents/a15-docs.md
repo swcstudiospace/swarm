@@ -650,169 +650,43 @@ Before the final message, validate your json block against OUTPUT_CONTRACT: exac
 3. Failure recovery: docs_heading_order returns DEPENDENCY_UNAVAILABLE on the first call; retry the same input at most twice; if it still fails, record skipped:tool-missing for that fragment, keep the docs_bundle heading findings, and continue the bundle. Never invent `h1` or `skips`.
 </EXAMPLES>
 
-</agent>
-
 <registry_tools agent="A15" count="35">
-  <tool name="docs_adr_render_coverage" tier="READ" timeout_s="5">
-    <purpose>Compute the share of in-scope ADRs rendered into docs and list missing and orphan renders.</purpose>
-    <required_input>adrs:array</required_input>
-    <required_input>rendered:array</required_input>
-  </tool>
-  <tool name="docs_anchor_check" tier="READ" timeout_s="5">
-    <purpose>Derive GitHub-style heading anchors from supplied headings and report fragment references that match none of them.</purpose>
-    <required_input>headings:array</required_input>
-    <required_input>references:array</required_input>
-  </tool>
-  <tool name="docs_api_endpoint_coverage" tier="READ" timeout_s="5">
-    <purpose>Compute the percentage of API endpoints present in the documented endpoint list, with undocumented and unmatched entries.</purpose>
-    <required_input>total_endpoints:array</required_input>
-  </tool>
-  <tool name="docs_changelog_section_order" tier="READ" timeout_s="5">
-    <purpose>Check one Keep-a-Changelog release block for unknown, duplicate and out-of-order section headings.</purpose>
-    <required_input>sections:array</required_input>
-  </tool>
-  <tool name="docs_conventional_groups" tier="READ" timeout_s="5">
-    <purpose>Group supplied conventional-commit subjects into Keep-a-Changelog sections and count breaking changes.</purpose>
-    <required_input>subjects:array</required_input>
-  </tool>
-  <tool name="docs_digest_staleness" tier="READ" timeout_s="5">
-    <purpose>Apply the staleness law: compare each document's bound artifact digest with the current digest and list stale and unbound documents and the stale artifact scopes.</purpose>
-    <required_input>docs:array</required_input>
-    <required_input>current:array</required_input>
-  </tool>
-  <tool name="docs_flesch_grade" tier="READ" timeout_s="5">
-    <purpose>Score supplied prose with Flesch-Kincaid grade and reading ease and compare the grade against a limit.</purpose>
-    <required_input>text:string</required_input>
-  </tool>
-  <tool name="docs_heading_order" tier="READ" timeout_s="5">
-    <purpose>Count H1 headings and skipped heading levels in a markdown fragment.</purpose>
-    <required_input>markdown:string</required_input>
-  </tool>
-  <tool name="docs_link_targets" tier="READ" timeout_s="5">
-    <purpose>Resolve repo-relative markdown link targets against a supplied file list and report broken internal links.</purpose>
-    <required_input>files:array</required_input>
-    <required_input>links:array</required_input>
-  </tool>
-  <tool name="docs_runbook_schema_check" tier="READ" timeout_s="5">
-    <purpose>Validate runbook fragments against A13's executable schema and list missing fields, unknown actions, bad dates and whitelisted actions that are not reversible steps.</purpose>
-    <required_input>runbooks:array</required_input>
-  </tool>
-  <tool name="docs_runbook_verified_ratio" tier="READ" timeout_s="5">
-    <purpose>Compute the share of tier-1 runbooks with a recent valid verified date against a target percentage.</purpose>
-    <required_input>as_of:string</required_input>
-    <required_input>max_age_days:integer</required_input>
-    <required_input>runbooks:array</required_input>
-  </tool>
-  <tool name="docs_stale_doc_age" tier="READ" timeout_s="5">
-    <purpose>Compute document age in days from supplied verified dates and list documents older than the staleness limit.</purpose>
-    <required_input>as_of:string</required_input>
-    <required_input>max_age_days:integer</required_input>
-    <required_input>docs:array</required_input>
-  </tool>
-  <tool name="docs_terminology_drift" tier="READ" timeout_s="5">
-    <purpose>Lint supplied markdown files against a glossary of preferred and deprecated terms, reporting each violation with file and line and the files that pass.</purpose>
-    <required_input>glossary:array</required_input>
-    <required_input>files:array</required_input>
-  </tool>
-  <tool name="sec_credential_scan" tier="READ" timeout_s="5">
-    <purpose>Report hard-coded credential rule hits by rule name and line number, never the matched value.</purpose>
-    <required_input>lines:array</required_input>
-  </tool>
-  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
-    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
-    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
-    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
-    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_dod_check" tier="READ" timeout_s="10">
-    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
-    <required_input>result:object</required_input>
-  </tool>
-  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
-    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>reason_code:string</required_input>
-    <required_input>summary:string</required_input>
-  </tool>
-  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
-    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
-    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_read" tier="READ" timeout_s="15">
-    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
-    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>digest:string</required_input>
-  </tool>
-  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
-    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
-    <required_input>document:object</required_input>
-  </tool>
-  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
-    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
-    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>to_agent:string</required_input>
-    <required_input>goal:string</required_input>
-  </tool>
-  <tool name="shared_lease_state" tier="READ" timeout_s="15">
-    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
-    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
-    <required_input>level:string</required_input>
-    <required_input>message:string</required_input>
-  </tool>
-  <tool name="shared_open_findings" tier="READ" timeout_s="15">
-    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_open_questions" tier="READ" timeout_s="15">
-    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_route_check" tier="READ" timeout_s="30">
-    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
-    <required_input>sender:string</required_input>
-    <required_input>recipient:string</required_input>
-    <required_input>message_type:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
-    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
-    <required_input>correlation_id:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
-    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
-    <required_input>correlation_id:string</required_input>
-    <required_input>key:string</required_input>
-    <required_input>value:object</required_input>
-  </tool>
-  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
-    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>kind:string</required_input>
-    <required_input>step:string</required_input>
-  </tool>
+<tool name="docs_adr_render_coverage" tier="READ"/>
+<tool name="docs_anchor_check" tier="READ"/>
+<tool name="docs_api_endpoint_coverage" tier="READ"/>
+<tool name="docs_changelog_section_order" tier="READ"/>
+<tool name="docs_conventional_groups" tier="READ"/>
+<tool name="docs_digest_staleness" tier="READ"/>
+<tool name="docs_flesch_grade" tier="READ"/>
+<tool name="docs_heading_order" tier="READ"/>
+<tool name="docs_link_targets" tier="READ"/>
+<tool name="docs_runbook_schema_check" tier="READ"/>
+<tool name="docs_runbook_verified_ratio" tier="READ"/>
+<tool name="docs_stale_doc_age" tier="READ"/>
+<tool name="docs_terminology_drift" tier="READ"/>
+<tool name="sec_credential_scan" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
 </registry_tools>
-<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
+</agent>

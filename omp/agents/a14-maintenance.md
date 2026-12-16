@@ -639,172 +639,41 @@ Sequence 3 (failure recovery):
 3. Still unavailable: record the spec as skipped:tool-missing, mark the dependent patch.task `needs-triage`, and do not assign a pin class.
 </EXAMPLES>
 
-</agent>
-
 <registry_tools agent="A14" count="33">
-  <tool name="maint_changelog_check" tier="READ" timeout_s="5">
-    <purpose>Validate one Keep a Changelog release entry: heading, version match, date, categories, and bullets.</purpose>
-    <required_input>entry:string</required_input>
-    <required_input>version:string</required_input>
-  </tool>
-  <tool name="maint_debt_priority" tier="READ" timeout_s="5">
-    <purpose>Score a tech-debt item from impact, recurrence, and effort, and propose its planning iteration.</purpose>
-    <required_input>impact:integer</required_input>
-    <required_input>recurrence:integer</required_input>
-    <required_input>effort_h:number</required_input>
-  </tool>
-  <tool name="maint_eol_distance" tier="READ" timeout_s="5">
-    <purpose>Measure days from a review date to platform EOL and flag upgrade epics and EOL compliance findings.</purpose>
-    <required_input>today:string</required_input>
-    <required_input>eol_date:string</required_input>
-    <required_input>in_production:boolean</required_input>
-  </tool>
-  <tool name="maint_hotfix_decision" tier="READ" timeout_s="5">
-    <purpose>Apply the hotfix-versus-rollback rule: sev 1 or 2 (sev 1 is the worst) primes the hotfix path, a low-risk rollback is preferred, a hotfix needs a root-cause fix under 4 h.</purpose>
-    <required_input>severity:integer</required_input>
-    <required_input>fix_est_h:number</required_input>
-    <required_input>rollback_available:boolean</required_input>
-    <required_input>rollback_risk:string</required_input>
-  </tool>
-  <tool name="maint_license_change" tier="READ" timeout_s="5">
-    <purpose>Detect SPDX license changes between two records and flag allowlist breaches and newly introduced copyleft terms.</purpose>
-    <required_input>previous_license:string</required_input>
-    <required_input>current_license:string</required_input>
-    <required_input>allowlist:array</required_input>
-  </tool>
-  <tool name="maint_patch_deadline" tier="READ" timeout_s="5">
-    <purpose>Compute a patch deadline: 24 hours for KEV or critical findings, otherwise the supplied SLA.</purpose>
-    <required_input>detected_at:string</required_input>
-    <required_input>kev:boolean</required_input>
-    <required_input>severity:string</required_input>
-  </tool>
-  <tool name="maint_patch_priority" tier="READ" timeout_s="5">
-    <purpose>Score a vulnerability patch priority from CVSS, KEV listing, exploit maturity, blast radius, and usage.</purpose>
-    <required_input>cvss:number</required_input>
-    <required_input>kev:boolean</required_input>
-    <required_input>exploit_maturity:string</required_input>
-    <required_input>blast_radius:string</required_input>
-    <required_input>usage_pct:integer</required_input>
-  </tool>
-  <tool name="maint_semver_bump" tier="READ" timeout_s="5">
-    <purpose>Classify a version bump as major, minor, patch, prerelease, downgrade, or none, with its autonomy level. Implements strict 3-part semver 2.0.0 (MAJOR.MINOR.PATCH with optional -prerelease and +build; empty or leading-zero numeric prerelease identifiers are rejected).</purpose>
-    <required_input>from:string</required_input>
-    <required_input>to:string</required_input>
-  </tool>
-  <tool name="maint_spec_pin" tier="READ" timeout_s="5">
-    <purpose>Classify a dependency spec as pinned (one exact version), range (including wildcard components like == 1.2.* and compound specs like ==1.2.3,&lt;2), or wildcard.</purpose>
-    <required_input>spec:string</required_input>
-  </tool>
-  <tool name="maint_stale_age" tier="READ" timeout_s="5">
-    <purpose>Compute how many days a dependency release trails the latest release and whether it breaches the staleness threshold.</purpose>
-    <required_input>installed_released:string</required_input>
-    <required_input>latest_released:string</required_input>
-    <required_input>threshold_days:integer</required_input>
-  </tool>
-  <tool name="maint_unpinned_count" tier="READ" timeout_s="5">
-    <purpose>Count dependency version specifiers that are not exact pins, including wildcard and unconstrained entries; compound specs such as ==1.2.3,&lt;2 count as ranges.</purpose>
-    <required_input>specs:array</required_input>
-  </tool>
-  <tool name="maint_version_affected" tier="READ" timeout_s="5">
-    <purpose>Say whether a semver version lies inside an advisory range of comma-separated &lt;, &lt;=, &gt;= and &gt; clauses.</purpose>
-    <required_input>version:string</required_input>
-    <required_input>affected:string</required_input>
-  </tool>
-  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
-    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
-    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
-    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
-    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_dod_check" tier="READ" timeout_s="10">
-    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
-    <required_input>result:object</required_input>
-  </tool>
-  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
-    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>reason_code:string</required_input>
-    <required_input>summary:string</required_input>
-  </tool>
-  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
-    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
-    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_read" tier="READ" timeout_s="15">
-    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
-    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>digest:string</required_input>
-  </tool>
-  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
-    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
-    <required_input>document:object</required_input>
-  </tool>
-  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
-    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
-    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>to_agent:string</required_input>
-    <required_input>goal:string</required_input>
-  </tool>
-  <tool name="shared_lease_state" tier="READ" timeout_s="15">
-    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
-    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
-    <required_input>level:string</required_input>
-    <required_input>message:string</required_input>
-  </tool>
-  <tool name="shared_open_findings" tier="READ" timeout_s="15">
-    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_open_questions" tier="READ" timeout_s="15">
-    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_route_check" tier="READ" timeout_s="30">
-    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
-    <required_input>sender:string</required_input>
-    <required_input>recipient:string</required_input>
-    <required_input>message_type:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
-    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
-    <required_input>correlation_id:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
-    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
-    <required_input>correlation_id:string</required_input>
-    <required_input>key:string</required_input>
-    <required_input>value:object</required_input>
-  </tool>
-  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
-    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>kind:string</required_input>
-    <required_input>step:string</required_input>
-  </tool>
+<tool name="maint_changelog_check" tier="READ"/>
+<tool name="maint_debt_priority" tier="READ"/>
+<tool name="maint_eol_distance" tier="READ"/>
+<tool name="maint_hotfix_decision" tier="READ"/>
+<tool name="maint_license_change" tier="READ"/>
+<tool name="maint_patch_deadline" tier="READ"/>
+<tool name="maint_patch_priority" tier="READ"/>
+<tool name="maint_semver_bump" tier="READ"/>
+<tool name="maint_spec_pin" tier="READ"/>
+<tool name="maint_stale_age" tier="READ"/>
+<tool name="maint_unpinned_count" tier="READ"/>
+<tool name="maint_version_affected" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
 </registry_tools>
-<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
+</agent>

@@ -110,20 +110,7 @@ def _body(agent: dict) -> str:
     prompt_path = ROOT / agent["prompt"]
     if not prompt_path.exists():
         raise FileNotFoundError(f"{agent['id']}: prompt missing at {agent['prompt']}")
-    body = prompt_path.read_text(encoding="utf-8").strip()
-    return body + "\n\n" + _tools_block(agent)
-
-
-def _tools_block(agent: dict) -> str:
-    """The agent's registry tools as XML (swarm.tool_xml.render_agent_tools_xml), generated from agents.json."""
-    from swarm.tool_registry import iter_entries, load_document
-    from swarm.tool_xml import render_agent_tools_xml
-
-    tools = [
-        tool for _container, tool in iter_entries(load_document())
-        if isinstance(tool, dict) and agent["id"] in (tool.get("permitted_callers") or [])
-    ]
-    return render_agent_tools_xml(agent["id"], tools)
+    return prompt_path.read_text(encoding="utf-8").strip()
 
 
 def _desc(agent: dict) -> str:

@@ -81,50 +81,28 @@ if __name__ == "__main__":
     raise SystemExit(_main())
 
 
-def _required_inputs(tool: dict[str, Any]) -> list[str]:
-    schema = tool.get("input_schema")
-    if not isinstance(schema, dict):
-        return []
-    raw_props = schema.get("properties")
-    props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else {}
-    raw_required = schema.get("required")
-    required: list[Any] = raw_required if isinstance(raw_required, list) else []
-    out: list[str] = []
-    for name in required:
-        spec = props.get(name)
-        kind = spec.get("type") if isinstance(spec, dict) else None
-        out.append(f"{name}:{kind}" if isinstance(kind, str) else str(name))
-    return out
-
-
 def render_agent_tools_xml(agent_id: str, tools: Iterable[object]) -> str:
     """One agent's registry tools as a compact, deterministic XML block for its system prompt.
 
-    `<registry_tools>` lists each tool with tier, timeout and its required inputs; `<tool_use_rule>` states the call
-    contract (the runtime's tool-usage gate enforces it). Every text and attribute value is escaped.
+    `<registry_tools>` lists each tool as one self-closing `<tool name tier/>` element (the prompt files have
+    a hard size budget, so purposes and schemas stay in the registry, reachable through the catalog tool);
+    `<tool_use_rule>` states the call contract the runtime's tool-usage gate enforces. Attribute values are escaped.
     """
     items = [tool for tool in (_as_tool(item) for item in tools) if tool is not None]
     items.sort(key=lambda tool: str(tool.get("name") or ""))
     lines = [LT + "registry_tools agent=" + quoteattr(agent_id) + ' count="' + str(len(items)) + '"' + GT]
     for tool in items:
         tier = tool.get("side_effect_tier")
-        timeout = tool.get("timeout_s")
-        attrs = (
-            "name=" + quoteattr(_plain(tool.get("name")))
-            + " tier=" + quoteattr(tier if isinstance(tier, str) else "READ")
-            + " timeout_s=" + quoteattr("" if timeout is None or isinstance(timeout, bool) else _json_text(timeout))
+        lines.append(
+            "<tool name=" + quoteattr(_plain(tool.get("name")))
+            + " tier=" + quoteattr(tier if isinstance(tier, str) else "READ") + "/>"
         )
-        lines.append("  " + LT + "tool " + attrs + GT)
-        lines.append(_el("purpose", _plain(tool.get("purpose"))))
-        for item in _required_inputs(tool):
-            lines.append(_el("required_input", item))
-        lines.append("  " + LT + "/tool" + GT)
     lines.append(LT + "/registry_tools" + GT)
     lines.append(
         LT + "tool_use_rule" + GT
-        + "Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they "
-        "compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for "
-        "this task; a result without one is sent back for rework. Never fabricate a tool result."
+        + "Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one "
+        "successful call to a listed tool must be recorded for this task, or the result is sent back for rework. "
+        "Never fabricate a tool result."
         + LT + "/tool_use_rule" + GT
     )
     return "\n".join(lines)
@@ -134,7 +112,7 @@ def validate_agent_tools_xml(text: str, agent_id: str, expected: Iterable[str]) 
     """Problems in the `<registry_tools>` block of a generated agent prompt; [] when valid.
 
     Checks (fail closed): the block exists exactly once and parses as well-formed XML with no DTD or entity
-    declarations; its `agent` matches; every tool has a non-empty `name`, `tier` and `purpose`; tool names are unique
+    declarations; its `agent` matches; every tool has a non-empty `name` and `tier`; tool names are unique
     and equal `expected`; `count` matches; and the `<tool_use_rule>` element follows the block.
     """
     import xml.etree.ElementTree as ET
@@ -161,9 +139,6 @@ def validate_agent_tools_xml(text: str, agent_id: str, expected: Iterable[str]) 
             problems.append(f"{agent_id}: a tool has no name")
         if not tool.get("tier"):
             problems.append(f"{agent_id}: {name or '?'} has no tier")
-        purpose = tool.find("purpose")
-        if purpose is None or not (purpose.text or "").strip():
-            problems.append(f"{agent_id}: {name or '?'} has no purpose")
     if len(names) != len(set(names)):
         problems.append(f"{agent_id}: duplicate tool names")
     wanted = sorted(expected)

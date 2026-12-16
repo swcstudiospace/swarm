@@ -629,171 +629,43 @@ Sequence 2 (implement and gate). After code and unit tests are written, run code
 Sequence 3 (failure recovery). shared_toolchain returns DEPENDENCY_UNAVAILABLE. Retry the same input at most twice. If it still fails, record the toolchain check as skipped:tool-missing, run code_checks.py directly, and continue. If a route normalization call returns TIMEOUT, retry once, then report E-TIMEOUT for that route comparison.
 </EXAMPLES>
 
-
+<registry_tools agent="A05" count="35">
+<tool name="be_acceptance_coverage" tier="READ"/>
+<tool name="be_coverage_delta" tier="READ"/>
+<tool name="be_dependency_class" tier="READ"/>
+<tool name="be_license_allowlist_check" tier="READ"/>
+<tool name="be_method_status_check" tier="READ"/>
+<tool name="be_openapi_path_params" tier="READ"/>
+<tool name="be_patch_shape_check" tier="READ"/>
+<tool name="be_perf_regression" tier="READ"/>
+<tool name="be_route_auth_coverage" tier="READ"/>
+<tool name="be_route_collision" tier="READ"/>
+<tool name="be_route_norm" tier="READ"/>
+<tool name="be_semver_range_class" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_check_plan" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
+<tool name="shared_toolchain" tier="READ"/>
+</registry_tools>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
 
 </agent>
-
-<registry_tools agent="A05" count="35">
-  <tool name="be_acceptance_coverage" tier="READ" timeout_s="5">
-    <purpose>Compute the share of acceptance criteria covered by a backend test plan and list the criteria still uncovered.</purpose>
-    <required_input>criteria:array</required_input>
-    <required_input>covered:array</required_input>
-  </tool>
-  <tool name="be_coverage_delta" tier="READ" timeout_s="5">
-    <purpose>Compute the percentage-point test coverage change between two backend runs (full precision) and flag regressions; any drop below before is regressed with direction down.</purpose>
-    <required_input>before:number</required_input>
-    <required_input>after:number</required_input>
-  </tool>
-  <tool name="be_dependency_class" tier="READ" timeout_s="5">
-    <purpose>Classify each proposed dependency change as L2 (allowlisted, semver-compatible: same major, and for 0.x the same minor, not a downgrade) or L3 (new, major, downgrade or off-allowlist).</purpose>
-    <required_input>manifest:object</required_input>
-    <required_input>proposed:array</required_input>
-    <required_input>allowlist:array</required_input>
-  </tool>
-  <tool name="be_license_allowlist_check" tier="READ" timeout_s="5">
-    <purpose>Flag backend dependency packages whose license expression is not covered by the approved license allowlist.</purpose>
-    <required_input>packages:array</required_input>
-    <required_input>allowlist:array</required_input>
-  </tool>
-  <tool name="be_method_status_check" tier="READ" timeout_s="5">
-    <purpose>Check an endpoint's HTTP method and response status against the allowlists in its API contract.</purpose>
-    <required_input>method:string</required_input>
-    <required_input>status:integer</required_input>
-    <required_input>allowed_methods:array</required_input>
-    <required_input>allowed_statuses:array</required_input>
-  </tool>
-  <tool name="be_openapi_path_params" tier="READ" timeout_s="5">
-    <purpose>Extract OpenAPI {name} path parameters from a route template so contract checks compare declared and used parameters.</purpose>
-    <required_input>template:string</required_input>
-  </tool>
-  <tool name="be_patch_shape_check" tier="READ" timeout_s="5">
-    <purpose>Validate the code.patch JSON an implementer emits (branch, contract pins, digest, checks, tests, signing) and say whether it is ready for review.</purpose>
-    <required_input>patch:object</required_input>
-  </tool>
-  <tool name="be_perf_regression" tier="READ" timeout_s="5">
-    <purpose>Flag benchmarks whose after-timing is slower than a percentage budget against their baseline timing.</purpose>
-    <required_input>benchmarks:array</required_input>
-  </tool>
-  <tool name="be_route_auth_coverage" tier="READ" timeout_s="5">
-    <purpose>List new routes that carry no auth marker and are not in the declared public list, matching paths by normalized shape.</purpose>
-    <required_input>routes:array</required_input>
-    <required_input>public:array</required_input>
-  </tool>
-  <tool name="be_route_collision" tier="READ" timeout_s="5">
-    <purpose>Detect same-method routes whose templated shapes collide so the backend API surface has no ambiguous dispatch.</purpose>
-    <required_input>routes:array</required_input>
-  </tool>
-  <tool name="be_route_norm" tier="READ" timeout_s="5">
-    <purpose>Normalize an HTTP path template the way be_contract_conformance.py does.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="be_semver_range_class" tier="READ" timeout_s="5">
-    <purpose>Classify a dependency semver range and report whether it has an upper bound so unbounded backend dependencies are flagged.</purpose>
-    <required_input>range:string</required_input>
-  </tool>
-  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
-    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
-    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
-    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
-    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_check_plan" tier="READ" timeout_s="30">
-    <purpose>Name the lint, typecheck, and test commands code_checks would run for this repo.</purpose>
-    <required_input>scan:boolean</required_input>
-  </tool>
-  <tool name="shared_dod_check" tier="READ" timeout_s="10">
-    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
-    <required_input>result:object</required_input>
-  </tool>
-  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
-    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>reason_code:string</required_input>
-    <required_input>summary:string</required_input>
-  </tool>
-  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
-    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
-    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_read" tier="READ" timeout_s="15">
-    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
-    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>digest:string</required_input>
-  </tool>
-  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
-    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
-    <required_input>document:object</required_input>
-  </tool>
-  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
-    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
-    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>to_agent:string</required_input>
-    <required_input>goal:string</required_input>
-  </tool>
-  <tool name="shared_lease_state" tier="READ" timeout_s="15">
-    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
-    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
-    <required_input>level:string</required_input>
-    <required_input>message:string</required_input>
-  </tool>
-  <tool name="shared_open_findings" tier="READ" timeout_s="15">
-    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_open_questions" tier="READ" timeout_s="15">
-    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_route_check" tier="READ" timeout_s="30">
-    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
-    <required_input>sender:string</required_input>
-    <required_input>recipient:string</required_input>
-    <required_input>message_type:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
-    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
-    <required_input>correlation_id:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
-    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
-    <required_input>correlation_id:string</required_input>
-    <required_input>key:string</required_input>
-    <required_input>value:object</required_input>
-  </tool>
-  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
-    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>kind:string</required_input>
-    <required_input>step:string</required_input>
-  </tool>
-  <tool name="shared_toolchain" tier="READ" timeout_s="30">
-    <purpose>Detect which language toolchains are present, as code_checks does for backend and frontend.</purpose>
-    <required_input>scan:boolean</required_input>
-  </tool>
-</registry_tools>
-<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>

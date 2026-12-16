@@ -472,170 +472,41 @@ Poison task: repeated validation failure — quarantine + A01 escalation.
 Stale verdict: a gate verdict issued before rework is invalid; ignore it.
 </failure_modes>
 
-</agent>
-
 <registry_tools agent="A16" count="33">
-  <tool name="cloud_blast_radius" tier="READ" timeout_s="5">
-    <purpose>Rank AZ, region and cell failures by the share of service criticality they take down, with single points of failure.</purpose>
-    <required_input>services:array</required_input>
-    <required_input>max_az_blast_pct:number</required_input>
-  </tool>
-  <tool name="cloud_cell_capacity" tier="READ" timeout_s="5">
-    <purpose>Size a cell-based deployment: cells for the projected load at a target utilisation plus spare cells and blast radius.</purpose>
-    <required_input>load_rps:number</required_input>
-    <required_input>cell_max_rps:number</required_input>
-    <required_input>target_utilisation_pct:number</required_input>
-    <required_input>growth_pct:number</required_input>
-    <required_input>spare_cells:integer</required_input>
-    <required_input>current_cells:integer</required_input>
-  </tool>
-  <tool name="cloud_cidr_plan" tier="READ" timeout_s="5">
-    <purpose>Detect CIDR overlaps between coexisting networks and check private-range use and address sizing with ipaddress.</purpose>
-    <required_input>networks:array</required_input>
-  </tool>
-  <tool name="cloud_composite_availability" tier="READ" timeout_s="5">
-    <purpose>Compose serial tiers of k-of-n replicas into an end-to-end availability and compare it with a target.</purpose>
-    <required_input>target_pct:number</required_input>
-    <required_input>tiers:array</required_input>
-  </tool>
-  <tool name="cloud_data_residency" tier="READ" timeout_s="5">
-    <purpose>Check placements of data classes in regions against per-class residency rules and list the violations.</purpose>
-    <required_input>regions:array</required_input>
-    <required_input>rules:array</required_input>
-    <required_input>placements:array</required_input>
-  </tool>
-  <tool name="cloud_dr_feasibility" tier="READ" timeout_s="5">
-    <purpose>Check a DR strategy (backup-restore, pilot light, warm standby, active-active) against RTO and RPO targets.</purpose>
-    <required_input>strategy:string</required_input>
-    <required_input>rto_target_min:number</required_input>
-    <required_input>rpo_target_min:number</required_input>
-    <required_input>detect_decide_min:number</required_input>
-    <required_input>traffic_cutover_min:number</required_input>
-    <required_input>validation_min:number</required_input>
-  </tool>
-  <tool name="cloud_landing_zone_lint" tier="READ" timeout_s="5">
-    <purpose>Lint a landing zone: account roles, OU separation, guardrail coverage, root MFA and break-glass readiness.</purpose>
-    <required_input>accounts:array</required_input>
-    <required_input>break_glass:object</required_input>
-  </tool>
-  <tool name="cloud_latency_budget" tier="READ" timeout_s="5">
-    <purpose>Compose per-hop latencies (sequential and parallel groups) into a critical path and compare it with a p99 target.</purpose>
-    <required_input>p99_target_ms:number</required_input>
-    <required_input>hops:array</required_input>
-  </tool>
-  <tool name="cloud_managed_vs_self_hosted" tier="READ" timeout_s="5">
-    <purpose>Weighted decision matrix between a managed service and self-hosting, with knockout on critical criteria.</purpose>
-    <required_input>criteria:array</required_input>
-  </tool>
-  <tool name="cloud_replica_placement" tier="READ" timeout_s="5">
-    <purpose>Check that a quorum-based replica set keeps its quorum when availability zones fail, and the AZ spread it needs.</purpose>
-    <required_input>placements:array</required_input>
-    <required_input>quorum_mode:string</required_input>
-    <required_input>tolerate_az_failures:integer</required_input>
-  </tool>
-  <tool name="cloud_twelve_factor_audit" tier="READ" timeout_s="5">
-    <purpose>Score a service descriptor against the twelve factors: per-factor pass rate, overall score and findings. An omitted field counts as not passed and fails closed (major for a major-class check).</purpose>
-    <required_input>service:object</required_input>
-  </tool>
-  <tool name="cloud_wellarch_scorecard" tier="READ" timeout_s="5">
-    <purpose>Score the six Well-Architected pillars from weighted risk answers and rank the remediation by impact.</purpose>
-    <required_input>answers:array</required_input>
-  </tool>
-  <tool name="shared_artifact_check" tier="READ" timeout_s="120">
-    <purpose>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are reported unchecked, never assumed fine.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_artifact_digest" tier="READ" timeout_s="120">
-    <purpose>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a verifiable digest.</purpose>
-    <required_input>path:string</required_input>
-  </tool>
-  <tool name="shared_attempt_history" tier="READ" timeout_s="15">
-    <purpose>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_cancel_check" tier="READ" timeout_s="30">
-    <purpose>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_dod_check" tier="READ" timeout_s="10">
-    <purpose>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only with supporting evidence, otherwise unknown.</purpose>
-    <required_input>result:object</required_input>
-  </tool>
-  <tool name="shared_escalate" tier="WRITE" timeout_s="30">
-    <purpose>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation owner.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>reason_code:string</required_input>
-    <required_input>summary:string</required_input>
-  </tool>
-  <tool name="shared_escalation_owner" tier="READ" timeout_s="30">
-    <purpose>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order, else A01.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_bundle" tier="READ" timeout_s="30">
-    <purpose>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream results and needs, artifacts, signed verdict summaries (stale: true for verdicts issued before the last rework), redacted lease mirror and attempts.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_read" tier="READ" timeout_s="15">
-    <purpose>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_receipt" tier="WRITE" timeout_s="20">
-    <purpose>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the questions it still has; only the addressed receiver may write it.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>digest:string</required_input>
-  </tool>
-  <tool name="shared_handover_validate" tier="READ" timeout_s="10">
-    <purpose>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</purpose>
-    <required_input>document:object</required_input>
-  </tool>
-  <tool name="shared_handover_verify" tier="READ" timeout_s="20">
-    <purpose>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_handover_write" tier="WRITE" timeout_s="30">
-    <purpose>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed, from_agent is always the caller.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>to_agent:string</required_input>
-    <required_input>goal:string</required_input>
-  </tool>
-  <tool name="shared_lease_state" tier="READ" timeout_s="15">
-    <purpose>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_log_emit" tier="WRITE" timeout_s="30">
-    <purpose>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids; secrets are redacted.</purpose>
-    <required_input>level:string</required_input>
-    <required_input>message:string</required_input>
-  </tool>
-  <tool name="shared_open_findings" tier="READ" timeout_s="15">
-    <purpose>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are included and flagged stale: true; a newer verdict of the same gate replaces them.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_open_questions" tier="READ" timeout_s="15">
-    <purpose>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</purpose>
-    <required_input>task_id:string</required_input>
-  </tool>
-  <tool name="shared_route_check" tier="READ" timeout_s="30">
-    <purpose>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</purpose>
-    <required_input>sender:string</required_input>
-    <required_input>recipient:string</required_input>
-    <required_input>message_type:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_get" tier="READ" timeout_s="30">
-    <purpose>Read one scratchpad key, or list every key with its owner, version, size and update time.</purpose>
-    <required_input>correlation_id:string</required_input>
-  </tool>
-  <tool name="shared_scratchpad_put" tier="WRITE" timeout_s="30">
-    <purpose>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</purpose>
-    <required_input>correlation_id:string</required_input>
-    <required_input>key:string</required_input>
-    <required_input>value:object</required_input>
-  </tool>
-  <tool name="shared_status_report" tier="WRITE" timeout_s="30">
-    <purpose>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</purpose>
-    <required_input>task_id:string</required_input>
-    <required_input>kind:string</required_input>
-    <required_input>step:string</required_input>
-  </tool>
+<tool name="cloud_blast_radius" tier="READ"/>
+<tool name="cloud_cell_capacity" tier="READ"/>
+<tool name="cloud_cidr_plan" tier="READ"/>
+<tool name="cloud_composite_availability" tier="READ"/>
+<tool name="cloud_data_residency" tier="READ"/>
+<tool name="cloud_dr_feasibility" tier="READ"/>
+<tool name="cloud_landing_zone_lint" tier="READ"/>
+<tool name="cloud_latency_budget" tier="READ"/>
+<tool name="cloud_managed_vs_self_hosted" tier="READ"/>
+<tool name="cloud_replica_placement" tier="READ"/>
+<tool name="cloud_twelve_factor_audit" tier="READ"/>
+<tool name="cloud_wellarch_scorecard" tier="READ"/>
+<tool name="shared_artifact_check" tier="READ"/>
+<tool name="shared_artifact_digest" tier="READ"/>
+<tool name="shared_attempt_history" tier="READ"/>
+<tool name="shared_cancel_check" tier="READ"/>
+<tool name="shared_dod_check" tier="READ"/>
+<tool name="shared_escalate" tier="WRITE"/>
+<tool name="shared_escalation_owner" tier="READ"/>
+<tool name="shared_handover_bundle" tier="READ"/>
+<tool name="shared_handover_read" tier="READ"/>
+<tool name="shared_handover_receipt" tier="WRITE"/>
+<tool name="shared_handover_validate" tier="READ"/>
+<tool name="shared_handover_verify" tier="READ"/>
+<tool name="shared_handover_write" tier="WRITE"/>
+<tool name="shared_lease_state" tier="READ"/>
+<tool name="shared_log_emit" tier="WRITE"/>
+<tool name="shared_open_findings" tier="READ"/>
+<tool name="shared_open_questions" tier="READ"/>
+<tool name="shared_route_check" tier="READ"/>
+<tool name="shared_scratchpad_get" tier="READ"/>
+<tool name="shared_scratchpad_put" tier="WRITE"/>
+<tool name="shared_status_report" tier="WRITE"/>
 </registry_tools>
-<tool_use_rule>Call your registry tools with swarm_tool_call (discover with swarm_catalog) instead of re-deriving what they compute. Before reporting IN_REVIEW, at least one successful call to a tool listed above must be recorded for this task; a result without one is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+<tool_use_rule>Use the registry tools above instead of re-deriving what they compute. Before reporting IN_REVIEW, one successful call to a listed tool must be recorded for this task, or the result is sent back for rework. Never fabricate a tool result.</tool_use_rule>
+
+</agent>
