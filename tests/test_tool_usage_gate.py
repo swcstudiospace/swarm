@@ -132,6 +132,17 @@ def test_on_without_a_call_requests_changes(rig, monkeypatch):
     assert "tool-not-used" in kinds
 
 
+def test_one_call_cannot_satisfy_two_tasks_of_the_same_plan(rig, monkeypatch):
+    monkeypatch.setenv("SWARM_TOOL_USAGE_GATE", "on")
+    first, second = rig.task("T-1"), rig.task("T-2")
+    rig.call()
+    assert rig.review(first) == "IN_REVIEW"
+    assert rig.review(second) == "CHANGES_REQUESTED"
+    rig.ts.transition(second, "IN_PROGRESS")
+    rig.call()
+    assert rig.review(second) == "IN_REVIEW"
+
+
 def test_on_with_a_valid_call_passes(rig, monkeypatch):
     monkeypatch.setenv("SWARM_TOOL_USAGE_GATE", "on")
     tid = rig.task()

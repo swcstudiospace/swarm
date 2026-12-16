@@ -336,7 +336,20 @@ def _tool_usage_findings(store: TaskStore, task: dict[str, Any], agent_id: str, 
         "SELECT MAX(ts) FROM transitions WHERE task_id=? AND to_state=?", (tid, S.IN_PROGRESS.value)
     ).fetchone()
     since = float(row[0]) if row and row[0] is not None else 0.0
+    spent_elsewhere: set[str] = set()
+    for other_id, raw in store.conn.execute(
+        "SELECT task_id, notes FROM tasks WHERE correlation_id=? AND task_id<>?", (task["correlation_id"], tid)
+    ):
+        try:
+            ids = (json.loads(raw) if raw else {}).get("tool_usage_spent")
+        except ValueError:
+            ids = None
+        if isinstance(ids, list):
+            spent_elsewhere.update(str(i) for i in ids)
+    spent: list[str] = []
     findings = tool_usage.evaluate(
+        exclude=frozenset(spent_elsewhere),
+        spent=spent,
         agent_id=agent_id,
         capability=str(task["capability"]),
         task_id=tid,
@@ -347,6 +360,8 @@ def _tool_usage_findings(store: TaskStore, task: dict[str, Any], agent_id: str, 
         permitted=tool_usage.permitted_tools(load_document(), agent_id),
         policy=tool_usage.load_policy(),
     )
+    if not findings and spent:
+        store.set_notes(tid, tool_usage_spent=spent)
     if findings and mode == "warn":
         emit("tool.usage.warn", {"task_id": tid, "agent": agent_id, "finding": findings[0]["kind"]})
         return []

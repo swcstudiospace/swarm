@@ -100,6 +100,7 @@ def qualifying_calls(
     task_id: str,
     permitted: Iterable[str],
     since: float,
+    exclude: frozenset[str] = frozenset(),
 ) -> list[Mapping[str, Any]]:
     """The `swarm.tool.call` rows that count toward `task_id` (see the module docstring)."""
     allowed = frozenset(permitted)
@@ -107,6 +108,8 @@ def qualifying_calls(
     out: list[Mapping[str, Any]] = []
     for ev in events:
         if ev.get("type") != "swarm.tool.call" or ev.get("correlation_id") != correlation_id:
+            continue
+        if ev.get("msg_id") in exclude:  # already spent on another task of this plan
             continue
         if ev.get("task_id") not in (None, "", task_id):
             continue
@@ -132,18 +135,25 @@ def evaluate(
     events: Iterable[Mapping[str, Any]],
     permitted: Iterable[str],
     policy: Mapping[str, Any],
+    exclude: frozenset[str] = frozenset(),
+    spent: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Intake findings: empty when the agent made enough qualifying calls, else one major `tool-not-used` finding."""
+    """Intake findings: empty when the agent made enough qualifying calls, else one major `tool-not-used` finding.
+
+    A call is spent on one task only: `exclude` holds the `msg_id`s already spent elsewhere in the plan, and on success
+    the `msg_id`s this task spent are appended to `spent` (when given) so the caller can record them."""
     needed = min_calls(policy, agent_id, capability)
     if needed == 0:
         return []
     tools = sorted(set(permitted))
-    seen = len(
-        qualifying_calls(
-            events, agent_id=agent_id, correlation_id=correlation_id, task_id=task_id, permitted=tools, since=since
-        )
+    calls = qualifying_calls(
+        events, agent_id=agent_id, correlation_id=correlation_id, task_id=task_id, permitted=tools, since=since,
+        exclude=exclude,
     )
+    seen = len(calls)
     if seen >= needed:
+        if spent is not None:
+            spent.extend(str(c["msg_id"]) for c in calls[:needed] if c.get("msg_id"))
         return []
     preview = ", ".join(tools[:8]) + (", ..." if len(tools) > 8 else "")
     return [
