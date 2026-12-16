@@ -15,6 +15,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 gsd-pool = { path = "../gsd-pool" }
+sqlx = { workspace = true }
 gsd-proto = { path = "../gsd-proto" }
 
 [dev-dependencies]

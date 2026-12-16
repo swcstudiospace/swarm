@@ -6,6 +6,10 @@
 //! outcome. This crate reads no signing keys and no key material of any kind;
 //! it only ever talks to the pool.
 
+pub mod swarm_surface;
+
+pub use swarm_surface::{SwarmConfig, SwarmSurface};
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -84,6 +88,11 @@ pub struct SubmitReq {
 pub struct HealthResp {
     /// Always `"ok"` while the server is up.
     pub status: String,
+    /// Swarm-surface state (PR-1): dispatch-accepting vs draining, in-flight
+    /// count and configured limits.  when the router carries no swarm
+    /// surface (chat-only in-process routers keep the original body shape).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<swarm_surface::SwarmHealth>,
 }
 
 /// Response body for a created thread.
@@ -186,6 +195,8 @@ struct AppState {
     config: ServerConfig,
     pool: Arc<ChatPool>,
     tickets: Arc<Mutex<HashMap<(String, String), TicketEntry>>>,
+    /// Swarm dispatch surface; `None` on chat-only routers.
+    swarm: Option<Arc<SwarmSurface>>,
     /// Bearer token required on every route except `GET /health`.
     /// `None` disables auth (localhost dev only); production sets it.
     token: Option<Arc<String>>,
@@ -223,6 +234,22 @@ pub fn router_with_config(
     token: Option<Arc<String>>,
     config: ServerConfig,
 ) -> Router {
+    router_with_swarm(pool, token, config, None)
+}
+
+/// Like [`router_with_config`], additionally serving the swarm dispatch
+/// surface (`POST /swarm/dispatch`, `GET /swarm/tasks/:id`, and the swarm
+/// slice of `GET /health`) when `swarm` is `Some`. Bearer auth applies to
+/// the swarm routes unchanged.
+///
+/// # Panics
+/// Panics when `config` fails [`ServerConfig::validate`].
+pub fn router_with_swarm(
+    pool: Arc<ChatPool>,
+    token: Option<Arc<String>>,
+    config: ServerConfig,
+    swarm: Option<Arc<SwarmSurface>>,
+) -> Router {
     config.validate().expect("invalid ServerConfig");
     let state = AppState {
         metrics: Arc::new(Metrics::default()),
@@ -230,16 +257,22 @@ pub fn router_with_config(
         config,
         pool,
         tickets: Arc::new(Mutex::new(HashMap::new())),
+        swarm,
         token,
     };
-    Router::new()
+    let mut app = Router::new()
         .route("/health", get(health))
         .route("/threads", post(create_thread))
         .route("/threads/:id/messages", post(submit_message))
         .route("/threads/:id/messages/:msg_id/result", get(get_result))
         .route("/threads/:id", delete(delete_thread))
-        .route("/v1/metrics", get(metrics))
-        .layer(middleware::from_fn_with_state(state.clone(), admit))
+        .route("/v1/metrics", get(metrics));
+    if state.swarm.is_some() {
+        app = app
+            .route("/swarm/dispatch", post(swarm_dispatch))
+            .route("/swarm/tasks/:id", get(swarm_get_task));
+    }
+    app.layer(middleware::from_fn_with_state(state.clone(), admit))
         .with_state(state)
 }
 
@@ -371,10 +404,65 @@ fn chat_error_response(err: ChatError) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": err.to_string() })))
 }
 
-async fn health() -> Json<HealthResp> {
+async fn health(State(state): State<AppState>) -> Json<HealthResp> {
     Json(HealthResp {
         status: "ok".to_string(),
+        swarm: state.swarm.as_ref().map(|s| s.health()),
     })
+}
+
+/// `POST /swarm/dispatch`: validate, record in the Task Store, return the id.
+async fn swarm_dispatch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<swarm_surface::DispatchReq>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(swarm) = &state.swarm else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "swarm surface not configured", "code": "E_UNAVAILABLE" })),
+        );
+    };
+    match swarm.dispatch(&req).await {
+        Ok(resp) => (
+            StatusCode::CREATED,
+            Json(json!({ "task_id": resp.task_id, "state": resp.state })),
+        ),
+        Err(err) => (
+            StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(swarm_surface::error_body(&err)),
+        ),
+    }
+}
+
+/// `GET /swarm/tasks/{id}`: task state read from the Task Store.
+async fn swarm_get_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(swarm) = &state.swarm else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "swarm surface not configured", "code": "E_UNAVAILABLE" })),
+        );
+    };
+    match swarm.get_task(&task_id).await {
+        Ok(task) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(task).unwrap_or(Value::Null)),
+        ),
+        Err(err) => (
+            StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(swarm_surface::error_body(&err)),
+        ),
+    }
 }
 
 async fn create_thread(
@@ -584,6 +672,7 @@ mod admission_tests {
             config,
             pool: Arc::new(ChatPool::new(pool_config, Arc::new(AcceptAllBudget)).unwrap()),
             tickets: Arc::new(Mutex::new(HashMap::new())),
+            swarm: None,
             token: None,
         }
     }

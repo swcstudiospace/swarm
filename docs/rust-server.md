@@ -12,6 +12,51 @@ call; tickets are kept in server state keyed by `(thread_id, msg_id)` so results
 | `POST` | `/threads/{id}/messages` | Submit a message. Body: `{"msg_id": "...", "session_id": "...", "payload": "..."}` | `202 {"msg_id": "...", "thread_id": "...", "outcome": "Enqueued"}` |
 | `GET` | `/threads/{id}/messages/{msg_id}/result` | Poll a message outcome (waits up to 2s per call) | `200` with one of `{"payload": "..."}`, `{"failed": "..."}`, `{"cancelled": true}`; `202 {"pending": true}` while still running; `404` for an unknown ticket |
 | `DELETE` | `/threads/{id}` | Cancel every message on the thread | `200 {"removed": [...], "signalled": [...]}` (each entry `{"thread_id": "...", "msg_id": "..."}`) |
+| `POST` | `/swarm/dispatch` | Validate + record a swarm task in the Task Store (see below) | `201 {"task_id": "...", "state": "PLANNED"}` |
+| `GET` | `/swarm/tasks/{id}` | Task state read from the Task Store | `200` task row; `404 {"code": "E_NOT_FOUND", ...}` |
+
+## Swarm surface (PR-1, SPE-49769)
+
+The same binary also serves swarm dispatch, fronting the existing dispatch path: it validates and
+records tasks in the Task Store (`.swarm/tasks.db`, schema owned by `swarm/taskstore.py`); it does
+not reimplement scheduling or execution. `GET /health` gains a `swarm` object alongside the
+unchanged `status` field: `{"dispatch": "accepting" | "draining" | "unavailable", "in_flight": n,
+"max_in_flight": n, "drain_grace_s": n, "refusals": n}`.
+
+`POST /swarm/dispatch` takes the `task.assign` envelope fields — `task_id`, `correlation_id`,
+`capability`, `agent`, `title`, optional `acceptance` (≤10), `risk_class` (`low`|`medium`|`high`),
+`priority` (`P0`–`P3`), and an optional `initial_transition` checked against the Task Store FSM
+from `PLANNED`. Validation happens at the boundary: shape checks plus the capability/agent binding
+from `agents.json` (the named agent must offer the capability, mirroring `swarm/tool_registry.py`
+caller-scope checks). A valid dispatch is recorded by walking the `orch_plan` creation path
+(CREATED → VALIDATED → PLANNED, each step audited in the store's `transitions` table) and returns
+the task id. Untrusted task text is only ever a bound SQL parameter or a JSON string — never a
+shell command, a file path, or an unvalidated state transition.
+
+Every refusal is a typed error `{"error": "...", "code": "..."}` and is recorded (in the surface's
+refusal log, counted on `/health`): `E_INPUT` 400 (bad shape), `E_CONTRACT` 400 (illegal FSM
+transition), `E_POLICY` 403 (unknown agent / capability not offered), `E_NOT_FOUND` 404,
+`E_CONFLICT` 409 (task id already exists), `E_CAPACITY` / `E_DRAINING` / `E_UNAVAILABLE` 503.
+There is no silent fallback: if the Task Store cannot be written, dispatch fails closed with
+`E_UNAVAILABLE`, and a dispatch is reported successful only when the store holds the task.
+
+On shutdown the swarm surface drains: new dispatches are refused with `E_DRAINING` and the recorded
+reason, in-flight dispatches run to completion until the grace elapses, and any still in flight at
+grace expiry are reported for the cooperative-cancel path.
+
+Swarm-surface configuration is env-first (`SWARM_*`, existing `GSD_SERVER_*` behaviour untouched):
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SWARM_ROOT` | `.` | Repo root holding `.swarm/tasks.db` and `agents.json` |
+| `SWARM_TASKS_DB` | `$SWARM_ROOT/.swarm/tasks.db` | Task Store path override |
+| `SWARM_AGENTS_JSON` | `$SWARM_ROOT/agents.json` | Agents manifest override |
+| `SWARM_MAX_IN_FLIGHT` | `4` (ceiling `32`) | Max concurrent swarm dispatches; at the bound, dispatch refuses with `E_CAPACITY` |
+| `SWARM_DRAIN_GRACE_S` | `30` | Drain grace in seconds |
+
+The standalone binary fails fast at startup when the Task Store or the agents manifest cannot be
+opened. Bearer auth (`GSD_SERVER_TOKEN`) applies to the swarm routes unchanged; the bind stays
+`127.0.0.1`.
 
 Pool errors map to HTTP statuses: `ThreadExists` → `409`, `Capacity` → `429`, `ShuttingDown` →
 `503`, and every other `ChatError` → `400`. Error bodies are `{"error": "<message>"}`.
