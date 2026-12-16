@@ -315,6 +315,8 @@ def main(argv: list[str] | None = None) -> int:
     call.add_argument("--name", required=True)
     call.add_argument("--caller", required=True)
     call.add_argument("--input", default="{}", dest="payload")
+    call.add_argument("--output-format", choices=("json", "xml"), default=None,
+                      help="result encoding (default: SWARM_TOOL_OUTPUT_FORMAT, else json)")
     docs = sub.add_parser("docs", help="write docs/tools from the registry")
     docs.add_argument("--check", action="store_true", help="fail when committed docs disagree")
     gen = sub.add_parser("gen-tests", help="write tests/generated/test_tool_contracts.py")
@@ -335,8 +337,15 @@ def main(argv: list[str] | None = None) -> int:
         except json.JSONDecodeError as exc:
             print(f"invalid --input JSON: {exc}", file=sys.stderr)
             return 2
+        from swarm.tool_envelope import output_format, render_call_result
+
+        try:
+            fmt = output_format(args.output_format)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         result = call_tool(args.name, args.caller, payload)
-        print(json.dumps(result, sort_keys=True))
+        print(render_call_result(args.name, args.caller, result) if fmt == "xml" else json.dumps(result, sort_keys=True))
         return 0 if result.get("state") in ("SUCCESS", "PARTIAL_SUCCESS") else 1
     if args.cmd == "xml":
         from swarm.tool_xml import render_tool_xml
