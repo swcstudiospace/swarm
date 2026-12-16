@@ -12,20 +12,62 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gsd_pool::{ChatPool, ChatRuntimeConfig};
-use gsd_server::{router_with_token, AcceptAllBudget};
+use gsd_server::{router_with_config, AcceptAllBudget, ServerConfig};
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // The smallest valid pool: one worker, matching the pool lifecycle test's
-    // own config. A deployment that needs more threads edits this literal.
+/// Upper bound on `--worker-threads` / `GSD_SERVER_WORKER_THREADS`.
+const MAX_WORKER_THREADS: usize = 512;
+
+/// Reads a positive integer setting: CLI `--<flag> N` wins over the env var.
+fn setting(flag: &str, env: &str) -> Result<Option<usize>, String> {
+    let args: Vec<String> = std::env::args().collect();
+    let raw = match args.iter().position(|a| a == flag) {
+        Some(i) => Some(
+            args.get(i + 1)
+                .cloned()
+                .ok_or_else(|| format!("{flag} requires a value"))?,
+        ),
+        None => std::env::var(env).ok(),
+    };
+    raw.map(|v| {
+        v.parse::<usize>()
+            .ok()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| format!("invalid {flag}/{env} {v:?}: expected an integer >= 1"))
+    })
+    .transpose()
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let threads = setting("--worker-threads", "GSD_SERVER_WORKER_THREADS")?
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    if threads > MAX_WORKER_THREADS {
+        return Err(format!("worker threads {threads} exceeds cap {MAX_WORKER_THREADS}").into());
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .thread_name("gsd-server")
+        .enable_all()
+        .build()?
+        .block_on(run(threads))
+}
+
+async fn run(threads: usize) -> Result<(), Box<dyn std::error::Error>> {
+    // Pool workers default to the runtime thread count so submit-side
+    // parallelism matches request-side parallelism.
+    let workers = setting("--pool-workers", "GSD_POOL_WORKERS")?.unwrap_or(threads);
     let config = ChatRuntimeConfig {
-        workers: 1,
+        workers,
         per_thread_queue: 8,
         dedupe_window: 16,
-        max_threads: 2,
+        max_threads: 2 * workers.max(1),
         warm_pool_size: 1,
         drop_grace_ms: 100,
     };
+    let mut server_config = ServerConfig::default();
+    if let Some(n) = setting("--max-in-flight", "GSD_SERVER_MAX_IN_FLIGHT")? {
+        server_config.max_in_flight = n;
+    }
+    server_config.validate()?;
     let pool = Arc::new(ChatPool::new(config, Arc::new(AcceptAllBudget))?);
 
     let port: u16 = match std::env::var("GSD_SERVER_PORT") {
@@ -44,10 +86,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("GSD_SERVER_TOKEN must be set to a non-empty value".into());
     };
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    tracing::info!(port, "gsd-server listening");
+    tracing::info!(port, threads, workers, "gsd-server listening");
     axum::serve(
         listener,
-        router_with_token(pool.clone(), Some(Arc::new(token))),
+        router_with_config(pool.clone(), Some(Arc::new(token)), server_config),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
