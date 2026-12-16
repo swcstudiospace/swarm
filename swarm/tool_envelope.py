@@ -243,15 +243,18 @@ _STATE_MAP: dict[str, tuple[str, str, str, str]] = {
 _OK_STATES: frozenset[str] = frozenset({"SUCCESS", "PARTIAL_SUCCESS"})
 
 
-def output_format(explicit: str | None = None, env: Mapping[str, str] | None = None) -> str:
-    """Resolve the tool output format: an explicit value wins over `SWARM_TOOL_OUTPUT_FORMAT`; default `json`.
+AGENT_OUTPUT_FORMAT = "xml"  # the default of the agent-facing call path (scripts/swarm_tool.py); the registry CLI stays json
+
+
+def output_format(explicit: str | None = None, env: Mapping[str, str] | None = None, *, default: str = "json") -> str:
+    """Resolve the tool output format: an explicit value wins over `SWARM_TOOL_OUTPUT_FORMAT`, which wins over `default`.
 
     An unknown value raises ValueError instead of silently falling back, so a typo cannot change the wire format.
     """
     import os
 
     source = env if env is not None else os.environ
-    value = explicit if explicit else source.get("SWARM_TOOL_OUTPUT_FORMAT", "") or "json"
+    value = explicit if explicit else source.get("SWARM_TOOL_OUTPUT_FORMAT", "") or default
     value = value.strip().lower()
     if value not in OUTPUT_FORMATS:
         raise ValueError("invalid output format: " + repr(value) + " (expected json or xml)")
@@ -325,8 +328,14 @@ def render_call_result(
         "side_effects": side_effects,
         "message": message if isinstance(message, str) else "",
     }
+    # The failure's own fields (`field`, `reason`, `target`, ...) are what lets an agent correct the call, and the ERROR
+    # taxonomy has no place for them: RESULT carries the whole result, so no field is lost between formats.
     try:
-        return render_envelope(tool_name=name, owner=caller, status=status, error=error, evidence=evidence)
+        payload: str | None = json.dumps(dict(result), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        payload = None  # not serializable: the structured error alone still says what failed
+    try:
+        return render_envelope(tool_name=name, owner=caller, status=status, result=payload, error=error, evidence=evidence)
     except EnvelopeTooLarge:
         return render_envelope(
             tool_name=name,

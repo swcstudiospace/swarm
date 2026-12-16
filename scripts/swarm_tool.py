@@ -7,7 +7,9 @@
 
 The caller is an agent id (A05) or slug (a05-backend); an unknown caller is E-INPUT. `catalog` returns the tools the
 caller may call (name, purpose, tier, timeout) and the caller's own plus shared skills. `call` goes through
-swarm.tool_registry.call_tool, the only call path, and returns its result object unchanged under `result`.
+swarm.tool_registry.call_tool, the only call path, and returns its result object unchanged under `result`, plus the same
+outcome as a strict XML TOOL_ENVELOPE under `envelope` (the default; `--output-format json` or SWARM_TOOL_OUTPUT_FORMAT=json
+omits it). The envelope carries the whole result, so an agent that reads only it loses nothing.
 Any state other than SUCCESS or PARTIAL_SUCCESS is status `fail` (exit 1): data the agent must read, not a crash.
 """
 from __future__ import annotations
@@ -20,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from swarm import tool_registry  # noqa: E402
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
-from swarm.tool_envelope import output_format, render_call_result  # noqa: E402
+from swarm.tool_envelope import AGENT_OUTPUT_FORMAT, output_format, render_call_result  # noqa: E402
 from swarm.script_base import AgentScript  # noqa: E402
 
 try:
@@ -41,7 +43,7 @@ def add_args(p) -> None:
     p.add_argument("--name", default=None, help="call: registered tool name")
     p.add_argument("--input", default="{}", help="call: JSON object payload")
     p.add_argument("--output-format", choices=("json", "xml"), default=None,
-                   help="call: add an XML TOOL_ENVELOPE to the result (default: SWARM_TOOL_OUTPUT_FORMAT, else json)")
+                   help="call: xml adds a TOOL_ENVELOPE to the result, json omits it (default: SWARM_TOOL_OUTPUT_FORMAT, else xml)")
     p.add_argument("--plan-mode", action="store_true", help="call: the host is read-only; refuse any tool above tier READ")
 
 
@@ -144,7 +146,7 @@ def run(args, ctx) -> dict:
             raise SwarmError(ErrorCode.E_POLICY, f"{args.name} is a {tier} tool; the host is in plan mode (read-only), "
                              "so it was not called. Leave plan mode to run it; READ tools still work")
     try:
-        fmt = output_format(args.output_format)
+        fmt = output_format(args.output_format, default=AGENT_OUTPUT_FORMAT)
     except ValueError as exc:
         raise SwarmError(ErrorCode.E_INPUT, str(exc)) from exc
     result = tool_registry.call_tool(args.name, agent["id"], payload, data=data)

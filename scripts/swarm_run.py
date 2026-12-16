@@ -92,13 +92,13 @@ from swarm.manifest import get_agent, by_capability  # noqa: E402
 from swarm.blast_radius import join_result_text, lane_section, prepare_slice_worktree, take_agent_slot  # noqa: E402
 from swarm.envelope import build_envelope, sign_envelope  # noqa: E402
 from swarm.paths import swarm_dir, latest_correlation, logging_paths  # noqa: E402
-from swarm import tool_usage  # noqa: E402
+from swarm import loop_guard, tool_usage  # noqa: E402
 from swarm.runlog import log_phase  # noqa: E402  # logger unit: phases
 from swarm.errors import SwarmError, ErrorCode, ErrorHandler  # noqa: E402
 from swarm.gates import SEVERITIES  # noqa: E402
 from swarm.verdicts import GATE_SCRIPTS, simulated_failures  # noqa: E402
 from swarm.results import (parse_result, validate_result, apply_result, reconcile, reject,  # noqa: E402
-                           agent_failed, agent_findings, agent_verdict)
+                           agent_failed, agent_findings, agent_verdict, UsageProbe)
 from swarm import memory as swarm_memory, nested_graphs, realm, substrate_client, substrate_handoff, substrate_lease, substrate_tee, workspace  # noqa: E402
 from swarm.claims import ClaimStore, make_claim_table, parse_claims  # noqa: E402
 from swarm.lifecycle import RunEvent  # noqa: E402
@@ -2054,6 +2054,41 @@ def _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch):
                   "needs": blockers}), {"returncode": 0, "foreign_dispatch": dispatch_id}
 
 
+LOOP_MAX_REPROMPTS_DEFAULT = 2  # SWARM_LOOP_MAX_REPROMPTS: corrections after a session that made too few registry calls
+
+
+def run_guarded_session(store: TaskStore, task: dict, agent: dict, prompt: str, workspace: Path, args, ctx,
+                        watch: "DispatchWatch") -> tuple[str, dict]:
+    """One agent session, re-prompted in the same attempt while the tool-use gate is `on` and the session made fewer
+    registry calls than the task owes (swarm.loop_guard). With the gate `off` this is exactly `run_agent_headless`.
+    The lease watch is consulted before every turn, so a lost lease never starts another session."""
+    mode = tool_usage.gate_mode()
+
+    def run_turn(text: str) -> loop_guard.Turn:
+        watch.check("", {})
+        return loop_guard.Turn(*run_agent_headless(agent, text, workspace, args, on_session=watch.attach))
+
+    if mode == "off":
+        return tuple(run_turn(prompt))  # type: ignore[return-value]
+    probe = UsageProbe(store, task, agent["id"])
+    cfg = loop_guard.LoopConfig(
+        mode=mode,
+        needed=probe.needed,
+        max_reprompts=_env_count("SWARM_LOOP_MAX_REPROMPTS", LOOP_MAX_REPROMPTS_DEFAULT),
+        deadline_s=_env_seconds("SWARM_LOOP_DEADLINE_S", 2 * float(args.task_timeout)),
+    )
+    tid, agent_id = task["task_id"], agent["id"]
+    outcome = loop_guard.drive(
+        run_turn, prompt, cfg=cfg, have=probe.have, tools=probe.tools,
+        on_reprompt=lambda payload: ctx.emit("loop.reprompt", {"task_id": tid, "agent": agent_id, **payload}),
+        cancelled=lambda: watch.reason is not None or _STOPPING.is_set(),
+    )
+    if outcome.terminal not in (loop_guard.Terminal.COMPLETED, loop_guard.Terminal.TURN_ERROR) or outcome.reprompts:
+        # a clean first turn is silent; every other ending is on the record
+        ctx.emit("loop.terminal", {"task_id": tid, "agent": agent_id, **outcome.record()})
+    return outcome.text, {**outcome.meta, "loop": outcome.record()}
+
+
 def execute_one(store_path, task, agent, args, ctx, repo, leases=None, handoffs=None):
     """Dispatch one task to its agent and apply the result. With leases on, the dispatch is watched by the lease keeper
     and the task's lease is settled from its final state, whatever happened on the way (LEASE-07): only after the
@@ -2203,7 +2238,7 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
             text, meta = _run_foreign_dispatch(store, task, prompt, sdir, args, ctx, watch)
         else:
             watch.check(text, meta)  # lost before the session spawned: it never starts
-            text, meta = run_agent_headless(agent, prompt, workspace, args, on_session=watch.attach)
+            text, meta = run_guarded_session(store, task, agent, prompt, workspace, args, ctx, watch)
         write_evidence(sdir, tid, task["attempt"], text or "")
         result, err = None, None
         try:

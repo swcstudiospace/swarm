@@ -91,6 +91,22 @@ def test_output_format_resolution():
         output_format(None, {"SWARM_TOOL_OUTPUT_FORMAT": "xmll"})
 
 
+def test_output_format_default_is_the_callers_and_env_and_explicit_still_win():
+    assert output_format(None, {}, default="xml") == "xml"
+    assert output_format(None, {"SWARM_TOOL_OUTPUT_FORMAT": "json"}, default="xml") == "json"
+    assert output_format("json", {}, default="xml") == "json"
+
+
+def test_a_failure_envelope_carries_the_whole_result_so_no_field_is_lost():
+    result = {"state": "UNAUTHORIZED", "caller": "A05", "target": "req_gwt_check", "reason": "not a permitted caller"}
+    parsed = parse_envelope(render_call_result("req_gwt_check", "A05", result))
+    assert parsed["status"] == "rejected" and parsed["error"]["code"] == "UNAUTHORIZED"
+    assert json.loads(parsed["result"]) == result
+    # a result that cannot be serialized still renders its structured error, just without a payload
+    unserializable = parse_envelope(render_call_result("t", "A05", {"state": "TIMEOUT", "token": object()}))
+    assert unserializable["result"] is None and unserializable["error"]["code"] == "TIMEOUT"
+
+
 def _call(*extra, env=None):
     import os
 
