@@ -15,6 +15,10 @@ the signal to check, the first response and the verification that closes the inc
 | HITL backlog | `open_blocking_ids` / `.planning/HITL_DECISIONS.json` `Open blocking` | any blocking item OPEN > 24 h | phase gate refusing merges for > 1 day |
 | CI failures | CI run conclusion / check runs | 1 failed run | 3 consecutive failures on the same branch |
 | Delegation refusal | `scheduler.delegate.refused` telemetry event | isolated capacity refusals | repeated skip reasons or start-up `E-DEP` |
+| Merge gate blocked | `evaluate_merge_gate(...).allowed == false`; prepare_merge E-POLICY | > 0 for >15 min on an open PR | Inspect decision reasons; never bypass |
+| Tracker pending/conflict | `SyncReport.counts["pending"]`, `counts["conflict"]` | pending > 0 with circuit open >5m; conflict > 0 | RB-TRACKER-SYNC |
+| NIF panic containment | `E-INTERNAL: panic in native call` errors; `/api/version` handshake | any occurrence | RB-NIF-PANIC |
+| Soak failure | `soak_two_projects` exit 1 / `ok:false` | any scheduled soak failure | RB-SOAK-RESTART |
 
 All alerts are evaluated against loopback endpoints; no alert path performs side effects.
 
@@ -137,3 +141,63 @@ the NIF registry is in-process; create projects again. **Verification:** `GET /h
 | `SWARM_DRAIN_GRACE_S` | 30 | swarm drain grace on shutdown |
 | Bulkhead default limit | 8 per dependency | `gsd-failure::bulkhead`, per-dependency |
 | Breaker defaults | threshold 5, cooldown 30 s | `GSD_CIRCUIT_FAILURE_THRESHOLD` / `GSD_CIRCUIT_COOLDOWN_MS` |
+
+## RB-NIF-PANIC
+
+A panic in a Rust NIF no longer aborts the BEAM node: every NIF body runs inside
+`gsd_failure::catch_nif`, which maps an unwind to a wire-coded `E-INTERNAL: panic in native call: ...`.
+- Detection: `E-INTERNAL` errors from `SwarmControl.Native` / `SwarmControl.Projects`; check
+  `GET /api/version` still reports `{"api":"swarm.nif.v1","crate":"..."}` (the version handshake
+  also runs at boot in `SwarmControl.Boot.validate!`).
+- First response: capture the typed error text; the NIF returned normally so the VM and other
+  projects stay up. Restart the affected project (stop/start its runtime) and file the panic
+  message. Verify `cargo test -p gsd-failure --test panic_guard` and that no `panic = "abort"`
+  profile exists for NIF-reachable crates (HITL-01 remains OPEN).
+- Verification: `GET /api/health` 200, `GET /api/projects/<project>/workpool` shows the breaker
+  closed.
+
+## RB-SOAK-RESTART
+
+The two-project soak binary records isolation, memory and restart evidence:
+`cargo run -p gsd-server --bin soak_two_projects -- --iterations 100` (env
+`SWARM_SOAK_BREAKER_DIR` points at a durable breaker directory; default is a temp dir cleaned up
+after the run).
+- Expected output: one JSON line `{"ok":true,"iterations":N,"projects":["alpha","beta"],
+  "messages_checked":2N,"cross_project_leaks":0,"failures":0,"rss_delta_bytes":...,"restart_ok":true,
+  "breaker_store_ok":true}` and exit 0. Exit 1 means an invariant failed (`errors` lists them);
+  exit 2 means invalid arguments.
+- First response on `ok:false`: inspect `cross_project_leaks`, `failures`, `restart_ok`,
+  `breaker_store_ok`, `rss_delta_bytes` in the JSON; reproduce with `--iterations 25`.
+- Verification: `cargo test -p gsd-server --test soak_two_projects`.
+
+## RB-MERGE-GATE
+
+The merge gate is fail-closed (`swarm/merge_gate.py`, `docs/merge-gate.md`).
+- Detection: `evaluate_merge_gate` returns `allowed=false` with reason strings (missing/pending/
+  failed required check, Muse unavailable/unparseable/sub-target score, unresolved blocking
+  findings, HITL open blocking items, PR not open/mergeable). `prepare_merge` raises `E-POLICY`
+  with those reasons, or `E-CONTRACT` for a stale/fenced lease token or invalid strategy.
+- First response: read the reasons; fix the named check or wait for Muse to finish; never bypass
+  the gate. The single allowed flake re-run is recorded (`flake_reruns_used`, max 1); do not
+  re-run green checks. If a lease is held by another holder, wait for expiry (fencing tokens
+  increment monotonically) instead of forcing release.
+- Post-merge: `verify_post_merge` checks main build/required checks; on failure use the recorded
+  `revert_commit` (`Revert PR #<n> merge`).
+- Verification: `pytest -q tests/test_merge_gate.py tests/test_merge_lease.py`.
+
+## RB-TRACKER-SYNC
+
+Fixture-only tracker sync (`swarm/tracker_sync.py`).
+- Detection: report counts per state (`pending`, `synced`, `conflict`, `failed`,
+  `skipped_unavailable`); records carry `external_id`, fingerprints and `error`.
+- `CONFLICT`: the remote item differs from the last synced base (human edit). The engine never
+  overwrites it; resolve by hand or by answering HITL-06.
+- `SKIPPED_UNAVAILABLE` with `BLOCKED-ON-HITL-06`: a non-`fake://` transport was supplied; zero
+  calls are made until HITL-06 is answered. Fixture transports (`fake://linear`) perform the
+  upserts.
+- 429/5xx/offline: retryable codes (`E-CAPACITY`, `E-TIMEOUT`, `E-DEP`) go behind the circuit
+  breaker and bulkhead; records stay `PENDING`, persist across restart, and retry once the breaker
+  closes. Non-retryable codes mark the record `FAILED`.
+- Secrets: `SWARM_TRACKER_TOKEN` and any supplied secrets are redacted (`[redacted]`) from every
+  persisted field and error; never paste a token into a record or log.
+- Verification: `pytest -q tests/test_tracker_sync.py tests/test_phase_content.py`.

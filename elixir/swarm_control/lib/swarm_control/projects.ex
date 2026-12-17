@@ -35,10 +35,36 @@ defmodule SwarmControl.Projects do
     )
   end
 
+  @doc "Returns the native version handshake payload (`api` and `crate`)."
+  @spec version() :: {:ok, map()} | {:error, error()}
+  def version do
+    case Native.version() |> decode_json() do
+      {:ok, %{"api" => api, "crate" => crate} = payload}
+      when is_binary(api) and is_binary(crate) ->
+        {:ok, payload}
+
+      {:ok, _other} ->
+        {:error, "E-CONTRACT: malformed native version payload"}
+
+      {:error, message} ->
+        {:error, message}
+    end
+  end
+
   @doc "Lists every known project summary (decoded JSON)."
   @spec list() :: {:ok, term()} | {:error, error()}
   def list do
     Native.list_projects() |> decode_json()
+  end
+
+  @doc "Returns one existing project's summary (decoded JSON map)."
+  @spec project_summary(project()) :: {:ok, map()} | {:error, error()}
+  def project_summary(project) do
+    case Native.project_summary(project) |> decode_json() do
+      {:ok, %{} = summary} -> {:ok, summary}
+      {:ok, _other} -> {:error, "E-CONTRACT: malformed project summary"}
+      {:error, message} -> {:error, message}
+    end
   end
 
   @doc "Opens a chat thread on a project."

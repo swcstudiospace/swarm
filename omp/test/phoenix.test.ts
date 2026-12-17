@@ -1,7 +1,7 @@
 /** Phoenix control-plane trigger: project naming, opt-in configuration and the HTTP contract. */
 import { describe, expect, test } from "bun:test";
 import type { Bridge } from "../src/bridge.ts";
-import { phoenixConfigured, phoenixProjectName, triggerPhoenix } from "../src/phoenix.ts";
+import { phoenixConfigured, phoenixMessageId, phoenixProjectName, triggerPhoenix } from "../src/phoenix.ts";
 import { createSwarmExtension } from "../src/index.ts";
 import { fakeCtx, fakePi, isolateEnv } from "./helpers.ts";
 
@@ -213,6 +213,42 @@ describe("triggerPhoenix redirect safety", () => {
       expect(out.ok).toBe(false);
       expect(out.status).toBe(302);
       expect(seen.length).toBe(1);
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
+describe("triggerPhoenix job-id idempotency", () => {
+  test("reuses a deterministic message id for the same jobId and includes job_id in the payload", async () => {
+    const { server, seen, url } = startServer();
+    try {
+      const env = { SWARM_PHOENIX_URL: url };
+      const first = await triggerPhoenix({ task: "x", jobId: "job-42" }, env);
+      const second = await triggerPhoenix({ task: "x", jobId: "job-42" }, env);
+      expect(first).toEqual({ ok: true, status: 202 });
+      expect(second).toEqual({ ok: true, status: 202 });
+      const bodies = seen.filter((entry) => entry.path.endsWith("/messages")).map((entry) => entry.body as { msg_id: string; payload: string });
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0].msg_id).toBe(bodies[1].msg_id);
+      expect(bodies[0].msg_id).toBe(phoenixMessageId("job-42"));
+      expect(JSON.parse(bodies[0].payload)).toMatchObject({ kind: "omp.trigger", task: "x", job_id: "job-42" });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("different jobIds produce different message ids and no jobId omits job_id", async () => {
+    expect(phoenixMessageId("job-a")).not.toBe(phoenixMessageId("job-b"));
+    expect(phoenixMessageId("job-a")).toMatch(/^omp-[0-9a-f]{32}$/);
+    const { server, seen, url } = startServer();
+    try {
+      const out = await triggerPhoenix({ task: "y" }, { SWARM_PHOENIX_URL: url });
+      expect(out).toEqual({ ok: true, status: 202 });
+      const body = seen.find((entry) => entry.path.endsWith("/messages"))!.body as { msg_id: string; payload: string };
+      expect(body.msg_id.length).toBeGreaterThan(0);
+      expect(body.msg_id.startsWith("omp-")).toBe(false);
+      expect(JSON.parse(body.payload)).not.toHaveProperty("job_id");
     } finally {
       server.stop(true);
     }

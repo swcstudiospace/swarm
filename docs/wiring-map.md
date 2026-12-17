@@ -52,3 +52,19 @@ no production callers beyond tests (declared surface).
 | `SWARM_CIRCUIT_FAILURE_THRESHOLD`, `SWARM_CIRCUIT_COOLDOWN_MS` | `swarm/circuit_breaker.py` (`from_env`) |
 | `SWARM_RETRY_*`, `SWARM_RATE_COOLDOWN_S`, `SWARM_HEARTBEAT_S`, `SWARM_STALL_AFTER_S`, `SWARM_CANCEL_GRACE_S`, `SWARM_SHUTDOWN_BUDGET_S`, `SWARM_FAIL_STREAK`, `SWARM_HANDOVER_*`, `SWARM_BAR_*` | see `docs/swarm-command-center.md` env table |
 | `SWARM_*` swarm-surface tuning (`SWARM_SERVER_*` in `SwarmConfig::from_env`) | `crates/gsd-server/src/swarm_surface.rs` |
+
+## v2.8 wiring additions (2026-12-17)
+
+| Unit | Entrypoint | Notes |
+|---|---|---|
+| `gsd-pool` public `Executor` + `ChatPool::with_executor` | `crates/gsd-pool/src/chat.rs`, `crates/gsd-pool/tests/failure_injection.rs` | custom executors for failure-injection harness; `CancelToken::is_cancelled` public |
+| `gsd-failure::panic_guard::catch_nif` | `crates/gsd-failure/src/panic_guard.rs`, `tests/panic_guard.rs` | panic -> `E-INTERNAL: panic in native call: ...`; used by every NIF |
+| `gsd-nif` version/project_summary + catch_nif | `crates/gsd-nif/src/lib.rs` | `version/0` (`swarm.nif.v1`), `project_summary/1`; every NIF wrapped in `catch_nif` |
+| `soak_two_projects` binary | `crates/gsd-server/src/bin/soak_two_projects.rs`, `tests/soak_two_projects.rs` | two-project isolation/restart/breaker-store/memory evidence; `docs/rust-server.md` |
+| HITL dispatch gate + queue | `swarm/hitl_gate.py`, `swarm/hitl_queue.py` | `DispatchBlocked` E-POLICY `BLOCKED_ON_HITL`; durable parked steps; `docs/runbooks.md` RB-HITL |
+| Merge gate + lease | `swarm/merge_gate.py`, `swarm/merge_lease.py` | fail-closed evaluation, fencing tokens, post-merge revert; `docs/merge-gate.md` |
+| Phase content + tracker sync | `swarm/phase_content.py`, `swarm/tracker_sync.py` | provenance extraction; conflict state machine; fixture-only writes; `docs/runbooks.md` RB-TRACKER-SYNC |
+| Capability manifest | `swarm/capability_manifest.py`, `scripts/_write_capability_manifest.py` | publishes `docs/capability-manifest.json` and `omp/capability-manifest.json` byte-identically; `--check` |
+| Phoenix boot + routes | `elixir/swarm_control/lib/swarm_control/boot.ex`, `router.ex`, `controllers/project_controller.ex` | `GET /api/version`, `GET /api/hitl/queue`, `GET /api/projects/:project/workpool`; boot validation in `application.ex`; `docs/phoenix-control-plane.md` |
+| Omp trigger idempotency | `omp/src/phoenix.ts` | optional `jobId` -> deterministic `msg_id` (`omp-<sha256 prefix>`), payload `job_id` |
+| Degradation suite | `tests/test_degradation_control.py`, `elixir/swarm_control/test/degradation_test.exs` | RB-* invariants offline; `docs/degradation-matrix.md` |

@@ -14,8 +14,14 @@ defmodule SwarmControl.Native do
   def start(_worker_threads, _max_threads, _failure_threshold, _cooldown_ms),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec version() :: {:ok, String.t()} | {:error, String.t()}
+  def version, do: :erlang.nif_error(:nif_not_loaded)
+
   @spec list_projects() :: {:ok, String.t()} | {:error, String.t()}
   def list_projects, do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec project_summary(String.t()) :: {:ok, String.t()} | {:error, String.t()}
+  def project_summary(_project), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec open_thread(String.t(), String.t(), String.t()) ::
           {:ok, boolean()} | {:error, String.t()}

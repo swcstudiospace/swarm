@@ -18,7 +18,7 @@ use crate::chat_runtime::MessageRef;
 ///
 /// Every clone observes the same flag. Setting it is one-way: a token is never reset.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken(Arc<AtomicBool>);
 
 impl CancelToken {
     /// Sets the flag. Every clone of this token then reads it as cancelled.
@@ -27,7 +27,7 @@ impl CancelToken {
     }
 
     /// Reports whether the flag has been set.
-    pub(crate) fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 }

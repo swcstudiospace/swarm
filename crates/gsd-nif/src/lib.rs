@@ -4,17 +4,23 @@
 //! translates caller data into the multi-project control plane in `gsd-server`, returning JSON
 //! strings for structured results so Elixir decodes them with Jason. Caller-provided strings are
 //! never unwrapped: every failure is mapped to a wire-coded `E-…` error string.
+//!
+//! Every entry point runs its body inside [`gsd_failure::catch_nif`], so a Rust panic is turned
+//! into a typed `E-INTERNAL` error instead of unwinding across the FFI boundary and aborting the
+//! BEAM node.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use gsd_failure::BreakerConfig;
+use gsd_failure::{catch_nif, BreakerConfig};
 use gsd_pool::{ChatRuntimeConfig, SubmitOutcome};
 use gsd_server::projects::{
     valid_project_name, Project, ProjectConfig, ProjectRegistry, TicketStatus,
 };
 use serde_json::json;
 
+/// Wire contract version reported by [`version`] and checked by the Elixir boot handshake.
+pub const NIF_API_VERSION: &str = "swarm.nif.v1";
 /// Worker threads used when `start/4` leaves `worker_threads` unset.
 const DEFAULT_WORKERS: u32 = 4;
 /// Consecutive failures before a project's circuit opens by default.
@@ -62,51 +68,76 @@ pub fn start(
     failure_threshold: Option<u32>,
     cooldown_ms: Option<u64>,
 ) -> Result<bool, String> {
-    let workers = worker_threads.unwrap_or(DEFAULT_WORKERS);
-    if !(1..=MAX_WORKERS).contains(&workers) {
-        return Err(format!(
-            "E-INPUT: worker_threads must be between 1 and {MAX_WORKERS}, got {workers}"
-        ));
-    }
-    let max_threads = max_threads.unwrap_or(workers.saturating_mul(2));
-    let failure_threshold = failure_threshold.unwrap_or(DEFAULT_FAILURE_THRESHOLD);
-    if failure_threshold == 0 {
-        return Err("E-INPUT: failure_threshold must be at least 1".to_string());
-    }
-    let cooldown_ms = cooldown_ms.unwrap_or(DEFAULT_COOLDOWN_MS);
+    catch_nif(|| {
+        let workers = worker_threads.unwrap_or(DEFAULT_WORKERS);
+        if !(1..=MAX_WORKERS).contains(&workers) {
+            return Err(format!(
+                "E-INPUT: worker_threads must be between 1 and {MAX_WORKERS}, got {workers}"
+            ));
+        }
+        let max_threads = max_threads.unwrap_or(workers.saturating_mul(2));
+        let failure_threshold = failure_threshold.unwrap_or(DEFAULT_FAILURE_THRESHOLD);
+        if failure_threshold == 0 {
+            return Err("E-INPUT: failure_threshold must be at least 1".to_string());
+        }
+        let cooldown_ms = cooldown_ms.unwrap_or(DEFAULT_COOLDOWN_MS);
 
-    if REGISTRY.get().is_some() {
-        return Ok(false);
-    }
+        if REGISTRY.get().is_some() {
+            return Ok(false);
+        }
 
-    let runtime = ChatRuntimeConfig {
-        workers: workers as usize,
-        per_thread_queue: 8,
-        dedupe_window: 16,
-        max_threads: max_threads as usize,
-        warm_pool_size: 1,
-        drop_grace_ms: 100,
-    };
-    let breaker = BreakerConfig {
-        failure_threshold,
-        cooldown: Duration::from_millis(cooldown_ms),
-    };
-    let config = ProjectConfig {
-        runtime,
-        breaker,
-        budget: None,
-        ..ProjectConfig::default()
-    };
-    let started = ProjectRegistry::new(config).map_err(|e| format!("E-INTERNAL: {e}"))?;
-    let created = REGISTRY.set(Arc::new(started)).is_ok();
-    Ok(created)
+        let runtime = ChatRuntimeConfig {
+            workers: workers as usize,
+            per_thread_queue: 8,
+            dedupe_window: 16,
+            max_threads: max_threads as usize,
+            warm_pool_size: 1,
+            drop_grace_ms: 100,
+        };
+        let breaker = BreakerConfig {
+            failure_threshold,
+            cooldown: Duration::from_millis(cooldown_ms),
+        };
+        let config = ProjectConfig {
+            runtime,
+            breaker,
+            budget: None,
+            ..ProjectConfig::default()
+        };
+        let started = ProjectRegistry::new(config).map_err(|e| format!("E-INTERNAL: {e}"))?;
+        let created = REGISTRY.set(Arc::new(started)).is_ok();
+        Ok(created)
+    })
+}
+
+/// Returns the NIF wire contract version and crate version as JSON.
+#[rustler::nif]
+pub fn version() -> Result<String, String> {
+    catch_nif(|| {
+        let body = json!({
+            "api": NIF_API_VERSION,
+            "crate": env!("CARGO_PKG_VERSION"),
+        });
+        serde_json::to_string(&body).map_err(|e| format!("E-INTERNAL: {e}"))
+    })
 }
 
 /// Lists every known project summary as a JSON array.
 #[rustler::nif]
 pub fn list_projects() -> Result<String, String> {
-    let registry = registry()?;
-    serde_json::to_string(&registry.list()).map_err(|e| format!("E-INTERNAL: {e}"))
+    catch_nif(|| {
+        let registry = registry()?;
+        serde_json::to_string(&registry.list()).map_err(|e| format!("E-INTERNAL: {e}"))
+    })
+}
+
+/// Returns one existing project's summary as JSON (never creates the project).
+#[rustler::nif]
+pub fn project_summary(project_name: &str) -> Result<String, String> {
+    catch_nif(|| {
+        let project = existing_project(project_name)?;
+        serde_json::to_string(&project.summary()).map_err(|e| format!("E-INTERNAL: {e}"))
+    })
 }
 
 /// Opens a chat thread on a project. Always `Ok(true)` on success.
@@ -116,11 +147,13 @@ pub fn open_thread(
     thread_id: &str,
     subagent_type: &str,
 ) -> Result<bool, String> {
-    let project = project(project_name)?;
-    project
-        .open_thread(thread_id, subagent_type)
-        .map_err(|e| e.message())?;
-    Ok(true)
+    catch_nif(|| {
+        let project = project(project_name)?;
+        project
+            .open_thread(thread_id, subagent_type)
+            .map_err(|e| e.message())?;
+        Ok(true)
+    })
 }
 
 /// Submits a message to a thread on a project.
@@ -135,21 +168,23 @@ pub fn submit(
     session_id: &str,
     payload: &str,
 ) -> Result<String, String> {
-    let project = existing_project(project_name)?;
-    let outcome = project
-        .submit(thread_id, msg_id, session_id, payload)
-        .map_err(|e| e.message())?;
-    let (outcome, seq) = match outcome {
-        SubmitOutcome::Enqueued { seq } => ("Enqueued", seq),
-        SubmitOutcome::AlreadyAccepted { seq } => ("AlreadyAccepted", seq),
-    };
-    let body = json!({
-        "msg_id": msg_id,
-        "thread_id": thread_id,
-        "outcome": outcome,
-        "seq": seq,
-    });
-    serde_json::to_string(&body).map_err(|e| format!("E-INTERNAL: {e}"))
+    catch_nif(|| {
+        let project = existing_project(project_name)?;
+        let outcome = project
+            .submit(thread_id, msg_id, session_id, payload)
+            .map_err(|e| e.message())?;
+        let (outcome, seq) = match outcome {
+            SubmitOutcome::Enqueued { seq } => ("Enqueued", seq),
+            SubmitOutcome::AlreadyAccepted { seq } => ("AlreadyAccepted", seq),
+        };
+        let body = json!({
+            "msg_id": msg_id,
+            "thread_id": thread_id,
+            "outcome": outcome,
+            "seq": seq,
+        });
+        serde_json::to_string(&body).map_err(|e| format!("E-INTERNAL: {e}"))
+    })
 }
 
 /// Polls a submitted message's ticket status.
@@ -158,21 +193,23 @@ pub fn submit(
 /// `failed` or `cancelled`; `payload` and `error` are empty when not applicable.
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn poll(project_name: &str, thread_id: &str, msg_id: &str) -> Result<String, String> {
-    let project = existing_project(project_name)?;
-    let status = project.poll(thread_id, msg_id).map_err(|e| e.message())?;
-    let (status, payload, error) = match status {
-        TicketStatus::Unknown => ("unknown", String::new(), String::new()),
-        TicketStatus::Pending => ("pending", String::new(), String::new()),
-        TicketStatus::Ok(payload) => ("ok", payload, String::new()),
-        TicketStatus::Failed(error) => ("failed", String::new(), error),
-        TicketStatus::Cancelled => ("cancelled", String::new(), String::new()),
-    };
-    let body = json!({
-        "status": status,
-        "payload": payload,
-        "error": error,
-    });
-    serde_json::to_string(&body).map_err(|e| format!("E-INTERNAL: {e}"))
+    catch_nif(|| {
+        let project = existing_project(project_name)?;
+        let status = project.poll(thread_id, msg_id).map_err(|e| e.message())?;
+        let (status, payload, error) = match status {
+            TicketStatus::Unknown => ("unknown", String::new(), String::new()),
+            TicketStatus::Pending => ("pending", String::new(), String::new()),
+            TicketStatus::Ok(payload) => ("ok", payload, String::new()),
+            TicketStatus::Failed(error) => ("failed", String::new(), error),
+            TicketStatus::Cancelled => ("cancelled", String::new(), String::new()),
+        };
+        let body = json!({
+            "status": status,
+            "payload": payload,
+            "error": error,
+        });
+        serde_json::to_string(&body).map_err(|e| format!("E-INTERNAL: {e}"))
+    })
 }
 
 /// Cancels every queued and in-flight message on a thread.
@@ -180,51 +217,61 @@ pub fn poll(project_name: &str, thread_id: &str, msg_id: &str) -> Result<String,
 /// Returns JSON `{"removed":[{"thread_id","msg_id"}],"signalled":[...]}`.
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn cancel_thread(project_name: &str, thread_id: &str) -> Result<String, String> {
-    let project = existing_project(project_name)?;
-    let report = project.cancel_thread(thread_id).map_err(|e| e.message())?;
-    let refs = |items: Vec<gsd_pool::MessageRef>| -> Vec<serde_json::Value> {
-        items
-            .into_iter()
-            .map(|m| json!({"thread_id": m.thread_id, "msg_id": m.msg_id}))
-            .collect()
-    };
-    let body = json!({
-        "removed": refs(report.removed),
-        "signalled": refs(report.signalled),
-    });
-    serde_json::to_string(&body).map_err(|e| format!("E-INTERNAL: {e}"))
+    catch_nif(|| {
+        let project = existing_project(project_name)?;
+        let report = project.cancel_thread(thread_id).map_err(|e| e.message())?;
+        let refs = |items: Vec<gsd_pool::MessageRef>| -> Vec<serde_json::Value> {
+            items
+                .into_iter()
+                .map(|m| json!({"thread_id": m.thread_id, "msg_id": m.msg_id}))
+                .collect()
+        };
+        let body = json!({
+            "removed": refs(report.removed),
+            "signalled": refs(report.signalled),
+        });
+        serde_json::to_string(&body).map_err(|e| format!("E-INTERNAL: {e}"))
+    })
 }
 
 /// Deletes a thread from a project. Always `Ok(true)` on success.
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn delete_thread(project_name: &str, thread_id: &str) -> Result<bool, String> {
-    let project = existing_project(project_name)?;
-    project.delete_thread(thread_id).map_err(|e| e.message())?;
-    Ok(true)
+    catch_nif(|| {
+        let project = existing_project(project_name)?;
+        project.delete_thread(thread_id).map_err(|e| e.message())?;
+        Ok(true)
+    })
 }
 
 /// Returns a project's circuit-breaker snapshot as JSON.
 #[rustler::nif]
 pub fn circuit_status(project_name: &str) -> Result<String, String> {
-    let project = existing_project(project_name)?;
-    serde_json::to_string(&project.circuit()).map_err(|e| format!("E-INTERNAL: {e}"))
+    catch_nif(|| {
+        let project = existing_project(project_name)?;
+        serde_json::to_string(&project.circuit()).map_err(|e| format!("E-INTERNAL: {e}"))
+    })
 }
 
 /// Resets a project's circuit breaker. Always `Ok(true)` on success.
 #[rustler::nif]
 pub fn circuit_reset(project_name: &str) -> Result<bool, String> {
-    let project = existing_project(project_name)?;
-    project.reset_circuit();
-    Ok(true)
+    catch_nif(|| {
+        let project = existing_project(project_name)?;
+        project.reset_circuit();
+        Ok(true)
+    })
 }
 
 /// Removes a project from the registry; returns whether it existed.
 #[rustler::nif]
 pub fn remove_project(project_name: &str) -> Result<bool, String> {
-    if !valid_project_name(project_name) {
-        return Err("E-INPUT: invalid project name".to_string());
-    }
-    Ok(registry()?.remove(project_name))
+    catch_nif(|| {
+        if !valid_project_name(project_name) {
+            return Err("E-INPUT: invalid project name".to_string());
+        }
+        Ok(registry()?.remove(project_name))
+    })
 }
 
 rustler::init!("Elixir.SwarmControl.Native");

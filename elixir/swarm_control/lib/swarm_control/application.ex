@@ -9,6 +9,8 @@ defmodule SwarmControl.Application do
 
   @impl true
   def start(_type, _args) do
+    SwarmControl.Boot.validate!()
+
     case SwarmControl.Projects.start() do
       {:ok, _started} ->
         children = [

@@ -58,6 +58,9 @@ closed: every `/api` request answers 401, so the control plane never runs unauth
 | `POST` | `/api/projects/:project/pause` | — | `200 {"name","state":"paused","transitions"}` | `409` invalid transition |
 | `POST` | `/api/projects/:project/resume` | — | `200 {"name","state":"running","transitions"}` | `409` invalid transition |
 | `POST` | `/api/projects/:project/stop` | — | `200 {"name","state":"stopped","transitions"}` | `409` invalid transition |
+| `GET` | `/api/version` | — | `200 {"api":"swarm.nif.v1","crate":"<version>"}` | Native handshake payload (auth required) |
+| `GET` | `/api/projects/:project/workpool` | — | `200 {"name","runtime_state","transitions","breaker":{...}}` | Runtime state plus native breaker summary (`state`, `live_tickets`, ...); `404` unknown project |
+| `GET` | `/api/hitl/queue` | — | `200 {"configured":bool,"open_blocking":n,"items":[...]}` | OPEN blocking items from the HITL ledger JSON; missing file -> `configured:false`; malformed -> `503 E-CONTRACT` |
 
 Error bodies are `{"error":"E-...: message"}`. Native wire codes map to HTTP statuses: `E-INPUT`
 400, `E-NOTFOUND` 404, `E-CONFLICT` 409, `E-CAPACITY` 429, `E-CIRCUIT` 503 (with `Retry-After` and
@@ -69,15 +72,30 @@ Project names are single path segments (`[A-Za-z0-9._-]{1,64}`, never `.` or `..
 message, session and subagent identifiers are `[A-Za-z0-9_-]{1,128}`. Both clients reject invalid
 values before any request (Python raises `ValueError`; omp sanitises the project name and skips).
 
+## 2a. Boot validation and version handshake
+
+`SwarmControl.Application.start/2` runs `SwarmControl.Boot.validate!/0` before
+`SwarmControl.Projects.start/0`. It validates the loopback port (`1..65535`, `{:invalid_port, v}`),
+the optional token requirement (`SWARM_PHOENIX_REQUIRE_TOKEN` -> `:token_required`), and the
+native handshake from `SwarmControl.Native.version/0`: `api` must equal `swarm.nif.v1` and
+`crate` must be non-empty (`:version_mismatch`); a native error becomes
+`{:version_unavailable, message}`. Any failure raises at boot (fail closed).
+
+The omp trigger (`omp/src/phoenix.ts`) accepts an optional `jobId`: when present, the message id
+is `omp-<first 32 hex of sha256("omp.trigger:" + jobId)>` and the payload carries `job_id`, so
+repeated triggers for the same Omp job are idempotent on the server's ticket dedupe.
+
 ## 3. Environment variables
 
 | Variable | Read by | Meaning |
 |---|---|---|
 | `SWARM_PHOENIX_URL` | Python client, omp trigger | Opt-in control-plane base URL (default when enabled: `http://127.0.0.1:4041`). Unset/empty disables the trigger and `PhoenixClient.from_env()` returns `None`. Non-loopback URLs are refused. |
 | `SWARM_PHOENIX_ENABLED` | Python `from_env()` | `1` enables the default URL without `SWARM_PHOENIX_URL`. |
-| `SWARM_PHOENIX_TOKEN` | Phoenix `Auth`, both clients | Bearer token for `/api`. In Elixir it overrides `config :swarm_control, :api_token`; empty/absent fails closed (401 on every `/api` route). Clients send `Authorization: Bearer` only when non-empty. |
+| `SWARM_PHOENIX_TOKEN` | Phoenix `Auth`, `SwarmControl.Boot`, both clients | Bearer token for `/api`. In Elixir it overrides `config :swarm_control, :api_token`; empty/absent fails closed (401 on every `/api` route). Clients send `Authorization: Bearer` only when non-empty. |
 | `SWARM_PHOENIX_SECRET_KEY_BASE` | Phoenix endpoint | Endpoint secret (>= 64 bytes), read at boot by `config/runtime.exs`; required outside `MIX_ENV=test` (boot fails closed). The test env uses a test-only value. |
 | `SWARM_PHOENIX_PORT` | Elixir `config/config.exs` | Loopback listener port, default `4041`. |
+| `SWARM_PHOENIX_REQUIRE_TOKEN` | Elixir `SwarmControl.Boot` | `1`/`true`/`yes` makes boot fail closed unless an API token is configured (`:token_required`). |
+| `SWARM_HITL_DECISIONS_JSON` | Elixir `GET /api/hitl/queue` | Path to the HITL ledger JSON; overridden by `config :swarm_control, :hitl_ledger_path`. Missing file reports `configured:false`. |
 | `SWARM_CIRCUIT_FAILURE_THRESHOLD` | Native tuning (deployment) | Names `config :swarm_control, :swarm, failure_threshold`: consecutive failures before a project's circuit opens (native default `5`). |
 | `SWARM_CIRCUIT_COOLDOWN_MS` | Native tuning (deployment) | Names `config :swarm_control, :swarm, cooldown_ms`: open-circuit cooldown before a half-open trial (native default `30000` ms). |
 | `GSD_SERVER_TOKEN` | `gsd-server` standalone | Required bearer token; the standalone server refuses to start without it. The NIF path does not read it. |

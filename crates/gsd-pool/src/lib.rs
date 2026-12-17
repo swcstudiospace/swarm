@@ -28,13 +28,13 @@ pub mod thread_state_transition_table;
 mod warm_reuse;
 use crate::warm_reuse::WarmPool;
 
-pub use cancel::{CancelOutcome, CancelReport};
+pub use cancel::{CancelOutcome, CancelReport, CancelToken};
 pub use chat::{
     BudgetPort, BudgetRefusal, BudgetReservation, ChatError, ChatPool, ChatRuntimeConfig,
     Placement, MAX_ID_BYTES, MAX_PAYLOAD_BYTES,
 };
 pub use chat_runtime::{
-    ChatMessage, Completed, MessageRef, ShutdownReport, SubmitOutcome, Submitted, Ticket,
+    ChatMessage, Completed, Executor, MessageRef, ShutdownReport, SubmitOutcome, Submitted, Ticket,
 };
 pub use thread_state_machine::transition;
 pub use thread_state_transition_table::{
