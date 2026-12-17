@@ -342,7 +342,9 @@ class TaskStore:
             return
         self.path = Path(path) if path else swarm_dir(root, create=True) / "tasks.db"
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path, timeout=30)  # contenders wait for the write lock, not "database is locked"
+        # check_same_thread=False: the _tx_lock above serializes transactions across threads by design,
+        # and the Workpool runtime (PR-5) drives workpool transitions from its dispatcher thread.
+        self.conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False)  # contenders wait for the write lock, not "database is locked"
         self.conn.row_factory = sqlite3.Row
         self._tx_depth = 0
         self._live_dirty = False  # a transition committed-in-intent inside transaction(): refresh live.json after the outermost commit
@@ -617,6 +619,28 @@ class TaskStore:
             )
             row = self.conn.execute("SELECT * FROM workpools WHERE pool_id=?", (pool_id,)).fetchone()
         return self._workpool(row)
+
+    def note_workpool(self, pool_id: str, note: str, *, actor: str = "A01") -> None:
+        """Append a no-move audit note to a workpool's trail (PR-5): the
+        recorded reasons for lane refusals and cancellations live here —
+        facts about the pool that are not FSM transitions. The row carries
+        from_state == to_state == the current state and no event, so the
+        transition audit and the Loop Contract emission are untouched."""
+        with self.transaction():
+            row = self.conn.execute("SELECT * FROM workpools WHERE pool_id=?", (pool_id,)).fetchone()
+            if row is None:
+                raise SwarmError(ErrorCode.E_INPUT, f"unknown workpool {pool_id}", task_id=pool_id)
+            state = PoolState(row["state"])
+            self._log_workpool(pool_id, state, state, None, actor, note)
+
+    def workpool_notes(self, pool_id: str) -> builtins.list[dict[str, Any]]:
+        """The pool's audit notes (see `note_workpool`), oldest first."""
+        rows = self.conn.execute(
+            "SELECT actor, reason, ts FROM workpool_transitions"
+            " WHERE pool_id=? AND event IS NULL AND from_state IS NOT NULL AND from_state=to_state"
+            " ORDER BY id", (pool_id,),
+        ).fetchall()
+        return [{"actor": r[0], "note": r[1], "ts": r[2]} for r in rows]
 
     def _log_workpool(self, pool_id: str, from_state: PoolState | None, to_state: PoolState,
                       event: PoolEvent | None, actor: str, reason: str) -> None:

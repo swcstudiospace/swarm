@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, NamedTuple, Protocol
 from swarm.claims import parse_claims
 from swarm.errors import ErrorCode, SwarmError
 from swarm.limiter import AimdLimiter
+from swarm.subagent_lifecycle import resolve_max_parallel
 from swarm.results import reconcile
 from swarm.retry import is_transient
 from swarm.runlog import log_phase
@@ -203,8 +204,12 @@ def _row(task: TaskRow) -> _ReadyRow:
 
 
 def _effective_of(limiter: AimdLimiter, cap: int) -> int:
-    """The controller's effective parallelism for a limiter: the cap lowered by it, at least 1 (Scheduler.effective_parallel)."""
-    return max(1, min(cap, limiter.current()))
+    """The controller's effective parallelism for a limiter: the cap — first
+    resolved through the lifecycle limits (SWARM_MAX_PARALLEL else 4, hard
+    ceiling 32, PR-5 formalisation: the native path never admits past the
+    ceiling even if handed a larger cap) — lowered by the limiter, at least
+    1 (Scheduler.effective_parallel)."""
+    return max(1, min(resolve_max_parallel(cap), limiter.current()))
 
 
 class _Ports:

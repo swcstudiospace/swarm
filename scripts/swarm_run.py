@@ -2890,22 +2890,44 @@ class Pass(NamedTuple):
 class WorkerPool:
     """`max_workers` daemon threads running submitted callables: the part of ThreadPoolExecutor the scheduler uses.
     Daemon on purpose. ThreadPoolExecutor's threads are joined when the interpreter exits, so a worker still stuck in a
-    session after the kill ("abandoned") would keep the finished runner alive; these never do."""
+    session after the kill ("abandoned") would keep the finished runner alive; these never do.
 
-    def __init__(self, max_workers: int, name: str) -> None:
+    The queue is bounded (PR-5, design section B: no unbounded concurrency
+    anywhere): at most `queue_bound` calls may wait for a worker — default
+    16 per worker, a safety ceiling far above anything the Scheduler's
+    slot-refill submits — and a submission past the bound is refused with a
+    typed E-CAPACITY instead of queueing without limit. The Workpool
+    runtime's tighter admission bound is enforced in swarm.workpool_runtime
+    before a lane ever reaches this pool."""
+
+    def __init__(self, max_workers: int, name: str, queue_bound: int | None = None) -> None:
         self._max = max(1, int(max_workers))
         self._name = name
+        self.queue_bound = 16 * self._max if queue_bound is None else max(0, int(queue_bound))
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._threads: list[threading.Thread] = []
         self._idle = 0  # workers that finished a call and have not been handed another yet
+        self._queued = 0  # calls submitted and not yet picked up by a worker
         self._closed = False
         self._lock = threading.Lock()
+
+    def queued_count(self) -> int:
+        """Calls waiting for a worker right now (the bounded queue's depth)."""
+        with self._lock:
+            return self._queued
 
     def submit(self, fn, *args) -> Future:
         future: Future = Future()
         with self._lock:
             if self._closed:
                 raise RuntimeError("worker pool is shut down")
+            if self._queued >= self.queue_bound:
+                raise SwarmError(
+                    ErrorCode.E_CAPACITY,
+                    f"worker pool {self._name} queue bound {self.queue_bound} reached "
+                    f"({self._queued} calls waiting); submission refused",
+                )
+            self._queued += 1
             self._queue.put((future, fn, args))
             if self._idle > 0:
                 self._idle -= 1
@@ -2920,6 +2942,8 @@ class WorkerPool:
             item = self._queue.get()
             if item is None:
                 return
+            with self._lock:
+                self._queued -= 1
             future, fn, args = item
             if future.set_running_or_notify_cancel():
                 try:
@@ -2942,6 +2966,7 @@ class WorkerPool:
                     except queue.Empty:
                         break
                     if item is not None:
+                        self._queued -= 1
                         item[0].cancel()
             if first:
                 for _ in threads:
@@ -3052,6 +3077,23 @@ class Scheduler:
         self.pool: WorkerPool | None = None
         self._monitor_stop = threading.Event()
         self._monitor: threading.Thread | None = None
+
+    def workpool_runtime(self, *, store_pool=None, queue_bound: int | None = None):
+        """A WorkpoolRuntime sharing this scheduler's cap, AIMD limiter and
+        Task Store (PR-5): pools formed over this run's correlation execute
+        through the same WorkerPool surface and the same admission limiter
+        as the scheduler's own dispatch, not a second set of limits. The
+        import is local — swarm.workpool_runtime must never cycle back into
+        the runner at module load."""
+        from swarm.workpool_runtime import WorkpoolRuntime
+
+        return WorkpoolRuntime(
+            capacity=self.mgr.max_concurrent,
+            limiter=self.limiter,
+            store=self.store,
+            pool=store_pool,
+            queue_bound=queue_bound,
+        )
 
     # ---- threads -----------------------------------------------------------------------------------------------
     def start(self) -> None:

@@ -41,7 +41,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Iterable
 
 from .errors import ErrorCode, SwarmError
 
@@ -52,6 +52,7 @@ __all__ = [
     "TRANSITIONS",
     "Workpool",
     "next_state",
+    "waves_from_dependencies",
 ]
 
 
@@ -106,6 +107,46 @@ TRANSITIONS: dict[tuple[PoolState, PoolEvent], PoolState] = {
     (_S.HELD, _E.RESUME): _S.DISPATCHING,
     (_S.HELD, _E.CANCEL): _S.CANCELLED,
 }
+
+
+def waves_from_dependencies(
+    task_ids: Iterable[str], depends_on: dict[str, Iterable[str]]
+) -> tuple[tuple[str, ...], ...]:
+    """Layer a decomposition into waves from its dependency edges.
+
+    Wave 0 is every task with no dependencies; wave N is every remaining
+    task whose dependencies all landed in earlier waves — the layering
+    ``graph_intake`` computes for a graph, derived here from the lane set
+    itself so a caller holding only lanes can form a pool. Input order is
+    preserved inside a wave. An edge naming a task outside `task_ids`
+    refuses with E-INPUT; a cycle refuses with E-CONTRACT (the leftover
+    tasks can never layer)."""
+    ids = list(task_ids)
+    known = set(ids)
+    deps: dict[str, set[str]] = {}
+    for task_id in ids:
+        edges = set(depends_on.get(task_id, ()))
+        unknown = edges - known
+        if unknown:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"task {task_id!r} depends on unknown tasks {sorted(unknown)}",
+            )
+        deps[task_id] = edges
+    waves: list[tuple[str, ...]] = []
+    placed: set[str] = set()
+    remaining = list(ids)
+    while remaining:
+        wave = tuple(t for t in remaining if deps[t] <= placed)
+        if not wave:
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"dependency cycle among tasks {sorted(remaining)}",
+            )
+        waves.append(wave)
+        placed.update(wave)
+        remaining = [t for t in remaining if t not in placed]
+    return tuple(waves)
 
 
 def next_state(state: PoolState | str, event: PoolEvent | str) -> PoolState:
