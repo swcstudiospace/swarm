@@ -1,15 +1,16 @@
 //! Standalone HTTP server over [`gsd_pool::ChatPool`].
 //!
 //! Binds `127.0.0.1:$GSD_SERVER_PORT` (default `7878`) and serves the routes
-//! defined by [`gsd_server::router_with_projects`]. A non-empty
+//! defined by [`gsd_server::router_with_projects_and_swarm`]. A non-empty
 //! `GSD_SERVER_TOKEN` is required: the binary fails fast without one rather
 //! than serving unauthenticated, since [`AcceptAllBudget`](gsd_server::AcceptAllBudget)
 //! is only safe behind bearer auth. This binary reads no signing keys and
 //! no key material of any kind. Environment variables read:
 //! `GSD_SERVER_PORT`, `GSD_SERVER_TOKEN`, `GSD_SERVER_WORKER_THREADS`,
 //! `GSD_POOL_WORKERS`, `GSD_SERVER_MAX_IN_FLIGHT`,
-//! `GSD_CIRCUIT_FAILURE_THRESHOLD` (default 5, >= 1) and
-//! `GSD_CIRCUIT_COOLDOWN_MS` (default 30000).
+//! `GSD_CIRCUIT_FAILURE_THRESHOLD` (default 5, >= 1),
+//! `GSD_CIRCUIT_COOLDOWN_MS` (default 30000), plus the `SWARM_*` variables
+//! read by [`SwarmConfig::from_env`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +18,7 @@ use std::time::Duration;
 use gsd_failure::BreakerConfig;
 use gsd_pool::ChatRuntimeConfig;
 use gsd_server::projects::{ProjectConfig, ProjectRegistry};
-use gsd_server::{router_with_projects, ServerConfig};
+use gsd_server::{router_with_projects_and_swarm, ServerConfig, SwarmConfig, SwarmSurface};
 
 /// Upper bound on `--worker-threads` / `GSD_SERVER_WORKER_THREADS`.
 const MAX_WORKER_THREADS: usize = 512;
@@ -131,14 +132,37 @@ async fn run(threads: usize) -> Result<(), Box<dyn std::error::Error>> {
     let Some(token) = token else {
         return Err("GSD_SERVER_TOKEN must be set to a non-empty value".into());
     };
+    // Swarm surface (PR-1): SWARM_* config, fail-closed — a server that
+    // cannot open the Task Store or the agents manifest does not start,
+    // rather than accepting dispatches it cannot record.
+    let swarm_config = SwarmConfig::from_env()?;
+    let drain_grace = swarm_config.drain_grace;
+    let swarm = SwarmSurface::open(swarm_config).await?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!(port, threads, workers, "gsd-server listening");
     axum::serve(
         listener,
-        router_with_projects(Arc::clone(&registry), Some(Arc::new(token)), server_config),
+        router_with_projects_and_swarm(
+            Arc::clone(&registry),
+            Some(Arc::new(token)),
+            server_config,
+            Some(swarm.clone()),
+        ),
     )
-    .with_graceful_shutdown(async {
+    .with_graceful_shutdown(async move {
         let _ = tokio::signal::ctrl_c().await;
+        // Drain begins: new swarm dispatches are refused with a recorded
+        // reason; in-flight dispatches finish or hit the grace bound.
+        let reason = swarm.begin_drain();
+        tracing::info!(reason, "swarm surface draining");
+        let remaining = swarm.wait_drained().await;
+        if remaining > 0 {
+            tracing::warn!(
+                remaining,
+                grace_s = drain_grace.as_secs(),
+                "swarm drain grace elapsed with dispatches still in flight;                  they are cancelled cooperatively by shutdown"
+            );
+        }
     })
     .await?;
     // Serve has drained in-flight requests and stopped accepting new ones.

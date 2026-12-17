@@ -1658,6 +1658,7 @@ dependencies = [
  "gsd-proto",
  "serde",
  "serde_json",
+ "sqlx",
  "tokio",
  "tower",
  "tracing",
