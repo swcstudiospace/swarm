@@ -622,7 +622,10 @@ async fn delete_thread_in_project(
         return resp.into_response();
     }
     match existing_project(&state, &project) {
-        Ok(project) => cancel_resp(&project, &thread_id),
+        Ok(project) => match project.delete_thread(&thread_id) {
+            Ok(()) => (StatusCode::OK, Json(json!({ "deleted": true }))).into_response(),
+            Err(err) => error_response(err),
+        },
         Err(err) => err.into(),
     }
 }

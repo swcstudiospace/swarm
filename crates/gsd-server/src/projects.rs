@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use gsd_failure::{BreakerConfig, BreakerRegistry, BreakerSnapshot, CircuitState};
 use gsd_pool::{
     BudgetPort, BudgetRefusal, BudgetReservation, CancelReport, ChatError, ChatMessage, ChatPool,
-    ChatRuntimeConfig, Completed, SubmitOutcome, Ticket,
+    ChatRuntimeConfig, Completed, ShutdownReport, SubmitOutcome, Ticket,
 };
 use gsd_proto::gsd::v1::SubagentType;
 use serde::Serialize;
@@ -526,5 +526,14 @@ impl ProjectRegistry {
             return false;
         }
         self.projects.write().unwrap().remove(name).is_some()
+    }
+
+    /// Shuts every project's pool down with `grace`, returning each report with its project name.
+    pub fn shutdown_all(&self, grace: Duration) -> Vec<(String, ShutdownReport)> {
+        let projects: Vec<Arc<Project>> = self.projects.read().unwrap().values().cloned().collect();
+        projects
+            .iter()
+            .map(|project| (project.name.clone(), project.pool.shutdown(grace)))
+            .collect()
     }
 }

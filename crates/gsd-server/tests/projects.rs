@@ -335,3 +335,47 @@ async fn project_routes_require_bearer_when_token_set() {
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn deleting_a_project_thread_closes_it_for_reopen() {
+    let app = router_with_projects(registry_with(4, 5, 1000), None, ServerConfig::default());
+    let (status, _) = call(
+        app.clone(),
+        "POST",
+        "/v1/projects/p/threads",
+        Some(json!({"id": "t1", "subagent_type": "coder"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = call(app.clone(), "DELETE", "/v1/projects/p/threads/t1", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["deleted"], true);
+    // The project-scoped DELETE closes the thread, so the id can be opened again.
+    let (status, _) = call(
+        app,
+        "POST",
+        "/v1/projects/p/threads",
+        Some(json!({"id": "t1", "subagent_type": "coder"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn shutdown_all_drains_every_project() {
+    let registry = registry_with(4, 5, 1000);
+    let app = router_with_projects(registry.clone(), None, ServerConfig::default());
+    let (status, _) = call(
+        app,
+        "POST",
+        "/v1/projects/p1/threads",
+        Some(json!({"id": "t1", "subagent_type": "coder"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let reports = registry.shutdown_all(Duration::from_millis(50));
+    let names: Vec<&str> = reports.iter().map(|(name, _)| name.as_str()).collect();
+    assert!(names.contains(&"default"));
+    assert!(names.contains(&"p1"));
+    assert_eq!(reports.len(), 2);
+}

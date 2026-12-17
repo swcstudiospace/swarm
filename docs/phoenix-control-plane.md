@@ -37,9 +37,9 @@ the workspace basename.
 
 ## 2. Endpoints
 
-All routes serve JSON. `/api` routes require `Authorization: Bearer <token>` when a token is
-configured (`SWARM_PHOENIX_TOKEN`, else `config :swarm_control, :api_token`); with neither set the
-API is open on loopback for development only.
+All routes serve JSON. `/api` routes require `Authorization: Bearer <token>`; the expected token is
+`SWARM_PHOENIX_TOKEN`, else `config :swarm_control, :api_token`. With neither set the plug fails
+closed: every `/api` request answers 401, so the control plane never runs unauthenticated.
 
 | Method | Path | Body | Success | Notes |
 |---|---|---|---|---|
@@ -69,7 +69,7 @@ values before any request (Python raises `ValueError`; omp sanitises the project
 |---|---|---|
 | `SWARM_PHOENIX_URL` | Python client, omp trigger | Opt-in control-plane base URL (default when enabled: `http://127.0.0.1:4041`). Unset/empty disables the trigger and `PhoenixClient.from_env()` returns `None`. Non-loopback URLs are refused. |
 | `SWARM_PHOENIX_ENABLED` | Python `from_env()` | `1` enables the default URL without `SWARM_PHOENIX_URL`. |
-| `SWARM_PHOENIX_TOKEN` | Phoenix `Auth`, both clients | Bearer token for `/api`. In Elixir it overrides `config :swarm_control, :api_token`; empty/absent leaves the loopback API open. Clients send `Authorization: Bearer` only when non-empty. |
+| `SWARM_PHOENIX_TOKEN` | Phoenix `Auth`, both clients | Bearer token for `/api`. In Elixir it overrides `config :swarm_control, :api_token`; empty/absent fails closed (401 on every `/api` route). Clients send `Authorization: Bearer` only when non-empty. |
 | `SWARM_PHOENIX_SECRET_KEY_BASE` | Phoenix endpoint | Endpoint secret (>= 64 bytes); required outside `MIX_ENV=test`. The test env uses a test-only value. |
 | `SWARM_PHOENIX_PORT` | Elixir `config/config.exs` | Loopback listener port, default `4041`. |
 | `SWARM_CIRCUIT_FAILURE_THRESHOLD` | Native tuning (deployment) | Names `config :swarm_control, :swarm, failure_threshold`: consecutive failures before a project's circuit opens (native default `5`). |

@@ -272,3 +272,23 @@ def test_half_open_trial_resolves_on_a_4xx(client):
     with pytest.raises(SwarmError):
         gated.open_thread("dup", "coder")  # cooldown 0 -> half-open trial; 409 resolves it
     assert breaker.state("gsd-server") == "closed"
+
+
+def test_project_name_with_trailing_newline_is_rejected():
+    with pytest.raises(ValueError):
+        GsdServerClient("http://127.0.0.1:1", TOKEN, project="abc\n")
+
+
+def test_circuit_control_routes_bypass_the_local_breaker_and_clear_it(client):
+    from swarm.circuit_breaker import CircuitBreaker
+
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_s=60.0, use_native=False)
+    gated = GsdServerClient(client._base, TOKEN, timeout_s=5, breaker=breaker)
+    with pytest.raises(SwarmError):
+        gated.open_thread("busy", "coder")
+    assert breaker.state("gsd-server") == "open"
+    Stub.seen_paths.clear()
+    assert gated.reset_circuit() is True
+    assert breaker.state("gsd-server") == "closed"
+    assert gated.circuit_state()["state"] == "closed"
+    assert Stub.seen_paths == ["/v1/projects/default/circuit/reset", "/v1/projects/default/circuit"]

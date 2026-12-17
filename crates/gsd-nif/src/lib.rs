@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use gsd_failure::BreakerConfig;
 use gsd_pool::{ChatRuntimeConfig, SubmitOutcome};
-use gsd_server::projects::{Project, ProjectConfig, ProjectRegistry, TicketStatus};
+use gsd_server::projects::{
+    valid_project_name, Project, ProjectConfig, ProjectRegistry, TicketStatus,
+};
 use serde_json::json;
 
 /// Worker threads used when `start/4` leaves `worker_threads` unset.
@@ -40,6 +42,9 @@ fn project(name: &str) -> Result<Arc<Project>, String> {
 
 /// Returns an existing project without creating one, or a wire-coded error.
 fn existing_project(name: &str) -> Result<Arc<Project>, String> {
+    if !valid_project_name(name) {
+        return Err("E-INPUT: invalid project name".to_string());
+    }
     registry()?
         .get(name)
         .ok_or_else(|| "E-NOTFOUND: unknown project".to_string())
@@ -130,7 +135,7 @@ pub fn submit(
     session_id: &str,
     payload: &str,
 ) -> Result<String, String> {
-    let project = project(project_name)?;
+    let project = existing_project(project_name)?;
     let outcome = project
         .submit(thread_id, msg_id, session_id, payload)
         .map_err(|e| e.message())?;
@@ -216,6 +221,9 @@ pub fn circuit_reset(project_name: &str) -> Result<bool, String> {
 /// Removes a project from the registry; returns whether it existed.
 #[rustler::nif]
 pub fn remove_project(project_name: &str) -> Result<bool, String> {
+    if !valid_project_name(project_name) {
+        return Err("E-INPUT: invalid project name".to_string());
+    }
     Ok(registry()?.remove(project_name))
 }
 

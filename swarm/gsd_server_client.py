@@ -67,7 +67,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _validate_project_name(project: str) -> str:
-    if not isinstance(project, str) or not _PROJECT_NAME.match(project) or project in (".", ".."):
+    if not isinstance(project, str) or not _PROJECT_NAME.fullmatch(project) or project in (".", ".."):
         raise ValueError(f"invalid project name {project!r}: expected [A-Za-z0-9._-]{{1,64}}, not '.' or '..'")
     return project
 
@@ -120,16 +120,24 @@ class GsdServerClient:
 
     # -- transport ---------------------------------------------------------------------------------------------------
 
-    def _request(self, method: str, path: str, body: dict[str, Any] | None = None, *, auth: bool = True) -> tuple[int, Any]:
-        if self._breaker is not None and not self._breaker.allow("gsd-server"):
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        auth: bool = True,
+        gate_breaker: bool = True,
+    ) -> tuple[int, Any]:
+        if self._breaker is not None and gate_breaker and not self._breaker.allow("gsd-server"):
             raise SwarmError(ErrorCode.E_CAPACITY, "circuit breaker open for gsd-server")
         try:
             status, payload = self._send(method, path, body, auth=auth)
         except SwarmError:
-            if self._breaker is not None:
+            if self._breaker is not None and gate_breaker:
                 self._breaker.record_failure("gsd-server")
             raise
-        if self._breaker is not None:
+        if self._breaker is not None and gate_breaker:
             # Any response below 500 proves the dependency is reachable, so a
             # half-open trial resolves on a 4xx as a success too.
             if status >= 500:
@@ -268,7 +276,7 @@ class GsdServerClient:
 
     def circuit_state(self) -> dict[str, Any]:
         """Reads the circuit-breaker snapshot for this client's project (``default`` when unscoped)."""
-        status, body = self._request("GET", self._circuit_path())
+        status, body = self._request("GET", self._circuit_path(), gate_breaker=False)
         if status != 200:
             self._raise_for(status, body, "circuit state")
         if not isinstance(body, dict):
@@ -277,9 +285,13 @@ class GsdServerClient:
 
     def reset_circuit(self) -> bool:
         """Resets the project's circuit breaker; returns whether the server acknowledged the reset."""
-        status, body = self._request("POST", self._circuit_path() + "/reset")
+        status, body = self._request("POST", self._circuit_path() + "/reset", gate_breaker=False)
         if status != 200:
             self._raise_for(status, body, "reset circuit")
         if not isinstance(body, dict):
             raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server circuit reset has non-dict body")
+        if self._breaker is not None:
+            # The operator reset clears the server breaker; clear the local one too
+            # so the next request is admitted and a fresh trial can succeed.
+            self._breaker.reset("gsd-server")
         return bool(body.get("reset"))

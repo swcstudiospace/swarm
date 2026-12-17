@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use gsd_failure::BreakerConfig;
 use gsd_pool::ChatRuntimeConfig;
-use gsd_server::projects::{ProjectConfig, ProjectRegistry, DEFAULT_PROJECT};
+use gsd_server::projects::{ProjectConfig, ProjectRegistry};
 use gsd_server::{router_with_projects, ServerConfig};
 
 /// Upper bound on `--worker-threads` / `GSD_SERVER_WORKER_THREADS`.
@@ -142,19 +142,17 @@ async fn run(threads: usize) -> Result<(), Box<dyn std::error::Error>> {
     })
     .await?;
     // Serve has drained in-flight requests and stopped accepting new ones.
-    // Shut the pool down with a short grace so running messages can finish
-    // (or are reported), then log the report counts field-wise before exit.
-    let report = registry
-        .get(DEFAULT_PROJECT)
-        .expect("registry creates the default project")
-        .pool
-        .shutdown(Duration::from_secs(5));
-    tracing::info!(
-        flushed = report.flushed.len(),
-        dropped = report.dropped.len(),
-        abandoned = report.abandoned.len(),
-        cancelled = report.cancelled.len(),
-        "gsd-server pool drained on shutdown"
-    );
+    // Shut every project's pool down with a short grace so running messages can
+    // finish (or are reported), then log each report's counts before exit.
+    for (name, report) in registry.shutdown_all(Duration::from_secs(5)) {
+        tracing::info!(
+            project = %name,
+            flushed = report.flushed.len(),
+            dropped = report.dropped.len(),
+            abandoned = report.abandoned.len(),
+            cancelled = report.cancelled.len(),
+            "gsd-server pool drained on shutdown"
+        );
+    }
     Ok(())
 }

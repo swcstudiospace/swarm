@@ -3,10 +3,10 @@ defmodule SwarmControl.Auth do
   Bearer-token authentication plug for the `/api` routes.
 
   The expected token is `SWARM_PHOENIX_TOKEN`, falling back to
-  `config :swarm_control, :api_token`. When the expected token is `nil` or
-  empty, requests are allowed (loopback development mode only). Otherwise the
-  request must carry `Authorization: Bearer <token>`; failures return 401 JSON
-  and halt the plug pipeline.
+  `config :swarm_control, :api_token`. When neither is set (nil or empty) the
+  plug fails closed and every `/api` request is 401: the control plane never
+  runs unauthenticated. A request must carry `Authorization: Bearer <token>`;
+  failures return 401 JSON and halt the plug pipeline.
   """
 
   @behaviour Plug
@@ -19,8 +19,7 @@ defmodule SwarmControl.Auth do
   @impl true
   def call(conn, _opts) do
     case expected_token() do
-      token when token in [nil, ""] -> conn
-      token when is_binary(token) -> authenticate(conn, token)
+      token when is_binary(token) and token != "" -> authenticate(conn, token)
       _other -> unauthorized(conn)
     end
   end
