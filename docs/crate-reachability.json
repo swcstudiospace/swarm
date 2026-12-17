@@ -36,11 +36,6 @@
       "via": "gsd-scheduler"
     },
     {
-      "crate": "gsd-nif",
-      "door": "nif",
-      "via": "elixir/swarm_control/lib/swarm_control/native.ex"
-    },
-    {
       "crate": "gsd-observability",
       "door": "library",
       "via": "gsd-governor"
@@ -108,7 +103,7 @@
     {
       "crate": "gsd-server",
       "door": "library",
-      "via": "gsd-nif"
+      "via": "gsd_nif"
     },
     {
       "crate": "gsd-state",
@@ -119,6 +114,11 @@
       "crate": "gsd-taskwriter",
       "door": "engine",
       "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd_nif",
+      "door": "nif",
+      "via": "elixir/swarm_control/lib/swarm_control/native.ex"
     }
   ],
   "excluded": [

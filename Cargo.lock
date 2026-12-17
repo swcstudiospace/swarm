@@ -1435,7 +1435,7 @@ name = "gsd-nexus"
 version = "0.1.0"
 
 [[package]]
-name = "gsd-nif"
+name = "gsd_nif"
 version = "0.1.0"
 dependencies = [
  "gsd-failure",

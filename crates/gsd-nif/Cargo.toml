@@ -1,5 +1,5 @@
 [package]
-name = "gsd-nif"
+name = "gsd_nif"
 version = "0.1.0"
 edition = "2021"
 description = "Rustler NIF bindings: the multi-project Swarm control plane for the Elixir/Phoenix application"
