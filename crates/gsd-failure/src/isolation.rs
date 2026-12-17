@@ -13,7 +13,7 @@ use crate::error_taxonomy_map::backoff_for;
 use crate::taxonomy::{ErrorCode, FailureError};
 
 /// State of a circuit breaker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CircuitState {
     /// Calls flow normally.
@@ -60,6 +60,25 @@ impl CircuitBreaker {
             consecutive_failures: 0,
             opened_at: None,
             trial_outstanding: false,
+        }
+    }
+
+    /// Rebuilds a breaker from explicit state (used by durable restore).
+    pub(crate) fn from_parts(
+        failure_threshold: u32,
+        cooldown: Duration,
+        state: CircuitState,
+        consecutive_failures: u32,
+        opened_at: Option<Instant>,
+        trial_outstanding: bool,
+    ) -> Self {
+        Self {
+            failure_threshold,
+            cooldown,
+            state,
+            consecutive_failures,
+            opened_at,
+            trial_outstanding,
         }
     }
 

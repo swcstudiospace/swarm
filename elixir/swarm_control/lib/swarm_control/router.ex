@@ -31,7 +31,13 @@ defmodule SwarmControl.Router do
     pipe_through :api
 
     get "/projects", ProjectController, :list_projects
+    post "/projects", ProjectController, :create_project
+    get "/project-runtimes", ProjectController, :list_runtimes
     delete "/projects/:project", ProjectController, :delete_project
+    get "/projects/:project/status", ProjectController, :project_status
+    post "/projects/:project/pause", ProjectController, :pause_project
+    post "/projects/:project/resume", ProjectController, :resume_project
+    post "/projects/:project/stop", ProjectController, :stop_project
     post "/projects/:project/threads", ProjectController, :open_thread
     delete "/projects/:project/threads/:thread", ProjectController, :delete_thread
 

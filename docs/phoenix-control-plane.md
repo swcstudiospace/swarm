@@ -52,6 +52,12 @@ closed: every `/api` request answers 401, so the control plane never runs unauth
 | `GET` | `/api/projects/:project/threads/:thread/messages/:msg_id/result` | — | `200 {"payload"}`, `{"failed"}`, `{"cancelled":true}`, or `202 {"pending":true}` | `404` for an unknown ticket |
 | `GET` | `/api/projects/:project/circuit` | — | `200` circuit snapshot | Per-project breaker |
 | `POST` | `/api/projects/:project/circuit/reset` | — | `200 {"reset":true}` | Closes the breaker |
+| `POST` | `/api/projects` | `{"name":"..."}` | `201 {"name","state","transitions"}` | Creates and starts a supervised project runtime; `400` invalid name, `409` already exists |
+| `GET` | `/api/project-runtimes` | — | `200 {"runtimes":[...]}` | Supervised project runtimes (sorted by name) |
+| `GET` | `/api/projects/:project/status` | — | `200 {"name","state","transitions"}` | `404` for an unknown runtime |
+| `POST` | `/api/projects/:project/pause` | — | `200 {"name","state":"paused","transitions"}` | `409` invalid transition |
+| `POST` | `/api/projects/:project/resume` | — | `200 {"name","state":"running","transitions"}` | `409` invalid transition |
+| `POST` | `/api/projects/:project/stop` | — | `200 {"name","state":"stopped","transitions"}` | `409` invalid transition |
 
 Error bodies are `{"error":"E-...: message"}`. Native wire codes map to HTTP statuses: `E-INPUT`
 400, `E-NOTFOUND` 404, `E-CONFLICT` 409, `E-CAPACITY` 429, `E-CIRCUIT` 503 (with `Retry-After` and
@@ -109,6 +115,15 @@ Each project has a three-state breaker around its ChatPool submissions:
 The snapshot at `GET /api/projects/:project/circuit` reports the state, consecutive failures and
 remaining cooldown. `POST /api/projects/:project/circuit/reset` closes it immediately (operator
 override after fixing the upstream failure).
+
+## 5.1 Per-project supervision and lifecycle
+
+`SwarmControl.ProjectSupervisor` is a `DynamicSupervisor` that gives every project its own supervised
+`SwarmControl.ProjectRuntime` child, registered under its name in the `SwarmControl.ProjectRegistry`
+registry (a `Registry` with unique keys; project names are validated strings, never atoms from request
+input). Lifecycle states are `running`, `paused` and `stopped`: `running -> paused`, `paused -> running`
+and `running | paused -> stopped` are legal; every other move answers `409 {"error":"invalid transition"}`.
+`DELETE /api/projects/:project` also best-effort terminates the project's runtime.
 
 ## 6. Rollback
 

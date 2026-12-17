@@ -11,6 +11,7 @@ defmodule SwarmControl.ProjectController do
 
   import Plug.Conn, only: [put_resp_header: 3, put_status: 2]
 
+  alias SwarmControl.ProjectSupervisor
   alias SwarmControl.Projects
 
   @spec list_projects(Plug.Conn.t(), map()) :: Plug.Conn.t()
@@ -27,9 +28,94 @@ defmodule SwarmControl.ProjectController do
     project = path_param(conn, "project")
 
     case Projects.remove_project(project) do
-      {:ok, removed} -> json(conn, %{"removed" => removed})
-      {:error, message} -> error(conn, message)
+      {:ok, removed} ->
+        if removed, do: ProjectSupervisor.stop_runtime(project)
+        json(conn, %{"removed" => removed})
+
+      {:error, message} ->
+        error(conn, message)
     end
+  end
+
+  @spec create_project(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def create_project(conn, _params) do
+    with {:ok, params} <- body(conn) do
+      case Map.fetch(params, "name") do
+        {:ok, name} when is_binary(name) ->
+          conn
+          |> put_status(:created)
+          |> respond_created(ProjectSupervisor.start_project(name))
+
+        _other ->
+          conn
+          |> put_status(:bad_request)
+          |> json(%{"error" => "invalid project name"})
+      end
+    else
+      {:error, message} -> bad_request(conn, message)
+    end
+  end
+
+  @spec project_status(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def project_status(conn, _params) do
+    respond_status(conn, ProjectSupervisor.status(path_param(conn, "project")))
+  end
+
+  @spec pause_project(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def pause_project(conn, _params) do
+    respond_status(conn, ProjectSupervisor.pause(path_param(conn, "project")))
+  end
+
+  @spec resume_project(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def resume_project(conn, _params) do
+    respond_status(conn, ProjectSupervisor.resume(path_param(conn, "project")))
+  end
+
+  @spec stop_project(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def stop_project(conn, _params) do
+    respond_status(conn, ProjectSupervisor.stop(path_param(conn, "project")))
+  end
+
+  @spec list_runtimes(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def list_runtimes(conn, _params) do
+    runtimes = ProjectSupervisor.list() |> Enum.map(&status_json/1)
+    json(conn, %{"runtimes" => runtimes})
+  end
+
+  defp respond_created(conn, {:ok, status}), do: json(conn, status_json(status))
+
+  defp respond_created(conn, {:error, :invalid_name}) do
+    conn |> put_status(:bad_request) |> json(%{"error" => "invalid project name"})
+  end
+
+  defp respond_created(conn, {:error, :already_exists}) do
+    conn |> put_status(:conflict) |> json(%{"error" => "project already exists"})
+  end
+
+  defp respond_created(conn, {:error, :internal}) do
+    conn |> put_status(:internal_server_error) |> json(%{"error" => "internal error"})
+  end
+
+  defp respond_created(conn, {:error, _other}) do
+    conn |> put_status(:bad_request) |> json(%{"error" => "invalid project"})
+  end
+
+  defp respond_status(conn, {:ok, status}), do: json(conn, status_json(status))
+
+  defp respond_status(conn, {:error, :not_found}) do
+    conn |> put_status(:not_found) |> json(%{"error" => "unknown project"})
+  end
+
+  defp respond_status(conn, {:error, :invalid_transition}) do
+    conn |> put_status(:conflict) |> json(%{"error" => "invalid transition"})
+  end
+
+  defp respond_status(conn, {:error, _other}) do
+    conn |> put_status(:bad_request) |> json(%{"error" => "invalid request"})
+  end
+
+  defp status_json(status) do
+    %{"name" => status.name, "state" => status.state, "transitions" => status.transitions}
   end
 
   @spec open_thread(Plug.Conn.t(), map()) :: Plug.Conn.t()

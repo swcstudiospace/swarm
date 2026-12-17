@@ -65,6 +65,29 @@ pub struct HealthResp {
     pub swarm: Option<swarm_surface::SwarmHealth>,
 }
 
+/// Response body for `GET /ready` (readiness, distinct from liveness `/health`).
+#[derive(Debug, Serialize)]
+pub struct ReadyResp {
+    /// `"ready"` when no project circuit is open, `"degraded"` otherwise.
+    pub status: &'static str,
+    /// Whether at least one project circuit breaker is open.
+    pub degraded: bool,
+    /// Sorted names of projects whose circuit breaker is open.
+    pub open_circuits: Vec<String>,
+    /// Number of projects currently tracked by the registry.
+    pub projects: usize,
+}
+
+/// Request body for `POST /swarm/tasks/{id}/transition`.
+#[derive(Debug, Deserialize)]
+pub struct TransitionReq {
+    /// Target task state in the Task Store FSM.
+    pub to_state: String,
+    /// Optional human-readable reason recorded with the transition.
+    #[serde(default)]
+    pub reason: String,
+}
+
 /// Response body for a created thread.
 #[derive(Debug, Serialize)]
 pub struct CreatedThreadResp {
@@ -262,6 +285,7 @@ pub fn router_with_projects_and_swarm(
     };
     let mut app = Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/threads", post(create_thread))
         .route("/threads/:id/messages", post(submit_message))
         .route("/threads/:id/messages/:msg_id/result", get(get_result))
@@ -286,7 +310,8 @@ pub fn router_with_projects_and_swarm(
             delete(delete_thread_in_project),
         )
         .route("/v1/projects/:project/circuit", get(get_circuit))
-        .route("/v1/projects/:project/circuit/reset", post(reset_circuit));
+        .route("/v1/projects/:project/circuit/reset", post(reset_circuit))
+        .route("/swarm/tasks/:id/transition", post(swarm_transition));
     if state.swarm.is_some() {
         app = app
             .route("/swarm/dispatch", post(swarm_dispatch))
@@ -297,9 +322,9 @@ pub fn router_with_projects_and_swarm(
 }
 
 /// Admission middleware: bounded concurrency plus a per-request deadline.
-/// `GET /health` bypasses it so liveness probes still answer under load.
+/// `GET /health` and `GET /ready` bypass it so probes still answer under load.
 async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if req.uri().path() == "/health" {
+    if matches!(req.uri().path(), "/health" | "/ready") {
         return next.run(req).await;
     }
     let Ok(permit) = state.admission.clone().try_acquire_owned() else {
@@ -490,6 +515,32 @@ async fn health(State(state): State<AppState>) -> Json<HealthResp> {
     })
 }
 
+/// `GET /ready`: readiness probe (no auth, bypasses admission).
+///
+/// Answers `200 {"status":"ready","degraded":false,...}` while no project circuit breaker is
+/// open and `503 {"status":"degraded","degraded":true,"open_circuits":[...],...}` as soon as one
+/// is. Liveness (`/health`) stays 200 through degradation.
+async fn ready(State(state): State<AppState>) -> (StatusCode, Json<ReadyResp>) {
+    let open_circuits = state.registry.open_breakers();
+    let projects = state.registry.len();
+    let degraded = !open_circuits.is_empty();
+    let status = if degraded { "degraded" } else { "ready" };
+    let code = if degraded {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (
+        code,
+        Json(ReadyResp {
+            status,
+            degraded,
+            open_circuits,
+            projects,
+        }),
+    )
+}
+
 fn open_thread_resp(project: &Project, req: OpenThreadReq) -> Response {
     match project.open_thread(&req.id, &req.subagent_type) {
         Ok(()) => {
@@ -537,6 +588,37 @@ async fn swarm_dispatch(
     }
 }
 
+/// `POST /swarm/tasks/{id}/transition`: apply one FSM transition to an existing task.
+async fn swarm_transition(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    Json(req): Json<TransitionReq>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(swarm) = &state.swarm else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "swarm surface not configured", "code": "E_UNAVAILABLE" })),
+        );
+    };
+    match swarm.transition(&task_id, &req.to_state, &req.reason).await {
+        Ok(task) => match serde_json::to_value(task) {
+            Ok(value) => (StatusCode::OK, Json(value)),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string(), "code": "E-INTERNAL" })),
+            ),
+        },
+        Err(err) => (
+            StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(swarm_surface::error_body(&err)),
+        ),
+    }
+}
+
 /// `GET /swarm/tasks/{id}`: task state read from the Task Store.
 async fn swarm_get_task(
     State(state): State<AppState>,
@@ -553,10 +635,13 @@ async fn swarm_get_task(
         );
     };
     match swarm.get_task(&task_id).await {
-        Ok(task) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(task).unwrap_or(Value::Null)),
-        ),
+        Ok(task) => match serde_json::to_value(task) {
+            Ok(value) => (StatusCode::OK, Json(value)),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string(), "code": "E-INTERNAL" })),
+            ),
+        },
         Err(err) => (
             StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(swarm_surface::error_body(&err)),

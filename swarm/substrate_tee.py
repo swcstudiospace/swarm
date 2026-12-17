@@ -168,6 +168,7 @@ TYPE_KINDS: dict[str, str] = {
     "swarm.run.finished": "note",
     "swarm.run.handover": "note",  # the packet itself is written by the server as `handoff`; this is the run-side record
     "swarm.scheduler.tick": "note",
+    "scheduler.delegate.refused": "warning",  # gsd-server refused a delegated dispatch (capacity/draining); task stays ready (scripts/swarm_run.py)
     "swarm.degraded": "warning",
     # registry audit (tool_registry.call_tool, v2.2 SEC-03): one row per registry call, source="registry" (no agent surface, so
     # build_event/tee never forward it) and written with tee=False: names, states and durations stay on this machine.
