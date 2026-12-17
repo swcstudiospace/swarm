@@ -21,6 +21,7 @@ Don't use for: Do not buy commitments, resize production or delete resources.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `finops_unit_cost` (READ): Unit economics: cost per request, user or transaction from spend and volume, with margin against revenue per…
 - `finops_rightsize` (READ): Recommend CPU and memory requests from p95/p99 usage plus headroom and price the monthly delta; recommends on…

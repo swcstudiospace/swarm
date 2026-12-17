@@ -21,6 +21,7 @@ Don't use for: Do not apply infrastructure or edit CI pipelines.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `plat_catalog_lint` (READ): Lint catalog entities for owner, lifecycle, system, tier, dependsOn, docs and runbook metadata.
 - `plat_template_params_check` (READ): Compare scaffolder template parameters with the golden-path required inputs, types and allowed values.

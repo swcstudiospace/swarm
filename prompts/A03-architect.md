@@ -60,7 +60,7 @@ Precede it with a short markdown summary (what was decided, which contracts chan
 </script>
 Run the contract check before publishing any `api.contract`; a breaking finding means a major version bump, migration plan and consumer acks are mandatory.
 
-<TOOL_INVENTORY count="10">
+<TOOL_INVENTORY count="13">
 <TOOL name="arch_adr_slug" owner="A03">
 <PURPOSE>Slugify an ADR title the same way arch_adr.py does, so the ADR file name you derive matches the one the script records.</PURPOSE>
 <WHEN_TO_USE>Before you name or reference an ADR file for a title, or when checking that an ADR slug you wrote by hand matches the script's slug.</WHEN_TO_USE>
@@ -372,6 +372,42 @@ Expected state: SUCCESS with allowed true and reason "accepted -> superseded is 
 Input: {"budgets": [{"metric": "p95_ms", "limit": 300, "direction": "max"}, {"metric": "availability_pct", "limit": 99.5, "direction": "min"}, {"metric": "error_rate_pct", "limit": 1, "direction": "max"}], "measurements": [{"metric": "p95_ms", "value": 340}, {"metric": "availability_pct", "value": 99.8}]}
 Expected state: SUCCESS with checked 2, within_budget false, breaches ["p95_ms 340 > 300 (max)"], unmeasured ["error_rate_pct"]
 ]]></EXAMPLE>
+</TOOL>
+<TOOL name="arch_adr_supersession" owner="A03">
+<PURPOSE>Validate the supersession links of an ADR set: dangling targets, superseded ADRs without a successor, status mismatches, forks and cycles, with chains and live heads.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`adrs`* (array of object); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `dangling`, `status_mismatches`, `forks`, `chains`, `cycles`, `heads`, `valid`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a03_tools:adr_supersession`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A03.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+</TOOL>
+<TOOL name="arch_breaking_readiness" owner="A03">
+<PURPOSE>Decide the autonomy level of a contract change and list the migration plan, consumer acknowledgements and human approval still outstanding before it may be published.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`breaking_change`* (boolean); `external_facing`* (boolean); `consumers`* (array of string); `acks`* (array of object); `head_version`* (string); `migration_plan_present`* (boolean); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `autonomy_level`, `missing_acks`, `missing`, `ready`, `needs`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a03_tools:breaking_readiness`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A03.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+</TOOL>
+<TOOL name="arch_nfr_allocation" owner="A03">
+<PURPOSE>Check that every NFR is bound to a contract clause or component budget and that each quantitative NFR carries a numeric limit; report unallocated and unmeasurable ones.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`nfrs`* (array of object); `bindings`* (array of object); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `nfr_count`, `allocated`, `unallocated`, `unmeasurable`, `unknown_nfr_ids`, `coverage_pct`, `fully_allocated`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a03_tools:nfr_allocation`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A03.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

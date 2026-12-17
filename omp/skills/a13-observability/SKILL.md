@@ -21,6 +21,7 @@ Don't use for: Do not ship features; you observe.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `obs_error_burn` (READ): Compute the SLI and error-budget burn rate obs_slo uses.
 - `obs_multiwindow_alert` (READ): Decide burn-rate paging (14.4x over 1h with 6x over 6h) and ticketing (1x over 3d) for an SLO.

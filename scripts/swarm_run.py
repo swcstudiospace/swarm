@@ -608,11 +608,24 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
     tool_note = ""
     _mode = tool_usage.gate_mode()
     if _mode != "off" and not notes.get("gate"):
-        from swarm.tool_registry import load_document
+        from swarm.tool_registry import iter_entries, load_document
 
+        _doc = load_document()
         tool_note = tool_usage.required_tools_note(
-            agent["id"], str(task["capability"]), tool_usage.permitted_tools(load_document(), agent["id"]),
+            agent["id"], str(task["capability"]), tool_usage.permitted_tools(_doc, agent["id"]),
             tool_usage.load_policy(), mode=_mode)
+        # Caller-first XML migration (PR-3): the assignment also carries the agent's registry
+        # tools in the scheme's tagged shape (docs/xml-tag-scheme.md, prompt layer), rendered by
+        # the same renderer that writes the agent prompts' <registry_tools> blocks, so a caller
+        # sees the tagged form at assignment time while tools still accept both shapes.
+        from swarm.tool_xml import render_agent_tools_xml
+
+        _entries = [
+            t for _c, t in iter_entries(_doc)
+            if isinstance(t, dict) and agent["id"] in (t.get("permitted_callers") or [])
+        ]
+        if _entries:
+            tool_note += "\n" + render_agent_tools_xml(agent["id"], _entries) + "\n"
     fabric_line = fabric_frontier_line(repo, task["correlation_id"], notes)
     fabric_note = f"{fabric_line}\n" if fabric_line else ""
     return (

@@ -21,6 +21,7 @@ Don't use for: Do not implement domain artifacts (code/docs/IaC).
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `orch_registry_ping` (READ): Pilot A01 lane tool that echoes a short token so register, call, test, and document can be proven without wri…
 - `orch_dag_order` (READ): Order a task DAG the way orch_plan does, and reject a cycle instead of hanging.

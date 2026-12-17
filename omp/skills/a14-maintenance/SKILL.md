@@ -21,6 +21,7 @@ Don't use for: Do not add unrelated features.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `maint_spec_pin` (READ): Classify a dependency spec as pinned (one exact version), range (including wildcard components like == 1.2.*…
 - `maint_patch_priority` (READ): Score a vulnerability patch priority from CVSS, KEV listing, exploit maturity, blast radius, and usage.

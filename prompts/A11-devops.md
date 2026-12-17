@@ -60,7 +60,7 @@ Precede it with a short markdown summary (what was built/provisioned, what the C
   bun scripts/ts/devops_build_record.ts --task-id T-901 --image ghcr.io/org/app@sha256:abcd… --version 1.4.2 --json
 </script>
 
-<TOOL_INVENTORY count="10">
+<TOOL_INVENTORY count="14">
 <TOOL name="devops_ci_kind" owner="A11">
 <PURPOSE>Classify a repository-relative path as a CI or IaC manifest, using the same classifier devops_ci_check.py applies.</PURPOSE>
 <WHEN_TO_USE>Before pipeline or IaC edits, to confirm that a path you intend to lint or edit is in the CI/IaC manifest set, and when reporting a finding's kind.</WHEN_TO_USE>
@@ -358,6 +358,54 @@ Expected state: SUCCESS with verdict "pass", reason "version-tag", tag "1.4.2"
 Input: {"now": "2026-12-24T12:00:00Z", "windows": [{"start": "2026-12-23T00:00:00Z", "end": "2027-01-02T00:00:00Z"}]}
 Expected state: SUCCESS with frozen true, window_index 0, remaining_s 734400
 ]]></EXAMPLE>
+</TOOL>
+<TOOL name="devops_deploy_gate" owner="A11">
+<PURPOSE>Combine the A10 verdict, freeze window, drift freeze, provenance check and environment tier into allow, block or needs-human-approval, failing closed.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`security_verdict`* (string (enum)); `frozen`* (boolean); `drift_frozen`* (boolean); `provenance_ok`* (boolean); `env_tier`* (string (enum)); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `decision`, `blockers`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a11_tools:deploy_gate`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A11.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+</TOOL>
+<TOOL name="devops_provenance_gate" owner="A11">
+<PURPOSE>Self-gate a build.artifact record: reject without a provenance attestation, a sha256 tree digest or a digest-pinned image, and warn on a dirty tree.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`record`* (object); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `decision`, `missing`, `warnings`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a11_tools:provenance_gate`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A11.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+</TOOL>
+<TOOL name="devops_rollback_target" owner="A11">
+<PURPOSE>After an IaC apply failure choose retry, rollback or escalate and name the newest last-good state snapshot, under the retry-once rule.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`snapshots`* (array of object); `attempts`* (integer); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `action`, `target_id`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a11_tools:rollback_target`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A11.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+</TOOL>
+<TOOL name="devops_tf_blast_radius" owner="A11">
+<PURPOSE>Summarise terraform show -json resource_changes into create, update, delete and replace counts and a note for devops_change_gate blast_radius.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`resource_changes`* (array of object); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `creates`, `updates`, `deletes`, `replaces`, `destructive`, `note`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a11_tools:tf_blast_radius`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A11.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

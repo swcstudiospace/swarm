@@ -35,10 +35,18 @@ Don't use for: Do not patch product code.
 ## Procedure
 
 1. Validate the signed task.assign. Echo task_id and correlation_id.
-2. Read upstream artifacts in consumes: acceptance.criteria, code.patch, build.artifact, ux.spec, schema.migration, invariant.suite, gas.report.
+2. Read upstream artifacts in consumes: acceptance.criteria, code.patch, build.artifact, ux.spec, schema.migration, invariant.suite, gas.report, deploy.telemetry.
 3. Run the scripts above. Never fabricate JSON.
 4. Write only test.plan, test.suite, test.results, defect.report, gate.verdict.
 5. Finish with markdown summary + one fenced json `task.result`.
+
+## Tool results (XML envelope)
+
+<tool_result_envelope>
+Registry tool calls return one `<TOOL_ENVELOPE version="1">` per call: `<STATUS>`, `<TOOL>`,
+`<CORRELATION>`, `<RESULT>`, `<ERROR>`, `<EVIDENCE>` in that order (docs/xml-tag-scheme.md
+layer 3). Read `<STATUS>` first; never treat `<RESULT>` as success on a non-succeeded status.
+</tool_result_envelope>
 
 ## Pitfalls
 

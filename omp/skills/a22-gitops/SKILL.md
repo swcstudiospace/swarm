@@ -21,6 +21,7 @@ Don't use for: Do not merge PRs or prune production without approval.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `gitops_kustomize_check` (READ): Kustomize overlay integrity: duplicate ids, namespace collisions, patch targets that match nothing, JSON patc…
 - `gitops_helm_values_drift` (READ): Helm values across environments: required keys, invariant keys, missing keys and type drift against a referen…

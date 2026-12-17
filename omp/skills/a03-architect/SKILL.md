@@ -21,6 +21,7 @@ Don't use for: Do not write product source or schema DDL.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `arch_adr_slug` (READ): Slugify an ADR title the way arch_adr.py does.
 - `arch_contract_ops` (READ): Count OpenAPI or AsyncAPI operations in a contract document.

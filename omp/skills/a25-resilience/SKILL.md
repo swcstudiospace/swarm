@@ -21,6 +21,7 @@ Don't use for: Do not run production experiments outside the error budget or fai
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `resil_pdb_check` (READ): Check PodDisruptionBudgets against replicas: missing, unsatisfiable, blocking, permissive and stuck budgets.
 - `resil_spread_check` (READ): Check topology spread constraints and anti-affinity against zone count: pending replicas and zone-loss surviv…

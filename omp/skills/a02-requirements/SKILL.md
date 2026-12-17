@@ -21,6 +21,7 @@ Don't use for: Do not design architecture or write product code.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `req_gwt_check` (READ): Count Given/When/Then acceptance criteria in a text block.
 - `req_invest_score` (READ): Score one user story against the six INVEST checks using its text, dependencies, estimate and criteria.

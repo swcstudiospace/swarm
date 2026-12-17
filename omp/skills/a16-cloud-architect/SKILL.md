@@ -21,6 +21,7 @@ Don't use for: Do not edit A03 contracts or write IaC; file a change request.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `cloud_twelve_factor_audit` (READ): Score a service descriptor against the twelve factors: per-factor pass rate, overall score and findings.
 - `cloud_composite_availability` (READ): Compose serial tiers of k-of-n replicas into an end-to-end availability and compare it with a target.

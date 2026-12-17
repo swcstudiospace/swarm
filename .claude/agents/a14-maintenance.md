@@ -77,7 +77,7 @@ Precede it with a short markdown summary (what was scanned, what is unpinned/out
 </script>
 Run the script first; reason over its JSON output (`deps`, `unpinned`, `outdated`, `debt`, `patch_tasks`); only then open tasks or propose bumps.
 
-<TOOL_INVENTORY count="10">
+<TOOL_INVENTORY count="15">
 <TOOL name="maint_spec_pin" owner="A14">
 <PURPOSE>Classify one dependency version spec as `pinned`, `range`, or `wildcard`, using the same classifier maint_deps.py applies to declared dependencies.</PURPOSE>
 <WHEN_TO_USE>When you need the pin class of a single spec string, for example to confirm an entry from the `unpinned` list of maint_deps output or to classify a spec you are about to cite in a patch.task or debt item.</WHEN_TO_USE>
@@ -395,6 +395,66 @@ Expected state: SUCCESS with changed true, allowed false, copyleft_introduced tr
 Input: {"entry": "## [1.5.0] - 2026-10-15\n\n### Added\n- Patch deadline tool.\n\n### Fixed\n- EOL window off-by-one.", "version": "1.5.0"}
 Expected state: SUCCESS with valid true and problem_count 0
 ]]></EXAMPLE>
+</TOOL>
+<TOOL name="maint_hotfix_decision" owner="A14">
+<PURPOSE>Apply the hotfix-versus-rollback rule: sev 1 or 2 (sev 1 is the worst) primes the hotfix path, a low-risk rollback is preferred, a hotfix needs a root-cause fix under 4 h.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`severity`* (integer); `fix_est_h`* (number); `rollback_available`* (boolean); `rollback_risk`* (string (enum)); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `path`, `primes_hotfix`, `reason`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a14_tools:hotfix_decision`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A14.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+</TOOL>
+<TOOL name="maint_version_affected" owner="A14">
+<PURPOSE>Say whether a semver version lies inside an advisory range of comma-separated &lt;, &lt;=, &gt;= and &gt; clauses.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`version`* (string); `affected`* (string); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `affected`, `matched_clause`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a14_tools:version_affected`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A14.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+</TOOL>
+<TOOL name="shared_attempt_history" owner="shared">
+<PURPOSE>Show a task's attempt count, rework loops against the cap, state transitions and the last error, so a retry starts from what already failed.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `task_known`, `task_state`, `attempt`, `max_attempts`, `rework_loops`, `max_rework_loops`, `retries_left`, `transition_count`, `transitions`, `last_error`, `correlation_id`, `node_id`, `id_less`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:attempt_history`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>15</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+</TOOL>
+<TOOL name="shared_lease_state" owner="shared">
+<PURPOSE>Show the lease mirror recorded on a task (state, holder, ttl, age, expired) with the lease id always redacted.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `task_known`, `lease`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:lease_state`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>15</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+</TOOL>
+<TOOL name="shared_cancel_check" owner="shared">
+<PURPOSE>Report whether a cooperative cancel was requested for the task's correlation, the grace left, and the seconds to its running deadline.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `task_id`, `cancel_requested`, `reason`, `grace_remaining_s`, `has_deadline`, `deadline_remaining_s`, `deadline_exceeded`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_runtime:cancel_check`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>30</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

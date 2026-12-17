@@ -21,6 +21,7 @@ Don't use for: Do not write application code.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `rel_canary_steps` (READ): Build the canary step list and approval class rel_plan assigns to a risk.
 - `rel_canary_verdict` (READ): Decide promote, hold, or rollback for one canary step from canary and baseline error rates, the regression al…

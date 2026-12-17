@@ -93,7 +93,7 @@ Finish every run with a markdown status table (task, agent, state, gates) follow
 <script path="scripts/build_agents.py" purpose="Regenerate .claude/agents/*.md from agents.json + prompts/ (run after any prompt change)">
   python3 scripts/build_agents.py --check
 </script>
-<TOOL_INVENTORY count="10">
+<TOOL_INVENTORY count="12">
 <TOOL name="orch_registry_ping" owner="A01">
 <PURPOSE>Echo a short token to prove the A01 registry lane is reachable and that caller authorization works. It is a contract smoke test, not a scheduling step.</PURPOSE>
 <WHEN_TO_USE>When checking that the registry, caller check, and tool call path work for A01 before relying on a lane tool in real work.</WHEN_TO_USE>
@@ -297,16 +297,7 @@ Expected state: SUCCESS, correlation_id "Tdemo"; confirm with scripts/orch_statu
 <SIDE_EFFECT_TIER>Registry handler `swarm.tools.batch_01_05:assign` is declared WRITE, but its body writes nothing and returns DEPENDENCY_UNAVAILABLE. scripts/orch_assign.py is read-only: it claims no task and records no task, gate, or log state; it returns a signed envelope and prompt only. Confirm the task's state with scripts/orch_status.py after every assignment.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>read-only script: re-running it does not change task state.</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>
-- Registry DEPENDENCY_UNAVAILABLE: expected. Do not retry it and do not treat it as a failed assignment; run scripts/orch_assign.py instead.
-- Script exit 0, status "ok", assignment_verified true: confirm the task is IN_PROGRESS in scripts/orch_status.py, then spawn the owner per the spawning rules, passing `assignment`.
-- Script error E-INPUT (missing or malformed --task-id or --correlation-id): correct the named flag once; if it still fails, return BLOCKED with needs=input.
-- Script error E-POLICY (not the A01 controller, task not IN_PROGRESS, no real signer configured, or dry-run): stop, do not retry, return FAILED with the script's code and message verbatim.
-- Script error E-CONTRACT (task has no assigned manifest agent, capability mismatch, or canonical prompt unavailable): do not retry, return FAILED with the script's code and message verbatim.
-- Script error E-INTERNAL, unparseable output, or any other nonzero exit: do not retry, return FAILED with E-INTERNAL and the exit code.
-- Script TIMEOUT (TIMEOUT_S exceeded): retry at most once, then FAILED with E-TIMEOUT.
-- Never spawn the owner unless assignment_verified is true. A failed assignment ends BLOCKED or FAILED; it never loops.
-</FAILURE_HANDLING>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: python3 scripts/orch_assign.py --task-id T1 --correlation-id C1 --json
 Expected state: exit 0, status "ok", assignment_verified true, agent_slug "a05-backend"; confirm T1 is IN_PROGRESS with scripts/orch_status.py before spawning a05-backend
@@ -363,14 +354,7 @@ Expected state: SUCCESS, ready ["b"], waiting ["c"], blocked d (missing_dependen
 <SIDE_EFFECT_TIER>READ — evidence: handler `swarm.tools.a01_tools:gate_coverage` computes the latest verdict per gate from the payload and writes nothing.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>
-- SUCCESS: approve only when `covered` is true. Any gate in `failed` or `missing` blocks approval. A waived gate is covered and is listed in `waived`; record it in the status output.
-- PARTIAL_SUCCESS: record `completed_fraction` and the gap; do not approve from an incomplete check.
-- INVALID_INPUT: duplicate risk class (field `rules`) or an unknown risk (field `risk`). Correct the named field once from the policy table; if it still fails, return BLOCKED with needs=input.
-- UNAUTHORIZED: stop, do not retry, report. Caller must be A01.
-- DEPENDENCY_UNAVAILABLE: retry the same input at most twice, then FAILED with E-DEP; do not approve the task.
-- TIMEOUT: retry at most once, then E-TIMEOUT.
-</FAILURE_HANDLING>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: {"rules": [{"risk": "low", "gates": ["review"]}, {"risk": "medium", "gates": ["review", "quality"]}, {"risk": "high", "gates": ["review", "quality", "security", "release"]}], "risk": "high", "results": [{"gate": "review", "verdict": "pass"}, {"gate": "quality", "verdict": "fail"}, {"gate": "quality", "verdict": "pass"}, {"gate": "security", "verdict": "waive"}, {"gate": "lint", "verdict": "pass"}]}
 Expected state: SUCCESS, covered false, passed ["review", "quality"], waived ["security"], failed [], missing ["release"], extra ["lint"]
@@ -396,14 +380,7 @@ Expected state: SUCCESS, covered false, passed ["review", "quality"], waived ["s
 <SIDE_EFFECT_TIER>READ — evidence: handler `swarm.tools.a01_tools:rework_bound` is pure arithmetic over the payload and writes nothing; the caller must persist the returned `rework_loops`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>
-- SUCCESS: PASS proceeds to the approval check. REWORK: persist `rework_loops` on the task and dispatch the owner with the findings. ESCALATED: escalate the task to a human with the findings as evidence; do not dispatch another rework.
-- PARTIAL_SUCCESS: record `completed_fraction` and the gap; do not persist a loop count from an incomplete answer.
-- INVALID_INPUT: a missing required field or an out-of-range value. Correct the named field once; if it still fails, return BLOCKED with needs=input.
-- UNAUTHORIZED: stop, do not retry, report. Caller must be A01.
-- DEPENDENCY_UNAVAILABLE: retry the same input at most twice, then FAILED with E-DEP; do not dispatch a rework.
-- TIMEOUT: retry at most once, then E-TIMEOUT.
-</FAILURE_HANDLING>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: {"rework_loops": 1, "blocking_findings": 2}
 Expected state: SUCCESS, decision REWORK, rework_loops 2, loops_remaining 0
@@ -411,6 +388,30 @@ Expected state: SUCCESS, decision REWORK, rework_loops 2, loops_remaining 0
 Input: {"rework_loops": 2, "blocking_findings": 1}
 Expected state: SUCCESS, decision ESCALATED, rework_loops 2, loops_remaining 0
 ]]></EXAMPLE>
+</TOOL>
+<TOOL name="orch_budget_guard" owner="A01">
+<PURPOSE>Decide OK, WARN, HARD_STOP, or ESCALATED from usage against a task budget and earlier breaches, and name the next action.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`budget`* (object); `usage`* (object); `prior_breaches`* (integer); `warn_at` (number); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `decision`, `ratios`, `breached`, `next_action`, `breaches_after`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a01_tools:budget_guard`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+</TOOL>
+<TOOL name="orch_dispatch_batch" owner="A01">
+<PURPOSE>Choose which ready tasks start this round under each agent's max_parallel and the global cap, with the deferred ones and their reason.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
+<INPUTS>`ready`* (array of object); `running`* (object); `ceilings`* (object); `global_cap`* (integer); `probe` (string (enum))</INPUTS>
+<OUTPUTS>`state`, `start`, `deferred`, `slots`, `global_free`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a01_tools:dispatch_batch`; writes nothing.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
+<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 </tools>

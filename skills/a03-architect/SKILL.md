@@ -37,8 +37,16 @@ Don't use for: Do not write product source or schema DDL.
 1. Validate the signed task.assign. Echo task_id and correlation_id.
 2. Read upstream artifacts in consumes: requirements.spec, acceptance.criteria, incident.alert, patch.task, cloud.architecture, wellarch.review.
 3. Run the scripts above. Never fabricate JSON.
-4. Write only architecture.blueprint, api.contract, adr.set, tech.stack.
+4. Write only architecture.blueprint, api.contract, adr.set, tech.stack, threat.model, capacity.model.
 5. Finish with markdown summary + one fenced json `task.result`.
+
+## Tool results (XML envelope)
+
+<tool_result_envelope>
+Registry tool calls return one `<TOOL_ENVELOPE version="1">` per call: `<STATUS>`, `<TOOL>`,
+`<CORRELATION>`, `<RESULT>`, `<ERROR>`, `<EVIDENCE>` in that order (docs/xml-tag-scheme.md
+layer 3). Read `<STATUS>` first; never treat `<RESULT>` as success on a non-succeeded status.
+</tool_result_envelope>
 
 ## Pitfalls
 
