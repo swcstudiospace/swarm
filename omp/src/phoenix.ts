@@ -32,6 +32,8 @@ export interface PhoenixTriggerResult {
   skipped?: boolean;
   status?: number;
   error?: string;
+  /** Synchronous correlation id: the message id submitted to the thread (deterministic for jobId). */
+  correlation?: string;
 }
 
 const MAX_PROJECT_NAME = 64;
@@ -166,7 +168,7 @@ export async function triggerPhoenix(
     if (submit.status !== 202 && submit.status !== 200) {
       return { ok: false, status: submit.status, error: await errorText(submit) };
     }
-    return { ok: true, status: submit.status };
+    return { ok: true, status: submit.status, correlation: msgId };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }

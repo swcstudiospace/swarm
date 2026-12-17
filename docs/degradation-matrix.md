@@ -17,3 +17,14 @@ paths and fail-open for observations (triggers).
 | gsd-server down (delegation on) | Local scheduler still available with `SWARM_SCHEDULER_DELEGATE=off` | Delegated start fails closed E-DEP (`check_ready`); mid-run capacity refusals skip tasks (`delegate:E-CAPACITY`) | RB-GSD-SERVER-DOWN; start server or turn delegation off |
 | Phoenix down | Rust server, Python scheduler | Phoenix HTTP routes E-DEP; Phoenix clients raise E-DEP; omp trigger ignores | RB-PHOENIX-DOWN; restart Phoenix |
 | Readiness degraded (any project breaker open) | Liveness `/health` 200; existing work drains | `/ready` 503 `degraded: true`; `ServerDelegate.check_ready` refuses new delegated runs | RB-DEGRADED-READINESS; resolve circuits then `/ready` 200 |
+
+## v2.9 additions
+
+| Scenario | What stays up | What fails closed | Operator action |
+|---|---|---|---|
+| NIF panic containment (caught panic) | BEAM node and other NIF calls | The NIF call returns `E-INTERNAL: panic in native call: ...`; `gsd-nif-core` caps reject oversized ids/payloads | RB-NIF-PANIC; inspect error text, restart affected project runtime |
+| Boot config degraded (bad env or version mismatch) | Nothing is started half-configured | Elixir `Boot.validate!` raises; Python `config_check.py` exits 2 with `offending_keys`; `load_env()` raises `E-INPUT` | RB-BOOT-DEGRADED; fix the named keys |
+| Sync conflict (remote human edit) | Other records sync; state/mapping persisted | Conflicting record stays `CONFLICT`, remote never overwritten; live transports stay `SKIPPED_UNAVAILABLE` (HITL-06) | RB-SYNC-CONFLICT; resolve edit in place or answer HITL-06 |
+| Merge gate refused (checks/Muse/HITL) | Other PRs unaffected | `evaluate_merge_gate` returns reasons; `prepare_merge` raises `E-POLICY`/`E-CONTRACT` | RB-MERGE-GATE; fix named check/score or wait; never bypass |
+| Dependency guard saturation/circuit open | Other projects and other dependencies | Typed `REJECTED_BY_CIRCUIT` (E-CAPACITY with retry_after) or `BulkheadSaturated` (E-CAPACITY) | RB-OPEN-CIRCUIT; wait cooldown/retry; check per-dependency snapshot |
+

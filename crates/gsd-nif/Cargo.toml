@@ -19,6 +19,7 @@ rustler = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 gsd-failure = { path = "../gsd-failure" }
+gsd-nif-core = { path = "../gsd-nif-core" }
 gsd-pool = { path = "../gsd-pool" }
 gsd-proto = { path = "../gsd-proto" }
 gsd-server = { path = "../gsd-server" }

@@ -1,0 +1,12 @@
+[package]
+name = "gsd-nif-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure NIF leaf primitives for the Swarm control plane: input caps, tagged catch_unwind, version payload"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "gsd_nif_core"
+
+[dependencies]
+serde_json = { workspace = true }

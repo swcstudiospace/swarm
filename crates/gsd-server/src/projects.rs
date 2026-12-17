@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use gsd_failure::{BreakerConfig, BreakerRegistry, BreakerSnapshot, CircuitState};
+
+use crate::scope::{ProjectId, ProjectScope, ScopeAdmission};
 use gsd_pool::{
     BudgetPort, BudgetRefusal, BudgetReservation, CancelReport, ChatError, ChatMessage, ChatPool,
     ChatRuntimeConfig, Completed, ShutdownReport, SubmitOutcome, Ticket,
@@ -119,6 +121,15 @@ pub enum ProjectError {
     TooManyTickets,
     /// The registry already tracks its `max_projects` projects.
     TooManyProjects,
+    /// A scope handle authorized a different project than the requested one.
+    CrossProject {
+        /// Project the scope authorizes.
+        expected: String,
+        /// Project that was requested.
+        actual: String,
+    },
+    /// A filesystem path escaped the canonical project root (symlink or traversal).
+    ScopeEscape(String),
 }
 
 impl ProjectError {
@@ -131,6 +142,12 @@ impl ProjectError {
             ProjectError::InvalidInput(message) => format!("E-INPUT: {message}"),
             ProjectError::TooManyTickets => "E-CAPACITY: too many pending tickets".to_string(),
             ProjectError::TooManyProjects => "E-CAPACITY: too many projects".to_string(),
+            ProjectError::CrossProject { expected, actual } => format!(
+                "E-POLICY: cross-project access denied (scope {expected}, requested {actual})"
+            ),
+            ProjectError::ScopeEscape(message) => {
+                format!("E-POLICY: scope path escape rejected: {message}")
+            }
             ProjectError::Pool(err) => {
                 let code = match err.as_ref() {
                     ChatError::UnknownThread(_) | ChatError::UnknownMessage { .. } => "E-NOTFOUND",
@@ -147,6 +164,12 @@ impl ProjectError {
                 format!("{code}: {err}")
             }
         }
+    }
+}
+
+impl fmt::Display for ProjectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message())
     }
 }
 
@@ -199,6 +222,8 @@ pub struct ProjectSummary {
 pub struct Project {
     /// Project name (also the breaker key).
     pub name: String,
+    /// Admission-minted scope handle for this project's resources.
+    scope: ProjectScope,
     /// The project's chat-thread pool.
     pub pool: Arc<ChatPool>,
     /// The project's circuit breaker.
@@ -232,6 +257,11 @@ fn prune_tickets(map: &mut HashMap<(String, String), TicketEntry>) {
 }
 
 impl Project {
+    /// The admission-minted scope handle authorizing access to this project's resources.
+    pub fn scope(&self) -> &ProjectScope {
+        &self.scope
+    }
+
     /// Admits one call through the project's circuit breaker.
     fn guard(&self) -> Result<(), ProjectError> {
         if self.breaker.allow(&self.name) {
@@ -427,6 +457,7 @@ impl Project {
 #[derive(Clone)]
 pub struct ProjectRegistry {
     config: ProjectConfig,
+    admission: ScopeAdmission,
     projects: Arc<RwLock<HashMap<String, Arc<Project>>>>,
 }
 
@@ -435,6 +466,7 @@ impl ProjectRegistry {
     pub fn new(config: ProjectConfig) -> Result<Self, ChatError> {
         let registry = Self {
             config,
+            admission: ScopeAdmission::new(),
             projects: Arc::new(RwLock::new(HashMap::new())),
         };
         let default = registry.build_project(DEFAULT_PROJECT)?;
@@ -451,8 +483,13 @@ impl ProjectRegistry {
     pub fn with_pool(pool: Arc<ChatPool>, breaker: BreakerConfig) -> Self {
         let runtime = pool.runtime_config().clone();
         let budget = pool.budget_port();
+        let admission = ScopeAdmission::new();
+        let default_id =
+            ProjectId::parse(DEFAULT_PROJECT).expect("DEFAULT_PROJECT is a valid project name");
+        let scope = admission.admit(default_id);
         let project = Arc::new(Project {
-            name: DEFAULT_PROJECT.to_string(),
+            name: scope.project_name().to_string(),
+            scope,
             pool,
             breaker: BreakerRegistry::new(breaker),
             tickets: Mutex::new(HashMap::new()),
@@ -466,6 +503,7 @@ impl ProjectRegistry {
                 budget: Some(budget),
                 max_projects: DEFAULT_MAX_PROJECTS,
             },
+            admission,
             projects: Arc::new(RwLock::new(projects)),
         }
     }
@@ -478,8 +516,11 @@ impl ProjectRegistry {
             .clone()
             .unwrap_or_else(|| Arc::new(AcceptAllBudget));
         let pool = Arc::new(ChatPool::new(self.config.runtime.clone(), budget)?);
+        let id = ProjectId::parse(name).map_err(|err| ChatError::InvalidConfig(err.message()))?;
+        let scope = self.admission.admit(id);
         Ok(Arc::new(Project {
-            name: name.to_string(),
+            name: scope.project_name().to_string(),
+            scope,
             pool,
             breaker: BreakerRegistry::new(self.config.breaker),
             tickets: Mutex::new(HashMap::new()),
@@ -488,11 +529,8 @@ impl ProjectRegistry {
 
     /// Returns the project named `name`, creating it on first use.
     pub fn get_or_create(&self, name: &str) -> Result<Arc<Project>, ProjectError> {
-        if !valid_project_name(name) {
-            return Err(ProjectError::InvalidInput(
-                "invalid project name".to_string(),
-            ));
-        }
+        let id = ProjectId::parse(name)?;
+        let name = id.as_str();
         if let Some(project) = self.projects.read().unwrap().get(name) {
             return Ok(project.clone());
         }

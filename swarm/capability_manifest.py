@@ -102,6 +102,23 @@ def build_capability_manifest(root: Path) -> dict[str, Any]:
         if not isinstance(name, str) or not name:
             continue
         owners = sorted({str(entry.get("owner") or owner)})
+        permitted = entry.get("permitted_callers")
+        required_scopes = (
+            sorted({str(scope) for scope in permitted if isinstance(scope, str)})
+            if isinstance(permitted, list)
+            else []
+        )
+        timeout_raw = entry.get("timeout_s")
+        timeout_s = (
+            timeout_raw
+            if isinstance(timeout_raw, int) and not isinstance(timeout_raw, bool)
+            else None
+        )
+        idem_raw = entry.get("idempotency")
+        limits = {
+            "timeout_s": timeout_s,
+            "idempotency": idem_raw if isinstance(idem_raw, str) else None,
+        }
         tools.append(
             {
                 "name": name,
@@ -109,6 +126,8 @@ def build_capability_manifest(root: Path) -> dict[str, Any]:
                 "entrypoint": str(entry.get("entrypoint") or ""),
                 "handler": str(entry.get("handler") or ""),
                 "serving_layers": ["python"],
+                "required_scopes": required_scopes,
+                "limits": limits,
             }
         )
     tools.sort(key=lambda tool: str(tool["name"]))
@@ -196,6 +215,12 @@ def validate_manifest(manifest: dict[str, Any], root: Path) -> list[str]:
         if not isinstance(layers, list) or not layers:
             problems.append(f"tool {name}: no serving layer recorded")
             continue
+        scopes = tool.get("required_scopes")
+        if not isinstance(scopes, list) or any(not isinstance(s, str) for s in scopes):
+            problems.append(f"tool {name}: required_scopes must be a list of strings")
+        limits = tool.get("limits")
+        if not isinstance(limits, dict) or set(limits) != {"timeout_s", "idempotency"}:
+            problems.append(f"tool {name}: limits must carry timeout_s and idempotency")
         if "python" in layers:
             rel = _handler_file(str(tool.get("handler") or ""))
             if rel is None or not (root / rel).is_file():

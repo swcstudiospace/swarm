@@ -520,8 +520,15 @@
     {
       "entrypoint": "swarm/tools/batch_01_05.py",
       "handler": "swarm.tools.batch_01_05:adr_slug",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "arch_adr_slug",
       "owners": [
+        "A03"
+      ],
+      "required_scopes": [
         "A03"
       ],
       "serving_layers": [
@@ -531,8 +538,15 @@
     {
       "entrypoint": "swarm/tools/a03_tools.py",
       "handler": "swarm.tools.a03_tools:adr_supersession",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "arch_adr_supersession",
       "owners": [
+        "A03"
+      ],
+      "required_scopes": [
         "A03"
       ],
       "serving_layers": [
@@ -542,8 +556,15 @@
     {
       "entrypoint": "swarm/tools/a03_tools.py",
       "handler": "swarm.tools.a03_tools:adr_transition",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "arch_adr_transition",
       "owners": [
+        "A03"
+      ],
+      "required_scopes": [
         "A03"
       ],
       "serving_layers": [
@@ -553,8 +574,15 @@
     {
       "entrypoint": "swarm/tools/a03_tools.py",
       "handler": "swarm.tools.a03_tools:breaking_readiness",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "arch_breaking_readiness",
       "owners": [
+        "A03"
+      ],
+      "required_scopes": [
         "A03"
       ],
       "serving_layers": [
@@ -564,8 +592,15 @@
     {
       "entrypoint": "swarm/tools/a03_tools.py",
       "handler": "swarm.tools.a03_tools:c4_fanout",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "arch_c4_fanout",
       "owners": [
+        "A03"
+      ],
+      "required_scopes": [
         "A03"
       ],
       "serving_layers": [
@@ -575,9 +610,17 @@
     {
       "entrypoint": "swarm/tools/batch_01_05.py",
       "handler": "swarm.tools.batch_01_05:contract_ops",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "arch_contract_ops",
       "owners": [
         "A03"
+      ],
+      "required_scopes": [
+        "A03",
+        "A06"
       ],
       "serving_layers": [
         "python"
@@ -586,8 +629,15 @@
     {
       "entrypoint": "swarm/tools/a03_tools.py",
       "handler": "swarm.tools.a03_tools:cycle_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "arch_cycle_check",
       "owners": [
+        "A03"
+      ],
+      "required_scopes": [
         "A03"
       ],
       "serving_layers": [
@@ -597,8 +647,15 @@
     {
       "entrypoint": "swarm/tools/a03_tools.py",
       "handler": "swarm.tools.a03_tools:field_breaks",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "arch_field_breaks",
       "owners": [
+        "A03"
+      ],
+      "required_scopes": [
         "A03"
       ],
       "serving_layers": [
@@ -608,8 +665,15 @@
     {
       "entrypoint": "swarm/tools/a03_tools.py",
       "handler": "swarm.tools.a03_tools:layer_violations",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "arch_layer_violations",
       "owners": [
+        "A03"
+      ],
+      "required_scopes": [
         "A03"
       ],
       "serving_layers": [
@@ -619,8 +683,15 @@
     {
       "entrypoint": "swarm/tools/a03_tools.py",
       "handler": "swarm.tools.a03_tools:nfr_allocation",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "arch_nfr_allocation",
       "owners": [
+        "A03"
+      ],
+      "required_scopes": [
         "A03"
       ],
       "serving_layers": [
@@ -630,8 +701,15 @@
     {
       "entrypoint": "swarm/tools/a03_tools.py",
       "handler": "swarm.tools.a03_tools:nfr_budget",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "arch_nfr_budget",
       "owners": [
+        "A03"
+      ],
+      "required_scopes": [
         "A03"
       ],
       "serving_layers": [
@@ -641,8 +719,15 @@
     {
       "entrypoint": "swarm/tools/a03_tools.py",
       "handler": "swarm.tools.a03_tools:semver_bump",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "arch_semver_bump",
       "owners": [
+        "A03"
+      ],
+      "required_scopes": [
         "A03"
       ],
       "serving_layers": [
@@ -652,8 +737,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:classify_vulnerability",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_classify_vulnerability",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -663,8 +755,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:dedupe_findings",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_dedupe_findings",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -674,8 +773,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:fix_verification",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_fix_verification",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -685,8 +791,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:flashloan_profit",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_flashloan_profit",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -696,8 +809,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:fuzz_adequacy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_fuzz_adequacy",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -707,8 +827,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:invariant_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_invariant_coverage",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -718,8 +845,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:oracle_risk",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_oracle_risk",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -729,8 +863,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:reentrancy_order",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_reentrancy_order",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -740,8 +881,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:report_completeness",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_report_completeness",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -751,8 +899,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:role_centralization",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_role_centralization",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -762,8 +917,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:score_severity",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_score_severity",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -773,8 +935,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:signature_replay",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_signature_replay",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -784,8 +953,15 @@
     {
       "entrypoint": "swarm/tools/a27_tools.py",
       "handler": "swarm.tools.a27_tools:vault_inflation",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "audit_vault_inflation",
       "owners": [
+        "A27"
+      ],
+      "required_scopes": [
         "A27"
       ],
       "serving_layers": [
@@ -795,8 +971,15 @@
     {
       "entrypoint": "swarm/tools/a05_tools.py",
       "handler": "swarm.tools.a05_tools:acceptance_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "be_acceptance_coverage",
       "owners": [
+        "A05"
+      ],
+      "required_scopes": [
         "A05"
       ],
       "serving_layers": [
@@ -806,8 +989,15 @@
     {
       "entrypoint": "swarm/tools/a05_tools.py",
       "handler": "swarm.tools.a05_tools:coverage_delta",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "be_coverage_delta",
       "owners": [
+        "A05"
+      ],
+      "required_scopes": [
         "A05"
       ],
       "serving_layers": [
@@ -817,8 +1007,15 @@
     {
       "entrypoint": "swarm/tools/a05_tools.py",
       "handler": "swarm.tools.a05_tools:dependency_class",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "be_dependency_class",
       "owners": [
+        "A05"
+      ],
+      "required_scopes": [
         "A05"
       ],
       "serving_layers": [
@@ -828,8 +1025,15 @@
     {
       "entrypoint": "swarm/tools/a05_tools.py",
       "handler": "swarm.tools.a05_tools:license_allowlist_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "be_license_allowlist_check",
       "owners": [
+        "A05"
+      ],
+      "required_scopes": [
         "A05"
       ],
       "serving_layers": [
@@ -839,8 +1043,15 @@
     {
       "entrypoint": "swarm/tools/a05_tools.py",
       "handler": "swarm.tools.a05_tools:method_status_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "be_method_status_check",
       "owners": [
+        "A05"
+      ],
+      "required_scopes": [
         "A05"
       ],
       "serving_layers": [
@@ -850,8 +1061,15 @@
     {
       "entrypoint": "swarm/tools/a05_tools.py",
       "handler": "swarm.tools.a05_tools:openapi_path_params",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "be_openapi_path_params",
       "owners": [
+        "A05"
+      ],
+      "required_scopes": [
         "A05"
       ],
       "serving_layers": [
@@ -861,8 +1079,15 @@
     {
       "entrypoint": "swarm/tools/a05_tools.py",
       "handler": "swarm.tools.a05_tools:patch_shape_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "be_patch_shape_check",
       "owners": [
+        "A05"
+      ],
+      "required_scopes": [
         "A05"
       ],
       "serving_layers": [
@@ -872,8 +1097,15 @@
     {
       "entrypoint": "swarm/tools/a05_tools.py",
       "handler": "swarm.tools.a05_tools:perf_regression",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "be_perf_regression",
       "owners": [
+        "A05"
+      ],
+      "required_scopes": [
         "A05"
       ],
       "serving_layers": [
@@ -883,8 +1115,15 @@
     {
       "entrypoint": "swarm/tools/a05_tools.py",
       "handler": "swarm.tools.a05_tools:route_auth_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "be_route_auth_coverage",
       "owners": [
+        "A05"
+      ],
+      "required_scopes": [
         "A05"
       ],
       "serving_layers": [
@@ -894,8 +1133,15 @@
     {
       "entrypoint": "swarm/tools/a05_tools.py",
       "handler": "swarm.tools.a05_tools:route_collision",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "be_route_collision",
       "owners": [
+        "A05"
+      ],
+      "required_scopes": [
         "A05"
       ],
       "serving_layers": [
@@ -905,9 +1151,17 @@
     {
       "entrypoint": "swarm/tools/batch_01_05.py",
       "handler": "swarm.tools.batch_01_05:route_norm",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "be_route_norm",
       "owners": [
         "A05"
+      ],
+      "required_scopes": [
+        "A05",
+        "A06"
       ],
       "serving_layers": [
         "python"
@@ -916,8 +1170,15 @@
     {
       "entrypoint": "swarm/tools/a05_tools.py",
       "handler": "swarm.tools.a05_tools:semver_range_class",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "be_semver_range_class",
       "owners": [
+        "A05"
+      ],
+      "required_scopes": [
         "A05"
       ],
       "serving_layers": [
@@ -927,8 +1188,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:backfill_plan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_backfill_plan",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -938,8 +1206,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:bridge_monitor",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_bridge_monitor",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -949,8 +1224,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:client_diversity",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_client_diversity",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -960,8 +1242,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:confirmation_depth",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_confirmation_depth",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -971,8 +1260,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:fee_policy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_fee_policy",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -982,8 +1278,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:indexer_lag",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_indexer_lag",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -993,8 +1296,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:l2_withdrawal_window",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_l2_withdrawal_window",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -1004,8 +1314,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:mempool_privacy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_mempool_privacy",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -1015,8 +1332,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:network_guard",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_network_guard",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -1026,8 +1350,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:node_sizing",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_node_sizing",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -1037,8 +1368,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:rpc_failover_plan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_rpc_failover_plan",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -1048,8 +1386,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:stuck_transactions",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_stuck_transactions",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -1059,8 +1404,15 @@
     {
       "entrypoint": "swarm/tools/a28_tools.py",
       "handler": "swarm.tools.a28_tools:validator_slashing_risk",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "chain_validator_slashing_risk",
       "owners": [
+        "A28"
+      ],
+      "required_scopes": [
         "A28"
       ],
       "serving_layers": [
@@ -1070,8 +1422,15 @@
     {
       "entrypoint": "swarm/tools/a16_tools.py",
       "handler": "swarm.tools.a16_tools:blast_radius",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "cloud_blast_radius",
       "owners": [
+        "A16"
+      ],
+      "required_scopes": [
         "A16"
       ],
       "serving_layers": [
@@ -1081,8 +1440,15 @@
     {
       "entrypoint": "swarm/tools/a16_tools.py",
       "handler": "swarm.tools.a16_tools:cell_capacity",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "cloud_cell_capacity",
       "owners": [
+        "A16"
+      ],
+      "required_scopes": [
         "A16"
       ],
       "serving_layers": [
@@ -1092,8 +1458,15 @@
     {
       "entrypoint": "swarm/tools/a16_tools.py",
       "handler": "swarm.tools.a16_tools:cidr_plan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "cloud_cidr_plan",
       "owners": [
+        "A16"
+      ],
+      "required_scopes": [
         "A16"
       ],
       "serving_layers": [
@@ -1103,8 +1476,15 @@
     {
       "entrypoint": "swarm/tools/a16_tools.py",
       "handler": "swarm.tools.a16_tools:composite_availability",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "cloud_composite_availability",
       "owners": [
+        "A16"
+      ],
+      "required_scopes": [
         "A16"
       ],
       "serving_layers": [
@@ -1114,8 +1494,15 @@
     {
       "entrypoint": "swarm/tools/a16_tools.py",
       "handler": "swarm.tools.a16_tools:data_residency",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "cloud_data_residency",
       "owners": [
+        "A16"
+      ],
+      "required_scopes": [
         "A16"
       ],
       "serving_layers": [
@@ -1125,8 +1512,15 @@
     {
       "entrypoint": "swarm/tools/a16_tools.py",
       "handler": "swarm.tools.a16_tools:dr_feasibility",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "cloud_dr_feasibility",
       "owners": [
+        "A16"
+      ],
+      "required_scopes": [
         "A16"
       ],
       "serving_layers": [
@@ -1136,8 +1530,15 @@
     {
       "entrypoint": "swarm/tools/a16_tools.py",
       "handler": "swarm.tools.a16_tools:landing_zone_lint",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "cloud_landing_zone_lint",
       "owners": [
+        "A16"
+      ],
+      "required_scopes": [
         "A16"
       ],
       "serving_layers": [
@@ -1147,8 +1548,15 @@
     {
       "entrypoint": "swarm/tools/a16_tools.py",
       "handler": "swarm.tools.a16_tools:latency_budget",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "cloud_latency_budget",
       "owners": [
+        "A16"
+      ],
+      "required_scopes": [
         "A16"
       ],
       "serving_layers": [
@@ -1158,8 +1566,15 @@
     {
       "entrypoint": "swarm/tools/a16_tools.py",
       "handler": "swarm.tools.a16_tools:managed_vs_self_hosted",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "cloud_managed_vs_self_hosted",
       "owners": [
+        "A16"
+      ],
+      "required_scopes": [
         "A16"
       ],
       "serving_layers": [
@@ -1169,8 +1584,15 @@
     {
       "entrypoint": "swarm/tools/a16_tools.py",
       "handler": "swarm.tools.a16_tools:replica_placement",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "cloud_replica_placement",
       "owners": [
+        "A16"
+      ],
+      "required_scopes": [
         "A16"
       ],
       "serving_layers": [
@@ -1180,8 +1602,15 @@
     {
       "entrypoint": "swarm/tools/a16_tools.py",
       "handler": "swarm.tools.a16_tools:twelve_factor_audit",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "cloud_twelve_factor_audit",
       "owners": [
+        "A16"
+      ],
+      "required_scopes": [
         "A16"
       ],
       "serving_layers": [
@@ -1191,8 +1620,15 @@
     {
       "entrypoint": "swarm/tools/a16_tools.py",
       "handler": "swarm.tools.a16_tools:wellarch_scorecard",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "cloud_wellarch_scorecard",
       "owners": [
+        "A16"
+      ],
+      "required_scopes": [
         "A16"
       ],
       "serving_layers": [
@@ -1202,8 +1638,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:audit_trail",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "custody_audit_trail",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1213,8 +1656,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:ceremony_checklist",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "custody_ceremony_checklist",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1224,8 +1674,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:key_rotation",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "custody_key_rotation",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1235,8 +1692,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:multisig_policy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "custody_multisig_policy",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1246,8 +1710,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:recovery_drill",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "custody_recovery_drill",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1257,8 +1728,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:sanctions_screening",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "custody_sanctions_screening",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1268,8 +1746,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:secret_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 20
+      },
       "name": "custody_secret_scan",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1279,8 +1764,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:shard_distribution",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "custody_shard_distribution",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1290,8 +1782,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:signer_policy_lint",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "custody_signer_policy_lint",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1301,8 +1800,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:timelock_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "custody_timelock_check",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1312,8 +1818,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:travel_rule",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "custody_travel_rule",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1323,8 +1836,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:tx_policy_eval",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "custody_tx_policy_eval",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1334,8 +1854,15 @@
     {
       "entrypoint": "swarm/tools/a30_tools.py",
       "handler": "swarm.tools.a30_tools:wallet_tier_caps",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "custody_wallet_tier_caps",
       "owners": [
+        "A30"
+      ],
+      "required_scopes": [
         "A30"
       ],
       "serving_layers": [
@@ -1345,8 +1872,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:approval_risk",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_approval_risk",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1356,8 +1890,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:chain_config_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_chain_config_check",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1367,8 +1908,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:ens_name_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_ens_name_check",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1378,8 +1926,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:gas_buffer_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_gas_buffer_check",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1389,8 +1944,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:permit_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_permit_check",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1400,8 +1962,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:provider_error_map",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_provider_error_map",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1411,8 +1980,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:rpc_fallback_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_rpc_fallback_check",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1422,8 +1998,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:signing_request_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_signing_request_scan",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1433,8 +2016,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:siwe_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_siwe_check",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1444,8 +2034,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:tx_state_machine",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_tx_state_machine",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1455,8 +2052,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:typed_data_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_typed_data_check",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1466,8 +2070,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:userop_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_userop_check",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1477,8 +2088,15 @@
     {
       "entrypoint": "swarm/tools/a29_tools.py",
       "handler": "swarm.tools.a29_tools:wallet_matrix",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "dapp_wallet_matrix",
       "owners": [
+        "A29"
+      ],
+      "required_scopes": [
         "A29"
       ],
       "serving_layers": [
@@ -1488,8 +2106,15 @@
     {
       "entrypoint": "swarm/tools/a07_tools.py",
       "handler": "swarm.tools.a07_tools:data_contract_field_compat",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "data_contract_field_compat",
       "owners": [
+        "A07"
+      ],
+      "required_scopes": [
         "A07"
       ],
       "serving_layers": [
@@ -1499,8 +2124,15 @@
     {
       "entrypoint": "swarm/tools/a07_tools.py",
       "handler": "swarm.tools.a07_tools:data_destructive_ddl_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "data_destructive_ddl_scan",
       "owners": [
+        "A07"
+      ],
+      "required_scopes": [
         "A07"
       ],
       "serving_layers": [
@@ -1510,8 +2142,15 @@
     {
       "entrypoint": "swarm/tools/batch_06_10.py",
       "handler": "swarm.tools.batch_06_10:migration_down",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "data_down_present",
       "owners": [
+        "A07"
+      ],
+      "required_scopes": [
         "A07"
       ],
       "serving_layers": [
@@ -1521,8 +2160,15 @@
     {
       "entrypoint": "swarm/tools/a07_tools.py",
       "handler": "swarm.tools.a07_tools:data_explain_regression_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "data_explain_regression_check",
       "owners": [
+        "A07"
+      ],
+      "required_scopes": [
         "A07"
       ],
       "serving_layers": [
@@ -1532,8 +2178,15 @@
     {
       "entrypoint": "swarm/tools/a07_tools.py",
       "handler": "swarm.tools.a07_tools:data_fk_cycle_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "data_fk_cycle_check",
       "owners": [
+        "A07"
+      ],
+      "required_scopes": [
         "A07"
       ],
       "serving_layers": [
@@ -1543,8 +2196,15 @@
     {
       "entrypoint": "swarm/tools/a07_tools.py",
       "handler": "swarm.tools.a07_tools:data_index_name_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "data_index_name_check",
       "owners": [
+        "A07"
+      ],
+      "required_scopes": [
         "A07"
       ],
       "serving_layers": [
@@ -1554,8 +2214,15 @@
     {
       "entrypoint": "swarm/tools/a07_tools.py",
       "handler": "swarm.tools.a07_tools:data_lock_risk_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "data_lock_risk_scan",
       "owners": [
+        "A07"
+      ],
+      "required_scopes": [
         "A07"
       ],
       "serving_layers": [
@@ -1565,8 +2232,15 @@
     {
       "entrypoint": "swarm/tools/a07_tools.py",
       "handler": "swarm.tools.a07_tools:data_migration_version_order",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "data_migration_version_order",
       "owners": [
+        "A07"
+      ],
+      "required_scopes": [
         "A07"
       ],
       "serving_layers": [
@@ -1576,8 +2250,15 @@
     {
       "entrypoint": "swarm/tools/a07_tools.py",
       "handler": "swarm.tools.a07_tools:data_not_null_default_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "data_not_null_default_check",
       "owners": [
+        "A07"
+      ],
+      "required_scopes": [
         "A07"
       ],
       "serving_layers": [
@@ -1587,8 +2268,15 @@
     {
       "entrypoint": "swarm/tools/a07_tools.py",
       "handler": "swarm.tools.a07_tools:data_pii_tag_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "data_pii_tag_coverage",
       "owners": [
+        "A07"
+      ],
+      "required_scopes": [
         "A07"
       ],
       "serving_layers": [
@@ -1598,8 +2286,15 @@
     {
       "entrypoint": "swarm/tools/a07_tools.py",
       "handler": "swarm.tools.a07_tools:data_reversible_pair_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "data_reversible_pair_check",
       "owners": [
+        "A07"
+      ],
+      "required_scopes": [
         "A07"
       ],
       "serving_layers": [
@@ -1609,8 +2304,15 @@
     {
       "entrypoint": "swarm/tools/a07_tools.py",
       "handler": "swarm.tools.a07_tools:data_row_count_reconcile",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "data_row_count_reconcile",
       "owners": [
+        "A07"
+      ],
+      "required_scopes": [
         "A07"
       ],
       "serving_layers": [
@@ -1620,8 +2322,15 @@
     {
       "entrypoint": "swarm/tools/batch_11_15.py",
       "handler": "swarm.tools.batch_11_15:build_systems",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "devops_build_systems",
       "owners": [
+        "A11"
+      ],
+      "required_scopes": [
         "A11"
       ],
       "serving_layers": [
@@ -1631,8 +2340,15 @@
     {
       "entrypoint": "swarm/tools/a11_tools.py",
       "handler": "swarm.tools.a11_tools:change_gate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "devops_change_gate",
       "owners": [
+        "A11"
+      ],
+      "required_scopes": [
         "A11"
       ],
       "serving_layers": [
@@ -1642,8 +2358,15 @@
     {
       "entrypoint": "swarm/tools/batch_11_15.py",
       "handler": "swarm.tools.batch_11_15:ci_kind",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "devops_ci_kind",
       "owners": [
+        "A11"
+      ],
+      "required_scopes": [
         "A11"
       ],
       "serving_layers": [
@@ -1653,8 +2376,15 @@
     {
       "entrypoint": "swarm/tools/a11_tools.py",
       "handler": "swarm.tools.a11_tools:cost_overrun",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "devops_cost_overrun",
       "owners": [
+        "A11"
+      ],
+      "required_scopes": [
         "A11"
       ],
       "serving_layers": [
@@ -1664,8 +2394,15 @@
     {
       "entrypoint": "swarm/tools/a11_tools.py",
       "handler": "swarm.tools.a11_tools:deploy_gate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "devops_deploy_gate",
       "owners": [
+        "A11"
+      ],
+      "required_scopes": [
         "A11"
       ],
       "serving_layers": [
@@ -1675,8 +2412,15 @@
     {
       "entrypoint": "swarm/tools/a11_tools.py",
       "handler": "swarm.tools.a11_tools:drift_count",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "devops_drift_count",
       "owners": [
+        "A11"
+      ],
+      "required_scopes": [
         "A11"
       ],
       "serving_layers": [
@@ -1686,8 +2430,15 @@
     {
       "entrypoint": "swarm/tools/a11_tools.py",
       "handler": "swarm.tools.a11_tools:env_tier",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "devops_env_tier",
       "owners": [
+        "A11"
+      ],
+      "required_scopes": [
         "A11"
       ],
       "serving_layers": [
@@ -1697,8 +2448,15 @@
     {
       "entrypoint": "swarm/tools/a11_tools.py",
       "handler": "swarm.tools.a11_tools:freeze_window",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "devops_freeze_window",
       "owners": [
+        "A11"
+      ],
+      "required_scopes": [
         "A11"
       ],
       "serving_layers": [
@@ -1708,8 +2466,15 @@
     {
       "entrypoint": "swarm/tools/a11_tools.py",
       "handler": "swarm.tools.a11_tools:image_tag_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "devops_image_tag_check",
       "owners": [
+        "A11"
+      ],
+      "required_scopes": [
         "A11"
       ],
       "serving_layers": [
@@ -1719,8 +2484,15 @@
     {
       "entrypoint": "swarm/tools/a11_tools.py",
       "handler": "swarm.tools.a11_tools:provenance_gate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "devops_provenance_gate",
       "owners": [
+        "A11"
+      ],
+      "required_scopes": [
         "A11"
       ],
       "serving_layers": [
@@ -1730,8 +2502,15 @@
     {
       "entrypoint": "swarm/tools/a11_tools.py",
       "handler": "swarm.tools.a11_tools:rollback_target",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "devops_rollback_target",
       "owners": [
+        "A11"
+      ],
+      "required_scopes": [
         "A11"
       ],
       "serving_layers": [
@@ -1741,8 +2520,15 @@
     {
       "entrypoint": "swarm/tools/a11_tools.py",
       "handler": "swarm.tools.a11_tools:tf_blast_radius",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "devops_tf_blast_radius",
       "owners": [
+        "A11"
+      ],
+      "required_scopes": [
         "A11"
       ],
       "serving_layers": [
@@ -1752,8 +2538,15 @@
     {
       "entrypoint": "swarm/tools/a15_tools.py",
       "handler": "swarm.tools.a15_tools:docs_adr_render_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_adr_render_coverage",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1763,8 +2556,15 @@
     {
       "entrypoint": "swarm/tools/a15_tools.py",
       "handler": "swarm.tools.a15_tools:docs_anchor_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_anchor_check",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1774,8 +2574,15 @@
     {
       "entrypoint": "swarm/tools/a15_tools.py",
       "handler": "swarm.tools.a15_tools:docs_api_endpoint_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_api_endpoint_coverage",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1785,8 +2592,15 @@
     {
       "entrypoint": "swarm/tools/a15_tools.py",
       "handler": "swarm.tools.a15_tools:docs_changelog_section_order",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_changelog_section_order",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1796,8 +2610,15 @@
     {
       "entrypoint": "swarm/tools/a15_tools.py",
       "handler": "swarm.tools.a15_tools:docs_conventional_groups",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_conventional_groups",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1807,8 +2628,15 @@
     {
       "entrypoint": "swarm/tools/a15_tools.py",
       "handler": "swarm.tools.a15_tools:docs_digest_staleness",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_digest_staleness",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1818,8 +2646,15 @@
     {
       "entrypoint": "swarm/tools/a15_tools.py",
       "handler": "swarm.tools.a15_tools:docs_flesch_grade",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_flesch_grade",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1829,8 +2664,15 @@
     {
       "entrypoint": "swarm/tools/batch_11_15.py",
       "handler": "swarm.tools.batch_11_15:heading_order",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_heading_order",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1840,8 +2682,15 @@
     {
       "entrypoint": "swarm/tools/a15_tools.py",
       "handler": "swarm.tools.a15_tools:docs_link_targets",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_link_targets",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1851,8 +2700,15 @@
     {
       "entrypoint": "swarm/tools/a15_tools.py",
       "handler": "swarm.tools.a15_tools:docs_runbook_schema_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_runbook_schema_check",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1862,8 +2718,15 @@
     {
       "entrypoint": "swarm/tools/a15_tools.py",
       "handler": "swarm.tools.a15_tools:docs_runbook_verified_ratio",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_runbook_verified_ratio",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1873,8 +2736,15 @@
     {
       "entrypoint": "swarm/tools/a15_tools.py",
       "handler": "swarm.tools.a15_tools:docs_stale_doc_age",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_stale_doc_age",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1884,8 +2754,15 @@
     {
       "entrypoint": "swarm/tools/a15_tools.py",
       "handler": "swarm.tools.a15_tools:docs_terminology_drift",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "docs_terminology_drift",
       "owners": [
+        "A15"
+      ],
+      "required_scopes": [
         "A15"
       ],
       "serving_layers": [
@@ -1895,8 +2772,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:asyncapi_lint",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 10
+      },
       "name": "event_asyncapi_lint",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -1906,8 +2790,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:cloudevents_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "event_cloudevents_check",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -1917,8 +2808,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:dlq_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "event_dlq_coverage",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -1928,8 +2826,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:function_sizing",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "event_function_sizing",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -1939,8 +2844,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:idempotency_window",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "event_idempotency_window",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -1950,8 +2862,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:lag_assessment",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "event_lag_assessment",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -1961,8 +2880,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:ordering_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "event_ordering_check",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -1972,8 +2898,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:partition_plan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "event_partition_plan",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -1983,8 +2916,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:retention_replay",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "event_retention_replay",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -1994,8 +2934,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:retry_schedule",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "event_retry_schedule",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -2005,8 +2952,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:saga_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "event_saga_coverage",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -2016,8 +2970,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:scaler_sanity",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "event_scaler_sanity",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -2027,8 +2988,15 @@
     {
       "entrypoint": "swarm/tools/a19_tools.py",
       "handler": "swarm.tools.a19_tools:schema_compat",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 10
+      },
       "name": "event_schema_compat",
       "owners": [
+        "A19"
+      ],
+      "required_scopes": [
         "A19"
       ],
       "serving_layers": [
@@ -2038,8 +3006,15 @@
     {
       "entrypoint": "swarm/tools/batch_06_10.py",
       "handler": "swarm.tools.batch_06_10:a11y_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "fe_a11y_scan",
       "owners": [
+        "A06"
+      ],
+      "required_scopes": [
         "A06"
       ],
       "serving_layers": [
@@ -2049,8 +3024,15 @@
     {
       "entrypoint": "swarm/tools/a06_tools.py",
       "handler": "swarm.tools.a06_tools:fe_alt_text_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "fe_alt_text_check",
       "owners": [
+        "A06"
+      ],
+      "required_scopes": [
         "A06"
       ],
       "serving_layers": [
@@ -2060,8 +3042,15 @@
     {
       "entrypoint": "swarm/tools/a06_tools.py",
       "handler": "swarm.tools.a06_tools:fe_bundle_budget_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "fe_bundle_budget_check",
       "owners": [
+        "A06"
+      ],
+      "required_scopes": [
         "A06"
       ],
       "serving_layers": [
@@ -2071,8 +3060,15 @@
     {
       "entrypoint": "swarm/tools/a06_tools.py",
       "handler": "swarm.tools.a06_tools:fe_client_security_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "fe_client_security_scan",
       "owners": [
+        "A06"
+      ],
+      "required_scopes": [
         "A06"
       ],
       "serving_layers": [
@@ -2082,8 +3078,15 @@
     {
       "entrypoint": "swarm/tools/a06_tools.py",
       "handler": "swarm.tools.a06_tools:fe_cwv_budget_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "fe_cwv_budget_check",
       "owners": [
+        "A06"
+      ],
+      "required_scopes": [
         "A06"
       ],
       "serving_layers": [
@@ -2093,8 +3096,15 @@
     {
       "entrypoint": "swarm/tools/a06_tools.py",
       "handler": "swarm.tools.a06_tools:fe_form_label_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "fe_form_label_check",
       "owners": [
+        "A06"
+      ],
+      "required_scopes": [
         "A06"
       ],
       "serving_layers": [
@@ -2104,8 +3114,15 @@
     {
       "entrypoint": "swarm/tools/a06_tools.py",
       "handler": "swarm.tools.a06_tools:fe_heading_sequence_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "fe_heading_sequence_check",
       "owners": [
+        "A06"
+      ],
+      "required_scopes": [
         "A06"
       ],
       "serving_layers": [
@@ -2115,8 +3132,15 @@
     {
       "entrypoint": "swarm/tools/a06_tools.py",
       "handler": "swarm.tools.a06_tools:fe_prop_type_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "fe_prop_type_coverage",
       "owners": [
+        "A06"
+      ],
+      "required_scopes": [
         "A06"
       ],
       "serving_layers": [
@@ -2126,8 +3150,15 @@
     {
       "entrypoint": "swarm/tools/a06_tools.py",
       "handler": "swarm.tools.a06_tools:fe_state_parity_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "fe_state_parity_check",
       "owners": [
+        "A06"
+      ],
+      "required_scopes": [
         "A06"
       ],
       "serving_layers": [
@@ -2137,8 +3168,15 @@
     {
       "entrypoint": "swarm/tools/a06_tools.py",
       "handler": "swarm.tools.a06_tools:fe_tab_order_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "fe_tab_order_check",
       "owners": [
+        "A06"
+      ],
+      "required_scopes": [
         "A06"
       ],
       "serving_layers": [
@@ -2148,8 +3186,15 @@
     {
       "entrypoint": "swarm/tools/a06_tools.py",
       "handler": "swarm.tools.a06_tools:fe_target_size_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "fe_target_size_check",
       "owners": [
+        "A06"
+      ],
+      "required_scopes": [
         "A06"
       ],
       "serving_layers": [
@@ -2159,8 +3204,15 @@
     {
       "entrypoint": "swarm/tools/a06_tools.py",
       "handler": "swarm.tools.a06_tools:fe_token_literal_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "fe_token_literal_scan",
       "owners": [
+        "A06"
+      ],
+      "required_scopes": [
         "A06"
       ],
       "serving_layers": [
@@ -2170,8 +3222,15 @@
     {
       "entrypoint": "swarm/tools/a20_tools.py",
       "handler": "swarm.tools.a20_tools:budget_burn",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "finops_budget_burn",
       "owners": [
+        "A20"
+      ],
+      "required_scopes": [
         "A20"
       ],
       "serving_layers": [
@@ -2181,8 +3240,15 @@
     {
       "entrypoint": "swarm/tools/a20_tools.py",
       "handler": "swarm.tools.a20_tools:carbon_estimate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "finops_carbon_estimate",
       "owners": [
+        "A20"
+      ],
+      "required_scopes": [
         "A20"
       ],
       "serving_layers": [
@@ -2192,8 +3258,15 @@
     {
       "entrypoint": "swarm/tools/a20_tools.py",
       "handler": "swarm.tools.a20_tools:commitment_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "finops_commitment_coverage",
       "owners": [
+        "A20"
+      ],
+      "required_scopes": [
         "A20"
       ],
       "serving_layers": [
@@ -2203,8 +3276,15 @@
     {
       "entrypoint": "swarm/tools/a20_tools.py",
       "handler": "swarm.tools.a20_tools:egress_cost",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "finops_egress_cost",
       "owners": [
+        "A20"
+      ],
+      "required_scopes": [
         "A20"
       ],
       "serving_layers": [
@@ -2214,8 +3294,15 @@
     {
       "entrypoint": "swarm/tools/a20_tools.py",
       "handler": "swarm.tools.a20_tools:idle_resources",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "finops_idle_resources",
       "owners": [
+        "A20"
+      ],
+      "required_scopes": [
         "A20"
       ],
       "serving_layers": [
@@ -2225,8 +3312,15 @@
     {
       "entrypoint": "swarm/tools/a20_tools.py",
       "handler": "swarm.tools.a20_tools:rightsize",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "finops_rightsize",
       "owners": [
+        "A20"
+      ],
+      "required_scopes": [
         "A20"
       ],
       "serving_layers": [
@@ -2236,8 +3330,15 @@
     {
       "entrypoint": "swarm/tools/a20_tools.py",
       "handler": "swarm.tools.a20_tools:showback",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "finops_showback",
       "owners": [
+        "A20"
+      ],
+      "required_scopes": [
         "A20"
       ],
       "serving_layers": [
@@ -2247,8 +3348,15 @@
     {
       "entrypoint": "swarm/tools/a20_tools.py",
       "handler": "swarm.tools.a20_tools:spend_anomaly",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "finops_spend_anomaly",
       "owners": [
+        "A20"
+      ],
+      "required_scopes": [
         "A20"
       ],
       "serving_layers": [
@@ -2258,8 +3366,15 @@
     {
       "entrypoint": "swarm/tools/a20_tools.py",
       "handler": "swarm.tools.a20_tools:spot_suitability",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "finops_spot_suitability",
       "owners": [
+        "A20"
+      ],
+      "required_scopes": [
         "A20"
       ],
       "serving_layers": [
@@ -2269,8 +3384,15 @@
     {
       "entrypoint": "swarm/tools/a20_tools.py",
       "handler": "swarm.tools.a20_tools:storage_tiering",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "finops_storage_tiering",
       "owners": [
+        "A20"
+      ],
+      "required_scopes": [
         "A20"
       ],
       "serving_layers": [
@@ -2280,8 +3402,15 @@
     {
       "entrypoint": "swarm/tools/a20_tools.py",
       "handler": "swarm.tools.a20_tools:tag_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "finops_tag_coverage",
       "owners": [
+        "A20"
+      ],
+      "required_scopes": [
         "A20"
       ],
       "serving_layers": [
@@ -2291,8 +3420,15 @@
     {
       "entrypoint": "swarm/tools/a20_tools.py",
       "handler": "swarm.tools.a20_tools:unit_cost",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "finops_unit_cost",
       "owners": [
+        "A20"
+      ],
+      "required_scopes": [
         "A20"
       ],
       "serving_layers": [
@@ -2302,8 +3438,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:app_sync_policy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_app_sync_policy",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2313,8 +3456,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:appset_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_appset_check",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2324,8 +3474,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:canary_verdict",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_canary_verdict",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2335,8 +3492,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:drift_classify",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_drift_classify",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2346,8 +3510,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:helm_values_drift",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_helm_values_drift",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2357,8 +3528,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:image_policy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_image_policy",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2368,8 +3546,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:kustomize_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_kustomize_check",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2379,8 +3564,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:promotion_gate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_promotion_gate",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2390,8 +3582,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:prune_risk",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_prune_risk",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2401,8 +3600,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:repo_layout",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_repo_layout",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2412,8 +3618,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:rollout_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_rollout_check",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2423,8 +3636,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:secret_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_secret_scan",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2434,8 +3654,15 @@
     {
       "entrypoint": "swarm/tools/a22_tools.py",
       "handler": "swarm.tools.a22_tools:sync_wave_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "gitops_sync_wave_check",
       "owners": [
+        "A22"
+      ],
+      "required_scopes": [
         "A22"
       ],
       "serving_layers": [
@@ -2445,8 +3672,15 @@
     {
       "entrypoint": "swarm/tools/a21_tools.py",
       "handler": "swarm.tools.a21_tools:addon_compatibility",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "k8s_addon_compatibility",
       "owners": [
+        "A21"
+      ],
+      "required_scopes": [
         "A21"
       ],
       "serving_layers": [
@@ -2456,8 +3690,15 @@
     {
       "entrypoint": "swarm/tools/a21_tools.py",
       "handler": "swarm.tools.a21_tools:autoscaler_sanity",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "k8s_autoscaler_sanity",
       "owners": [
+        "A21"
+      ],
+      "required_scopes": [
         "A21"
       ],
       "serving_layers": [
@@ -2467,8 +3708,15 @@
     {
       "entrypoint": "swarm/tools/a21_tools.py",
       "handler": "swarm.tools.a21_tools:cert_expiry",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "k8s_cert_expiry",
       "owners": [
+        "A21"
+      ],
+      "required_scopes": [
         "A21"
       ],
       "serving_layers": [
@@ -2478,8 +3726,15 @@
     {
       "entrypoint": "swarm/tools/a21_tools.py",
       "handler": "swarm.tools.a21_tools:deprecated_api_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "k8s_deprecated_api_scan",
       "owners": [
+        "A21"
+      ],
+      "required_scopes": [
         "A21"
       ],
       "serving_layers": [
@@ -2489,8 +3744,15 @@
     {
       "entrypoint": "swarm/tools/a21_tools.py",
       "handler": "swarm.tools.a21_tools:drain_feasibility",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "k8s_drain_feasibility",
       "owners": [
+        "A21"
+      ],
+      "required_scopes": [
         "A21"
       ],
       "serving_layers": [
@@ -2500,8 +3762,15 @@
     {
       "entrypoint": "swarm/tools/a21_tools.py",
       "handler": "swarm.tools.a21_tools:etcd_health",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "k8s_etcd_health",
       "owners": [
+        "A21"
+      ],
+      "required_scopes": [
         "A21"
       ],
       "serving_layers": [
@@ -2511,8 +3780,15 @@
     {
       "entrypoint": "swarm/tools/a21_tools.py",
       "handler": "swarm.tools.a21_tools:fleet_drift",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "k8s_fleet_drift",
       "owners": [
+        "A21"
+      ],
+      "required_scopes": [
         "A21"
       ],
       "serving_layers": [
@@ -2522,8 +3798,15 @@
     {
       "entrypoint": "swarm/tools/a21_tools.py",
       "handler": "swarm.tools.a21_tools:maintenance_window",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "k8s_maintenance_window",
       "owners": [
+        "A21"
+      ],
+      "required_scopes": [
         "A21"
       ],
       "serving_layers": [
@@ -2533,8 +3816,15 @@
     {
       "entrypoint": "swarm/tools/a21_tools.py",
       "handler": "swarm.tools.a21_tools:nodepool_capacity",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "k8s_nodepool_capacity",
       "owners": [
+        "A21"
+      ],
+      "required_scopes": [
         "A21"
       ],
       "serving_layers": [
@@ -2544,8 +3834,15 @@
     {
       "entrypoint": "swarm/tools/a21_tools.py",
       "handler": "swarm.tools.a21_tools:quota_fit",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "k8s_quota_fit",
       "owners": [
+        "A21"
+      ],
+      "required_scopes": [
         "A21"
       ],
       "serving_layers": [
@@ -2555,8 +3852,15 @@
     {
       "entrypoint": "swarm/tools/a21_tools.py",
       "handler": "swarm.tools.a21_tools:upgrade_plan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "k8s_upgrade_plan",
       "owners": [
+        "A21"
+      ],
+      "required_scopes": [
         "A21"
       ],
       "serving_layers": [
@@ -2566,8 +3870,15 @@
     {
       "entrypoint": "swarm/tools/a21_tools.py",
       "handler": "swarm.tools.a21_tools:version_skew",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "k8s_version_skew",
       "owners": [
+        "A21"
+      ],
+      "required_scopes": [
         "A21"
       ],
       "serving_layers": [
@@ -2577,8 +3888,15 @@
     {
       "entrypoint": "swarm/tools/a24_tools.py",
       "handler": "swarm.tools.a24_tools:admission_policy_lint",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "kpol_admission_policy_lint",
       "owners": [
+        "A24"
+      ],
+      "required_scopes": [
         "A24"
       ],
       "serving_layers": [
@@ -2588,8 +3906,15 @@
     {
       "entrypoint": "swarm/tools/a24_tools.py",
       "handler": "swarm.tools.a24_tools:audit_policy_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "kpol_audit_policy_check",
       "owners": [
+        "A24"
+      ],
+      "required_scopes": [
         "A24"
       ],
       "serving_layers": [
@@ -2599,8 +3924,15 @@
     {
       "entrypoint": "swarm/tools/a24_tools.py",
       "handler": "swarm.tools.a24_tools:cis_score",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "kpol_cis_score",
       "owners": [
+        "A24"
+      ],
+      "required_scopes": [
         "A24"
       ],
       "serving_layers": [
@@ -2610,8 +3942,15 @@
     {
       "entrypoint": "swarm/tools/a24_tools.py",
       "handler": "swarm.tools.a24_tools:exception_register_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "kpol_exception_register_check",
       "owners": [
+        "A24"
+      ],
+      "required_scopes": [
         "A24"
       ],
       "serving_layers": [
@@ -2621,8 +3960,15 @@
     {
       "entrypoint": "swarm/tools/a24_tools.py",
       "handler": "swarm.tools.a24_tools:image_admission_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "kpol_image_admission_check",
       "owners": [
+        "A24"
+      ],
+      "required_scopes": [
         "A24"
       ],
       "serving_layers": [
@@ -2632,8 +3978,15 @@
     {
       "entrypoint": "swarm/tools/a24_tools.py",
       "handler": "swarm.tools.a24_tools:pss_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "kpol_pss_check",
       "owners": [
+        "A24"
+      ],
+      "required_scopes": [
         "A24"
       ],
       "serving_layers": [
@@ -2643,8 +3996,15 @@
     {
       "entrypoint": "swarm/tools/a24_tools.py",
       "handler": "swarm.tools.a24_tools:rbac_effective_access",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "kpol_rbac_effective_access",
       "owners": [
+        "A24"
+      ],
+      "required_scopes": [
         "A24"
       ],
       "serving_layers": [
@@ -2654,8 +4014,15 @@
     {
       "entrypoint": "swarm/tools/a24_tools.py",
       "handler": "swarm.tools.a24_tools:rbac_risk_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "kpol_rbac_risk_scan",
       "owners": [
+        "A24"
+      ],
+      "required_scopes": [
         "A24"
       ],
       "serving_layers": [
@@ -2665,8 +4032,15 @@
     {
       "entrypoint": "swarm/tools/a24_tools.py",
       "handler": "swarm.tools.a24_tools:runtime_rule_lint",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "kpol_runtime_rule_lint",
       "owners": [
+        "A24"
+      ],
+      "required_scopes": [
         "A24"
       ],
       "serving_layers": [
@@ -2676,8 +4050,15 @@
     {
       "entrypoint": "swarm/tools/a24_tools.py",
       "handler": "swarm.tools.a24_tools:sa_token_audit",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "kpol_sa_token_audit",
       "owners": [
+        "A24"
+      ],
+      "required_scopes": [
         "A24"
       ],
       "serving_layers": [
@@ -2687,8 +4068,15 @@
     {
       "entrypoint": "swarm/tools/a24_tools.py",
       "handler": "swarm.tools.a24_tools:secret_exposure_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "kpol_secret_exposure_check",
       "owners": [
+        "A24"
+      ],
+      "required_scopes": [
         "A24"
       ],
       "serving_layers": [
@@ -2698,8 +4086,15 @@
     {
       "entrypoint": "swarm/tools/a24_tools.py",
       "handler": "swarm.tools.a24_tools:tenant_isolation_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "kpol_tenant_isolation_check",
       "owners": [
+        "A24"
+      ],
+      "required_scopes": [
         "A24"
       ],
       "serving_layers": [
@@ -2709,8 +4104,15 @@
     {
       "entrypoint": "swarm/tools/a14_tools.py",
       "handler": "swarm.tools.a14_tools:changelog_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "maint_changelog_check",
       "owners": [
+        "A14"
+      ],
+      "required_scopes": [
         "A14"
       ],
       "serving_layers": [
@@ -2720,8 +4122,15 @@
     {
       "entrypoint": "swarm/tools/a14_tools.py",
       "handler": "swarm.tools.a14_tools:debt_priority",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "maint_debt_priority",
       "owners": [
+        "A14"
+      ],
+      "required_scopes": [
         "A14"
       ],
       "serving_layers": [
@@ -2731,8 +4140,15 @@
     {
       "entrypoint": "swarm/tools/a14_tools.py",
       "handler": "swarm.tools.a14_tools:eol_distance",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "maint_eol_distance",
       "owners": [
+        "A14"
+      ],
+      "required_scopes": [
         "A14"
       ],
       "serving_layers": [
@@ -2742,8 +4158,15 @@
     {
       "entrypoint": "swarm/tools/a14_tools.py",
       "handler": "swarm.tools.a14_tools:hotfix_decision",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "maint_hotfix_decision",
       "owners": [
+        "A14"
+      ],
+      "required_scopes": [
         "A14"
       ],
       "serving_layers": [
@@ -2753,8 +4176,15 @@
     {
       "entrypoint": "swarm/tools/a14_tools.py",
       "handler": "swarm.tools.a14_tools:license_change",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "maint_license_change",
       "owners": [
+        "A14"
+      ],
+      "required_scopes": [
         "A14"
       ],
       "serving_layers": [
@@ -2764,8 +4194,15 @@
     {
       "entrypoint": "swarm/tools/a14_tools.py",
       "handler": "swarm.tools.a14_tools:patch_deadline",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "maint_patch_deadline",
       "owners": [
+        "A14"
+      ],
+      "required_scopes": [
         "A14"
       ],
       "serving_layers": [
@@ -2775,8 +4212,15 @@
     {
       "entrypoint": "swarm/tools/a14_tools.py",
       "handler": "swarm.tools.a14_tools:patch_priority",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "maint_patch_priority",
       "owners": [
+        "A14"
+      ],
+      "required_scopes": [
         "A14"
       ],
       "serving_layers": [
@@ -2786,8 +4230,15 @@
     {
       "entrypoint": "swarm/tools/a14_tools.py",
       "handler": "swarm.tools.a14_tools:semver_bump",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "maint_semver_bump",
       "owners": [
+        "A14"
+      ],
+      "required_scopes": [
         "A14"
       ],
       "serving_layers": [
@@ -2797,8 +4248,15 @@
     {
       "entrypoint": "swarm/tools/batch_11_15.py",
       "handler": "swarm.tools.batch_11_15:spec_pin",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "maint_spec_pin",
       "owners": [
+        "A14"
+      ],
+      "required_scopes": [
         "A14"
       ],
       "serving_layers": [
@@ -2808,8 +4266,15 @@
     {
       "entrypoint": "swarm/tools/a14_tools.py",
       "handler": "swarm.tools.a14_tools:stale_age",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "maint_stale_age",
       "owners": [
+        "A14"
+      ],
+      "required_scopes": [
         "A14"
       ],
       "serving_layers": [
@@ -2819,8 +4284,15 @@
     {
       "entrypoint": "swarm/tools/a14_tools.py",
       "handler": "swarm.tools.a14_tools:unpinned_count",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "maint_unpinned_count",
       "owners": [
+        "A14"
+      ],
+      "required_scopes": [
         "A14"
       ],
       "serving_layers": [
@@ -2830,8 +4302,15 @@
     {
       "entrypoint": "swarm/tools/a14_tools.py",
       "handler": "swarm.tools.a14_tools:version_affected",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "maint_version_affected",
       "owners": [
+        "A14"
+      ],
+      "required_scopes": [
         "A14"
       ],
       "serving_layers": [
@@ -2841,8 +4320,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:authz_lint",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "mesh_authz_lint",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2852,8 +4338,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:cidr_overlap",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 10
+      },
       "name": "mesh_cidr_overlap",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2863,8 +4356,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:destination_policy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "mesh_destination_policy",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2874,8 +4374,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:dns_ndots",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "mesh_dns_ndots",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2885,8 +4392,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:egress_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "mesh_egress_coverage",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2896,8 +4410,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:gateway_api_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 10
+      },
       "name": "mesh_gateway_api_check",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2907,8 +4428,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:ingress_tls",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "mesh_ingress_tls",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2918,8 +4446,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:mtls_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 10
+      },
       "name": "mesh_mtls_coverage",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2929,8 +4464,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:netpol_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 10
+      },
       "name": "mesh_netpol_coverage",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2940,8 +4482,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:netpol_reachability",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 10
+      },
       "name": "mesh_netpol_reachability",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2951,8 +4500,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:retry_amplification",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "mesh_retry_amplification",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2962,8 +4518,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:timeout_hierarchy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "mesh_timeout_hierarchy",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2973,8 +4536,15 @@
     {
       "entrypoint": "swarm/tools/a23_tools.py",
       "handler": "swarm.tools.a23_tools:traffic_split",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "mesh_traffic_split",
       "owners": [
+        "A23"
+      ],
+      "required_scopes": [
         "A23"
       ],
       "serving_layers": [
@@ -2984,8 +4554,15 @@
     {
       "entrypoint": "swarm/tools/a13_tools.py",
       "handler": "swarm.tools.a13_tools:alert_fatigue",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "obs_alert_fatigue",
       "owners": [
+        "A13"
+      ],
+      "required_scopes": [
         "A13"
       ],
       "serving_layers": [
@@ -2995,8 +4572,15 @@
     {
       "entrypoint": "swarm/tools/a13_tools.py",
       "handler": "swarm.tools.a13_tools:budget_remaining",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "obs_budget_remaining",
       "owners": [
+        "A13"
+      ],
+      "required_scopes": [
         "A13"
       ],
       "serving_layers": [
@@ -3006,8 +4590,15 @@
     {
       "entrypoint": "swarm/tools/a13_tools.py",
       "handler": "swarm.tools.a13_tools:cardinality_estimate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "obs_cardinality_estimate",
       "owners": [
+        "A13"
+      ],
+      "required_scopes": [
         "A13"
       ],
       "serving_layers": [
@@ -3017,8 +4608,15 @@
     {
       "entrypoint": "swarm/tools/a13_tools.py",
       "handler": "swarm.tools.a13_tools:dashboard_staleness",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "obs_dashboard_staleness",
       "owners": [
+        "A13"
+      ],
+      "required_scopes": [
         "A13"
       ],
       "serving_layers": [
@@ -3028,8 +4626,15 @@
     {
       "entrypoint": "swarm/tools/batch_11_15.py",
       "handler": "swarm.tools.batch_11_15:error_burn",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "obs_error_burn",
       "owners": [
+        "A13"
+      ],
+      "required_scopes": [
         "A13"
       ],
       "serving_layers": [
@@ -3039,8 +4644,15 @@
     {
       "entrypoint": "swarm/tools/a13_tools.py",
       "handler": "swarm.tools.a13_tools:escalation_due",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "obs_escalation_due",
       "owners": [
+        "A13"
+      ],
+      "required_scopes": [
         "A13"
       ],
       "serving_layers": [
@@ -3050,8 +4662,15 @@
     {
       "entrypoint": "swarm/tools/a13_tools.py",
       "handler": "swarm.tools.a13_tools:incident_timing",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "obs_incident_mttd_mttr",
       "owners": [
+        "A13"
+      ],
+      "required_scopes": [
         "A13"
       ],
       "serving_layers": [
@@ -3061,8 +4680,15 @@
     {
       "entrypoint": "swarm/tools/a13_tools.py",
       "handler": "swarm.tools.a13_tools:ingestion_lag_p95",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "obs_ingestion_lag_p95",
       "owners": [
+        "A13"
+      ],
+      "required_scopes": [
         "A13"
       ],
       "serving_layers": [
@@ -3072,8 +4698,15 @@
     {
       "entrypoint": "swarm/tools/a13_tools.py",
       "handler": "swarm.tools.a13_tools:mitigation_gate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "obs_mitigation_gate",
       "owners": [
+        "A13"
+      ],
+      "required_scopes": [
         "A13"
       ],
       "serving_layers": [
@@ -3083,8 +4716,15 @@
     {
       "entrypoint": "swarm/tools/a13_tools.py",
       "handler": "swarm.tools.a13_tools:multiwindow_alert",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "obs_multiwindow_alert",
       "owners": [
+        "A13"
+      ],
+      "required_scopes": [
         "A13"
       ],
       "serving_layers": [
@@ -3094,8 +4734,15 @@
     {
       "entrypoint": "swarm/tools/a13_tools.py",
       "handler": "swarm.tools.a13_tools:probe_availability",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "obs_probe_availability",
       "owners": [
+        "A13"
+      ],
+      "required_scopes": [
         "A13"
       ],
       "serving_layers": [
@@ -3105,8 +4752,15 @@
     {
       "entrypoint": "swarm/tools/a13_tools.py",
       "handler": "swarm.tools.a13_tools:runbook_link_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "obs_runbook_link_coverage",
       "owners": [
+        "A13"
+      ],
+      "required_scopes": [
         "A13"
       ],
       "serving_layers": [
@@ -3116,8 +4770,15 @@
     {
       "entrypoint": "swarm/tools/batch_01_05.py",
       "handler": "swarm.tools.batch_01_05:assign",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "orch_assign",
       "owners": [
+        "A01"
+      ],
+      "required_scopes": [
         "A01"
       ],
       "serving_layers": [
@@ -3127,8 +4788,15 @@
     {
       "entrypoint": "swarm/tools/batch_01_05.py",
       "handler": "swarm.tools.batch_01_05:budget_class",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "orch_budget_class",
       "owners": [
+        "A01"
+      ],
+      "required_scopes": [
         "A01"
       ],
       "serving_layers": [
@@ -3138,8 +4806,15 @@
     {
       "entrypoint": "swarm/tools/a01_tools.py",
       "handler": "swarm.tools.a01_tools:budget_guard",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "orch_budget_guard",
       "owners": [
+        "A01"
+      ],
+      "required_scopes": [
         "A01"
       ],
       "serving_layers": [
@@ -3149,8 +4824,15 @@
     {
       "entrypoint": "swarm/tools/a01_tools.py",
       "handler": "swarm.tools.a01_tools:dag_blocked",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "orch_dag_blocked",
       "owners": [
+        "A01"
+      ],
+      "required_scopes": [
         "A01"
       ],
       "serving_layers": [
@@ -3160,8 +4842,15 @@
     {
       "entrypoint": "swarm/tools/batch_01_05.py",
       "handler": "swarm.tools.batch_01_05:dag_order",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "orch_dag_order",
       "owners": [
+        "A01"
+      ],
+      "required_scopes": [
         "A01"
       ],
       "serving_layers": [
@@ -3171,8 +4860,15 @@
     {
       "entrypoint": "swarm/tools/a01_tools.py",
       "handler": "swarm.tools.a01_tools:dispatch_batch",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "orch_dispatch_batch",
       "owners": [
+        "A01"
+      ],
+      "required_scopes": [
         "A01"
       ],
       "serving_layers": [
@@ -3182,8 +4878,15 @@
     {
       "entrypoint": "swarm/tools/a01_tools.py",
       "handler": "swarm.tools.a01_tools:gate_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "orch_gate_coverage",
       "owners": [
+        "A01"
+      ],
+      "required_scopes": [
         "A01"
       ],
       "serving_layers": [
@@ -3193,8 +4896,15 @@
     {
       "entrypoint": "swarm/tools/batch_01_05.py",
       "handler": "swarm.tools.batch_01_05:plan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "orch_plan",
       "owners": [
+        "A01"
+      ],
+      "required_scopes": [
         "A01"
       ],
       "serving_layers": [
@@ -3204,8 +4914,15 @@
     {
       "entrypoint": "swarm/tools/batch_01_05.py",
       "handler": "swarm.tools.batch_01_05:reconcile",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "orch_reconcile",
       "owners": [
+        "A01"
+      ],
+      "required_scopes": [
         "A01"
       ],
       "serving_layers": [
@@ -3215,8 +4932,15 @@
     {
       "entrypoint": "swarm/tools/orch_registry_ping.py",
       "handler": "swarm.tools.orch_registry_ping:call",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "orch_registry_ping",
       "owners": [
+        "A01"
+      ],
+      "required_scopes": [
         "A01"
       ],
       "serving_layers": [
@@ -3226,8 +4950,15 @@
     {
       "entrypoint": "swarm/tools/a01_tools.py",
       "handler": "swarm.tools.a01_tools:rework_bound",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "orch_rework_bound",
       "owners": [
+        "A01"
+      ],
+      "required_scopes": [
         "A01"
       ],
       "serving_layers": [
@@ -3237,8 +4968,15 @@
     {
       "entrypoint": "swarm/tools/batch_01_05.py",
       "handler": "swarm.tools.batch_01_05:run",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "orch_run",
       "owners": [
+        "A01"
+      ],
+      "required_scopes": [
         "A01"
       ],
       "serving_layers": [
@@ -3248,8 +4986,15 @@
     {
       "entrypoint": "swarm/tools/a17_tools.py",
       "handler": "swarm.tools.a17_tools:api_deprecation",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "plat_api_deprecation",
       "owners": [
+        "A17"
+      ],
+      "required_scopes": [
         "A17"
       ],
       "serving_layers": [
@@ -3259,8 +5004,15 @@
     {
       "entrypoint": "swarm/tools/a17_tools.py",
       "handler": "swarm.tools.a17_tools:catalog_graph",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 10
+      },
       "name": "plat_catalog_graph",
       "owners": [
+        "A17"
+      ],
+      "required_scopes": [
         "A17"
       ],
       "serving_layers": [
@@ -3270,8 +5022,15 @@
     {
       "entrypoint": "swarm/tools/a17_tools.py",
       "handler": "swarm.tools.a17_tools:catalog_lint",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "plat_catalog_lint",
       "owners": [
+        "A17"
+      ],
+      "required_scopes": [
         "A17"
       ],
       "serving_layers": [
@@ -3281,8 +5040,15 @@
     {
       "entrypoint": "swarm/tools/a17_tools.py",
       "handler": "swarm.tools.a17_tools:claim_validate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "plat_claim_validate",
       "owners": [
+        "A17"
+      ],
+      "required_scopes": [
         "A17"
       ],
       "serving_layers": [
@@ -3292,8 +5058,15 @@
     {
       "entrypoint": "swarm/tools/a17_tools.py",
       "handler": "swarm.tools.a17_tools:composition_diff",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "plat_composition_diff",
       "owners": [
+        "A17"
+      ],
+      "required_scopes": [
         "A17"
       ],
       "serving_layers": [
@@ -3303,8 +5076,15 @@
     {
       "entrypoint": "swarm/tools/a17_tools.py",
       "handler": "swarm.tools.a17_tools:dora_bands",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "plat_dora_bands",
       "owners": [
+        "A17"
+      ],
+      "required_scopes": [
         "A17"
       ],
       "serving_layers": [
@@ -3314,8 +5094,15 @@
     {
       "entrypoint": "swarm/tools/a17_tools.py",
       "handler": "swarm.tools.a17_tools:ephemeral_env_policy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "plat_ephemeral_env_policy",
       "owners": [
+        "A17"
+      ],
+      "required_scopes": [
         "A17"
       ],
       "serving_layers": [
@@ -3325,8 +5112,15 @@
     {
       "entrypoint": "swarm/tools/a17_tools.py",
       "handler": "swarm.tools.a17_tools:golden_path_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "plat_golden_path_coverage",
       "owners": [
+        "A17"
+      ],
+      "required_scopes": [
         "A17"
       ],
       "serving_layers": [
@@ -3336,8 +5130,15 @@
     {
       "entrypoint": "swarm/tools/a17_tools.py",
       "handler": "swarm.tools.a17_tools:maturity_scorecard",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "plat_maturity_scorecard",
       "owners": [
+        "A17"
+      ],
+      "required_scopes": [
         "A17"
       ],
       "serving_layers": [
@@ -3347,8 +5148,15 @@
     {
       "entrypoint": "swarm/tools/a17_tools.py",
       "handler": "swarm.tools.a17_tools:quota_fit",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "plat_quota_fit",
       "owners": [
+        "A17"
+      ],
+      "required_scopes": [
         "A17"
       ],
       "serving_layers": [
@@ -3358,8 +5166,15 @@
     {
       "entrypoint": "swarm/tools/a17_tools.py",
       "handler": "swarm.tools.a17_tools:request_guardrails",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "plat_request_guardrails",
       "owners": [
+        "A17"
+      ],
+      "required_scopes": [
         "A17"
       ],
       "serving_layers": [
@@ -3369,8 +5184,15 @@
     {
       "entrypoint": "swarm/tools/a17_tools.py",
       "handler": "swarm.tools.a17_tools:template_params_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "plat_template_params_check",
       "owners": [
+        "A17"
+      ],
+      "required_scopes": [
         "A17"
       ],
       "serving_layers": [
@@ -3380,8 +5202,15 @@
     {
       "entrypoint": "swarm/tools/a08_tools.py",
       "handler": "swarm.tools.a08_tools:criteria_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "qa_criteria_coverage",
       "owners": [
+        "A08"
+      ],
+      "required_scopes": [
         "A08"
       ],
       "serving_layers": [
@@ -3391,8 +5220,15 @@
     {
       "entrypoint": "swarm/tools/a08_tools.py",
       "handler": "swarm.tools.a08_tools:defect_dedupe",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "qa_defect_dedupe",
       "owners": [
+        "A08"
+      ],
+      "required_scopes": [
         "A08"
       ],
       "serving_layers": [
@@ -3402,8 +5238,15 @@
     {
       "entrypoint": "swarm/tools/a08_tools.py",
       "handler": "swarm.tools.a08_tools:defect_escape_rate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "qa_defect_escape_rate",
       "owners": [
+        "A08"
+      ],
+      "required_scopes": [
         "A08"
       ],
       "serving_layers": [
@@ -3413,8 +5256,15 @@
     {
       "entrypoint": "swarm/tools/a08_tools.py",
       "handler": "swarm.tools.a08_tools:finding_shape_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "qa_finding_shape_check",
       "owners": [
+        "A08"
+      ],
+      "required_scopes": [
         "A08"
       ],
       "serving_layers": [
@@ -3424,8 +5274,15 @@
     {
       "entrypoint": "swarm/tools/a08_tools.py",
       "handler": "swarm.tools.a08_tools:flaky_classify",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "qa_flaky_classify",
       "owners": [
+        "A08"
+      ],
+      "required_scopes": [
         "A08"
       ],
       "serving_layers": [
@@ -3435,8 +5292,15 @@
     {
       "entrypoint": "swarm/tools/a08_tools.py",
       "handler": "swarm.tools.a08_tools:mutation_gate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "qa_mutation_gate",
       "owners": [
+        "A08"
+      ],
+      "required_scopes": [
         "A08"
       ],
       "serving_layers": [
@@ -3446,8 +5310,15 @@
     {
       "entrypoint": "swarm/tools/a08_tools.py",
       "handler": "swarm.tools.a08_tools:name_convention",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "qa_name_convention",
       "owners": [
+        "A08"
+      ],
+      "required_scopes": [
         "A08"
       ],
       "serving_layers": [
@@ -3457,8 +5328,15 @@
     {
       "entrypoint": "swarm/tools/a08_tools.py",
       "handler": "swarm.tools.a08_tools:retry_budget",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "qa_retry_budget",
       "owners": [
+        "A08"
+      ],
+      "required_scopes": [
         "A08"
       ],
       "serving_layers": [
@@ -3468,8 +5346,15 @@
     {
       "entrypoint": "swarm/tools/batch_06_10.py",
       "handler": "swarm.tools.batch_06_10:runner_detect",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "qa_runner_detect",
       "owners": [
+        "A08"
+      ],
+      "required_scopes": [
         "A08"
       ],
       "serving_layers": [
@@ -3479,8 +5364,15 @@
     {
       "entrypoint": "swarm/tools/a08_tools.py",
       "handler": "swarm.tools.a08_tools:runtime_p95",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "qa_runtime_p95",
       "owners": [
+        "A08"
+      ],
+      "required_scopes": [
         "A08"
       ],
       "serving_layers": [
@@ -3490,8 +5382,15 @@
     {
       "entrypoint": "swarm/tools/a08_tools.py",
       "handler": "swarm.tools.a08_tools:skip_ratio",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "qa_skip_ratio",
       "owners": [
+        "A08"
+      ],
+      "required_scopes": [
         "A08"
       ],
       "serving_layers": [
@@ -3501,8 +5400,15 @@
     {
       "entrypoint": "swarm/tools/a08_tools.py",
       "handler": "swarm.tools.a08_tools:tier_plan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "qa_tier_plan",
       "owners": [
+        "A08"
+      ],
+      "required_scopes": [
         "A08"
       ],
       "serving_layers": [
@@ -3512,8 +5418,15 @@
     {
       "entrypoint": "swarm/tools/batch_11_15.py",
       "handler": "swarm.tools.batch_11_15:canary_steps",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rel_canary_steps",
       "owners": [
+        "A12"
+      ],
+      "required_scopes": [
         "A12"
       ],
       "serving_layers": [
@@ -3523,8 +5436,15 @@
     {
       "entrypoint": "swarm/tools/a12_tools.py",
       "handler": "swarm.tools.a12_tools:canary_verdict",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rel_canary_verdict",
       "owners": [
+        "A12"
+      ],
+      "required_scopes": [
         "A12"
       ],
       "serving_layers": [
@@ -3534,8 +5454,15 @@
     {
       "entrypoint": "swarm/tools/a12_tools.py",
       "handler": "swarm.tools.a12_tools:change_failure_rate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rel_change_failure_rate",
       "owners": [
+        "A12"
+      ],
+      "required_scopes": [
         "A12"
       ],
       "serving_layers": [
@@ -3545,8 +5472,15 @@
     {
       "entrypoint": "swarm/tools/a12_tools.py",
       "handler": "swarm.tools.a12_tools:deploy_frequency",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rel_deploy_frequency",
       "owners": [
+        "A12"
+      ],
+      "required_scopes": [
         "A12"
       ],
       "serving_layers": [
@@ -3556,8 +5490,15 @@
     {
       "entrypoint": "swarm/tools/a12_tools.py",
       "handler": "swarm.tools.a12_tools:freeze_decision",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rel_freeze_decision",
       "owners": [
+        "A12"
+      ],
+      "required_scopes": [
         "A12"
       ],
       "serving_layers": [
@@ -3567,8 +5508,16 @@
     {
       "entrypoint": "swarm/tools/a12_tools.py",
       "handler": "swarm.tools.a12_tools:gate_freshness",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rel_gate_freshness",
       "owners": [
+        "A12"
+      ],
+      "required_scopes": [
+        "A10",
         "A12"
       ],
       "serving_layers": [
@@ -3578,8 +5527,15 @@
     {
       "entrypoint": "swarm/tools/a12_tools.py",
       "handler": "swarm.tools.a12_tools:gate_order_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rel_gate_order_check",
       "owners": [
+        "A12"
+      ],
+      "required_scopes": [
         "A12"
       ],
       "serving_layers": [
@@ -3589,8 +5545,15 @@
     {
       "entrypoint": "swarm/tools/a12_tools.py",
       "handler": "swarm.tools.a12_tools:guardrail_breaches",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rel_guardrail_breaches",
       "owners": [
+        "A12"
+      ],
+      "required_scopes": [
         "A12"
       ],
       "serving_layers": [
@@ -3600,8 +5563,15 @@
     {
       "entrypoint": "swarm/tools/a12_tools.py",
       "handler": "swarm.tools.a12_tools:lead_time_p95",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rel_lead_time_p95",
       "owners": [
+        "A12"
+      ],
+      "required_scopes": [
         "A12"
       ],
       "serving_layers": [
@@ -3611,8 +5581,15 @@
     {
       "entrypoint": "swarm/tools/a12_tools.py",
       "handler": "swarm.tools.a12_tools:release_record_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rel_release_record_check",
       "owners": [
+        "A12"
+      ],
+      "required_scopes": [
         "A12"
       ],
       "serving_layers": [
@@ -3622,8 +5599,15 @@
     {
       "entrypoint": "swarm/tools/a12_tools.py",
       "handler": "swarm.tools.a12_tools:resume_point",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rel_resume_point",
       "owners": [
+        "A12"
+      ],
+      "required_scopes": [
         "A12"
       ],
       "serving_layers": [
@@ -3633,8 +5617,15 @@
     {
       "entrypoint": "swarm/tools/a12_tools.py",
       "handler": "swarm.tools.a12_tools:rollback_trigger",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rel_rollback_trigger",
       "owners": [
+        "A12"
+      ],
+      "required_scopes": [
         "A12"
       ],
       "serving_layers": [
@@ -3644,8 +5635,15 @@
     {
       "entrypoint": "swarm/tools/a02_tools.py",
       "handler": "swarm.tools.a02_tools:ambiguity_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "req_ambiguity_scan",
       "owners": [
+        "A02"
+      ],
+      "required_scopes": [
         "A02"
       ],
       "serving_layers": [
@@ -3655,8 +5653,15 @@
     {
       "entrypoint": "swarm/tools/a02_tools.py",
       "handler": "swarm.tools.a02_tools:change_impact",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "req_change_impact",
       "owners": [
+        "A02"
+      ],
+      "required_scopes": [
         "A02"
       ],
       "serving_layers": [
@@ -3666,8 +5671,15 @@
     {
       "entrypoint": "swarm/tools/a02_tools.py",
       "handler": "swarm.tools.a02_tools:clarification_window",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "req_clarification_window",
       "owners": [
+        "A02"
+      ],
+      "required_scopes": [
         "A02"
       ],
       "serving_layers": [
@@ -3677,8 +5689,15 @@
     {
       "entrypoint": "swarm/tools/a02_tools.py",
       "handler": "swarm.tools.a02_tools:conflict_matrix",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "req_conflict_matrix",
       "owners": [
+        "A02"
+      ],
+      "required_scopes": [
         "A02"
       ],
       "serving_layers": [
@@ -3688,8 +5707,15 @@
     {
       "entrypoint": "swarm/tools/a02_tools.py",
       "handler": "swarm.tools.a02_tools:criteria_testability",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "req_criteria_testability",
       "owners": [
+        "A02"
+      ],
+      "required_scopes": [
         "A02"
       ],
       "serving_layers": [
@@ -3699,8 +5725,15 @@
     {
       "entrypoint": "swarm/tools/batch_01_05.py",
       "handler": "swarm.tools.batch_01_05:gwt_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "req_gwt_check",
       "owners": [
+        "A02"
+      ],
+      "required_scopes": [
         "A02"
       ],
       "serving_layers": [
@@ -3710,8 +5743,15 @@
     {
       "entrypoint": "swarm/tools/a02_tools.py",
       "handler": "swarm.tools.a02_tools:invest_score",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "req_invest_score",
       "owners": [
+        "A02"
+      ],
+      "required_scopes": [
         "A02"
       ],
       "serving_layers": [
@@ -3721,8 +5761,15 @@
     {
       "entrypoint": "swarm/tools/a02_tools.py",
       "handler": "swarm.tools.a02_tools:nfr_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "req_nfr_coverage",
       "owners": [
+        "A02"
+      ],
+      "required_scopes": [
         "A02"
       ],
       "serving_layers": [
@@ -3732,8 +5779,15 @@
     {
       "entrypoint": "swarm/tools/a02_tools.py",
       "handler": "swarm.tools.a02_tools:pii_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "req_pii_scan",
       "owners": [
+        "A02"
+      ],
+      "required_scopes": [
         "A02"
       ],
       "serving_layers": [
@@ -3743,8 +5797,15 @@
     {
       "entrypoint": "swarm/tools/a02_tools.py",
       "handler": "swarm.tools.a02_tools:story_duplicates",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "req_story_duplicates",
       "owners": [
+        "A02"
+      ],
+      "required_scopes": [
         "A02"
       ],
       "serving_layers": [
@@ -3754,8 +5815,15 @@
     {
       "entrypoint": "swarm/tools/a02_tools.py",
       "handler": "swarm.tools.a02_tools:traceability_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "req_traceability_coverage",
       "owners": [
+        "A02"
+      ],
+      "required_scopes": [
         "A02"
       ],
       "serving_layers": [
@@ -3765,8 +5833,15 @@
     {
       "entrypoint": "swarm/tools/a02_tools.py",
       "handler": "swarm.tools.a02_tools:wsjf_rank",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "req_wsjf_rank",
       "owners": [
+        "A02"
+      ],
+      "required_scopes": [
         "A02"
       ],
       "serving_layers": [
@@ -3776,8 +5851,15 @@
     {
       "entrypoint": "swarm/tools/a25_tools.py",
       "handler": "swarm.tools.a25_tools:backup_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "resil_backup_coverage",
       "owners": [
+        "A25"
+      ],
+      "required_scopes": [
         "A25"
       ],
       "serving_layers": [
@@ -3787,8 +5869,15 @@
     {
       "entrypoint": "swarm/tools/a25_tools.py",
       "handler": "swarm.tools.a25_tools:chaos_budget_gate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "resil_chaos_budget_gate",
       "owners": [
+        "A25"
+      ],
+      "required_scopes": [
         "A25"
       ],
       "serving_layers": [
@@ -3798,8 +5887,15 @@
     {
       "entrypoint": "swarm/tools/a25_tools.py",
       "handler": "swarm.tools.a25_tools:chaos_spec_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "resil_chaos_spec_check",
       "owners": [
+        "A25"
+      ],
+      "required_scopes": [
         "A25"
       ],
       "serving_layers": [
@@ -3809,8 +5905,15 @@
     {
       "entrypoint": "swarm/tools/a25_tools.py",
       "handler": "swarm.tools.a25_tools:drill_cadence",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "resil_drill_cadence",
       "owners": [
+        "A25"
+      ],
+      "required_scopes": [
         "A25"
       ],
       "serving_layers": [
@@ -3820,8 +5923,15 @@
     {
       "entrypoint": "swarm/tools/a25_tools.py",
       "handler": "swarm.tools.a25_tools:fmea_rpn",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "resil_fmea_rpn",
       "owners": [
+        "A25"
+      ],
+      "required_scopes": [
         "A25"
       ],
       "serving_layers": [
@@ -3831,8 +5941,15 @@
     {
       "entrypoint": "swarm/tools/a25_tools.py",
       "handler": "swarm.tools.a25_tools:load_shed_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "resil_load_shed_check",
       "owners": [
+        "A25"
+      ],
+      "required_scopes": [
         "A25"
       ],
       "serving_layers": [
@@ -3842,8 +5959,15 @@
     {
       "entrypoint": "swarm/tools/a25_tools.py",
       "handler": "swarm.tools.a25_tools:pdb_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "resil_pdb_check",
       "owners": [
+        "A25"
+      ],
+      "required_scopes": [
         "A25"
       ],
       "serving_layers": [
@@ -3853,8 +5977,15 @@
     {
       "entrypoint": "swarm/tools/a25_tools.py",
       "handler": "swarm.tools.a25_tools:probe_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "resil_probe_check",
       "owners": [
+        "A25"
+      ],
+      "required_scopes": [
         "A25"
       ],
       "serving_layers": [
@@ -3864,8 +5995,15 @@
     {
       "entrypoint": "swarm/tools/a25_tools.py",
       "handler": "swarm.tools.a25_tools:quorum_safety",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "resil_quorum_safety",
       "owners": [
+        "A25"
+      ],
+      "required_scopes": [
         "A25"
       ],
       "serving_layers": [
@@ -3875,8 +6013,15 @@
     {
       "entrypoint": "swarm/tools/a25_tools.py",
       "handler": "swarm.tools.a25_tools:restore_rto",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "resil_restore_rto",
       "owners": [
+        "A25"
+      ],
+      "required_scopes": [
         "A25"
       ],
       "serving_layers": [
@@ -3886,8 +6031,15 @@
     {
       "entrypoint": "swarm/tools/a25_tools.py",
       "handler": "swarm.tools.a25_tools:shutdown_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "resil_shutdown_check",
       "owners": [
+        "A25"
+      ],
+      "required_scopes": [
         "A25"
       ],
       "serving_layers": [
@@ -3897,8 +6049,15 @@
     {
       "entrypoint": "swarm/tools/a25_tools.py",
       "handler": "swarm.tools.a25_tools:spread_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "resil_spread_check",
       "owners": [
+        "A25"
+      ],
+      "required_scopes": [
         "A25"
       ],
       "serving_layers": [
@@ -3908,8 +6067,15 @@
     {
       "entrypoint": "swarm/tools/a09_tools.py",
       "handler": "swarm.tools.a09_tools:auto_approve_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rev_auto_approve_check",
       "owners": [
+        "A09"
+      ],
+      "required_scopes": [
         "A09"
       ],
       "serving_layers": [
@@ -3919,8 +6085,15 @@
     {
       "entrypoint": "swarm/tools/a09_tools.py",
       "handler": "swarm.tools.a09_tools:comment_density",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rev_comment_density",
       "owners": [
+        "A09"
+      ],
+      "required_scopes": [
         "A09"
       ],
       "serving_layers": [
@@ -3930,8 +6103,15 @@
     {
       "entrypoint": "swarm/tools/batch_06_10.py",
       "handler": "swarm.tools.batch_06_10:diff_size",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rev_diff_size",
       "owners": [
+        "A09"
+      ],
+      "required_scopes": [
         "A09"
       ],
       "serving_layers": [
@@ -3941,8 +6121,15 @@
     {
       "entrypoint": "swarm/tools/a09_tools.py",
       "handler": "swarm.tools.a09_tools:false_approve_rate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rev_false_approve_rate",
       "owners": [
+        "A09"
+      ],
+      "required_scopes": [
         "A09"
       ],
       "serving_layers": [
@@ -3952,8 +6139,15 @@
     {
       "entrypoint": "swarm/tools/a09_tools.py",
       "handler": "swarm.tools.a09_tools:review_latency_p95",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rev_review_latency_p95",
       "owners": [
+        "A09"
+      ],
+      "required_scopes": [
         "A09"
       ],
       "serving_layers": [
@@ -3963,8 +6157,15 @@
     {
       "entrypoint": "swarm/tools/a09_tools.py",
       "handler": "swarm.tools.a09_tools:risk_tier",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rev_risk_tier",
       "owners": [
+        "A09"
+      ],
+      "required_scopes": [
         "A09"
       ],
       "serving_layers": [
@@ -3974,8 +6175,15 @@
     {
       "entrypoint": "swarm/tools/a09_tools.py",
       "handler": "swarm.tools.a09_tools:rule_dispute_flag",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rev_rule_dispute_flag",
       "owners": [
+        "A09"
+      ],
+      "required_scopes": [
         "A09"
       ],
       "serving_layers": [
@@ -3985,8 +6193,15 @@
     {
       "entrypoint": "swarm/tools/a09_tools.py",
       "handler": "swarm.tools.a09_tools:sensitive_paths",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rev_sensitive_paths",
       "owners": [
+        "A09"
+      ],
+      "required_scopes": [
         "A09"
       ],
       "serving_layers": [
@@ -3996,8 +6211,15 @@
     {
       "entrypoint": "swarm/tools/a09_tools.py",
       "handler": "swarm.tools.a09_tools:severity_histogram",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rev_severity_histogram",
       "owners": [
+        "A09"
+      ],
+      "required_scopes": [
         "A09"
       ],
       "serving_layers": [
@@ -4007,8 +6229,15 @@
     {
       "entrypoint": "swarm/tools/a09_tools.py",
       "handler": "swarm.tools.a09_tools:test_pairing",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rev_test_pairing",
       "owners": [
+        "A09"
+      ],
+      "required_scopes": [
         "A09"
       ],
       "serving_layers": [
@@ -4018,8 +6247,15 @@
     {
       "entrypoint": "swarm/tools/a09_tools.py",
       "handler": "swarm.tools.a09_tools:unresolved_threads",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rev_unresolved_threads",
       "owners": [
+        "A09"
+      ],
+      "required_scopes": [
         "A09"
       ],
       "serving_layers": [
@@ -4029,8 +6265,15 @@
     {
       "entrypoint": "swarm/tools/a09_tools.py",
       "handler": "swarm.tools.a09_tools:verdict_shape",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "rev_verdict_shape",
       "owners": [
+        "A09"
+      ],
+      "required_scopes": [
         "A09"
       ],
       "serving_layers": [
@@ -4040,8 +6283,15 @@
     {
       "entrypoint": "swarm/tools/a10_tools.py",
       "handler": "swarm.tools.a10_tools:allowlist_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sec_allowlist_check",
       "owners": [
+        "A10"
+      ],
+      "required_scopes": [
         "A10"
       ],
       "serving_layers": [
@@ -4051,9 +6301,17 @@
     {
       "entrypoint": "swarm/tools/a10_tools.py",
       "handler": "swarm.tools.a10_tools:credential_scan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sec_credential_scan",
       "owners": [
         "A10"
+      ],
+      "required_scopes": [
+        "A10",
+        "A15"
       ],
       "serving_layers": [
         "python"
@@ -4062,8 +6320,15 @@
     {
       "entrypoint": "swarm/tools/a10_tools.py",
       "handler": "swarm.tools.a10_tools:cvss_band",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sec_cvss_band",
       "owners": [
+        "A10"
+      ],
+      "required_scopes": [
         "A10"
       ],
       "serving_layers": [
@@ -4073,8 +6338,15 @@
     {
       "entrypoint": "swarm/tools/a10_tools.py",
       "handler": "swarm.tools.a10_tools:dependency_age",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sec_dependency_age",
       "owners": [
+        "A10"
+      ],
+      "required_scopes": [
         "A10"
       ],
       "serving_layers": [
@@ -4084,8 +6356,15 @@
     {
       "entrypoint": "swarm/tools/a10_tools.py",
       "handler": "swarm.tools.a10_tools:finding_dedup",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sec_finding_dedup",
       "owners": [
+        "A10"
+      ],
+      "required_scopes": [
         "A10"
       ],
       "serving_layers": [
@@ -4095,8 +6374,15 @@
     {
       "entrypoint": "swarm/tools/a10_tools.py",
       "handler": "swarm.tools.a10_tools:header_presence",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sec_header_presence",
       "owners": [
+        "A10"
+      ],
+      "required_scopes": [
         "A10"
       ],
       "serving_layers": [
@@ -4106,8 +6392,15 @@
     {
       "entrypoint": "swarm/tools/a10_tools.py",
       "handler": "swarm.tools.a10_tools:kev_match_count",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sec_kev_match_count",
       "owners": [
+        "A10"
+      ],
+      "required_scopes": [
         "A10"
       ],
       "serving_layers": [
@@ -4117,8 +6410,15 @@
     {
       "entrypoint": "swarm/tools/a10_tools.py",
       "handler": "swarm.tools.a10_tools:license_risk",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sec_license_risk",
       "owners": [
+        "A10"
+      ],
+      "required_scopes": [
         "A10"
       ],
       "serving_layers": [
@@ -4128,8 +6428,15 @@
     {
       "entrypoint": "swarm/tools/batch_06_10.py",
       "handler": "swarm.tools.batch_06_10:line_entropy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sec_line_entropy",
       "owners": [
+        "A10"
+      ],
+      "required_scopes": [
         "A10"
       ],
       "serving_layers": [
@@ -4139,8 +6446,15 @@
     {
       "entrypoint": "swarm/tools/a10_tools.py",
       "handler": "swarm.tools.a10_tools:sbom_diff",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sec_sbom_diff",
       "owners": [
+        "A10"
+      ],
+      "required_scopes": [
         "A10"
       ],
       "serving_layers": [
@@ -4150,8 +6464,15 @@
     {
       "entrypoint": "swarm/tools/a10_tools.py",
       "handler": "swarm.tools.a10_tools:sbom_summary",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sec_sbom_summary",
       "owners": [
+        "A10"
+      ],
+      "required_scopes": [
         "A10"
       ],
       "serving_layers": [
@@ -4161,8 +6482,15 @@
     {
       "entrypoint": "swarm/tools/a10_tools.py",
       "handler": "swarm.tools.a10_tools:tls_min_version",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sec_tls_min_version",
       "owners": [
+        "A10"
+      ],
+      "required_scopes": [
         "A10"
       ],
       "serving_layers": [
@@ -4172,9 +6500,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:artifact_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 120
+      },
       "name": "shared_artifact_check",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4183,9 +6547,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:artifact_digest",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 120
+      },
       "name": "shared_artifact_digest",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4194,9 +6594,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:attempt_history",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 15
+      },
       "name": "shared_attempt_history",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4205,9 +6641,45 @@
     {
       "entrypoint": "swarm/tools/shared_runtime.py",
       "handler": "swarm.tools.shared_runtime:cancel_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "shared_cancel_check",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4216,9 +6688,20 @@
     {
       "entrypoint": "swarm/tools/shared_pool.py",
       "handler": "swarm.tools.shared_pool:check_plan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "shared_check_plan",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A05",
+        "A06",
+        "A19",
+        "A26",
+        "A29"
       ],
       "serving_layers": [
         "python"
@@ -4227,9 +6710,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:dod_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 10
+      },
       "name": "shared_dod_check",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4238,9 +6757,45 @@
     {
       "entrypoint": "swarm/tools/shared_runtime.py",
       "handler": "swarm.tools.shared_runtime:escalate",
+      "limits": {
+        "idempotency": "at-least-once",
+        "timeout_s": 30
+      },
       "name": "shared_escalate",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4249,9 +6804,45 @@
     {
       "entrypoint": "swarm/tools/shared_runtime.py",
       "handler": "swarm.tools.shared_runtime:escalation_owner",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "shared_escalation_owner",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4260,9 +6851,20 @@
     {
       "entrypoint": "swarm/tools/shared_pool.py",
       "handler": "swarm.tools.shared_pool:git_head",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "shared_git_head",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A11",
+        "A12",
+        "A19",
+        "A26",
+        "A29"
       ],
       "serving_layers": [
         "python"
@@ -4271,9 +6873,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:handover_bundle",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "shared_handover_bundle",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4282,9 +6920,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:handover_read",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 15
+      },
       "name": "shared_handover_read",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4293,9 +6967,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:handover_receipt",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 20
+      },
       "name": "shared_handover_receipt",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4304,9 +7014,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:handover_validate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 10
+      },
       "name": "shared_handover_validate",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4315,9 +7061,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:handover_verify",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 20
+      },
       "name": "shared_handover_verify",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4326,9 +7108,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:handover_write",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "shared_handover_write",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4337,9 +7155,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:lease_state",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 15
+      },
       "name": "shared_lease_state",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4348,9 +7202,45 @@
     {
       "entrypoint": "swarm/tools/shared_runtime.py",
       "handler": "swarm.tools.shared_runtime:log_emit",
+      "limits": {
+        "idempotency": "at-least-once",
+        "timeout_s": 30
+      },
       "name": "shared_log_emit",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4359,9 +7249,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:open_findings",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 15
+      },
       "name": "shared_open_findings",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4370,9 +7296,45 @@
     {
       "entrypoint": "swarm/tools/shared_handover.py",
       "handler": "swarm.tools.shared_handover:open_questions",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 15
+      },
       "name": "shared_open_questions",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4381,9 +7343,45 @@
     {
       "entrypoint": "swarm/tools/shared_runtime.py",
       "handler": "swarm.tools.shared_runtime:route_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "shared_route_check",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4392,9 +7390,45 @@
     {
       "entrypoint": "swarm/tools/shared_runtime.py",
       "handler": "swarm.tools.shared_runtime:scratchpad_get",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "shared_scratchpad_get",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4403,9 +7437,45 @@
     {
       "entrypoint": "swarm/tools/shared_runtime.py",
       "handler": "swarm.tools.shared_runtime:scratchpad_put",
+      "limits": {
+        "idempotency": "at-least-once",
+        "timeout_s": 30
+      },
       "name": "shared_scratchpad_put",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4414,9 +7484,45 @@
     {
       "entrypoint": "swarm/tools/shared_runtime.py",
       "handler": "swarm.tools.shared_runtime:status_report",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "shared_status_report",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A13",
+        "A14",
+        "A15",
+        "A16",
+        "A17",
+        "A18",
+        "A19",
+        "A20",
+        "A21",
+        "A22",
+        "A23",
+        "A24",
+        "A25",
+        "A26",
+        "A27",
+        "A28",
+        "A29",
+        "A30"
       ],
       "serving_layers": [
         "python"
@@ -4425,9 +7531,20 @@
     {
       "entrypoint": "swarm/tools/shared_pool.py",
       "handler": "swarm.tools.shared_pool:toolchain",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "shared_toolchain",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A05",
+        "A06",
+        "A19",
+        "A26",
+        "A29"
       ],
       "serving_layers": [
         "python"
@@ -4436,9 +7553,26 @@
     {
       "entrypoint": "swarm/tools/shared_pool.py",
       "handler": "swarm.tools.shared_pool:verdict",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "shared_verdict",
       "owners": [
         "shared"
+      ],
+      "required_scopes": [
+        "A02",
+        "A03",
+        "A04",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "A12",
+        "A18",
+        "A24",
+        "A27"
       ],
       "serving_layers": [
         "python"
@@ -4447,8 +7581,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:abi_diff",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sol_abi_diff",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4458,8 +7599,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:access_matrix",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "sol_access_matrix",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4469,8 +7617,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:deploy_plan_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sol_deploy_plan_check",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4480,8 +7635,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:eip712_typehash",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sol_eip712_typehash",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4491,8 +7653,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:erc_conformance",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sol_erc_conformance",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4502,8 +7671,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:event_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "sol_event_coverage",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4513,8 +7689,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:gas_regression",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sol_gas_regression",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4524,8 +7707,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:natspec_coverage",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "sol_natspec_coverage",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4535,8 +7725,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:pragma_policy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sol_pragma_policy",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4546,8 +7743,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:selector_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sol_selector_check",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4557,8 +7761,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:storage_layout",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sol_storage_layout",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4568,8 +7779,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:test_gate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "sol_test_gate",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4579,8 +7797,15 @@
     {
       "entrypoint": "swarm/tools/a26_tools.py",
       "handler": "swarm.tools.a26_tools:upgrade_safety",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 30
+      },
       "name": "sol_upgrade_safety",
       "owners": [
+        "A26"
+      ],
+      "required_scopes": [
         "A26"
       ],
       "serving_layers": [
@@ -4590,8 +7815,15 @@
     {
       "entrypoint": "swarm/tools/a18_tools.py",
       "handler": "swarm.tools.a18_tools:attestation_bundle",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "supply_attestation_bundle",
       "owners": [
+        "A18"
+      ],
+      "required_scopes": [
         "A18"
       ],
       "serving_layers": [
@@ -4601,8 +7833,15 @@
     {
       "entrypoint": "swarm/tools/a18_tools.py",
       "handler": "swarm.tools.a18_tools:base_image_policy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "supply_base_image_policy",
       "owners": [
+        "A18"
+      ],
+      "required_scopes": [
         "A18"
       ],
       "serving_layers": [
@@ -4612,8 +7851,15 @@
     {
       "entrypoint": "swarm/tools/a18_tools.py",
       "handler": "swarm.tools.a18_tools:dockerfile_lint",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "supply_dockerfile_lint",
       "owners": [
+        "A18"
+      ],
+      "required_scopes": [
         "A18"
       ],
       "serving_layers": [
@@ -4623,8 +7869,15 @@
     {
       "entrypoint": "swarm/tools/a18_tools.py",
       "handler": "swarm.tools.a18_tools:license_policy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "supply_license_policy",
       "owners": [
+        "A18"
+      ],
+      "required_scopes": [
         "A18"
       ],
       "serving_layers": [
@@ -4634,8 +7887,15 @@
     {
       "entrypoint": "swarm/tools/a18_tools.py",
       "handler": "swarm.tools.a18_tools:pin_audit",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "supply_pin_audit",
       "owners": [
+        "A18"
+      ],
+      "required_scopes": [
         "A18"
       ],
       "serving_layers": [
@@ -4645,8 +7905,15 @@
     {
       "entrypoint": "swarm/tools/a18_tools.py",
       "handler": "swarm.tools.a18_tools:provenance_match",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "supply_provenance_match",
       "owners": [
+        "A18"
+      ],
+      "required_scopes": [
         "A18"
       ],
       "serving_layers": [
@@ -4656,8 +7923,15 @@
     {
       "entrypoint": "swarm/tools/a18_tools.py",
       "handler": "swarm.tools.a18_tools:retention_plan",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "supply_retention_plan",
       "owners": [
+        "A18"
+      ],
+      "required_scopes": [
         "A18"
       ],
       "serving_layers": [
@@ -4667,8 +7941,15 @@
     {
       "entrypoint": "swarm/tools/a18_tools.py",
       "handler": "swarm.tools.a18_tools:sbom_diff",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "supply_sbom_diff",
       "owners": [
+        "A18"
+      ],
+      "required_scopes": [
         "A18"
       ],
       "serving_layers": [
@@ -4678,8 +7959,15 @@
     {
       "entrypoint": "swarm/tools/a18_tools.py",
       "handler": "swarm.tools.a18_tools:sbom_validate",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "supply_sbom_validate",
       "owners": [
+        "A18"
+      ],
+      "required_scopes": [
         "A18"
       ],
       "serving_layers": [
@@ -4689,8 +7977,15 @@
     {
       "entrypoint": "swarm/tools/a18_tools.py",
       "handler": "swarm.tools.a18_tools:signature_policy",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "supply_signature_policy",
       "owners": [
+        "A18"
+      ],
+      "required_scopes": [
         "A18"
       ],
       "serving_layers": [
@@ -4700,8 +7995,15 @@
     {
       "entrypoint": "swarm/tools/a18_tools.py",
       "handler": "swarm.tools.a18_tools:slsa_level",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "supply_slsa_level",
       "owners": [
+        "A18"
+      ],
+      "required_scopes": [
         "A18"
       ],
       "serving_layers": [
@@ -4711,8 +8013,15 @@
     {
       "entrypoint": "swarm/tools/a18_tools.py",
       "handler": "swarm.tools.a18_tools:vex_apply",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "supply_vex_apply",
       "owners": [
+        "A18"
+      ],
+      "required_scopes": [
         "A18"
       ],
       "serving_layers": [
@@ -4722,8 +8031,15 @@
     {
       "entrypoint": "swarm/tools/a04_tools.py",
       "handler": "swarm.tools.a04_tools:ac_trace_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "ux_ac_trace_check",
       "owners": [
+        "A04"
+      ],
+      "required_scopes": [
         "A04"
       ],
       "serving_layers": [
@@ -4733,8 +8049,15 @@
     {
       "entrypoint": "swarm/tools/a04_tools.py",
       "handler": "swarm.tools.a04_tools:breakpoint_order_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "ux_breakpoint_order_check",
       "owners": [
+        "A04"
+      ],
+      "required_scopes": [
         "A04"
       ],
       "serving_layers": [
@@ -4744,8 +8067,15 @@
     {
       "entrypoint": "swarm/tools/batch_01_05.py",
       "handler": "swarm.tools.batch_01_05:contrast",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "ux_contrast",
       "owners": [
+        "A04"
+      ],
+      "required_scopes": [
         "A04"
       ],
       "serving_layers": [
@@ -4755,8 +8085,15 @@
     {
       "entrypoint": "swarm/tools/a04_tools.py",
       "handler": "swarm.tools.a04_tools:focus_contrast_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "ux_focus_contrast_check",
       "owners": [
+        "A04"
+      ],
+      "required_scopes": [
         "A04"
       ],
       "serving_layers": [
@@ -4766,8 +8103,15 @@
     {
       "entrypoint": "swarm/tools/a04_tools.py",
       "handler": "swarm.tools.a04_tools:motion_duration_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "ux_motion_duration_check",
       "owners": [
+        "A04"
+      ],
+      "required_scopes": [
         "A04"
       ],
       "serving_layers": [
@@ -4777,8 +8121,15 @@
     {
       "entrypoint": "swarm/tools/a04_tools.py",
       "handler": "swarm.tools.a04_tools:scale_monotonic_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "ux_scale_monotonic_check",
       "owners": [
+        "A04"
+      ],
+      "required_scopes": [
         "A04"
       ],
       "serving_layers": [
@@ -4788,8 +8139,15 @@
     {
       "entrypoint": "swarm/tools/a04_tools.py",
       "handler": "swarm.tools.a04_tools:spacing_scale_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "ux_spacing_scale_check",
       "owners": [
+        "A04"
+      ],
+      "required_scopes": [
         "A04"
       ],
       "serving_layers": [
@@ -4799,8 +8157,15 @@
     {
       "entrypoint": "swarm/tools/a04_tools.py",
       "handler": "swarm.tools.a04_tools:spec_completeness_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "ux_spec_completeness_check",
       "owners": [
+        "A04"
+      ],
+      "required_scopes": [
         "A04"
       ],
       "serving_layers": [
@@ -4810,8 +8175,15 @@
     {
       "entrypoint": "swarm/tools/a04_tools.py",
       "handler": "swarm.tools.a04_tools:state_coverage_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "ux_state_coverage_check",
       "owners": [
+        "A04"
+      ],
+      "required_scopes": [
         "A04"
       ],
       "serving_layers": [
@@ -4821,8 +8193,15 @@
     {
       "entrypoint": "swarm/tools/a04_tools.py",
       "handler": "swarm.tools.a04_tools:target_size_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "ux_target_size_check",
       "owners": [
+        "A04"
+      ],
+      "required_scopes": [
         "A04"
       ],
       "serving_layers": [
@@ -4832,8 +8211,15 @@
     {
       "entrypoint": "swarm/tools/a04_tools.py",
       "handler": "swarm.tools.a04_tools:token_name_check",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "ux_token_name_check",
       "owners": [
+        "A04"
+      ],
+      "required_scopes": [
         "A04"
       ],
       "serving_layers": [
@@ -4843,8 +8229,15 @@
     {
       "entrypoint": "swarm/tools/a04_tools.py",
       "handler": "swarm.tools.a04_tools:token_semver_impact",
+      "limits": {
+        "idempotency": "idempotent",
+        "timeout_s": 5
+      },
       "name": "ux_token_semver_impact",
       "owners": [
+        "A04"
+      ],
+      "required_scopes": [
         "A04"
       ],
       "serving_layers": [

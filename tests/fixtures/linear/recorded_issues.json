@@ -1,0 +1,21 @@
+{
+  "issues": [
+    {
+      "fields": {
+        "body": "Parse PH checkbox phase lines and record the source line number. Continuation lines belong to the same unit.",
+        "provenance": "phase:PH-101:step:PH-101.s1",
+        "title": "Roadmap parser"
+      },
+      "id": "lin-step-PH-101-s1"
+    },
+    {
+      "fields": {
+        "body": "Route writes through the circuit breaker and bulkhead and keep pending records.",
+        "provenance": "phase:PH-102:step:PH-102.s3",
+        "title": "Resilient write"
+      },
+      "id": "lin-step-PH-102-s3"
+    }
+  ],
+  "schema": "linear.recorded.fixture.v1"
+}

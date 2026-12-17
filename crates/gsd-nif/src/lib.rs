@@ -5,22 +5,25 @@
 //! strings for structured results so Elixir decodes them with Jason. Caller-provided strings are
 //! never unwrapped: every failure is mapped to a wire-coded `E-…` error string.
 //!
-//! Every entry point runs its body inside [`gsd_failure::catch_nif`], so a Rust panic is turned
-//! into a typed `E-INTERNAL` error instead of unwinding across the FFI boundary and aborting the
-//! BEAM node.
+//! Every entry point runs its body inside [`gsd_nif_core::tagged`] (the pure NIF leaf's
+//! `catch_unwind` wrapper), so a Rust panic is turned into a typed `E-INTERNAL` error instead of
+//! unwinding across the FFI boundary and aborting the BEAM node.
+//!
+//! Scheduler classification (HITL-02 option a): only [`version`] (pure, bounded, lock-free) runs
+//! on a normal scheduler. Every other NIF is explicitly dirty: mutating/registry/lock paths use
+//! `DirtyCpu`, and thread/queue operations that may wait use `DirtyIo`.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use gsd_failure::{catch_nif, BreakerConfig};
+use gsd_failure::BreakerConfig;
+use gsd_nif_core::{check_id, check_payload_len, tagged, validate_project_name, version_payload};
 use gsd_pool::{ChatRuntimeConfig, SubmitOutcome};
-use gsd_server::projects::{
-    valid_project_name, Project, ProjectConfig, ProjectRegistry, TicketStatus,
-};
+use gsd_server::projects::{Project, ProjectConfig, ProjectRegistry, TicketStatus};
 use serde_json::json;
 
 /// Wire contract version reported by [`version`] and checked by the Elixir boot handshake.
-pub const NIF_API_VERSION: &str = "swarm.nif.v1";
+pub use gsd_nif_core::NIF_API_VERSION;
 /// Worker threads used when `start/4` leaves `worker_threads` unset.
 const DEFAULT_WORKERS: u32 = 4;
 /// Consecutive failures before a project's circuit opens by default.
@@ -43,16 +46,15 @@ fn registry() -> Result<Arc<ProjectRegistry>, String> {
 
 /// Returns the named project, creating it on first use, or its wire-coded error.
 fn project(name: &str) -> Result<Arc<Project>, String> {
-    registry()?.get_or_create(name).map_err(|e| e.message())
+    let name = validate_project_name(name)?;
+    registry()?.get_or_create(&name).map_err(|e| e.message())
 }
 
 /// Returns an existing project without creating one, or a wire-coded error.
 fn existing_project(name: &str) -> Result<Arc<Project>, String> {
-    if !valid_project_name(name) {
-        return Err("E-INPUT: invalid project name".to_string());
-    }
+    let name = validate_project_name(name)?;
     registry()?
-        .get(name)
+        .get(&name)
         .ok_or_else(|| "E-NOTFOUND: unknown project".to_string())
 }
 
@@ -61,14 +63,14 @@ fn existing_project(name: &str) -> Result<Arc<Project>, String> {
 /// Defaults: `worker_threads` 4, `max_threads` twice the workers, `failure_threshold` 5 and
 /// `cooldown_ms` 30000. Returns `Ok(false)` when a registry already exists (the first call
 /// wins), `Ok(true)` when this call created it.
-#[rustler::nif]
+#[rustler::nif(schedule = "DirtyCpu")]
 pub fn start(
     worker_threads: Option<u32>,
     max_threads: Option<u32>,
     failure_threshold: Option<u32>,
     cooldown_ms: Option<u64>,
 ) -> Result<bool, String> {
-    catch_nif(|| {
+    tagged(|| {
         let workers = worker_threads.unwrap_or(DEFAULT_WORKERS);
         if !(1..=MAX_WORKERS).contains(&workers) {
             return Err(format!(
@@ -113,28 +115,22 @@ pub fn start(
 /// Returns the NIF wire contract version and crate version as JSON.
 #[rustler::nif]
 pub fn version() -> Result<String, String> {
-    catch_nif(|| {
-        let body = json!({
-            "api": NIF_API_VERSION,
-            "crate": env!("CARGO_PKG_VERSION"),
-        });
-        serde_json::to_string(&body).map_err(|e| format!("E-INTERNAL: {e}"))
-    })
+    tagged(version_payload)
 }
 
 /// Lists every known project summary as a JSON array.
-#[rustler::nif]
+#[rustler::nif(schedule = "DirtyCpu")]
 pub fn list_projects() -> Result<String, String> {
-    catch_nif(|| {
+    tagged(|| {
         let registry = registry()?;
         serde_json::to_string(&registry.list()).map_err(|e| format!("E-INTERNAL: {e}"))
     })
 }
 
 /// Returns one existing project's summary as JSON (never creates the project).
-#[rustler::nif]
+#[rustler::nif(schedule = "DirtyCpu")]
 pub fn project_summary(project_name: &str) -> Result<String, String> {
-    catch_nif(|| {
+    tagged(|| {
         let project = existing_project(project_name)?;
         serde_json::to_string(&project.summary()).map_err(|e| format!("E-INTERNAL: {e}"))
     })
@@ -147,7 +143,9 @@ pub fn open_thread(
     thread_id: &str,
     subagent_type: &str,
 ) -> Result<bool, String> {
-    catch_nif(|| {
+    tagged(|| {
+        check_id("thread_id", thread_id)?;
+        check_id("subagent_type", subagent_type)?;
         let project = project(project_name)?;
         project
             .open_thread(thread_id, subagent_type)
@@ -168,7 +166,11 @@ pub fn submit(
     session_id: &str,
     payload: &str,
 ) -> Result<String, String> {
-    catch_nif(|| {
+    tagged(|| {
+        check_id("thread_id", thread_id)?;
+        check_id("msg_id", msg_id)?;
+        check_id("session_id", session_id)?;
+        check_payload_len(payload)?;
         let project = existing_project(project_name)?;
         let outcome = project
             .submit(thread_id, msg_id, session_id, payload)
@@ -193,7 +195,7 @@ pub fn submit(
 /// `failed` or `cancelled`; `payload` and `error` are empty when not applicable.
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn poll(project_name: &str, thread_id: &str, msg_id: &str) -> Result<String, String> {
-    catch_nif(|| {
+    tagged(|| {
         let project = existing_project(project_name)?;
         let status = project.poll(thread_id, msg_id).map_err(|e| e.message())?;
         let (status, payload, error) = match status {
@@ -217,7 +219,7 @@ pub fn poll(project_name: &str, thread_id: &str, msg_id: &str) -> Result<String,
 /// Returns JSON `{"removed":[{"thread_id","msg_id"}],"signalled":[...]}`.
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn cancel_thread(project_name: &str, thread_id: &str) -> Result<String, String> {
-    catch_nif(|| {
+    tagged(|| {
         let project = existing_project(project_name)?;
         let report = project.cancel_thread(thread_id).map_err(|e| e.message())?;
         let refs = |items: Vec<gsd_pool::MessageRef>| -> Vec<serde_json::Value> {
@@ -237,7 +239,7 @@ pub fn cancel_thread(project_name: &str, thread_id: &str) -> Result<String, Stri
 /// Deletes a thread from a project. Always `Ok(true)` on success.
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn delete_thread(project_name: &str, thread_id: &str) -> Result<bool, String> {
-    catch_nif(|| {
+    tagged(|| {
         let project = existing_project(project_name)?;
         project.delete_thread(thread_id).map_err(|e| e.message())?;
         Ok(true)
@@ -245,18 +247,18 @@ pub fn delete_thread(project_name: &str, thread_id: &str) -> Result<bool, String
 }
 
 /// Returns a project's circuit-breaker snapshot as JSON.
-#[rustler::nif]
+#[rustler::nif(schedule = "DirtyCpu")]
 pub fn circuit_status(project_name: &str) -> Result<String, String> {
-    catch_nif(|| {
+    tagged(|| {
         let project = existing_project(project_name)?;
         serde_json::to_string(&project.circuit()).map_err(|e| format!("E-INTERNAL: {e}"))
     })
 }
 
 /// Resets a project's circuit breaker. Always `Ok(true)` on success.
-#[rustler::nif]
+#[rustler::nif(schedule = "DirtyCpu")]
 pub fn circuit_reset(project_name: &str) -> Result<bool, String> {
-    catch_nif(|| {
+    tagged(|| {
         let project = existing_project(project_name)?;
         project.reset_circuit();
         Ok(true)
@@ -264,13 +266,11 @@ pub fn circuit_reset(project_name: &str) -> Result<bool, String> {
 }
 
 /// Removes a project from the registry; returns whether it existed.
-#[rustler::nif]
+#[rustler::nif(schedule = "DirtyCpu")]
 pub fn remove_project(project_name: &str) -> Result<bool, String> {
-    catch_nif(|| {
-        if !valid_project_name(project_name) {
-            return Err("E-INPUT: invalid project name".to_string());
-        }
-        Ok(registry()?.remove(project_name))
+    tagged(|| {
+        let name = validate_project_name(project_name)?;
+        Ok(registry()?.remove(&name))
     })
 }
 

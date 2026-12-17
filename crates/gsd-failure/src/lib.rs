@@ -4,6 +4,7 @@
 //! ([`FailureIsolation::retry`], [`CircuitBreaker`]); dead-letter queues and graceful
 //! degradation remain declarations for later phases.
 
+pub mod breaker_policy;
 pub mod bulkhead;
 pub mod circuit;
 pub mod circuit_store;
@@ -12,6 +13,7 @@ pub mod isolation;
 pub mod panic_guard;
 pub mod taxonomy;
 
+pub use breaker_policy::{classify_error, record_classified, BreakerPolicyConfig, FailureClass};
 pub use bulkhead::{
     Bulkhead, BulkheadConfig, BulkheadPermit, BulkheadRegistry, BulkheadStatus, CircuitOutcome,
     DEFAULT_BULKHEAD_LIMIT,
