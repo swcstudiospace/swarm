@@ -287,9 +287,11 @@ impl BreakerRegistry {
 
     /// Replaces `key` with a fresh closed breaker and zeroed counters, creating it if absent.
     pub fn reset(&self, key: &str) {
+        let mut entries = self.entries.lock();
+        let prev_seq = entries.get(key).map(|entry| entry.seq);
         let mut entry = Entry::new(self.config);
-        entry.seq = 1;
-        self.entries.lock().insert(key.to_string(), entry);
+        entry.seq = prev_seq.map_or(1, |seq| seq.saturating_add(1));
+        entries.insert(key.to_string(), entry);
     }
 
     /// Durable records for every tracked key, sorted by key.

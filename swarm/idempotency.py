@@ -3,7 +3,7 @@
 A caller supplies a key (for example an Omp job id) and a fingerprint of the request. The first
 ``reserve`` claims the key (status ``in_progress``); repeats with the same fingerprint get the
 existing record back instead of executing again, and a different fingerprint on the same key is a
-typed ``E-CONFLICT`` refusal. Records persist as one JSON file written atomically, so a process
+typed ``E-INPUT`` refusal. Records persist as one JSON file written atomically, so a process
 restart keeps completed results and never repeats a completed side effect.
 
 The store is thread-safe: concurrent ``reserve`` calls on one key yield exactly one ``claimed``.
@@ -141,7 +141,7 @@ class IdempotencyStore:
         """Claim `key` for side-effecting work, or return the existing record.
 
         Returns ``("claimed", record)`` for a new key and ``("existing", record)`` when the key is
-        already present with the same fingerprint. A different fingerprint raises ``E-CONFLICT``.
+        already present with the same fingerprint. A different fingerprint raises ``E-INPUT``.
         """
         cleaned = self._require_key(key)
         if not isinstance(fingerprint, str) or not fingerprint.strip():

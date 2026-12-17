@@ -102,6 +102,7 @@ class Bulkhead:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self._rejected += 1
+                    self._cond.notify()
                     raise BulkheadSaturated(self._name, self._limit)
                 self._cond.wait(remaining)
             self._in_flight += 1

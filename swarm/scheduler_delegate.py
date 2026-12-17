@@ -47,8 +47,28 @@ class ServerDelegate:
                 exc.details.get("conflict") is True or exc.details.get("status") == 409
             ):
                 existing = self.client.swarm_task(task_id)
+                if not self._matches(existing, payload):
+                    raise
                 return {"task_id": task_id, "state": existing.get("state"), "existing": True}
             raise
+
+    @staticmethod
+    def _matches(existing: dict[str, Any], payload: dict[str, Any]) -> bool:
+        pairs = [
+            ("correlation_id", "correlation_id"),
+            ("capability", "capability"),
+            ("agent", "agent_id"),
+            ("title", "title"),
+            ("risk_class", "risk_class"),
+            ("priority", "priority"),
+            ("acceptance", "acceptance"),
+        ]
+        for payload_key, existing_key in pairs:
+            if existing_key not in existing or existing[existing_key] is None:
+                continue
+            if existing[existing_key] != payload.get(payload_key):
+                return False
+        return True
 
     def transition(self, task_id: str, to_state: str, reason: str = "") -> dict[str, Any]:
         return self.client.swarm_transition(task_id, to_state, reason)

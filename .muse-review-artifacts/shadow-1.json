@@ -1,16 +1,16 @@
 {
-  "briefHash": "ff0a193e739e949220317aa19dbe2bc6e361eabdc2ce5c4cce2c87d3ff633327",
+  "briefHash": "f6bfce922f9d994bcd70079d31d73cc574138a63609774bbb50b5db0ed19cfab",
   "verdict": {
-    "briefHash": "ff0a193e739e949220317aa19dbe2bc6e361eabdc2ce5c4cce2c87d3ff633327",
+    "briefHash": "f6bfce922f9d994bcd70079d31d73cc574138a63609774bbb50b5db0ed19cfab",
     "repo": "swcstudiospace/swarm",
     "pr": 161,
-    "headSha": "940172c82b70b828eecd051238c4547fa347506f",
+    "headSha": "de35ea734994342a269496c5295ce48ea174f3df",
     "round": 1,
     "score": {
-      "score": 2,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
+      "openMajors": 2,
       "openMinors": 0,
       "openNits": 0,
       "minorDeduction": 0,
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 161,
-        "headSha": "940172c82b70b828eecd051238c4547fa347506f",
+        "headSha": "de35ea734994342a269496c5295ce48ea174f3df",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/bulkhead.py: Bulkhead.acquire/_release uses Condition.notify() to wake a single waiter; if that waiter has already timed out it increments rejected and raises BulkheadSaturated without re-notify",
-        "body": "swarm/bulkhead.py: Bulkhead.acquire/_release uses Condition.notify() to wake a single waiter; if that waiter has already timed out it increments rejected and raises BulkheadSaturated without re-notifying, leaving other waiters asleep despite a free slot so they can spuriously time out. Wake all waiters or re-notify on the timeout path.",
+        "title": "swarm/idempotency.py: module docstring and IdempotencyStore.reserve docstring promise a different fingerprint on the same key is a typed E-CONFLICT refusal, but reserve raises ErrorCode.E_INPUT (and t",
+        "body": "swarm/idempotency.py: module docstring and IdempotencyStore.reserve docstring promise a different fingerprint on the same key is a typed E-CONFLICT refusal, but reserve raises ErrorCode.E_INPUT (and tests assert E_INPUT), so callers branching on the documented E-CONFLICT code misclassify the refusal.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,29 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 161,
-        "headSha": "940172c82b70b828eecd051238c4547fa347506f",
+        "headSha": "de35ea734994342a269496c5295ce48ea174f3df",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/idempotency.py: module docstring states a different fingerprint on the same key is a typed E-CONFLICT refusal but IdempotencyStore.reserve raises ErrorCode.E_INPUT for that case, so callers bran",
-        "body": "swarm/idempotency.py: module docstring states a different fingerprint on the same key is a typed E-CONFLICT refusal but IdempotencyStore.reserve raises ErrorCode.E_INPUT for that case, so callers branching on the documented E-CONFLICT code misclassify the refusal (and the doc/code contract disagree).",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 161,
-        "headSha": "940172c82b70b828eecd051238c4547fa347506f",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-failure/src/circuit.rs: BreakerRegistry::reset creates a fresh Entry with seq=1 even when the previous entry for the key had a higher seq, so BreakerRecord.seq is not monotonic per key as d",
-        "body": "crates/gsd-failure/src/circuit.rs: BreakerRegistry::reset creates a fresh Entry with seq=1 even when the previous entry for the key had a higher seq, so BreakerRecord.seq is not monotonic per key as documented; on an equal updated_at_unix_ms tie merge_records can then resurrect the pre-reset record over the reset.",
+        "title": "crates/gsd-failure/src/circuit.rs: BreakerRegistry::reset discards the previous entry and installs seq=1; BreakerRecord documents seq as monotonic per key, so a reset after higher seq values regresses",
+        "body": "crates/gsd-failure/src/circuit.rs: BreakerRegistry::reset discards the previous entry and installs seq=1; BreakerRecord documents seq as monotonic per key, so a reset after higher seq values regresses seq and merge_records can resurrect the pre-reset record over the reset on an equal updated_at_unix_ms tie; reset should carry forward max-seq+1.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -77,12 +60,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "7 parts across 35 files"
+        "detail": "8 parts across 36 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 4 confidence 0.78"
+        "detail": "score 4 confidence 0.8"
       },
       {
         "stage": "claude",
@@ -102,7 +85,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (35 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (36 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -211,14 +194,14 @@
         }
       ]
     },
-    "synthesisAt": 1797505282645,
-    "signature": "811f1f5860935fc78937f0ef1ec3530d229dd3d626b24cb116e4d8487b4e104a"
+    "synthesisAt": 1797506900586,
+    "signature": "1e93cc38134470f7ef5e37717131c5e921a749f3df01638274b9e3b70ebf8b38"
   },
   "panelScore": {
-    "score": 2,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
+    "openMajors": 2,
     "openMinors": 0,
     "openNits": 0,
     "minorDeduction": 0,
@@ -229,13 +212,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 7,
+    "openMajors": 4,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -253,7 +236,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (35 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (36 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -264,20 +247,17 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "|correctness|crates/gsd-failure/src/circuit.rs: BreakerRegistry::reset creates a fresh Entry with seq=1 even when the previous entry ",
-      "|correctness|swarm/bulkhead.py: Bulkhead.acquire/_release uses Condition.notify() to wake a single waiter; if that waiter has already",
-      "|correctness|swarm/idempotency.py: module docstring states a different fingerprint on the same key is a typed E-CONFLICT refusal but "
+      "|correctness|crates/gsd-failure/src/circuit.rs: BreakerRegistry::reset discards the previous entry and installs seq=1; BreakerRecord ",
+      "|correctness|swarm/idempotency.py: module docstring and IdempotencyStore.reserve docstring promise a different fingerprint on the sam"
     ],
     "incumbentOnly": [
-      "crates/gsd-failure/src/circuit.rs|security|BreakerRegistry::merge_records picks the winner solely by (updated_at_unix_ms, seq) taken from untrusted JSON records, w",
-      "crates/gsd-failure/src/circuit_store.rs|runtime|The temp file name uses only the process id, so two threads in the same process saving the same store concurrently share",
-      "crates/gsd-failure/src/circuit_store.rs|security|BreakerStore::save_records writes to a predictable sibling temp file \".{file_name}.{pid}.tmp\" using fs::write (which fol",
-      "crates/gsd-server/src/lib.rs|correctness|On a successful transition the handler returns 200 with serde_json::to_value(task).unwrap_or(Value::Null), so a serializ",
-      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|correctness|delete_project stops the supervised runtime before checking whether the native project exists. A failed removal (unknown",
-      "elixir/swarm_control/lib/swarm_control/project_supervisor.ex|correctness|Concurrent duplicate creates race past the lookup pre-check and then map {:error, {:already_started, pid}} to {:ok, stat",
-      "swarm/idempotency.py|correctness|_load silently skips non-dict entries and records whose status is not in _STATUSES, and float() on a non-numeric timesta",
-      "swarm/idempotency.py|correctness|reserve and _finish insert/update the in-memory record before calling _save with no rollback. If the save fails (disk fu",
-      "swarm/scheduler_delegate.py|security|ServerDelegate.dispatch treats any 409/E_INPUT conflict as success by fetching whatever task exists under that task_id a"
+      "crates/gsd-failure/src/circuit.rs|correctness|BreakerRegistry::reset inserts a fresh Entry with seq=1 regardless of the previous sequence for the key, so seq regresse",
+      "crates/gsd-failure/src/circuit.rs|security|Breaker persistence trusts attacker-controlled merge keys and reset regresses seq, allowing forged or stale records to f",
+      "crates/gsd-failure/src/circuit_store.rs|security|Durable breaker store writes via a predictable sibling temp name using fs::write, which follows symlinks, giving a local",
+      "swarm/bulkhead.py|correctness|Bulkhead._release calls Condition.notify() to wake a single waiter, but Bulkhead.acquire on the timeout path increments ",
+      "swarm/idempotency.py|correctness|The module docstring states a different fingerprint on the same key is a typed E-CONFLICT refusal, but IdempotencyStore.",
+      "swarm/scheduler_delegate.py|security|Scheduler delegation treats any 409 on dispatch as admission success by fetching whatever exists under task_id, without ",
+      "swarm/scheduler_delegate.py|security|ServerDelegate.dispatch treats any 409/E_INPUT conflict as success by fetching whatever task exists under the task_id an"
     ]
   },
   "perLens": [
@@ -290,7 +270,7 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 2,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -318,7 +298,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-161-940172c82b70",
+    "runId": "ci-swcstudiospace/swarm-161-de35ea734994",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
