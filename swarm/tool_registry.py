@@ -184,11 +184,14 @@ def _plan_of(task_id: str) -> str | None:
     return _audit_id(row[0]) if row else None
 
 
-def _audit_reason(result: object) -> str | None:
-    """The registry-generated refusal reason for the audit row, for INVALID_INPUT / UNAUTHORIZED results only: schema,
-    envelope-parser and caller text (field names and constraint text, never a payload value), redacted and bounded to
-    200 chars. Any other state, or a missing/blank reason, yields None and the row keeps its previous shape."""
-    if not isinstance(result, dict) or result.get("state") not in ("INVALID_INPUT", "UNAUTHORIZED"):
+def _audit_reason(result: object, *, registry_produced: bool = False) -> str | None:
+    """The registry-generated refusal reason for the audit row, for registry-produced INVALID_INPUT / UNAUTHORIZED
+    results only (refused before the handler ran): schema, envelope-parser and caller text (field names and
+    constraint text, never a payload value), redacted and bounded to 200 chars. Handler-returned text is never
+    captured: a handler can echo adversarial payload values into its message, and redact_text only drops
+    secret-shaped text, so a non-secret echoed value would land verbatim in the audit row. Any other state, or a
+    missing/blank reason, yields None and the row keeps its previous shape."""
+    if not registry_produced or not isinstance(result, dict) or result.get("state") not in ("INVALID_INPUT", "UNAUTHORIZED"):
         return None
     text = result.get("reason") or result.get("message")
     if not isinstance(text, str) or not text.strip():
@@ -201,7 +204,7 @@ def _audit_reason(result: object) -> str | None:
     return text[:200]
 
 
-def _audit_call(name: object, caller: object, payload: object, result: object, started: float) -> None:
+def _audit_call(name: object, caller: object, payload: object, result: object, started: float, *, registry_produced: bool = False) -> None:
     """One local-only `swarm.tool.call` run-log row per registry call (SEC-03): names, state and duration, never a payload
     value. The ids come from the run's env (SWARM_CORRELATION_ID, SWARM_TASK_ID), which an agent session does not inherit
     (the runner strips them), so the fallbacks are the call's own `task_id` / `correlation_id` identifiers, the plan of that
@@ -220,7 +223,7 @@ def _audit_call(name: object, caller: object, payload: object, result: object, s
         }
         if state not in ("SUCCESS", "PARTIAL_SUCCESS"):
             body["error_state"] = state
-            reason = _audit_reason(result)
+            reason = _audit_reason(result, registry_produced=registry_produced)
             if reason is not None:
                 body["reason"] = reason
         named = payload if isinstance(payload, dict) else {}
@@ -256,7 +259,7 @@ def call_tool(
     result = _call_tool(name, caller, payload, timeout_s=timeout_s, path=path, data=data, seen=seen)
     result = _enforce_tagged_result(name, caller, result)
     if existed or seen.get("tier") == "WRITE":  # a READ call never creates the state dir, not even for its own audit row
-        _audit_call(name, caller, payload, result, started)
+        _audit_call(name, caller, payload, result, started, registry_produced=not seen.get("handler_invoked"))
     return result
 
 
