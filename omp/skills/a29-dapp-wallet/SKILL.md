@@ -21,6 +21,7 @@ Don't use for: Do not request, store or log keys, or ship a flow without simulat
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `dapp_typed_data_check` (READ): Check an EIP-712 eth_signTypedData_v4 payload for type closure, domain chain id and contract binding, value t…
 - `dapp_permit_check` (READ): Pre-sign check of an ERC-2612 or Permit2 permit: owner, spender allowlist, amount, exact on-chain nonce, dead…

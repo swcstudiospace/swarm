@@ -21,6 +21,7 @@ Don't use for: Do not mutate production clusters or delete a cluster without app
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `k8s_version_skew` (READ): Check kube-apiserver, kubelet, kube-proxy, controller-manager, scheduler and kubectl versions against the ups…
 - `k8s_deprecated_api_scan` (READ): Find resources whose apiVersion is removed by a target Kubernetes minor or by the next ones, from a curated r…

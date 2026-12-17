@@ -21,6 +21,7 @@ Don't use for: Do not edit contract source, accept risk or change a severity una
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `audit_classify_vulnerability` (READ): Map code signals to SWC registry classes with a default severity, counts by severity and a verdict.
 - `audit_score_severity` (READ): Severity from the OWASP impact x likelihood matrix using loss versus TVL, attacker privilege and precondition…

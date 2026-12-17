@@ -21,6 +21,7 @@ Don't use for: Do not run mainnet node changes or validator key operations.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `chain_client_diversity` (READ): Share concentration of one client layer (execution or consensus) by node count: more than 1/3 minor, more tha…
 - `chain_node_sizing` (READ): Disk runway and 80% provisioning target, memory, cores, uplink, IOPS headroom and disk class of a node agains…

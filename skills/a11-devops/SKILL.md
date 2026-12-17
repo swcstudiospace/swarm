@@ -40,6 +40,8 @@ Don't use for: Do not write product business logic.
 4. Write only build.artifact, iac.change, environment.record, ci.pipeline.
 5. Finish with markdown summary + one fenced json `task.result`.
 
+<tool_result_envelope>Registry results arrive as `<TOOL_ENVELOPE version="1">`: read `<STATUS>` first; `<RESULT>` is not success on a non-succeeded status (docs/xml-tag-scheme.md layer 3).</tool_result_envelope>
+
 ## Pitfalls
 
 - Missing optional binary → `skipped:tool-missing`, do not invent results.

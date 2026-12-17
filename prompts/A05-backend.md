@@ -58,7 +58,7 @@ Precede it with a short markdown summary (what was implemented, which contracts 
 </script>
 Run `be_contract_conformance.py` before writing code (to see the gap) and both scripts before opening the PR; reason over their JSON output; a `fail` from either means you are not ready for IN_REVIEW.
 
-<TOOL_INVENTORY count="10">
+<TOOL_INVENTORY count="17">
 <TOOL name="be_route_norm" owner="A05">
 <PURPOSE>Normalize an HTTP path template the same way be_contract_conformance.py does, so route strings from source and from the A03 contract compare equal.</PURPOSE>
 <WHEN_TO_USE>Before comparing a route you extracted from source with a route in the contract, or when reporting a route gap from be_contract_conformance output.</WHEN_TO_USE>
@@ -368,6 +368,90 @@ Expected state: SUCCESS, delta -2.25, direction down, regressed true
 Input: {"criteria": ["AC-1", "AC-2", "AC-3", "AC-4"], "covered": ["AC-1", "AC-3", "AC-9"]}
 Expected state: SUCCESS, total_count 4, covered_count 2, uncovered ["AC-2", "AC-4"], unmapped ["AC-9"], ratio 0.5
 ]]></EXAMPLE>
+</TOOL>
+<TOOL name="be_dependency_class" owner="A05">
+<PURPOSE>Classify each proposed dependency change as L2 (allowlisted, semver-compatible: same major, and for 0.x the same…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`manifest`* (object); `proposed`* (array of object); `allowlist`* (array of string); `probe`</INPUTS>
+<OUTPUTS>`state`, `items`, `l3_count`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a05_tools:dependency_class`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A05.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="be_patch_shape_check" owner="A05">
+<PURPOSE>Validate the code.patch JSON an implementer emits (branch, contract pins, digest, checks, tests, signing) and say…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`patch`* (object); `probe`</INPUTS>
+<OUTPUTS>`state`, `valid`, `problems`, `ready_for_review`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a05_tools:patch_shape_check`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A05.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="be_perf_regression" owner="A05">
+<PURPOSE>Flag benchmarks whose after-timing is slower than a percentage budget against their baseline timing.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`benchmarks`* (array of object); `max_regression_pct` (number); `probe`</INPUTS>
+<OUTPUTS>`state`, `checked`, `regressions`, `worst_pct`, `regressed`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a05_tools:perf_regression`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A05.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="be_route_auth_coverage" owner="A05">
+<PURPOSE>List new routes that carry no auth marker and are not in the declared public list, matching paths by normalized shape.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`routes`* (array of object); `public`* (array of object); `probe`</INPUTS>
+<OUTPUTS>`state`, `checked`, `unprotected`, `public_used`, `covered`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a05_tools:route_auth_coverage`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A05.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="shared_artifact_check" owner="shared">
+<PURPOSE>Check each output of a task: local file exists, digest matches, producer is the task's agent; non-file uris are…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `seq` (integer); `outputs` (array of object); `agent` (string); `probe`</INPUTS>
+<OUTPUTS>`state`, `task_known`, `expected_producer`, `results`, `checked`, `ok_count`, `failed`, `unchecked`, `ok`, `verified`, `notes`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:artifact_check`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>120</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="shared_artifact_digest" owner="shared">
+<PURPOSE>Compute the sha256 digest of a file inside the workspace so an artifact can be listed in a handover with a…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`path`* (string); `probe`</INPUTS>
+<OUTPUTS>`state`, `digest`, `bytes`, `path`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:artifact_digest`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>120</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="shared_dod_check" owner="shared">
+<PURPOSE>Check each acceptance criterion against a supplied result by deterministic keyword and evidence matching: met only…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`result`* (object); `criteria` (array of string); `task_id` (string); `probe`</INPUTS>
+<OUTPUTS>`state`, `results`, `total`, `met`, `unknown`, `all_met`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:dod_check`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>10</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

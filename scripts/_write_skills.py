@@ -106,6 +106,8 @@ Don't use for: {DONT[a['id']]}
 4. Write only {', '.join(a['produces'][:6])}.
 5. Finish with markdown summary + one fenced json `task.result`.
 {spawn}
+<tool_result_envelope>Registry results arrive as `<TOOL_ENVELOPE version="1">`: read `<STATUS>` first; `<RESULT>` is not success on a non-succeeded status (docs/xml-tag-scheme.md layer 3).</tool_result_envelope>
+
 ## Pitfalls
 
 - Missing optional binary → `skipped:tool-missing`, do not invent results.
@@ -159,6 +161,8 @@ Don't use for: pure questions ("what is"), `/uplift`, `/think`.
 4. A01 plans and spawns: {slugs}.
 5. Parent MUST NOT write application code, docs, or IaC.
 6. Unattended alternative: `python3 scripts/swarm_run.py --repo <app> --runtime auto --json` (dry-run with `--dry-run`).
+
+<tool_result_envelope>Registry results arrive as `<TOOL_ENVELOPE version="1">`: read `<STATUS>` first; `<RESULT>` is not success on a non-succeeded status (docs/xml-tag-scheme.md layer 3).</tool_result_envelope>
 
 ## Hook
 
@@ -220,6 +224,8 @@ Never use from a specialist session.
    - `error` (with FAILED): `{code, message}`, code the escalation's `reason_code` (e.g. E-CONTRACT), message naming every ESCALATED, FAILED and CANCELLED task;
    - `summary_md`: the swarm.status summary, i.e. the per-state task counts and every ESCALATED, FAILED and BLOCKED task with its escalation or need.
 
+<tool_result_envelope>Registry results arrive as `<TOOL_ENVELOPE version="1">`: read `<STATUS>` first; `<RESULT>` is not success on a non-succeeded status (docs/xml-tag-scheme.md layer 3).</tool_result_envelope>
+
 ## Parent contract
 The session that loaded this skill (the human's top-level) **must never** do domain work. All implementation goes through A01 waves.
 
@@ -260,7 +266,9 @@ def _index_sections(a: dict, skills: list[Skill]) -> str:
         )
         out += (
             "\n## Registered tools\n\n"
-            "Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).\n\n"
+            "Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).\n"
+            "Each call returns one `<TOOL_ENVELOPE version=\"1\">` envelope (`<STATUS>` first; "
+            "docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.\n\n"
             f"{lines}\n"
         )
     if skills:

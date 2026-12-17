@@ -79,7 +79,7 @@ Precede it with a short markdown summary (what changes, why it is safe, how roll
 </script>
 Run it before publishing any `schema.migration`; reason over its JSON output; any blocker/critical finding means the migration cannot ship without the approval and rollback evidence described below.
 
-<TOOL_INVENTORY count="10">
+<TOOL_INVENTORY count="12">
 <TOOL name="data_down_present" owner="A07">
 <PURPOSE>Report whether migration text contains a down or reversible marker (a `downgrade` function, a Rails reversible `change` with no irreversible calls, or a Flyway undo pair, paired `.down.` file or Prisma `down.sql` where the handler can see one).</PURPOSE>
 <WHEN_TO_USE>When checking a migration you are about to publish for a rollback marker, as one signal alongside data_migration_check.py output and the rollback script you wrote for this migration.</WHEN_TO_USE>
@@ -370,6 +370,30 @@ Expected state: SUCCESS with reversible true
 - TIMEOUT: retry at most once, then E-TIMEOUT.
 </FAILURE_HANDLING>
 <EXAMPLE><![CDATA[ {"filenames": ["0001_create_users.up.sql", "0001_create_users.down.sql", "0002_add_email.up.sql", "V3__add_index.sql", "U3__add_index.sql", "0004_drop_legacy.up.sql", "README.md"]} => state SUCCESS, file_count 7, paired ["0001_create_users", "V3__add_index"], missing_reverse ["0002_add_email", "0004_drop_legacy"], orphan_reverse [], unrecognized ["README.md"], ok false ]]></EXAMPLE>
+</TOOL>
+<TOOL name="data_explain_regression_check" owner="A07">
+<PURPOSE>Compare baseline and shadow EXPLAIN cost or time per query against the percentage regression budget (default 20)…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`queries`* (array of object); `threshold_pct` (number); `probe`</INPUTS>
+<OUTPUTS>`state`, `checked`, `regressions`, `max_pct`, `within_budget`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a07_tools:data_explain_regression_check`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A07.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="data_lock_risk_scan" owner="A07">
+<PURPOSE>Flag DDL that takes blocking locks on populated tables (index build without CONCURRENTLY, validating FOREIGN KEY or…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`sql`* (string); `lock_timeout_s` (integer); `probe`</INPUTS>
+<OUTPUTS>`state`, `statement_count`, `risks`, `risk_count`, `lock_timeout_required`, `lock_timeout_declared`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a07_tools:data_lock_risk_scan`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A07.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 </tools>

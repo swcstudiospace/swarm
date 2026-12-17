@@ -38,6 +38,8 @@ Don't use for: Do not run production experiments outside the error budget or fai
 4. Write only resilience.report, chaos.plan, backup.coverage.report, dr.runbook.
 5. Finish with markdown summary + one fenced json `task.result`.
 
+<tool_result_envelope>Registry results arrive as `<TOOL_ENVELOPE version="1">`: read `<STATUS>` first; `<RESULT>` is not success on a non-succeeded status (docs/xml-tag-scheme.md layer 3).</tool_result_envelope>
+
 ## Pitfalls
 
 - Missing optional binary → `skipped:tool-missing`, do not invent results.

@@ -78,7 +78,7 @@ For dependency requests answer with `{ "package": "flat-cache@7.0.1", "verdict":
 </script>
 Run the script first; reason over its JSON (finding ids are stable hashes, evidence is redacted); add threat-model reasoning for the diff; use `--strict` for release candidates so missing scanners fail closed.
 
-<TOOL_INVENTORY count="10">
+<TOOL_INVENTORY count="16">
 <TOOL name="sec_line_entropy" owner="A10">
 <PURPOSE>Compute the Shannon entropy that sec_gate uses before treating a string as a secret.</PURPOSE>
 <WHEN_TO_USE>When a candidate line flagged by sec_gate is ambiguous and you need the entropy figure as evidence for triage. Pass only text that contains no credential value (see GUARDRAILS).</WHEN_TO_USE>
@@ -379,6 +379,78 @@ Expected state: SUCCESS with checked_count 2, matched ["CVE-2021-44228"] and blo
 Input: {"components": [{"name": "requests", "version": "2.32.3"}, {"name": "left-pad", "version": "^1.3.0"}, {"name": "flask"}]}
 Expected state: SUCCESS with component_count 3, unpinned_count 2 and all_pinned false
 ]]></EXAMPLE>
+</TOOL>
+<TOOL name="sec_allowlist_check" owner="A10">
+<PURPOSE>Apply the sec_gate allow-list rules to supplied entries: report entries lacking a justification, entries expired on…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`entries`* (array of object); `finding_ids`* (array of string); `as_of`* (string); `probe`</INPUTS>
+<OUTPUTS>`state`, `valid`, `as_of`, `entry_count`, `active`, `expired`, `unjustified`, `no_expiry`, `suppressed_ids`, `unused`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a10_tools:allowlist_check`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A10.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="sec_finding_dedup" owner="A10">
+<PURPOSE>Merge findings of several scanners by CWE and location, or by rule for flood batching; group severity is the maximum…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`findings`* (array of object); `group_by` (string (enum)); `probe`</INPUTS>
+<OUTPUTS>`state`, `group_by`, `finding_count`, `group_count`, `groups`, `conflicts`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a10_tools:finding_dedup`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A10.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="sec_sbom_diff" owner="A10">
+<PURPOSE>Compare two SBOM component lists by name: added, removed, version-changed and newly unpinned components, with a…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`before`* (array of object); `after`* (array of object); `probe`</INPUTS>
+<OUTPUTS>`state`, `before_count`, `after_count`, `added`, `removed`, `changed`, `newly_unpinned`, `drift`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a10_tools:sbom_diff`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A10.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="shared_escalate" owner="shared">
+<PURPOSE>Record escalation.request for the caller's own task and return a ready BLOCKED task.result patch plus the escalation…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Not outside its stated purpose; it does not replace the caller's own task.result or gate verdict.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `reason_code`* (string (enum)); `summary`* (string); `needs` (array of string); `probe`</INPUTS>
+<OUTPUTS>`state`, `task_id`, `escalation_id`, `owner`, `reason_code`, `result_patch`</OUTPUTS>
+<SIDE_EFFECT_TIER>WRITE — `swarm.tools.shared_runtime:escalate`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>at-least-once</IDEMPOTENT>
+<TIMEOUT_S>30</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="shared_escalation_owner" owner="shared">
+<PURPOSE>Name who becomes accountable when the swarm gives up on a task: A14 when a direct upstream task is A14's work order,…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `probe`</INPUTS>
+<OUTPUTS>`state`, `task_id`, `owner`, `basis`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_runtime:escalation_owner`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>30</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="shared_log_emit" owner="shared">
+<PURPOSE>Write one structured agent.log event (level, message, scalar fields) to the run log with correlation and task ids;…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Not outside its stated purpose; it does not replace the caller's own task.result or gate verdict.</WHEN_NOT_TO_USE>
+<INPUTS>`level`* (string (enum)); `message`* (string); `fields` (object); `task_id` (string); `correlation_id` (string); `probe`</INPUTS>
+<OUTPUTS>`state`, `msg_id`, `level`, `correlation_id`, `task_id`, `node_id`, `id_less`</OUTPUTS>
+<SIDE_EFFECT_TIER>WRITE — `swarm.tools.shared_runtime:log_emit`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>at-least-once</IDEMPOTENT>
+<TIMEOUT_S>30</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

@@ -13,6 +13,10 @@ Wave execution preamble for N2-QUEUE units (`.planning/N2-QUEUE.md` §2 queue or
 Read-only sources: `skills/` layout, `packages/mcp-server/src/mcp.ts`, `packages/mcp-server/src/service.ts`,
 `packages/mcp-server/src/lease.ts`, `.planning/N2-QUEUE.md`. No new APIs below; names match those sources.
 
+## Tool results (XML envelope)
+
+<tool_result_envelope>Substrate MCP results keep the Substrate response shape, not the registry `<TOOL_ENVELOPE>` form (docs/xml-tag-scheme.md layer 3): a returned error object is a failed call.</tool_result_envelope>
+
 ## When to Use
 
 - Starting or ending a wave unit (e.g. `U9.1`, `U11.1`, `U12.1`): call `memory_brief` first, claim next.

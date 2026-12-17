@@ -45,6 +45,8 @@ Never use from a specialist session.
    - `error` (with FAILED): `{code, message}`, code the escalation's `reason_code` (e.g. E-CONTRACT), message naming every ESCALATED, FAILED and CANCELLED task;
    - `summary_md`: the swarm.status summary, i.e. the per-state task counts and every ESCALATED, FAILED and BLOCKED task with its escalation or need.
 
+<tool_result_envelope>Registry results arrive as `<TOOL_ENVELOPE version="1">`: read `<STATUS>` first; `<RESULT>` is not success on a non-succeeded status (docs/xml-tag-scheme.md layer 3).</tool_result_envelope>
+
 ## Parent contract
 The session that loaded this skill (the human's top-level) **must never** do domain work. All implementation goes through A01 waves.
 

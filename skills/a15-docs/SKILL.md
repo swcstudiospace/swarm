@@ -35,8 +35,10 @@ Don't use for: Do not rewrite product code to match docs.
 1. Validate the signed task.assign. Echo task_id and correlation_id.
 2. Read upstream artifacts in consumes: requirements.spec, architecture.blueprint, api.contract, code.patch, release.record, slo.manifest, dr.runbook, service.catalog.entry.
 3. Run the scripts above. Never fabricate JSON.
-4. Write only docs.bundle, api.reference, runbook, changelog.
+4. Write only docs.bundle, api.reference, runbook, changelog, doc.coverage.report.
 5. Finish with markdown summary + one fenced json `task.result`.
+
+<tool_result_envelope>Registry results arrive as `<TOOL_ENVELOPE version="1">`: read `<STATUS>` first; `<RESULT>` is not success on a non-succeeded status (docs/xml-tag-scheme.md layer 3).</tool_result_envelope>
 
 ## Pitfalls
 

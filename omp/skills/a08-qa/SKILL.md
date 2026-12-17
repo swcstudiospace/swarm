@@ -21,6 +21,7 @@ Don't use for: Do not patch product code.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `qa_runner_detect` (READ): List test runners qa_gate would detect at this repo root.
 - `qa_flaky_classify` (READ): Classify each test's recent pass/fail history under the A08 flake policy: quarantine at 3 of the last 10 clea…

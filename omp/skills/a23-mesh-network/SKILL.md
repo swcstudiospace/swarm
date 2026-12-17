@@ -21,6 +21,7 @@ Don't use for: Do not flip strict mTLS or change production mesh without approva
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `mesh_authz_lint` (READ): Lint Istio AuthorizationPolicies: namespaces lacking a default-deny, allow-all rules, wildcard principals and…
 - `mesh_mtls_coverage` (READ): Resolve the effective PeerAuthentication mTLS mode of every workload and report permissive, disabled and per-…

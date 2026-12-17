@@ -21,6 +21,7 @@ Don't use for: Do not rewrite product code to match docs.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `docs_heading_order` (READ): Count H1 headings and skipped heading levels in a markdown fragment.
 - `docs_link_targets` (READ): Resolve repo-relative markdown link targets against a supplied file list and report broken internal links.

@@ -21,6 +21,7 @@ Don't use for: Do not edit frontend, schema, or deploy.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `be_route_norm` (READ): Normalize an HTTP path template the way be_contract_conformance.py does.
 - `be_openapi_path_params` (READ): Extract OpenAPI {name} path parameters from a route template so contract checks compare declared and used par…

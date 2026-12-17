@@ -21,6 +21,7 @@ Don't use for: Do not read, generate, store, sign or broadcast with key material
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `custody_multisig_policy` (READ): Check an m-of-n multisig: threshold sanity, signer diversity by entity, region and device, and value-tiered s…
 - `custody_timelock_check` (READ): Check a governance or treasury timelock: delay versus value at risk and response time, cancel path, admin rol…

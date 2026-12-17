@@ -21,6 +21,7 @@ Don't use for: Do not hold signing keys, accept risk or sign a gate verdict.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `supply_dockerfile_lint` (READ): Lint one Dockerfile for mutable or unpinned bases, root user, ADD misuse, package caches, pipe-to-shell and s…
 - `supply_base_image_policy` (READ): Check base image references against allowed registries, digest pinning, a maximum image age and end-of-life d…

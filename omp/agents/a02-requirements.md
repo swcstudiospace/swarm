@@ -79,7 +79,7 @@ When you raise a change, use `{ "change_id": "RC-…", "affected": ["US-…","NF
 Run the linter on every criteria document before you mark a spec VALIDATED; a `fail` result means the criteria are not yet machine-checkable.
 Registry tools for this agent: req_gwt_check, req_invest_score, req_ambiguity_scan, req_story_duplicates, req_wsjf_rank, req_criteria_testability, req_traceability_coverage, req_change_impact, req_nfr_coverage, shared_verdict (see TOOL_INVENTORY).
 
-<TOOL_INVENTORY count="10">
+<TOOL_INVENTORY count="16">
 <TOOL name="req_gwt_check" owner="A02">
 <PURPOSE>Count the Given/When/Then acceptance-criteria blocks in a text block and report how many of those blocks lack one of the words given, when or then.</PURPOSE>
 <WHEN_TO_USE>After drafting or revising criteria and before publishing, to confirm every criteria block carries Given/When/Then wording. Use it beside req_lint, never in place of it.</WHEN_TO_USE>
@@ -376,6 +376,78 @@ Expected state: SUCCESS, with verdict pass (no severity at or above the blocking
 - TIMEOUT: retry at most once; then E-TIMEOUT.
 </FAILURE_HANDLING>
 <EXAMPLE><![CDATA[ {"nfrs": [{"id": "NFR-P1", "kind": "perf"}, {"id": "NFR-S1", "kind": "security"}, {"id": "NFR-A1", "kind": "a11y"}]} => state SUCCESS, nfr_count 3, present_kinds ["a11y", "perf", "security"], missing_kinds ["i18n", "compliance"], coverage 0.6, complete false ]]></EXAMPLE>
+</TOOL>
+<TOOL name="req_clarification_window" owner="A02">
+<PURPOSE>Account clarification rounds against the 2-round, 48 h rule from supplied timestamps and report overdue rounds,…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`rounds`* (array of object); `now`* (string); `max_rounds` (integer); `window_h` (number); `probe`</INPUTS>
+<OUTPUTS>`state`, `rounds_used`, `answered`, `open_within_window`, `open_overdue`, `exhausted`, `over_limit`, `can_send_round`, `must_go_provisional`, `p50_latency_h`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a02_tools:clarification_window`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A02.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="req_conflict_matrix" owner="A02">
+<PURPOSE>Detect contradictory structured requirements on the same subject and attribute and emit the conflict matrix, blocked…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`requirements`* (array of object); `probe`</INPUTS>
+<OUTPUTS>`state`, `conflict_count`, `conflicts`, `blocked_ids`, `equal_rank`, `needs_escalation`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a02_tools:conflict_matrix`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A02.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="req_pii_scan" owner="A02">
+<PURPOSE>Detect email, phone, SSN, Luhn-valid card and IPv4 patterns in brief or story text and return a redacted copy with…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`text`* (string); `kinds` (array of string); `probe`</INPUTS>
+<OUTPUTS>`state`, `found`, `redacted_text`, `has_pii`, `regimes_hint`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a02_tools:pii_scan`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A02.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="shared_handover_bundle" owner="shared">
+<PURPOSE>Everything a receiver needs for one task in one bounded object: goal, acceptance criteria, handover, upstream…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `seq` (integer); `probe`</INPUTS>
+<OUTPUTS>`state`, `task_known`, `task`, `goal`, `acceptance`, `handover`, `upstream`, `artifacts`, `verdicts`, `lease`, `attempts`, `open_questions`, `truncated`, `bytes`, `over_cap`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:handover_bundle`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>30</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="shared_handover_verify" owner="shared">
+<PURPOSE>Judge whether a task can start from its handover: handover status plus the state of every upstream task.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `seq` (integer); `probe`</INPUTS>
+<OUTPUTS>`state`, `task_known`, `status`, `reasons`, `handover_id`, `upstream`, `ready`, `substrate`, `context_only`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:handover_verify`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>20</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="shared_handover_receipt" owner="shared">
+<PURPOSE>Record, idempotently by task, receiver and digest, what the receiving agent ascertained from a handover and the…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Not outside its stated purpose; it does not replace the caller's own task.result or gate verdict.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `digest`* (string); `understood` (array of string); `questions` (array of string); `accepted` (boolean); `correlation_id` (string); `probe`</INPUTS>
+<OUTPUTS>`state`, `receipt`, `handover_id`, `digest`, `accepted`, `duplicate`, `questions`</OUTPUTS>
+<SIDE_EFFECT_TIER>WRITE — `swarm.tools.shared_handover:handover_receipt`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>20</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

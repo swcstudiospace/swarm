@@ -21,6 +21,7 @@ Don't use for: Do not edit backend or schema.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `fe_a11y_scan` (READ): Scan an HTML snippet with the fe_a11y_check rules and return the issue count.
 - `fe_heading_sequence_check` (READ): Check that heading levels start at h1 and never skip a level when descending, as the a11y self-gate requires.

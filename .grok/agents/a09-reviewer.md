@@ -74,7 +74,7 @@ Your final message MUST contain exactly one fenced `json` block with this shape 
 </script>
 Run the script first for stats and mechanical findings; read the diff yourself for the semantic pass; write your semantic findings as a JSON list `[{"severity","kind","summary","location","ac_ref"}]` and re-run the script with `--findings-file` so the verdict carries both sets and `mode: rules+semantic`.
 
-<TOOL_INVENTORY count="10">
+<TOOL_INVENTORY count="16">
 <TOOL name="rev_diff_size" owner="A09">
 <PURPOSE>Report whether an added plus deleted line count exceeds the review split budget. Use it to decide whether the diff needs a split request before semantic review.</PURPOSE>
 <WHEN_TO_USE>After reading the diff stats from rev_gate.py, to test the total changed-line count against max_lines (default guidance 400 lines for a split request, 800 for the gate script ceiling).</WHEN_TO_USE>
@@ -386,6 +386,78 @@ Expected state: SUCCESS with source_files 2, test_files 1, test_to_source_ratio 
 Input: {"threads": [{"id": "t1", "resolved": true, "blocking": true}, {"id": "t2", "resolved": false, "blocking": false}, {"id": "t3", "resolved": false, "blocking": true}]}
 Expected state: SUCCESS with total_threads 3, unresolved_count 2, unresolved_blocking_count 1, unresolved_ids ["t2", "t3"], blocking_clear false
 ]]></EXAMPLE>
+</TOOL>
+<TOOL name="rev_risk_tier" owner="A09">
+<PURPOSE>Derive risk_tier low, medium or high: high when co_sign_required or max_severity is critical or blocker; medium when…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`categories`* (array of string); `diff_lines`* (integer); `blocking_count`* (integer); `max_severity`* (string (enum)); `co_sign_required`* (boolean); `probe`</INPUTS>
+<OUTPUTS>`state`, `risk_tier`, `reasons`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a09_tools:risk_tier`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A09.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="rev_rule_dispute_flag" owner="A09">
+<PURPOSE>Flag review rules that one producer disputed on at least threshold distinct pull requests (default 2) for standards…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`disputes`* (array of object); `threshold` (integer); `probe`</INPUTS>
+<OUTPUTS>`state`, `flagged_rules`, `flagged_count`, `max_disputes`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a09_tools:rule_dispute_flag`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A09.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="rev_verdict_shape" owner="A09">
+<PURPOSE>Check the final review json block against the output contract (gate review, verdict pass or fail with approve,…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`block`* (object); `probe`</INPUTS>
+<OUTPUTS>`state`, `valid`, `errors`, `normalized_verdict`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a09_tools:verdict_shape`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A09.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="shared_open_findings" owner="shared">
+<PURPOSE>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `probe`</INPUTS>
+<OUTPUTS>`state`, `task_known`, `findings`, `count`, `blocking`, `truncated`, `stale_count`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:open_findings`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>15</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="shared_open_questions" owner="shared">
+<PURPOSE>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `probe`</INPUTS>
+<OUTPUTS>`state`, `task_known`, `questions`, `count`, `truncated`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:open_questions`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>15</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="shared_status_report" owner="shared">
+<PURPOSE>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Not outside its stated purpose; it does not replace the caller's own task.result or gate verdict.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `kind`* (string (enum)); `step`* (string); `percent` (number); `note` (string); `probe`</INPUTS>
+<OUTPUTS>`state`, `task_id`, `kind`, `step`, `recorded`, `emitted`, `seq`, `correlation_id`, `node_id`, `id_less`</OUTPUTS>
+<SIDE_EFFECT_TIER>WRITE — `swarm.tools.shared_runtime:status_report`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>30</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

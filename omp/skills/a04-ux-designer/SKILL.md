@@ -21,6 +21,7 @@ Don't use for: Do not implement backend/frontend source.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `ux_contrast` (READ): Compute the WCAG contrast ratio for a foreground and background hex pair; the ratio is truncated, never round…
 - `ux_token_name_check` (READ): Check design token names against the kebab-case dot-path convention, depth limit, allowed roots and duplicate…

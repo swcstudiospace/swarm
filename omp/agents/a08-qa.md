@@ -81,7 +81,7 @@ Precede it with a short markdown summary (what ran, what failed, why).
 </script>
 Run the scripts first; reason over their JSON output; only then write or edit test code.
 
-<TOOL_INVENTORY count="10">
+<TOOL_INVENTORY count="13">
 <TOOL name="qa_runner_detect" owner="A08">
 <PURPOSE>List the test runners that qa_gate would detect at the target repository root. It reports a count and whether pytest is among them. It does not run any test.</PURPOSE>
 <WHEN_TO_USE>Before choosing the `--tier` selection for qa_gate.py or qa_gate.ts, to confirm which runner families exist at this root and to match the runs keys you report in the final JSON.</WHEN_TO_USE>
@@ -407,6 +407,42 @@ Expected state: SUCCESS with evaluated 3, total_reruns 3, over_budget ["test_web
 Input: {"names": ["test_login_rejects_expired_token", "test_RefundTotal"], "prefix": "test_"}
 Expected state: SUCCESS with checked 2, conforming false, violations ["test_RefundTotal: not snake_case"]
 ]]></EXAMPLE>
+</TOOL>
+<TOOL name="qa_defect_dedupe" owner="A08">
+<PURPOSE>Group defect reports that share a dedupe key (derived from component, acceptance criterion and normalized title when…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`defects`* (array of object); `probe`</INPUTS>
+<OUTPUTS>`state`, `groups`, `duplicate_ids`, `unique_count`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a08_tools:defect_dedupe`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A08.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="qa_finding_shape_check" owner="A08">
+<PURPOSE>Check quality-gate findings against the A08 finding contract before the gate call: QF-n ids unique, kind and…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`findings`* (array of object); `probe`</INPUTS>
+<OUTPUTS>`state`, `checked`, `violations`, `conforming`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a08_tools:finding_shape_check`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A08.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="qa_tier_plan" owner="A08">
+<PURPOSE>Say which test tiers a risk class requires and whether the reported run statuses pass or fail the quality gate;…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`risk_class`* (string (enum)); `runs`* (object); `degraded` (boolean); `probe`</INPUTS>
+<OUTPUTS>`state`, `mode`, `required`, `missing_required`, `failed`, `skipped_optional`, `verdict`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a08_tools:tier_plan`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A08.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

@@ -86,7 +86,7 @@ Precede it with a short markdown summary (which gates passed/failed, freeze stat
 </script>
 Run the script first; reason over its JSON; only then issue `promote.command` or `deploy.approval.request`. Never hand-write a verdict.
 
-<TOOL_INVENTORY count="10">
+<TOOL_INVENTORY count="14">
 <TOOL name="rel_canary_steps" owner="A12">
 <PURPOSE>Return the canary step list and approval class that rel_plan assigns to a risk level. It computes the plan fields only; it evaluates no gates and no guardrail metrics.</PURPOSE>
 <WHEN_TO_USE>When building or checking a release.plan for a known release_id and risk class, to read the steps_pct and approval values before you write the plan.</WHEN_TO_USE>
@@ -382,6 +382,54 @@ Expected state: SUCCESS with sha and branch
   <EXAMPLE><![CDATA[
 {"steps": ["review", "quality", "security", "release", "deploy"], "required_order": ["review", "quality", "security", "release"]} => state SUCCESS, ordered true, missing "", out_of_order ""
   ]]></EXAMPLE>
+</TOOL>
+<TOOL name="rel_freeze_decision" owner="A12">
+<PURPOSE>Decide whether incident alerts force a deploy freeze (severity 2 or worse) and whether an unfreeze request comes…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`alerts`* (array of object); `release_id`* (string); `frozen_by` (string); `unfreeze_by` (string); `probe`</INPUTS>
+<OUTPUTS>`state`, `freeze`, `worst_sev`, `matched`, `unfreeze_allowed`, `reason`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a12_tools:freeze_decision`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A12.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="rel_gate_freshness" owner="A12">
+<PURPOSE>Report which gate verdicts are older than their maximum age, waived without an approval id, or failed, at an…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`verdicts`* (array of object); `max_age_h`* (object); `now`* (string); `waivers` (array of object); `probe`</INPUTS>
+<OUTPUTS>`state`, `fresh`, `expired`, `unwaived`, `failed`, `ok`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a12_tools:gate_freshness`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A12, A10.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="rel_guardrail_breaches" owner="A12">
+<PURPOSE>List the guardrails one canary sample breaches against the risk-class limits and the metrics it is missing.</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`observed`* (object); `limits`* (object); `probe`</INPUTS>
+<OUTPUTS>`state`, `breaches`, `breached`, `missing_metrics`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a12_tools:guardrail_breaches`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A12.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="rel_resume_point" owner="A12">
+<PURPOSE>Pick resume, rollback or complete for an interrupted canary promotion from the plan steps, the confirmed steps and…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`steps_pct`* (array of integer); `confirmed`* (array of integer); `in_flight` (integer); `breach`* (boolean); `probe`</INPUTS>
+<OUTPUTS>`state`, `action`, `next_pct`, `reason`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a12_tools:resume_point`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A12.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

@@ -54,7 +54,7 @@ Precede it with a short markdown summary (what was indexed, what is broken or un
 </script>
 Run the script first; reason over its JSON output (`index`, `findings`, `coverage`, `changelog_md`); only then edit or generate docs.
 
-<TOOL_INVENTORY count="10">
+<TOOL_INVENTORY count="13">
 <TOOL name="docs_heading_order" owner="A15">
 <PURPOSE>Count H1 headings and skipped heading levels in a markdown fragment. The handler applies the docs_bundle strip_code step and its heading pattern, then counts levels; it reads no file.</PURPOSE>
 <WHEN_TO_USE>When you must state the heading structure of one markdown fragment (for example a generated section or a changelog fragment) as evidence for a heading finding, or to corroborate a no-title or skipped-level finding from docs_bundle.</WHEN_TO_USE>
@@ -389,6 +389,42 @@ Expected state: SUCCESS, tier1_total 2, tier1_verified 1, tier1_verified_pct 50.
 Input: {"adrs": [{"id": "ADR-001", "status": "accepted"}, {"id": "ADR-002", "status": "superseded"}, {"id": "ADR-003", "status": "proposed"}, {"id": "ADR-004", "status": "accepted"}], "rendered": ["ADR-001", "ADR-002"], "target_pct": 100}
 Expected state: SUCCESS, in_scope 3, rendered_in_scope 2, adr_rendered_pct 66.67, meets_target false, missing ["ADR-004"], orphan_rendered [], excluded 1
 ]]></EXAMPLE>
+</TOOL>
+<TOOL name="docs_digest_staleness" owner="A15">
+<PURPOSE>Apply the staleness law: compare each document's bound artifact digest with the current digest and list stale and…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`docs`* (array of object); `current`* (array of object); `probe`</INPUTS>
+<OUTPUTS>`state`, `total`, `fresh_count`, `stale`, `unbound`, `stale_scopes`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a15_tools:docs_digest_staleness`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A15.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="docs_runbook_schema_check" owner="A15">
+<PURPOSE>Validate runbook fragments against A13's executable schema and list missing fields, unknown actions, bad dates and…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`runbooks`* (array of object); `known_actions` (array of string); `probe`</INPUTS>
+<OUTPUTS>`state`, `checked`, `valid_count`, `valid`, `invalid`, `non_reversible_whitelisted`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a15_tools:docs_runbook_schema_check`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A15.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
+</TOOL>
+<TOOL name="docs_terminology_drift" owner="A15">
+<PURPOSE>Lint supplied markdown files against a glossary of preferred and deprecated terms, reporting each violation with…</PURPOSE>
+<WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`glossary`* (array of object); `files`* (array of object); `probe`</INPUTS>
+<OUTPUTS>`state`, `files_checked`, `violation_count`, `violations`, `violations_truncated`, `by_term`, `pass_pct`</OUTPUTS>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a15_tools:docs_terminology_drift`.</SIDE_EFFECT_TIER>
+<IDEMPOTENT>idempotent</IDEMPOTENT>
+<TIMEOUT_S>5</TIMEOUT_S>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A15.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

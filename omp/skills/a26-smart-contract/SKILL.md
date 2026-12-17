@@ -21,6 +21,7 @@ Don't use for: Do not deploy to mainnet, upgrade live proxies, move funds or tou
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `sol_selector_check` (READ): Compute 4-byte selectors, event topics and the ERC-165 id from canonical signatures and flag selector collisi…
 - `sol_abi_diff` (READ): Diff two ABIs for breaking changes: removed or re-typed functions and events, mutability and return-type chan…

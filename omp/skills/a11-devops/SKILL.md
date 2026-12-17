@@ -21,6 +21,7 @@ Don't use for: Do not write product business logic.
 ## Registered tools
 
 Discover with `swarm_catalog`, call with `swarm_tool_call` (the caller is your own identity).
+Each call returns one `<TOOL_ENVELOPE version="1">` envelope (`<STATUS>` first; docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
 
 - `devops_ci_kind` (READ): Classify a path as a CI or IaC manifest the way devops_ci_check.py does.
 - `devops_build_systems` (READ): List build-system markers devops_build_record finds at the repo root.
