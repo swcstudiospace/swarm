@@ -262,10 +262,18 @@ Expected state: SUCCESS, correlation_id "Tdemo"; confirm with scripts/orch_statu
 <SIDE_EFFECT_TIER>Registry handler `swarm.tools.batch_01_05:assign` is declared WRITE, but its body writes nothing and returns DEPENDENCY_UNAVAILABLE. scripts/orch_assign.py is read-only: it claims no task and records no task, gate, or log state; it returns a signed envelope and prompt only. Confirm the task's state with scripts/orch_status.py after every assignment.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>read-only script: re-running it does not change task state.</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
+<FAILURE_HANDLING>
+- SUCCESS (script): exit 0, status "ok", assignment_verified true. Spawn the owner only when assignment_verified is true; confirm IN_PROGRESS via scripts/orch_status.py first. Never spawn without assignment_verified.
+- Partial: assignment_verified false => do not spawn; report FAILED with E-CONTRACT.
+- INVALID_INPUT: correct task_id once; if still failing, return BLOCKED with needs=input.
+- UNAUTHORIZED: stop, do not retry. Caller must be A01.
+- DEPENDENCY_UNAVAILABLE: registry handler always returns this; do not retry as an assignment. Use scripts/orch_assign.py. After two retries via script, FAILED with E-DEP.
+- TIMEOUT: retry at most once, then E-TIMEOUT.
+- Registry handler TIMEOUT/PARTIAL follow same fail-closed rule: never spawn without assignment_verified true.
+</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: python3 scripts/orch_assign.py --task-id T1 --correlation-id C1 --json
-Expected state: exit 0, status "ok", assignment_verified true, agent_slug "a05-backend"; confirm T1 is IN_PROGRESS with scripts/orch_status.py before spawning a05-backend
+Expected state: exit 0, status "ok", assignment_verified true, agent_slug "a05-backend"; then confirm T1 IN_PROGRESS; spawn a05-backend only because assignment_verified is true. If assignment_verified false, do not spawn; report FAILED.
 ]]></EXAMPLE>
 </TOOL>
 <TOOL name="orch_dag_blocked" owner="A01">
@@ -319,10 +327,18 @@ Expected state: SUCCESS, ready ["b"], waiting ["c"], blocked d (missing_dependen
 <SIDE_EFFECT_TIER>READ — evidence: handler `swarm.tools.a01_tools:gate_coverage` computes the latest verdict per gate from the payload and writes nothing.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
+<FAILURE_HANDLING>
+- SUCCESS: if covered is true, approve; else do not approve. Approve only when covered is true. Record failed/missing and keep task not APPROVED.
+- PARTIAL_SUCCESS: record completed_fraction; do not approve from a partial verdict set.
+- INVALID_INPUT: correct rules/risk/results once; if still failing, BLOCKED needs=input. Never approve on INVALID_INPUT.
+- UNAUTHORIZED: stop, do not retry. Caller must be A01.
+- DEPENDENCY_UNAVAILABLE: retry at most twice, then FAILED E-DEP; do not approve.
+- TIMEOUT: retry once, then E-TIMEOUT; do not approve.
+</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: {"rules": [{"risk": "low", "gates": ["review"]}, {"risk": "medium", "gates": ["review", "quality"]}, {"risk": "high", "gates": ["review", "quality", "security", "release"]}], "risk": "high", "results": [{"gate": "review", "verdict": "pass"}, {"gate": "quality", "verdict": "fail"}, {"gate": "quality", "verdict": "pass"}, {"gate": "security", "verdict": "waive"}, {"gate": "lint", "verdict": "pass"}]}
-Expected state: SUCCESS, covered false, passed ["review", "quality"], waived ["security"], failed [], missing ["release"], extra ["lint"]
+Expected state: SUCCESS, covered false, passed ["review","quality"], waived ["security"], failed [], missing ["release"], extra ["lint"]; covered false => do not approve.
+If all required gates pass/waive, covered true => approve.
 ]]></EXAMPLE>
 </TOOL>
 <TOOL name="orch_rework_bound" owner="A01">
@@ -345,13 +361,19 @@ Expected state: SUCCESS, covered false, passed ["review", "quality"], waived ["s
 <SIDE_EFFECT_TIER>READ — evidence: handler `swarm.tools.a01_tools:rework_bound` is pure arithmetic over the payload and writes nothing; the caller must persist the returned `rework_loops`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
+<FAILURE_HANDLING>
+- SUCCESS: decision PASS => persist unchanged rework_loops; REWORK => persist the returned rework_loops (input+1) and reassign owner; ESCALATED => persist unchanged, escalate via shared_escalate, never retry. Persist/escalate rework_loops as directed; never loop beyond cap 2.
+- PARTIAL_SUCCESS: record completed_fraction; do not persist from partial; treat as incomplete.
+- INVALID_INPUT: correct rework_loops/blocking_findings once; if still failing, BLOCKED needs=input. Do not invent loops.
+- UNAUTHORIZED: stop. Caller must be A01.
+- DEPENDENCY_UNAVAILABLE: retry twice then FAILED E-DEP; do not rewrite counter.
+- TIMEOUT: retry once then E-TIMEOUT.
+</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: {"rework_loops": 1, "blocking_findings": 2}
-Expected state: SUCCESS, decision REWORK, rework_loops 2, loops_remaining 0
-
+Expected state: SUCCESS, decision REWORK, rework_loops 2, loops_remaining 0 => persist 2 and send back to owner.
 Input: {"rework_loops": 2, "blocking_findings": 1}
-Expected state: SUCCESS, decision ESCALATED, rework_loops 2, loops_remaining 0
+Expected state: SUCCESS, decision ESCALATED, rework_loops 2, loops_remaining 0 => persist 2 and escalate, do not retry.
 ]]></EXAMPLE>
 </TOOL>
 <TOOL name="orch_budget_guard" owner="A01">
