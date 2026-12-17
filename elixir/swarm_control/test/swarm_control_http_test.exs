@@ -117,8 +117,9 @@ defmodule SwarmControl.HttpTest do
     assert json_response(beta_conn, 200) == %{"payload" => "beta-payload"}
 
     listed = json_response(get(authed_conn(), "/api/projects"), 200)
-    assert is_list(listed)
-    encoded = Jason.encode!(listed)
+    projects = listed["projects"]
+    assert is_list(projects)
+    encoded = Jason.encode!(projects)
     assert encoded =~ alpha
     assert encoded =~ beta
   end

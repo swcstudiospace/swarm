@@ -1,3 +1,5 @@
+import Config
+
 config :logger, level: :warning
 
 config :swarm_control, SwarmControl.Endpoint,
