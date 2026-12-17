@@ -16,7 +16,8 @@ defmodule SwarmControl.ProjectController do
   @spec list_projects(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def list_projects(conn, _params) do
     case Projects.list() do
-      {:ok, projects} -> json(conn, projects)
+      {:ok, projects} when is_list(projects) -> json(conn, %{"projects" => projects})
+      {:ok, _other} -> error(conn, "E-INTERNAL: malformed project list")
       {:error, message} -> error(conn, message)
     end
   end

@@ -44,6 +44,12 @@ function cleanProject(raw: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
+/** An explicit project name, cleaned; "." and ".." are unusable and fall back. */
+function explicitProject(raw: string): string {
+  const cleaned = cleanProject(raw);
+  return !cleaned || cleaned === "." || cleaned === ".." ? "" : cleaned;
+}
+
 /**
  * A stable project name for a workspace: the directory basename reduced to `[A-Za-z0-9._-]`,
  * trimmed of `-`, capped at 64 characters, and `"default"` when nothing usable remains.
@@ -112,21 +118,20 @@ export async function triggerPhoenix(
     const url = loopbackUrl((env.SWARM_PHOENIX_URL ?? "").trim());
     if (!url) return { ok: false, error: "SWARM_PHOENIX_URL must be a loopback http URL" };
     const base = url.toString().replace(/\/+$/, "");
-    const project = cleanProject((input.project ?? "").trim()) || phoenixProjectName(input.workspace ?? "");
+    const project = explicitProject((input.project ?? "").trim()) || phoenixProjectName(input.workspace ?? "");
     const sessionId = (input.sessionId ?? "").trim() || "omp";
     const subagentType = (input.subagentType ?? "").trim() || DEFAULT_SUBAGENT_TYPE;
     const msgId = randomUUID().replaceAll("-", "");
     const token = (env.SWARM_PHOENIX_TOKEN ?? "").trim();
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (token) headers.Authorization = `Bearer ${token}`;
-    const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const projectPath = `${base}/api/projects/${encodeURIComponent(project)}`;
 
     const open = await fetch(`${projectPath}/threads`, {
       method: "POST",
       headers,
       body: JSON.stringify({ id: THREAD_ID, subagent_type: subagentType }),
-      signal,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (open.status !== 201 && open.status !== 409) {
       return { ok: false, status: open.status, error: await errorText(open) };
@@ -141,7 +146,7 @@ export async function triggerPhoenix(
       method: "POST",
       headers,
       body: JSON.stringify({ msg_id: msgId, session_id: sessionId, payload }),
-      signal,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (submit.status !== 202 && submit.status !== 200) {
       return { ok: false, status: submit.status, error: await errorText(submit) };

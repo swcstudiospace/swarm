@@ -38,6 +38,13 @@ fn project(name: &str) -> Result<Arc<Project>, String> {
     registry()?.get_or_create(name).map_err(|e| e.message())
 }
 
+/// Returns an existing project without creating one, or a wire-coded error.
+fn existing_project(name: &str) -> Result<Arc<Project>, String> {
+    registry()?
+        .get(name)
+        .ok_or_else(|| "E-NOTFOUND: unknown project".to_string())
+}
+
 /// Initialises the global control plane.
 ///
 /// Defaults: `worker_threads` 4, `max_threads` twice the workers, `failure_threshold` 5 and
@@ -83,6 +90,7 @@ pub fn start(
         runtime,
         breaker,
         budget: None,
+        ..ProjectConfig::default()
     };
     let started = ProjectRegistry::new(config).map_err(|e| format!("E-INTERNAL: {e}"))?;
     let created = REGISTRY.set(Arc::new(started)).is_ok();
@@ -145,7 +153,7 @@ pub fn submit(
 /// `failed` or `cancelled`; `payload` and `error` are empty when not applicable.
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn poll(project_name: &str, thread_id: &str, msg_id: &str) -> Result<String, String> {
-    let project = project(project_name)?;
+    let project = existing_project(project_name)?;
     let status = project.poll(thread_id, msg_id).map_err(|e| e.message())?;
     let (status, payload, error) = match status {
         TicketStatus::Unknown => ("unknown", String::new(), String::new()),
@@ -167,7 +175,7 @@ pub fn poll(project_name: &str, thread_id: &str, msg_id: &str) -> Result<String,
 /// Returns JSON `{"removed":[{"thread_id","msg_id"}],"signalled":[...]}`.
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn cancel_thread(project_name: &str, thread_id: &str) -> Result<String, String> {
-    let project = project(project_name)?;
+    let project = existing_project(project_name)?;
     let report = project.cancel_thread(thread_id).map_err(|e| e.message())?;
     let refs = |items: Vec<gsd_pool::MessageRef>| -> Vec<serde_json::Value> {
         items
@@ -185,7 +193,7 @@ pub fn cancel_thread(project_name: &str, thread_id: &str) -> Result<String, Stri
 /// Deletes a thread from a project. Always `Ok(true)` on success.
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn delete_thread(project_name: &str, thread_id: &str) -> Result<bool, String> {
-    let project = project(project_name)?;
+    let project = existing_project(project_name)?;
     project.delete_thread(thread_id).map_err(|e| e.message())?;
     Ok(true)
 }
@@ -193,14 +201,14 @@ pub fn delete_thread(project_name: &str, thread_id: &str) -> Result<bool, String
 /// Returns a project's circuit-breaker snapshot as JSON.
 #[rustler::nif]
 pub fn circuit_status(project_name: &str) -> Result<String, String> {
-    let project = project(project_name)?;
+    let project = existing_project(project_name)?;
     serde_json::to_string(&project.circuit()).map_err(|e| format!("E-INTERNAL: {e}"))
 }
 
 /// Resets a project's circuit breaker. Always `Ok(true)` on success.
 #[rustler::nif]
 pub fn circuit_reset(project_name: &str) -> Result<bool, String> {
-    let project = project(project_name)?;
+    let project = existing_project(project_name)?;
     project.reset_circuit();
     Ok(true)
 }

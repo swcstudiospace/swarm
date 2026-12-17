@@ -130,9 +130,11 @@ class GsdServerClient:
                 self._breaker.record_failure("gsd-server")
             raise
         if self._breaker is not None:
+            # Any response below 500 proves the dependency is reachable, so a
+            # half-open trial resolves on a 4xx as a success too.
             if status >= 500:
                 self._breaker.record_failure("gsd-server")
-            elif 200 <= status < 300:
+            else:
                 self._breaker.record_success("gsd-server")
         return status, payload
 

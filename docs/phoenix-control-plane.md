@@ -70,6 +70,7 @@ values before any request (Python raises `ValueError`; omp sanitises the project
 | `SWARM_PHOENIX_URL` | Python client, omp trigger | Opt-in control-plane base URL (default when enabled: `http://127.0.0.1:4041`). Unset/empty disables the trigger and `PhoenixClient.from_env()` returns `None`. Non-loopback URLs are refused. |
 | `SWARM_PHOENIX_ENABLED` | Python `from_env()` | `1` enables the default URL without `SWARM_PHOENIX_URL`. |
 | `SWARM_PHOENIX_TOKEN` | Phoenix `Auth`, both clients | Bearer token for `/api`. In Elixir it overrides `config :swarm_control, :api_token`; empty/absent leaves the loopback API open. Clients send `Authorization: Bearer` only when non-empty. |
+| `SWARM_PHOENIX_SECRET_KEY_BASE` | Phoenix endpoint | Endpoint secret (>= 64 bytes); required outside `MIX_ENV=test`. The test env uses a test-only value. |
 | `SWARM_PHOENIX_PORT` | Elixir `config/config.exs` | Loopback listener port, default `4041`. |
 | `SWARM_CIRCUIT_FAILURE_THRESHOLD` | Native tuning (deployment) | Names `config :swarm_control, :swarm, failure_threshold`: consecutive failures before a project's circuit opens (native default `5`). |
 | `SWARM_CIRCUIT_COOLDOWN_MS` | Native tuning (deployment) | Names `config :swarm_control, :swarm, cooldown_ms`: open-circuit cooldown before a half-open trial (native default `30000` ms). |

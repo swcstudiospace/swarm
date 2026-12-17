@@ -45,6 +45,7 @@ Other wire codes map to 400.
 | Variable | Description |
 |---|---|
 | `SWARM_PHOENIX_TOKEN` | Bearer token for `/api`; overrides `config :swarm_control, :api_token`. If both are unset or empty, the API is open for loopback development only. |
+| `SWARM_PHOENIX_SECRET_KEY_BASE` | Endpoint secret (>= 64 bytes) required outside `MIX_ENV=test`; the test env uses a fixed test-only value. |
 | `SWARM_PHOENIX_PORT` | HTTP port for the loopback listener; defaults to `4041`. |
 
 Native tuning can be set with `config :swarm_control, :swarm` keys

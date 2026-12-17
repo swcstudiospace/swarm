@@ -9,11 +9,25 @@ port =
     _ -> 4041
   end
 
+# The endpoint secret comes from the environment outside tests: a committed
+# literal would let anyone with repository access forge signed data.
+secret_key_base =
+  case {config_env(), System.get_env("SWARM_PHOENIX_SECRET_KEY_BASE")} do
+    {:test, _} ->
+      String.duplicate("swarm-control-test-only-", 3)
+
+    {_env, value} when is_binary(value) and byte_size(value) >= 64 ->
+      value
+
+    {env, _} ->
+      raise "SWARM_PHOENIX_SECRET_KEY_BASE (>= 64 bytes) must be set when config_env is #{env}"
+  end
+
 config :swarm_control, SwarmControl.Endpoint,
   adapter: Bandit.PhoenixAdapter,
   http: [ip: {127, 0, 0, 1}, port: port],
   server: true,
-  secret_key_base: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  secret_key_base: secret_key_base
 
 # The Rustler crate lives two levels above the Mix project. Path.expand makes
 # the location independent of the directory Mix is invoked from.

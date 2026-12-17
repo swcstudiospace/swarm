@@ -25,6 +25,9 @@ pub const DEFAULT_PROJECT: &str = "default";
 /// Maximum live tickets retained per project.
 const MAX_TICKETS: usize = 1024;
 
+/// Default cap on the number of projects a registry tracks.
+pub const DEFAULT_MAX_PROJECTS: usize = 64;
+
 /// How long an unpolled ticket is retained before it is pruned.
 const TICKET_TTL: Duration = Duration::from_secs(300);
 
@@ -73,6 +76,9 @@ pub struct ProjectConfig {
     pub breaker: BreakerConfig,
     /// Budget port; `None` uses [`AcceptAllBudget`].
     pub budget: Option<Arc<dyn BudgetPort>>,
+    /// Largest number of projects the registry tracks (default 64); creating a
+    /// project beyond the cap is refused and read-only lookups never create one.
+    pub max_projects: usize,
 }
 
 impl fmt::Debug for ProjectConfig {
@@ -81,6 +87,7 @@ impl fmt::Debug for ProjectConfig {
             .field("runtime", &self.runtime)
             .field("breaker", &self.breaker)
             .field("budget", &self.budget.as_ref().map(|_| "<BudgetPort>"))
+            .field("max_projects", &self.max_projects)
             .finish()
     }
 }
@@ -91,6 +98,7 @@ impl Default for ProjectConfig {
             runtime: ChatRuntimeConfig::default(),
             breaker: BreakerConfig::default(),
             budget: None,
+            max_projects: DEFAULT_MAX_PROJECTS,
         }
     }
 }
@@ -109,6 +117,8 @@ pub enum ProjectError {
     InvalidInput(String),
     /// The project already holds [`MAX_TICKETS`] live tickets.
     TooManyTickets,
+    /// The registry already tracks its `max_projects` projects.
+    TooManyProjects,
 }
 
 impl ProjectError {
@@ -120,6 +130,7 @@ impl ProjectError {
             }
             ProjectError::InvalidInput(message) => format!("E-INPUT: {message}"),
             ProjectError::TooManyTickets => "E-CAPACITY: too many pending tickets".to_string(),
+            ProjectError::TooManyProjects => "E-CAPACITY: too many projects".to_string(),
             ProjectError::Pool(err) => {
                 let code = match err {
                     ChatError::UnknownThread(_) | ChatError::UnknownMessage { .. } => "E-NOTFOUND",
@@ -276,15 +287,16 @@ impl Project {
         if !valid_id(thread_id) || !valid_id(msg_id) || !valid_id(session_id) {
             return Err(ProjectError::InvalidInput("invalid id".to_string()));
         }
-        self.guard()?;
-        // Hold the tickets lock across prune + submit + insert so the cap check
-        // and the insert are atomic (mirrors the previous single-project handler).
+        // Hold the tickets lock across prune + cap check + submit + insert so the
+        // cap check and the insert are atomic. The ticket-cap refusal happens
+        // before the breaker guard so it never consumes a half-open trial.
         let mut tickets = self.tickets.lock().unwrap();
         prune_tickets(&mut tickets);
         let key = (thread_id.to_string(), msg_id.to_string());
         if !tickets.contains_key(&key) && tickets.len() >= MAX_TICKETS {
             return Err(ProjectError::TooManyTickets);
         }
+        self.guard()?;
         let msg = ChatMessage::new(
             msg_id.to_string(),
             thread_id.to_string(),
@@ -444,6 +456,7 @@ impl ProjectRegistry {
                 runtime: ChatRuntimeConfig::default(),
                 breaker,
                 budget: None,
+                max_projects: DEFAULT_MAX_PROJECTS,
             },
             projects: Arc::new(RwLock::new(projects)),
         }
@@ -478,6 +491,9 @@ impl ProjectRegistry {
         let mut projects = self.projects.write().unwrap();
         if let Some(project) = projects.get(name) {
             return Ok(project.clone());
+        }
+        if projects.len() >= self.config.max_projects.max(1) {
+            return Err(ProjectError::TooManyProjects);
         }
         let project = self.build_project(name).map_err(ProjectError::Pool)?;
         projects.insert(name.to_string(), project.clone());

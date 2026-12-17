@@ -84,6 +84,7 @@ fn registry_with(max_threads: usize, threshold: u32, cooldown_ms: u64) -> Arc<Pr
             cooldown: Duration::from_millis(cooldown_ms),
         },
         budget: None,
+        ..ProjectConfig::default()
     };
     Arc::new(ProjectRegistry::new(config).expect("registry starts"))
 }
@@ -161,6 +162,19 @@ async fn invalid_project_name_is_rejected_and_unknown_projects_are_created() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "invalid project name");
 
+    // Read-only lookups never create a project: an unknown name is 404.
+    let (status, body) = call(app.clone(), "GET", "/v1/projects/fresh/circuit", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "unknown project");
+    // Opening a thread is the mutating path that creates the project.
+    let (status, _) = call(
+        app.clone(),
+        "POST",
+        "/v1/projects/fresh/threads",
+        Some(json!({"id": "t1", "subagent_type": "coder"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
     let (status, body) = call(app.clone(), "GET", "/v1/projects/fresh/circuit", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["state"], "closed");
@@ -171,6 +185,47 @@ async fn invalid_project_name_is_rejected_and_unknown_projects_are_created() {
         .unwrap()
         .iter()
         .any(|p| p["name"] == "fresh"));
+}
+
+#[tokio::test]
+async fn project_registry_caps_project_count() {
+    let config = ProjectConfig {
+        runtime: ChatRuntimeConfig {
+            workers: 1,
+            per_thread_queue: 4,
+            dedupe_window: 8,
+            max_threads: 4,
+            warm_pool_size: 1,
+            drop_grace_ms: 50,
+        },
+        breaker: BreakerConfig::default(),
+        budget: None,
+        max_projects: 2,
+    };
+    let registry = Arc::new(ProjectRegistry::new(config).expect("registry starts"));
+    let app = router_with_projects(registry, None, ServerConfig::default());
+    // The default project already occupies one of the two slots.
+    let (status, _) = call(
+        app.clone(),
+        "POST",
+        "/v1/projects/p1/threads",
+        Some(json!({"id": "t1", "subagent_type": "coder"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        "/v1/projects/p2/threads",
+        Some(json!({"id": "t1", "subagent_type": "coder"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"], "too many projects");
+    // Unknown project reads stay 404 and allocate nothing.
+    let (status, body) = call(app, "GET", "/v1/projects/p2/circuit", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "unknown project");
 }
 
 #[tokio::test]

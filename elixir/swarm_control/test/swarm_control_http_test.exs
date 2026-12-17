@@ -70,7 +70,7 @@ defmodule SwarmControl.HttpTest do
 
     authorized = get(authed_conn(), "/api/projects")
     assert authorized.status == 200
-    assert is_list(json_response(authorized, 200))
+    assert is_list(json_response(authorized, 200)["projects"])
   end
 
   test "thread lifecycle: open, submit, poll, delete" do

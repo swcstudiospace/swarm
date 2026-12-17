@@ -388,6 +388,10 @@ fn error_response(err: ProjectError) -> Response {
             StatusCode::TOO_MANY_REQUESTS,
             json!({ "error": "too many pending tickets" }),
         ),
+        ProjectError::TooManyProjects => json_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "error": "too many projects" }),
+        ),
         ProjectError::Pool(err) => {
             let (status, Json(body)) = chat_error_response(err);
             (status, Json(body)).into_response()
@@ -398,6 +402,20 @@ fn error_response(err: ProjectError) -> Response {
 /// Looks a project up (creating it on first use), mapping a refusal to its response.
 fn project_of(state: &AppState, name: &str) -> Result<Arc<Project>, Response> {
     state.registry.get_or_create(name).map_err(error_response)
+}
+
+/// Looks an existing project up without creating one, mapping a refusal to its response.
+fn existing_project(state: &AppState, name: &str) -> Result<Arc<Project>, Response> {
+    if !valid_project_name(name) {
+        return Err(json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "invalid project name" }),
+        ));
+    }
+    state
+        .registry
+        .get(name)
+        .ok_or_else(|| json_resp(StatusCode::NOT_FOUND, json!({ "error": "unknown project" })))
 }
 
 async fn health() -> Json<HealthResp> {
@@ -491,7 +509,7 @@ async fn submit_message_in_project(
     if let Some(resp) = check_auth(&state, &headers) {
         return resp.into_response();
     }
-    match project_of(&state, &project) {
+    match existing_project(&state, &project) {
         Ok(project) => submit_resp(&project, &thread_id, req),
         Err(resp) => resp,
     }
@@ -532,7 +550,7 @@ async fn get_result_in_project(
     if let Some(resp) = check_auth(&state, &headers) {
         return resp.into_response();
     }
-    match project_of(&state, &project) {
+    match existing_project(&state, &project) {
         Ok(project) => result_resp(&project, &thread_id, &msg_id),
         Err(resp) => resp,
     }
@@ -584,7 +602,7 @@ async fn delete_thread_in_project(
     if let Some(resp) = check_auth(&state, &headers) {
         return resp.into_response();
     }
-    match project_of(&state, &project) {
+    match existing_project(&state, &project) {
         Ok(project) => cancel_resp(&project, &thread_id),
         Err(resp) => resp,
     }
@@ -624,7 +642,7 @@ async fn get_circuit(
     if let Some(resp) = check_auth(&state, &headers) {
         return resp.into_response();
     }
-    let project = match project_of(&state, &project) {
+    let project = match existing_project(&state, &project) {
         Ok(project) => project,
         Err(resp) => return resp,
     };
@@ -645,7 +663,7 @@ async fn reset_circuit(
     if let Some(resp) = check_auth(&state, &headers) {
         return resp.into_response();
     }
-    let project = match project_of(&state, &project) {
+    let project = match existing_project(&state, &project) {
         Ok(project) => project,
         Err(resp) => return resp,
     };

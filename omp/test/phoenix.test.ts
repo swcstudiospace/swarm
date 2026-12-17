@@ -185,3 +185,18 @@ describe("before_agent_start trigger", () => {
     }
   });
 });
+
+describe("triggerPhoenix explicit project validation", () => {
+  test("dot-only explicit project names fall back to the workspace name", async () => {
+    for (const bad of [".", ".."]) {
+      const { server, seen, url } = startServer();
+      try {
+        const out = await triggerPhoenix({ task: "x", project: bad, workspace: "/tmp/proj" }, { SWARM_PHOENIX_URL: url });
+        expect(out).toEqual({ ok: true, status: 202 });
+        expect(seen[0].path).toBe("/api/projects/proj/threads");
+      } finally {
+        server.stop(true);
+      }
+    }
+  });
+});

@@ -98,6 +98,11 @@ async fn run(threads: usize) -> Result<(), Box<dyn std::error::Error>> {
     .unwrap_or(5);
     let failure_threshold = u32::try_from(failure_threshold)
         .map_err(|_| format!("GSD_CIRCUIT_FAILURE_THRESHOLD {failure_threshold} exceeds u32"))?;
+    if failure_threshold == 0 {
+        return Err(
+            "GSD_CIRCUIT_FAILURE_THRESHOLD/--circuit-failure-threshold must be >= 1".into(),
+        );
+    }
     let cooldown_ms =
         setting_u64("--circuit-cooldown-ms", "GSD_CIRCUIT_COOLDOWN_MS")?.unwrap_or(30_000);
     let project_config = ProjectConfig {
@@ -107,13 +112,9 @@ async fn run(threads: usize) -> Result<(), Box<dyn std::error::Error>> {
             cooldown: Duration::from_millis(cooldown_ms),
         },
         budget: None,
+        ..ProjectConfig::default()
     };
     let registry = Arc::new(ProjectRegistry::new(project_config)?);
-    let pool = registry
-        .get(DEFAULT_PROJECT)
-        .expect("registry creates the default project")
-        .pool
-        .clone();
 
     let port: u16 = match std::env::var("GSD_SERVER_PORT") {
         Ok(value) => value
@@ -134,7 +135,7 @@ async fn run(threads: usize) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(port, threads, workers, "gsd-server listening");
     axum::serve(
         listener,
-        router_with_projects(registry, Some(Arc::new(token)), server_config),
+        router_with_projects(Arc::clone(&registry), Some(Arc::new(token)), server_config),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
@@ -143,7 +144,11 @@ async fn run(threads: usize) -> Result<(), Box<dyn std::error::Error>> {
     // Serve has drained in-flight requests and stopped accepting new ones.
     // Shut the pool down with a short grace so running messages can finish
     // (or are reported), then log the report counts field-wise before exit.
-    let report = pool.shutdown(Duration::from_secs(5));
+    let report = registry
+        .get(DEFAULT_PROJECT)
+        .expect("registry creates the default project")
+        .pool
+        .shutdown(Duration::from_secs(5));
     tracing::info!(
         flushed = report.flushed.len(),
         dropped = report.dropped.len(),

@@ -259,3 +259,16 @@ def test_breaker_gates_requests_and_records_failures(client):
         gated.open_thread("ok", "coder")
     assert e.value.code is ErrorCode.E_CAPACITY
     assert len(Stub.seen_paths) == before  # gated before reaching the server
+
+
+def test_half_open_trial_resolves_on_a_4xx(client):
+    from swarm.circuit_breaker import CircuitBreaker
+
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_s=0.0, use_native=False)
+    gated = GsdServerClient(client._base, TOKEN, timeout_s=5, breaker=breaker)
+    with pytest.raises(SwarmError):
+        gated.open_thread("busy", "coder")  # 503 -> opens the circuit
+    assert breaker.state("gsd-server") == "open"
+    with pytest.raises(SwarmError):
+        gated.open_thread("dup", "coder")  # cooldown 0 -> half-open trial; 409 resolves it
+    assert breaker.state("gsd-server") == "closed"
