@@ -74,6 +74,33 @@ class _Entry:
         self.rejections_total = 0
 
 
+def _closed_snapshot(key: str) -> dict[str, Any]:
+    return {
+        "key": key,
+        "state": "closed",
+        "consecutive_failures": 0,
+        "failures_total": 0,
+        "successes_total": 0,
+        "rejections_total": 0,
+        "remaining_cooldown_ms": 0,
+    }
+
+
+def _snapshot_entry(key: str, entry: _Entry, cooldown_s: float, now: float) -> dict[str, Any]:
+    remaining = 0.0
+    if entry.state == "open" and entry.opened_at is not None:
+        remaining = max(0.0, cooldown_s - (now - entry.opened_at))
+    return {
+        "key": key,
+        "state": entry.state,
+        "consecutive_failures": entry.consecutive_failures,
+        "failures_total": entry.failures_total,
+        "successes_total": entry.successes_total,
+        "rejections_total": entry.rejections_total,
+        "remaining_cooldown_ms": int(remaining * 1000),
+    }
+
+
 class CircuitBreaker:
     """Thread-safe, keyed circuit breaker with a native backend when available."""
 
@@ -236,33 +263,17 @@ class CircuitBreaker:
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
-                return {
-                    "key": key,
-                    "state": "closed",
-                    "consecutive_failures": 0,
-                    "failures_total": 0,
-                    "successes_total": 0,
-                    "rejections_total": 0,
-                    "remaining_cooldown_ms": 0,
-                }
-            remaining = 0.0
-            if entry.state == "open" and entry.opened_at is not None:
-                remaining = max(0.0, self._cooldown_s - (self._clock() - entry.opened_at))
-            return {
-                "key": key,
-                "state": entry.state,
-                "consecutive_failures": entry.consecutive_failures,
-                "failures_total": entry.failures_total,
-                "successes_total": entry.successes_total,
-                "rejections_total": entry.rejections_total,
-                "remaining_cooldown_ms": int(remaining * 1000),
-            }
+                return _closed_snapshot(key)
+            return _snapshot_entry(key, entry, self._cooldown_s, self._clock())
 
     def snapshots(self) -> list[dict[str, Any]]:
-        """Snapshot dicts for every tracked key, sorted by key."""
+        """Snapshot dicts for every tracked key, sorted by key, read under one lock hold."""
         if self._native is not None:
             return [dict(item) for item in self._native.snapshots()]
         assert self._lock is not None
         with self._lock:
-            keys = sorted(self._entries)
-        return [self.snapshot(key) for key in keys]
+            now = self._clock()
+            return [
+                _snapshot_entry(key, entry, self._cooldown_s, now)
+                for key, entry in sorted(self._entries.items())
+            ]

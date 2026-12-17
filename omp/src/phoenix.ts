@@ -131,6 +131,7 @@ export async function triggerPhoenix(
       method: "POST",
       headers,
       body: JSON.stringify({ id: THREAD_ID, subagent_type: subagentType }),
+      redirect: "manual",
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (open.status !== 201 && open.status !== 409) {
@@ -146,6 +147,7 @@ export async function triggerPhoenix(
       method: "POST",
       headers,
       body: JSON.stringify({ msg_id: msgId, session_id: sessionId, payload }),
+      redirect: "manual",
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (submit.status !== 202 && submit.status !== 200) {

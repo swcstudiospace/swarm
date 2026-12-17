@@ -441,8 +441,11 @@ impl ProjectRegistry {
         Ok(registry)
     }
 
-    /// Wraps an existing pool as the [`DEFAULT_PROJECT`].
+    /// Wraps an existing pool as the [`DEFAULT_PROJECT`]. New projects the registry creates
+    /// inherit the pool's runtime configuration and budget port, plus `breaker`.
     pub fn with_pool(pool: Arc<ChatPool>, breaker: BreakerConfig) -> Self {
+        let runtime = pool.runtime_config().clone();
+        let budget = pool.budget_port();
         let project = Arc::new(Project {
             name: DEFAULT_PROJECT.to_string(),
             pool,
@@ -453,9 +456,9 @@ impl ProjectRegistry {
         projects.insert(DEFAULT_PROJECT.to_string(), project);
         Self {
             config: ProjectConfig {
-                runtime: ChatRuntimeConfig::default(),
+                runtime,
                 breaker,
-                budget: None,
+                budget: Some(budget),
                 max_projects: DEFAULT_MAX_PROJECTS,
             },
             projects: Arc::new(RwLock::new(projects)),
@@ -528,12 +531,26 @@ impl ProjectRegistry {
         self.projects.write().unwrap().remove(name).is_some()
     }
 
-    /// Shuts every project's pool down with `grace`, returning each report with its project name.
+    /// Shuts every project's pool down concurrently with `grace`, returning each report with
+    /// its project name. Pools drain in parallel, so total shutdown latency is about one grace
+    /// period rather than one per project.
     pub fn shutdown_all(&self, grace: Duration) -> Vec<(String, ShutdownReport)> {
-        let projects: Vec<Arc<Project>> = self.projects.read().unwrap().values().cloned().collect();
-        projects
-            .iter()
-            .map(|project| (project.name.clone(), project.pool.shutdown(grace)))
-            .collect()
+        let mut projects: Vec<Arc<Project>> =
+            self.projects.read().unwrap().values().cloned().collect();
+        projects.sort_by(|a, b| a.name.cmp(&b.name));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = projects
+                .iter()
+                .map(|project| {
+                    let pool = Arc::clone(&project.pool);
+                    let name = project.name.clone();
+                    scope.spawn(move || (name, pool.shutdown(grace)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        })
     }
 }

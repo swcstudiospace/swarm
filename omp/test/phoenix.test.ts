@@ -19,7 +19,7 @@ function json(body: unknown, status: number): Response {
 }
 
 /** A loopback stub of the Phoenix API; the caller always stops it in a finally block. */
-function startServer(opts: { openStatus?: number; submitStatus?: number; onMessages?: () => void } = {}) {
+function startServer(opts: { openStatus?: number; submitStatus?: number; onMessages?: () => void; redirectOpen?: boolean } = {}) {
   const seen: Seen[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -36,6 +36,9 @@ function startServer(opts: { openStatus?: number; submitStatus?: number; onMessa
         }
       }
       seen.push({ method: req.method, path: url.pathname, auth: req.headers.get("authorization"), body });
+      if (opts.redirectOpen && req.method === "POST" && url.pathname.endsWith("/threads")) {
+        return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:1/elsewhere" } });
+      }
       if (req.method === "POST" && url.pathname.endsWith("/threads")) {
         const status = opts.openStatus ?? 201;
         return json(status === 201 ? { id: "swarm" } : { error: "E-CONFLICT: exists" }, status);
@@ -197,6 +200,21 @@ describe("triggerPhoenix explicit project validation", () => {
       } finally {
         server.stop(true);
       }
+    }
+  });
+});
+
+
+describe("triggerPhoenix redirect safety", () => {
+  test("does not follow a redirect from the control plane", async () => {
+    const { server, seen, url } = startServer({ redirectOpen: true });
+    try {
+      const out = await triggerPhoenix({ task: "x" }, { SWARM_PHOENIX_URL: url });
+      expect(out.ok).toBe(false);
+      expect(out.status).toBe(302);
+      expect(seen.length).toBe(1);
+    } finally {
+      server.stop(true);
     }
   });
 });
