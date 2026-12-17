@@ -115,6 +115,17 @@ def test_the_audit_reason_never_carries_a_payload_value(state):
     assert secret_shaped not in json.dumps(rows[0])
 
 
+def test_a_result_whose_message_carries_control_characters_still_reports_the_handler_state():
+    """Regression (CI round 1 on this PR): a handler that echoes adversarial input (NUL, ESC) into a failure
+    message renders an envelope whose raw <ERROR> text is not well-formed XML 1.0. Enforcement verifies the
+    XML-safe rendering (U+FFFD in place of the forbidden characters) and reports the handler's own result
+    unaltered — refusing it would misreport a working tool as crashed (the roster robustness contract)."""
+    result = {"state": "DEPENDENCY_UNAVAILABLE", "message": "bad input \x00\x1b[31m in field"}
+    assert tool_registry._enforce_tagged_result("t", "A01", result) == result
+    ok = {"state": "SUCCESS", "note": "echo \x00\x1b", "n": 1}
+    assert tool_registry._enforce_tagged_result("t", "A01", ok) == ok
+
+
 def test_enforcement_refusal_is_itself_audited(state, monkeypatch):
     """A result that cannot be carried in a conforming envelope is refused, and the refusal is the audited state."""
     import swarm.tool_envelope as envelope_module

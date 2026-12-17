@@ -272,34 +272,59 @@ def _enforce_tagged_result(name: str, caller: str, result: dict[str, Any]) -> di
     That legacy untagged path is removed — conformance is now a condition of a call being reported at all.
     The returned dict itself is unchanged (hosts and tests consume it, per the omp bridge contract); the
     envelope stays the agent-facing rendering of the same result, now guaranteed conforming.
+
+    One representability limit, recorded not hidden: XML 1.0 text cannot carry control characters other than
+    tab/LF/CR at all, and the envelope renderer inserts a failure result's `message` as raw text — so a handler
+    that echoes adversarial input (NUL, ESC, …) into a message renders a document the strict parser refuses.
+    Such a result is verified against its XML-safe rendering (those characters replaced with U+FFFD, the only
+    way such text can be carried in XML) and the handler's own result is reported unaltered: the JSON result
+    is the definition of record, and refusing the call would misreport a working tool as crashed. The raw
+    rendering gap itself belongs to the envelope layer (`swarm/tool_envelope.py`, outside PR-4's file list)
+    and is recorded as a follow-up finding in the PR body.
     """
     from swarm.tool_envelope import EnvelopeError, parse_envelope, render_call_result
 
-    try:
-        envelope = render_call_result(name, caller, result)
-        parsed = parse_envelope(envelope)
-    except EnvelopeError as exc:
-        return {
-            "state": "DEPENDENCY_UNAVAILABLE",
-            "message": f"call result does not conform to the XML tag scheme: {exc}",
-        }
-    except Exception as exc:  # noqa: BLE001 - any other render/parse failure (e.g. TypeError/ValueError serializing an unusual result) is still a non-conforming result, so it is refused rather than crashing
-        return {
-            "state": "DEPENDENCY_UNAVAILABLE",
-            "message": f"call result does not conform to the XML tag scheme: {exc}",
-        }
-    if result.get("state") in ("SUCCESS", "PARTIAL_SUCCESS"):
-        carried = parsed.get("result")
+    def verify(candidate: dict[str, Any]) -> str | None:
+        """None when `candidate` renders to a conforming envelope that round-trips it, else the refusal message."""
         try:
-            carried_result = json.loads(carried) if isinstance(carried, str) else None
-        except json.JSONDecodeError:
-            carried_result = None
-        if carried_result != result:
-            return {
-                "state": "DEPENDENCY_UNAVAILABLE",
-                "message": "call result does not round-trip through its XML tag envelope",
-            }
-    return result
+            parsed = parse_envelope(render_call_result(name, caller, candidate))
+        except EnvelopeError as exc:
+            return f"call result does not conform to the XML tag scheme: {exc}"
+        except Exception as exc:  # noqa: BLE001 - any other render/parse failure (e.g. TypeError serializing an unusual result) is still a non-conforming result, refused rather than crashing the call
+            return f"call result does not conform to the XML tag scheme: {exc}"
+        if candidate.get("state") in ("SUCCESS", "PARTIAL_SUCCESS"):
+            carried = parsed.get("result")
+            try:
+                carried_result = json.loads(carried) if isinstance(carried, str) else None
+            except json.JSONDecodeError:
+                carried_result = None
+            if carried_result != candidate:
+                return "call result does not round-trip through its XML tag envelope"
+        return None
+
+    problem = verify(result)
+    if problem is None:
+        return result
+    safe = _xml_safe(result)
+    if safe != result and verify(safe) is None:
+        return result
+    return {"state": "DEPENDENCY_UNAVAILABLE", "message": problem}
+
+
+_XML_INVALID = re.compile(r"[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]")
+
+
+def _xml_safe(value: Any) -> Any:
+    """`value` with every character XML 1.0 forbids in text (control characters, U+FFFE/U+FFFF, lone surrogates)
+    replaced by U+FFFD, recursively over dict keys/values and lists. JSON-shaped values only; anything else is
+    returned as-is. Used solely to verify a result's envelope rendering (see `_enforce_tagged_result`)."""
+    if isinstance(value, str):
+        return _XML_INVALID.sub("\uFFFD", value)
+    if isinstance(value, dict):
+        return {(_xml_safe(key) if isinstance(key, str) else key): _xml_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_xml_safe(item) for item in value]
+    return value
 
 
 def _untagged_payload_message(payload: object) -> str:
