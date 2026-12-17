@@ -7,6 +7,11 @@ typed ``E-CONFLICT`` refusal. Records persist as one JSON file written atomicall
 restart keeps completed results and never repeats a completed side effect.
 
 The store is thread-safe: concurrent ``reserve`` calls on one key yield exactly one ``claimed``.
+
+The store fails closed on corruption: any malformed entry (a non-object record, an unknown
+status, or a non-numeric timestamp) raises ``E-INTERNAL`` on load instead of silently dropping
+the record, because dropping a ``done`` record would let a later ``reserve`` re-execute a
+completed side effect.
 """
 
 from __future__ import annotations
@@ -68,19 +73,39 @@ class IdempotencyStore:
         if not isinstance(records, dict):
             raise SwarmError(ErrorCode.E_INTERNAL, "idempotency store records must be an object")
         for key, entry in records.items():
+            corrupt = f"idempotency store is corrupt: record {key!r}"
             if not isinstance(entry, dict):
-                continue
-            status = str(entry.get("status", ""))
-            if status not in _STATUSES:
-                continue
+                raise SwarmError(ErrorCode.E_INTERNAL, corrupt)
+            status = entry.get("status")
+            if not isinstance(status, str) or status not in _STATUSES:
+                raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: unknown status {status!r}")
+            fingerprint = entry.get("fingerprint")
+            if not isinstance(fingerprint, str):
+                raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: fingerprint must be a string")
+            record_key = entry.get("key", key)
+            if not isinstance(record_key, str):
+                raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: key must be a string")
+            result = entry.get("result")
+            if result is not None and not isinstance(result, str):
+                raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: result must be a string or null")
+            error = entry.get("error")
+            if error is not None and not isinstance(error, str):
+                raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: error must be a string or null")
+
+            def _timestamp(field: str) -> float:
+                value = entry.get(field)
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise SwarmError(ErrorCode.E_INTERNAL, f"{corrupt}: {field} must be a number")
+                return float(value)
+
             self._records[str(key)] = IdempotencyRecord(
-                key=str(entry.get("key", key)),
+                key=record_key,
                 status=status,
-                fingerprint=str(entry.get("fingerprint", "")),
-                result=entry.get("result") if isinstance(entry.get("result"), str) else None,
-                error=entry.get("error") if isinstance(entry.get("error"), str) else None,
-                created_at=float(entry.get("created_at", 0.0) or 0.0),
-                updated_at=float(entry.get("updated_at", 0.0) or 0.0),
+                fingerprint=fingerprint,
+                result=result,
+                error=error,
+                created_at=_timestamp("created_at"),
+                updated_at=_timestamp("updated_at"),
             )
 
     def _save(self) -> None:
@@ -142,7 +167,11 @@ class IdempotencyStore:
                 updated_at=now,
             )
             self._records[cleaned] = record
-            self._save()
+            try:
+                self._save()
+            except BaseException:
+                del self._records[cleaned]
+                raise
             return "claimed", IdempotencyRecord(**vars(record))
 
     def complete(self, key: str, result: str) -> IdempotencyRecord:
@@ -169,7 +198,11 @@ class IdempotencyStore:
                 updated_at=time.time(),
             )
             self._records[cleaned] = updated
-            self._save()
+            try:
+                self._save()
+            except BaseException:
+                self._records[cleaned] = existing
+                raise
             return IdempotencyRecord(**vars(updated))
 
     def get(self, key: str) -> IdempotencyRecord | None:

@@ -26,11 +26,14 @@ defmodule SwarmControl.ProjectController do
   @spec delete_project(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def delete_project(conn, _params) do
     project = path_param(conn, "project")
-    _ = ProjectSupervisor.stop_runtime(project)
 
     case Projects.remove_project(project) do
-      {:ok, removed} -> json(conn, %{"removed" => removed})
-      {:error, message} -> error(conn, message)
+      {:ok, removed} ->
+        if removed, do: ProjectSupervisor.stop_runtime(project)
+        json(conn, %{"removed" => removed})
+
+      {:error, message} ->
+        error(conn, message)
     end
   end
 
@@ -87,6 +90,10 @@ defmodule SwarmControl.ProjectController do
 
   defp respond_created(conn, {:error, :already_exists}) do
     conn |> put_status(:conflict) |> json(%{"error" => "project already exists"})
+  end
+
+  defp respond_created(conn, {:error, :internal}) do
+    conn |> put_status(:internal_server_error) |> json(%{"error" => "internal error"})
   end
 
   defp respond_created(conn, {:error, _other}) do

@@ -605,10 +605,13 @@ async fn swarm_transition(
         );
     };
     match swarm.transition(&task_id, &req.to_state, &req.reason).await {
-        Ok(task) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(task).unwrap_or(Value::Null)),
-        ),
+        Ok(task) => match serde_json::to_value(task) {
+            Ok(value) => (StatusCode::OK, Json(value)),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string(), "code": "E-INTERNAL" })),
+            ),
+        },
         Err(err) => (
             StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(swarm_surface::error_body(&err)),
@@ -632,10 +635,13 @@ async fn swarm_get_task(
         );
     };
     match swarm.get_task(&task_id).await {
-        Ok(task) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(task).unwrap_or(Value::Null)),
-        ),
+        Ok(task) => match serde_json::to_value(task) {
+            Ok(value) => (StatusCode::OK, Json(value)),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string(), "code": "E-INTERNAL" })),
+            ),
+        },
         Err(err) => (
             StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(swarm_surface::error_body(&err)),

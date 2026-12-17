@@ -109,6 +109,44 @@ fn save_overwrites_and_sorts_by_key() {
 }
 
 #[test]
+fn concurrent_saves_from_same_process_each_publish_atomically() {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(BreakerStore::new(dir.path().join("breakers.json")));
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                for n in 0..20 {
+                    let rec = record(
+                        &format!("dep-{i}"),
+                        CircuitState::Closed,
+                        1_000 + n,
+                        n,
+                    );
+                    store.save_records(std::slice::from_ref(&rec)).unwrap();
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    // The final file must be one complete payload, never a torn write.
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.len(), 1);
+    let leftovers: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "concurrent atomic saves must leave no temp files"
+    );
+}
+
+#[test]
 fn merge_keeps_newer_close_over_stale_trip_and_newer_trip_over_stale_close() {
     let stale_trip = record("dep", CircuitState::Open, 1_000, 9);
     let fresh_close = record("dep", CircuitState::Closed, 2_000, 1);

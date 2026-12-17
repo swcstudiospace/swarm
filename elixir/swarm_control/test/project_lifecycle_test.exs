@@ -110,6 +110,24 @@ defmodule SwarmControl.ProjectLifecycleTest do
     assert is_integer(entry["transitions"])
   end
 
+  test "concurrent duplicate creates yield exactly one success" do
+    tasks =
+      for _ <- 1..6 do
+        Task.async(fn -> SwarmControl.ProjectSupervisor.start_project("proj-race") end)
+      end
+
+    results = Enum.map(tasks, &Task.await/1)
+    assert Enum.count(results, &match?({:ok, _}, &1)) == 1
+    assert Enum.count(results, &(&1 == {:error, :already_exists})) == 5
+  end
+
+  test "delete of an unknown native project leaves the runtime untouched" do
+    assert match?({:ok, _}, SwarmControl.ProjectSupervisor.start_project("proj-orphan"))
+    conn = delete(authed_conn(), "/api/projects/proj-orphan")
+    assert json_response(conn, 200) == %{"removed" => false}
+    assert match?({:ok, _}, SwarmControl.ProjectSupervisor.status("proj-orphan"))
+  end
+
   test "stop on an unknown project is a 404 and invalid names are rejected" do
     unknown = post(authed_conn(), "/api/projects/proj-never/stop")
     assert json_response(unknown, 404) == %{"error" => "unknown project"}

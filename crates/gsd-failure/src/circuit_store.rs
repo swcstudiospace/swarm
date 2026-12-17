@@ -7,8 +7,13 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::circuit::{BreakerConfig, BreakerRecord, BreakerRegistry};
+
+/// Process-wide counter making every save's temporary filename unique to the call, even when
+/// two threads in the same process save concurrently.
+static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// File-backed store of durable breaker records.
 #[derive(Debug, Clone)]
@@ -53,12 +58,18 @@ impl BreakerStore {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "breakers.json".to_string());
+        let unique = SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .path
-            .with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-        fs::write(&tmp, encoded)?;
-        fs::rename(&tmp, &self.path)?;
-        Ok(())
+            .with_file_name(format!(
+                ".{file_name}.{}.{unique}.tmp",
+                std::process::id()
+            ));
+        let outcome = fs::write(&tmp, encoded).and_then(|()| fs::rename(&tmp, &self.path));
+        if outcome.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        outcome
     }
 
     /// Exports `registry` and atomically saves it.

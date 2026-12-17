@@ -73,6 +73,48 @@ def test_records_persist_across_reopen_and_fail_is_recorded(tmp_path: Path):
     assert excinfo.value.code is ErrorCode.E_INPUT
 
 
+def test_corrupt_store_fails_closed_instead_of_dropping_records(tmp_path: Path):
+    import json
+
+    good = {
+        "key": "k1",
+        "status": "done",
+        "fingerprint": "fp",
+        "result": "r",
+        "error": None,
+        "created_at": 1.0,
+        "updated_at": 2.0,
+    }
+    corrupt_entries = [
+        "not-a-dict",
+        {**good, "status": "mystery"},
+        {**good, "created_at": "not-a-number"},
+        {**good, "updated_at": None},
+    ]
+    for entry in corrupt_entries:
+        path = tmp_path / "idem.json"
+        path.write_text(json.dumps({"version": 1, "records": {"k1": entry}}), encoding="utf-8")
+        with pytest.raises(SwarmError) as excinfo:
+            IdempotencyStore(path)
+        assert excinfo.value.code is ErrorCode.E_INTERNAL
+
+
+def test_save_failure_rolls_back_reserve_and_finish(tmp_path: Path):
+    store = IdempotencyStore(tmp_path / "idem.json")
+    store.reserve("k1", fingerprint="fp")
+
+    def boom() -> None:
+        raise OSError("disk full")
+
+    store._save = boom  # type: ignore[method-assign]
+    with pytest.raises(OSError):
+        store.reserve("k2", fingerprint="fp2")
+    assert store.get("k2") is None
+    with pytest.raises(OSError):
+        store.complete("k1", "r")
+    assert store.get("k1").status == "in_progress"
+
+
 def test_concurrent_reserve_yields_exactly_one_claim(tmp_path: Path):
     store = IdempotencyStore(tmp_path / "idem.json")
     results: list[str] = []

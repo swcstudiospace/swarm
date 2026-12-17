@@ -32,7 +32,7 @@ defmodule SwarmControl.ProjectSupervisor do
   def valid_name?(_other), do: false
 
   @spec start_project(term()) ::
-          {:ok, map()} | {:error, :invalid_name | :already_exists}
+          {:ok, map()} | {:error, :invalid_name | :already_exists | :internal}
   def start_project(name) do
     cond do
       not valid_name?(name) ->
@@ -44,8 +44,8 @@ defmodule SwarmControl.ProjectSupervisor do
       true ->
         case DynamicSupervisor.start_child(__MODULE__, {ProjectRuntime, name}) do
           {:ok, pid} -> status_of_pid(pid, name)
-          {:error, {:already_started, pid}} -> status_of_pid(pid, name)
-          {:error, _reason} -> {:error, :already_exists}
+          {:error, {:already_started, _pid}} -> {:error, :already_exists}
+          {:error, _reason} -> {:error, :internal}
         end
     end
   end
@@ -108,7 +108,7 @@ defmodule SwarmControl.ProjectSupervisor do
   defp status_of_pid(pid, name) do
     case safe_call(fn -> ProjectRuntime.status(pid) end) do
       {:ok, raw} -> {:ok, public(name, raw)}
-      _other -> {:error, :already_exists}
+      _other -> {:error, :internal}
     end
   end
 
