@@ -56,8 +56,8 @@ function startServer(opts: { openStatus?: number; submitStatus?: number; onMessa
 
 describe("phoenixProjectName", () => {
   test("uses the workspace basename and reduces unsafe characters", () => {
-    expect(phoenixProjectName("/root/src/repos/agent-swarm")).toBe("agent-swarm");
-    expect(phoenixProjectName("/root/src/repos/agent-swarm/")).toBe("agent-swarm");
+    expect(phoenixProjectName("/srv/repos/agent-swarm")).toBe("agent-swarm");
+    expect(phoenixProjectName("/srv/repos/agent-swarm/")).toBe("agent-swarm");
     expect(phoenixProjectName("/tmp/My Project!!")).toBe("My-Project");
     expect(phoenixProjectName("proj_v1.2")).toBe("proj_v1.2");
   });
