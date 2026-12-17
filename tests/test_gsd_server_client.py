@@ -17,6 +17,8 @@ class Stub(BaseHTTPRequestHandler):
     pending_polls = 0
     seen_auth: list[str | None] = []
     seen_paths: list[str] = []
+    seen_bodies: list[dict] = []
+    last_dispatch: dict | None = None
 
     def log_message(self, *a):  # noqa: D401
         return
@@ -33,7 +35,7 @@ class Stub(BaseHTTPRequestHandler):
     def _auth(self):
         Stub.seen_paths.append(self.path)
         Stub.seen_auth.append(self.headers.get("Authorization"))
-        if self.path != "/health" and self.headers.get("Authorization") != f"Bearer {TOKEN}":
+        if self.path not in ("/health", "/ready") and self.headers.get("Authorization") != f"Bearer {TOKEN}":
             self._send(401, {"error": "unauthorized"})
             return False
         return True
@@ -42,7 +44,15 @@ class Stub(BaseHTTPRequestHandler):
         if not self._auth():
             return
         if self.path == "/health":
-            self._send(200, {"status": "ok"})
+            self._send(200, {"status": "ok", "swarm": {"dispatch": "accepting", "in_flight": 0, "max_in_flight": 4, "drain_grace_s": 0, "refusals": 0}})
+        elif self.path == "/ready":
+            self._send(200, {"status": "ready", "degraded": False, "open_circuits": [], "projects": 1})
+        elif self.path.startswith("/swarm/tasks/"):
+            task_id = self.path.split("/")[3]
+            if task_id == "missing":
+                self._send(404, {"error": "not found", "code": "E_NOT_FOUND"})
+            else:
+                self._send(200, {"task_id": task_id, "state": "PLANNED"})
         elif self.path == "/redirect":
             self._send(302, {"error": "redirect"}, {"Location": "/health"})
         elif self.path == "/v1/metrics":
@@ -74,7 +84,23 @@ class Stub(BaseHTTPRequestHandler):
             return
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
         body = json.loads(raw) if raw else {}
-        if self.path == "/threads" or self.path.endswith("/threads"):
+        if self.path == "/swarm/dispatch":
+            Stub.last_dispatch = body
+            if body.get("task_id") == "dup":
+                self._send(409, {"error": "task exists", "code": "E_CONFLICT"})
+            elif body.get("task_id") == "full":
+                self._send(503, {"error": "at capacity", "code": "E_CAPACITY"})
+            else:
+                self._send(201, {"task_id": body.get("task_id"), "state": "PLANNED"})
+        elif self.path.startswith("/swarm/tasks/") and self.path.endswith("/transition"):
+            task_id = self.path.split("/")[3]
+            if task_id == "missing":
+                self._send(404, {"error": "not found", "code": "E_NOT_FOUND"})
+            elif body.get("to_state") == "PLANNED":
+                self._send(400, {"error": "illegal transition", "code": "E_CONTRACT"})
+            else:
+                self._send(200, {"task_id": task_id, "state": body.get("to_state")})
+        elif self.path == "/threads" or self.path.endswith("/threads"):
             code = {"dup": 409, "busy": 503, "full": 429, "slow": 504}.get(body["id"], 201)
             self._send(code, {"error": "x"} if code != 201 else {"id": body["id"]}, {"Retry-After": "1"} if code in (429, 503) else None)
         elif self.path.endswith("/circuit/reset"):
@@ -90,7 +116,10 @@ class Stub(BaseHTTPRequestHandler):
 @pytest.fixture()
 def client():
     Stub.pending_polls = 0
+    Stub.last_dispatch = None
     Stub.seen_auth = []
+    Stub.seen_paths = []
+    Stub.seen_bodies = []
     server = HTTPServer(("127.0.0.1", 0), Stub)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -292,3 +321,60 @@ def test_circuit_control_routes_bypass_the_local_breaker_and_clear_it(client):
     assert breaker.state("gsd-server") == "closed"
     assert gated.circuit_state()["state"] == "closed"
     assert Stub.seen_paths == ["/v1/projects/default/circuit/reset", "/v1/projects/default/circuit"]
+
+
+def test_swarm_methods_paths_bodies_and_auth(client):
+    hs = client.health_status()
+    assert hs["status"] == "ok"
+    assert hs["swarm"]["dispatch"] == "accepting"
+    assert client.readiness()["status"] == "ready"
+
+    Stub.seen_paths.clear()
+    Stub.seen_auth.clear()
+    out = client.swarm_dispatch(
+        {
+            "task_id": "SWU-1",
+            "correlation_id": "c-1",
+            "capability": "plan.schedule",
+            "agent": "A01",
+            "title": "t",
+            "acceptance": ["a"],
+        }
+    )
+    assert out == {"task_id": "SWU-1", "state": "PLANNED"}
+    assert Stub.last_dispatch["task_id"] == "SWU-1"
+    task = client.swarm_task("SWU-1")
+    assert task["task_id"] == "SWU-1"
+    moved = client.swarm_transition("SWU-1", "CLAIMED", "claim")
+    assert moved["state"] == "CLAIMED"
+    assert Stub.seen_paths == [
+        "/swarm/dispatch",
+        "/swarm/tasks/SWU-1",
+        "/swarm/tasks/SWU-1/transition",
+    ]
+    assert all(a == f"Bearer {TOKEN}" for a in Stub.seen_auth)
+
+    Stub.seen_auth.clear()
+    client.readiness()
+    client.health_status()
+    assert Stub.seen_auth == [None, None]
+
+
+def test_swarm_dispatch_conflict_and_capacity_mapping(client):
+    with pytest.raises(SwarmError) as excinfo:
+        client.swarm_dispatch({"task_id": "dup"})
+    assert excinfo.value.code is ErrorCode.E_INPUT
+    assert excinfo.value.details.get("status") == 409
+    assert excinfo.value.details.get("conflict") is True
+    with pytest.raises(SwarmError) as excinfo:
+        client.swarm_dispatch({"task_id": "full"})
+    assert excinfo.value.code is ErrorCode.E_CAPACITY
+
+
+def test_swarm_transition_illegal_and_unknown_errors(client):
+    with pytest.raises(SwarmError) as excinfo:
+        client.swarm_transition("SWU-1", "PLANNED")
+    assert excinfo.value.code is ErrorCode.E_INPUT
+    with pytest.raises(SwarmError) as excinfo:
+        client.swarm_task("missing")
+    assert excinfo.value.code is ErrorCode.E_INPUT

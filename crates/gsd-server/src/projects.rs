@@ -536,6 +536,28 @@ impl ProjectRegistry {
         self.projects.write().unwrap().remove(name).is_some()
     }
 
+    /// Number of projects currently tracked.
+    pub fn len(&self) -> usize {
+        self.projects.read().unwrap().len()
+    }
+
+    /// Whether the registry tracks no projects.
+    pub fn is_empty(&self) -> bool {
+        self.projects.read().unwrap().is_empty()
+    }
+
+    /// Sorted names of projects whose circuit breaker is currently open.
+    pub fn open_breakers(&self) -> Vec<String> {
+        let projects = self.projects.read().unwrap();
+        let mut open: Vec<String> = projects
+            .values()
+            .filter(|project| project.breaker.state(&project.name) == CircuitState::Open)
+            .map(|project| project.name.clone())
+            .collect();
+        open.sort();
+        open
+    }
+
     /// Shuts every project's pool down concurrently with `grace`, returning each report with
     /// its project name. Pools drain in parallel, so total shutdown latency is about one grace
     /// period rather than one per project.

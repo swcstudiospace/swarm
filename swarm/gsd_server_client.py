@@ -176,20 +176,66 @@ class GsdServerClient:
         message = body.get("error") if isinstance(body, dict) else None
         detail = f"{what}: HTTP {status}" + (f" ({message})" if message else "")
         if status == 401:
-            raise SwarmError(ErrorCode.E_POLICY, detail)
+            raise SwarmError(ErrorCode.E_POLICY, detail, status=status)
         if status in (429, 503):
-            raise SwarmError(ErrorCode.E_CAPACITY, detail)
+            raise SwarmError(ErrorCode.E_CAPACITY, detail, status=status)
         if status == 504:
-            raise SwarmError(ErrorCode.E_TIMEOUT, detail)
+            raise SwarmError(ErrorCode.E_TIMEOUT, detail, status=status)
         if status in (400, 404, 409):
-            raise SwarmError(ErrorCode.E_INPUT, detail)
-        raise SwarmError(ErrorCode.E_DEP, detail)
+            raise SwarmError(ErrorCode.E_INPUT, detail, status=status)
+        raise SwarmError(ErrorCode.E_DEP, detail, status=status)
 
     # -- routes ------------------------------------------------------------------------------------------------------
 
     def health(self) -> bool:
         status, body = self._request("GET", "/health", auth=False)
         return status == 200 and isinstance(body, dict) and body.get("status") == "ok"
+
+    def health_status(self) -> dict[str, Any]:
+        status, body = self._request("GET", "/health", auth=False)
+        if status != 200:
+            self._raise_for(status, body, "health")
+        if not isinstance(body, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server health has non-dict body")
+        return dict(body)
+
+    def readiness(self) -> dict[str, Any]:
+        status, body = self._request("GET", "/ready", auth=False)
+        if status not in (200, 503):
+            self._raise_for(status, body, "readiness")
+        if not isinstance(body, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server readiness has non-dict body")
+        return dict(body)
+
+    def swarm_dispatch(self, payload: dict[str, Any]) -> dict[str, Any]:
+        status, body = self._request("POST", "/swarm/dispatch", payload)
+        if status == 409:
+            message = body.get("error") if isinstance(body, dict) else None
+            detail = "swarm dispatch: HTTP 409" + (f" ({message})" if message else "")
+            raise SwarmError(ErrorCode.E_INPUT, detail, status=409, conflict=True)
+        if status != 201:
+            self._raise_for(status, body, "swarm dispatch")
+        if not isinstance(body, dict) or "task_id" not in body or "state" not in body:
+            raise SwarmError(ErrorCode.E_CONTRACT, "swarm dispatch response missing task_id/state")
+        return dict(body)
+
+    def swarm_task(self, task_id: str) -> dict[str, Any]:
+        path = f"/swarm/tasks/{urllib.parse.quote(task_id, safe='')}"
+        status, body = self._request("GET", path)
+        if status != 200:
+            self._raise_for(status, body, f"swarm task {task_id}")
+        if not isinstance(body, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT, f"swarm task {task_id} has non-dict body")
+        return dict(body)
+
+    def swarm_transition(self, task_id: str, to_state: str, reason: str = "") -> dict[str, Any]:
+        path = f"/swarm/tasks/{urllib.parse.quote(task_id, safe='')}/transition"
+        status, body = self._request("POST", path, {"to_state": to_state, "reason": reason})
+        if status != 200:
+            self._raise_for(status, body, f"swarm transition {task_id}")
+        if not isinstance(body, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT, f"swarm transition {task_id} has non-dict body")
+        return dict(body)
 
     def metrics(self) -> dict[str, int]:
         status, body = self._request("GET", "/v1/metrics")
@@ -295,3 +341,5 @@ class GsdServerClient:
             # so the next request is admitted and a fresh trial can succeed.
             self._breaker.reset("gsd-server")
         return bool(body.get("reset"))
+
+

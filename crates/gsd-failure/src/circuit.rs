@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 
@@ -53,12 +53,52 @@ pub struct BreakerSnapshot {
     pub remaining_cooldown_ms: u64,
 }
 
+/// Durable record of one key's breaker state and counters (the on-disk unit of [`crate::circuit_store`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BreakerRecord {
+    /// The registry key this record describes.
+    pub key: String,
+    /// Current circuit state.
+    pub state: CircuitState,
+    /// Consecutive failures counted while closed.
+    pub consecutive_failures: u32,
+    /// Total failures recorded for this key.
+    pub failures_total: u64,
+    /// Total successes recorded for this key.
+    pub successes_total: u64,
+    /// Total calls denied because the circuit was open.
+    pub rejections_total: u64,
+    /// Wall-clock time (Unix ms) the circuit last opened, when open.
+    pub opened_at_unix_ms: Option<u64>,
+    /// Wall-clock time (Unix ms) this record was last written.
+    pub updated_at_unix_ms: u64,
+    /// Monotonic sequence of the last state mutation on this key (tie-breaker for equal timestamps).
+    pub seq: u64,
+}
+
+/// Unix epoch milliseconds for `time`.
+fn unix_ms(time: SystemTime) -> u64 {
+    u64::try_from(
+        time.duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
+/// Current Unix epoch milliseconds.
+fn now_unix_ms() -> u64 {
+    unix_ms(SystemTime::now())
+}
+
 /// One key's breaker and its lifetime counters.
 struct Entry {
     breaker: CircuitBreaker,
     failures_total: u64,
     successes_total: u64,
     rejections_total: u64,
+    /// Monotonic sequence of state mutations, persisted with [`BreakerRecord`].
+    seq: u64,
 }
 
 impl Entry {
@@ -71,6 +111,40 @@ impl Entry {
             failures_total: 0,
             successes_total: 0,
             rejections_total: 0,
+            seq: 0,
+        }
+    }
+
+    /// Rebuilds an entry from a durable record at `now`.
+    fn restored(config: BreakerConfig, record: &BreakerRecord, now: Instant) -> Self {
+        let threshold = config.failure_threshold.max(1);
+        let now_ms = now_unix_ms();
+        let opened_at = match record.state {
+            CircuitState::Open => {
+                let opened_ms = record.opened_at_unix_ms.unwrap_or(now_ms);
+                let elapsed_ms = now_ms.saturating_sub(opened_ms);
+                let remaining = config
+                    .cooldown
+                    .saturating_sub(Duration::from_millis(elapsed_ms));
+                let recent = config.cooldown.saturating_sub(remaining);
+                now.checked_sub(recent)
+            }
+            CircuitState::Closed | CircuitState::HalfOpen => None,
+        };
+        let breaker = CircuitBreaker::from_parts(
+            threshold,
+            config.cooldown,
+            record.state,
+            record.consecutive_failures,
+            opened_at,
+            false,
+        );
+        Self {
+            breaker,
+            failures_total: record.failures_total,
+            successes_total: record.successes_total,
+            rejections_total: record.rejections_total,
+            seq: record.seq,
         }
     }
 
@@ -130,6 +204,7 @@ impl BreakerRegistry {
         let entry = entries
             .entry(key.to_string())
             .or_insert_with(|| Entry::new(self.config));
+        entry.seq = entry.seq.saturating_add(1);
         if entry.breaker.attempt_allowed_at(now) {
             true
         } else {
@@ -146,6 +221,7 @@ impl BreakerRegistry {
         let entry = entries
             .entry(key.to_string())
             .or_insert_with(|| Entry::new(self.config));
+        entry.seq = entry.seq.saturating_add(1);
         entry.successes_total = entry.successes_total.saturating_add(1);
         entry.breaker.record_success();
     }
@@ -163,6 +239,7 @@ impl BreakerRegistry {
         let entry = entries
             .entry(key.to_string())
             .or_insert_with(|| Entry::new(self.config));
+        entry.seq = entry.seq.saturating_add(1);
         entry.failures_total = entry.failures_total.saturating_add(1);
         entry.breaker.record_failure_at(now);
     }
@@ -210,9 +287,80 @@ impl BreakerRegistry {
 
     /// Replaces `key` with a fresh closed breaker and zeroed counters, creating it if absent.
     pub fn reset(&self, key: &str) {
-        self.entries
-            .lock()
-            .insert(key.to_string(), Entry::new(self.config));
+        let mut entry = Entry::new(self.config);
+        entry.seq = 1;
+        self.entries.lock().insert(key.to_string(), entry);
+    }
+
+    /// Durable records for every tracked key, sorted by key.
+    ///
+    /// `opened_at_unix_ms` is derived from the breaker's monotonic open instant relative to the
+    /// wall clock; `updated_at_unix_ms` is now and `seq` is the key's mutation counter.
+    pub fn export_records(&self) -> Vec<BreakerRecord> {
+        let entries = self.entries.lock();
+        let now = Instant::now();
+        let now_ms = now_unix_ms();
+        let mut records: Vec<BreakerRecord> = entries
+            .iter()
+            .map(|(key, entry)| {
+                let opened_at_unix_ms = entry.breaker.opened_at().map(|opened| {
+                    let ago_ms = duration_ms(now.saturating_duration_since(opened));
+                    now_ms.saturating_sub(ago_ms)
+                });
+                BreakerRecord {
+                    key: key.clone(),
+                    state: entry.breaker.state,
+                    consecutive_failures: entry.breaker.consecutive_failures(),
+                    failures_total: entry.failures_total,
+                    successes_total: entry.successes_total,
+                    rejections_total: entry.rejections_total,
+                    opened_at_unix_ms,
+                    updated_at_unix_ms: now_ms,
+                    seq: entry.seq,
+                }
+            })
+            .collect();
+        records.sort_by(|a, b| a.key.cmp(&b.key));
+        records
+    }
+
+    /// Merges two record sets key by key: the record with the highest
+    /// `(updated_at_unix_ms, seq)` wins, so a stale trip never overwrites a newer close.
+    /// The result is sorted by key.
+    pub fn merge_records(
+        existing: Vec<BreakerRecord>,
+        incoming: Vec<BreakerRecord>,
+    ) -> Vec<BreakerRecord> {
+        let mut by_key: HashMap<String, BreakerRecord> = HashMap::new();
+        for record in existing.into_iter().chain(incoming) {
+            match by_key.get(&record.key) {
+                Some(current)
+                    if (current.updated_at_unix_ms, current.seq)
+                        >= (record.updated_at_unix_ms, record.seq) => {}
+                _ => {
+                    by_key.insert(record.key.clone(), record);
+                }
+            }
+        }
+        let mut out: Vec<BreakerRecord> = by_key.into_values().collect();
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        out
+    }
+
+    /// Builds a registry from durable records: duplicates are merged (see
+    /// [`BreakerRegistry::merge_records`]) and each remaining record restores its key's state
+    /// and counters. An open record keeps its remaining cooldown relative to `<= now`.
+    pub fn from_records(config: BreakerConfig, records: &[BreakerRecord]) -> Self {
+        let merged = Self::merge_records(Vec::new(), records.to_vec());
+        let now = Instant::now();
+        let entries: HashMap<String, Entry> = merged
+            .iter()
+            .map(|record| (record.key.clone(), Entry::restored(config, record, now)))
+            .collect();
+        Self {
+            entries: Arc::new(Mutex::new(entries)),
+            config,
+        }
     }
 
     /// Removes `key` and its counters from the registry.

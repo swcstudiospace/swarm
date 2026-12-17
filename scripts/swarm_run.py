@@ -93,6 +93,7 @@ from swarm.blast_radius import join_result_text, lane_section, prepare_slice_wor
 from swarm.envelope import build_envelope, sign_envelope  # noqa: E402
 from swarm.paths import swarm_dir, latest_correlation, logging_paths  # noqa: E402
 from swarm import loop_guard, tool_usage  # noqa: E402
+from swarm import scheduler_delegate  # noqa: E402
 from swarm.runlog import log_phase  # noqa: E402  # logger unit: phases
 from swarm.errors import SwarmError, ErrorCode, ErrorHandler  # noqa: E402
 from swarm.gates import SEVERITIES  # noqa: E402
@@ -3017,6 +3018,7 @@ class Scheduler:
         cancel_grace: float = CANCEL_GRACE_DEFAULT_S,
         shutdown_budget: float = SHUTDOWN_BUDGET_DEFAULT_S,
         fail_streak: int = FAIL_STREAK_DEFAULT,
+        delegate=None,
     ) -> None:
         self.args, self.ctx, self.store, self.store_path = args, ctx, store, store_path
         self.repo, self.corr, self.mgr, self.tel, self.sdir = repo, corr, mgr, tel, sdir
@@ -3052,6 +3054,9 @@ class Scheduler:
         self.pool: WorkerPool | None = None
         self._monitor_stop = threading.Event()
         self._monitor: threading.Thread | None = None
+        # Optional gsd-server dispatch delegation (SWARM_SCHEDULER_DELEGATE=gsd-server): every submission
+        # is admitted through the server before it is claimed; None keeps local-only dispatch.
+        self.delegate = delegate
 
     # ---- threads -----------------------------------------------------------------------------------------------
     def start(self) -> None:
@@ -3230,14 +3235,45 @@ class Scheduler:
         )
         self.error_handler.detect_parallel(len(batch), self.mgr.max_concurrent)
         submitted = 0
+        admitted: list[tuple[dict, dict]] = []
+        if self.delegate is not None:
+            pending = list(batch)
+            try:
+                while pending:
+                    t, a = pending[0]
+                    if stop():  # before each admission: an unadmitted pair is never started; it is given back below
+                        break
+                    try:
+                        reason = scheduler_delegate.admit_dispatch(self.delegate, t, a)
+                    except SwarmError:
+                        # Fatal refusal (unreachable, unauthorized, malformed): give back every pair not submitted.
+                        self._release_unsubmitted(pending + admitted)
+                        pending = []
+                        admitted = []
+                        raise
+                    pending.pop(0)
+                    if reason is not None:
+                        skipped[t["task_id"]] = reason
+                        self._release_unsubmitted([(t, a)])
+                        self.ctx.emit(
+                            "scheduler.delegate.refused",
+                            {"task_id": t["task_id"], "agent": a["id"], "reason": reason},
+                        )
+                        continue
+                    admitted.append((t, a))
+            finally:
+                if pending:
+                    self._release_unsubmitted(pending)
+        else:
+            admitted = list(batch)
         try:
-            for t, a in batch:
+            for t, a in admitted:
                 if stop():  # before each submission: a pair not yet admitted is never started; it is given back below
                     break
                 self._submit(t, a)
                 submitted += 1
         finally:
-            self._release_unsubmitted(batch[submitted:])
+            self._release_unsubmitted(admitted[submitted:])
         self._tick(len(ready), submitted, eff, free, skipped)
         self._wake_wall = backoff_wall
         return Pass(len(ready), submitted, waiting, backoff_wall)
@@ -3748,10 +3784,18 @@ def run(args, ctx) -> dict:
             preflight_auth(binary)
     # before lease_bridge and any claim, including --dry-run (it signs task.assign)
     preflight_signing()
+    # Scheduler delegation (SWARM_SCHEDULER_DELEGATE=gsd-server): resolve and verify the control plane
+    # before any claim, lease or dispatch; a draining, degraded or unreachable server refuses here.
+    delegate = scheduler_delegate.from_env()
+    if delegate is not None:
+        delegate.check_ready()
+    setattr(args, "_server_delegate", delegate)
     tel = Telemetry(root=ctx.root, correlation_id=corr, tee=not args.dry_run)  # one per run: its correlation id
     leases = lease_bridge(args, store_path, corr, repo, ctx)
     handoffs = handoff_bridge(store_path, corr, repo, ctx, leases)
     log: list[str] = [f"scheduler_engine: {engine}"]
+    if delegate is not None:
+        log.append("scheduler_delegate: gsd-server")
     _witness_engine(engine)  # T-14.4-08: the gate's witness of the engine this child ran on (a no-op unless the gate set the file)
     cancel = CancelRequest()
     # T-06-12: SIGTERM/SIGHUP/SIGINT to the runner start a cooperative cancel (flag, grace, then the process-group
@@ -3779,6 +3823,7 @@ def run(args, ctx) -> dict:
         cancel_grace=cancel_grace,
         shutdown_budget=shutdown_budget,
         fail_streak=fail_streak,
+        delegate=delegate,
     )
     # the native loop composed around this controller; None keeps the Python Scheduler's own start and loop
     rust = _native_execution(sched, native) if native is not None else None

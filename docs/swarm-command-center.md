@@ -511,6 +511,9 @@ Only a run with hundreds of ready tasks that all declare `notes.claims` gains fr
 | `SWARM_TOOL_USAGE_GATE` | off | `swarm/tool_usage.py`, `swarm/loop_guard.py` | `off`, `warn` or `on`. `warn` reports a session that made fewer registry calls than its task owes; `on` also sends that session back into the same attempt with a correction (up to `SWARM_LOOP_MAX_REPROMPTS`) and, if it stays short, rejects the result as `tool-not-used` |
 | `SWARM_LOOP_MAX_REPROMPTS` | 2 | `scripts/swarm_run.py` | Corrections allowed after the first session when the gate is `on`; `0` reports the shortfall without re-prompting; a malformed value is an input error |
 | `SWARM_LOOP_DEADLINE_S` | 2 x task timeout | `scripts/swarm_run.py` | Wall-clock budget of the whole re-prompt loop, checked before each correction |
+| `SWARM_SCHEDULER_DELEGATE` | off | `swarm/scheduler_delegate.py`, `scripts/swarm_run.py` | `off` or `gsd-server`. `gsd-server` routes every dispatch through `POST /swarm/dispatch` and verifies `/health` + `/ready` before any claim (fail closed); `E-CAPACITY` refusals skip the task for the next pass; any other value exits with E-INPUT |
+| `SWARM_SCHEDULER_PROJECT` | unset | `swarm/scheduler_delegate.py` | Optional project name scope for the delegated client |
+| `SWARM_PHOENIX_SECRET_KEY_BASE` | unset (required outside `MIX_ENV=test`) | `elixir/swarm_control/config/runtime.exs` | Phoenix endpoint secret (>= 64 bytes); boot fails closed when missing or short |
 | `SWARM_BAR` | on | `omp/src/swarm_bar.ts` | `off` disables the bar and its token chips |
 | `SWARM_BAR_LINGER_S` / `SWARM_BAR_FAIL_LINGER_S` | 20 / 600 | bar | How long a finished / failed row stays |
 | `SWARM_BAR_REDUCED_MOTION` | unset | bar | `1` freezes the spinner |

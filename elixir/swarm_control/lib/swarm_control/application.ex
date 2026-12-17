@@ -1,6 +1,7 @@
 defmodule SwarmControl.Application do
   @moduledoc """
-  Starts the native control plane, then the HTTP endpoint supervised under
+  Starts the native control plane, the per-project runtime Registry and
+  `SwarmControl.ProjectSupervisor`, then the HTTP endpoint supervised under
   `SwarmControl.Supervisor`. A native start failure fails application boot.
   """
 
@@ -10,7 +11,11 @@ defmodule SwarmControl.Application do
   def start(_type, _args) do
     case SwarmControl.Projects.start() do
       {:ok, _started} ->
-        children = [SwarmControl.Endpoint]
+        children = [
+          {Registry, keys: :unique, name: SwarmControl.ProjectRegistry},
+          SwarmControl.ProjectSupervisor,
+          SwarmControl.Endpoint
+        ]
 
         Supervisor.start_link(children,
           strategy: :one_for_one,

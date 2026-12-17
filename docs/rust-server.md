@@ -14,6 +14,29 @@ call; tickets are kept in server state keyed by `(thread_id, msg_id)` so results
 | `DELETE` | `/threads/{id}` | Cancel every message on the thread | `200 {"removed": [...], "signalled": [...]}` (each entry `{"thread_id": "...", "msg_id": "..."}`) |
 | `POST` | `/swarm/dispatch` | Validate + record a swarm task in the Task Store (see below) | `201 {"task_id": "...", "state": "PLANNED"}` |
 | `GET` | `/swarm/tasks/{id}` | Task state read from the Task Store | `200` task row; `404 {"code": "E_NOT_FOUND", ...}` |
+| `POST` | `/swarm/tasks/{id}/transition` | Apply one FSM transition. Body: `{"to_state": "...", "reason": "..."}` (`reason` optional) | `200` task row; `400` `E_CONTRACT` illegal transition, `404` unknown task, `503` `E_UNAVAILABLE` without a swarm surface |
+| `GET` | `/ready` | Readiness probe (no auth, bypasses admission) | `200 {"status":"ready","degraded":false,"open_circuits":[],"projects":n}`; `503 {"status":"degraded","degraded":true,"open_circuits":[...],"projects":n}` when any project circuit breaker is open |
+
+## Readiness and liveness
+
+`GET /health` is liveness only: it answers `200 {"status":"ok", ...}` while the process runs.
+`GET /ready` is readiness: it answers `200 {"status":"ready","degraded":false,"open_circuits":[],"projects":n}`
+while no tracked project's circuit breaker is open, and `503` with `degraded: true` and the sorted
+`open_circuits` names as soon as one is open. Both probes are unauthenticated and bypass the admission
+semaphore; liveness stays 200 through degradation. `ProjectRegistry::open_breakers()` computes the
+degraded set.
+
+## Scheduler delegation
+
+The Python scheduler can delegate dispatch admission to this server (`SWARM_SCHEDULER_DELEGATE=gsd-server`):
+
+- before any claim, it requires `GET /health` with `swarm.dispatch == "accepting"` and `GET /ready`
+  not degraded (fail-closed `E-DEP` otherwise, check performed before any task is claimed);
+- for each admitted pair it calls `POST /swarm/dispatch` (a `409` conflict resolves to the existing
+  task row via `GET /swarm/tasks/{id}`);
+- transient capacity/timeout refusals (`E-CAPACITY`/`E-TIMEOUT`, HTTP 429/503) skip the task with
+  reason `delegate:E-...` so it is retried on the next pass; other refusals abort the run;
+- `POST /swarm/tasks/{id}/transition` applies server-side FSM moves through the same Task Store.
 
 ## Swarm surface (PR-1, SPE-49769)
 
@@ -53,6 +76,8 @@ Swarm-surface configuration is env-first (`SWARM_*`, existing `GSD_SERVER_*` beh
 | `SWARM_AGENTS_JSON` | `$SWARM_ROOT/agents.json` | Agents manifest override |
 | `SWARM_MAX_IN_FLIGHT` | `4` (ceiling `32`) | Max concurrent swarm dispatches; at the bound, dispatch refuses with `E_CAPACITY` |
 | `SWARM_DRAIN_GRACE_S` | `30` | Drain grace in seconds |
+| `SWARM_SCHEDULER_DELEGATE` | `off` | Python scheduler only: `off` or `gsd-server`. `gsd-server` delegates dispatch admission to this server and fails closed at start when `/health`/`/ready` are not acceptable |
+| `SWARM_SCHEDULER_PROJECT` | unset | Python scheduler only: optional project name scope for the delegated client (`POST /swarm/dispatch`) |
 
 The standalone binary fails fast at startup when the Task Store or the agents manifest cannot be
 opened. Bearer auth (`GSD_SERVER_TOKEN`) applies to the swarm routes unchanged; the bind stays

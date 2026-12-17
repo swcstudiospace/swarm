@@ -1,0 +1,54 @@
+# Wiring map and reachability audit
+
+Every entrypoint traced to the modules it reaches. Orphan or dead paths are flagged here, not deleted.
+
+## Entrypoints
+
+| Entrypoint | Reaches |
+|---|---|
+| `crates/gsd-server/src/main.rs` | `gsd_server::{router_with_projects_and_swarm, ServerConfig, SwarmConfig, SwarmSurface, projects::{ProjectRegistry, ProjectConfig}}` -> `gsd-pool` (ChatPool), `gsd-failure` (BreakerRegistry), `gsd-proto` |
+| `crates/gsd-server/src/lib.rs` | chat routes (`/threads...`), project routes (`/v1/projects/...`), readiness (`/ready`), liveness (`/health`), swarm surface (`/swarm/dispatch`, `/swarm/tasks/:id`, `/swarm/tasks/:id/transition`), admission middleware |
+| `crates/gsd-nif/src/lib.rs` (Elixir `SwarmControl.Native`) | `gsd-server::projects::ProjectRegistry` -> `gsd-pool`, `gsd-failure`; Rustler `Elixir.SwarmControl.Native` |
+| `crates/gsd-python/src/lib.rs` (`swarm._native`) | `gsd-codes`, `gsd-failure` (retry + `CircuitBreakerRegistry`), `gsd-route`, `gsd-redact`, `gsd-sched-core`, `gsd-pool` (`ChatPool`/`Governor`), `gsd-graph*` routes |
+| `scripts/swarm_run.py` | `swarm.taskstore`, `swarm.results`, `swarm.claims`, `swarm.limiter`, `swarm.retry`, `swarm.runtime`/`rust_scheduler` (native loop via `swarm._native.run_scheduler`), `swarm.loop_guard`, `swarm.tool_usage`, `swarm.scheduler_delegate` (new: gsd-server delegation), `swarm.telemetry`, `swarm.gates`, `swarm.verdicts` |
+| `elixir/swarm_control` (`SwarmControl.Application`) | `SwarmControl.ProjectRegistry` (Registry), `SwarmControl.ProjectSupervisor` (DynamicSupervisor) -> `SwarmControl.ProjectRuntime`, `SwarmControl.Endpoint` -> `SwarmControl.Router` -> `HealthController`/`ProjectController` -> `SwarmControl.Projects` -> `SwarmControl.Native` (NIF) -> `gsd-server` |
+| `omp/src/index.ts` | `commands.ts` (`/swarm`), `hooks.ts` (`before_agent_start`, Phoenix trigger), `guard.ts`, `tools.ts` (swarm_*), `bridge.ts`, `swarm_bar.ts`, `phoenix.ts` (trigger) |
+| `scripts/swarm_tool.py call` | `swarm/tool_registry.py` -> `swarm/tool_envelope.py` -> `swarm/tools/aNN_tools.py` |
+| `.github/workflows/ci.yml` | jobs: test, rust, clippy, parity-rust, scheduler, browser, supply-chain, elixir (new) |
+| `.github/workflows/wheel.yml` | maturin abi3 wheel build, mypy strict, stubtest `swarm._native` |
+
+## Python package (`swarm/`)
+
+| Module | Role |
+|---|---|
+| `errors.py`, `clock.py`, `atomic_file.py` | shared taxonomy, clocks, atomic writes |
+| `taskstore.py`, `results.py`, `claims.py`, `limiter.py`, `retry.py` | scheduling core |
+| `rust_scheduler.py`, `engine_select.py`, `engine_defaults.py` | native loop bindings and engine selection |
+| `loop_guard.py`, `tool_usage.py`, `tool_envelope.py`, `tool_registry.py` | in-loop re-prompt, tool-use gate, XML envelope, registry tools |
+| `gsd_server_client.py`, `circuit_breaker.py`, `scheduler_delegate.py` | HTTP client to `gsd-server`, breaker (native-first), delegation adapter (new) |
+| `phoenix_client.py` | HTTP client to the Elixir control plane |
+| `hitl_ledger.py` (new) | HITL ledger parse/render/validate/gate/answer |
+| `idempotency.py` (new) | file-backed idempotency store, typed missing-key error |
+| `bulkhead.py` (new) | per-dependency bulkhead with typed saturation |
+| `external_fakes.py` (new) | deterministic offline fakes for Muse, CI, Notion, Linear, Omp |
+| `gates.py`, `verdicts.py`, `telemetry.py`, `observability.py`, `handover.py`, `manifest.py`, `tool_registry.py` | gates, telemetry, handover, agent manifest, registry |
+| `graph_quality.py`, `graph_compiler.py`, `graph_planner.py`, etc. | graph engineering plane |
+
+Flagged (not deleted): `swarm/loop_guard.py` and `swarm/tool_usage.py` are active only with
+`SWARM_TOOL_USAGE_GATE` on; `crates/gsd-ipc` and `crates/gsd-cli` are excluded from the workspace
+(declared in root `Cargo.toml` excluded list); `crates/gsd-failure::isolation::FailureIsolation` has
+no production callers beyond tests (declared surface).
+
+## Configuration sources
+
+| Variable family | Owner |
+|---|---|
+| `GSD_SERVER_*`, `GSD_CIRCUIT_*` | `crates/gsd-server/src/main.rs` |
+| `SWARM_DIR`, `SWARM_MAX_IN_FLIGHT`, `SWARM_DRAIN_GRACE_S` | `crates/gsd-server/src/swarm_surface.rs` |
+| `SWARM_SCHEDULER_DELEGATE`, `SWARM_SCHEDULER_PROJECT` | `swarm/scheduler_delegate.py` + `scripts/swarm_run.py` |
+| `SWARM_LOOP_*`, `SWARM_TOOL_USAGE_GATE`, `SWARM_TOOL_OUTPUT_*`, `SWARM_TOOL_OUTPUT_FORMAT` | `scripts/swarm_run.py`, `swarm/tool_usage.py`, `swarm/tool_envelope.py` |
+| `GSD_ENGINE`, `SWARM_PURE_PYTHON`, `SWARM_CLAIMS_ENGINE` | `scripts/swarm_run.py`, `swarm/claims.py` |
+| `SWARM_PHOENIX_URL`, `SWARM_PHOENIX_TOKEN`, `SWARM_PHOENIX_PORT`, `SWARM_PHOENIX_SECRET_KEY_BASE` | `omp/src/phoenix.ts`, `swarm/phoenix_client.py`, `elixir/swarm_control/config/*.exs` |
+| `SWARM_CIRCUIT_FAILURE_THRESHOLD`, `SWARM_CIRCUIT_COOLDOWN_MS` | `swarm/circuit_breaker.py` (`from_env`) |
+| `SWARM_RETRY_*`, `SWARM_RATE_COOLDOWN_S`, `SWARM_HEARTBEAT_S`, `SWARM_STALL_AFTER_S`, `SWARM_CANCEL_GRACE_S`, `SWARM_SHUTDOWN_BUDGET_S`, `SWARM_FAIL_STREAK`, `SWARM_HANDOVER_*`, `SWARM_BAR_*` | see `docs/swarm-command-center.md` env table |
+| `SWARM_*` swarm-surface tuning (`SWARM_SERVER_*` in `SwarmConfig::from_env`) | `crates/gsd-server/src/swarm_surface.rs` |
