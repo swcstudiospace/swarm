@@ -72,3 +72,12 @@ the call. `tests/test_loop_harness.py` pins that an agent learns the same from a
 (name, purpose, schemas, entrypoint). The catalog describes tools; an envelope
 carries the outcome of one call to one tool. They share an XML dialect but
 different roots, audiences, and lifetimes.
+
+## Relationship to the XML tag scheme
+
+This envelope is layer 3 (the result layer) of the shared XML tag scheme
+specified in `docs/xml-tag-scheme.md`, alongside the prompt layer
+(`TOOL_INVENTORY` / `registry_tools`) and the catalog layer (`TOOL_CATALOG`).
+`python3 -m swarm.tool_registry validate-scheme` checks all three layers
+against that scheme and emits the per-tool conformance report; it is
+report-only and blocks nothing.

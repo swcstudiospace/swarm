@@ -5,7 +5,20 @@ from collections.abc import Iterable
 from typing import Any
 from xml.sax.saxutils import escape, quoteattr
 
-__all__ = ["render_agent_tools_xml", "render_tool_xml", "validate_agent_tools_xml"]
+__all__ = [
+    "CATALOG_TOOL_ATTRS",
+    "CATALOG_TOOL_CHILDREN",
+    "ENVELOPE_CHILDREN",
+    "PROMPT_TOOL_CHILDREN",
+    "conformance_report",
+    "render_agent_tools_xml",
+    "render_conformance_report",
+    "render_tool_xml",
+    "validate_agent_tools_xml",
+    "validate_catalog_xml",
+    "validate_prompt_inventories",
+    "validate_result_envelope",
+]
 
 LT = chr(60)
 GT = chr(62)
@@ -149,3 +162,419 @@ def validate_agent_tools_xml(text: str, agent_id: str, expected: Iterable[str]) 
     if LT + "tool_use_rule" + GT not in text[end:]:
         problems.append(f"{agent_id}: tool_use_rule missing after registry_tools")
     return problems
+
+
+# ---------------------------------------------------------------------------
+# Shared XML tag scheme validator (docs/xml-tag-scheme.md).
+#
+# The scheme is the three layers that already exist, specified once:
+#   1. prompt layer  — <TOOL_INVENTORY> in agent prompts (plus the
+#      <registry_tools> block checked by validate_agent_tools_xml above);
+#   2. catalog layer — the <TOOL_CATALOG> render from render_tool_xml;
+#   3. result layer  — the <TOOL_ENVELOPE> from swarm.tool_envelope.
+# The validator is mechanical and report-only: it names non-conformance per
+# tool and blocks nothing. Enforcement is a separate, later step.
+# ---------------------------------------------------------------------------
+
+PROMPT_TOOL_CHILDREN: tuple[str, ...] = (
+    "PURPOSE",
+    "WHEN_TO_USE",
+    "WHEN_NOT_TO_USE",
+    "INPUTS",
+    "OUTPUTS",
+    "SIDE_EFFECT_TIER",
+    "IDEMPOTENT",
+    "TIMEOUT_S",
+    "FAILURE_HANDLING",
+    "EXAMPLE",
+)
+CATALOG_TOOL_CHILDREN: tuple[str, ...] = (
+    "PURPOSE",
+    "INPUT_SCHEMA",
+    "OUTPUT_SCHEMA",
+    "ERRORS",
+    "ENTRYPOINT",
+    "HANDLER",
+)
+CATALOG_TOOL_ATTRS: tuple[str, ...] = ("name", "owner", "side_effect_tier", "timeout_s", "idempotency")
+ENVELOPE_CHILDREN: tuple[str, ...] = ("STATUS", "TOOL", "CORRELATION", "RESULT", "ERROR", "EVIDENCE")
+ENVELOPE_REQUIRED: tuple[str, ...] = ("STATUS", "TOOL")
+
+INVENTORY_KEY = "<TOOL_INVENTORY>"
+CATALOG_KEY = "<TOOL_CATALOG>"
+
+
+def _grammar_problems(tool_name: str, layer: str, elem: Any, grammar: tuple[str, ...]) -> list[str]:
+    """Missing, unknown, duplicate and mis-nested (out-of-order) tags of one <TOOL>, each named."""
+    problems: list[str] = []
+    seen: list[str] = []
+    for child in elem:
+        tag = child.tag
+        if tag not in grammar:
+            problems.append(f"{layer}: tool {tool_name!r} has unknown tag <{tag}>")
+            continue
+        if tag in seen:
+            problems.append(f"{layer}: tool {tool_name!r} has duplicate tag <{tag}>")
+            continue
+        if len(child):
+            nested = ", ".join(sorted({c.tag for c in child}))
+            problems.append(f"{layer}: tool {tool_name!r} has mis-nested element(s) {nested} inside <{tag}>")
+        seen.append(tag)
+    for tag in grammar:
+        if tag not in seen:
+            problems.append(f"{layer}: tool {tool_name!r} is missing tag <{tag}>")
+    positions = [grammar.index(tag) for tag in seen]
+    if positions != sorted(positions):
+        for before, after in zip(positions, positions[1:]):
+            if after < before:
+                problems.append(
+                    f"{layer}: tool {tool_name!r} has mis-nested tag <{grammar[after]}> "
+                    f"(appears after <{grammar[before]}>; scheme order is fixed)"
+                )
+                break
+    return problems
+
+
+def _extract_block(text: str, root_tag: str) -> str | None:
+    open_marker = LT + root_tag
+    start = text.find(open_marker)
+    if start < 0:
+        return None
+    close_marker = LT + "/" + root_tag + GT
+    end = text.find(close_marker, start)
+    if end < 0:
+        return text[start:]
+    return text[start:end + len(close_marker)]
+
+
+def _missing_close_tag(text: str, root_tag: str) -> bool:
+    """True when the block opens but its closing tag never appears (truncated)."""
+    if (LT + root_tag) not in text:
+        return False
+    return (LT + "/" + root_tag + GT) not in text
+
+
+def validate_prompt_inventories(texts: Iterable[str]) -> dict[str, list[str]]:
+    """Prompt-layer problems per tool name over the given prompt texts.
+
+    Inventory-level problems (no block, malformed XML, a wrong `count`, an
+    unregistered tool, CDATA outside <EXAMPLE>) are keyed by INVENTORY_KEY.
+    A registry tool absent from every inventory is NOT reported here; the
+    caller (conformance_report) names that absence per tool.
+    """
+    import re
+    import xml.etree.ElementTree as ET
+
+    problems: dict[str, list[str]] = {}
+
+    def add(key: str, problem: str) -> None:
+        problems.setdefault(key, []).append(problem)
+
+    for text in texts:
+        if LT + "!DOCTYPE" in text or LT + "!ENTITY" in text:
+            add(INVENTORY_KEY, "prompt layer: DTD/ENTITY declarations are forbidden")
+            continue
+        block = _extract_block(text, "TOOL_INVENTORY")
+        if block is None:
+            add(INVENTORY_KEY, "prompt layer: no TOOL_INVENTORY block found")
+            continue
+        if _missing_close_tag(text, "TOOL_INVENTORY"):
+            add(INVENTORY_KEY, "prompt layer: TOOL_INVENTORY block is truncated (missing closing tag </TOOL_INVENTORY>)")
+            continue
+        example_spans = [m.span() for m in re.finditer(LT + "EXAMPLE" + GT + ".*?" + LT + "/EXAMPLE" + GT, block, re.S)]
+        for match in re.finditer(re.escape(LT + "![CDATA["), block):
+            if not any(start <= match.start() < end for start, end in example_spans):
+                add(INVENTORY_KEY, "prompt layer: CDATA section outside <EXAMPLE> (payloads belong in CDATA inside EXAMPLE only)")
+        try:
+            root = ET.fromstring(block.encode("utf-8"))
+        except ET.ParseError as exc:
+            add(INVENTORY_KEY, f"prompt layer: TOOL_INVENTORY is not well-formed XML ({exc})")
+            continue
+        if root.tag != "TOOL_INVENTORY":
+            add(INVENTORY_KEY, f"prompt layer: root element is <{root.tag}>, expected <TOOL_INVENTORY>")
+            continue
+        tool_elems = []
+        for child in root:
+            if child.tag == "TOOL":
+                tool_elems.append(child)
+            else:
+                add(INVENTORY_KEY, f"prompt layer: unknown tag <{child.tag}> inside <TOOL_INVENTORY>")
+        if root.get("count") != str(len(tool_elems)):
+            add(INVENTORY_KEY, f"prompt layer: TOOL_INVENTORY count={root.get('count')!r} but {len(tool_elems)} TOOL elements")
+        for elem in tool_elems:
+            raw_name = elem.get("name")
+            if not raw_name:
+                add(INVENTORY_KEY, "prompt layer: a TOOL element has no name attribute")
+            key = raw_name or INVENTORY_KEY
+            display = raw_name or "?"
+            if not elem.get("owner"):
+                add(key, f"prompt layer: tool {display!r} is missing the owner attribute")
+            for problem in _grammar_problems(display, "prompt layer", elem, PROMPT_TOOL_CHILDREN):
+                add(key, problem)
+    return problems
+
+
+def validate_catalog_xml(xml_text: str) -> dict[str, list[str]]:
+    """Catalog-layer problems per tool name for a render_tool_xml document."""
+    import xml.etree.ElementTree as ET
+
+    problems: dict[str, list[str]] = {}
+
+    def add(key: str, problem: str) -> None:
+        problems.setdefault(key, []).append(problem)
+
+    if LT + "!DOCTYPE" in xml_text or LT + "!ENTITY" in xml_text:
+        add(CATALOG_KEY, "catalog layer: DTD/ENTITY declarations are forbidden")
+        return problems
+    try:
+        root = ET.fromstring(xml_text.encode("utf-8"))
+    except ET.ParseError as exc:
+        add(CATALOG_KEY, f"catalog layer: TOOL_CATALOG is not well-formed XML ({exc})")
+        return problems
+    if root.tag != "TOOL_CATALOG":
+        add(CATALOG_KEY, f"catalog layer: root element is <{root.tag}>, expected <TOOL_CATALOG>")
+        return problems
+    tool_elems = []
+    for child in root:
+        if child.tag == "TOOL":
+            tool_elems.append(child)
+        else:
+            add(CATALOG_KEY, f"catalog layer: unknown tag <{child.tag}> inside <TOOL_CATALOG>")
+    if root.get("count") != str(len(tool_elems)):
+        add(CATALOG_KEY, f"catalog layer: TOOL_CATALOG count={root.get('count')!r} but {len(tool_elems)} TOOL elements")
+    for elem in tool_elems:
+        raw_name = elem.get("name")
+        if not raw_name:
+            add(CATALOG_KEY, "catalog layer: a TOOL element has no name attribute")
+        key = raw_name or CATALOG_KEY
+        display = raw_name or "?"
+        for attr in CATALOG_TOOL_ATTRS:
+            if attr not in elem.attrib:
+                add(key, f"catalog layer: tool {display!r} is missing attribute {attr!r}")
+        for problem in _grammar_problems(display, "catalog layer", elem, CATALOG_TOOL_CHILDREN):
+            add(key, problem)
+        purpose = elem.find("PURPOSE")
+        if purpose is not None and not (purpose.text or "").strip():
+            add(key, f"catalog layer: tool {display!r} has an empty <PURPOSE>")
+    return problems
+
+
+def validate_result_envelope(xml_text: str) -> list[str]:
+    """Result-layer problems for one envelope document ([] when it conforms).
+
+    Structural problems (missing, unknown, duplicate, mis-nested tags) are
+    named individually; the strict parser in swarm.tool_envelope is then run
+    as the authority and its rejection, if any, is appended.
+    """
+    import xml.etree.ElementTree as ET
+
+    from swarm.tool_envelope import EnvelopeError, parse_envelope
+
+    problems: list[str] = []
+    lowered = xml_text.lower()
+    if any(marker in lowered for marker in (LT + "!doctype", LT + "!entity", LT + "![")):
+        problems.append("result layer: forbidden markup (DOCTYPE, ENTITY or CDATA) in envelope")
+    try:
+        root = ET.fromstring(xml_text.encode("utf-8"))
+    except ET.ParseError as exc:
+        problems.append(f"result layer: envelope is not well-formed XML ({exc})")
+        return problems
+    if root.tag != "TOOL_ENVELOPE":
+        problems.append(f"result layer: root element is <{root.tag}>, expected <TOOL_ENVELOPE>")
+        return problems
+    if root.get("version") != "1":
+        problems.append(f"result layer: TOOL_ENVELOPE version={root.get('version')!r}, expected '1'")
+    seen: list[str] = []
+    for child in root:
+        tag = child.tag
+        if tag not in ENVELOPE_CHILDREN:
+            problems.append(f"result layer: unknown tag <{tag}> in envelope")
+            continue
+        if tag in seen:
+            problems.append(f"result layer: duplicate tag <{tag}> in envelope")
+            continue
+        seen.append(tag)
+    for tag in ENVELOPE_REQUIRED:
+        if tag not in seen:
+            problems.append(f"result layer: envelope is missing tag <{tag}>")
+    positions = [ENVELOPE_CHILDREN.index(tag) for tag in seen]
+    if positions != sorted(positions):
+        for before, after in zip(positions, positions[1:]):
+            if after < before:
+                problems.append(
+                    f"result layer: mis-nested tag <{ENVELOPE_CHILDREN[after]}> "
+                    f"(appears after <{ENVELOPE_CHILDREN[before]}>; scheme order is STATUS, TOOL, CORRELATION, RESULT, ERROR, EVIDENCE)"
+                )
+                break
+    status_elem = next((c for c in root if c.tag == "STATUS"), None)
+    status_text = (status_elem.text or "").strip() if status_elem is not None else ""
+    has_error = "ERROR" in seen
+    if status_text:
+        if status_text == "succeeded" and has_error:
+            problems.append("result layer: ERROR is forbidden when STATUS is succeeded")
+        elif status_text != "succeeded" and not has_error:
+            problems.append("result layer: ERROR is required when STATUS is not succeeded")
+    try:
+        parse_envelope(xml_text)
+    except EnvelopeError as exc:
+        problems.append(f"result layer: strict envelope parser rejected the document ({exc})")
+    return problems
+
+
+def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | None = None) -> dict[str, Any]:
+    """Per-tool conformance of the full inventory against the XML tag scheme.
+
+    `tools` are registry entries (dicts, as from swarm.tool_registry.iter_entries);
+    `prompt_texts` maps agent id -> that agent's prompt text (its TOOL_INVENTORY
+    and registry_tools block are both checked). Report-only: the report names
+    non-conformance, it never raises on it and nothing here blocks a call.
+    """
+    from swarm.tool_envelope import EnvelopeError, render_call_result
+
+    items = [tool for tool in (_as_tool(item) for item in tools) if tool is not None]
+    by_name: dict[str, dict[str, Any]] = {}
+    for tool in items:
+        name = tool.get("name")
+        if isinstance(name, str) and name:
+            by_name[name] = tool
+
+    problems: dict[str, list[str]] = {name: [] for name in by_name}
+
+    def add(name: str, problem: str) -> None:
+        problems.setdefault(name, []).append(problem)
+
+    layer_bad: dict[str, set[str]] = {"prompt": set(), "catalog": set(), "result": set()}
+
+    # Catalog layer: one render of the whole inventory, checked per tool.
+    catalog_problems = validate_catalog_xml(render_tool_xml(items))
+    for key, found in catalog_problems.items():
+        for problem in found:
+            add(key, problem)
+            if key == CATALOG_KEY:
+                for name in by_name:
+                    add(name, problem)
+                    layer_bad["catalog"].add(name)
+            elif key in by_name:
+                layer_bad["catalog"].add(key)
+
+    # Prompt layer: TOOL_INVENTORY grammar per tool, plus each agent's
+    # registry_tools block via the prompt-layer validator from #153.
+    prompt_texts = prompt_texts or {}
+    inventory_problems = validate_prompt_inventories(prompt_texts.values())
+    in_inventory: set[str] = set()
+    for text in prompt_texts.values():
+        if _missing_close_tag(text, "TOOL_INVENTORY"):
+            continue
+        block = _extract_block(text, "TOOL_INVENTORY")
+        if block is not None:
+            import xml.etree.ElementTree as ET
+
+            try:
+                root = ET.fromstring(block.encode("utf-8"))
+            except ET.ParseError:
+                continue
+            if root.tag != "TOOL_INVENTORY":
+                continue
+            for elem in root:
+                if elem.tag == "TOOL":
+                    name = elem.get("name")
+                    if name:
+                        in_inventory.add(name)
+    for key, found in inventory_problems.items():
+        for problem in found:
+            add(key, problem)
+            if key == INVENTORY_KEY:
+                for name in by_name:
+                    add(name, problem)
+                    layer_bad["prompt"].add(name)
+            elif key in by_name:
+                layer_bad["prompt"].add(key)
+    block_problems: dict[str, list[str]] = {}
+    for prompt_key, text in sorted(prompt_texts.items()):
+        if LT + "registry_tools " not in text:
+            continue
+        _stem = prompt_key[: -len(".md")] if prompt_key.endswith(".md") else prompt_key
+        agent_id = _stem.split("-", 1)[0] if "-" in _stem else _stem
+        expected = sorted(
+            name for name, tool in by_name.items() if agent_id in (tool.get("permitted_callers") or [])
+        )
+        found = validate_agent_tools_xml(text, agent_id, expected)
+        if found:
+            block_problems[prompt_key] = found
+            for problem in found:
+                wrapped = f"prompt layer: registry_tools block: {problem}"
+                add(INVENTORY_KEY, wrapped)
+                for name in expected:
+                    add(name, wrapped)
+                    layer_bad["prompt"].add(name)
+    for name in by_name:
+        if name not in in_inventory:
+            add(name, "prompt layer: no <TOOL> entry in any agent prompt TOOL_INVENTORY")
+            layer_bad["prompt"].add(name)
+
+    # Result layer: a success envelope and (when the tool declares it) an
+    # INVALID_INPUT failure envelope, rendered and checked per tool.
+    for name, tool in sorted(by_name.items()):
+        owner = tool.get("owner")
+        caller = owner if isinstance(owner, str) and owner else "shared"
+        probes: list[dict[str, object]] = [{"state": "SUCCESS"}]
+        if "INVALID_INPUT" in (tool.get("errors") or []):
+            probes.append({"state": "INVALID_INPUT", "message": "xml scheme validator probe"})
+        for probe in probes:
+            try:
+                rendered = render_call_result(name, caller, probe)
+            except (EnvelopeError, ValueError) as exc:
+                add(name, f"result layer: envelope render failed for state {probe['state']} ({exc})")
+                layer_bad["result"].add(name)
+                continue
+            for problem in validate_result_envelope(rendered):
+                add(name, problem)
+                layer_bad["result"].add(name)
+
+    conforming = sorted(name for name in by_name if not problems[name])
+    nonconforming = {name: problems[name] for name in sorted(by_name) if problems[name]}
+    total = len(by_name)
+    return {
+        "scheme": "xml-tag-scheme/1 (docs/xml-tag-scheme.md)",
+        "tool_count": total,
+        "conforming_count": len(conforming),
+        "nonconforming_count": total - len(conforming),
+        "layers": {
+            layer: {"conforming": total - len(bad), "nonconforming": len(bad)}
+            for layer, bad in sorted(layer_bad.items())
+        },
+        "prompt_block_problems": block_problems,
+        "inventory_problems": [
+            problem
+            for key in sorted(problems)
+            if key not in by_name
+            for problem in problems[key]
+        ],
+        "conforming": conforming,
+        "nonconforming": nonconforming,
+    }
+
+
+def render_conformance_report(report: dict[str, Any]) -> str:
+    """The conformance report as plain text: headline counts, then every problem named per tool."""
+    lines = [
+        f"XML tag scheme conformance report ({report['scheme']})",
+        f"tools checked: {report['tool_count']}",
+        f"conforming: {report['conforming_count']}",
+        f"nonconforming: {report['nonconforming_count']}",
+    ]
+    for layer, counts in report["layers"].items():
+        lines.append(f"  {layer} layer: {counts['conforming']} conforming, {counts['nonconforming']} nonconforming")
+    if report.get("inventory_problems"):
+        lines.append("")
+        lines.append("inventory-level problems:")
+        lines.extend(f"  - {problem}" for problem in report["inventory_problems"])
+    if report["nonconforming"]:
+        lines.append("")
+        lines.append("nonconforming tools:")
+        for name, found in report["nonconforming"].items():
+            lines.append(f"  {name}:")
+            lines.extend(f"    - {problem}" for problem in found)
+    lines.append("")
+    lines.append("report-only: this validator blocks nothing; enforcement is a separate step.")
+    return "\n".join(lines)

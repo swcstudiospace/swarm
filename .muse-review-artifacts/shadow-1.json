@@ -1,19 +1,19 @@
 {
-  "briefHash": "d8ec2add7e109d3dba4149c7a3c411834b8695569546a5e030da0102f357e26b",
+  "briefHash": "ff87f6dd4a600c0cdebe79c35820ed2edd094d57d2c3b8d48453bbc7d160e39d",
   "verdict": {
-    "briefHash": "d8ec2add7e109d3dba4149c7a3c411834b8695569546a5e030da0102f357e26b",
+    "briefHash": "ff87f6dd4a600c0cdebe79c35820ed2edd094d57d2c3b8d48453bbc7d160e39d",
     "repo": "swcstudiospace/swarm",
-    "pr": 157,
-    "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
+    "pr": 156,
+    "headSha": "08abe8aecbd9cf9a7efe60e8345eb2599589cfe7",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 2,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 4,
-      "openMinors": 2,
+      "openMajors": 3,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1,
+      "minorDeduction": 0,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -24,13 +24,13 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
+        "pr": 156,
+        "headSha": "08abe8aecbd9cf9a7efe60e8345eb2599589cfe7",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs dispatch(): is_draining() is checked before fetch_add/validate, so a dispatch that starts before begin_drain() but increments after it is admitted and not refuse",
-        "body": "crates/gsd-server/src/swarm_surface.rs dispatch(): is_draining() is checked before fetch_add/validate, so a dispatch that starts before begin_drain() but increments after it is admitted and not refused with E_DRAINING.",
+        "title": "swarm/tool_xml.py conformance_report increments layer_bad only when key in by_name, so inventory-level problems keyed by <TOOL_INVENTORY>/<TOOL_CATALOG> (count mismatch, malformed XML) never mark the ",
+        "body": "swarm/tool_xml.py conformance_report increments layer_bad only when key in by_name, so inventory-level problems keyed by <TOOL_INVENTORY>/<TOOL_CATALOG> (count mismatch, malformed XML) never mark the prompt/catalog layer nonconforming and never affect conforming counts; an inventory-level failure can leave layers at 0 nonconforming and conforming_count == tool_count.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -41,13 +41,13 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
+        "pr": 156,
+        "headSha": "08abe8aecbd9cf9a7efe60e8345eb2599589cfe7",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs record_dispatch(): UPDATES for VALIDATED/PLANNED and initial_transition do not check rows_affected() unlike transition(); a 0-row update still inserts an audit r",
-        "body": "crates/gsd-server/src/swarm_surface.rs record_dispatch(): UPDATES for VALIDATED/PLANNED and initial_transition do not check rows_affected() unlike transition(); a 0-row update still inserts an audit row, commits and returns success.",
+        "title": "swarm/tool_xml.py conformance_report skips the per-tool \"no <TOOL> entry in any agent prompt TOOL_INVENTORY\" check when prompt_texts is non-empty but no inventory parses (inventory_parsed_ok False -> ",
+        "body": "swarm/tool_xml.py conformance_report skips the per-tool \"no <TOOL> entry in any agent prompt TOOL_INVENTORY\" check when prompt_texts is non-empty but no inventory parses (inventory_parsed_ok False -> continue), so a wholly malformed prompt layer adds no per-tool absence problems and can report every tool as conforming.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -58,72 +58,13 @@
       {
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
+        "pr": 156,
+        "headSha": "08abe8aecbd9cf9a7efe60e8345eb2599589cfe7",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs health(): store_unavailable latch is only set/cleared in dispatch(); get_task()/transition() E_UNAVAILABLE do not latch and get_task() success does not clear, so",
-        "body": "crates/gsd-server/src/swarm_surface.rs health(): store_unavailable latch is only set/cleared in dispatch(); get_task()/transition() E_UNAVAILABLE do not latch and get_task() success does not clear, so health() can report accepting while reads fail or stay unavailable after recovery.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs: sqlx error Display ({e}) is formatted into SwarmError message (task store write/read/commit failed) and returned verbatim by error_body(), leaking internal SQLi",
-        "body": "crates/gsd-server/src/swarm_surface.rs: sqlx error Display ({e}) is formatted into SwarmError message (task store write/read/commit failed) and returned verbatim by error_body(), leaking internal SQLite details to the HTTP caller.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/swarm_surface.rs"
-        },
-        "title": "Shared bearer token plus client-authoritative agent/correlation assignment lets any token holder create PLANNED/CLAIMED tasks as any agent with any capability, then downstream scheduler executes them ",
-        "body": "Shared bearer token plus client-authoritative agent/correlation assignment lets any token holder create PLANNED/CLAIMED tasks as any agent with any capability, then downstream scheduler executes them with that agent's privileges (confused-deputy / privilege escalation).\n\nChain: 1. Attacker obtains the single server-wide GSD_SERVER_TOKEN shared by all callers (uniform check_auth with no caller identity). 2. POST /swarm/dispatch with attacker-chosen agent (e.g. A05/code.write), correlation_id, capability, acceptance fields (DispatchReq in swarm_surface.rs). 3. validate() only checks agent exists in agents.json and offers capability — no caller identity, scope, or correlation ownership check. 4. record_dispatch walks CREATED->VALIDATED->PLANNED plus caller-supplied initial_transition PLANNED->CLAIMED and commits to shared tasks.db. 5. Downstream executor/scheduler reads tasks.db as authoritative orchestration state (orch_plan path) and runs the task as forged agent/capability, granting code/tool execution beyond caller's entitlement.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs: single Option<Arc<String>> token applied uniformly via check_auth to swarm_dispatch/swarm_get_task; swarm_surface.rs validate()/record_dispatch(): binding check against agents.json only, agent/correlation_id/title/acceptance client-supplied with no caller-scope binding\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/lib.rs"
-        },
-        "title": "Unauthenticated-by-ownership task read enables enumeration and harvest of workflow identifiers, which then enables injection of forged tasks into victim correlation workflows.",
-        "body": "Unauthenticated-by-ownership task read enables enumeration and harvest of workflow identifiers, which then enables injection of forged tasks into victim correlation workflows.\n\nChain: 1. Attacker with shared token enumerates GET /swarm/tasks/{id} — only bearer+shape check, no ownership/caller-scope check (swarm_surface.rs get_task() + lib.rs swarm_get_task). 2. Harvests victim correlation_id, agent_id, capability, acceptance/title from guessable task ids. 3. POST /swarm/dispatch reusing harvested correlation_id (with new task_id to avoid E_CONFLICT) and attacker-chosen agent/capability, optionally initial_transition=CLAIMED to skip scheduler claim. 4. Injected task lands in victim's correlation in tasks.db; execution layer treats same-correlation tasks as trusted workflow members, executing/smuggling content into victim workflow.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs swarm_get_task: check_auth only then shape-validated lookup; swarm_surface.rs get_task returns correlation_id/agent_id/capability/acceptance to any bearer holder with no ACL, and DispatchReq correlation_id client-controlled with no binding to task owner\" is not driver-verifiable and does not lift the ceiling",
+        "title": "swarm/tool_xml.py conformance_report stores prompt problems via add(key,...) but builds nonconforming only from by_name and inventory_problems only from <TOOL_INVENTORY>/<TOOL_CATALOG> keys, so proble",
+        "body": "swarm/tool_xml.py conformance_report stores prompt problems via add(key,...) but builds nonconforming only from by_name and inventory_problems only from <TOOL_INVENTORY>/<TOOL_CATALOG> keys, so problems for a tool name absent from the registry are recorded then discarded and never surface in the report.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -136,12 +77,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 8 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 3 confidence 0.8"
+        "detail": "score 2 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -151,7 +92,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -161,12 +102,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "0 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -270,17 +211,17 @@
         }
       ]
     },
-    "synthesisAt": 1797467382849,
-    "signature": "eed6c532a8046f72261c259e4393bd0ec40ad855d8ede6e06bfee54a47fe231c"
+    "synthesisAt": 1797467433091,
+    "signature": "8c13d0333566358967493bb567ccf5026f4bf702641d7f935fa1fb8f448e388f"
   },
   "panelScore": {
-    "score": 0,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
-    "openMinors": 2,
+    "openMajors": 3,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -312,28 +253,25 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "0 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-server/src/lib.rs|security|Unauthenticated-by-ownership task read enables enumeration and harvest of workflow identifiers, which then enables injec",
-      "crates/gsd-server/src/swarm_surface.rs|security|Shared bearer token plus client-authoritative agent/correlation assignment lets any token holder create PLANNED/CLAIMED ",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs dispatch(): is_draining() is checked before fetch_add/validate, so a dispatch tha",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs health(): store_unavailable latch is only set/cleared in dispatch(); get_task()/t",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs record_dispatch(): UPDATES for VALIDATED/PLANNED and initial_transition do not ch",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs: sqlx error Display ({e}) is formatted into SwarmError message (task store write/"
+      "|correctness|swarm/tool_xml.py conformance_report increments layer_bad only when key in by_name, so inventory-level problems keyed by",
+      "|correctness|swarm/tool_xml.py conformance_report skips the per-tool \"no <TOOL> entry in any agent prompt TOOL_INVENTORY\" check when ",
+      "|correctness|swarm/tool_xml.py conformance_report stores prompt problems via add(key,...) but builds nonconforming only from by_name "
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/swarm_surface.rs|correctness|health() documents unavailable as 'the last store operation failed', but only dispatch() updates store_unavailable. get_",
-      "crates/gsd-server/src/swarm_surface.rs|runtime|dispatch() checks is_draining() before incrementing in_flight, with no atomic coordination with begin_drain(). A dispatc",
-      "crates/gsd-server/src/swarm_surface.rs|security|Shared bearer token plus client-authoritative dispatch and task-read exposes correlation/agent identity that a downstrea"
+      "swarm/tool_xml.py|correctness|catalog/prompt problems keyed by <TOOL_CATALOG>/<TOOL_INVENTORY> (malformed XML, count mismatch, unknown inventory tag) ",
+      "swarm/tool_xml.py|correctness|problems for a <TOOL> in a prompt inventory that is absent from the registry are stored under that unknown name via add(",
+      "swarm/tool_xml.py|correctness|when prompt_texts is non-empty but no TOOL_INVENTORY block parses, inventory_parsed_ok stays False and the loop skips th"
     ]
   },
   "perLens": [
@@ -346,7 +284,7 @@
     },
     {
       "lens": "ember",
-      "raised": 4,
+      "raised": 3,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -360,9 +298,9 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -374,7 +312,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-157-d9f59b0482ac",
+    "runId": "ci-swcstudiospace/swarm-156-08abe8aecbd9",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
