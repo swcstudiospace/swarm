@@ -364,88 +364,88 @@ Expected state: SUCCESS with target_count 2, undersized_ids ["inline-link"], siz
 </TOOL>
 
 <TOOL name="fe_client_security_scan" owner="A06">
-<PURPOSE>Scan supplied source text for XSS sinks, inline scripts and handlers, external scripts or stylesheets without integrity, and PII or credential keys written to web storage.</PURPOSE>
+<PURPOSE>Scan supplied source text for XSS sinks, inline scripts and handlers, external scripts or stylesheets without…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`files`* (array of object); `sanitizer_names` (array of string); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`files`* (array of object); `sanitizer_names` (array of string); `probe`</INPUTS>
 <OUTPUTS>`state`, `file_count`, `findings`, `findings_truncated`, `by_kind`, `secure_ok`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a06_tools:fe_client_security_scan`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a06_tools:fe_client_security_scan`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A06.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A06.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="fe_cwv_budget_check" owner="A06">
-<PURPOSE>Gate Core Web Vitals (LCP, INP, CLS) and Lighthouse scores against thresholds, defaulting to LCP 2.5 s, INP 200 ms, CLS 0.1, perf 90 and a11y 100.</PURPOSE>
+<PURPOSE>Gate Core Web Vitals (LCP, INP, CLS) and Lighthouse scores against thresholds, defaulting to LCP 2.5 s, INP 200 ms,…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`cwv`* (object); `lighthouse`* (object); `thresholds` (object); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`cwv`* (object); `lighthouse`* (object); `thresholds` (object); `probe`</INPUTS>
 <OUTPUTS>`state`, `breaches`, `breach_count`, `cwv_ok`, `lighthouse_ok`, `perf_ok`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a06_tools:fe_cwv_budget_check`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a06_tools:fe_cwv_budget_check`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A06.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A06.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="fe_state_parity_check" owner="A06">
-<PURPOSE>Compare the states implemented per screen or component with ux.spec states for exact parity, listing missing and extra states; dotted sub-states count separately.</PURPOSE>
+<PURPOSE>Compare the states implemented per screen or component with ux.spec states for exact parity, listing missing and…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`screens`* (array of object); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`screens`* (array of object); `probe`</INPUTS>
 <OUTPUTS>`state`, `screen_count`, `missing`, `extra`, `parity_ok`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a06_tools:fe_state_parity_check`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a06_tools:fe_state_parity_check`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A06.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A06.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="fe_token_literal_scan" owner="A06">
-<PURPOSE>Flag raw colour and spacing literals (hex, rgb/hsl functions, non-zero px/rem/em) in supplied style declarations that are not design-token references.</PURPOSE>
+<PURPOSE>Flag raw colour and spacing literals (hex, rgb/hsl functions, non-zero px/rem/em) in supplied style declarations…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`declarations`* (array of object); `token_ref_patterns` (array of string); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`declarations`* (array of object); `token_ref_patterns` (array of string); `probe`</INPUTS>
 <OUTPUTS>`state`, `declaration_count`, `literal_count`, `literal_ids`, `by_kind`, `tokens_ok`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a06_tools:fe_token_literal_scan`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a06_tools:fe_token_literal_scan`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A06.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A06.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="shared_route_check" owner="shared">
 <PURPOSE>Say whether ACP allows a message type from one agent to another, from the live agents.json routing matrix, and why not.</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`sender`* (string); `recipient`* (string); `message_type`* (string); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`sender`* (string); `recipient`* (string); `message_type`* (string); `probe`</INPUTS>
 <OUTPUTS>`state`, `allowed`, `reason`, `sender`, `recipient`, `message_type`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_runtime:route_check`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_runtime:route_check`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>30</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="shared_scratchpad_put" owner="shared">
-<PURPOSE>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless shared, optional if_version compare-and-swap).</PURPOSE>
+<PURPOSE>Store a JSON object under a key in the per-correlation scratchpad (8 KiB value, 64 keys, owner-only overwrite unless…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
 <WHEN_NOT_TO_USE>Not outside its stated purpose; it does not replace the caller's own task.result or gate verdict.</WHEN_NOT_TO_USE>
-<INPUTS>`correlation_id`* (string); `key`* (string); `value`* (object); `shared` (boolean); `if_version` (integer); `probe` (string (enum))</INPUTS>
+<INPUTS>`correlation_id`* (string); `key`* (string); `value`* (object); `shared` (boolean); `if_version` (integer); `probe`</INPUTS>
 <OUTPUTS>`state`, `correlation_id`, `key`, `owner`, `shared`, `version`, `bytes`, `updated`, `updated_by`</OUTPUTS>
-<SIDE_EFFECT_TIER>WRITE — `swarm.tools.shared_runtime:scratchpad_put`; writes only what its purpose states.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>WRITE — `swarm.tools.shared_runtime:scratchpad_put`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>at-least-once</IDEMPOTENT>
 <TIMEOUT_S>30</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="shared_scratchpad_get" owner="shared">
 <PURPOSE>Read one scratchpad key, or list every key with its owner, version, size and update time.</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`correlation_id`* (string); `key` (string); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`correlation_id`* (string); `key` (string); `probe`</INPUTS>
 <OUTPUTS>`state`, `correlation_id`, `found`, `key`, `value`, `meta`, `keys`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_runtime:scratchpad_get`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_runtime:scratchpad_get`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>30</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

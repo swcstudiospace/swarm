@@ -420,28 +420,28 @@ Expected state: SUCCESS, probe_count 10, availability 0.7, longest_failure_run 3
 ]]></EXAMPLE>
 </TOOL>
 <TOOL name="obs_escalation_due" owner="A13">
-<PURPOSE>Check whether an unstabilized sev 1 or 2 incident has reached the escalation clock (10 minutes by default) at a supplied time.</PURPOSE>
+<PURPOSE>Check whether an unstabilized sev 1 or 2 incident has reached the escalation clock (10 minutes by default) at a…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`sev`* (integer); `declared_at`* (string); `now`* (string); `stabilized_at` (string); `max_minutes` (number); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`sev`* (integer); `declared_at`* (string); `now`* (string); `stabilized_at` (string); `max_minutes` (number); `probe`</INPUTS>
 <OUTPUTS>`state`, `elapsed_s`, `due`, `remaining_s`, `reason`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a13_tools:escalation_due`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a13_tools:escalation_due`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A13.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A13.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="obs_mitigation_gate" owner="A13">
-<PURPOSE>Decide whether a proposed automatic mitigation may run: whitelisted playbook, canary or staging (or full prod with A12), under the per-incident cap.</PURPOSE>
+<PURPOSE>Decide whether a proposed automatic mitigation may run: whitelisted playbook, canary or staging (or full prod with…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`playbook`* (string); `whitelist`* (array of string); `environment`* (string (enum)); `auto_count`* (integer); `max_auto` (integer); `full_prod_with_a12` (boolean); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`playbook`* (string); `whitelist`* (array of string); `environment`* (string (enum)); `auto_count`* (integer); `max_auto` (integer); `full_prod_with_a12` (boolean); `probe`</INPUTS>
 <OUTPUTS>`state`, `allowed`, `reason`, `remaining_auto`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a13_tools:mitigation_gate`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a13_tools:mitigation_gate`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A13.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A13.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

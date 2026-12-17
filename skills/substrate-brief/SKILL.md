@@ -15,12 +15,7 @@ Read-only sources: `skills/` layout, `packages/mcp-server/src/mcp.ts`, `packages
 
 ## Tool results (XML envelope)
 
-<tool_result_envelope>
-Substrate MCP calls (`memory_brief`, `graph_claim`, `graph_heartbeat`, `graph_release`,
-`graph_complete`) return their own structured results, not registry envelopes. Swarm registry
-tool calls return one `<TOOL_ENVELOPE version="1">` per call (`<STATUS>` first;
-docs/xml-tag-scheme.md layer 3): never treat `<RESULT>` as success on a non-succeeded status.
-</tool_result_envelope>
+<tool_result_envelope>Substrate MCP results keep the Substrate response shape, not the registry `<TOOL_ENVELOPE>` form (docs/xml-tag-scheme.md layer 3): a returned error object is a failed call.</tool_result_envelope>
 
 ## When to Use
 

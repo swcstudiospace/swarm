@@ -396,76 +396,76 @@ Expected state: SUCCESS with valid true and starts_at_zero true
 ]]></EXAMPLE>
 </TOOL>
 <TOOL name="ux_ac_trace_check" owner="A04">
-<PURPOSE>Trace acceptance-criterion ids to per-screen ux.spec acceptance_refs both ways by id; unlike shared_dod_check it matches no evidence text, it finds uncovered ACs, unknown refs…</PURPOSE>
+<PURPOSE>Trace acceptance-criterion ids to per-screen ux.spec acceptance_refs both ways by id; unlike shared_dod_check it…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`acceptance_ids`* (array of string); `screens`* (array of object); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`acceptance_ids`* (array of string); `screens`* (array of object); `probe`</INPUTS>
 <OUTPUTS>`state`, `uncovered_acs`, `unknown_refs`, `screens_without_refs`, `coverage_pct`, `traced`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a04_tools:ac_trace_check`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a04_tools:ac_trace_check`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A04.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A04.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="ux_spec_completeness_check" owner="A04">
-<PURPOSE>Check one ux.spec against the output_format shape: required fields, fidelity and version values, required states, focus order against interactive ids, AC refs and contrast floor.</PURPOSE>
+<PURPOSE>Check one ux.spec against the output_format shape: required fields, fidelity and version values, required states,…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`spec`* (object); `required_states`* (array of string); `interactive_ids` (array of string); `min_contrast_floor` (number); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`spec`* (object); `required_states`* (array of string); `interactive_ids` (array of string); `min_contrast_floor` (number); `probe`</INPUTS>
 <OUTPUTS>`state`, `missing_fields`, `bad_enums`, `missing_states`, `focus_order_unknown`, `focus_order_missing`, `empty_acceptance_refs`, `below_floor`, `complete`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a04_tools:spec_completeness_check`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a04_tools:spec_completeness_check`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A04.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A04.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="ux_token_semver_impact" owner="A04">
-<PURPOSE>Diff two flat design-token maps and name the semver bump, next version, and removed tokens that still lack a deprecation alias; a breaking change is L3.</PURPOSE>
+<PURPOSE>Diff two flat design-token maps and name the semver bump, next version, and removed tokens that still lack a…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`old`* (object); `new`* (object); `current_version`* (string); `aliases` (object); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`old`* (object); `new`* (object); `current_version`* (string); `aliases` (object); `probe`</INPUTS>
 <OUTPUTS>`state`, `added`, `removed`, `changed`, `breaking`, `unaliased_removals`, `required_bump`, `next_version`, `l3_required`, `diff_empty`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a04_tools:token_semver_impact`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a04_tools:token_semver_impact`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A04.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A04.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="shared_handover_write" owner="shared">
-<PURPOSE>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with digests; validated, redacted, size-capped and digest-sealed,…</PURPOSE>
+<PURPOSE>Write the versioned handover for a task to the next agent: goal, done, remaining, constraints, artifacts with…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
 <WHEN_NOT_TO_USE>Not outside its stated purpose; it does not replace the caller's own task.result or gate verdict.</WHEN_NOT_TO_USE>
-<INPUTS>`task_id`* (string); `to_agent`* (string); `goal`* (string); `completed` (array of string); `remaining` (array of string); `decisions` (array of object); `artifacts` (array of object); `open_questions` (array of string); `blockers` (array of string); `constraints` (array of string); `verification` (object); `from_agent` (string); `correlation_id` (string); `probe` (string (enum))</INPUTS>
+<INPUTS>`task_id`* (string); `to_agent`* (string); `goal`* (string); `completed` (array of string); `remaining` (array of string); `decisions` (array of object); `artifacts` (array of object); `open_questions` (array of string); `blockers` (array of string); `constraints` (array of string); `verification` (object); `from_agent` (string); `correlation_id` (string); `probe`</INPUTS>
 <OUTPUTS>`state`, `handover_id`, `ref`, `seq`, `digest`, `bytes`, `summarized`, `duplicate`, `redacted`, `status`, `correlation_id`, `node_id`, `id_less`</OUTPUTS>
-<SIDE_EFFECT_TIER>WRITE — `swarm.tools.shared_handover:handover_write`; writes only what its purpose states.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>WRITE — `swarm.tools.shared_handover:handover_write`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>30</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="shared_handover_read" owner="shared">
-<PURPOSE>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing, partial, stale or malformed and the reasons.</PURPOSE>
+<PURPOSE>Read the newest (or a given seq) handover of a task, re-validated and digest-checked, with its status ok, missing,…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`task_id`* (string); `seq` (integer); `correlation_id` (string); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `seq` (integer); `correlation_id` (string); `probe`</INPUTS>
 <OUTPUTS>`state`, `found`, `status`, `reasons`, `handover`, `context_only`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:handover_read`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:handover_read`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>15</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="shared_handover_validate" owner="shared">
-<PURPOSE>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every problem by field, its stored size and whether it would be summarized.</PURPOSE>
+<PURPOSE>Validate a handover document against swarm.handover.v1 and the semantic rules before writing it; reports every…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`document`* (object); `draft` (boolean); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`document`* (object); `draft` (boolean); `probe`</INPUTS>
 <OUTPUTS>`state`, `valid`, `errors`, `bytes`, `cap`, `would_summarize`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:handover_validate`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:handover_validate`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>10</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

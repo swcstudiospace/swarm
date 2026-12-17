@@ -381,52 +381,52 @@ Expected state: SUCCESS with sha and branch
   ]]></EXAMPLE>
 </TOOL>
 <TOOL name="rel_freeze_decision" owner="A12">
-<PURPOSE>Decide whether incident alerts force a deploy freeze (severity 2 or worse) and whether an unfreeze request comes from the declaring authority.</PURPOSE>
+<PURPOSE>Decide whether incident alerts force a deploy freeze (severity 2 or worse) and whether an unfreeze request comes…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`alerts`* (array of object); `release_id`* (string); `frozen_by` (string); `unfreeze_by` (string); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`alerts`* (array of object); `release_id`* (string); `frozen_by` (string); `unfreeze_by` (string); `probe`</INPUTS>
 <OUTPUTS>`state`, `freeze`, `worst_sev`, `matched`, `unfreeze_allowed`, `reason`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a12_tools:freeze_decision`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a12_tools:freeze_decision`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A12.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A12.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="rel_gate_freshness" owner="A12">
-<PURPOSE>Report which gate verdicts are older than their maximum age, waived without an approval id, or failed, at an injected now.</PURPOSE>
+<PURPOSE>Report which gate verdicts are older than their maximum age, waived without an approval id, or failed, at an…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`verdicts`* (array of object); `max_age_h`* (object); `now`* (string); `waivers` (array of object); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`verdicts`* (array of object); `max_age_h`* (object); `now`* (string); `waivers` (array of object); `probe`</INPUTS>
 <OUTPUTS>`state`, `fresh`, `expired`, `unwaived`, `failed`, `ok`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a12_tools:gate_freshness`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a12_tools:gate_freshness`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A12, A10.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A12, A10.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="rel_guardrail_breaches" owner="A12">
 <PURPOSE>List the guardrails one canary sample breaches against the risk-class limits and the metrics it is missing.</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`observed`* (object); `limits`* (object); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`observed`* (object); `limits`* (object); `probe`</INPUTS>
 <OUTPUTS>`state`, `breaches`, `breached`, `missing_metrics`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a12_tools:guardrail_breaches`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a12_tools:guardrail_breaches`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A12.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A12.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="rel_resume_point" owner="A12">
-<PURPOSE>Pick resume, rollback or complete for an interrupted canary promotion from the plan steps, the confirmed steps and the breach flag.</PURPOSE>
+<PURPOSE>Pick resume, rollback or complete for an interrupted canary promotion from the plan steps, the confirmed steps and…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`steps_pct`* (array of integer); `confirmed`* (array of integer); `in_flight` (integer); `breach`* (boolean); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`steps_pct`* (array of integer); `confirmed`* (array of integer); `in_flight` (integer); `breach`* (boolean); `probe`</INPUTS>
 <OUTPUTS>`state`, `action`, `next_pct`, `reason`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a12_tools:resume_point`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a12_tools:resume_point`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A12.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A12.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

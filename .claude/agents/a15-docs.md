@@ -414,40 +414,40 @@ Expected state: SUCCESS, in_scope 3, rendered_in_scope 2, adr_rendered_pct 66.67
 ]]></EXAMPLE>
 </TOOL>
 <TOOL name="docs_digest_staleness" owner="A15">
-<PURPOSE>Apply the staleness law: compare each document's bound artifact digest with the current digest and list stale and unbound documents and the stale artifact scopes.</PURPOSE>
+<PURPOSE>Apply the staleness law: compare each document's bound artifact digest with the current digest and list stale and…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`docs`* (array of object); `current`* (array of object); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`docs`* (array of object); `current`* (array of object); `probe`</INPUTS>
 <OUTPUTS>`state`, `total`, `fresh_count`, `stale`, `unbound`, `stale_scopes`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a15_tools:docs_digest_staleness`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a15_tools:docs_digest_staleness`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A15.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A15.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="docs_runbook_schema_check" owner="A15">
-<PURPOSE>Validate runbook fragments against A13's executable schema and list missing fields, unknown actions, bad dates and whitelisted actions that are not reversible steps.</PURPOSE>
+<PURPOSE>Validate runbook fragments against A13's executable schema and list missing fields, unknown actions, bad dates and…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`runbooks`* (array of object); `known_actions` (array of string); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`runbooks`* (array of object); `known_actions` (array of string); `probe`</INPUTS>
 <OUTPUTS>`state`, `checked`, `valid_count`, `valid`, `invalid`, `non_reversible_whitelisted`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a15_tools:docs_runbook_schema_check`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a15_tools:docs_runbook_schema_check`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A15.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A15.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="docs_terminology_drift" owner="A15">
-<PURPOSE>Lint supplied markdown files against a glossary of preferred and deprecated terms, reporting each violation with file and line and the files that pass.</PURPOSE>
+<PURPOSE>Lint supplied markdown files against a glossary of preferred and deprecated terms, reporting each violation with…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`glossary`* (array of object); `files`* (array of object); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`glossary`* (array of object); `files`* (array of object); `probe`</INPUTS>
 <OUTPUTS>`state`, `files_checked`, `violation_count`, `violations`, `violations_truncated`, `by_term`, `pass_pct`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a15_tools:docs_terminology_drift`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a15_tools:docs_terminology_drift`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A15.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A15.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

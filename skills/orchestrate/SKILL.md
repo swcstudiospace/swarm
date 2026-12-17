@@ -36,13 +36,7 @@ Don't use for: pure questions ("what is"), `/uplift`, `/think`.
 5. Parent MUST NOT write application code, docs, or IaC.
 6. Unattended alternative: `python3 scripts/swarm_run.py --repo <app> --runtime auto --json` (dry-run with `--dry-run`).
 
-## Tool results (XML envelope)
-
-<tool_result_envelope>
-Registry tool calls return one `<TOOL_ENVELOPE version="1">` per call: `<STATUS>`, `<TOOL>`,
-`<CORRELATION>`, `<RESULT>`, `<ERROR>`, `<EVIDENCE>` in that order (docs/xml-tag-scheme.md
-layer 3). Read `<STATUS>` first; never treat `<RESULT>` as success on a non-succeeded status.
-</tool_result_envelope>
+<tool_result_envelope>Registry results arrive as `<TOOL_ENVELOPE version="1">`: read `<STATUS>` first; `<RESULT>` is not success on a non-succeeded status (docs/xml-tag-scheme.md layer 3).</tool_result_envelope>
 
 ## Hook
 

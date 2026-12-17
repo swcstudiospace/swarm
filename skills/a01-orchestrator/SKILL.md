@@ -45,13 +45,7 @@ Don't use for: Do not implement domain artifacts (code/docs/IaC).
 6. For each ready task, lease it (`orch_status.py --repo <app> --transition <id> CLAIMED`, then `IN_PROGRESS`), then spawn `subagent_type` = slug (Claude Agent tool or Grok `spawn_subagent`). Do not implement domain work.
 7. Ingest child JSON with `orch_status.py --repo <app> --ingest`. Apply fail-closed gates (max 2 rework loops); gate scripts, not you, record verdicts.
 
-## Tool results (XML envelope)
-
-<tool_result_envelope>
-Registry tool calls return one `<TOOL_ENVELOPE version="1">` per call: `<STATUS>`, `<TOOL>`,
-`<CORRELATION>`, `<RESULT>`, `<ERROR>`, `<EVIDENCE>` in that order (docs/xml-tag-scheme.md
-layer 3). Read `<STATUS>` first; never treat `<RESULT>` as success on a non-succeeded status.
-</tool_result_envelope>
+<tool_result_envelope>Registry results arrive as `<TOOL_ENVELOPE version="1">`: read `<STATUS>` first; `<RESULT>` is not success on a non-succeeded status (docs/xml-tag-scheme.md layer 3).</tool_result_envelope>
 
 ## Pitfalls
 

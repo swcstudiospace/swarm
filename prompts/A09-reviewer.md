@@ -362,76 +362,76 @@ Expected state: SUCCESS with total_threads 3, unresolved_count 2, unresolved_blo
 ]]></EXAMPLE>
 </TOOL>
 <TOOL name="rev_risk_tier" owner="A09">
-<PURPOSE>Derive risk_tier low, medium or high: high when co_sign_required or max_severity is critical or blocker; medium when any restricted category is present, diff_lines is at least…</PURPOSE>
+<PURPOSE>Derive risk_tier low, medium or high: high when co_sign_required or max_severity is critical or blocker; medium when…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`categories`* (array of string); `diff_lines`* (integer); `blocking_count`* (integer); `max_severity`* (string (enum)); `co_sign_required`* (boolean); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`categories`* (array of string); `diff_lines`* (integer); `blocking_count`* (integer); `max_severity`* (string (enum)); `co_sign_required`* (boolean); `probe`</INPUTS>
 <OUTPUTS>`state`, `risk_tier`, `reasons`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a09_tools:risk_tier`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a09_tools:risk_tier`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A09.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A09.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="rev_rule_dispute_flag" owner="A09">
-<PURPOSE>Flag review rules that one producer disputed on at least threshold distinct pull requests (default 2) for standards review; counts are per rule and producer, and a repeated…</PURPOSE>
+<PURPOSE>Flag review rules that one producer disputed on at least threshold distinct pull requests (default 2) for standards…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`disputes`* (array of object); `threshold` (integer); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`disputes`* (array of object); `threshold` (integer); `probe`</INPUTS>
 <OUTPUTS>`state`, `flagged_rules`, `flagged_count`, `max_disputes`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a09_tools:rule_dispute_flag`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a09_tools:rule_dispute_flag`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A09.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A09.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="rev_verdict_shape" owner="A09">
-<PURPOSE>Check the final review json block against the output contract (gate review, verdict pass or fail with approve, request_changes and block normalized, blocking and non_blocking…</PURPOSE>
+<PURPOSE>Check the final review json block against the output contract (gate review, verdict pass or fail with approve,…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`block`* (object); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`block`* (object); `probe`</INPUTS>
 <OUTPUTS>`state`, `valid`, `errors`, `normalized_verdict`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a09_tools:verdict_shape`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a09_tools:verdict_shape`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A09.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A09.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="shared_open_findings" owner="shared">
-<PURPOSE>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe first. After a rework the failing verdicts that caused it are…</PURPOSE>
+<PURPOSE>List the unexpired findings of failing gate verdicts for a task with their gate and issuing agent, most severe…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`task_id`* (string); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `probe`</INPUTS>
 <OUTPUTS>`state`, `task_known`, `findings`, `count`, `blocking`, `truncated`, `stale_count`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:open_findings`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:open_findings`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>15</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="shared_open_questions" owner="shared">
-<PURPOSE>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its handover.</PURPOSE>
+<PURPOSE>List unresolved questions for a task: the needs of upstream results still waiting and the open questions of its…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`task_id`* (string); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`task_id`* (string); `probe`</INPUTS>
 <OUTPUTS>`state`, `task_known`, `questions`, `count`, `truncated`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:open_questions`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.shared_handover:open_questions`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>15</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="shared_status_report" owner="shared">
 <PURPOSE>Record the caller's progress, blocked or done status for its own task and emit swarm.run.activity for the live bar.</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
 <WHEN_NOT_TO_USE>Not outside its stated purpose; it does not replace the caller's own task.result or gate verdict.</WHEN_NOT_TO_USE>
-<INPUTS>`task_id`* (string); `kind`* (string (enum)); `step`* (string); `percent` (number); `note` (string); `probe` (string (enum))</INPUTS>
+<INPUTS>`task_id`* (string); `kind`* (string (enum)); `step`* (string); `percent` (number); `note` (string); `probe`</INPUTS>
 <OUTPUTS>`state`, `task_id`, `kind`, `step`, `recorded`, `emitted`, `seq`, `correlation_id`, `node_id`, `id_less`</OUTPUTS>
-<SIDE_EFFECT_TIER>WRITE — `swarm.tools.shared_runtime:status_report`; writes only what its purpose states.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>WRITE — `swarm.tools.shared_runtime:status_report`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>30</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only the permitted callers in the registry.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 

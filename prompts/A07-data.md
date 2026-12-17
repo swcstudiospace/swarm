@@ -346,28 +346,28 @@ Expected state: SUCCESS with reversible true
 <EXAMPLE><![CDATA[ {"filenames": ["0001_create_users.up.sql", "0001_create_users.down.sql", "0002_add_email.up.sql", "V3__add_index.sql", "U3__add_index.sql", "0004_drop_legacy.up.sql", "README.md"]} => state SUCCESS, file_count 7, paired ["0001_create_users", "V3__add_index"], missing_reverse ["0002_add_email", "0004_drop_legacy"], orphan_reverse [], unrecognized ["README.md"], ok false ]]></EXAMPLE>
 </TOOL>
 <TOOL name="data_explain_regression_check" owner="A07">
-<PURPOSE>Compare baseline and shadow EXPLAIN cost or time per query against the percentage regression budget (default 20) before shadow_tested is set.</PURPOSE>
+<PURPOSE>Compare baseline and shadow EXPLAIN cost or time per query against the percentage regression budget (default 20)…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`queries`* (array of object); `threshold_pct` (number); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`queries`* (array of object); `threshold_pct` (number); `probe`</INPUTS>
 <OUTPUTS>`state`, `checked`, `regressions`, `max_pct`, `within_budget`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a07_tools:data_explain_regression_check`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a07_tools:data_explain_regression_check`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A07.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A07.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="data_lock_risk_scan" owner="A07">
-<PURPOSE>Flag DDL that takes blocking locks on populated tables (index build without CONCURRENTLY, validating FOREIGN KEY or CHECK, SET NOT NULL, column-level UNIQUE, PRIMARY KEY or…</PURPOSE>
+<PURPOSE>Flag DDL that takes blocking locks on populated tables (index build without CONCURRENTLY, validating FOREIGN KEY or…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`sql`* (string); `lock_timeout_s` (integer); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`sql`* (string); `lock_timeout_s` (integer); `probe`</INPUTS>
 <OUTPUTS>`state`, `statement_count`, `risks`, `risk_count`, `lock_timeout_required`, `lock_timeout_declared`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a07_tools:data_lock_risk_scan`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a07_tools:data_lock_risk_scan`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A07.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A07.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 </tools>

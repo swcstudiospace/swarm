@@ -86,6 +86,7 @@ Finish every run with a markdown status table (task, agent, state, gates) follow
 <script path="scripts/build_agents.py" purpose="Regenerate .claude/agents/*.md from agents.json + prompts/ (run after any prompt change)">
   python3 scripts/build_agents.py --check
 </script>
+<FAILURE_CONVENTIONS>Unless an entry says otherwise: PARTIAL_SUCCESS: record `completed_fraction` and the gap; never act on a partial result. INVALID_INPUT: correct the named field once; if it still fails, BLOCKED with needs=input. UNAUTHORIZED: stop, do not retry, report; caller must be A01. DEPENDENCY_UNAVAILABLE: retry at most twice, then FAILED with E-DEP. TIMEOUT: retry at most once, then E-TIMEOUT.</FAILURE_CONVENTIONS>
 <TOOL_INVENTORY count="12">
 <TOOL name="orch_registry_ping" owner="A01">
 <PURPOSE>Echo a short token to prove the A01 registry lane is reachable and that caller authorization works. It is a contract smoke test, not a scheduling step.</PURPOSE>
@@ -104,14 +105,7 @@ Finish every run with a markdown status table (task, agent, state, gates) follow
 <SIDE_EFFECT_TIER>READ — evidence: handler `swarm.tools.orch_registry_ping:call` returns the token and owner and writes nothing.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>
-- SUCCESS: the lane is reachable; record that and continue.
-- PARTIAL_SUCCESS: record `completed_fraction` and the gap; treat the smoke test as incomplete.
-- INVALID_INPUT: correct the `token` field once (non-empty, at most 64 characters); if it still fails, return BLOCKED with needs=input.
-- UNAUTHORIZED: stop, do not retry, report. Caller must be A01.
-- DEPENDENCY_UNAVAILABLE: retry the same input at most twice, then report the lane as unavailable: FAILED with E-DEP.
-- TIMEOUT: retry at most once, then E-TIMEOUT.
-</FAILURE_HANDLING>
+<FAILURE_HANDLING>SUCCESS: the lane is reachable; record that and continue. PARTIAL_SUCCESS: treat the smoke test as incomplete. INVALID_INPUT: correct the `token` field once (non-empty, at most 64 characters). DEPENDENCY_UNAVAILABLE: report the lane as unavailable: FAILED with E-DEP.</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: {"token": "ping"}
 Expected state: SUCCESS, token "ping", owner "A01"
@@ -132,14 +126,7 @@ Expected state: SUCCESS, token "ping", owner "A01"
 <SIDE_EFFECT_TIER>READ — evidence: handler `swarm.tools.batch_01_05:dag_order` calls `_topo` and `_dependencies` from scripts/orch_from_graph.py on an in-memory list; it writes nothing.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>
-- SUCCESS: use `order` as the write sequence for the proposed nodes.
-- PARTIAL_SUCCESS: record `completed_fraction` and the gap; do not write the plan from an incomplete order.
-- INVALID_INPUT: a cycle or a malformed node is reported in `field` (usually `nodes`). Correct the named field once by removing the cycle edge or fixing the node shape, then retry. If it still fails, return BLOCKED with needs=input.
-- UNAUTHORIZED: stop, do not retry, report. Caller must be A01.
-- DEPENDENCY_UNAVAILABLE: retry the same input at most twice, then FAILED with E-DEP (the planner cannot be checked).
-- TIMEOUT: retry at most once, then E-TIMEOUT.
-</FAILURE_HANDLING>
+<FAILURE_HANDLING>SUCCESS: use `order` as the write sequence for the proposed nodes. PARTIAL_SUCCESS: do not write the plan from an incomplete order. INVALID_INPUT: a cycle or a malformed node is reported in `field` (usually `nodes`): correct it once (remove the cycle edge / fix the node shape) and retry.</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: {"nodes": [{"id": "a", "depends_on": []}, {"id": "b", "depends_on": ["a"]}]}
 Expected state: SUCCESS, order lists "a" before "b"
@@ -163,14 +150,7 @@ Expected state: INVALID_INPUT, field "nodes" (cycle)
 <SIDE_EFFECT_TIER>READ — evidence: handler `swarm.tools.batch_01_05:budget_class` calls `_budget` in scripts/orch_plan.py and returns three integers; it writes nothing.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>
-- SUCCESS: use the three values as the budget for that risk class.
-- PARTIAL_SUCCESS: record `completed_fraction` and the gap; do not set a budget from a partial answer.
-- INVALID_INPUT: correct `risk` once to low, medium, or high; if it still fails, return BLOCKED with needs=input.
-- UNAUTHORIZED: stop, do not retry, report. Caller must be A01.
-- DEPENDENCY_UNAVAILABLE: retry the same input at most twice, then FAILED with E-DEP (no budget can be set).
-- TIMEOUT: retry at most once, then E-TIMEOUT.
-</FAILURE_HANDLING>
+<FAILURE_HANDLING>SUCCESS: use the three values as the budget for that risk class. PARTIAL_SUCCESS: do not set a budget from a partial answer. INVALID_INPUT: correct `risk` once to low, medium, or high. DEPENDENCY_UNAVAILABLE: FAILED with E-DEP (no budget can be set).</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: {"risk": "low"}
 Expected state: SUCCESS, with integer max_tokens, max_wall_s, and max_cost_usd
@@ -194,14 +174,7 @@ Expected state: SUCCESS, with integer max_tokens, max_wall_s, and max_cost_usd
 <SIDE_EFFECT_TIER>READ — evidence: handler `swarm.tools.batch_01_05:plan` reads GATES_BY_RISK from swarm.taskstore and returns a dict built in memory; it writes nothing to the Task Store.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>30</TIMEOUT_S>
-<FAILURE_HANDLING>
-- SUCCESS: use `dag.pattern` and `dag.gates` to check the preview against the brief. Persist with scripts/orch_plan.py.
-- PARTIAL_SUCCESS: record `completed_fraction` and the gap; do not persist a plan from it.
-- INVALID_INPUT: `brief` missing or empty. Correct it once from the assignment; if it still fails, return BLOCKED with needs=input.
-- UNAUTHORIZED: stop, do not retry, report. Caller must be A01.
-- DEPENDENCY_UNAVAILABLE: retry the same input at most twice, then FAILED with E-DEP (the Task Store gate table is missing).
-- TIMEOUT: retry at most once, then E-TIMEOUT.
-</FAILURE_HANDLING>
+<FAILURE_HANDLING>SUCCESS: use `dag.pattern` and `dag.gates` to check the preview against the brief. Persist with scripts/orch_plan.py. PARTIAL_SUCCESS: do not persist a plan from it. INVALID_INPUT: `brief` missing or empty: correct it once from the assignment. DEPENDENCY_UNAVAILABLE: FAILED with E-DEP (the Task Store gate table is missing).</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: {"brief": "add login", "pattern": "feature", "risk_class": "medium"}
 Expected state: SUCCESS, dag.pattern "feature", dag.gates lists the medium-risk gates
@@ -254,14 +227,7 @@ Expected state: DEPENDENCY_UNAVAILABLE; dispatch with scripts/swarm_run.py and c
 <SIDE_EFFECT_TIER>WRITE — evidence: handler `swarm.tools.batch_01_05:reconcile` opens the Task Store, reassigns failed work, applies escalation and emits log events. Every call is a state-changing request; confirm the result with scripts/orch_status.py.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>30</TIMEOUT_S>
-<FAILURE_HANDLING>
-- SUCCESS: confirm the aggregate against scripts/orch_status.py before applying the rework loop or escalation rules.
-- PARTIAL_SUCCESS: record `completed_fraction` and the gap; apply no escalation from an incomplete aggregate.
-- INVALID_INPUT: correct `correlation_id` once; if it still fails, return BLOCKED with needs=input.
-- UNAUTHORIZED: stop, do not retry, report. Caller must be A01.
-- DEPENDENCY_UNAVAILABLE: retry the same input at most twice, then FAILED with E-DEP.
-- TIMEOUT: retry at most once, then E-TIMEOUT.
-</FAILURE_HANDLING>
+<FAILURE_HANDLING>SUCCESS: confirm the aggregate against scripts/orch_status.py before applying the rework loop or escalation rules. PARTIAL_SUCCESS: apply no escalation from an incomplete aggregate. INVALID_INPUT: correct `correlation_id` once.</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: {"correlation_id": "Tdemo"}
 Expected state: SUCCESS, correlation_id "Tdemo"; confirm with scripts/orch_status.py
@@ -290,10 +256,10 @@ Expected state: SUCCESS, correlation_id "Tdemo"; confirm with scripts/orch_statu
 <SIDE_EFFECT_TIER>Registry handler `swarm.tools.batch_01_05:assign` is declared WRITE, but its body writes nothing and returns DEPENDENCY_UNAVAILABLE. scripts/orch_assign.py is read-only: it claims no task and records no task, gate, or log state; it returns a signed envelope and prompt only. Confirm the task's state with scripts/orch_status.py after every assignment.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>read-only script: re-running it does not change task state.</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
+<FAILURE_HANDLING>SUCCESS (script): exit 0, status "ok", assignment_verified true. Spawn the owner only when assignment_verified is true; confirm IN_PROGRESS via scripts/orch_status.py first. Never spawn without assignment_verified. If assignment_verified is false, do not spawn; report FAILED with E-CONTRACT. INVALID_INPUT: correct task_id once. DEPENDENCY_UNAVAILABLE: registry handler always returns this; do not retry as an assignment. Use scripts/orch_assign.py; after two retries via script, FAILED with E-DEP. Handler TIMEOUT/PARTIAL follow the same fail-closed rule: never spawn without assignment_verified true.</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: python3 scripts/orch_assign.py --task-id T1 --correlation-id C1 --json
-Expected state: exit 0, status "ok", assignment_verified true, agent_slug "a05-backend"; confirm T1 is IN_PROGRESS with scripts/orch_status.py before spawning a05-backend
+Expected state: exit 0, status "ok", assignment_verified true, agent_slug "a05-backend"; then confirm T1 IN_PROGRESS; spawn a05-backend only because assignment_verified is true. If assignment_verified false, do not spawn; report FAILED.
 ]]></EXAMPLE>
 </TOOL>
 <TOOL name="orch_dag_blocked" owner="A01">
@@ -347,10 +313,11 @@ Expected state: SUCCESS, ready ["b"], waiting ["c"], blocked d (missing_dependen
 <SIDE_EFFECT_TIER>READ — evidence: handler `swarm.tools.a01_tools:gate_coverage` computes the latest verdict per gate from the payload and writes nothing.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
+<FAILURE_HANDLING>SUCCESS: approve only when covered is true; else do not approve. Record failed/missing and keep task not APPROVED. PARTIAL_SUCCESS: do not approve from a partial verdict set. INVALID_INPUT: correct rules/risk/results once; never approve on INVALID_INPUT. DEPENDENCY_UNAVAILABLE: retry at most twice, then FAILED E-DEP; do not approve. TIMEOUT: retry once, then E-TIMEOUT; do not approve.</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: {"rules": [{"risk": "low", "gates": ["review"]}, {"risk": "medium", "gates": ["review", "quality"]}, {"risk": "high", "gates": ["review", "quality", "security", "release"]}], "risk": "high", "results": [{"gate": "review", "verdict": "pass"}, {"gate": "quality", "verdict": "fail"}, {"gate": "quality", "verdict": "pass"}, {"gate": "security", "verdict": "waive"}, {"gate": "lint", "verdict": "pass"}]}
-Expected state: SUCCESS, covered false, passed ["review", "quality"], waived ["security"], failed [], missing ["release"], extra ["lint"]
+Expected state: SUCCESS, covered false, passed ["review","quality"], waived ["security"], failed [], missing ["release"], extra ["lint"]; covered false => do not approve.
+If all required gates pass/waive, covered true => approve.
 ]]></EXAMPLE>
 </TOOL>
 <TOOL name="orch_rework_bound" owner="A01">
@@ -373,38 +340,37 @@ Expected state: SUCCESS, covered false, passed ["review", "quality"], waived ["s
 <SIDE_EFFECT_TIER>READ — evidence: handler `swarm.tools.a01_tools:rework_bound` is pure arithmetic over the payload and writes nothing; the caller must persist the returned `rework_loops`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
+<FAILURE_HANDLING>SUCCESS: decision PASS => persist unchanged rework_loops; REWORK => persist the returned rework_loops (input+1) and reassign owner; ESCALATED => persist unchanged, escalate via shared_escalate, never retry. Never loop beyond cap 2. PARTIAL_SUCCESS: do not persist from partial. INVALID_INPUT: correct rework_loops/blocking_findings once; do not invent loops. DEPENDENCY_UNAVAILABLE: do not rewrite counter.</FAILURE_HANDLING>
 <EXAMPLE><![CDATA[
 Input: {"rework_loops": 1, "blocking_findings": 2}
-Expected state: SUCCESS, decision REWORK, rework_loops 2, loops_remaining 0
-
+Expected state: SUCCESS, decision REWORK, rework_loops 2, loops_remaining 0 => persist 2 and send back to owner.
 Input: {"rework_loops": 2, "blocking_findings": 1}
-Expected state: SUCCESS, decision ESCALATED, rework_loops 2, loops_remaining 0
+Expected state: SUCCESS, decision ESCALATED, rework_loops 2, loops_remaining 0 => persist 2 and escalate, do not retry.
 ]]></EXAMPLE>
 </TOOL>
 <TOOL name="orch_budget_guard" owner="A01">
 <PURPOSE>Decide OK, WARN, HARD_STOP, or ESCALATED from usage against a task budget and earlier breaches, and name the next action.</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`budget`* (object); `usage`* (object); `prior_breaches`* (integer); `warn_at` (number); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`budget`* (object); `usage`* (object); `prior_breaches`* (integer); `warn_at` (number); `probe`</INPUTS>
 <OUTPUTS>`state`, `decision`, `ratios`, `breached`, `next_action`, `breaches_after`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a01_tools:budget_guard`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a01_tools:budget_guard`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="orch_dispatch_batch" owner="A01">
 <PURPOSE>Choose which ready tasks start this round under each agent's max_parallel and the global cap, with the deferred ones and their reason.</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`ready`* (array of object); `running`* (object); `ceilings`* (object); `global_cap`* (integer); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`ready`* (array of object); `running`* (object); `ceilings`* (object); `global_cap`* (integer); `probe`</INPUTS>
 <OUTPUTS>`state`, `start`, `deferred`, `slots`, `global_free`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a01_tools:dispatch_batch`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a01_tools:dispatch_batch`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A01.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 </tools>

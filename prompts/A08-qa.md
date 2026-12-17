@@ -382,40 +382,40 @@ Expected state: SUCCESS with checked 2, conforming false, violations ["test_Refu
 ]]></EXAMPLE>
 </TOOL>
 <TOOL name="qa_defect_dedupe" owner="A08">
-<PURPOSE>Group defect reports that share a dedupe key (derived from component, acceptance criterion and normalized title when absent) and name the canonical report and the duplicates.</PURPOSE>
+<PURPOSE>Group defect reports that share a dedupe key (derived from component, acceptance criterion and normalized title when…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`defects`* (array of object); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`defects`* (array of object); `probe`</INPUTS>
 <OUTPUTS>`state`, `groups`, `duplicate_ids`, `unique_count`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a08_tools:defect_dedupe`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a08_tools:defect_dedupe`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A08.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A08.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="qa_finding_shape_check" owner="A08">
-<PURPOSE>Check quality-gate findings against the A08 finding contract before the gate call: QF-n ids unique, kind and severity in their enums, ac_ref on functional findings, evidence on…</PURPOSE>
+<PURPOSE>Check quality-gate findings against the A08 finding contract before the gate call: QF-n ids unique, kind and…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`findings`* (array of object); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`findings`* (array of object); `probe`</INPUTS>
 <OUTPUTS>`state`, `checked`, `violations`, `conforming`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a08_tools:finding_shape_check`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a08_tools:finding_shape_check`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A08.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A08.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 <TOOL name="qa_tier_plan" owner="A08">
-<PURPOSE>Say which test tiers a risk class requires and whether the reported run statuses pass or fail the quality gate; degraded mode narrows the requirement to the unit smoke tier and…</PURPOSE>
+<PURPOSE>Say which test tiers a risk class requires and whether the reported run statuses pass or fail the quality gate;…</PURPOSE>
 <WHEN_TO_USE>Use for the computation in PURPOSE.</WHEN_TO_USE>
-<WHEN_NOT_TO_USE>Outside its stated purpose only; READ-only, records nothing.</WHEN_NOT_TO_USE>
-<INPUTS>`risk_class`* (string (enum)); `runs`* (object); `degraded` (boolean); `probe` (string (enum))</INPUTS>
+<WHEN_NOT_TO_USE>Outside its stated purpose only.</WHEN_NOT_TO_USE>
+<INPUTS>`risk_class`* (string (enum)); `runs`* (object); `degraded` (boolean); `probe`</INPUTS>
 <OUTPUTS>`state`, `mode`, `required`, `missing_required`, `failed`, `skipped_optional`, `verdict`</OUTPUTS>
-<SIDE_EFFECT_TIER>READ — `swarm.tools.a08_tools:tier_plan`; writes nothing.</SIDE_EFFECT_TIER>
+<SIDE_EFFECT_TIER>READ — `swarm.tools.a08_tools:tier_plan`.</SIDE_EFFECT_TIER>
 <IDEMPOTENT>idempotent</IDEMPOTENT>
 <TIMEOUT_S>5</TIMEOUT_S>
-<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default handling. UNAUTHORIZED: only A08.</FAILURE_HANDLING>
-<EXAMPLE><![CDATA[Input: the registry success example (agents.json). | Expected state: SUCCESS]]></EXAMPLE>
+<FAILURE_HANDLING>SUCCESS: cite the outputs. Errors: default. UNAUTHORIZED: only A08.</FAILURE_HANDLING>
+<EXAMPLE>Registry example (agents.json): SUCCESS.</EXAMPLE>
 </TOOL>
 </TOOL_INVENTORY>
 
