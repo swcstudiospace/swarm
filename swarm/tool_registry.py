@@ -393,6 +393,8 @@ def _call_tool(
     limit = tool["timeout_s"] if timeout_s is None else timeout_s
     try:
         fn = _import_handler(tool["handler"])
+        if seen is not None:
+            seen["handler_invoked"] = True  # from here the result is handler-produced: its text is never audit-captured
         with caller_scope(caller):
             raw = invoke_bounded(fn, payload, float(limit))
     except Waiting:

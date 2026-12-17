@@ -115,6 +115,23 @@ def test_the_audit_reason_never_carries_a_payload_value(state):
     assert secret_shaped not in json.dumps(rows[0])
 
 
+def test_a_handler_echoed_value_never_reaches_the_audit_reason(state):
+    """Regression (review round 2, shadow finding F-1): a handler that echoes a payload value into its
+    INVALID_INPUT message (here: an unknown task id) must not leak that value into the audit row's reason —
+    reason is captured for registry-produced refusals only. The bot's first fix gated on
+    seen["handler_invoked"], which nothing set; _call_tool now sets it at the handler boundary."""
+    marker = "MARKER-XYZZY-123"
+    result = tool_registry.call_tool(
+        "shared_status_report", CALLER, {"task_id": marker, "kind": "progress", "step": "s"}
+    )
+    assert result["state"] == "INVALID_INPUT" and marker in result["message"]
+    rows = _audit_rows(state)
+    assert len(rows) == 1
+    body = rows[0]["payload"]
+    assert "reason" not in body
+    assert marker not in json.dumps(body)
+
+
 def test_a_result_whose_message_carries_control_characters_still_reports_the_handler_state():
     """Regression (CI round 1 on this PR): a handler that echoes adversarial input (NUL, ESC) into a failure
     message renders an envelope whose raw <ERROR> text is not well-formed XML 1.0. Enforcement verifies the
