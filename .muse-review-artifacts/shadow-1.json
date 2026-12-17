@@ -1,19 +1,19 @@
 {
-  "briefHash": "0220149d5e371bf4748cb30a9f522797c682eb4ceed2f0c458176f59118fb992",
+  "briefHash": "2bdd94f7b007dbb3f9cbb7f6bf333ecb7d73f90ef45073e28059ee1d55a81a0d",
   "verdict": {
-    "briefHash": "0220149d5e371bf4748cb30a9f522797c682eb4ceed2f0c458176f59118fb992",
+    "briefHash": "2bdd94f7b007dbb3f9cbb7f6bf333ecb7d73f90ef45073e28059ee1d55a81a0d",
     "repo": "swcstudiospace/swarm",
-    "pr": 161,
-    "headSha": "3e8629828c89aafc89c9f73848c1a3112487a7b2",
+    "pr": 164,
+    "headSha": "33c842f7a7ad651049f3adbf0528edf542817c90",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 1,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
-      "openMinors": 2,
+      "openMajors": 4,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1,
+      "minorDeduction": 0,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -24,17 +24,13 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 161,
-        "headSha": "3e8629828c89aafc89c9f73848c1a3112487a7b2",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-failure/src/circuit_store.rs"
-        },
-        "title": "Durable breaker store writes via a predictable sibling temp file (pid + monotonic counter) using fs::write, which follows symlinks, then renames. A local attacker who can pre-create a symlink at the p",
-        "body": "Durable breaker store writes via a predictable sibling temp file (pid + monotonic counter) using fs::write, which follows symlinks, then renames. A local attacker who can pre-create a symlink at the predicted temp path redirects the atomic write to truncate/overwrite a victim file; the subsequent rename leaves the store path as a symlink. Loading also trusts unvalidated BreakerRecord fields (state, counters, opened_at, updated_at, seq), so a forged record with a far-future updated_at_unix_ms wins merge_records forever, keeping the breaker closed despite repeated dependency failures.\n\nChain: 1) Attacker predicts temp name .{file}.{pid}.{counter}.tmp and plants symlink to victim file. 2) Victim calls save/save_records: fs::write follows symlink and overwrites victim with attacker-chosen JSON payload bytes. 3) fs::rename replaces store file with the symlink, so subsequent load reads attacker content. 4) Attacker forges BreakerRecord state=closed with inflated updated_at_unix_ms/seq and zeroed failures. 5) merge_records picks forged record as newest (updated_at, seq) over any legitimate open record on every merge/restore. 6) BreakerRegistry::from_records restores closed state, bypassing circuit breaker protection for that dependency permanently.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Diff shows fs::write to predictable tmp name in circuit_store.rs save_records plus unvalidated serde deserialization and timestamp-based merge in circuit.rs merge_records/from_records, two independent signals: symlink-following write and unauthenticated record trust.\" is not driver-verifiable and does not lift the ceiling",
+        "pr": 164,
+        "headSha": "33c842f7a7ad651049f3adbf0528edf542817c90",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "crates/gsd-server/src/scope.rs ProjectScope::resolve_relative: on the first NotFound component it breaks out of the loop, skipping later Component::ParentDir checks, then ensure_inside returns the non",
+        "body": "crates/gsd-server/src/scope.rs ProjectScope::resolve_relative: on the first NotFound component it breaks out of the loop, skipping later Component::ParentDir checks, then ensure_inside returns the non-canonical candidate (with .. intact) when it does not exist. A relative path like missing/../escape therefore escapes the project root instead of returning ScopeEscape.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -45,17 +41,47 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 161,
-        "headSha": "3e8629828c89aafc89c9f73848c1a3112487a7b2",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/scheduler_delegate.py"
+        "pr": 164,
+        "headSha": "33c842f7a7ad651049f3adbf0528edf542817c90",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/decompose_bounds.py limits_from_env only rejects values < 1 and never enforces the documented/configured upper bounds (depth/fanout <=64, total <=4096), so e.g. SWARM_DECOMPOSE_MAX_DEPTH=100000 ",
+        "body": "swarm/decompose_bounds.py limits_from_env only rejects values < 1 and never enforces the documented/configured upper bounds (depth/fanout <=64, total <=4096), so e.g. SWARM_DECOMPOSE_MAX_DEPTH=100000 is accepted as a valid limit.",
+        "disposition": {
+          "status": "open",
+          "round": 1
         },
-        "title": "Scheduler delegation treats any 409/E_INPUT conflict on POST /swarm/dispatch as admission success after fetching the existing task, and ServerDelegate._matches skips comparison when the existing task ",
-        "body": "Scheduler delegation treats any 409/E_INPUT conflict on POST /swarm/dispatch as admission success after fetching the existing task, and ServerDelegate._matches skips comparison when the existing task omits a field or has it as None. A sparse or attacker-created task row with the same task_id and only the checked fields present can therefore satisfy _matches, causing the scheduler to submit/execute work the server never validated (capability, agent, title, acceptance, risk_class, priority are not reliably compared).\n\nChain: 1) Attacker pre-creates (or leaves) a task row under a predictable task_id with minimal fields. 2) Scheduler in delegate mode calls ServerDelegate.dispatch for that task_id, server returns 409 conflict. 3) GsdServerClient surfaces E_INPUT with conflict flag; ServerDelegate.dispatch fetches the existing task via swarm_task. 4) _matches iterates field pairs but continues when the existing field is missing or None, so absent capability/agent/title/acceptance does not cause mismatch. 5) dispatch returns {'existing': True} as if admitted. 6) admit_dispatch returns None (not skipped, not raised), swarm_run proceeds to submit/claim the pair, executing a task whose server-side validation was bypassed.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Diff shows 409-to-existing fallback in swarm/scheduler_delegate.py ServerDelegate.dispatch together with skip-on-missing logic in _matches, plus swarm_dispatch conflict mapping in swarm/gsd_server_client.py, two independent signals: conflict fallback and lax field comparison.\" is not driver-verifiable and does not lift the ceiling",
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 164,
+        "headSha": "33c842f7a7ad651049f3adbf0528edf542817c90",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "crates/gsd-nif/src/lib.rs poll/cancel_thread/delete_thread accept thread_id/msg_id without the check_id caps applied to open_thread/submit, leaving unbounded/empty ids on those NIF entry points.",
+        "body": "crates/gsd-nif/src/lib.rs poll/cancel_thread/delete_thread accept thread_id/msg_id without the check_id caps applied to open_thread/submit, leaving unbounded/empty ids on those NIF entry points.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 164,
+        "headSha": "33c842f7a7ad651049f3adbf0528edf542817c90",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/tool_audit.py redact_payload iterates sorted(str(k) for k in value) then value.get(key), so non-string mapping keys (e.g. int keys) look up the wrong key and are silently replaced with None.",
+        "body": "swarm/tool_audit.py redact_payload iterates sorted(str(k) for k in value) then value.get(key), so non-string mapping keys (e.g. int keys) look up the wrong key and are silently replaced with None.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -68,12 +94,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "8 parts across 36 files"
+        "detail": "12 parts across 55 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 5 confidence 0.83"
+        "detail": "score 2 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -83,7 +109,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -93,12 +119,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (36 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (55 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "0 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -202,17 +228,17 @@
         }
       ]
     },
-    "synthesisAt": 1797507992887,
-    "signature": "140da59b757afc50ddb6645147bebf072f4b5a58beccccfa2c7e34aee6cfd21c"
+    "synthesisAt": 1797544121262,
+    "signature": "6d715de66750eebfe4e37f254017bded694da67d6c239471036cf5461dd4c7ee"
   },
   "panelScore": {
-    "score": 4,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 2,
+    "openMajors": 4,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -220,11 +246,11 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 5,
+    "openMajors": 3,
+    "openMinors": 6,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -244,26 +270,32 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (36 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (55 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement"
+      "detail": "4 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-failure/src/circuit_store.rs|security|Durable breaker store writes via a predictable sibling temp file (pid + monotonic counter) using fs::write, which follow",
-      "swarm/scheduler_delegate.py|security|Scheduler delegation treats any 409/E_INPUT conflict on POST /swarm/dispatch as admission success after fetching the exi"
+      "|correctness|crates/gsd-nif/src/lib.rs poll/cancel_thread/delete_thread accept thread_id/msg_id without the check_id caps applied to ",
+      "|correctness|crates/gsd-server/src/scope.rs ProjectScope::resolve_relative: on the first NotFound component it breaks out of the loop",
+      "|correctness|swarm/decompose_bounds.py limits_from_env only rejects values < 1 and never enforces the documented/configured upper bou",
+      "|correctness|swarm/tool_audit.py redact_payload iterates sorted(str(k) for k in value) then value.get(key), so non-string mapping key"
     ],
     "incumbentOnly": [
-      "crates/gsd-failure/src/circuit_store.rs|security|BreakerStore temp-file name is predictable and the temp write follows symlinks, giving a local attacker a file-overwrite",
-      "crates/gsd-failure/src/circuit_store.rs|security|BreakerStore.save_records uses fs::write to a predictable sibling temp name (.{file}.{pid}.{counter}.tmp), which follows",
-      "scripts/swarm_run.py|correctness|In Scheduler dispatch delegation, only SwarmError during admit_dispatch releases pending+admitted batches; any other exc",
-      "swarm/scheduler_delegate.py|correctness|ServerDelegate._matches skips any compared field that is absent or None in the existing task row, so a 409 fallback succ",
-      "swarm/scheduler_delegate.py|security|ServerDelegate treats 409 as success and validates with a sparse-field comparison, letting a pre-planted task with missi"
+      "crates/gsd-nif/src/lib.rs|security|NIF input caps are applied only to open_thread/submit; poll, cancel_thread, delete_thread and project-scoped reads accep",
+      "crates/gsd-nif/src/lib.rs|security|poll, cancel_thread and delete_thread do not enforce check_id (MAX_ID_BYTES 256) on thread_id/msg_id while open_thread a",
+      "crates/gsd-server/src/projects.rs|security|The new ProjectScope/ProjectId isolation core is minted but never enforced at any entry point, so cross-project access r",
+      "crates/gsd-server/src/scope.rs|correctness|resolve_relative breaks on the first NotFound component (break) instead of continuing, so the returned path is truncated",
+      "omp/src/capabilities.ts|security|Omp capability-manifest drift check fails open when the runtime manifest is absent, so deleting or moving docs/capabilit",
+      "swarm/decompose_bounds.py|correctness|limits_from_env only rejects values <1 and never enforces the documented upper bounds (1..64 for depth/fanout, 1..4096 f",
+      "swarm/dependency_guards.py|pattern-consistency|Retryable set {E_TIMEOUT, E_DEP, E_INTERNAL} trips on E_INTERNAL but not E_CAPACITY, the opposite of Rust classify_error",
+      "swarm/dependency_guards.py|security|Permanent/Internal outcomes are recorded as breaker successes, letting an attacker suppress the circuit breaker by inter",
+      "swarm/tool_audit.py|correctness|redact_payload iterates sorted(str(k) for k in value) then calls value.get with the stringified key, so non-string dict "
     ]
   },
   "perLens": [
@@ -276,9 +308,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 4,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -290,9 +322,9 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -304,7 +336,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-161-3e8629828c89",
+    "runId": "ci-swcstudiospace/swarm-164-33c842f7a7ad",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

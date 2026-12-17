@@ -155,7 +155,7 @@ impl ProjectScope {
                                 )));
                             }
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(err) => {
                             return Err(ProjectError::ScopeEscape(format!(
                                 "cannot inspect {current:?}: {err}"

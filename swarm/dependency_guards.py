@@ -37,7 +37,7 @@ DEFAULT_DEPENDENCIES: tuple[str, ...] = (
     "nif_edge",
     "http_edge",
 )
-_RETRYABLE = frozenset({ErrorCode.E_TIMEOUT, ErrorCode.E_DEP, ErrorCode.E_INTERNAL})
+_RETRYABLE = frozenset({ErrorCode.E_TIMEOUT, ErrorCode.E_DEP, ErrorCode.E_CAPACITY})
 
 
 class CircuitOpen(SwarmError):

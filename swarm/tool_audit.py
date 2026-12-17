@@ -48,7 +48,7 @@ def redact_payload(payload: Any, secrets: Iterable[str] = ()) -> Any:
             return "[truncated]"
         if isinstance(value, Mapping):
             out: dict[str, Any] = {}
-            for key in sorted(str(k) for k in value):
+            for key in sorted(value, key=lambda k: str(k)):
                 raw_value = value.get(key)
                 if _sensitive_key(str(key)):
                     out[str(key)] = "[redacted]"

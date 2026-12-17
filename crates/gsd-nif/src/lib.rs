@@ -196,6 +196,8 @@ pub fn submit(
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn poll(project_name: &str, thread_id: &str, msg_id: &str) -> Result<String, String> {
     tagged(|| {
+        check_id("thread_id", thread_id)?;
+        check_id("msg_id", msg_id)?;
         let project = existing_project(project_name)?;
         let status = project.poll(thread_id, msg_id).map_err(|e| e.message())?;
         let (status, payload, error) = match status {
@@ -220,6 +222,7 @@ pub fn poll(project_name: &str, thread_id: &str, msg_id: &str) -> Result<String,
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn cancel_thread(project_name: &str, thread_id: &str) -> Result<String, String> {
     tagged(|| {
+        check_id("thread_id", thread_id)?;
         let project = existing_project(project_name)?;
         let report = project.cancel_thread(thread_id).map_err(|e| e.message())?;
         let refs = |items: Vec<gsd_pool::MessageRef>| -> Vec<serde_json::Value> {
@@ -240,6 +243,7 @@ pub fn cancel_thread(project_name: &str, thread_id: &str) -> Result<String, Stri
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn delete_thread(project_name: &str, thread_id: &str) -> Result<bool, String> {
     tagged(|| {
+        check_id("thread_id", thread_id)?;
         let project = existing_project(project_name)?;
         project.delete_thread(thread_id).map_err(|e| e.message())?;
         Ok(true)

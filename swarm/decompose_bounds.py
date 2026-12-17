@@ -70,7 +70,7 @@ def limits_from_env(env: Mapping[str, str] | None = None) -> DecompositionLimits
     source = os.environ if env is None else env
     offending: list[str] = []
 
-    def read(key: str, default: int) -> int:
+    def read(key: str, default: int, maximum: int) -> int:
         raw = source.get(key)
         if raw is None or raw.strip() == "":
             return default
@@ -79,14 +79,14 @@ def limits_from_env(env: Mapping[str, str] | None = None) -> DecompositionLimits
         except ValueError:
             offending.append(key)
             return default
-        if value < 1:
+        if value < 1 or value > maximum:
             offending.append(key)
         return value
 
     limits = DecompositionLimits(
-        max_depth=read("SWARM_DECOMPOSE_MAX_DEPTH", DEFAULT_MAX_DEPTH),
-        max_fanout=read("SWARM_DECOMPOSE_MAX_FANOUT", DEFAULT_MAX_FANOUT),
-        max_total_subtasks=read("SWARM_DECOMPOSE_MAX_TOTAL_SUBTASKS", DEFAULT_MAX_TOTAL_SUBTASKS),
+        max_depth=read("SWARM_DECOMPOSE_MAX_DEPTH", DEFAULT_MAX_DEPTH, 64),
+        max_fanout=read("SWARM_DECOMPOSE_MAX_FANOUT", DEFAULT_MAX_FANOUT, 64),
+        max_total_subtasks=read("SWARM_DECOMPOSE_MAX_TOTAL_SUBTASKS", DEFAULT_MAX_TOTAL_SUBTASKS, 4096),
     )
     if offending:
         keys = sorted(set(offending))
