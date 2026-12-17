@@ -349,7 +349,8 @@ async fn deleting_a_project_thread_closes_it_for_reopen() {
     assert_eq!(status, StatusCode::CREATED);
     let (status, body) = call(app.clone(), "DELETE", "/v1/projects/p/threads/t1", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["deleted"], true);
+    assert!(body["removed"].is_array());
+    assert!(body["signalled"].is_array());
     // The project-scoped DELETE closes the thread, so the id can be opened again.
     let (status, _) = call(
         app,

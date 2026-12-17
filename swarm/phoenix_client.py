@@ -3,8 +3,8 @@
 The control plane is a loopback-only JSON API over a Rustler NIF (`crates/gsd-nif`) that fronts
 `gsd-server`'s `ProjectRegistry` and `gsd-pool`'s `ChatPool`. Like the `gsd-server` client this one
 refuses a non-loopback host and redirects, caps response size, and maps the server's HTTP statuses
-onto the swarm error taxonomy. Bearer auth is optional: the Elixir endpoint allows loopback
-development without a token when `SWARM_PHOENIX_TOKEN` is unset, so the header is sent only when a
+onto the swarm error taxonomy. Bearer auth is required: the Elixir endpoint fails closed
+(401 on every `/api` route) when `SWARM_PHOENIX_TOKEN` is unset, so the header is sent whenever a
 non-empty token is configured.
 
     client = PhoenixClient.from_env()          # SWARM_PHOENIX_URL, SWARM_PHOENIX_TOKEN

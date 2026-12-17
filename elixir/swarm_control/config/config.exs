@@ -29,3 +29,7 @@ config :swarm_control, :swarm,
   max_threads: nil,
   failure_threshold: nil,
   cooldown_ms: nil
+
+# Load the environment-specific overrides when present (config/test.exs here).
+env_config = Path.expand("#{config_env()}.exs", __DIR__)
+if File.exists?(env_config), do: import_config(env_config)

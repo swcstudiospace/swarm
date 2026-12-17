@@ -215,7 +215,7 @@ def test_project_scoped_routes_and_circuit(client):
     proj.submit("t1", msg_id="m-pending", session_id="s", payload="p")
     Stub.pending_polls = 0
     assert proj.result("t1", "m-pending") == Outcome("ok", payload="done")
-    proj.cancel_thread("t1")
+    assert proj.cancel_thread("t1") == {"removed": 1, "signalled": 0}
     assert proj.circuit_state()["state"] == "closed"
     assert proj.reset_circuit() is True
     assert Stub.seen_paths == [

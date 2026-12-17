@@ -375,21 +375,26 @@ impl Project {
         }
     }
 
-    /// Closes a thread and removes it from the project.
-    pub fn delete_thread(&self, thread_id: &str) -> Result<(), ProjectError> {
+    /// Cancels every message of the thread and closes the thread when idle, returning the
+    /// cancel report. A signalled in-flight message can leave the thread open until it
+    /// finishes; the report still accounts for every cancelled or signalled message.
+    pub fn delete_thread(&self, thread_id: &str) -> Result<CancelReport, ProjectError> {
         if !valid_id(thread_id) {
             return Err(ProjectError::InvalidInput("invalid id".to_string()));
         }
+        let report = self
+            .pool
+            .cancel_thread(thread_id)
+            .map_err(|err| ProjectError::Pool(Box::new(err)))?;
+        self.tickets
+            .lock()
+            .unwrap()
+            .retain(|(tid, _), _| tid != thread_id);
         match self.pool.close_thread(thread_id) {
-            Ok(()) => {
-                self.tickets
-                    .lock()
-                    .unwrap()
-                    .retain(|(tid, _), _| tid != thread_id);
-                Ok(())
-            }
-            Err(err) => Err(ProjectError::Pool(Box::new(err))),
+            Ok(()) | Err(ChatError::ThreadBusy(_)) => {}
+            Err(err) => return Err(ProjectError::Pool(Box::new(err))),
         }
+        Ok(report)
     }
 
     /// Current circuit-breaker snapshot for this project.

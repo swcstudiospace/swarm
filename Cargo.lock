@@ -1435,19 +1435,6 @@ name = "gsd-nexus"
 version = "0.1.0"
 
 [[package]]
-name = "gsd_nif"
-version = "0.1.0"
-dependencies = [
- "gsd-failure",
- "gsd-pool",
- "gsd-proto",
- "gsd-server",
- "rustler",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "gsd-observability"
 version = "0.1.0"
 dependencies = [
@@ -1708,6 +1695,19 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "gsd_nif"
+version = "0.1.0"
+dependencies = [
+ "gsd-failure",
+ "gsd-pool",
+ "gsd-proto",
+ "gsd-server",
+ "rustler",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

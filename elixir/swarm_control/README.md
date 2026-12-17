@@ -34,8 +34,9 @@ project names isolate tenants within one VM.
 | GET | `/api/projects/:project/circuit` | Circuit-breaker snapshot. |
 | POST | `/api/projects/:project/circuit/reset` | Reset the circuit breaker. Returns `{"reset":true}`. |
 
-All `/api` routes require `Authorization: Bearer <token>` unless the expected
-token is unset or empty. Native errors are mapped to HTTP status codes
+All `/api` routes require `Authorization: Bearer <token>`; the endpoint fails
+closed (401 on every `/api` route) when neither `SWARM_PHOENIX_TOKEN` nor
+`config :swarm_control, :api_token` is set. Native errors are mapped to HTTP status codes
 (`E-INPUT` 400, `E-NOTFOUND` 404, `E-CONFLICT` 409, `E-CAPACITY` 429,
 `E-CIRCUIT` 503 with `Retry-After` and `retry_after_ms`, `E-POLICY` 403).
 Other wire codes map to 400.

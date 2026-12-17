@@ -734,7 +734,24 @@ async fn delete_thread_in_project(
     }
     match existing_project(&state, &project) {
         Ok(project) => match project.delete_thread(&thread_id) {
-            Ok(()) => (StatusCode::OK, Json(json!({ "deleted": true }))).into_response(),
+            Ok(report) => {
+                let to_resp = |refs: Vec<gsd_pool::MessageRef>| {
+                    refs.into_iter()
+                        .map(|r| MessageRefResp {
+                            thread_id: r.thread_id,
+                            msg_id: r.msg_id,
+                        })
+                        .collect()
+                };
+                (
+                    StatusCode::OK,
+                    Json(CancelResp {
+                        removed: to_resp(report.removed),
+                        signalled: to_resp(report.signalled),
+                    }),
+                )
+                    .into_response()
+            }
             Err(err) => error_response(err),
         },
         Err(err) => err.into(),
