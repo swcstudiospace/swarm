@@ -1,0 +1,4855 @@
+{
+  "agents": [
+    {
+      "capabilities": [
+        "plan.arbitrate",
+        "plan.decompose",
+        "plan.escalate",
+        "plan.schedule"
+      ],
+      "code": "ORCH",
+      "id": "A01",
+      "scripts": [
+        "scripts/orch_plan.py",
+        "scripts/orch_status.py",
+        "scripts/swarm_run.py"
+      ],
+      "slug": "a01-orchestrator"
+    },
+    {
+      "capabilities": [
+        "req.acceptance",
+        "req.elicit",
+        "req.spec"
+      ],
+      "code": "REQ",
+      "id": "A02",
+      "scripts": [
+        "scripts/req_lint.py"
+      ],
+      "slug": "a02-requirements"
+    },
+    {
+      "capabilities": [
+        "design.adr",
+        "design.blueprint",
+        "design.contract",
+        "design.fitness"
+      ],
+      "code": "ARCH",
+      "id": "A03",
+      "scripts": [
+        "scripts/arch_adr.py",
+        "scripts/arch_contract_check.py"
+      ],
+      "slug": "a03-architect"
+    },
+    {
+      "capabilities": [
+        "ux.a11y",
+        "ux.spec",
+        "ux.tokens"
+      ],
+      "code": "UXD",
+      "id": "A04",
+      "scripts": [
+        "scripts/ux_tokens.py"
+      ],
+      "slug": "a04-ux-designer"
+    },
+    {
+      "capabilities": [
+        "code.api",
+        "code.backend",
+        "code.patch"
+      ],
+      "code": "BE",
+      "id": "A05",
+      "scripts": [
+        "scripts/be_contract_conformance.py",
+        "scripts/code_checks.py"
+      ],
+      "slug": "a05-backend"
+    },
+    {
+      "capabilities": [
+        "code.frontend",
+        "code.patch",
+        "code.ui"
+      ],
+      "code": "FE",
+      "id": "A06",
+      "scripts": [
+        "scripts/code_checks.py",
+        "scripts/fe_a11y_check.py"
+      ],
+      "slug": "a06-frontend"
+    },
+    {
+      "capabilities": [
+        "data.contract",
+        "data.migration",
+        "data.model",
+        "data.pipeline"
+      ],
+      "code": "DATA",
+      "id": "A07",
+      "scripts": [
+        "scripts/data_migration_check.py"
+      ],
+      "slug": "a07-data"
+    },
+    {
+      "capabilities": [
+        "gate.quality",
+        "test.e2e",
+        "test.integration",
+        "test.perf",
+        "test.plan",
+        "test.unit"
+      ],
+      "code": "QA",
+      "id": "A08",
+      "scripts": [
+        "scripts/qa_gate.py",
+        "scripts/req_lint.py"
+      ],
+      "slug": "a08-qa"
+    },
+    {
+      "capabilities": [
+        "gate.review",
+        "review.code",
+        "review.standards"
+      ],
+      "code": "REV",
+      "id": "A09",
+      "scripts": [
+        "scripts/rev_gate.py",
+        "scripts/rev_greptile_ingest.py"
+      ],
+      "slug": "a09-reviewer"
+    },
+    {
+      "capabilities": [
+        "gate.security",
+        "sec.deps",
+        "sec.sast",
+        "sec.secrets",
+        "sec.threatmodel"
+      ],
+      "code": "SEC",
+      "id": "A10",
+      "scripts": [
+        "scripts/sec_gate.py"
+      ],
+      "slug": "a10-security"
+    },
+    {
+      "capabilities": [
+        "build.artifact",
+        "ci.pipeline",
+        "deploy.env",
+        "iac.change"
+      ],
+      "code": "DEVOPS",
+      "id": "A11",
+      "scripts": [
+        "scripts/devops_build_record.py",
+        "scripts/devops_ci_check.py"
+      ],
+      "slug": "a11-devops"
+    },
+    {
+      "capabilities": [
+        "gate.release",
+        "release.plan",
+        "release.promote",
+        "release.rollback"
+      ],
+      "code": "REL",
+      "id": "A12",
+      "scripts": [
+        "scripts/rel_plan.py"
+      ],
+      "slug": "a12-release"
+    },
+    {
+      "capabilities": [
+        "obs.alerts",
+        "obs.incident",
+        "obs.slo",
+        "obs.telemetry"
+      ],
+      "code": "OBS",
+      "id": "A13",
+      "scripts": [
+        "scripts/obs_slo.py"
+      ],
+      "slug": "a13-observability"
+    },
+    {
+      "capabilities": [
+        "maint.debt",
+        "maint.deps",
+        "maint.patch",
+        "maint.rca"
+      ],
+      "code": "MAINT",
+      "id": "A14",
+      "scripts": [
+        "scripts/maint_deps.py"
+      ],
+      "slug": "a14-maintenance"
+    },
+    {
+      "capabilities": [
+        "docs.api",
+        "docs.bundle",
+        "docs.changelog",
+        "docs.runbook"
+      ],
+      "code": "DOC",
+      "id": "A15",
+      "scripts": [
+        "scripts/docs_bundle.py"
+      ],
+      "slug": "a15-docs"
+    },
+    {
+      "capabilities": [
+        "cloud.architecture",
+        "cloud.landing_zone",
+        "cloud.resilience",
+        "cloud.wellarch"
+      ],
+      "code": "CLOUD",
+      "id": "A16",
+      "scripts": [
+        "scripts/cloud_readiness_scan.py"
+      ],
+      "slug": "a16-cloud-architect"
+    },
+    {
+      "capabilities": [
+        "platform.catalog",
+        "platform.composition",
+        "platform.golden_path",
+        "platform.scorecard"
+      ],
+      "code": "PLAT",
+      "id": "A17",
+      "scripts": [
+        "scripts/plat_catalog_lint.py"
+      ],
+      "slug": "a17-platform-engineer"
+    },
+    {
+      "capabilities": [
+        "supply.image",
+        "supply.provenance",
+        "supply.sbom",
+        "supply.vex"
+      ],
+      "code": "SUPPLY",
+      "id": "A18",
+      "scripts": [
+        "scripts/supply_image_lint.py"
+      ],
+      "slug": "a18-supply-chain"
+    },
+    {
+      "capabilities": [
+        "event.reliability",
+        "event.schema",
+        "event.serverless",
+        "event.topology"
+      ],
+      "code": "EVENT",
+      "id": "A19",
+      "scripts": [
+        "scripts/event_schema_check.py"
+      ],
+      "slug": "a19-event-driven"
+    },
+    {
+      "capabilities": [
+        "finops.budget",
+        "finops.carbon",
+        "finops.model",
+        "finops.rightsize"
+      ],
+      "code": "FINOPS",
+      "id": "A20",
+      "scripts": [
+        "scripts/finops_cost_scan.py"
+      ],
+      "slug": "a20-finops"
+    },
+    {
+      "capabilities": [
+        "cluster.capacity",
+        "cluster.fleet",
+        "cluster.lifecycle",
+        "cluster.upgrade"
+      ],
+      "code": "K8S",
+      "id": "A21",
+      "scripts": [
+        "scripts/k8s_manifest_check.py"
+      ],
+      "slug": "a21-cluster-ops"
+    },
+    {
+      "capabilities": [
+        "gitops.manifest",
+        "gitops.promotion",
+        "gitops.reconcile",
+        "gitops.rollout"
+      ],
+      "code": "GITOPS",
+      "id": "A22",
+      "scripts": [
+        "scripts/gitops_repo_check.py"
+      ],
+      "slug": "a22-gitops"
+    },
+    {
+      "capabilities": [
+        "mesh.ingress",
+        "mesh.netpol",
+        "mesh.policy",
+        "mesh.traffic"
+      ],
+      "code": "MESH",
+      "id": "A23",
+      "scripts": [
+        "scripts/mesh_policy_check.py"
+      ],
+      "slug": "a23-mesh-network"
+    },
+    {
+      "capabilities": [
+        "kpol.admission",
+        "kpol.benchmark",
+        "kpol.rbac",
+        "kpol.runtime"
+      ],
+      "code": "KSEC",
+      "id": "A24",
+      "scripts": [
+        "scripts/kpol_manifest_scan.py"
+      ],
+      "slug": "a24-cluster-security"
+    },
+    {
+      "capabilities": [
+        "resilience.backup",
+        "resilience.chaos",
+        "resilience.dr",
+        "resilience.failure_mode"
+      ],
+      "code": "RESIL",
+      "id": "A25",
+      "scripts": [
+        "scripts/resil_manifest_check.py"
+      ],
+      "slug": "a25-resilience"
+    },
+    {
+      "capabilities": [
+        "web3.contract",
+        "web3.deploy_plan",
+        "web3.gas",
+        "web3.standards"
+      ],
+      "code": "SOL",
+      "id": "A26",
+      "scripts": [
+        "scripts/sol_contract_lint.py"
+      ],
+      "slug": "a26-smart-contract"
+    },
+    {
+      "capabilities": [
+        "audit.economic",
+        "audit.invariants",
+        "audit.report",
+        "audit.static"
+      ],
+      "code": "AUDIT",
+      "id": "A27",
+      "scripts": [
+        "scripts/audit_findings_check.py"
+      ],
+      "slug": "a27-contract-audit"
+    },
+    {
+      "capabilities": [
+        "chain.indexer",
+        "chain.l2",
+        "chain.node",
+        "chain.rpc"
+      ],
+      "code": "CHAIN",
+      "id": "A28",
+      "scripts": [
+        "scripts/chain_config_check.py"
+      ],
+      "slug": "a28-chain-infra"
+    },
+    {
+      "capabilities": [
+        "dapp.account_abstraction",
+        "dapp.signing",
+        "dapp.tx_lifecycle",
+        "dapp.wallet"
+      ],
+      "code": "DAPP",
+      "id": "A29",
+      "scripts": [
+        "scripts/dapp_wallet_check.py"
+      ],
+      "slug": "a29-dapp-wallet"
+    },
+    {
+      "capabilities": [
+        "custody.compliance",
+        "custody.keys",
+        "custody.policy",
+        "custody.recovery"
+      ],
+      "code": "CUSTODY",
+      "id": "A30",
+      "scripts": [
+        "scripts/custody_policy_check.py"
+      ],
+      "slug": "a30-custody-compliance"
+    }
+  ],
+  "schema": "swarm.capability-manifest.v1",
+  "serving_layers": {
+    "http_routes": [
+      "/hang",
+      "/health",
+      "/ready",
+      "/slow",
+      "/swarm/dispatch",
+      "/swarm/tasks/:id",
+      "/swarm/tasks/:id/transition",
+      "/threads",
+      "/threads/:id",
+      "/threads/:id/messages",
+      "/threads/:id/messages/:msg_id/result",
+      "/v1/metrics",
+      "/v1/projects",
+      "/v1/projects/:project",
+      "/v1/projects/:project/circuit",
+      "/v1/projects/:project/circuit/reset",
+      "/v1/projects/:project/threads",
+      "/v1/projects/:project/threads/:id",
+      "/v1/projects/:project/threads/:id/messages",
+      "/v1/projects/:project/threads/:id/messages/:msg_id/result"
+    ],
+    "nif_exports": [
+      "cancel_thread",
+      "circuit_reset",
+      "circuit_status",
+      "delete_thread",
+      "list_projects",
+      "open_thread",
+      "poll",
+      "project_summary",
+      "remove_project",
+      "start",
+      "submit",
+      "version"
+    ],
+    "omp_tools": [
+      "swarm_assignment",
+      "swarm_catalog",
+      "swarm_gate",
+      "swarm_ingest",
+      "swarm_plan",
+      "swarm_status",
+      "swarm_tool_call",
+      "swarm_transition"
+    ],
+    "pyo3_exports": [
+      "AimdLimiter",
+      "ChatPool",
+      "ChatTicket",
+      "CircuitBreakerRegistry",
+      "ClaimTable",
+      "Governor",
+      "GraphReport",
+      "NativeCleanupFence",
+      "be_api_version",
+      "be_openapi_path_params",
+      "be_route_collision",
+      "be_route_norm",
+      "code_from_wire",
+      "decode_reply_wire",
+      "error_from_py",
+      "graph_api_version",
+      "graph_schedule",
+      "graph_submit",
+      "graph_validate",
+      "orch_status_invoke",
+      "redact_spans",
+      "registry_lookup",
+      "retry_policy",
+      "run_scheduler",
+      "sched_backoff_s",
+      "sched_claims_overlap",
+      "sched_drain_plan",
+      "sched_normalize_claim",
+      "sched_order_ready",
+      "wire_codes"
+    ]
+  },
+  "summary": {
+    "agents": 30,
+    "by_serving_layer": {
+      "python": 394
+    },
+    "tools": 394,
+    "unmapped": []
+  },
+  "tools": [
+    {
+      "entrypoint": "swarm/tools/batch_01_05.py",
+      "handler": "swarm.tools.batch_01_05:adr_slug",
+      "name": "arch_adr_slug",
+      "owners": [
+        "A03"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a03_tools.py",
+      "handler": "swarm.tools.a03_tools:adr_supersession",
+      "name": "arch_adr_supersession",
+      "owners": [
+        "A03"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a03_tools.py",
+      "handler": "swarm.tools.a03_tools:adr_transition",
+      "name": "arch_adr_transition",
+      "owners": [
+        "A03"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a03_tools.py",
+      "handler": "swarm.tools.a03_tools:breaking_readiness",
+      "name": "arch_breaking_readiness",
+      "owners": [
+        "A03"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a03_tools.py",
+      "handler": "swarm.tools.a03_tools:c4_fanout",
+      "name": "arch_c4_fanout",
+      "owners": [
+        "A03"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_01_05.py",
+      "handler": "swarm.tools.batch_01_05:contract_ops",
+      "name": "arch_contract_ops",
+      "owners": [
+        "A03"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a03_tools.py",
+      "handler": "swarm.tools.a03_tools:cycle_check",
+      "name": "arch_cycle_check",
+      "owners": [
+        "A03"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a03_tools.py",
+      "handler": "swarm.tools.a03_tools:field_breaks",
+      "name": "arch_field_breaks",
+      "owners": [
+        "A03"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a03_tools.py",
+      "handler": "swarm.tools.a03_tools:layer_violations",
+      "name": "arch_layer_violations",
+      "owners": [
+        "A03"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a03_tools.py",
+      "handler": "swarm.tools.a03_tools:nfr_allocation",
+      "name": "arch_nfr_allocation",
+      "owners": [
+        "A03"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a03_tools.py",
+      "handler": "swarm.tools.a03_tools:nfr_budget",
+      "name": "arch_nfr_budget",
+      "owners": [
+        "A03"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a03_tools.py",
+      "handler": "swarm.tools.a03_tools:semver_bump",
+      "name": "arch_semver_bump",
+      "owners": [
+        "A03"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:classify_vulnerability",
+      "name": "audit_classify_vulnerability",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:dedupe_findings",
+      "name": "audit_dedupe_findings",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:fix_verification",
+      "name": "audit_fix_verification",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:flashloan_profit",
+      "name": "audit_flashloan_profit",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:fuzz_adequacy",
+      "name": "audit_fuzz_adequacy",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:invariant_coverage",
+      "name": "audit_invariant_coverage",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:oracle_risk",
+      "name": "audit_oracle_risk",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:reentrancy_order",
+      "name": "audit_reentrancy_order",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:report_completeness",
+      "name": "audit_report_completeness",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:role_centralization",
+      "name": "audit_role_centralization",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:score_severity",
+      "name": "audit_score_severity",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:signature_replay",
+      "name": "audit_signature_replay",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a27_tools.py",
+      "handler": "swarm.tools.a27_tools:vault_inflation",
+      "name": "audit_vault_inflation",
+      "owners": [
+        "A27"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a05_tools.py",
+      "handler": "swarm.tools.a05_tools:acceptance_coverage",
+      "name": "be_acceptance_coverage",
+      "owners": [
+        "A05"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a05_tools.py",
+      "handler": "swarm.tools.a05_tools:coverage_delta",
+      "name": "be_coverage_delta",
+      "owners": [
+        "A05"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a05_tools.py",
+      "handler": "swarm.tools.a05_tools:dependency_class",
+      "name": "be_dependency_class",
+      "owners": [
+        "A05"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a05_tools.py",
+      "handler": "swarm.tools.a05_tools:license_allowlist_check",
+      "name": "be_license_allowlist_check",
+      "owners": [
+        "A05"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a05_tools.py",
+      "handler": "swarm.tools.a05_tools:method_status_check",
+      "name": "be_method_status_check",
+      "owners": [
+        "A05"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a05_tools.py",
+      "handler": "swarm.tools.a05_tools:openapi_path_params",
+      "name": "be_openapi_path_params",
+      "owners": [
+        "A05"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a05_tools.py",
+      "handler": "swarm.tools.a05_tools:patch_shape_check",
+      "name": "be_patch_shape_check",
+      "owners": [
+        "A05"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a05_tools.py",
+      "handler": "swarm.tools.a05_tools:perf_regression",
+      "name": "be_perf_regression",
+      "owners": [
+        "A05"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a05_tools.py",
+      "handler": "swarm.tools.a05_tools:route_auth_coverage",
+      "name": "be_route_auth_coverage",
+      "owners": [
+        "A05"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a05_tools.py",
+      "handler": "swarm.tools.a05_tools:route_collision",
+      "name": "be_route_collision",
+      "owners": [
+        "A05"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_01_05.py",
+      "handler": "swarm.tools.batch_01_05:route_norm",
+      "name": "be_route_norm",
+      "owners": [
+        "A05"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a05_tools.py",
+      "handler": "swarm.tools.a05_tools:semver_range_class",
+      "name": "be_semver_range_class",
+      "owners": [
+        "A05"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:backfill_plan",
+      "name": "chain_backfill_plan",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:bridge_monitor",
+      "name": "chain_bridge_monitor",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:client_diversity",
+      "name": "chain_client_diversity",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:confirmation_depth",
+      "name": "chain_confirmation_depth",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:fee_policy",
+      "name": "chain_fee_policy",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:indexer_lag",
+      "name": "chain_indexer_lag",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:l2_withdrawal_window",
+      "name": "chain_l2_withdrawal_window",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:mempool_privacy",
+      "name": "chain_mempool_privacy",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:network_guard",
+      "name": "chain_network_guard",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:node_sizing",
+      "name": "chain_node_sizing",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:rpc_failover_plan",
+      "name": "chain_rpc_failover_plan",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:stuck_transactions",
+      "name": "chain_stuck_transactions",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a28_tools.py",
+      "handler": "swarm.tools.a28_tools:validator_slashing_risk",
+      "name": "chain_validator_slashing_risk",
+      "owners": [
+        "A28"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a16_tools.py",
+      "handler": "swarm.tools.a16_tools:blast_radius",
+      "name": "cloud_blast_radius",
+      "owners": [
+        "A16"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a16_tools.py",
+      "handler": "swarm.tools.a16_tools:cell_capacity",
+      "name": "cloud_cell_capacity",
+      "owners": [
+        "A16"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a16_tools.py",
+      "handler": "swarm.tools.a16_tools:cidr_plan",
+      "name": "cloud_cidr_plan",
+      "owners": [
+        "A16"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a16_tools.py",
+      "handler": "swarm.tools.a16_tools:composite_availability",
+      "name": "cloud_composite_availability",
+      "owners": [
+        "A16"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a16_tools.py",
+      "handler": "swarm.tools.a16_tools:data_residency",
+      "name": "cloud_data_residency",
+      "owners": [
+        "A16"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a16_tools.py",
+      "handler": "swarm.tools.a16_tools:dr_feasibility",
+      "name": "cloud_dr_feasibility",
+      "owners": [
+        "A16"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a16_tools.py",
+      "handler": "swarm.tools.a16_tools:landing_zone_lint",
+      "name": "cloud_landing_zone_lint",
+      "owners": [
+        "A16"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a16_tools.py",
+      "handler": "swarm.tools.a16_tools:latency_budget",
+      "name": "cloud_latency_budget",
+      "owners": [
+        "A16"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a16_tools.py",
+      "handler": "swarm.tools.a16_tools:managed_vs_self_hosted",
+      "name": "cloud_managed_vs_self_hosted",
+      "owners": [
+        "A16"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a16_tools.py",
+      "handler": "swarm.tools.a16_tools:replica_placement",
+      "name": "cloud_replica_placement",
+      "owners": [
+        "A16"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a16_tools.py",
+      "handler": "swarm.tools.a16_tools:twelve_factor_audit",
+      "name": "cloud_twelve_factor_audit",
+      "owners": [
+        "A16"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a16_tools.py",
+      "handler": "swarm.tools.a16_tools:wellarch_scorecard",
+      "name": "cloud_wellarch_scorecard",
+      "owners": [
+        "A16"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:audit_trail",
+      "name": "custody_audit_trail",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:ceremony_checklist",
+      "name": "custody_ceremony_checklist",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:key_rotation",
+      "name": "custody_key_rotation",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:multisig_policy",
+      "name": "custody_multisig_policy",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:recovery_drill",
+      "name": "custody_recovery_drill",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:sanctions_screening",
+      "name": "custody_sanctions_screening",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:secret_scan",
+      "name": "custody_secret_scan",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:shard_distribution",
+      "name": "custody_shard_distribution",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:signer_policy_lint",
+      "name": "custody_signer_policy_lint",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:timelock_check",
+      "name": "custody_timelock_check",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:travel_rule",
+      "name": "custody_travel_rule",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:tx_policy_eval",
+      "name": "custody_tx_policy_eval",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a30_tools.py",
+      "handler": "swarm.tools.a30_tools:wallet_tier_caps",
+      "name": "custody_wallet_tier_caps",
+      "owners": [
+        "A30"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:approval_risk",
+      "name": "dapp_approval_risk",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:chain_config_check",
+      "name": "dapp_chain_config_check",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:ens_name_check",
+      "name": "dapp_ens_name_check",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:gas_buffer_check",
+      "name": "dapp_gas_buffer_check",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:permit_check",
+      "name": "dapp_permit_check",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:provider_error_map",
+      "name": "dapp_provider_error_map",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:rpc_fallback_check",
+      "name": "dapp_rpc_fallback_check",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:signing_request_scan",
+      "name": "dapp_signing_request_scan",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:siwe_check",
+      "name": "dapp_siwe_check",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:tx_state_machine",
+      "name": "dapp_tx_state_machine",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:typed_data_check",
+      "name": "dapp_typed_data_check",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:userop_check",
+      "name": "dapp_userop_check",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a29_tools.py",
+      "handler": "swarm.tools.a29_tools:wallet_matrix",
+      "name": "dapp_wallet_matrix",
+      "owners": [
+        "A29"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a07_tools.py",
+      "handler": "swarm.tools.a07_tools:data_contract_field_compat",
+      "name": "data_contract_field_compat",
+      "owners": [
+        "A07"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a07_tools.py",
+      "handler": "swarm.tools.a07_tools:data_destructive_ddl_scan",
+      "name": "data_destructive_ddl_scan",
+      "owners": [
+        "A07"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_06_10.py",
+      "handler": "swarm.tools.batch_06_10:migration_down",
+      "name": "data_down_present",
+      "owners": [
+        "A07"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a07_tools.py",
+      "handler": "swarm.tools.a07_tools:data_explain_regression_check",
+      "name": "data_explain_regression_check",
+      "owners": [
+        "A07"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a07_tools.py",
+      "handler": "swarm.tools.a07_tools:data_fk_cycle_check",
+      "name": "data_fk_cycle_check",
+      "owners": [
+        "A07"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a07_tools.py",
+      "handler": "swarm.tools.a07_tools:data_index_name_check",
+      "name": "data_index_name_check",
+      "owners": [
+        "A07"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a07_tools.py",
+      "handler": "swarm.tools.a07_tools:data_lock_risk_scan",
+      "name": "data_lock_risk_scan",
+      "owners": [
+        "A07"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a07_tools.py",
+      "handler": "swarm.tools.a07_tools:data_migration_version_order",
+      "name": "data_migration_version_order",
+      "owners": [
+        "A07"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a07_tools.py",
+      "handler": "swarm.tools.a07_tools:data_not_null_default_check",
+      "name": "data_not_null_default_check",
+      "owners": [
+        "A07"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a07_tools.py",
+      "handler": "swarm.tools.a07_tools:data_pii_tag_coverage",
+      "name": "data_pii_tag_coverage",
+      "owners": [
+        "A07"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a07_tools.py",
+      "handler": "swarm.tools.a07_tools:data_reversible_pair_check",
+      "name": "data_reversible_pair_check",
+      "owners": [
+        "A07"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a07_tools.py",
+      "handler": "swarm.tools.a07_tools:data_row_count_reconcile",
+      "name": "data_row_count_reconcile",
+      "owners": [
+        "A07"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_11_15.py",
+      "handler": "swarm.tools.batch_11_15:build_systems",
+      "name": "devops_build_systems",
+      "owners": [
+        "A11"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a11_tools.py",
+      "handler": "swarm.tools.a11_tools:change_gate",
+      "name": "devops_change_gate",
+      "owners": [
+        "A11"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_11_15.py",
+      "handler": "swarm.tools.batch_11_15:ci_kind",
+      "name": "devops_ci_kind",
+      "owners": [
+        "A11"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a11_tools.py",
+      "handler": "swarm.tools.a11_tools:cost_overrun",
+      "name": "devops_cost_overrun",
+      "owners": [
+        "A11"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a11_tools.py",
+      "handler": "swarm.tools.a11_tools:deploy_gate",
+      "name": "devops_deploy_gate",
+      "owners": [
+        "A11"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a11_tools.py",
+      "handler": "swarm.tools.a11_tools:drift_count",
+      "name": "devops_drift_count",
+      "owners": [
+        "A11"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a11_tools.py",
+      "handler": "swarm.tools.a11_tools:env_tier",
+      "name": "devops_env_tier",
+      "owners": [
+        "A11"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a11_tools.py",
+      "handler": "swarm.tools.a11_tools:freeze_window",
+      "name": "devops_freeze_window",
+      "owners": [
+        "A11"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a11_tools.py",
+      "handler": "swarm.tools.a11_tools:image_tag_check",
+      "name": "devops_image_tag_check",
+      "owners": [
+        "A11"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a11_tools.py",
+      "handler": "swarm.tools.a11_tools:provenance_gate",
+      "name": "devops_provenance_gate",
+      "owners": [
+        "A11"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a11_tools.py",
+      "handler": "swarm.tools.a11_tools:rollback_target",
+      "name": "devops_rollback_target",
+      "owners": [
+        "A11"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a11_tools.py",
+      "handler": "swarm.tools.a11_tools:tf_blast_radius",
+      "name": "devops_tf_blast_radius",
+      "owners": [
+        "A11"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a15_tools.py",
+      "handler": "swarm.tools.a15_tools:docs_adr_render_coverage",
+      "name": "docs_adr_render_coverage",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a15_tools.py",
+      "handler": "swarm.tools.a15_tools:docs_anchor_check",
+      "name": "docs_anchor_check",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a15_tools.py",
+      "handler": "swarm.tools.a15_tools:docs_api_endpoint_coverage",
+      "name": "docs_api_endpoint_coverage",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a15_tools.py",
+      "handler": "swarm.tools.a15_tools:docs_changelog_section_order",
+      "name": "docs_changelog_section_order",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a15_tools.py",
+      "handler": "swarm.tools.a15_tools:docs_conventional_groups",
+      "name": "docs_conventional_groups",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a15_tools.py",
+      "handler": "swarm.tools.a15_tools:docs_digest_staleness",
+      "name": "docs_digest_staleness",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a15_tools.py",
+      "handler": "swarm.tools.a15_tools:docs_flesch_grade",
+      "name": "docs_flesch_grade",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_11_15.py",
+      "handler": "swarm.tools.batch_11_15:heading_order",
+      "name": "docs_heading_order",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a15_tools.py",
+      "handler": "swarm.tools.a15_tools:docs_link_targets",
+      "name": "docs_link_targets",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a15_tools.py",
+      "handler": "swarm.tools.a15_tools:docs_runbook_schema_check",
+      "name": "docs_runbook_schema_check",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a15_tools.py",
+      "handler": "swarm.tools.a15_tools:docs_runbook_verified_ratio",
+      "name": "docs_runbook_verified_ratio",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a15_tools.py",
+      "handler": "swarm.tools.a15_tools:docs_stale_doc_age",
+      "name": "docs_stale_doc_age",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a15_tools.py",
+      "handler": "swarm.tools.a15_tools:docs_terminology_drift",
+      "name": "docs_terminology_drift",
+      "owners": [
+        "A15"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:asyncapi_lint",
+      "name": "event_asyncapi_lint",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:cloudevents_check",
+      "name": "event_cloudevents_check",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:dlq_coverage",
+      "name": "event_dlq_coverage",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:function_sizing",
+      "name": "event_function_sizing",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:idempotency_window",
+      "name": "event_idempotency_window",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:lag_assessment",
+      "name": "event_lag_assessment",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:ordering_check",
+      "name": "event_ordering_check",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:partition_plan",
+      "name": "event_partition_plan",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:retention_replay",
+      "name": "event_retention_replay",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:retry_schedule",
+      "name": "event_retry_schedule",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:saga_coverage",
+      "name": "event_saga_coverage",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:scaler_sanity",
+      "name": "event_scaler_sanity",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a19_tools.py",
+      "handler": "swarm.tools.a19_tools:schema_compat",
+      "name": "event_schema_compat",
+      "owners": [
+        "A19"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_06_10.py",
+      "handler": "swarm.tools.batch_06_10:a11y_scan",
+      "name": "fe_a11y_scan",
+      "owners": [
+        "A06"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a06_tools.py",
+      "handler": "swarm.tools.a06_tools:fe_alt_text_check",
+      "name": "fe_alt_text_check",
+      "owners": [
+        "A06"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a06_tools.py",
+      "handler": "swarm.tools.a06_tools:fe_bundle_budget_check",
+      "name": "fe_bundle_budget_check",
+      "owners": [
+        "A06"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a06_tools.py",
+      "handler": "swarm.tools.a06_tools:fe_client_security_scan",
+      "name": "fe_client_security_scan",
+      "owners": [
+        "A06"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a06_tools.py",
+      "handler": "swarm.tools.a06_tools:fe_cwv_budget_check",
+      "name": "fe_cwv_budget_check",
+      "owners": [
+        "A06"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a06_tools.py",
+      "handler": "swarm.tools.a06_tools:fe_form_label_check",
+      "name": "fe_form_label_check",
+      "owners": [
+        "A06"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a06_tools.py",
+      "handler": "swarm.tools.a06_tools:fe_heading_sequence_check",
+      "name": "fe_heading_sequence_check",
+      "owners": [
+        "A06"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a06_tools.py",
+      "handler": "swarm.tools.a06_tools:fe_prop_type_coverage",
+      "name": "fe_prop_type_coverage",
+      "owners": [
+        "A06"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a06_tools.py",
+      "handler": "swarm.tools.a06_tools:fe_state_parity_check",
+      "name": "fe_state_parity_check",
+      "owners": [
+        "A06"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a06_tools.py",
+      "handler": "swarm.tools.a06_tools:fe_tab_order_check",
+      "name": "fe_tab_order_check",
+      "owners": [
+        "A06"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a06_tools.py",
+      "handler": "swarm.tools.a06_tools:fe_target_size_check",
+      "name": "fe_target_size_check",
+      "owners": [
+        "A06"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a06_tools.py",
+      "handler": "swarm.tools.a06_tools:fe_token_literal_scan",
+      "name": "fe_token_literal_scan",
+      "owners": [
+        "A06"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a20_tools.py",
+      "handler": "swarm.tools.a20_tools:budget_burn",
+      "name": "finops_budget_burn",
+      "owners": [
+        "A20"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a20_tools.py",
+      "handler": "swarm.tools.a20_tools:carbon_estimate",
+      "name": "finops_carbon_estimate",
+      "owners": [
+        "A20"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a20_tools.py",
+      "handler": "swarm.tools.a20_tools:commitment_coverage",
+      "name": "finops_commitment_coverage",
+      "owners": [
+        "A20"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a20_tools.py",
+      "handler": "swarm.tools.a20_tools:egress_cost",
+      "name": "finops_egress_cost",
+      "owners": [
+        "A20"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a20_tools.py",
+      "handler": "swarm.tools.a20_tools:idle_resources",
+      "name": "finops_idle_resources",
+      "owners": [
+        "A20"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a20_tools.py",
+      "handler": "swarm.tools.a20_tools:rightsize",
+      "name": "finops_rightsize",
+      "owners": [
+        "A20"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a20_tools.py",
+      "handler": "swarm.tools.a20_tools:showback",
+      "name": "finops_showback",
+      "owners": [
+        "A20"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a20_tools.py",
+      "handler": "swarm.tools.a20_tools:spend_anomaly",
+      "name": "finops_spend_anomaly",
+      "owners": [
+        "A20"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a20_tools.py",
+      "handler": "swarm.tools.a20_tools:spot_suitability",
+      "name": "finops_spot_suitability",
+      "owners": [
+        "A20"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a20_tools.py",
+      "handler": "swarm.tools.a20_tools:storage_tiering",
+      "name": "finops_storage_tiering",
+      "owners": [
+        "A20"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a20_tools.py",
+      "handler": "swarm.tools.a20_tools:tag_coverage",
+      "name": "finops_tag_coverage",
+      "owners": [
+        "A20"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a20_tools.py",
+      "handler": "swarm.tools.a20_tools:unit_cost",
+      "name": "finops_unit_cost",
+      "owners": [
+        "A20"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:app_sync_policy",
+      "name": "gitops_app_sync_policy",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:appset_check",
+      "name": "gitops_appset_check",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:canary_verdict",
+      "name": "gitops_canary_verdict",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:drift_classify",
+      "name": "gitops_drift_classify",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:helm_values_drift",
+      "name": "gitops_helm_values_drift",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:image_policy",
+      "name": "gitops_image_policy",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:kustomize_check",
+      "name": "gitops_kustomize_check",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:promotion_gate",
+      "name": "gitops_promotion_gate",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:prune_risk",
+      "name": "gitops_prune_risk",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:repo_layout",
+      "name": "gitops_repo_layout",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:rollout_check",
+      "name": "gitops_rollout_check",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:secret_scan",
+      "name": "gitops_secret_scan",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a22_tools.py",
+      "handler": "swarm.tools.a22_tools:sync_wave_check",
+      "name": "gitops_sync_wave_check",
+      "owners": [
+        "A22"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a21_tools.py",
+      "handler": "swarm.tools.a21_tools:addon_compatibility",
+      "name": "k8s_addon_compatibility",
+      "owners": [
+        "A21"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a21_tools.py",
+      "handler": "swarm.tools.a21_tools:autoscaler_sanity",
+      "name": "k8s_autoscaler_sanity",
+      "owners": [
+        "A21"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a21_tools.py",
+      "handler": "swarm.tools.a21_tools:cert_expiry",
+      "name": "k8s_cert_expiry",
+      "owners": [
+        "A21"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a21_tools.py",
+      "handler": "swarm.tools.a21_tools:deprecated_api_scan",
+      "name": "k8s_deprecated_api_scan",
+      "owners": [
+        "A21"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a21_tools.py",
+      "handler": "swarm.tools.a21_tools:drain_feasibility",
+      "name": "k8s_drain_feasibility",
+      "owners": [
+        "A21"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a21_tools.py",
+      "handler": "swarm.tools.a21_tools:etcd_health",
+      "name": "k8s_etcd_health",
+      "owners": [
+        "A21"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a21_tools.py",
+      "handler": "swarm.tools.a21_tools:fleet_drift",
+      "name": "k8s_fleet_drift",
+      "owners": [
+        "A21"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a21_tools.py",
+      "handler": "swarm.tools.a21_tools:maintenance_window",
+      "name": "k8s_maintenance_window",
+      "owners": [
+        "A21"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a21_tools.py",
+      "handler": "swarm.tools.a21_tools:nodepool_capacity",
+      "name": "k8s_nodepool_capacity",
+      "owners": [
+        "A21"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a21_tools.py",
+      "handler": "swarm.tools.a21_tools:quota_fit",
+      "name": "k8s_quota_fit",
+      "owners": [
+        "A21"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a21_tools.py",
+      "handler": "swarm.tools.a21_tools:upgrade_plan",
+      "name": "k8s_upgrade_plan",
+      "owners": [
+        "A21"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a21_tools.py",
+      "handler": "swarm.tools.a21_tools:version_skew",
+      "name": "k8s_version_skew",
+      "owners": [
+        "A21"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a24_tools.py",
+      "handler": "swarm.tools.a24_tools:admission_policy_lint",
+      "name": "kpol_admission_policy_lint",
+      "owners": [
+        "A24"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a24_tools.py",
+      "handler": "swarm.tools.a24_tools:audit_policy_check",
+      "name": "kpol_audit_policy_check",
+      "owners": [
+        "A24"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a24_tools.py",
+      "handler": "swarm.tools.a24_tools:cis_score",
+      "name": "kpol_cis_score",
+      "owners": [
+        "A24"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a24_tools.py",
+      "handler": "swarm.tools.a24_tools:exception_register_check",
+      "name": "kpol_exception_register_check",
+      "owners": [
+        "A24"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a24_tools.py",
+      "handler": "swarm.tools.a24_tools:image_admission_check",
+      "name": "kpol_image_admission_check",
+      "owners": [
+        "A24"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a24_tools.py",
+      "handler": "swarm.tools.a24_tools:pss_check",
+      "name": "kpol_pss_check",
+      "owners": [
+        "A24"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a24_tools.py",
+      "handler": "swarm.tools.a24_tools:rbac_effective_access",
+      "name": "kpol_rbac_effective_access",
+      "owners": [
+        "A24"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a24_tools.py",
+      "handler": "swarm.tools.a24_tools:rbac_risk_scan",
+      "name": "kpol_rbac_risk_scan",
+      "owners": [
+        "A24"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a24_tools.py",
+      "handler": "swarm.tools.a24_tools:runtime_rule_lint",
+      "name": "kpol_runtime_rule_lint",
+      "owners": [
+        "A24"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a24_tools.py",
+      "handler": "swarm.tools.a24_tools:sa_token_audit",
+      "name": "kpol_sa_token_audit",
+      "owners": [
+        "A24"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a24_tools.py",
+      "handler": "swarm.tools.a24_tools:secret_exposure_check",
+      "name": "kpol_secret_exposure_check",
+      "owners": [
+        "A24"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a24_tools.py",
+      "handler": "swarm.tools.a24_tools:tenant_isolation_check",
+      "name": "kpol_tenant_isolation_check",
+      "owners": [
+        "A24"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a14_tools.py",
+      "handler": "swarm.tools.a14_tools:changelog_check",
+      "name": "maint_changelog_check",
+      "owners": [
+        "A14"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a14_tools.py",
+      "handler": "swarm.tools.a14_tools:debt_priority",
+      "name": "maint_debt_priority",
+      "owners": [
+        "A14"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a14_tools.py",
+      "handler": "swarm.tools.a14_tools:eol_distance",
+      "name": "maint_eol_distance",
+      "owners": [
+        "A14"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a14_tools.py",
+      "handler": "swarm.tools.a14_tools:hotfix_decision",
+      "name": "maint_hotfix_decision",
+      "owners": [
+        "A14"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a14_tools.py",
+      "handler": "swarm.tools.a14_tools:license_change",
+      "name": "maint_license_change",
+      "owners": [
+        "A14"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a14_tools.py",
+      "handler": "swarm.tools.a14_tools:patch_deadline",
+      "name": "maint_patch_deadline",
+      "owners": [
+        "A14"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a14_tools.py",
+      "handler": "swarm.tools.a14_tools:patch_priority",
+      "name": "maint_patch_priority",
+      "owners": [
+        "A14"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a14_tools.py",
+      "handler": "swarm.tools.a14_tools:semver_bump",
+      "name": "maint_semver_bump",
+      "owners": [
+        "A14"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_11_15.py",
+      "handler": "swarm.tools.batch_11_15:spec_pin",
+      "name": "maint_spec_pin",
+      "owners": [
+        "A14"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a14_tools.py",
+      "handler": "swarm.tools.a14_tools:stale_age",
+      "name": "maint_stale_age",
+      "owners": [
+        "A14"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a14_tools.py",
+      "handler": "swarm.tools.a14_tools:unpinned_count",
+      "name": "maint_unpinned_count",
+      "owners": [
+        "A14"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a14_tools.py",
+      "handler": "swarm.tools.a14_tools:version_affected",
+      "name": "maint_version_affected",
+      "owners": [
+        "A14"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:authz_lint",
+      "name": "mesh_authz_lint",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:cidr_overlap",
+      "name": "mesh_cidr_overlap",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:destination_policy",
+      "name": "mesh_destination_policy",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:dns_ndots",
+      "name": "mesh_dns_ndots",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:egress_coverage",
+      "name": "mesh_egress_coverage",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:gateway_api_check",
+      "name": "mesh_gateway_api_check",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:ingress_tls",
+      "name": "mesh_ingress_tls",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:mtls_coverage",
+      "name": "mesh_mtls_coverage",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:netpol_coverage",
+      "name": "mesh_netpol_coverage",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:netpol_reachability",
+      "name": "mesh_netpol_reachability",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:retry_amplification",
+      "name": "mesh_retry_amplification",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:timeout_hierarchy",
+      "name": "mesh_timeout_hierarchy",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a23_tools.py",
+      "handler": "swarm.tools.a23_tools:traffic_split",
+      "name": "mesh_traffic_split",
+      "owners": [
+        "A23"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a13_tools.py",
+      "handler": "swarm.tools.a13_tools:alert_fatigue",
+      "name": "obs_alert_fatigue",
+      "owners": [
+        "A13"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a13_tools.py",
+      "handler": "swarm.tools.a13_tools:budget_remaining",
+      "name": "obs_budget_remaining",
+      "owners": [
+        "A13"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a13_tools.py",
+      "handler": "swarm.tools.a13_tools:cardinality_estimate",
+      "name": "obs_cardinality_estimate",
+      "owners": [
+        "A13"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a13_tools.py",
+      "handler": "swarm.tools.a13_tools:dashboard_staleness",
+      "name": "obs_dashboard_staleness",
+      "owners": [
+        "A13"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_11_15.py",
+      "handler": "swarm.tools.batch_11_15:error_burn",
+      "name": "obs_error_burn",
+      "owners": [
+        "A13"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a13_tools.py",
+      "handler": "swarm.tools.a13_tools:escalation_due",
+      "name": "obs_escalation_due",
+      "owners": [
+        "A13"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a13_tools.py",
+      "handler": "swarm.tools.a13_tools:incident_timing",
+      "name": "obs_incident_mttd_mttr",
+      "owners": [
+        "A13"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a13_tools.py",
+      "handler": "swarm.tools.a13_tools:ingestion_lag_p95",
+      "name": "obs_ingestion_lag_p95",
+      "owners": [
+        "A13"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a13_tools.py",
+      "handler": "swarm.tools.a13_tools:mitigation_gate",
+      "name": "obs_mitigation_gate",
+      "owners": [
+        "A13"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a13_tools.py",
+      "handler": "swarm.tools.a13_tools:multiwindow_alert",
+      "name": "obs_multiwindow_alert",
+      "owners": [
+        "A13"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a13_tools.py",
+      "handler": "swarm.tools.a13_tools:probe_availability",
+      "name": "obs_probe_availability",
+      "owners": [
+        "A13"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a13_tools.py",
+      "handler": "swarm.tools.a13_tools:runbook_link_coverage",
+      "name": "obs_runbook_link_coverage",
+      "owners": [
+        "A13"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_01_05.py",
+      "handler": "swarm.tools.batch_01_05:assign",
+      "name": "orch_assign",
+      "owners": [
+        "A01"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_01_05.py",
+      "handler": "swarm.tools.batch_01_05:budget_class",
+      "name": "orch_budget_class",
+      "owners": [
+        "A01"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a01_tools.py",
+      "handler": "swarm.tools.a01_tools:budget_guard",
+      "name": "orch_budget_guard",
+      "owners": [
+        "A01"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a01_tools.py",
+      "handler": "swarm.tools.a01_tools:dag_blocked",
+      "name": "orch_dag_blocked",
+      "owners": [
+        "A01"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_01_05.py",
+      "handler": "swarm.tools.batch_01_05:dag_order",
+      "name": "orch_dag_order",
+      "owners": [
+        "A01"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a01_tools.py",
+      "handler": "swarm.tools.a01_tools:dispatch_batch",
+      "name": "orch_dispatch_batch",
+      "owners": [
+        "A01"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a01_tools.py",
+      "handler": "swarm.tools.a01_tools:gate_coverage",
+      "name": "orch_gate_coverage",
+      "owners": [
+        "A01"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_01_05.py",
+      "handler": "swarm.tools.batch_01_05:plan",
+      "name": "orch_plan",
+      "owners": [
+        "A01"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_01_05.py",
+      "handler": "swarm.tools.batch_01_05:reconcile",
+      "name": "orch_reconcile",
+      "owners": [
+        "A01"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/orch_registry_ping.py",
+      "handler": "swarm.tools.orch_registry_ping:call",
+      "name": "orch_registry_ping",
+      "owners": [
+        "A01"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a01_tools.py",
+      "handler": "swarm.tools.a01_tools:rework_bound",
+      "name": "orch_rework_bound",
+      "owners": [
+        "A01"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_01_05.py",
+      "handler": "swarm.tools.batch_01_05:run",
+      "name": "orch_run",
+      "owners": [
+        "A01"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a17_tools.py",
+      "handler": "swarm.tools.a17_tools:api_deprecation",
+      "name": "plat_api_deprecation",
+      "owners": [
+        "A17"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a17_tools.py",
+      "handler": "swarm.tools.a17_tools:catalog_graph",
+      "name": "plat_catalog_graph",
+      "owners": [
+        "A17"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a17_tools.py",
+      "handler": "swarm.tools.a17_tools:catalog_lint",
+      "name": "plat_catalog_lint",
+      "owners": [
+        "A17"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a17_tools.py",
+      "handler": "swarm.tools.a17_tools:claim_validate",
+      "name": "plat_claim_validate",
+      "owners": [
+        "A17"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a17_tools.py",
+      "handler": "swarm.tools.a17_tools:composition_diff",
+      "name": "plat_composition_diff",
+      "owners": [
+        "A17"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a17_tools.py",
+      "handler": "swarm.tools.a17_tools:dora_bands",
+      "name": "plat_dora_bands",
+      "owners": [
+        "A17"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a17_tools.py",
+      "handler": "swarm.tools.a17_tools:ephemeral_env_policy",
+      "name": "plat_ephemeral_env_policy",
+      "owners": [
+        "A17"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a17_tools.py",
+      "handler": "swarm.tools.a17_tools:golden_path_coverage",
+      "name": "plat_golden_path_coverage",
+      "owners": [
+        "A17"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a17_tools.py",
+      "handler": "swarm.tools.a17_tools:maturity_scorecard",
+      "name": "plat_maturity_scorecard",
+      "owners": [
+        "A17"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a17_tools.py",
+      "handler": "swarm.tools.a17_tools:quota_fit",
+      "name": "plat_quota_fit",
+      "owners": [
+        "A17"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a17_tools.py",
+      "handler": "swarm.tools.a17_tools:request_guardrails",
+      "name": "plat_request_guardrails",
+      "owners": [
+        "A17"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a17_tools.py",
+      "handler": "swarm.tools.a17_tools:template_params_check",
+      "name": "plat_template_params_check",
+      "owners": [
+        "A17"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a08_tools.py",
+      "handler": "swarm.tools.a08_tools:criteria_coverage",
+      "name": "qa_criteria_coverage",
+      "owners": [
+        "A08"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a08_tools.py",
+      "handler": "swarm.tools.a08_tools:defect_dedupe",
+      "name": "qa_defect_dedupe",
+      "owners": [
+        "A08"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a08_tools.py",
+      "handler": "swarm.tools.a08_tools:defect_escape_rate",
+      "name": "qa_defect_escape_rate",
+      "owners": [
+        "A08"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a08_tools.py",
+      "handler": "swarm.tools.a08_tools:finding_shape_check",
+      "name": "qa_finding_shape_check",
+      "owners": [
+        "A08"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a08_tools.py",
+      "handler": "swarm.tools.a08_tools:flaky_classify",
+      "name": "qa_flaky_classify",
+      "owners": [
+        "A08"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a08_tools.py",
+      "handler": "swarm.tools.a08_tools:mutation_gate",
+      "name": "qa_mutation_gate",
+      "owners": [
+        "A08"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a08_tools.py",
+      "handler": "swarm.tools.a08_tools:name_convention",
+      "name": "qa_name_convention",
+      "owners": [
+        "A08"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a08_tools.py",
+      "handler": "swarm.tools.a08_tools:retry_budget",
+      "name": "qa_retry_budget",
+      "owners": [
+        "A08"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_06_10.py",
+      "handler": "swarm.tools.batch_06_10:runner_detect",
+      "name": "qa_runner_detect",
+      "owners": [
+        "A08"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a08_tools.py",
+      "handler": "swarm.tools.a08_tools:runtime_p95",
+      "name": "qa_runtime_p95",
+      "owners": [
+        "A08"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a08_tools.py",
+      "handler": "swarm.tools.a08_tools:skip_ratio",
+      "name": "qa_skip_ratio",
+      "owners": [
+        "A08"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a08_tools.py",
+      "handler": "swarm.tools.a08_tools:tier_plan",
+      "name": "qa_tier_plan",
+      "owners": [
+        "A08"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_11_15.py",
+      "handler": "swarm.tools.batch_11_15:canary_steps",
+      "name": "rel_canary_steps",
+      "owners": [
+        "A12"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a12_tools.py",
+      "handler": "swarm.tools.a12_tools:canary_verdict",
+      "name": "rel_canary_verdict",
+      "owners": [
+        "A12"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a12_tools.py",
+      "handler": "swarm.tools.a12_tools:change_failure_rate",
+      "name": "rel_change_failure_rate",
+      "owners": [
+        "A12"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a12_tools.py",
+      "handler": "swarm.tools.a12_tools:deploy_frequency",
+      "name": "rel_deploy_frequency",
+      "owners": [
+        "A12"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a12_tools.py",
+      "handler": "swarm.tools.a12_tools:freeze_decision",
+      "name": "rel_freeze_decision",
+      "owners": [
+        "A12"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a12_tools.py",
+      "handler": "swarm.tools.a12_tools:gate_freshness",
+      "name": "rel_gate_freshness",
+      "owners": [
+        "A12"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a12_tools.py",
+      "handler": "swarm.tools.a12_tools:gate_order_check",
+      "name": "rel_gate_order_check",
+      "owners": [
+        "A12"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a12_tools.py",
+      "handler": "swarm.tools.a12_tools:guardrail_breaches",
+      "name": "rel_guardrail_breaches",
+      "owners": [
+        "A12"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a12_tools.py",
+      "handler": "swarm.tools.a12_tools:lead_time_p95",
+      "name": "rel_lead_time_p95",
+      "owners": [
+        "A12"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a12_tools.py",
+      "handler": "swarm.tools.a12_tools:release_record_check",
+      "name": "rel_release_record_check",
+      "owners": [
+        "A12"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a12_tools.py",
+      "handler": "swarm.tools.a12_tools:resume_point",
+      "name": "rel_resume_point",
+      "owners": [
+        "A12"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a12_tools.py",
+      "handler": "swarm.tools.a12_tools:rollback_trigger",
+      "name": "rel_rollback_trigger",
+      "owners": [
+        "A12"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a02_tools.py",
+      "handler": "swarm.tools.a02_tools:ambiguity_scan",
+      "name": "req_ambiguity_scan",
+      "owners": [
+        "A02"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a02_tools.py",
+      "handler": "swarm.tools.a02_tools:change_impact",
+      "name": "req_change_impact",
+      "owners": [
+        "A02"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a02_tools.py",
+      "handler": "swarm.tools.a02_tools:clarification_window",
+      "name": "req_clarification_window",
+      "owners": [
+        "A02"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a02_tools.py",
+      "handler": "swarm.tools.a02_tools:conflict_matrix",
+      "name": "req_conflict_matrix",
+      "owners": [
+        "A02"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a02_tools.py",
+      "handler": "swarm.tools.a02_tools:criteria_testability",
+      "name": "req_criteria_testability",
+      "owners": [
+        "A02"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_01_05.py",
+      "handler": "swarm.tools.batch_01_05:gwt_check",
+      "name": "req_gwt_check",
+      "owners": [
+        "A02"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a02_tools.py",
+      "handler": "swarm.tools.a02_tools:invest_score",
+      "name": "req_invest_score",
+      "owners": [
+        "A02"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a02_tools.py",
+      "handler": "swarm.tools.a02_tools:nfr_coverage",
+      "name": "req_nfr_coverage",
+      "owners": [
+        "A02"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a02_tools.py",
+      "handler": "swarm.tools.a02_tools:pii_scan",
+      "name": "req_pii_scan",
+      "owners": [
+        "A02"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a02_tools.py",
+      "handler": "swarm.tools.a02_tools:story_duplicates",
+      "name": "req_story_duplicates",
+      "owners": [
+        "A02"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a02_tools.py",
+      "handler": "swarm.tools.a02_tools:traceability_coverage",
+      "name": "req_traceability_coverage",
+      "owners": [
+        "A02"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a02_tools.py",
+      "handler": "swarm.tools.a02_tools:wsjf_rank",
+      "name": "req_wsjf_rank",
+      "owners": [
+        "A02"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a25_tools.py",
+      "handler": "swarm.tools.a25_tools:backup_coverage",
+      "name": "resil_backup_coverage",
+      "owners": [
+        "A25"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a25_tools.py",
+      "handler": "swarm.tools.a25_tools:chaos_budget_gate",
+      "name": "resil_chaos_budget_gate",
+      "owners": [
+        "A25"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a25_tools.py",
+      "handler": "swarm.tools.a25_tools:chaos_spec_check",
+      "name": "resil_chaos_spec_check",
+      "owners": [
+        "A25"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a25_tools.py",
+      "handler": "swarm.tools.a25_tools:drill_cadence",
+      "name": "resil_drill_cadence",
+      "owners": [
+        "A25"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a25_tools.py",
+      "handler": "swarm.tools.a25_tools:fmea_rpn",
+      "name": "resil_fmea_rpn",
+      "owners": [
+        "A25"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a25_tools.py",
+      "handler": "swarm.tools.a25_tools:load_shed_check",
+      "name": "resil_load_shed_check",
+      "owners": [
+        "A25"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a25_tools.py",
+      "handler": "swarm.tools.a25_tools:pdb_check",
+      "name": "resil_pdb_check",
+      "owners": [
+        "A25"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a25_tools.py",
+      "handler": "swarm.tools.a25_tools:probe_check",
+      "name": "resil_probe_check",
+      "owners": [
+        "A25"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a25_tools.py",
+      "handler": "swarm.tools.a25_tools:quorum_safety",
+      "name": "resil_quorum_safety",
+      "owners": [
+        "A25"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a25_tools.py",
+      "handler": "swarm.tools.a25_tools:restore_rto",
+      "name": "resil_restore_rto",
+      "owners": [
+        "A25"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a25_tools.py",
+      "handler": "swarm.tools.a25_tools:shutdown_check",
+      "name": "resil_shutdown_check",
+      "owners": [
+        "A25"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a25_tools.py",
+      "handler": "swarm.tools.a25_tools:spread_check",
+      "name": "resil_spread_check",
+      "owners": [
+        "A25"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a09_tools.py",
+      "handler": "swarm.tools.a09_tools:auto_approve_check",
+      "name": "rev_auto_approve_check",
+      "owners": [
+        "A09"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a09_tools.py",
+      "handler": "swarm.tools.a09_tools:comment_density",
+      "name": "rev_comment_density",
+      "owners": [
+        "A09"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_06_10.py",
+      "handler": "swarm.tools.batch_06_10:diff_size",
+      "name": "rev_diff_size",
+      "owners": [
+        "A09"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a09_tools.py",
+      "handler": "swarm.tools.a09_tools:false_approve_rate",
+      "name": "rev_false_approve_rate",
+      "owners": [
+        "A09"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a09_tools.py",
+      "handler": "swarm.tools.a09_tools:review_latency_p95",
+      "name": "rev_review_latency_p95",
+      "owners": [
+        "A09"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a09_tools.py",
+      "handler": "swarm.tools.a09_tools:risk_tier",
+      "name": "rev_risk_tier",
+      "owners": [
+        "A09"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a09_tools.py",
+      "handler": "swarm.tools.a09_tools:rule_dispute_flag",
+      "name": "rev_rule_dispute_flag",
+      "owners": [
+        "A09"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a09_tools.py",
+      "handler": "swarm.tools.a09_tools:sensitive_paths",
+      "name": "rev_sensitive_paths",
+      "owners": [
+        "A09"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a09_tools.py",
+      "handler": "swarm.tools.a09_tools:severity_histogram",
+      "name": "rev_severity_histogram",
+      "owners": [
+        "A09"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a09_tools.py",
+      "handler": "swarm.tools.a09_tools:test_pairing",
+      "name": "rev_test_pairing",
+      "owners": [
+        "A09"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a09_tools.py",
+      "handler": "swarm.tools.a09_tools:unresolved_threads",
+      "name": "rev_unresolved_threads",
+      "owners": [
+        "A09"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a09_tools.py",
+      "handler": "swarm.tools.a09_tools:verdict_shape",
+      "name": "rev_verdict_shape",
+      "owners": [
+        "A09"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a10_tools.py",
+      "handler": "swarm.tools.a10_tools:allowlist_check",
+      "name": "sec_allowlist_check",
+      "owners": [
+        "A10"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a10_tools.py",
+      "handler": "swarm.tools.a10_tools:credential_scan",
+      "name": "sec_credential_scan",
+      "owners": [
+        "A10"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a10_tools.py",
+      "handler": "swarm.tools.a10_tools:cvss_band",
+      "name": "sec_cvss_band",
+      "owners": [
+        "A10"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a10_tools.py",
+      "handler": "swarm.tools.a10_tools:dependency_age",
+      "name": "sec_dependency_age",
+      "owners": [
+        "A10"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a10_tools.py",
+      "handler": "swarm.tools.a10_tools:finding_dedup",
+      "name": "sec_finding_dedup",
+      "owners": [
+        "A10"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a10_tools.py",
+      "handler": "swarm.tools.a10_tools:header_presence",
+      "name": "sec_header_presence",
+      "owners": [
+        "A10"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a10_tools.py",
+      "handler": "swarm.tools.a10_tools:kev_match_count",
+      "name": "sec_kev_match_count",
+      "owners": [
+        "A10"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a10_tools.py",
+      "handler": "swarm.tools.a10_tools:license_risk",
+      "name": "sec_license_risk",
+      "owners": [
+        "A10"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_06_10.py",
+      "handler": "swarm.tools.batch_06_10:line_entropy",
+      "name": "sec_line_entropy",
+      "owners": [
+        "A10"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a10_tools.py",
+      "handler": "swarm.tools.a10_tools:sbom_diff",
+      "name": "sec_sbom_diff",
+      "owners": [
+        "A10"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a10_tools.py",
+      "handler": "swarm.tools.a10_tools:sbom_summary",
+      "name": "sec_sbom_summary",
+      "owners": [
+        "A10"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a10_tools.py",
+      "handler": "swarm.tools.a10_tools:tls_min_version",
+      "name": "sec_tls_min_version",
+      "owners": [
+        "A10"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:artifact_check",
+      "name": "shared_artifact_check",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:artifact_digest",
+      "name": "shared_artifact_digest",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:attempt_history",
+      "name": "shared_attempt_history",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_runtime.py",
+      "handler": "swarm.tools.shared_runtime:cancel_check",
+      "name": "shared_cancel_check",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_pool.py",
+      "handler": "swarm.tools.shared_pool:check_plan",
+      "name": "shared_check_plan",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:dod_check",
+      "name": "shared_dod_check",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_runtime.py",
+      "handler": "swarm.tools.shared_runtime:escalate",
+      "name": "shared_escalate",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_runtime.py",
+      "handler": "swarm.tools.shared_runtime:escalation_owner",
+      "name": "shared_escalation_owner",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_pool.py",
+      "handler": "swarm.tools.shared_pool:git_head",
+      "name": "shared_git_head",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:handover_bundle",
+      "name": "shared_handover_bundle",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:handover_read",
+      "name": "shared_handover_read",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:handover_receipt",
+      "name": "shared_handover_receipt",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:handover_validate",
+      "name": "shared_handover_validate",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:handover_verify",
+      "name": "shared_handover_verify",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:handover_write",
+      "name": "shared_handover_write",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:lease_state",
+      "name": "shared_lease_state",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_runtime.py",
+      "handler": "swarm.tools.shared_runtime:log_emit",
+      "name": "shared_log_emit",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:open_findings",
+      "name": "shared_open_findings",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_handover.py",
+      "handler": "swarm.tools.shared_handover:open_questions",
+      "name": "shared_open_questions",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_runtime.py",
+      "handler": "swarm.tools.shared_runtime:route_check",
+      "name": "shared_route_check",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_runtime.py",
+      "handler": "swarm.tools.shared_runtime:scratchpad_get",
+      "name": "shared_scratchpad_get",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_runtime.py",
+      "handler": "swarm.tools.shared_runtime:scratchpad_put",
+      "name": "shared_scratchpad_put",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_runtime.py",
+      "handler": "swarm.tools.shared_runtime:status_report",
+      "name": "shared_status_report",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_pool.py",
+      "handler": "swarm.tools.shared_pool:toolchain",
+      "name": "shared_toolchain",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/shared_pool.py",
+      "handler": "swarm.tools.shared_pool:verdict",
+      "name": "shared_verdict",
+      "owners": [
+        "shared"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:abi_diff",
+      "name": "sol_abi_diff",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:access_matrix",
+      "name": "sol_access_matrix",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:deploy_plan_check",
+      "name": "sol_deploy_plan_check",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:eip712_typehash",
+      "name": "sol_eip712_typehash",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:erc_conformance",
+      "name": "sol_erc_conformance",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:event_coverage",
+      "name": "sol_event_coverage",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:gas_regression",
+      "name": "sol_gas_regression",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:natspec_coverage",
+      "name": "sol_natspec_coverage",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:pragma_policy",
+      "name": "sol_pragma_policy",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:selector_check",
+      "name": "sol_selector_check",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:storage_layout",
+      "name": "sol_storage_layout",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:test_gate",
+      "name": "sol_test_gate",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a26_tools.py",
+      "handler": "swarm.tools.a26_tools:upgrade_safety",
+      "name": "sol_upgrade_safety",
+      "owners": [
+        "A26"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a18_tools.py",
+      "handler": "swarm.tools.a18_tools:attestation_bundle",
+      "name": "supply_attestation_bundle",
+      "owners": [
+        "A18"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a18_tools.py",
+      "handler": "swarm.tools.a18_tools:base_image_policy",
+      "name": "supply_base_image_policy",
+      "owners": [
+        "A18"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a18_tools.py",
+      "handler": "swarm.tools.a18_tools:dockerfile_lint",
+      "name": "supply_dockerfile_lint",
+      "owners": [
+        "A18"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a18_tools.py",
+      "handler": "swarm.tools.a18_tools:license_policy",
+      "name": "supply_license_policy",
+      "owners": [
+        "A18"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a18_tools.py",
+      "handler": "swarm.tools.a18_tools:pin_audit",
+      "name": "supply_pin_audit",
+      "owners": [
+        "A18"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a18_tools.py",
+      "handler": "swarm.tools.a18_tools:provenance_match",
+      "name": "supply_provenance_match",
+      "owners": [
+        "A18"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a18_tools.py",
+      "handler": "swarm.tools.a18_tools:retention_plan",
+      "name": "supply_retention_plan",
+      "owners": [
+        "A18"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a18_tools.py",
+      "handler": "swarm.tools.a18_tools:sbom_diff",
+      "name": "supply_sbom_diff",
+      "owners": [
+        "A18"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a18_tools.py",
+      "handler": "swarm.tools.a18_tools:sbom_validate",
+      "name": "supply_sbom_validate",
+      "owners": [
+        "A18"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a18_tools.py",
+      "handler": "swarm.tools.a18_tools:signature_policy",
+      "name": "supply_signature_policy",
+      "owners": [
+        "A18"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a18_tools.py",
+      "handler": "swarm.tools.a18_tools:slsa_level",
+      "name": "supply_slsa_level",
+      "owners": [
+        "A18"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a18_tools.py",
+      "handler": "swarm.tools.a18_tools:vex_apply",
+      "name": "supply_vex_apply",
+      "owners": [
+        "A18"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a04_tools.py",
+      "handler": "swarm.tools.a04_tools:ac_trace_check",
+      "name": "ux_ac_trace_check",
+      "owners": [
+        "A04"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a04_tools.py",
+      "handler": "swarm.tools.a04_tools:breakpoint_order_check",
+      "name": "ux_breakpoint_order_check",
+      "owners": [
+        "A04"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/batch_01_05.py",
+      "handler": "swarm.tools.batch_01_05:contrast",
+      "name": "ux_contrast",
+      "owners": [
+        "A04"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a04_tools.py",
+      "handler": "swarm.tools.a04_tools:focus_contrast_check",
+      "name": "ux_focus_contrast_check",
+      "owners": [
+        "A04"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a04_tools.py",
+      "handler": "swarm.tools.a04_tools:motion_duration_check",
+      "name": "ux_motion_duration_check",
+      "owners": [
+        "A04"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a04_tools.py",
+      "handler": "swarm.tools.a04_tools:scale_monotonic_check",
+      "name": "ux_scale_monotonic_check",
+      "owners": [
+        "A04"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a04_tools.py",
+      "handler": "swarm.tools.a04_tools:spacing_scale_check",
+      "name": "ux_spacing_scale_check",
+      "owners": [
+        "A04"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a04_tools.py",
+      "handler": "swarm.tools.a04_tools:spec_completeness_check",
+      "name": "ux_spec_completeness_check",
+      "owners": [
+        "A04"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a04_tools.py",
+      "handler": "swarm.tools.a04_tools:state_coverage_check",
+      "name": "ux_state_coverage_check",
+      "owners": [
+        "A04"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a04_tools.py",
+      "handler": "swarm.tools.a04_tools:target_size_check",
+      "name": "ux_target_size_check",
+      "owners": [
+        "A04"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a04_tools.py",
+      "handler": "swarm.tools.a04_tools:token_name_check",
+      "name": "ux_token_name_check",
+      "owners": [
+        "A04"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    },
+    {
+      "entrypoint": "swarm/tools/a04_tools.py",
+      "handler": "swarm.tools.a04_tools:token_semver_impact",
+      "name": "ux_token_semver_impact",
+      "owners": [
+        "A04"
+      ],
+      "serving_layers": [
+        "python"
+      ]
+    }
+  ]
+}

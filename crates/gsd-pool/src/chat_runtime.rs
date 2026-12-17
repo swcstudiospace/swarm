@@ -197,7 +197,7 @@ pub struct ShutdownReport {
 
 /// Runs one message on a worker and returns its payload, or the failure text. The executor
 /// receives the message's cancel token and must check it cooperatively (GA-9).
-pub(crate) type Executor =
+pub type Executor =
     Arc<dyn Fn(&ChatMessage, &CancelToken) -> Result<Vec<u8>, String> + Send + Sync>;
 
 /// The executor every [`crate::ChatPool`] uses. It holds for `hold_ms`, checks the token after

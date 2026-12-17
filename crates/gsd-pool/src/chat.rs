@@ -270,6 +270,16 @@ impl ChatPool {
         Self::assemble(config, budget, builtin_executor())
     }
 
+    /// Builds the pool around a caller-supplied `executor` (tests and embedders that need
+    /// custom worker semantics). [`ChatPool::new`] wraps the built-in payload-echo executor.
+    pub fn with_executor(
+        config: ChatRuntimeConfig,
+        budget: Arc<dyn BudgetPort>,
+        executor: Executor,
+    ) -> Result<Self, ChatError> {
+        Self::assemble(config, budget, executor)
+    }
+
     /// Builds the pool around `executor`. [`ChatPool::new`] passes the built-in executor.
     pub(crate) fn assemble(
         config: ChatRuntimeConfig,

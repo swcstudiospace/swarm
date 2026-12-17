@@ -82,6 +82,84 @@ defmodule SwarmControl.ProjectController do
     json(conn, %{"runtimes" => runtimes})
   end
 
+  @spec version(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def version(conn, _params) do
+    case Projects.version() do
+      {:ok, payload} -> json(conn, payload)
+      {:error, message} -> error(conn, message)
+    end
+  end
+
+  @spec project_workpool(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def project_workpool(conn, _params) do
+    project = path_param(conn, "project")
+
+    case Projects.project_summary(project) do
+      {:ok, summary} when is_map(summary) ->
+        {runtime_state, transitions} =
+          case ProjectSupervisor.status(project) do
+            {:ok, status} -> {status.state, status.transitions}
+            _other -> {"untracked", 0}
+          end
+
+        json(conn, %{
+          "name" => project,
+          "runtime_state" => runtime_state,
+          "transitions" => transitions,
+          "breaker" => summary
+        })
+
+      {:ok, _other} ->
+        error(conn, "E-CONTRACT: malformed project summary")
+
+      {:error, message} ->
+        error(conn, message)
+    end
+  end
+
+  @spec hitl_queue(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def hitl_queue(conn, _params) do
+    case hitl_ledger_path() do
+      nil ->
+        json(conn, %{"configured" => false, "open_blocking" => 0, "items" => []})
+
+      path ->
+        with true <- File.exists?(path),
+             {:ok, raw} <- File.read(path),
+             {:ok, %{"items" => items}} when is_list(items) <- Jason.decode(raw) do
+          open =
+            items
+            |> Enum.filter(&(&1["blocking"] == true and &1["status"] == "OPEN"))
+            |> Enum.map(fn item ->
+              item
+              |> Map.take(["id", "phase", "header", "question", "default"])
+              |> Map.put("blocking_ids", [item["id"]])
+            end)
+
+          json(conn, %{"configured" => true, "open_blocking" => length(open), "items" => open})
+        else
+          false ->
+            json(conn, %{"configured" => false, "open_blocking" => 0, "items" => []})
+
+          _other ->
+            conn
+            |> put_status(:service_unavailable)
+            |> json(%{"error" => "E-CONTRACT: malformed HITL ledger"})
+        end
+    end
+  end
+
+  defp hitl_ledger_path do
+    configured =
+      Application.get_env(:swarm_control, :hitl_ledger_path) ||
+        System.get_env("SWARM_HITL_DECISIONS_JSON")
+
+    case configured do
+      path when is_binary(path) and path != "" -> path
+      _other -> nil
+    end
+  end
+
   defp respond_created(conn, {:ok, status}), do: json(conn, status_json(status))
 
   defp respond_created(conn, {:error, :invalid_name}) do

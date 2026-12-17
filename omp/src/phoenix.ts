@@ -6,7 +6,7 @@
  * never change a hook result or `/swarm`'s outcome. The trigger opens the project's `swarm` thread
  * (an existing thread's 409 is success) and submits one `omp.trigger` message ticket.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 
 export interface PhoenixTriggerInput {
@@ -15,6 +15,16 @@ export interface PhoenixTriggerInput {
   sessionId?: string;
   workspace?: string;
   subagentType?: string;
+  /** Omp job id; repeated triggers for the same id reuse a deterministic message id (idempotent). */
+  jobId?: string;
+}
+
+/** Deterministic message id for an Omp job id (sha256 prefix), else a random UUID hex string. */
+export function phoenixMessageId(jobId?: string): string {
+  const trimmed = (jobId ?? "").trim();
+  if (!trimmed) return randomUUID().replaceAll("-", "");
+  const digest = createHash("sha256").update(`omp.trigger:${trimmed}`).digest("hex");
+  return `omp-${digest.slice(0, 32)}`;
 }
 
 export interface PhoenixTriggerResult {
@@ -121,7 +131,7 @@ export async function triggerPhoenix(
     const project = explicitProject((input.project ?? "").trim()) || phoenixProjectName(input.workspace ?? "");
     const sessionId = (input.sessionId ?? "").trim() || "omp";
     const subagentType = (input.subagentType ?? "").trim() || DEFAULT_SUBAGENT_TYPE;
-    const msgId = randomUUID().replaceAll("-", "");
+    const msgId = phoenixMessageId(input.jobId);
     const token = (env.SWARM_PHOENIX_TOKEN ?? "").trim();
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (token) headers.Authorization = `Bearer ${token}`;
@@ -138,11 +148,14 @@ export async function triggerPhoenix(
       return { ok: false, status: open.status, error: await errorText(open) };
     }
 
-    const payload = JSON.stringify({
+    const jobId = (input.jobId ?? "").trim();
+    const payloadBody: Record<string, string> = {
       kind: "omp.trigger",
       task: input.task ?? "",
       workspace: input.workspace ?? "",
-    });
+    };
+    if (jobId) payloadBody.job_id = jobId;
+    const payload = JSON.stringify(payloadBody);
     const submit = await fetch(`${projectPath}/threads/${encodeURIComponent(THREAD_ID)}/messages`, {
       method: "POST",
       headers,

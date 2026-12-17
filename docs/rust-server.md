@@ -120,7 +120,25 @@ from files, not from arguments. Budget enforcement is an accept-all stub (`Accep
 reserves and releases without consulting any governor or credential. Signing keys never enter Rust
 in this repo; the server is a plain translation layer over the pool.
 
+
+## Soak binary (two-project)
+
+`soak_two_projects` drives two projects ("alpha", "beta") concurrently through `ProjectRegistry`
+and prints one JSON line of evidence:
+
+```sh
+cargo run -p gsd-server --bin soak_two_projects -- --iterations 100
+# optional durable breaker directory:
+SWARM_SOAK_BREAKER_DIR=/var/tmp/gsd-soak cargo run -p gsd-server --bin soak_two_projects -- --iterations 100
+```
+
+Output: `{"ok":bool,"iterations":N,"projects":["alpha","beta"],"messages_checked":2N,
+"cross_project_leaks":0,"failures":0,"rss_delta_bytes":<n|null>,"restart_ok":true,
+"breaker_store_ok":true}` (plus `"errors":[...]` when `ok` is false). Exit 0 ok, 1 invariant
+failed, 2 invalid arguments. Covered by `crates/gsd-server/tests/soak_two_projects.rs`.
+
 ## Tests
+
 
 ```sh
 cargo test -p gsd-server

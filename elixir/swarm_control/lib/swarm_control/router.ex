@@ -30,8 +30,11 @@ defmodule SwarmControl.Router do
   scope "/api", SwarmControl do
     pipe_through :api
 
+    get "/version", ProjectController, :version
+    get "/hitl/queue", ProjectController, :hitl_queue
     get "/projects", ProjectController, :list_projects
     post "/projects", ProjectController, :create_project
+    get "/projects/:project/workpool", ProjectController, :project_workpool
     get "/project-runtimes", ProjectController, :list_runtimes
     delete "/projects/:project", ProjectController, :delete_project
     get "/projects/:project/status", ProjectController, :project_status
