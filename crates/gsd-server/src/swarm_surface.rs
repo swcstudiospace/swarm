@@ -527,10 +527,7 @@ impl SwarmSurface {
     /// body and audit entry as every other refusal instead of the
     /// extractor's default reply. Returns the error to send.
     pub fn record_malformed_body(&self, detail: &str) -> SwarmError {
-        let err = SwarmError::new(
-            "E_INPUT",
-            format!("malformed dispatch request: {detail}"),
-        );
+        let err = SwarmError::new("E_INPUT", format!("malformed dispatch request: {detail}"));
         self.record_refusal(&err);
         err
     }
@@ -574,9 +571,7 @@ impl SwarmSurface {
 
     /// Health slice for this surface.
     pub fn health(&self) -> SwarmHealth {
-        let dispatch = if self.pool.is_none()
-            || self.store_unavailable.load(Ordering::SeqCst)
-        {
+        let dispatch = if self.pool.is_none() || self.store_unavailable.load(Ordering::SeqCst) {
             "unavailable"
         } else if self.is_draining() {
             "draining"
