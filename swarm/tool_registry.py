@@ -184,7 +184,27 @@ def _plan_of(task_id: str) -> str | None:
     return _audit_id(row[0]) if row else None
 
 
-def _audit_call(name: object, caller: object, payload: object, result: object, started: float) -> None:
+def _audit_reason(result: object, *, registry_produced: bool = False) -> str | None:
+    """The registry-generated refusal reason for the audit row, for registry-produced INVALID_INPUT / UNAUTHORIZED
+    results only (refused before the handler ran): schema, envelope-parser and caller text (field names and
+    constraint text, never a payload value), redacted and bounded to 200 chars. Handler-returned text is never
+    captured: a handler can echo adversarial payload values into its message, and redact_text only drops
+    secret-shaped text, so a non-secret echoed value would land verbatim in the audit row. Any other state, or a
+    missing/blank reason, yields None and the row keeps its previous shape."""
+    if not registry_produced or not isinstance(result, dict) or result.get("state") not in ("INVALID_INPUT", "UNAUTHORIZED"):
+        return None
+    text = result.get("reason") or result.get("message")
+    if not isinstance(text, str) or not text.strip():
+        return None
+    from swarm.redact import redact_text
+
+    text = text.strip()
+    if redact_text(text) != text:  # anything redactable (a secret-shaped name, a token) drops the reason wholesale
+        return None
+    return text[:200]
+
+
+def _audit_call(name: object, caller: object, payload: object, result: object, started: float, *, registry_produced: bool = False) -> None:
     """One local-only `swarm.tool.call` run-log row per registry call (SEC-03): names, state and duration, never a payload
     value. The ids come from the run's env (SWARM_CORRELATION_ID, SWARM_TASK_ID), which an agent session does not inherit
     (the runner strips them), so the fallbacks are the call's own `task_id` / `correlation_id` identifiers, the plan of that
@@ -203,6 +223,9 @@ def _audit_call(name: object, caller: object, payload: object, result: object, s
         }
         if state not in ("SUCCESS", "PARTIAL_SUCCESS"):
             body["error_state"] = state
+            reason = _audit_reason(result, registry_produced=registry_produced)
+            if reason is not None:
+                body["reason"] = reason
         named = payload if isinstance(payload, dict) else {}
         task = _audit_id(os.environ.get("SWARM_TASK_ID")) or _audit_id(named.get("task_id"))
         corr = _audit_id(os.environ.get("SWARM_CORRELATION_ID")) or _audit_id(named.get("correlation_id"))
@@ -234,9 +257,93 @@ def call_tool(
     existed = _state_dir_exists()
     seen: dict[str, object] = {}
     result = _call_tool(name, caller, payload, timeout_s=timeout_s, path=path, data=data, seen=seen)
+    result = _enforce_tagged_result(name, caller, result)
     if existed or seen.get("tier") == "WRITE":  # a READ call never creates the state dir, not even for its own audit row
-        _audit_call(name, caller, payload, result, started)
+        _audit_call(name, caller, payload, result, started, registry_produced=not seen.get("handler_invoked"))
     return result
+
+
+def _enforce_tagged_result(name: str, caller: str, result: dict[str, Any]) -> dict[str, Any]:
+    """Tagged-shape enforcement at the call boundary (PR-4; scheme layer 3 in docs/xml-tag-scheme.md).
+
+    Every result `call_tool` returns is rendered through `render_call_result` and verified with the strict,
+    fail-closed envelope parser before the call is reported: a result that cannot be carried in a conforming
+    `<TOOL_ENVELOPE version="1">` document — or whose envelope does not round-trip the result it carries — is
+    refused as DEPENDENCY_UNAVAILABLE with the parser's reason, and the refusal is what the audit row records.
+    Before this enforcement the envelope was an opt-in adapter at individual callers and `call_tool` never
+    consulted the scheme: a call could succeed end-to-end with no tagged shape produced or checked anywhere.
+    That legacy untagged path is removed — conformance is now a condition of a call being reported at all.
+    The returned dict itself is unchanged (hosts and tests consume it, per the omp bridge contract); the
+    envelope stays the agent-facing rendering of the same result, now guaranteed conforming.
+
+    One representability limit, recorded not hidden: XML 1.0 text cannot carry control characters other than
+    tab/LF/CR at all, and the envelope renderer inserts a failure result's `message` as raw text — so a handler
+    that echoes adversarial input (NUL, ESC, …) into a message renders a document the strict parser refuses.
+    Such a result is verified against its XML-safe rendering (those characters replaced with U+FFFD, the only
+    way such text can be carried in XML) and the handler's own result is reported unaltered: the JSON result
+    is the definition of record, and refusing the call would misreport a working tool as crashed. The raw
+    rendering gap itself belongs to the envelope layer (`swarm/tool_envelope.py`, outside PR-4's file list)
+    and is recorded as a follow-up finding in the PR body.
+    """
+    from swarm.tool_envelope import EnvelopeError, parse_envelope, render_call_result
+
+    def verify(candidate: dict[str, Any]) -> str | None:
+        """None when `candidate` renders to a conforming envelope that round-trips it, else the refusal message."""
+        try:
+            parsed = parse_envelope(render_call_result(name, caller, candidate))
+        except EnvelopeError as exc:
+            return f"call result does not conform to the XML tag scheme: {exc}"
+        except Exception as exc:  # noqa: BLE001 - any other render/parse failure (e.g. TypeError serializing an unusual result) is still a non-conforming result, refused rather than crashing the call
+            return f"call result does not conform to the XML tag scheme: {exc}"
+        if candidate.get("state") in ("SUCCESS", "PARTIAL_SUCCESS"):
+            carried = parsed.get("result")
+            try:
+                carried_result = json.loads(carried) if isinstance(carried, str) else None
+            except json.JSONDecodeError:
+                carried_result = None
+            if carried_result != candidate:
+                return "call result does not round-trip through its XML tag envelope"
+        return None
+
+    problem = verify(result)
+    if problem is None:
+        return result
+    safe = _xml_safe(result)
+    if safe != result and verify(safe) is None:
+        return result
+    return {"state": "DEPENDENCY_UNAVAILABLE", "message": problem}
+
+
+_XML_INVALID = re.compile(r"[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]")
+
+
+def _xml_safe(value: Any) -> Any:
+    """`value` with every character XML 1.0 forbids in text (control characters, U+FFFE/U+FFFF, lone surrogates)
+    replaced by U+FFFD, recursively over dict keys/values and lists. JSON-shaped values only; anything else is
+    returned as-is. Used solely to verify a result's envelope rendering (see `_enforce_tagged_result`)."""
+    if isinstance(value, str):
+        return _XML_INVALID.sub("\uFFFD", value)
+    if isinstance(value, dict):
+        return {(_xml_safe(key) if isinstance(key, str) else key): _xml_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_xml_safe(item) for item in value]
+    return value
+
+
+def _untagged_payload_message(payload: object) -> str:
+    """Why a non-object payload is refused. The call shape is the JSON object the tool's input_schema declares
+    (definitions stay JSON under the scheme; XML is the envelope). A string carrying XML is checked against the
+    scheme's envelope grammar so a malformed tagged document names its own defect; a well-formed envelope is a
+    call *result*, not a call input, and is refused as such."""
+    if isinstance(payload, str) and payload.lstrip().startswith("<"):
+        from swarm.tool_envelope import EnvelopeError, parse_envelope
+
+        try:
+            parse_envelope(payload)
+        except EnvelopeError as exc:
+            return f"malformed tagged input: {exc}"
+        return "a TOOL_ENVELOPE document is a call result, not a call input: pass the tool input as a JSON object"
+    return "payload must be an object"
 
 
 def _state_dir_exists() -> bool:
@@ -278,7 +385,7 @@ def _call_tool(
             "reason": "caller is not permitted",
         }
     if not isinstance(payload, dict):
-        return {"state": "INVALID_INPUT", "field": "payload", "message": "payload must be an object"}
+        return {"state": "INVALID_INPUT", "field": "payload", "message": _untagged_payload_message(payload)}
     field_errors = _payload_errors(tool.get("input_schema") or {}, payload)
     if field_errors:
         field, message = field_errors[0]
@@ -286,6 +393,8 @@ def _call_tool(
     limit = tool["timeout_s"] if timeout_s is None else timeout_s
     try:
         fn = _import_handler(tool["handler"])
+        if seen is not None:
+            seen["handler_invoked"] = True  # from here the result is handler-produced: its text is never audit-captured
         with caller_scope(caller):
             raw = invoke_bounded(fn, payload, float(limit))
     except Waiting:
