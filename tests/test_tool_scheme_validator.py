@@ -261,6 +261,36 @@ def test_duplicate_agent_prefix_files_both_validated():
     assert any("missing tag <OUTPUTS>" in p for p in report["inventory_problems"] + report["nonconforming"].get("be_route_norm", []))
 
 
+def test_prompt_layer_truncated_block_names_missing_closing_tag():
+    text = _inventory().rsplit("</TOOL_INVENTORY>", 1)[0]
+    assert "TOOL_INVENTORY" in text and "</TOOL_INVENTORY>" not in text
+    problems = validate_prompt_inventories([text])
+    assert any("missing closing tag" in p for p in problems["<TOOL_INVENTORY>"])
+
+
+def test_result_layer_failed_without_error_is_named():
+    text = _envelope().replace("<STATUS>succeeded</STATUS>", "<STATUS>failed</STATUS>")
+    # remove ERROR if present, keep STATUS not succeeded
+    problems = validate_result_envelope(text)
+    assert any("ERROR is required" in p for p in problems)
+
+
+def test_result_layer_succeeded_with_error_is_named():
+    text = _envelope().replace("</TOOL_ENVELOPE>", "  <ERROR code=\"x\" category=\"retryable\" retryable=\"true\" side_effects=\"none\">oops</ERROR>\n</TOOL_ENVELOPE>")
+    problems = validate_result_envelope(text)
+    assert any("ERROR is forbidden" in p for p in problems)
+
+
+def test_duplicate_prefix_filename_keys_both_validated():
+    good = _prompt_text()
+    bad = _inventory([c for c in CHILDREN if c != "OUTPUTS"])
+    report = conformance_report([_tool()], {"A05-src.md": good, "A05-gen.md": bad})
+    assert any("missing tag <OUTPUTS>" in p for p in report["inventory_problems"] + report["nonconforming"].get("be_route_norm", []))
+    # single-stem keys "A05.md" still derive agent A05
+    report2 = conformance_report([_tool()], {"A05.md": _prompt_text()})
+    assert report2["conforming"] == ["be_route_norm"]
+
+
 def test_validate_scheme_cli_is_report_only():
     env = dict(os.environ)
     env["SWARM_PURE_PYTHON"] = "1"

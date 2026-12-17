@@ -1,28 +1,78 @@
 {
-  "briefHash": "6dbac45922aa28db4e8e104c86a7afc81b3b4e1e9422eeb2c28c15cbb6065968",
+  "briefHash": "487517df224b0a06a8ae3639f24ae6b95cf0539d6a12d1a94077d26ff3c538ea",
   "verdict": {
-    "briefHash": "6dbac45922aa28db4e8e104c86a7afc81b3b4e1e9422eeb2c28c15cbb6065968",
+    "briefHash": "487517df224b0a06a8ae3639f24ae6b95cf0539d6a12d1a94077d26ff3c538ea",
     "repo": "swcstudiospace/swarm",
     "pr": 156,
-    "headSha": "5506395a558371a013263e55923658300456580a",
+    "headSha": "2155da2409d651e73f9c3e4204771d215d285199",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 2,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
+      "openMajors": 3,
       "openMinors": 0,
       "openNits": 0,
       "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 156,
+        "headSha": "2155da2409d651e73f9c3e4204771d215d285199",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/tool_registry.py stores prompt_texts keyed by prompt_file.name (e.g. \"A05-foo.md\" or \"A05.md\"), but conformance_report documents the map as agent id -> text and derives agent_id via prompt_key.s",
+        "body": "swarm/tool_registry.py stores prompt_texts keyed by prompt_file.name (e.g. \"A05-foo.md\" or \"A05.md\"), but conformance_report documents the map as agent id -> text and derives agent_id via prompt_key.split(\"-\",1)[0]; for files without a hyphen (e.g. \"A05.md\") the key becomes \"A05.md\" not \"A05\", so expected permitted-callers lookup uses the wrong agent id and validate_agent_tools_xml can falsely report registry_tools mismatches. Live test uses path.stem.split(\"-\",1)[0], masking the CLI divergence.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 156,
+        "headSha": "2155da2409d651e73f9c3e4204771d215d285199",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "conformance_report only marks layer_bad for per-tool keys; inventory-level problems keyed by <TOOL_INVENTORY>/<TOOL_CATALOG> (count mismatch, malformed XML, unknown inventory tag) never increment laye",
+        "body": "conformance_report only marks layer_bad for per-tool keys; inventory-level problems keyed by <TOOL_INVENTORY>/<TOOL_CATALOG> (count mismatch, malformed XML, unknown inventory tag) never increment layer_bad, so headline layers[].nonconforming stays 0 even when the catalog/prompt render is non-conforming at inventory level.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 156,
+        "headSha": "2155da2409d651e73f9c3e4204771d215d285199",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "When prompt_texts is non-empty but no TOOL_INVENTORY block parses successfully, inventory_parsed_ok stays False and conformance_report skips adding the per-tool \"no <TOOL> entry in any agent prompt TO",
+        "body": "When prompt_texts is non-empty but no TOOL_INVENTORY block parses successfully, inventory_parsed_ok stays False and conformance_report skips adding the per-tool \"no <TOOL> entry in any agent prompt TOOL_INVENTORY\" problem for every tool (if prompt_texts and not inventory_parsed_ok: continue). A wholly malformed prompt layer therefore hides per-tool absence instead of naming it as the spec requires.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
@@ -32,7 +82,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 5 confidence 0.88"
+        "detail": "score 4 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -61,8 +111,8 @@
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,33 +211,31 @@
         }
       ]
     },
-    "synthesisAt": 1797461338336,
-    "signature": "20a4a5f2cedd6c8cfa3bbdf245171a859419f8a03952907d29ee91ba9c3bdff0"
+    "synthesisAt": 1797466997466,
+    "signature": "d5eb52fe1467f18539251a47f5e49d6abc5223f0b8b2a3c0198ec03c675dda3c"
   },
   "panelScore": {
-    "score": 4,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 3,
     "openMinors": 0,
     "openNits": 0,
     "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 2,
+    "openMajors": 0,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -215,10 +263,14 @@
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "|correctness|When prompt_texts is non-empty but no TOOL_INVENTORY block parses successfully, inventory_parsed_ok stays False and conf",
+      "|correctness|conformance_report only marks layer_bad for per-tool keys; inventory-level problems keyed by <TOOL_INVENTORY>/<TOOL_CATA",
+      "|correctness|swarm/tool_registry.py stores prompt_texts keyed by prompt_file.name (e.g. \"A05-foo.md\" or \"A05.md\"), but conformance_re"
+    ],
     "incumbentOnly": [
       "swarm/tool_registry.py|correctness|validate-scheme CLI keys prompt_texts by prompt_file.stem, so generated copies sharing an agent prefix (e.g. A05-....md ",
-      "swarm/tool_xml.py|correctness|_extract_block grabs first TOOL_INVENTORY block via text.find; a truncated block without its closing tag returns None an",
+      "swarm/tool_xml.py|correctness|_extract_block grabs the first TOOL_INVENTORY block via text.find; a truncated block without its closing tag returns Non",
       "swarm/tool_xml.py|correctness|conformance_report marks layer_bad['catalog'] for every tool when a CATALOG_KEY problem exists (layer_bad['catalog'].upd",
       "swarm/tool_xml.py|correctness|validate_result_envelope only checks STATUS/TOOL required and order over seen tags; it never checks ERROR present exactl"
     ]
@@ -233,9 +285,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 3,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -261,7 +313,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-156-5506395a5583",
+    "runId": "ci-swcstudiospace/swarm-156-2155da2409d6",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

@@ -247,6 +247,13 @@ def _extract_block(text: str, root_tag: str) -> str | None:
     return text[start:end + len(close_marker)]
 
 
+def _missing_close_tag(text: str, root_tag: str) -> bool:
+    """True when the block opens but its closing tag never appears (truncated)."""
+    if (LT + root_tag) not in text:
+        return False
+    return (LT + "/" + root_tag + GT) not in text
+
+
 def validate_prompt_inventories(texts: Iterable[str]) -> dict[str, list[str]]:
     """Prompt-layer problems per tool name over the given prompt texts.
 
@@ -270,6 +277,9 @@ def validate_prompt_inventories(texts: Iterable[str]) -> dict[str, list[str]]:
         block = _extract_block(text, "TOOL_INVENTORY")
         if block is None:
             add(INVENTORY_KEY, "prompt layer: no TOOL_INVENTORY block found")
+            continue
+        if _missing_close_tag(text, "TOOL_INVENTORY"):
+            add(INVENTORY_KEY, "prompt layer: TOOL_INVENTORY block is truncated (missing closing tag </TOOL_INVENTORY>)")
             continue
         example_spans = [m.span() for m in re.finditer(LT + "EXAMPLE" + GT + ".*?" + LT + "/EXAMPLE" + GT, block, re.S)]
         for match in re.finditer(re.escape(LT + "![CDATA["), block):
@@ -440,7 +450,7 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
     for key, found in catalog_problems.items():
         for problem in found:
             add(key, problem)
-            if key in by_name:
+            if key in by_name and key not in (CATALOG_KEY, INVENTORY_KEY):
                 layer_bad["catalog"].add(key)
 
     # Prompt layer: TOOL_INVENTORY grammar per tool, plus each agent's
@@ -450,6 +460,8 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
     in_inventory: set[str] = set()
     inventory_parsed_ok = False
     for text in prompt_texts.values():
+        if _missing_close_tag(text, "TOOL_INVENTORY"):
+            continue
         block = _extract_block(text, "TOOL_INVENTORY")
         if block is not None:
             import xml.etree.ElementTree as ET
@@ -469,13 +481,14 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
     for key, found in inventory_problems.items():
         for problem in found:
             add(key, problem)
-            if key in by_name:
+            if key in by_name and key not in (CATALOG_KEY, INVENTORY_KEY):
                 layer_bad["prompt"].add(key)
     block_problems: dict[str, list[str]] = {}
     for prompt_key, text in sorted(prompt_texts.items()):
         if LT + "registry_tools " not in text:
             continue
-        agent_id = prompt_key.split("-", 1)[0] if "-" in prompt_key else prompt_key
+        _stem = prompt_key[: -len(".md")] if prompt_key.endswith(".md") else prompt_key
+        agent_id = _stem.split("-", 1)[0] if "-" in _stem else _stem
         expected = sorted(
             name for name, tool in by_name.items() if agent_id in (tool.get("permitted_callers") or [])
         )
