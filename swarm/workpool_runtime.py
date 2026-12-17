@@ -40,6 +40,7 @@ Python-side execution the server's dispatch ultimately forms pools through
 """
 from __future__ import annotations
 
+import importlib
 import os
 import signal
 import threading
@@ -198,11 +199,14 @@ class _LaneRun:
 
 
 def _kill_group(pgid: int, sig: int) -> None:
-    """Process-group signal, via the runner's own helper when importable."""
-    try:
-        from scripts.swarm_run import kill_group
+    """Process-group signal, via the runner's own helper when importable.
 
-        kill_group(pgid, sig)
+    The runner module is loaded dynamically: scripts/ is not part of the
+    typed swarm package, and a static import would drag the whole runner
+    into the package's import graph (and its strict type check)."""
+    try:
+        runner = importlib.import_module("scripts.swarm_run")
+        runner.kill_group(pgid, sig)
     except Exception:  # noqa: BLE001 - fall back to the bare syscall
         try:
             os.killpg(pgid, sig)
@@ -211,10 +215,10 @@ def _kill_group(pgid: int, sig: int) -> None:
 
 
 def _default_pool_factory(max_workers: int, name: str) -> Any:
-    """The production execution pool: ``scripts/swarm_run.py``'s WorkerPool."""
-    from scripts.swarm_run import WorkerPool
-
-    return WorkerPool(max_workers, name)
+    """The production execution pool: ``scripts/swarm_run.py``'s WorkerPool
+    (loaded dynamically — see `_kill_group`)."""
+    runner = importlib.import_module("scripts.swarm_run")
+    return runner.WorkerPool(max_workers, name)
 
 
 def form_workpool(store: Any, pool_id: str, correlation_id: str, lanes: Iterable[LaneTask], *,
