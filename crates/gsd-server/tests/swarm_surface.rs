@@ -109,7 +109,7 @@ async fn call_raw(router: Router, uri: &str, raw: &str) -> (StatusCode, Value) {
     let request = Request::builder()
         .method("POST")
         .uri(uri)
-        .header("authorization", "Bearer [REDACTED]")
+        .header("authorization", "Bearer test-token")
         .header("content-type", "application/json")
         .body(Body::from(raw.to_string()))
         .expect("request builds");
