@@ -7,6 +7,8 @@ binary of ``gsd-adapter``. Each workspace member crate (from
 ``cargo metadata --no-deps``) is classified as:
 
 - ``native``: the crate name appears in ``swarm/_native.pyi``;
+- ``nif``: the crate is loaded by the Elixir/Phoenix control plane
+  (``crate: :<name>`` in ``elixir/swarm_control/lib/swarm_control/native.ex``);
 - ``engine``: the crate is ``gsd-adapter`` (owner of the ``gsd_engine``
   binary) or a direct dependency of it per cargo metadata;
 - ``library``: a dependency of a door crate (transitively, through other
@@ -43,6 +45,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT = Path("docs") / "crate-reachability.json"
 NATIVE_STUB = Path("swarm") / "_native.pyi"
+NIF_LOADER = Path("elixir") / "swarm_control" / "lib" / "swarm_control" / "native.ex"
 ENGINE_CRATE = "gsd-adapter"
 ENGINE_BINARY = "gsd_engine"
 
@@ -108,6 +111,11 @@ def reachability(root: Path) -> dict:
     except (OSError, UnicodeDecodeError) as exc:
         raise ReachabilityError(f"{NATIVE_STUB} unreadable ({type(exc).__name__})") from exc
 
+    try:
+        nif_text = (root / NIF_LOADER).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        nif_text = ""
+
     # Workspace-internal, non-dev dependencies: crate -> its dependencies,
     # and the reverse map crate -> the crates that depend on it.
     deps: dict[str, list[str]] = {}
@@ -137,6 +145,8 @@ def reachability(root: Path) -> dict:
     for name in sorted(names):
         if name in stub_text:
             door[name], via[name] = "native", str(NATIVE_STUB)
+        elif nif_text and f"crate: :{name.replace('-', '_')}" in nif_text:
+            door[name], via[name] = "nif", str(NIF_LOADER)
     door[ENGINE_CRATE], via[ENGINE_CRATE] = "engine", ENGINE_BINARY
     for dep_name in deps[ENGINE_CRATE]:
         if dep_name not in door:

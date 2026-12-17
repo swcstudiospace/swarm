@@ -102,8 +102,8 @@
     },
     {
       "crate": "gsd-server",
-      "door": "none",
-      "via": ""
+      "door": "library",
+      "via": "gsd_nif"
     },
     {
       "crate": "gsd-state",
@@ -114,6 +114,11 @@
       "crate": "gsd-taskwriter",
       "door": "engine",
       "via": "gsd_engine"
+    },
+    {
+      "crate": "gsd_nif",
+      "door": "nif",
+      "via": "elixir/swarm_control/lib/swarm_control/native.ex"
     }
   ],
   "excluded": [
@@ -129,7 +134,6 @@
     }
   ],
   "unwired": [
-    "gsd-guest",
-    "gsd-server"
+    "gsd-guest"
   ]
 }

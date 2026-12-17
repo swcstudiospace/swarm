@@ -47,6 +47,9 @@ class Stub(BaseHTTPRequestHandler):
             self._send(302, {"error": "redirect"}, {"Location": "/health"})
         elif self.path == "/v1/metrics":
             self._send(200, {"admitted": 3, "in_flight": 1})
+        elif self.path.endswith("/circuit"):
+            self._send(200, {"key": "alpha", "state": "closed", "consecutive_failures": 0, "failures_total": 0,
+                             "successes_total": 0, "rejections_total": 0, "remaining_cooldown_ms": 0})
         elif self.path.endswith("/m-pending/result"):
             if Stub.pending_polls > 0:
                 Stub.pending_polls -= 1
@@ -69,10 +72,13 @@ class Stub(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         if not self._auth():
             return
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.path == "/threads":
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+        body = json.loads(raw) if raw else {}
+        if self.path == "/threads" or self.path.endswith("/threads"):
             code = {"dup": 409, "busy": 503, "full": 429, "slow": 504}.get(body["id"], 201)
             self._send(code, {"error": "x"} if code != 201 else {"id": body["id"]}, {"Retry-After": "1"} if code in (429, 503) else None)
+        elif self.path.endswith("/circuit/reset"):
+            self._send(200, {"reset": True})
         else:
             self._send(202, {"outcome": "Enqueued", "echo": body["payload"]})
 
@@ -200,3 +206,89 @@ def test_redirects_are_not_followed(client):
     assert body == {"error": "redirect"}
     assert Stub.seen_paths == ["/redirect"]
     assert Stub.seen_auth == [f"Bearer {TOKEN}"]
+
+
+def test_project_scoped_routes_and_circuit(client):
+    proj = GsdServerClient(client._base, TOKEN, timeout_s=5, project="alpha")
+    Stub.seen_paths.clear()
+    proj.open_thread("t1", "coder")
+    proj.submit("t1", msg_id="m-pending", session_id="s", payload="p")
+    Stub.pending_polls = 0
+    assert proj.result("t1", "m-pending") == Outcome("ok", payload="done")
+    assert proj.cancel_thread("t1") == {"removed": 1, "signalled": 0}
+    assert proj.circuit_state()["state"] == "closed"
+    assert proj.reset_circuit() is True
+    assert Stub.seen_paths == [
+        "/v1/projects/alpha/threads",
+        "/v1/projects/alpha/threads/t1/messages",
+        "/v1/projects/alpha/threads/t1/messages/m-pending/result",
+        "/v1/projects/alpha/threads/t1",
+        "/v1/projects/alpha/circuit",
+        "/v1/projects/alpha/circuit/reset",
+    ]
+
+
+def test_unscoped_client_keeps_legacy_routes_and_circuit_defaults_to_default_project(client):
+    assert client.project is None
+    Stub.seen_paths.clear()
+    client.open_thread("t1", "coder")
+    assert "/threads" in Stub.seen_paths
+    assert client.circuit_state()["state"] == "closed"
+    assert "/v1/projects/default/circuit" in Stub.seen_paths
+
+
+@pytest.mark.parametrize("bad", ["", ".", "..", "a" * 65, "bad name", "bad/name", "bad!x"])
+def test_invalid_project_name_raises_value_error(bad):
+    with pytest.raises(ValueError):
+        GsdServerClient("http://127.0.0.1:1", TOKEN, project=bad)
+
+
+def test_breaker_gates_requests_and_records_failures(client):
+    from swarm.circuit_breaker import CircuitBreaker
+
+    breaker = CircuitBreaker(failure_threshold=2, cooldown_s=60.0, use_native=False)
+    gated = GsdServerClient(client._base, TOKEN, timeout_s=5, breaker=breaker)
+    with pytest.raises(SwarmError):
+        gated.open_thread("busy", "coder")  # 503 -> failure recorded
+    assert breaker.snapshot("gsd-server")["failures_total"] == 1
+    with pytest.raises(SwarmError):
+        gated.open_thread("busy", "coder")
+    assert breaker.state("gsd-server") == "open"
+    before = len(Stub.seen_paths)
+    with pytest.raises(SwarmError) as e:
+        gated.open_thread("ok", "coder")
+    assert e.value.code is ErrorCode.E_CAPACITY
+    assert len(Stub.seen_paths) == before  # gated before reaching the server
+
+
+def test_half_open_trial_resolves_on_a_4xx(client):
+    from swarm.circuit_breaker import CircuitBreaker
+
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_s=0.0, use_native=False)
+    gated = GsdServerClient(client._base, TOKEN, timeout_s=5, breaker=breaker)
+    with pytest.raises(SwarmError):
+        gated.open_thread("busy", "coder")  # 503 -> opens the circuit
+    assert breaker.state("gsd-server") == "open"
+    with pytest.raises(SwarmError):
+        gated.open_thread("dup", "coder")  # cooldown 0 -> half-open trial; 409 resolves it
+    assert breaker.state("gsd-server") == "closed"
+
+
+def test_project_name_with_trailing_newline_is_rejected():
+    with pytest.raises(ValueError):
+        GsdServerClient("http://127.0.0.1:1", TOKEN, project="abc\n")
+
+
+def test_circuit_control_routes_bypass_the_local_breaker_and_clear_it(client):
+    from swarm.circuit_breaker import CircuitBreaker
+
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_s=60.0, use_native=False)
+    gated = GsdServerClient(client._base, TOKEN, timeout_s=5, breaker=breaker)
+    with pytest.raises(SwarmError):
+        gated.open_thread("busy", "coder")
+    assert breaker.state("gsd-server") == "open"
+    Stub.seen_paths.clear()
+    assert gated.reset_circuit() is True
+    assert breaker.state("gsd-server") == "closed"
+    assert gated.circuit_state()["state"] == "closed"
+    assert Stub.seen_paths == ["/v1/projects/default/circuit/reset", "/v1/projects/default/circuit"]

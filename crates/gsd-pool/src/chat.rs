@@ -293,6 +293,16 @@ impl ChatPool {
         })
     }
 
+    /// The runtime configuration this pool was started with.
+    pub fn runtime_config(&self) -> &ChatRuntimeConfig {
+        &self.config
+    }
+
+    /// The budget port this pool's runtime was started with.
+    pub fn budget_port(&self) -> Arc<dyn BudgetPort> {
+        self.runtime.budget()
+    }
+
     /// Opens a live thread with the caller's `id` and the given subagent type. Its message queue
     /// opens with it.
     ///

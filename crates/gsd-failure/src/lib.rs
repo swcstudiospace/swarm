@@ -4,10 +4,12 @@
 //! ([`FailureIsolation::retry`], [`CircuitBreaker`]); dead-letter queues and graceful
 //! degradation remain declarations for later phases.
 
+pub mod circuit;
 pub mod error_taxonomy_map;
 pub mod isolation;
 pub mod taxonomy;
 
+pub use circuit::{BreakerConfig, BreakerRegistry, BreakerSnapshot};
 pub use error_taxonomy_map::{error_code_from_python, ErrorKind};
 pub use isolation::{CircuitBreaker, CircuitState, FailureIsolation, RetryPolicy};
 pub use taxonomy::{ErrorCode, FailureError};

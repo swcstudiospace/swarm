@@ -1,0 +1,136 @@
+# Phoenix control plane (multi-project chat threads)
+
+`elixir/swarm_control` is a Phoenix JSON control plane over the Rust chat-thread runtime. It exposes
+projects, per-project chat threads, message tickets and circuit-breaker state while all state and
+execution stay in Rust. It is **opt-in**: nothing in the swarm runtime talks to it unless
+`SWARM_PHOENIX_URL` is set, and unsetting that variable is the rollback.
+
+## 1. Architecture
+
+```
+HTTP client (swarm/phoenix_client.py, omp/src/phoenix.ts)
+  -> SwarmControl.Endpoint (Bandit, loopback 127.0.0.1:4041)
+  -> SwarmControl.Router (JSON parsers + SwarmControl.Auth bearer plug)
+  -> SwarmControl.ProjectController
+  -> SwarmControl.Projects (context, Jason decoding, E-* -> HTTP status mapping)
+  -> SwarmControl.Native (Rustler NIF, crate gsd_nif in crates/gsd-nif)
+  -> gsd-server projects::ProjectRegistry
+  -> gsd-pool ChatPool
+```
+
+The PyO3 path is separate and does not cross Elixir: `swarm._native` (crate `gsd-python`) binds the
+same Rust pool directly into Python for the stdlib-only runtime (`swarm/`). The Phoenix path exists
+for multi-project isolation and HTTP clients (omp, other terminals); both paths rest on the same
+Rust crates.
+
+Two clients speak the HTTP API:
+
+| Client | File | Notes |
+|---|---|---|
+| Python | `swarm/phoenix_client.py` | Stdlib only; loopback-only, no redirects, 1 MiB response cap, `timeout` seconds (default 5.0) |
+| omp / TypeScript | `omp/src/phoenix.ts` | Fire-and-forget trigger from `before_agent_start` steering and `/swarm` dispatch; 2 s abort per request; never throws |
+
+`PhoenixClient.trigger(project, payload=...)` opens the project's thread (tolerating `409` when it
+already exists) and submits one message ticket. `triggerPhoenix({task, workspace, ...})` in omp does
+the same with one `omp.trigger` JSON payload (`{kind, task, workspace}`) on the project derived from
+the workspace basename.
+
+## 2. Endpoints
+
+All routes serve JSON. `/api` routes require `Authorization: Bearer <token>`; the expected token is
+`SWARM_PHOENIX_TOKEN`, else `config :swarm_control, :api_token`. With neither set the plug fails
+closed: every `/api` request answers 401, so the control plane never runs unauthenticated.
+
+| Method | Path | Body | Success | Notes |
+|---|---|---|---|---|
+| `GET` | `/health` | — | `200 {"status":"ok"}` | No auth required |
+| `GET` | `/api/projects` | — | `200 {"projects":[...]}` | Project summaries |
+| `DELETE` | `/api/projects/:project` | — | `200 {"removed":bool}` | Removes the project |
+| `POST` | `/api/projects/:project/threads` | `{"id","subagent_type"}` | `201 {"id"}` | `409` when the thread exists |
+| `DELETE` | `/api/projects/:project/threads/:thread` | — | `200 {"deleted":true}` | Removes/cancels the thread |
+| `POST` | `/api/projects/:project/threads/:thread/messages` | `{"msg_id","session_id","payload"}` | `202 {"msg_id","thread_id","outcome"}` | `payload` is a string |
+| `GET` | `/api/projects/:project/threads/:thread/messages/:msg_id/result` | — | `200 {"payload"}`, `{"failed"}`, `{"cancelled":true}`, or `202 {"pending":true}` | `404` for an unknown ticket |
+| `GET` | `/api/projects/:project/circuit` | — | `200` circuit snapshot | Per-project breaker |
+| `POST` | `/api/projects/:project/circuit/reset` | — | `200 {"reset":true}` | Closes the breaker |
+
+Error bodies are `{"error":"E-...: message"}`. Native wire codes map to HTTP statuses: `E-INPUT`
+400, `E-NOTFOUND` 404, `E-CONFLICT` 409, `E-CAPACITY` 429, `E-CIRCUIT` 503 (with `Retry-After` and
+`retry_after_ms` in the body), `E-POLICY` 403, other codes 400. Clients map `401`/`403` to
+`E-POLICY`, `429`/`503` to `E-CAPACITY`, `504` to `E-TIMEOUT`, `400`/`404`/`409` to `E-INPUT` and
+anything else to `E-DEP`.
+
+Project names are single path segments (`[A-Za-z0-9._-]{1,64}`, never `.` or `..`); thread,
+message, session and subagent identifiers are `[A-Za-z0-9_-]{1,128}`. Both clients reject invalid
+values before any request (Python raises `ValueError`; omp sanitises the project name and skips).
+
+## 3. Environment variables
+
+| Variable | Read by | Meaning |
+|---|---|---|
+| `SWARM_PHOENIX_URL` | Python client, omp trigger | Opt-in control-plane base URL (default when enabled: `http://127.0.0.1:4041`). Unset/empty disables the trigger and `PhoenixClient.from_env()` returns `None`. Non-loopback URLs are refused. |
+| `SWARM_PHOENIX_ENABLED` | Python `from_env()` | `1` enables the default URL without `SWARM_PHOENIX_URL`. |
+| `SWARM_PHOENIX_TOKEN` | Phoenix `Auth`, both clients | Bearer token for `/api`. In Elixir it overrides `config :swarm_control, :api_token`; empty/absent fails closed (401 on every `/api` route). Clients send `Authorization: Bearer` only when non-empty. |
+| `SWARM_PHOENIX_SECRET_KEY_BASE` | Phoenix endpoint | Endpoint secret (>= 64 bytes), read at boot by `config/runtime.exs`; required outside `MIX_ENV=test` (boot fails closed). The test env uses a test-only value. |
+| `SWARM_PHOENIX_PORT` | Elixir `config/config.exs` | Loopback listener port, default `4041`. |
+| `SWARM_CIRCUIT_FAILURE_THRESHOLD` | Native tuning (deployment) | Names `config :swarm_control, :swarm, failure_threshold`: consecutive failures before a project's circuit opens (native default `5`). |
+| `SWARM_CIRCUIT_COOLDOWN_MS` | Native tuning (deployment) | Names `config :swarm_control, :swarm, cooldown_ms`: open-circuit cooldown before a half-open trial (native default `30000` ms). |
+| `GSD_SERVER_TOKEN` | `gsd-server` standalone | Required bearer token; the standalone server refuses to start without it. The NIF path does not read it. |
+| `GSD_SERVER_PORT` | `gsd-server` standalone | Listen port, default `7878`. |
+| `GSD_SERVER_WORKER_THREADS` | `gsd-server` standalone | Worker threads (`--worker-threads`). |
+| `GSD_SERVER_MAX_IN_FLIGHT` | `gsd-server` standalone | In-flight message budget (`--max-in-flight`). |
+
+The two circuit knobs are read by the Elixir config as `config :swarm_control, :swarm` keys
+(`failure_threshold`, `cooldown_ms` in `elixir/swarm_control/config/config.exs`); map the
+deployment environment variables onto those keys when configuring a release, and leave them unset
+to keep the NIF defaults (5 failures, 30 s cooldown). Worker/max thread tuning uses the same
+config keys (`worker_threads`, `max_threads`).
+
+## 4. Multi-project isolation
+
+Every route is scoped by `:project`. `SwarmControl.Native` holds one process-global
+`ProjectRegistry` (initialised once by the application boot; a second `start/4` is a no-op), and the
+registry creates a separate project — its own thread namespace, ticket table and circuit breaker —
+per project name. Project names therefore isolate tenants within one VM: deleting one project
+(`DELETE /api/projects/:project`) removes only that project's threads and breaker, and a tripped
+breaker on one project never rejects work on another. On the client side the project comes from the
+workspace basename (`phoenixProjectName`), so two omp sessions in different worktrees target
+different projects without any configuration.
+
+## 5. Circuit breaker states
+
+Each project has a three-state breaker around its ChatPool submissions:
+
+| State | Behaviour |
+|---|---|
+| `closed` | Calls are admitted; consecutive failures increment the counter. |
+| `open` | Once consecutive failures reach `failure_threshold`, calls are rejected immediately with `E-CIRCUIT` → HTTP 503 (`Retry-After` seconds and `retry_after_ms` in the body) for `cooldown_ms`. |
+| `half-open` | After the cooldown elapses a trial call is admitted; success closes the breaker and resets the failures, another failure re-opens it and restarts the cooldown. |
+
+The snapshot at `GET /api/projects/:project/circuit` reports the state, consecutive failures and
+remaining cooldown. `POST /api/projects/:project/circuit/reset` closes it immediately (operator
+override after fixing the upstream failure).
+
+## 6. Rollback
+
+The control plane is opt-in and removed from the hot path with one variable:
+
+- Unset `SWARM_PHOENIX_URL` (or blank it) and restart the session: `triggerPhoenix` returns
+  `{ok:false, skipped:true}` without any network call, the omp hooks and `/swarm` fire nothing, and
+  `PhoenixClient.from_env()` returns `None`. The Python scheduler, `gsd-server` and `swarm._native`
+  paths are unchanged and do not depend on Elixir.
+- Stop `elixir/swarm_control` (`mix phx.server`/`iex -S mix`); clients treat refusal/timeout as a
+  best-effort failure and never block or throw.
+- The Phoenix application has no state outside its VM (the NIF registry is in-process), so stopping
+  it needs no data migration.
+
+## 7. Tests
+
+| Suite | Command |
+|---|---|
+| Python client (stub HTTP server) | `pytest -q tests/test_phoenix_client.py` |
+| omp trigger (Bun stub server) | `cd omp && bun test test/phoenix.test.ts` |
+| Elixir ExUnit (Rustler NIF compiled; listener disabled in test env) | `cd elixir/swarm_control && PATH=/opt/elixir-1.17.3/bin:$PATH mix deps.get && PATH=/opt/elixir-1.17.3/bin:$PATH mix test` |
+
+The Elixir suite needs the toolchain under `/opt/elixir-1.17.3/bin` and compiles
+`crates/gsd-nif` in debug mode; the ExUnit tests run with `server: false` and the bearer token
+`test-token` (`config/test.exs`).

@@ -296,6 +296,11 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
+    /// The budget port this runtime was started with.
+    pub(crate) fn budget(&self) -> Arc<dyn BudgetPort> {
+        Arc::clone(&self.shared.budget)
+    }
+
     /// Starts `config.workers` workers that run `executor` under `budget`.
     ///
     /// Returns [`ChatError::WorkerSpawn`] when the operating system refuses a thread. The workers
