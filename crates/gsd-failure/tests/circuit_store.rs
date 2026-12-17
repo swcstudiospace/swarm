@@ -118,12 +118,7 @@ fn concurrent_saves_from_same_process_each_publish_atomically() {
             let store = Arc::clone(&store);
             std::thread::spawn(move || {
                 for n in 0..20 {
-                    let rec = record(
-                        &format!("dep-{i}"),
-                        CircuitState::Closed,
-                        1_000 + n,
-                        n,
-                    );
+                    let rec = record(&format!("dep-{i}"), CircuitState::Closed, 1_000 + n, n);
                     store.save_records(std::slice::from_ref(&rec)).unwrap();
                 }
             })

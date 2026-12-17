@@ -61,10 +61,7 @@ impl BreakerStore {
         let unique = SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .path
-            .with_file_name(format!(
-                ".{file_name}.{}.{unique}.tmp",
-                std::process::id()
-            ));
+            .with_file_name(format!(".{file_name}.{}.{unique}.tmp", std::process::id()));
         let outcome = fs::write(&tmp, encoded).and_then(|()| fs::rename(&tmp, &self.path));
         if outcome.is_err() {
             let _ = fs::remove_file(&tmp);
