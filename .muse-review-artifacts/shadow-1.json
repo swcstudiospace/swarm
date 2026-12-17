@@ -1,19 +1,19 @@
 {
-  "briefHash": "a1d2b551ff6e74c6e83916acf034dfc25a5bd4dc01b55d1e9d78332d3cf60c5c",
+  "briefHash": "75c5c1a377d7a196087fb4018fd0fec9ed6d8d933011f661f187bd560031326b",
   "verdict": {
-    "briefHash": "a1d2b551ff6e74c6e83916acf034dfc25a5bd4dc01b55d1e9d78332d3cf60c5c",
+    "briefHash": "75c5c1a377d7a196087fb4018fd0fec9ed6d8d933011f661f187bd560031326b",
     "repo": "swcstudiospace/swarm",
     "pr": 157,
-    "headSha": "692fa2602ef0c4b7a32f69f35002cb3ae6a5c15f",
+    "headSha": "6c3b4d3671d3b35d972217a2f538a70a6821a5bb",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 1,
-      "openMinors": 0,
+      "openMinors": 2,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 1,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,12 +25,54 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 157,
-        "headSha": "692fa2602ef0c4b7a32f69f35002cb3ae6a5c15f",
+        "headSha": "6c3b4d3671d3b35d972217a2f538a70a6821a5bb",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs health() reports dispatch=\"unavailable\" only when pool is None, but SwarmSurface::open always sets Some and no code ever sets it back to None; a store that becom",
-        "body": "crates/gsd-server/src/swarm_surface.rs health() reports dispatch=\"unavailable\" only when pool is None, but SwarmSurface::open always sets Some and no code ever sets it back to None; a store that becomes unreachable at runtime keeps health reporting \"accepting\" while dispatch fails closed with E_UNAVAILABLE, so the unavailable branch is unreachable in production.",
+        "title": "crates/gsd-server/src/swarm_surface.rs health() reports dispatch=\"unavailable\" only when pool is None, but SwarmSurface::open always sets pool to Some and no code ever sets it back to None except test",
+        "body": "crates/gsd-server/src/swarm_surface.rs health() reports dispatch=\"unavailable\" only when pool is None, but SwarmSurface::open always sets pool to Some and no code ever sets it back to None except test-only unavailable(); if the store becomes unreachable at runtime health keeps reporting \"accepting\"/\"draining\" while dispatch() fails closed with E_UNAVAILABLE, making the documented unavailable branch unreachable in production.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 157,
+        "headSha": "6c3b4d3671d3b35d972217a2f538a70a6821a5bb",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "crates/gsd-server/src/swarm_surface.rs"
+        },
+        "title": "Shared bearer token plus client-authoritative agent/correlation assignment lets any token holder create PLANNED/CLAIMED tasks as any agent with any capability, then downstream scheduler executes them ",
+        "body": "Shared bearer token plus client-authoritative agent/correlation assignment lets any token holder create PLANNED/CLAIMED tasks as any agent with any capability, then downstream scheduler executes them with that agent's privileges (confused-deputy / privilege escalation).\n\nChain: 1. Attacker obtains the single server-wide GSD_SERVER_TOKEN shared by all callers (check_auth is uniform in lib.rs). 2. POST /swarm/dispatch with attacker-chosen agent (e.g. A05/code.write), correlation_id, capability, acceptance fields (DispatchReq in swarm_surface.rs). 3. validate() only checks the agent exists in agents.json and offers the capability — no caller identity, scope, or correlation ownership check. 4. record_dispatch walks CREATED->VALIDATED->PLANNED (plus caller-supplied initial_transition PLANNED->CLAIMED) and commits to shared tasks.db. 5. Downstream executor/scheduler reads tasks.db as authoritative orchestration state (orch_plan path) and runs the task as the forged agent/capability, granting code/tool execution beyond the caller's entitlement.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs: single Option<Arc<String>> token applied uniformly to swarm routes; swarm_surface.rs validate()/record_dispatch(): binding check against agents.json only, agent/correlation_id/title/acceptance are client-supplied with no caller-scope binding\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 157,
+        "headSha": "6c3b4d3671d3b35d972217a2f538a70a6821a5bb",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "crates/gsd-server/src/lib.rs"
+        },
+        "title": "Unauthenticated-by-ownership task read enables enumeration and harvest of workflow identifiers, which then enables injection of forged tasks into victim correlation workflows.",
+        "body": "Unauthenticated-by-ownership task read enables enumeration and harvest of workflow identifiers, which then enables injection of forged tasks into victim correlation workflows.\n\nChain: 1. Attacker with shared token enumerates GET /swarm/tasks/{id} — only bearer+shape check, no ownership/caller-scope check (swarm_surface.rs get_task() + lib.rs swarm_get_task). 2. Harvests victim correlation_id, agent_id, capability, acceptance/title from guessable task ids. 3. POST /swarm/dispatch reusing harvested correlation_id (with new task_id to avoid E_CONFLICT) and attacker-chosen agent/capability, optionally initial_transition=CLAIMED to skip scheduler claim. 4. Injected task lands in victim's correlation in tasks.db; execution layer treats same-correlation tasks as trusted workflow members, executing/smuggling content into victim workflow.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs swarm_get_task: check_auth only then shape-validated lookup; swarm_surface.rs get_task returns correlation_id/agent_id/capability/acceptance to any bearer holder with no ACL, and DispatchReq correlation_id is client-controlled with no binding to task owner\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -48,7 +90,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 4 confidence 0.7"
+        "detail": "score 4 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -58,7 +100,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "2 trio findings"
       },
       {
         "stage": "sca",
@@ -73,7 +115,7 @@
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "2 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -177,17 +219,17 @@
         }
       ]
     },
-    "synthesisAt": 1797465438072,
-    "signature": "d79ce7c13386095df2d804e96829e9b8f9f8b079f7430f13dfebc47eb34e81a7"
+    "synthesisAt": 1797465712997,
+    "signature": "5fd96f4a9fe42f43e4726f3cbb8d24a89add204f555b69c58b9d32913730d185"
   },
   "panelScore": {
-    "score": 4,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 1,
-    "openMinors": 0,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -195,13 +237,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 2,
-    "openMinors": 2,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -224,19 +266,19 @@
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement"
+      "detail": "1 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
+      "crates/gsd-server/src/lib.rs|security|Unauthenticated-by-ownership task read enables enumeration and harvest of workflow identifiers, which then enables injec",
+      "crates/gsd-server/src/swarm_surface.rs|security|Shared bearer token plus client-authoritative agent/correlation assignment lets any token holder create PLANNED/CLAIMED ",
       "|correctness|crates/gsd-server/src/swarm_surface.rs health() reports dispatch=\"unavailable\" only when pool is None, but SwarmSurface:"
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/swarm_surface.rs|correctness|The in-flight admission counter is plain fetch_add/fetch_sub with no cancellation guard. If the dispatch future is dropp",
-      "crates/gsd-server/src/swarm_surface.rs|runtime|record_refusal caps the refusal log at 1024 entries but not per-entry size, contradicting the comment's claim that a cal",
-      "crates/gsd-server/src/swarm_surface.rs|security|GET /swarm/tasks/{id} requires only the shared bearer token and task-id shape, with no ownership or caller-scope check, ",
-      "crates/gsd-server/src/swarm_surface.rs|security|Single server-wide bearer token is shared by all callers but /swarm/dispatch trusts client-supplied agent and correlatio"
+      "crates/gsd-server/src/swarm_surface.rs|correctness|health() reports dispatch=\"unavailable\" only when pool is None, but SwarmSurface::open always sets Some and no code ever",
+      "crates/gsd-server/src/swarm_surface.rs|security|Single server-wide bearer token is the only authorization, but dispatch trusts client-supplied agent and correlation_id "
     ]
   },
   "perLens": [
@@ -263,9 +305,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 2,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -277,7 +319,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-157-692fa2602ef0",
+    "runId": "ci-swcstudiospace/swarm-157-6c3b4d3671d3",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

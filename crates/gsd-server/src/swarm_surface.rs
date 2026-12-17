@@ -298,7 +298,9 @@ pub struct TaskResp {
 #[derive(Debug, Serialize)]
 pub struct SwarmHealth {
     /// `accepting` while dispatches are admitted, `draining` after drain
-    /// begins, `unavailable` when the Task Store cannot be reached.
+    /// begins, `unavailable` when the Task Store cannot be reached (no
+    /// connection, or the last store operation failed; cleared by the next
+    /// successful store operation).
     pub dispatch: String,
     /// Swarm dispatches currently in flight.
     pub in_flight: u64,
@@ -319,6 +321,10 @@ pub struct SwarmSurface {
     in_flight: AtomicU64,
     refusals: AtomicU64,
     refusal_log: Mutex<Vec<String>>,
+    /// Latched store unavailability: set by the last failed store
+    /// operation, cleared by the next successful one, so `health()`
+    /// reflects runtime store failures, not just a missing pool.
+    store_unavailable: AtomicBool,
 }
 
 /// Decrements the in-flight counter when dropped, so a dropped dispatch
@@ -463,6 +469,7 @@ impl SwarmSurface {
             in_flight: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             refusal_log: Mutex::new(Vec::new()),
+            store_unavailable: AtomicBool::new(false),
         }))
     }
 
@@ -478,6 +485,7 @@ impl SwarmSurface {
             in_flight: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             refusal_log: Mutex::new(Vec::new()),
+            store_unavailable: AtomicBool::new(false),
         })
     }
 
@@ -553,9 +561,22 @@ impl SwarmSurface {
         }
     }
 
+    /// Latches store unavailability after a failed store operation so
+    /// health reflects runtime store failures, not just a missing pool.
+    fn mark_store_unavailable(&self) {
+        self.store_unavailable.store(true, Ordering::SeqCst);
+    }
+
+    /// Clears latched store unavailability after a successful store operation.
+    fn mark_store_available(&self) {
+        self.store_unavailable.store(false, Ordering::SeqCst);
+    }
+
     /// Health slice for this surface.
     pub fn health(&self) -> SwarmHealth {
-        let dispatch = if self.pool.is_none() {
+        let dispatch = if self.pool.is_none()
+            || self.store_unavailable.load(Ordering::SeqCst)
+        {
             "unavailable"
         } else if self.is_draining() {
             "draining"
@@ -702,6 +723,11 @@ impl SwarmSurface {
         };
         let result = self.record_dispatch(pool, req).await;
         drop(_in_flight_guard);
+        match &result {
+            Ok(_) => self.mark_store_available(),
+            Err(err) if err.code == "E_UNAVAILABLE" => self.mark_store_unavailable(),
+            Err(_) => {}
+        }
         if let Err(err) = &result {
             self.record_refusal(err);
         }
