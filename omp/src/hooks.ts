@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { swarmRoot } from "./bridge.ts";
 import { callingAgent, sessionAgent } from "./context.ts";
 import { SWARM_SLUGS } from "./guard.ts";
+import { phoenixConfigured, phoenixSessionId, triggerPhoenix } from "./phoenix.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartResult, ExtensionContext } from "./omp-api.ts";
 
 /** Prompts containing these (case-insensitive) are owned by other plugins or explicitly opt out. */
@@ -269,9 +270,28 @@ const DEFAULT_LOG: HookLog = {
  * tool (opts.hasTask === false) the preflight context applies instead.
  * An uplift XML prompt is classified by its <ORIGINAL>, so HOOK-01 agrees with the headless kickoff (WR-01).
  */
+/**
+ * Tells the Phoenix control plane that this session was steered; fire-and-forget and fail-open, so it
+ * never awaits, throws or changes the hook result. Calls the network only when `SWARM_PHOENIX_URL` is set.
+ */
+function notifyPhoenix(
+  text: string,
+  ctx: Pick<ExtensionContext, "sessionManager"> & { cwd?: string },
+  env: Record<string, string | undefined>,
+): void {
+  try {
+    if (!phoenixConfigured(env)) return;
+    void triggerPhoenix({ task: text, workspace: ctx.cwd, sessionId: phoenixSessionId(ctx.sessionManager) }, env).catch(
+      () => {},
+    );
+  } catch {
+    // fail-open: the control-plane trigger never changes the steering decision
+  }
+}
+
 export function swarmContext(
   event: BeforeAgentStartEvent,
-  ctx: Pick<ExtensionContext, "sessionManager">,
+  ctx: Pick<ExtensionContext, "sessionManager"> & { cwd?: string },
   env: Record<string, string | undefined>,
   classify: (prompt: string) => boolean = classifyPrompt,
   log: HookLog = DEFAULT_LOG,
@@ -300,9 +320,13 @@ export function swarmContext(
     log.debug("classifier failed; prompt left untouched", error);
     return undefined;
   }
-  if (opts.hasTask === false) return { systemPrompt: [...prior, SWARM_CONTEXT_PREFLIGHT] };
+  const steered = (part: string): BeforeAgentStartResult => {
+    notifyPhoenix(text, ctx, env);
+    return { systemPrompt: [...prior, part] };
+  };
+  if (opts.hasTask === false) return steered(SWARM_CONTEXT_PREFLIGHT);
   const scope = estimateScope(text);
-  return { systemPrompt: [...prior, scope.files > 3 || scope.lines > 50 ? SWARM_CONTEXT : SWARM_CONTEXT_SOFT] };
+  return steered(scope.files > 3 || scope.lines > 50 ? SWARM_CONTEXT : SWARM_CONTEXT_SOFT);
 }
 
 export interface EngagementRecord {

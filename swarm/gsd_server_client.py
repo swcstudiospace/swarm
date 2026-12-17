@@ -17,6 +17,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -24,12 +25,14 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from .circuit_breaker import CircuitBreaker
 from .errors import ErrorCode, SwarmError
 
 __all__ = ["GsdServerClient", "Outcome"]
 
 DEFAULT_URL = "http://127.0.0.1:7878"
 MAX_RESPONSE_BYTES = 1 << 20
+_PROJECT_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 @dataclass(frozen=True)
@@ -63,8 +66,22 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_308 = _reject
 
 
+def _validate_project_name(project: str) -> str:
+    if not isinstance(project, str) or not _PROJECT_NAME.match(project) or project in (".", ".."):
+        raise ValueError(f"invalid project name {project!r}: expected [A-Za-z0-9._-]{{1,64}}, not '.' or '..'")
+    return project
+
+
 class GsdServerClient:
-    def __init__(self, base_url: str = DEFAULT_URL, token: str | None = None, *, timeout_s: float = 10.0) -> None:
+    def __init__(
+        self,
+        base_url: str = DEFAULT_URL,
+        token: str | None = None,
+        *,
+        timeout_s: float = 10.0,
+        project: str | None = None,
+        breaker: CircuitBreaker | None = None,
+    ) -> None:
         parsed = urllib.parse.urlsplit(base_url)
         if parsed.scheme != "http" or not parsed.hostname or not _is_loopback(parsed.hostname):
             raise SwarmError(ErrorCode.E_POLICY, f"gsd-server is loopback-only; refusing {base_url!r}")
@@ -72,9 +89,13 @@ class GsdServerClient:
             raise SwarmError(ErrorCode.E_POLICY, "GSD_SERVER_TOKEN is required: the server fails closed without bearer auth")
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise SwarmError(ErrorCode.E_INPUT, "timeout_s must be positive")
+        if project is not None:
+            _validate_project_name(project)
         self._base = base_url.rstrip("/")
         self._token = token
         self._timeout = timeout_s
+        self._project = project
+        self._breaker = breaker
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
     @classmethod
@@ -82,9 +103,40 @@ class GsdServerClient:
         source = env if env is not None else dict(os.environ)
         return cls(source.get("GSD_SERVER_URL", DEFAULT_URL), source.get("GSD_SERVER_TOKEN"))
 
+    @property
+    def project(self) -> str | None:
+        """Project scope of this client; ``None`` uses the legacy ``/threads...`` routes."""
+        return self._project
+
+    def _threads(self) -> str:
+        """The threads collection path: project-scoped when ``project`` is set, else legacy."""
+        if self._project is None:
+            return "/threads"
+        return f"/v1/projects/{urllib.parse.quote(self._project, safe='')}/threads"
+
+    def _circuit_path(self) -> str:
+        project = self._project if self._project is not None else "default"
+        return f"/v1/projects/{urllib.parse.quote(project, safe='')}/circuit"
+
     # -- transport ---------------------------------------------------------------------------------------------------
 
     def _request(self, method: str, path: str, body: dict[str, Any] | None = None, *, auth: bool = True) -> tuple[int, Any]:
+        if self._breaker is not None and not self._breaker.allow("gsd-server"):
+            raise SwarmError(ErrorCode.E_CAPACITY, "circuit breaker open for gsd-server")
+        try:
+            status, payload = self._send(method, path, body, auth=auth)
+        except SwarmError:
+            if self._breaker is not None:
+                self._breaker.record_failure("gsd-server")
+            raise
+        if self._breaker is not None:
+            if status >= 500:
+                self._breaker.record_failure("gsd-server")
+            elif 200 <= status < 300:
+                self._breaker.record_success("gsd-server")
+        return status, payload
+
+    def _send(self, method: str, path: str, body: dict[str, Any] | None = None, *, auth: bool = True) -> tuple[int, Any]:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(self._base + path, data=data, method=method)
         if data is not None:
@@ -140,7 +192,7 @@ class GsdServerClient:
         return dict(body)
 
     def open_thread(self, thread_id: str, subagent_type: str) -> None:
-        status, body = self._request("POST", "/threads", {"id": thread_id, "subagent_type": subagent_type})
+        status, body = self._request("POST", self._threads(), {"id": thread_id, "subagent_type": subagent_type})
         if status != 201:
             self._raise_for(status, body, f"open thread {thread_id}")
 
@@ -148,7 +200,7 @@ class GsdServerClient:
         """Returns the server's outcome name (`Enqueued` or `AlreadyAccepted`)."""
         status, body = self._request(
             "POST",
-            f"/threads/{urllib.parse.quote(thread_id, safe='')}/messages",
+            f"{self._threads()}/{urllib.parse.quote(thread_id, safe='')}/messages",
             {"msg_id": msg_id, "session_id": session_id, "payload": payload},
         )
         if status not in (200, 202):
@@ -164,7 +216,7 @@ class GsdServerClient:
         """One poll: the terminal Outcome, or None while pending."""
         status, body = self._request(
             "GET",
-            f"/threads/{urllib.parse.quote(thread_id, safe='')}/messages/{urllib.parse.quote(msg_id, safe='')}/result",
+            f"{self._threads()}/{urllib.parse.quote(thread_id, safe='')}/messages/{urllib.parse.quote(msg_id, safe='')}/result",
         )
         if status == 202:
             return None
@@ -200,7 +252,7 @@ class GsdServerClient:
 
     def cancel_thread(self, thread_id: str) -> dict[str, int]:
         """Cancels a thread; returns how many queued messages were removed and in-flight ones signalled."""
-        status, body = self._request("DELETE", f"/threads/{urllib.parse.quote(thread_id, safe='')}")
+        status, body = self._request("DELETE", f"{self._threads()}/{urllib.parse.quote(thread_id, safe='')}")
         if status != 200:
             self._raise_for(status, body, f"cancel {thread_id}")
         if not isinstance(body, dict):
@@ -211,3 +263,21 @@ class GsdServerClient:
         if not isinstance(removed, list) or not isinstance(signalled, list):
             raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server cancel response has non-list members")
         return {"removed": len(removed), "signalled": len(signalled)}
+
+    def circuit_state(self) -> dict[str, Any]:
+        """Reads the circuit-breaker snapshot for this client's project (``default`` when unscoped)."""
+        status, body = self._request("GET", self._circuit_path())
+        if status != 200:
+            self._raise_for(status, body, "circuit state")
+        if not isinstance(body, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server circuit state has non-dict body")
+        return dict(body)
+
+    def reset_circuit(self) -> bool:
+        """Resets the project's circuit breaker; returns whether the server acknowledged the reset."""
+        status, body = self._request("POST", self._circuit_path() + "/reset")
+        if status != 200:
+            self._raise_for(status, body, "reset circuit")
+        if not isinstance(body, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT, "gsd-server circuit reset has non-dict body")
+        return bool(body.get("reset"))

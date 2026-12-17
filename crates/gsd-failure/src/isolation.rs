@@ -13,7 +13,8 @@ use crate::error_taxonomy_map::backoff_for;
 use crate::taxonomy::{ErrorCode, FailureError};
 
 /// State of a circuit breaker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CircuitState {
     /// Calls flow normally.
     Closed,
@@ -60,6 +61,37 @@ impl CircuitBreaker {
             opened_at: None,
             trial_outstanding: false,
         }
+    }
+
+    /// Number of consecutive failures counted while the circuit has been closed.
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    /// When the circuit last opened, if it has opened since the last close.
+    pub fn opened_at(&self) -> Option<Instant> {
+        self.opened_at
+    }
+
+    /// Time left before an open circuit admits a trial call at `now`.
+    ///
+    /// Returns [`Duration::ZERO`] unless the circuit is [`CircuitState::Open`]; a closed or
+    /// half-open circuit has no cooldown pending.
+    pub fn remaining_cooldown_at(&self, now: Instant) -> Duration {
+        match self.state {
+            CircuitState::Open => {
+                let elapsed = self
+                    .opened_at
+                    .map_or(Duration::ZERO, |opened| now.saturating_duration_since(opened));
+                self.cooldown.saturating_sub(elapsed)
+            }
+            CircuitState::Closed | CircuitState::HalfOpen => Duration::ZERO,
+        }
+    }
+
+    /// Whether a half-open trial call has been admitted and not yet resolved.
+    pub fn is_trial_outstanding(&self) -> bool {
+        self.trial_outstanding
     }
 
     /// Whether a call may proceed at `now`, moving the circuit to [`CircuitState::HalfOpen`] once

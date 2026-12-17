@@ -1,7 +1,7 @@
 """Unit tests for the Graph Quality Gate backend (T2484-be, A05).
 
 Covers API-GsdQualityGate 1.2.0 (18 operations) against the Python oracle
-with native parity where the 29-symbol surface applies. Tests never assume
+with native parity where the 30-symbol surface applies. Tests never assume
 the native build is present: parity asserts skip when ``swarm._native``
 cannot be imported, and fallback behavior is asserted instead.
 """
@@ -131,7 +131,7 @@ def test_graph_inventory_live_counts(tmp_path):
     body = graph_inventory(ctx)
     assert body["principal_total"] == 394
     assert body["shared_total"] == 25
-    assert body["native_symbols"] in (0, 29)
+    assert body["native_symbols"] in (0, 30)
     assert body["gaps"] == body["principal_total"] - body["native_symbols"]
     assert body["gaps"] >= 0
     status, via_http = handle(ctx, "GET", "/graph/inventory", None)
@@ -139,23 +139,24 @@ def test_graph_inventory_live_counts(tmp_path):
     assert via_http == body
 
 
-def test_native_surface_is_29_symbols_when_built(tmp_path):
+def test_native_surface_is_30_symbols_when_built(tmp_path):
     ctx = make_ctx(tmp_path)
     module = native_module(ctx)
     names = native_public_names(module)
     if module is not None:
-        assert len(names) == 29
-        assert names == song_29()
+        assert len(names) == 30
+        assert names == song_30()
     # Python-only fallback never fabricates a native count.
     assert native_public_names(None) == []
 
 
-def song_29() -> list[str]:
+def song_30() -> list[str]:
     return sorted(
         [
             "AimdLimiter",
             "ChatPool",
             "ChatTicket",
+            "CircuitBreakerRegistry",
             "ClaimTable",
             "Governor",
             "GraphReport",
@@ -513,7 +514,7 @@ def test_unknown_operation_is_404(tmp_path):
 
 
 def test_stub_matches_runtime_module_ac34_ac35():
-    # AC-34/35: 29 stub entries match 29 public runtime names, 0 missing.
+    # AC-34/35: 30 stub entries match 30 public runtime names, 0 missing.
     import ast
     import re
 
@@ -525,14 +526,14 @@ def test_stub_matches_runtime_module_ac34_ac35():
             stubbed.add(node.name)
         elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
             stubbed.add(node.name)
-    assert len(stubbed) == 29
+    assert len(stubbed) == 30
     ctx = AppContext(root=ROOT)
     names = set(native_public_names(native_module(ctx)))
     if names:
         assert names == stubbed
     else:
-        # Pure-Python run without the build: stub alone still has 29 entries.
-        assert len(stubbed) == 29
+        # Pure-Python run without the build: stub alone still has 30 entries.
+        assert len(stubbed) == 30
     assert re.search(r"__all__", stub) is not None
 
 

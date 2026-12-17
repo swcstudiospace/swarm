@@ -12,6 +12,7 @@
 //! The chat-thread binding (`chat`, Phase 14.6 CR-04) adds `Governor`, `ChatPool` and `ChatTicket`.
 
 mod chat;
+mod circuit;
 #[path = "pyo3/be_routes.rs"]
 pub mod pyo3_be_routes;
 #[path = "pyo3/conversion.rs"]
@@ -381,6 +382,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<chat::PyGovernor>()?;
     m.add_class::<chat::PyChatPool>()?;
     m.add_class::<chat::PyChatTicket>()?;
+    m.add_class::<circuit::PyCircuitBreakerRegistry>()?;
     pyo3_module::register(m)?;
     pyo3_be_routes::register(m)?;
     Ok(())

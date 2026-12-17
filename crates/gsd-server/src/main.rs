@@ -1,18 +1,23 @@
 //! Standalone HTTP server over [`gsd_pool::ChatPool`].
 //!
 //! Binds `127.0.0.1:$GSD_SERVER_PORT` (default `7878`) and serves the routes
-//! defined by [`gsd_server::router_with_token`]. A non-empty
+//! defined by [`gsd_server::router_with_projects`]. A non-empty
 //! `GSD_SERVER_TOKEN` is required: the binary fails fast without one rather
 //! than serving unauthenticated, since [`AcceptAllBudget`](gsd_server::AcceptAllBudget)
 //! is only safe behind bearer auth. This binary reads no signing keys and
-//! no key material of any kind; the only environment variables it reads are
-//! the listen port and the bearer token.
+//! no key material of any kind. Environment variables read:
+//! `GSD_SERVER_PORT`, `GSD_SERVER_TOKEN`, `GSD_SERVER_WORKER_THREADS`,
+//! `GSD_POOL_WORKERS`, `GSD_SERVER_MAX_IN_FLIGHT`,
+//! `GSD_CIRCUIT_FAILURE_THRESHOLD` (default 5, >= 1) and
+//! `GSD_CIRCUIT_COOLDOWN_MS` (default 30000).
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use gsd_pool::{ChatPool, ChatRuntimeConfig};
-use gsd_server::{router_with_config, AcceptAllBudget, ServerConfig};
+use gsd_failure::BreakerConfig;
+use gsd_pool::ChatRuntimeConfig;
+use gsd_server::projects::{ProjectConfig, ProjectRegistry, DEFAULT_PROJECT};
+use gsd_server::{router_with_projects, ServerConfig};
 
 /// Upper bound on `--worker-threads` / `GSD_SERVER_WORKER_THREADS`.
 const MAX_WORKER_THREADS: usize = 512;
@@ -33,6 +38,24 @@ fn setting(flag: &str, env: &str) -> Result<Option<usize>, String> {
             .ok()
             .filter(|n| *n >= 1)
             .ok_or_else(|| format!("invalid {flag}/{env} {v:?}: expected an integer >= 1"))
+    })
+    .transpose()
+}
+
+/// Reads a non-negative integer setting: CLI `--<flag> N` wins over the env var.
+fn setting_u64(flag: &str, env: &str) -> Result<Option<u64>, String> {
+    let args: Vec<String> = std::env::args().collect();
+    let raw = match args.iter().position(|a| a == flag) {
+        Some(i) => Some(
+            args.get(i + 1)
+                .cloned()
+                .ok_or_else(|| format!("{flag} requires a value"))?,
+        ),
+        None => std::env::var(env).ok(),
+    };
+    raw.map(|v| {
+        v.parse::<u64>()
+            .map_err(|_| format!("invalid {flag}/{env} {v:?}: expected an integer >= 0"))
     })
     .transpose()
 }
@@ -68,7 +91,29 @@ async fn run(threads: usize) -> Result<(), Box<dyn std::error::Error>> {
         server_config.max_in_flight = n;
     }
     server_config.validate()?;
-    let pool = Arc::new(ChatPool::new(config, Arc::new(AcceptAllBudget))?);
+    let failure_threshold = setting(
+        "--circuit-failure-threshold",
+        "GSD_CIRCUIT_FAILURE_THRESHOLD",
+    )?
+    .unwrap_or(5);
+    let failure_threshold = u32::try_from(failure_threshold)
+        .map_err(|_| format!("GSD_CIRCUIT_FAILURE_THRESHOLD {failure_threshold} exceeds u32"))?;
+    let cooldown_ms =
+        setting_u64("--circuit-cooldown-ms", "GSD_CIRCUIT_COOLDOWN_MS")?.unwrap_or(30_000);
+    let project_config = ProjectConfig {
+        runtime: config,
+        breaker: BreakerConfig {
+            failure_threshold,
+            cooldown: Duration::from_millis(cooldown_ms),
+        },
+        budget: None,
+    };
+    let registry = Arc::new(ProjectRegistry::new(project_config)?);
+    let pool = registry
+        .get(DEFAULT_PROJECT)
+        .expect("registry creates the default project")
+        .pool
+        .clone();
 
     let port: u16 = match std::env::var("GSD_SERVER_PORT") {
         Ok(value) => value
@@ -89,7 +134,7 @@ async fn run(threads: usize) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(port, threads, workers, "gsd-server listening");
     axum::serve(
         listener,
-        router_with_config(pool.clone(), Some(Arc::new(token)), server_config),
+        router_with_projects(registry, Some(Arc::new(token)), server_config),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;

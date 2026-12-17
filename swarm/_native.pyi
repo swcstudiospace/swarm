@@ -31,6 +31,7 @@ __all__ = [
     "Governor",
     "ChatPool",
     "ChatTicket",
+    "CircuitBreakerRegistry",
     "graph_api_version",
     "graph_validate",
     "graph_schedule",
@@ -317,3 +318,38 @@ def be_openapi_path_params(template: str) -> dict[str, object]:
 def be_route_collision(routes: list[dict[str, str]]) -> dict[str, object]:
     """The ``{routes_checked, collision_count, collisions}`` report for route entries; ``NativeInputError`` for a bad shape."""
     ...
+
+
+@final
+class CircuitBreakerRegistry:
+    """Thread-safe, keyed circuit-breaker registry (``gsd_failure::BreakerRegistry``).
+
+    ``failure_threshold`` consecutive failures open a key's circuit; after ``cooldown_ms`` one half-open trial call
+    is admitted. A successful trial closes the circuit; a failed trial or failure while open restarts the cooldown.
+    Read-only calls (``state``, ``snapshot``, ``snapshots``, ``retry_after_ms``) never advance the state machine."""
+
+    def __new__(cls, failure_threshold: int = 5, cooldown_ms: int = 30000) -> Self: ...
+    def allow(self, key: str) -> bool:
+        """Admit one call for ``key``; ``False`` when the circuit refuses it."""
+        ...
+    def record_success(self, key: str) -> None:
+        """Record a successful call, closing the circuit."""
+        ...
+    def record_failure(self, key: str) -> None:
+        """Record a failed call, opening the circuit at the threshold."""
+        ...
+    def state(self, key: str) -> str:
+        """``"closed"``, ``"open"`` or ``"half_open"`` (read-only)."""
+        ...
+    def retry_after_ms(self, key: str) -> int:
+        """Remaining cooldown in milliseconds (``0`` unless open)."""
+        ...
+    def reset(self, key: str) -> None:
+        """Reset ``key`` to closed with zeroed counters."""
+        ...
+    def snapshot(self, key: str) -> dict[str, object]:
+        """Snapshot dict for ``key``."""
+        ...
+    def snapshots(self) -> list[dict[str, object]]:
+        """Snapshot dicts for every tracked key, sorted by key."""
+        ...

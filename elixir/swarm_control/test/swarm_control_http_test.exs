@@ -1,0 +1,173 @@
+defmodule SwarmControl.HttpTest do
+  use ExUnit.Case, async: false
+
+  import Phoenix.ConnTest
+
+  alias SwarmControl.Projects
+
+  @endpoint SwarmControl.Endpoint
+  @auth "Bearer test-token"
+
+  defp authed_conn do
+    build_conn()
+    |> Plug.Conn.put_req_header("authorization", @auth)
+  end
+
+  defp post_json(conn, path, body) do
+    conn
+    |> Plug.Conn.put_req_header("content-type", "application/json")
+    |> post(path, Jason.encode!(body))
+  end
+
+  defp open_thread(project, thread_id, subagent_type \\ "a01-orchestrator") do
+    post_json(
+      authed_conn(),
+      "/api/projects/#{project}/threads",
+      %{"id" => thread_id, "subagent_type" => subagent_type}
+    )
+  end
+
+  defp submit_message(project, thread_id, msg_id, session_id, payload) do
+    post_json(
+      authed_conn(),
+      "/api/projects/#{project}/threads/#{thread_id}/messages",
+      %{"msg_id" => msg_id, "session_id" => session_id, "payload" => payload}
+    )
+  end
+
+  defp await_result(project, thread_id, msg_id, attempts) do
+    path = "/api/projects/#{project}/threads/#{thread_id}/messages/#{msg_id}/result"
+    do_await_result(path, attempts)
+  end
+
+  defp do_await_result(_path, 0), do: flunk("timed out waiting for result")
+
+  defp do_await_result(path, remaining) do
+    conn = get(authed_conn(), path)
+
+    case conn.status do
+      200 ->
+        conn
+
+      202 ->
+        Process.sleep(20)
+        do_await_result(path, remaining - 1)
+
+      status ->
+        flunk("unexpected result status #{status}: #{conn.resp_body}")
+    end
+  end
+
+  test "GET /health answers without authentication" do
+    conn = get(build_conn(), "/health")
+
+    assert json_response(conn, 200) == %{"status" => "ok"}
+  end
+
+  test "GET /api/projects requires a bearer token" do
+    unauthorized = get(build_conn(), "/api/projects")
+    assert json_response(unauthorized, 401) == %{"error" => "unauthorized"}
+
+    authorized = get(authed_conn(), "/api/projects")
+    assert authorized.status == 200
+    assert is_list(json_response(authorized, 200))
+  end
+
+  test "thread lifecycle: open, submit, poll, delete" do
+    project = "e2e_project"
+    thread_id = "t1"
+
+    assert json_response(open_thread(project, thread_id), 201) == %{"id" => thread_id}
+
+    submit_conn = submit_message(project, thread_id, "m1", "s1", "hello-e2e")
+
+    assert %{"msg_id" => "m1", "thread_id" => "t1", "outcome" => "Enqueued"} =
+             json_response(submit_conn, 202)
+
+    result_conn = await_result(project, thread_id, "m1", 100)
+    assert json_response(result_conn, 200) == %{"payload" => "hello-e2e"}
+
+    delete_conn = delete(authed_conn(), "/api/projects/#{project}/threads/#{thread_id}")
+    assert json_response(delete_conn, 200) == %{"deleted" => true}
+  end
+
+  test "projects are isolated from one another" do
+    alpha = "isolation_alpha"
+    beta = "isolation_beta"
+
+    assert json_response(open_thread(alpha, "t1"), 201) == %{"id" => "t1"}
+    assert json_response(open_thread(beta, "t1"), 201) == %{"id" => "t1"}
+
+    assert %{"outcome" => "Enqueued"} =
+             json_response(
+               submit_message(alpha, "t1", "m1", "s1", "alpha-payload"),
+               202
+             )
+
+    assert %{"outcome" => "Enqueued"} =
+             json_response(
+               submit_message(beta, "t1", "m1", "s1", "beta-payload"),
+               202
+             )
+
+    alpha_conn = await_result(alpha, "t1", "m1", 100)
+    beta_conn = await_result(beta, "t1", "m1", 100)
+
+    assert json_response(alpha_conn, 200) == %{"payload" => "alpha-payload"}
+    assert json_response(beta_conn, 200) == %{"payload" => "beta-payload"}
+
+    listed = json_response(get(authed_conn(), "/api/projects"), 200)
+    assert is_list(listed)
+    encoded = Jason.encode!(listed)
+    assert encoded =~ alpha
+    assert encoded =~ beta
+  end
+
+  test "circuit status reports closed and reset succeeds" do
+    project = "circuit_project"
+
+    assert json_response(open_thread(project, "t1"), 201) == %{"id" => "t1"}
+
+    status_conn = get(authed_conn(), "/api/projects/#{project}/circuit")
+    snapshot = json_response(status_conn, 200)
+    assert is_map(snapshot)
+    assert snapshot["state"] == "closed"
+
+    reset_conn = post(authed_conn(), "/api/projects/#{project}/circuit/reset")
+    assert json_response(reset_conn, 200) == %{"reset" => true}
+  end
+
+  test "invalid request is 400 and unknown ticket is 404" do
+    invalid_conn =
+      post_json(
+        authed_conn(),
+        "/api/projects/invalid_project/threads",
+        %{"subagent_type" => "a01-orchestrator"}
+      )
+
+    assert json_response(invalid_conn, 400) == %{"error" => "missing id"}
+
+    project = "unknown_ticket_project"
+    assert json_response(open_thread(project, "t1"), 201) == %{"id" => "t1"}
+
+    unknown_conn =
+      get(authed_conn(), "/api/projects/#{project}/threads/t1/messages/missing/result")
+
+    assert json_response(unknown_conn, 404) == %{"error" => "unknown ticket"}
+  end
+
+  test "wire error helpers map codes and retry-after" do
+    assert Projects.status_for("E-INPUT: bad") == 400
+    assert Projects.status_for("E-NOTFOUND: gone") == 404
+    assert Projects.status_for("E-CONFLICT: exists") == 409
+    assert Projects.status_for("E-CAPACITY: full") == 429
+    assert Projects.status_for("E-CIRCUIT: open") == 503
+    assert Projects.status_for("E-POLICY: denied") == 403
+    assert Projects.status_for("E-INTERNAL: weird") == 400
+
+    assert Projects.retry_after_ms("E-CIRCUIT: open; retry after 1500 ms") == 1500
+    assert Projects.retry_after_ms("E-CIRCUIT: open; retry after 250ms") == 250
+    assert Projects.retry_after_ms("E-CIRCUIT: open") == 0
+    assert Projects.retry_after_ms("E-INPUT: retry after 99 ms") == 0
+  end
+end

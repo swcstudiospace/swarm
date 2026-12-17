@@ -1,0 +1,49 @@
+defmodule SwarmControl.Router do
+  @moduledoc """
+  JSON HTTP API for the multi-project Swarm control plane.
+  """
+
+  use Phoenix.Router
+
+  pipeline :json do
+    plug Plug.Parsers,
+      parsers: [:json],
+      pass: ["application/json", "*/*"],
+      json_decoder: Jason
+  end
+
+  pipeline :api do
+    plug Plug.Parsers,
+      parsers: [:json],
+      pass: ["application/json", "*/*"],
+      json_decoder: Jason
+
+    plug SwarmControl.Auth
+  end
+
+  scope "/", SwarmControl do
+    pipe_through :json
+
+    get "/health", HealthController, :health
+  end
+
+  scope "/api", SwarmControl do
+    pipe_through :api
+
+    get "/projects", ProjectController, :list_projects
+    delete "/projects/:project", ProjectController, :delete_project
+    post "/projects/:project/threads", ProjectController, :open_thread
+    delete "/projects/:project/threads/:thread", ProjectController, :delete_thread
+
+    post "/projects/:project/threads/:thread/messages",
+         ProjectController,
+         :submit_message
+
+    get "/projects/:project/threads/:thread/messages/:msg_id/result",
+        ProjectController,
+        :get_result
+
+    get "/projects/:project/circuit", ProjectController, :circuit_status
+    post "/projects/:project/circuit/reset", ProjectController, :circuit_reset
+  end
+end

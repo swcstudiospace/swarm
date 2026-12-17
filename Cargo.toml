@@ -24,6 +24,7 @@ members = [
 "crates/gsd-envelope",
 "crates/gsd-taskwriter",
 "crates/gsd-server",
+"crates/gsd-nif",
 ]
 # ipc is used by no member and has an incomplete module tree (its owning phase re-adds it); cli has an invalid manifest.
 exclude = ["crates/gsd-ipc", "crates/gsd-cli"]
@@ -96,6 +97,7 @@ http-body = "1.0"
 hyper = { version = "1.3", features = ["full", "http1", "http2", "client", "server"] }
 tower = { version = "0.5", features = ["util", "limit", "timeout", "retry", "buffer", "load", "balance"] }
 tower-http = { version = "0.6", features = ["auth", "cors", "trace", "set-header", "request-id", "propagate-header", "compression-gzip", "decompression-gzip"] }
+rustler = "0.34.0"
 axum = { version = "0.7", default-features = false, features = ["json", "http1", "tokio"] }
 socket2 = "0.5"
 mio = "1"

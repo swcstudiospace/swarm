@@ -1,0 +1,290 @@
+"""Stdlib HTTP client for the Elixir/Phoenix Swarm control plane (`elixir/swarm_control`).
+
+The control plane is a loopback-only JSON API over a Rustler NIF (`crates/gsd-nif`) that fronts
+`gsd-server`'s `ProjectRegistry` and `gsd-pool`'s `ChatPool`. Like the `gsd-server` client this one
+refuses a non-loopback host and redirects, caps response size, and maps the server's HTTP statuses
+onto the swarm error taxonomy. Bearer auth is optional: the Elixir endpoint allows loopback
+development without a token when `SWARM_PHOENIX_TOKEN` is unset, so the header is sent only when a
+non-empty token is configured.
+
+    client = PhoenixClient.from_env()          # SWARM_PHOENIX_URL, SWARM_PHOENIX_TOKEN
+    if client is not None:
+        client.trigger("my-project", payload={"kind": "omp.trigger", "task": "build it"})
+"""
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import json
+import math
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Any
+
+from .errors import ErrorCode, SwarmError
+
+__all__ = ["PhoenixClient", "DEFAULT_URL"]
+
+DEFAULT_URL = "http://127.0.0.1:4041"
+MAX_RESPONSE_BYTES = 1 << 20
+
+#: Project names are single path segments: no separators, no `.`/`..` directory tokens.
+_PROJECT_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+#: Thread, message, session and subagent identifiers are opaque slugs.
+_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_project(project: Any) -> str:
+    if not isinstance(project, str) or project in (".", "..") or not _PROJECT_RE.fullmatch(project):
+        raise ValueError(f"invalid project name {project!r}")
+    return project
+
+
+def _validate_id(what: str, value: Any) -> str:
+    if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+        raise ValueError(f"invalid {what} {value!r}")
+    return value
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: the loopback check covers only the original host."""
+
+    def _reject(self, req: Any, fp: Any, code: int, msg: str, headers: Any, *args: Any, **kwargs: Any) -> Any:
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = _reject
+    http_error_302 = _reject
+    http_error_303 = _reject
+    http_error_307 = _reject
+    http_error_308 = _reject
+
+
+class PhoenixClient:
+    """Loopback-only JSON client for the Phoenix multi-project control-plane API."""
+
+    def __init__(self, base_url: str = DEFAULT_URL, *, token: str | None = None, timeout: float = 5.0) -> None:
+        parsed = urllib.parse.urlsplit(base_url)
+        if parsed.scheme != "http" or not parsed.hostname or not _is_loopback(parsed.hostname):
+            raise SwarmError(ErrorCode.E_POLICY, f"phoenix control plane is loopback-only; refusing {base_url!r}")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise SwarmError(ErrorCode.E_INPUT, "timeout must be positive")
+        if token is None:
+            token = os.environ.get("SWARM_PHOENIX_TOKEN", "")
+        self._base = base_url.rstrip("/")
+        self._token = token or ""
+        self._timeout = timeout
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+    @classmethod
+    def from_env(cls, env: dict[str, str] | None = None) -> PhoenixClient | None:
+        """The configured client, or None when `SWARM_PHOENIX_URL` is unset and not enabled.
+
+        `SWARM_PHOENIX_ENABLED=1` enables the default loopback URL without `SWARM_PHOENIX_URL`.
+        The token always comes from `SWARM_PHOENIX_TOKEN` of the same mapping (never the host env
+        when an explicit mapping is passed).
+        """
+        source = env if env is not None else dict(os.environ)
+        url = (source.get("SWARM_PHOENIX_URL") or "").strip()
+        enabled = (source.get("SWARM_PHOENIX_ENABLED") or "").strip() == "1"
+        if not url and not enabled:
+            return None
+        token = (source.get("SWARM_PHOENIX_TOKEN") or "").strip()
+        return cls(url or DEFAULT_URL, token=token)
+
+    # -- transport ---------------------------------------------------------------------------------------------------
+
+    def _request(self, method: str, path: str, body: dict[str, Any] | None = None, *, auth: bool = True) -> tuple[int, Any]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(self._base + path, data=data, method=method)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        if auth and self._token:
+            req.add_header("Authorization", f"Bearer {self._token}")
+        try:
+            with self._opener.open(req, timeout=self._timeout) as resp:  # noqa: S310 - loopback http only, checked in __init__
+                status, raw = resp.status, resp.read(MAX_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            try:
+                raw = exc.read(MAX_RESPONSE_BYTES + 1)
+            except (http.client.HTTPException, ValueError, TimeoutError, OSError) as read_exc:
+                raise SwarmError(ErrorCode.E_DEP, f"phoenix control plane unreachable: {read_exc}") from read_exc
+        except (urllib.error.URLError, http.client.HTTPException, ValueError, TimeoutError, OSError) as exc:
+            raise SwarmError(ErrorCode.E_DEP, f"phoenix control plane unreachable: {exc}") from exc
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise SwarmError(ErrorCode.E_CONTRACT, "phoenix response exceeds 1 MiB")
+        try:
+            return status, (json.loads(raw) if raw else None)
+        except ValueError as exc:
+            raise SwarmError(ErrorCode.E_CONTRACT, f"phoenix returned non-JSON ({status})") from exc
+
+    @staticmethod
+    def _raise_for(status: int, body: Any, what: str) -> None:
+        message = body.get("error") if isinstance(body, dict) else None
+        detail = f"{what}: HTTP {status}" + (f" ({message})" if message else "")
+        if status in (401, 403):
+            raise SwarmError(ErrorCode.E_POLICY, detail)
+        if status in (429, 503):
+            raise SwarmError(ErrorCode.E_CAPACITY, detail)
+        if status == 504:
+            raise SwarmError(ErrorCode.E_TIMEOUT, detail)
+        if status in (400, 404, 409):
+            raise SwarmError(ErrorCode.E_INPUT, detail)
+        raise SwarmError(ErrorCode.E_DEP, detail)
+
+    @staticmethod
+    def _project_path(project: str) -> str:
+        return f"/api/projects/{urllib.parse.quote(_validate_project(project), safe='')}"
+
+    @classmethod
+    def _thread_path(cls, project: str, thread_id: str) -> str:
+        tid = urllib.parse.quote(_validate_id("thread_id", thread_id), safe="")
+        return f"{cls._project_path(project)}/threads/{tid}"
+
+    @staticmethod
+    def _dict_body(body: Any, what: str) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT, f"{what} returned a non-object body")
+        return body
+
+    # -- routes ------------------------------------------------------------------------------------------------------
+
+    def health(self) -> dict[str, Any]:
+        """Liveness (`GET /health`, no auth required)."""
+        status, body = self._request("GET", "/health", auth=False)
+        if status != 200:
+            self._raise_for(status, body, "health")
+        return self._dict_body(body, "phoenix health")
+
+    def projects(self) -> list[dict[str, Any]]:
+        """Known projects from `GET /api/projects` (`{"projects": [...]}`)."""
+        status, body = self._request("GET", "/api/projects")
+        if status != 200:
+            self._raise_for(status, body, "projects")
+        payload = self._dict_body(body, "phoenix projects")
+        entries = payload.get("projects")
+        if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+            raise SwarmError(ErrorCode.E_CONTRACT, "phoenix projects response has no list of project objects")
+        return entries
+
+    def delete_project(self, name: str) -> bool:
+        """Remove a project; the boolean reports whether it existed (`DELETE /api/projects/:project`)."""
+        status, body = self._request("DELETE", self._project_path(name))
+        if status != 200:
+            self._raise_for(status, body, f"delete project {name}")
+        payload = self._dict_body(body, "phoenix delete_project")
+        removed = payload.get("removed")
+        if not isinstance(removed, bool):
+            raise SwarmError(ErrorCode.E_CONTRACT, "phoenix delete_project response has no boolean removed member")
+        return removed
+
+    def open_thread(self, project: str, thread_id: str, subagent_type: str) -> dict[str, Any]:
+        """Open a chat thread on a project (`POST /api/projects/:project/threads`)."""
+        tid = _validate_id("thread_id", thread_id)
+        subagent = _validate_id("subagent_type", subagent_type)
+        status, body = self._request(
+            "POST",
+            f"{self._project_path(project)}/threads",
+            {"id": tid, "subagent_type": subagent},
+        )
+        if status != 201:
+            self._raise_for(status, body, f"open thread {tid}")
+        return self._dict_body(body, f"phoenix open_thread {tid}")
+
+    def submit(self, project: str, thread_id: str, msg_id: str, session_id: str, payload: Any) -> dict[str, Any]:
+        """Submit a message ticket (`POST /api/projects/:project/threads/:thread/messages`).
+
+        `payload` is a string when the caller already serialised it; any other JSON value is encoded
+        to a string, because the control plane's `payload` body member is a string.
+        """
+        mid = _validate_id("msg_id", msg_id)
+        sid = _validate_id("session_id", session_id)
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        status, body = self._request(
+            "POST",
+            f"{self._thread_path(project, thread_id)}/messages",
+            {"msg_id": mid, "session_id": sid, "payload": text},
+        )
+        if status not in (200, 202):
+            self._raise_for(status, body, f"submit {thread_id}/{mid}")
+        result = self._dict_body(body, f"phoenix submit {thread_id}/{mid}")
+        outcome = result.get("outcome")
+        if not isinstance(outcome, str) or not outcome:
+            raise SwarmError(ErrorCode.E_CONTRACT, "phoenix submit response has no string outcome")
+        return result
+
+    def result(self, project: str, thread_id: str, msg_id: str) -> dict[str, Any]:
+        """One poll of a message ticket; the body is `{"pending": true}` (202) until terminal."""
+        mid = urllib.parse.quote(_validate_id("msg_id", msg_id), safe="")
+        status, body = self._request("GET", f"{self._thread_path(project, thread_id)}/messages/{mid}/result")
+        if status not in (200, 202):
+            self._raise_for(status, body, f"result {thread_id}/{msg_id}")
+        return self._dict_body(body, f"phoenix result {thread_id}/{msg_id}")
+
+    def cancel_thread(self, project: str, thread_id: str) -> dict[str, Any]:
+        """Delete/cancel a project thread (`DELETE /api/projects/:project/threads/:thread`)."""
+        status, body = self._request("DELETE", self._thread_path(project, thread_id))
+        if status != 200:
+            self._raise_for(status, body, f"cancel thread {thread_id}")
+        return self._dict_body(body, f"phoenix cancel_thread {thread_id}")
+
+    def circuit(self, project: str) -> dict[str, Any]:
+        """A project's circuit-breaker snapshot (`GET /api/projects/:project/circuit`)."""
+        status, body = self._request("GET", f"{self._project_path(project)}/circuit")
+        if status != 200:
+            self._raise_for(status, body, f"circuit {project}")
+        return self._dict_body(body, f"phoenix circuit {project}")
+
+    def reset_circuit(self, project: str) -> bool:
+        """Reset a project's circuit breaker (`POST /api/projects/:project/circuit/reset`)."""
+        status, body = self._request("POST", f"{self._project_path(project)}/circuit/reset")
+        if status != 200:
+            self._raise_for(status, body, f"reset circuit {project}")
+        payload = self._dict_body(body, f"phoenix reset_circuit {project}")
+        reset = payload.get("reset")
+        if not isinstance(reset, bool):
+            raise SwarmError(ErrorCode.E_CONTRACT, "phoenix circuit reset response has no boolean reset member")
+        return reset
+
+    def trigger(
+        self,
+        project: str,
+        *,
+        payload: Any,
+        session_id: str = "omp",
+        thread_id: str = "swarm",
+        subagent_type: str = "a01-orchestrator",
+        msg_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Open the thread (tolerating an existing one) and submit one message.
+
+        A `409` on open means the thread is already there, which is the normal path on a second
+        trigger; any other non-201 open status raises. Returns the message identity and outcome.
+        """
+        _validate_project(project)
+        tid = _validate_id("thread_id", thread_id)
+        subagent = _validate_id("subagent_type", subagent_type)
+        sid = _validate_id("session_id", session_id)
+        mid = _validate_id("msg_id", msg_id) if msg_id is not None else uuid.uuid4().hex
+        status, body = self._request(
+            "POST",
+            f"{self._project_path(project)}/threads",
+            {"id": tid, "subagent_type": subagent},
+        )
+        if status not in (201, 409):
+            self._raise_for(status, body, f"open thread {tid}")
+        submitted = self.submit(project, tid, mid, sid, payload)
+        return {"project": project, "thread_id": tid, "msg_id": mid, "outcome": submitted["outcome"]}

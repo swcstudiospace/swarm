@@ -357,3 +357,28 @@ jobs:
           name: cargo-deny-report
           path: deny-report.txt
           if-no-files-found: ignore
+
+  elixir:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: host facts
+        run: scripts/ci_host_facts.sh
+      - name: pinned Rust toolchain
+        run: scripts/ci_rust_toolchain.sh
+      - name: protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "25"
+          elixir-version: "1.17.3"
+      - name: fetch deps
+        working-directory: elixir/swarm_control
+        run: mix deps.get
+      - name: mix test (Phoenix control plane + NIF)
+        working-directory: elixir/swarm_control
+        run: mix test

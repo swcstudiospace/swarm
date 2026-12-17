@@ -1,0 +1,19 @@
+[package]
+name = "gsd-nif"
+version = "0.1.0"
+edition = "2021"
+description = "Rustler NIF bindings: the multi-project Swarm control plane for the Elixir/Phoenix application"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "gsd_nif"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rustler = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+gsd-failure = { path = "../gsd-failure" }
+gsd-pool = { path = "../gsd-pool" }
+gsd-proto = { path = "../gsd-proto" }
+gsd-server = { path = "../gsd-server" }

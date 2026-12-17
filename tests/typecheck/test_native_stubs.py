@@ -20,7 +20,7 @@ EXPECTED_NAMES = frozenset(
         "wire_codes", "code_from_wire", "retry_policy", "orch_status_invoke", "decode_reply_wire", "redact_spans",
         "sched_order_ready", "sched_normalize_claim", "sched_claims_overlap", "sched_backoff_s", "sched_drain_plan", "ClaimTable", "AimdLimiter",
         "run_scheduler", "NativeCleanupFence",
-        "Governor", "ChatPool", "ChatTicket",
+        "Governor", "ChatPool", "ChatTicket", "CircuitBreakerRegistry",
         "GraphReport", "error_from_py", "graph_api_version", "graph_schedule", "graph_submit", "graph_validate", "registry_lookup",
         "be_api_version", "be_route_norm", "be_openapi_path_params", "be_route_collision",
     }

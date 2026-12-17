@@ -12,6 +12,7 @@ import { inPlanMode, sessionAgent } from "./context.ts";
 import { swarmDispatchGate } from "./guard.ts";
 import { DISPATCH_MARKER } from "./hooks.ts";
 import type { CommandContext, CommandDefinition, ExtensionAPI, SessionEntry } from "./omp-api.ts";
+import { phoenixConfigured, phoenixSessionId, triggerPhoenix } from "./phoenix.ts";
 import { PATTERNS, type PlanParams, planArgs, RISK_CLASSES } from "./tools.ts";
 
 export const USAGE = `usage: /swarm <brief> [--pattern=${PATTERNS.join("|")}] [--risk=${RISK_CLASSES.join("|")}]`;
@@ -383,6 +384,18 @@ export function swarmCommand(pi: Pick<ExtensionAPI, "sendUserMessage">, bridge: 
       if (typeof assignment === "string") return notify(ctx, `/swarm dispatch refused: ${assignment}`, "error");
       const from = ctx.sessionManager.getBranch().length;
       pi.sendUserMessage(dispatchPrompt(res, parsed, assignment));
+      // Best-effort control-plane signal: the plan dispatched, so tell Phoenix when it is configured.
+      try {
+        if (phoenixConfigured()) {
+          void triggerPhoenix({
+            task: parsed.brief,
+            sessionId: phoenixSessionId(ctx.sessionManager),
+            workspace: ctx.cwd,
+          }).catch(() => {});
+        }
+      } catch {
+        // the Phoenix trigger never changes /swarm's outcome
+      }
       // sendUserMessage starts the turn asynchronously: wait for it to start, then hold until it ends (G-04-05-1)
       const started = await awaitDispatchStart(ctx, corr, from, opts);
       if (opts.signal?.aborted) return notify(ctx, `/swarm: cancelled; stopped holding plan ${corr}`, "warning");

@@ -5,8 +5,8 @@ operations over the 1.1.0 surface. Each AC below maps to one test group:
 
 - AC-39 validateGraph: 10 subtasks, 12 predecessor links, 0 cycles, 0 dangling
 - AC-40 computeReadyOrder: 5 nodes, 1 start node, 0 violations (NFR-P3 <100ms)
-- AC-41/42 getBindings: 394 entries, 29 bound, 365 gaps, 30 agents, 0 uncounted
-- AC-43/44 getParityCoverage: 365 entries, 0 divergences, 10 retry samples at
+- AC-41/42 getBindings: 394 entries, 30 bound, 364 gaps, 30 agents, 0 uncounted
+- AC-43/44 getParityCoverage: 364 entries, 0 divergences, 10 retry samples at
   0ms median (NFR-S3: 0 secret leaks)
 - AC-45/46 submitOrchestrate: 1 task + 1 plan + 1 result per correlation (202)
 - AC-47/48 getQualityCrates: 22 crates, 0 findings, exit 0, 2 languages
@@ -205,8 +205,8 @@ def test_get_bindings_live_counts(tmp_path):
     assert status == 200
     assert body == {
         "principal_total": 394,
-        "native_symbols": 29,
-        "gaps": 365,
+        "native_symbols": 30,
+        "gaps": 364,
         "agents": 30,
         "uncounted": 0,
         "missing_agents": 0,
@@ -227,7 +227,7 @@ def test_get_parity_coverage_canonical(tmp_path):
     status, body = call(make_ctx(tmp_path), "GET", "/graph/parity/coverage")
     assert status == 200
     assert body == {
-        "entries": 365,
+        "entries": 364,
         "divergence_cases": 0,
         "retry_samples": 10,
         "retry_median_divergence_ms": 0,
@@ -298,10 +298,10 @@ def test_submit_orchestrate_requires_correlation(tmp_path):
 def test_get_quality_crates_live_members(tmp_path):
     from swarm.graph_quality import cargo_workspace_members
 
-    assert len(cargo_workspace_members(ROOT)) == 23
+    assert len(cargo_workspace_members(ROOT)) == 24
     status, body = call(make_ctx(tmp_path), "GET", "/graph/quality/crates")
     assert status == 200
-    assert body == {"crates": 23, "findings": 0, "exit_code": 0}
+    assert body == {"crates": 24, "findings": 0, "exit_code": 0}
 
 
 def test_get_quality_crates_aggregates_snapshot_findings(tmp_path):
@@ -405,7 +405,7 @@ def test_new_ops_answer_without_native_build(tmp_path, monkeypatch: pytest.Monke
     monkeypatch.setattr(gq, "importlib", _NoNative())
     status, body = call(make_ctx(tmp_path), "GET", "/graph/bindings")
     assert status == 200
-    assert body["native_symbols"] == 29
+    assert body["native_symbols"] == 30
 
 
 def test_compute_ready_order_validates_node_shape(tmp_path):
@@ -465,8 +465,8 @@ def test_submit_orchestrate_with_explicit_task_id(tmp_path):
 def test_new_ops_answer_without_store(tmp_path):
     ctx = AppContext(store=None, root=ROOT)
     assert call(ctx, "GET", "/graph/validation")[0] == 200
-    assert call(ctx, "GET", "/graph/quality/crates")[1]["crates"] == 23
-    assert call(ctx, "GET", "/graph/parity/coverage")[1]["entries"] == 365
+    assert call(ctx, "GET", "/graph/quality/crates")[1]["crates"] == 24
+    assert call(ctx, "GET", "/graph/parity/coverage")[1]["entries"] == 364
     status, body = call(ctx, "POST", "/graph/orchestrate", {"correlation_id": "c-nostore"})
     assert status == 202
     assert body["record_count"] == 3

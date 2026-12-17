@@ -6,10 +6,9 @@
 //! outcome. This crate reads no signing keys and no key material of any kind;
 //! it only ever talks to the pool.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     extract::{Path, Request, State},
@@ -19,45 +18,18 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use gsd_pool::{
-    BudgetPort, BudgetRefusal, BudgetReservation, ChatError, ChatMessage, ChatPool, Completed,
-    SubmitOutcome, Ticket,
-};
-use gsd_proto::gsd::v1::SubagentType;
+use gsd_failure::BreakerConfig;
+use gsd_pool::{ChatError, ChatPool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
-/// Budget port that accepts every reservation. The standalone server carries
-/// no governor, so nothing is ever refused; a deployment that needs budget
-/// enforcement supplies its own [`BudgetPort`] to [`ChatPool::new`] instead.
-/// The accept-all port is only safe behind bearer auth on loopback (see
-/// [`router_with_token`]); without it any local process could exhaust the pool.
-pub struct AcceptAllBudget;
+pub mod projects;
 
-impl BudgetPort for AcceptAllBudget {
-    fn reserve(&self, _reservation: &BudgetReservation) -> Result<(), BudgetRefusal> {
-        Ok(())
-    }
-
-    fn release(&self, _reservation: &BudgetReservation) -> Result<(), BudgetRefusal> {
-        Ok(())
-    }
-}
-
-/// Maximum live tickets retained in server state. Completed entries are
-/// evicted on every submit; the cap bounds memory when callers never poll.
-const MAX_TICKETS: usize = 1024;
-
-/// How long an unpolled ticket is retained before it is evicted on the next
-/// submit. Balances leak-bounding against long-running messages.
-const TICKET_TTL: Duration = Duration::from_secs(300);
-
-/// One stored ticket plus when it was accepted, for TTL eviction.
-struct TicketEntry {
-    ticket: Ticket,
-    created_at: Instant,
-}
+pub use projects::{
+    valid_id, valid_project_name, AcceptAllBudget, Project, ProjectConfig, ProjectError,
+    ProjectRegistry, ProjectSummary, TicketStatus, DEFAULT_PROJECT,
+};
 
 /// Request body for `POST /threads`.
 #[derive(Debug, Deserialize)]
@@ -184,8 +156,7 @@ struct AppState {
     metrics: Arc<Metrics>,
     admission: Arc<Semaphore>,
     config: ServerConfig,
-    pool: Arc<ChatPool>,
-    tickets: Arc<Mutex<HashMap<(String, String), TicketEntry>>>,
+    registry: Arc<ProjectRegistry>,
     /// Bearer token required on every route except `GET /health`.
     /// `None` disables auth (localhost dev only); production sets it.
     token: Option<Arc<String>>,
@@ -223,13 +194,29 @@ pub fn router_with_config(
     token: Option<Arc<String>>,
     config: ServerConfig,
 ) -> Router {
+    let registry = Arc::new(ProjectRegistry::with_pool(pool, BreakerConfig::default()));
+    router_with_projects(registry, token, config)
+}
+
+/// Builds the HTTP router around a multi-project registry.
+///
+/// The legacy `/threads...` routes operate on [`DEFAULT_PROJECT`]; the
+/// `/v1/projects/:project/...` routes address any project (created on first
+/// use) and expose the per-project circuit breaker.
+///
+/// # Panics
+/// Panics when `config` fails [`ServerConfig::validate`].
+pub fn router_with_projects(
+    registry: Arc<ProjectRegistry>,
+    token: Option<Arc<String>>,
+    config: ServerConfig,
+) -> Router {
     config.validate().expect("invalid ServerConfig");
     let state = AppState {
         metrics: Arc::new(Metrics::default()),
         admission: Arc::new(Semaphore::new(config.max_in_flight)),
         config,
-        pool,
-        tickets: Arc::new(Mutex::new(HashMap::new())),
+        registry,
         token,
     };
     Router::new()
@@ -239,6 +226,23 @@ pub fn router_with_config(
         .route("/threads/:id/messages/:msg_id/result", get(get_result))
         .route("/threads/:id", delete(delete_thread))
         .route("/v1/metrics", get(metrics))
+        .route("/v1/projects", get(list_projects))
+        .route("/v1/projects/:project", delete(delete_project))
+        .route("/v1/projects/:project/threads", post(create_thread_in_project))
+        .route(
+            "/v1/projects/:project/threads/:id/messages",
+            post(submit_message_in_project),
+        )
+        .route(
+            "/v1/projects/:project/threads/:id/messages/:msg_id/result",
+            get(get_result_in_project),
+        )
+        .route(
+            "/v1/projects/:project/threads/:id",
+            delete(delete_thread_in_project),
+        )
+        .route("/v1/projects/:project/circuit", get(get_circuit))
+        .route("/v1/projects/:project/circuit/reset", post(reset_circuit))
         .layer(middleware::from_fn_with_state(state.clone(), admit))
         .with_state(state)
 }
@@ -300,16 +304,6 @@ async fn metrics(
     })))
 }
 
-/// Returns `true` when `s` is a safe id: non-empty, at most 128 bytes, and
-/// only `[A-Za-z0-9_-]`. Rejects `..`, `/`, whitespace and control chars that
-/// could traverse paths or spoof other threads.
-fn valid_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
 /// Checks `Authorization: Bearer <token>` when the server requires a token.
 /// Returns `Some(response)` when the check fails, else `None` to proceed.
 fn check_auth(state: &AppState, headers: &HeaderMap) -> Option<(StatusCode, Json<Value>)> {
@@ -345,19 +339,6 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-/// Evicts TTL-expired tickets. Completed-but-unpolled tickets are kept so a
-/// slow client's result is never dropped by another client's submit; they are
-/// reclaimed only under cap pressure (a completed ticket counts as completed
-/// when `wait(ZERO)` returns `Some`), which still bounds the map when callers
-/// submit without ever polling.
-fn prune_tickets(map: &mut HashMap<(String, String), TicketEntry>) {
-    let now = Instant::now();
-    map.retain(|_, entry| now.duration_since(entry.created_at) < TICKET_TTL);
-    if map.len() >= MAX_TICKETS {
-        map.retain(|_, entry| entry.ticket.wait(Duration::ZERO).is_none());
-    }
-}
-
 /// Maps a pool error to its HTTP status and `{"error": ...}` body. The three
 /// named variants have dedicated statuses; every other [`ChatError`] is a
 /// client error (`400`) carrying the error's message.
@@ -371,37 +352,115 @@ fn chat_error_response(err: ChatError) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": err.to_string() })))
 }
 
+/// Builds a JSON response with the given status.
+fn json_resp(status: StatusCode, body: Value) -> Response {
+    (status, Json(body)).into_response()
+}
+
+/// Maps a [`ProjectError`] to its HTTP response. A circuit-open refusal answers
+/// `503` with a `Retry-After` header; a ticket-cap refusal answers `429`; the
+/// remaining cases map to `400` or the pool error's status.
+fn error_response(err: ProjectError) -> Response {
+    match err {
+        ProjectError::CircuitOpen { retry_after_ms } => {
+            let retry_secs = retry_after_ms.saturating_add(999) / 1000;
+            let retry_secs = retry_secs.max(1);
+            let message = format!("E-CIRCUIT: circuit breaker open (retry after {retry_after_ms} ms)");
+            let mut resp = json_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "error": message, "retry_after_ms": retry_after_ms }),
+            );
+            resp.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_str(&retry_secs.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("1")),
+            );
+            resp
+        }
+        ProjectError::InvalidInput(message) => {
+            json_resp(StatusCode::BAD_REQUEST, json!({ "error": message }))
+        }
+        ProjectError::TooManyTickets => json_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "error": "too many pending tickets" }),
+        ),
+        ProjectError::Pool(err) => {
+            let (status, Json(body)) = chat_error_response(err);
+            (status, Json(body)).into_response()
+        }
+    }
+}
+
+/// Looks a project up (creating it on first use), mapping a refusal to its response.
+fn project_of(state: &AppState, name: &str) -> Result<Arc<Project>, Response> {
+    state.registry.get_or_create(name).map_err(error_response)
+}
+
 async fn health() -> Json<HealthResp> {
     Json(HealthResp {
         status: "ok".to_string(),
     })
 }
 
+fn open_thread_resp(project: &Project, req: OpenThreadReq) -> Response {
+    match project.open_thread(&req.id, &req.subagent_type) {
+        Ok(()) => {
+            tracing::info!(project = %project.name, thread_id = %req.id, "thread opened");
+            (StatusCode::CREATED, Json(CreatedThreadResp { id: req.id })).into_response()
+        }
+        Err(err) => error_response(err),
+    }
+}
+
 async fn create_thread(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<OpenThreadReq>,
-) -> Result<(StatusCode, Json<CreatedThreadResp>), (StatusCode, Json<Value>)> {
+) -> Response {
     if let Some(resp) = check_auth(&state, &headers) {
-        return Err(resp);
+        return resp.into_response();
     }
-    if !valid_id(&req.id) || !valid_id(&req.subagent_type) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid id" })),
-        ));
+    match project_of(&state, DEFAULT_PROJECT) {
+        Ok(project) => open_thread_resp(&project, req),
+        Err(resp) => resp,
     }
-    state
-        .pool
-        .open_thread(
-            &req.id,
-            SubagentType {
-                value: req.subagent_type,
-            },
-        )
-        .map_err(chat_error_response)?;
-    tracing::info!(thread_id = %req.id, "thread opened");
-    Ok((StatusCode::CREATED, Json(CreatedThreadResp { id: req.id })))
+}
+
+async fn create_thread_in_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project): Path<String>,
+    Json(req): Json<OpenThreadReq>,
+) -> Response {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return resp.into_response();
+    }
+    match project_of(&state, &project) {
+        Ok(project) => open_thread_resp(&project, req),
+        Err(resp) => resp,
+    }
+}
+
+fn submit_resp(project: &Project, thread_id: &str, req: SubmitReq) -> Response {
+    match project.submit(thread_id, &req.msg_id, &req.session_id, &req.payload) {
+        Ok(outcome) => {
+            let outcome = match outcome {
+                gsd_pool::SubmitOutcome::Enqueued { .. } => "Enqueued",
+                gsd_pool::SubmitOutcome::AlreadyAccepted { .. } => "AlreadyAccepted",
+            }
+            .to_string();
+            (
+                StatusCode::ACCEPTED,
+                Json(SubmitResp {
+                    msg_id: req.msg_id,
+                    thread_id: thread_id.to_string(),
+                    outcome,
+                }),
+            )
+                .into_response()
+        }
+        Err(err) => error_response(err),
+    }
 }
 
 async fn submit_message(
@@ -409,114 +468,93 @@ async fn submit_message(
     headers: HeaderMap,
     Path(thread_id): Path<String>,
     Json(req): Json<SubmitReq>,
-) -> Result<(StatusCode, Json<SubmitResp>), (StatusCode, Json<Value>)> {
+) -> Response {
     if let Some(resp) = check_auth(&state, &headers) {
-        return Err(resp);
+        return resp.into_response();
     }
-    if !valid_id(&thread_id) || !valid_id(&req.msg_id) || !valid_id(&req.session_id) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid id" })),
-        ));
+    match project_of(&state, DEFAULT_PROJECT) {
+        Ok(project) => submit_resp(&project, &thread_id, req),
+        Err(resp) => resp,
     }
-    let msg = ChatMessage::new(
-        req.msg_id.clone(),
-        thread_id.clone(),
-        req.session_id,
-        req.payload.into_bytes(),
-    );
-    // Ticket-cap admission is checked before `submit`, holding the tickets
-    // lock across submit + store so the check and the insert are atomic: a
-    // cap refusal must not leave an enqueued message with no stored ticket
-    // (which would make a retry `AlreadyAccepted` with nothing pollable).
-    // A re-submit whose ticket is already stored consumes no new slot.
-    let mut tickets = state.tickets.lock().unwrap();
-    prune_tickets(&mut tickets);
-    if !tickets.contains_key(&(thread_id.clone(), req.msg_id.clone()))
-        && tickets.len() >= MAX_TICKETS
-    {
-        return Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({ "error": "too many pending tickets" })),
-        ));
+}
+
+async fn submit_message_in_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project, thread_id)): Path<(String, String)>,
+    Json(req): Json<SubmitReq>,
+) -> Response {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return resp.into_response();
     }
-    let submitted = state.pool.submit(msg).map_err(chat_error_response)?;
-    let outcome = match submitted.outcome {
-        SubmitOutcome::Enqueued { .. } => "Enqueued",
-        SubmitOutcome::AlreadyAccepted { .. } => "AlreadyAccepted",
+    match project_of(&state, &project) {
+        Ok(project) => submit_resp(&project, &thread_id, req),
+        Err(resp) => resp,
     }
-    .to_string();
-    if let Some(ticket) = submitted.ticket {
-        tickets.insert(
-            (thread_id.clone(), req.msg_id.clone()),
-            TicketEntry {
-                ticket,
-                created_at: Instant::now(),
-            },
-        );
+}
+
+fn result_resp(project: &Project, thread_id: &str, msg_id: &str) -> Response {
+    match project.poll(thread_id, msg_id) {
+        Ok(TicketStatus::Unknown) => {
+            json_resp(StatusCode::NOT_FOUND, json!({ "error": "unknown ticket" }))
+        }
+        Ok(TicketStatus::Pending) => json_resp(StatusCode::ACCEPTED, json!({ "pending": true })),
+        Ok(TicketStatus::Ok(payload)) => json_resp(StatusCode::OK, json!({ "payload": payload })),
+        Ok(TicketStatus::Failed(err)) => json_resp(StatusCode::OK, json!({ "failed": err })),
+        Ok(TicketStatus::Cancelled) => json_resp(StatusCode::OK, json!({ "cancelled": true })),
+        Err(err) => error_response(err),
     }
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(SubmitResp {
-            msg_id: req.msg_id,
-            thread_id,
-            outcome,
-        }),
-    ))
 }
 
 async fn get_result(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((thread_id, msg_id)): Path<(String, String)>,
-) -> (StatusCode, Json<Value>) {
+) -> Response {
     if let Some(resp) = check_auth(&state, &headers) {
-        return resp;
+        return resp.into_response();
     }
-    if !valid_id(&thread_id) || !valid_id(&msg_id) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid id" })),
-        );
+    match project_of(&state, DEFAULT_PROJECT) {
+        Ok(project) => result_resp(&project, &thread_id, &msg_id),
+        Err(resp) => resp,
     }
-    let ticket = {
-        let tickets = state.tickets.lock().unwrap();
-        tickets
-            .get(&(thread_id.clone(), msg_id.clone()))
-            .map(|e| e.ticket.clone())
-    };
-    let ticket = match ticket {
-        Some(ticket) => ticket,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "unknown ticket" })),
-            )
-        }
-    };
-    // `Ticket::wait` blocks the calling thread; keep it off the async runtime.
-    let waited = tokio::task::spawn_blocking(move || ticket.wait(Duration::from_secs(2))).await;
-    match waited {
-        Ok(Some(Completed::Ok(bytes))) => {
-            state.tickets.lock().unwrap().remove(&(thread_id, msg_id));
+}
+
+async fn get_result_in_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project, thread_id, msg_id)): Path<(String, String, String)>,
+) -> Response {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return resp.into_response();
+    }
+    match project_of(&state, &project) {
+        Ok(project) => result_resp(&project, &thread_id, &msg_id),
+        Err(resp) => resp,
+    }
+}
+
+fn cancel_resp(project: &Project, thread_id: &str) -> Response {
+    match project.cancel_thread(thread_id) {
+        Ok(report) => {
+            let to_resp = |refs: Vec<gsd_pool::MessageRef>| {
+                refs.into_iter()
+                    .map(|r| MessageRefResp {
+                        thread_id: r.thread_id,
+                        msg_id: r.msg_id,
+                    })
+                    .collect()
+            };
             (
                 StatusCode::OK,
-                Json(json!({ "payload": String::from_utf8_lossy(&bytes).into_owned() })),
+                Json(CancelResp {
+                    removed: to_resp(report.removed),
+                    signalled: to_resp(report.signalled),
+                }),
             )
+                .into_response()
         }
-        Ok(Some(Completed::Failed(err))) => {
-            state.tickets.lock().unwrap().remove(&(thread_id, msg_id));
-            (StatusCode::OK, Json(json!({ "failed": err.to_string() })))
-        }
-        Ok(Some(Completed::Cancelled)) => {
-            state.tickets.lock().unwrap().remove(&(thread_id, msg_id));
-            (StatusCode::OK, Json(json!({ "cancelled": true })))
-        }
-        Ok(None) => (StatusCode::ACCEPTED, Json(json!({ "pending": true }))),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        ),
+        Err(err) => error_response(err),
     }
 }
 
@@ -524,42 +562,91 @@ async fn delete_thread(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(thread_id): Path<String>,
-) -> Result<(StatusCode, Json<CancelResp>), (StatusCode, Json<Value>)> {
+) -> Response {
     if let Some(resp) = check_auth(&state, &headers) {
-        return Err(resp);
+        return resp.into_response();
     }
-    if !valid_id(&thread_id) {
-        return Err((
+    match project_of(&state, DEFAULT_PROJECT) {
+        Ok(project) => cancel_resp(&project, &thread_id),
+        Err(resp) => resp,
+    }
+}
+
+async fn delete_thread_in_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project, thread_id)): Path<(String, String)>,
+) -> Response {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return resp.into_response();
+    }
+    match project_of(&state, &project) {
+        Ok(project) => cancel_resp(&project, &thread_id),
+        Err(resp) => resp,
+    }
+}
+
+async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return resp.into_response();
+    }
+    let projects = state.registry.list();
+    (StatusCode::OK, Json(json!({ "projects": projects }))).into_response()
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project): Path<String>,
+) -> Response {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return resp.into_response();
+    }
+    if !valid_project_name(&project) {
+        return json_resp(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid id" })),
-        ));
+            json!({ "error": "invalid project name" }),
+        );
     }
-    // Evict only after a successful cancel: evicting first would strand
-    // tickets unpollable when `cancel_thread` refuses (e.g. unknown thread).
-    let report = state
-        .pool
-        .cancel_thread(&thread_id)
-        .map_err(chat_error_response)?;
-    state
-        .tickets
-        .lock()
-        .unwrap()
-        .retain(|(tid, _), _| tid != &thread_id);
-    let to_resp = |refs: Vec<gsd_pool::MessageRef>| {
-        refs.into_iter()
-            .map(|r| MessageRefResp {
-                thread_id: r.thread_id,
-                msg_id: r.msg_id,
-            })
-            .collect()
+    let removed = state.registry.remove(&project);
+    (StatusCode::OK, Json(json!({ "removed": removed }))).into_response()
+}
+
+async fn get_circuit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project): Path<String>,
+) -> Response {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return resp.into_response();
+    }
+    let project = match project_of(&state, &project) {
+        Ok(project) => project,
+        Err(resp) => return resp,
     };
-    Ok((
-        StatusCode::OK,
-        Json(CancelResp {
-            removed: to_resp(report.removed),
-            signalled: to_resp(report.signalled),
-        }),
-    ))
+    match serde_json::to_value(project.circuit()) {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(err) => json_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": err.to_string() }),
+        ),
+    }
+}
+
+async fn reset_circuit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project): Path<String>,
+) -> Response {
+    if let Some(resp) = check_auth(&state, &headers) {
+        return resp.into_response();
+    }
+    let project = match project_of(&state, &project) {
+        Ok(project) => project,
+        Err(resp) => return resp,
+    };
+    project.reset_circuit();
+    (StatusCode::OK, Json(json!({ "reset": true }))).into_response()
 }
 
 #[cfg(test)]
@@ -578,12 +665,12 @@ mod admission_tests {
             warm_pool_size: 1,
             drop_grace_ms: 100,
         };
+        let pool = Arc::new(ChatPool::new(pool_config, Arc::new(AcceptAllBudget)).unwrap());
         AppState {
             metrics: Arc::new(Metrics::default()),
             admission: Arc::new(Semaphore::new(config.max_in_flight)),
             config,
-            pool: Arc::new(ChatPool::new(pool_config, Arc::new(AcceptAllBudget)).unwrap()),
-            tickets: Arc::new(Mutex::new(HashMap::new())),
+            registry: Arc::new(ProjectRegistry::with_pool(pool, BreakerConfig::default())),
             token: None,
         }
     }
