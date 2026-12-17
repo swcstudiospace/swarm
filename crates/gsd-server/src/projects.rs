@@ -112,7 +112,7 @@ pub enum ProjectError {
         retry_after_ms: u64,
     },
     /// A pool operation failed.
-    Pool(ChatError),
+    Pool(Box<ChatError>),
     /// A caller-supplied id or project name was invalid.
     InvalidInput(String),
     /// The project already holds [`MAX_TICKETS`] live tickets.
@@ -132,7 +132,7 @@ impl ProjectError {
             ProjectError::TooManyTickets => "E-CAPACITY: too many pending tickets".to_string(),
             ProjectError::TooManyProjects => "E-CAPACITY: too many projects".to_string(),
             ProjectError::Pool(err) => {
-                let code = match err {
+                let code = match err.as_ref() {
                     ChatError::UnknownThread(_) | ChatError::UnknownMessage { .. } => "E-NOTFOUND",
                     ChatError::ThreadExists(_) => "E-CONFLICT",
                     ChatError::Capacity { .. }
@@ -271,7 +271,7 @@ impl Project {
             }
             Err(err) => {
                 self.record_pool_error(&err);
-                Err(ProjectError::Pool(err))
+                Err(ProjectError::Pool(Box::new(err)))
             }
         }
     }
@@ -319,7 +319,7 @@ impl Project {
             }
             Err(err) => {
                 self.record_pool_error(&err);
-                Err(ProjectError::Pool(err))
+                Err(ProjectError::Pool(Box::new(err)))
             }
         }
     }
@@ -371,7 +371,7 @@ impl Project {
                     .retain(|(tid, _), _| tid != thread_id);
                 Ok(report)
             }
-            Err(err) => Err(ProjectError::Pool(err)),
+            Err(err) => Err(ProjectError::Pool(Box::new(err))),
         }
     }
 
@@ -388,7 +388,7 @@ impl Project {
                     .retain(|(tid, _), _| tid != thread_id);
                 Ok(())
             }
-            Err(err) => Err(ProjectError::Pool(err)),
+            Err(err) => Err(ProjectError::Pool(Box::new(err))),
         }
     }
 
@@ -446,7 +446,7 @@ impl ProjectRegistry {
         let project = Arc::new(Project {
             name: DEFAULT_PROJECT.to_string(),
             pool,
-            breaker: BreakerRegistry::new(breaker.clone()),
+            breaker: BreakerRegistry::new(breaker),
             tickets: Mutex::new(HashMap::new()),
         });
         let mut projects = HashMap::new();
@@ -473,7 +473,7 @@ impl ProjectRegistry {
         Ok(Arc::new(Project {
             name: name.to_string(),
             pool,
-            breaker: BreakerRegistry::new(self.config.breaker.clone()),
+            breaker: BreakerRegistry::new(self.config.breaker),
             tickets: Mutex::new(HashMap::new()),
         }))
     }
@@ -495,7 +495,9 @@ impl ProjectRegistry {
         if projects.len() >= self.config.max_projects.max(1) {
             return Err(ProjectError::TooManyProjects);
         }
-        let project = self.build_project(name).map_err(ProjectError::Pool)?;
+        let project = self
+            .build_project(name)
+            .map_err(|err| ProjectError::Pool(Box::new(err)))?;
         projects.insert(name.to_string(), project.clone());
         Ok(project)
     }

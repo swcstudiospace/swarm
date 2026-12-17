@@ -5,7 +5,7 @@ defmodule SwarmControl.Router do
 
   use Phoenix.Router
 
-  pipeline :json do
+  pipeline :public do
     plug Plug.Parsers,
       parsers: [:json],
       pass: ["application/json", "*/*"],
@@ -22,7 +22,7 @@ defmodule SwarmControl.Router do
   end
 
   scope "/", SwarmControl do
-    pipe_through :json
+    pipe_through :public
 
     get "/health", HealthController, :health
   end

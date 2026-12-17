@@ -393,29 +393,48 @@ fn error_response(err: ProjectError) -> Response {
             json!({ "error": "too many projects" }),
         ),
         ProjectError::Pool(err) => {
-            let (status, Json(body)) = chat_error_response(err);
+            let (status, Json(body)) = chat_error_response(*err);
             (status, Json(body)).into_response()
         }
     }
 }
 
-/// Looks a project up (creating it on first use), mapping a refusal to its response.
-fn project_of(state: &AppState, name: &str) -> Result<Arc<Project>, Response> {
-    state.registry.get_or_create(name).map_err(error_response)
+/// A failed project lookup: invalid name, unknown project, or a registry refusal.
+enum LookupError {
+    InvalidName,
+    Unknown,
+    Refused(ProjectError),
 }
 
-/// Looks an existing project up without creating one, mapping a refusal to its response.
-fn existing_project(state: &AppState, name: &str) -> Result<Arc<Project>, Response> {
-    if !valid_project_name(name) {
-        return Err(json_resp(
-            StatusCode::BAD_REQUEST,
-            json!({ "error": "invalid project name" }),
-        ));
+impl From<LookupError> for Response {
+    fn from(err: LookupError) -> Response {
+        match err {
+            LookupError::InvalidName => json_resp(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid project name" }),
+            ),
+            LookupError::Unknown => {
+                json_resp(StatusCode::NOT_FOUND, json!({ "error": "unknown project" }))
+            }
+            LookupError::Refused(err) => error_response(err),
+        }
     }
+}
+
+/// Looks a project up (creating it on first use), mapping a refusal to an error.
+fn project_of(state: &AppState, name: &str) -> Result<Arc<Project>, LookupError> {
     state
         .registry
-        .get(name)
-        .ok_or_else(|| json_resp(StatusCode::NOT_FOUND, json!({ "error": "unknown project" })))
+        .get_or_create(name)
+        .map_err(LookupError::Refused)
+}
+
+/// Looks an existing project up without creating one.
+fn existing_project(state: &AppState, name: &str) -> Result<Arc<Project>, LookupError> {
+    if !valid_project_name(name) {
+        return Err(LookupError::InvalidName);
+    }
+    state.registry.get(name).ok_or(LookupError::Unknown)
 }
 
 async fn health() -> Json<HealthResp> {
@@ -444,7 +463,7 @@ async fn create_thread(
     }
     match project_of(&state, DEFAULT_PROJECT) {
         Ok(project) => open_thread_resp(&project, req),
-        Err(resp) => resp,
+        Err(err) => err.into(),
     }
 }
 
@@ -459,7 +478,7 @@ async fn create_thread_in_project(
     }
     match project_of(&state, &project) {
         Ok(project) => open_thread_resp(&project, req),
-        Err(resp) => resp,
+        Err(err) => err.into(),
     }
 }
 
@@ -496,7 +515,7 @@ async fn submit_message(
     }
     match project_of(&state, DEFAULT_PROJECT) {
         Ok(project) => submit_resp(&project, &thread_id, req),
-        Err(resp) => resp,
+        Err(err) => err.into(),
     }
 }
 
@@ -511,7 +530,7 @@ async fn submit_message_in_project(
     }
     match existing_project(&state, &project) {
         Ok(project) => submit_resp(&project, &thread_id, req),
-        Err(resp) => resp,
+        Err(err) => err.into(),
     }
 }
 
@@ -538,7 +557,7 @@ async fn get_result(
     }
     match project_of(&state, DEFAULT_PROJECT) {
         Ok(project) => result_resp(&project, &thread_id, &msg_id),
-        Err(resp) => resp,
+        Err(err) => err.into(),
     }
 }
 
@@ -552,7 +571,7 @@ async fn get_result_in_project(
     }
     match existing_project(&state, &project) {
         Ok(project) => result_resp(&project, &thread_id, &msg_id),
-        Err(resp) => resp,
+        Err(err) => err.into(),
     }
 }
 
@@ -590,7 +609,7 @@ async fn delete_thread(
     }
     match project_of(&state, DEFAULT_PROJECT) {
         Ok(project) => cancel_resp(&project, &thread_id),
-        Err(resp) => resp,
+        Err(err) => err.into(),
     }
 }
 
@@ -604,7 +623,7 @@ async fn delete_thread_in_project(
     }
     match existing_project(&state, &project) {
         Ok(project) => cancel_resp(&project, &thread_id),
-        Err(resp) => resp,
+        Err(err) => err.into(),
     }
 }
 
@@ -644,7 +663,7 @@ async fn get_circuit(
     }
     let project = match existing_project(&state, &project) {
         Ok(project) => project,
-        Err(resp) => return resp,
+        Err(err) => return err.into(),
     };
     match serde_json::to_value(project.circuit()) {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
@@ -665,7 +684,7 @@ async fn reset_circuit(
     }
     let project = match existing_project(&state, &project) {
         Ok(project) => project,
-        Err(resp) => return resp,
+        Err(err) => return err.into(),
     };
     project.reset_circuit();
     (StatusCode::OK, Json(json!({ "reset": true }))).into_response()
