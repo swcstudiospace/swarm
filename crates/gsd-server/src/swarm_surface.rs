@@ -932,8 +932,8 @@ impl SwarmSurface {
         .await
         {
             Ok(v) => v,
-            Err(e) => {
-                let err = SwarmError::new("E_UNAVAILABLE", format!("task store write failed: {e}"));
+            Err(_) => {
+                let err = SwarmError::new("E_UNAVAILABLE", "task store write failed");
                 self.mark_store_unavailable();
                 self.record_refusal(&err);
                 return Err(err);
@@ -946,7 +946,7 @@ impl SwarmSurface {
             self.record_refusal(&err);
             return Err(err);
         }
-        if let Err(e) = sqlx::query(
+        if let Err(_) = sqlx::query(
             "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) \
              VALUES (?, ?, ?, ?, ?, ?)",
         )
@@ -959,13 +959,13 @@ impl SwarmSurface {
         .execute(&mut *tx)
         .await
         {
-            let err = SwarmError::new("E_UNAVAILABLE", format!("task store write failed: {e}"));
+            let err = SwarmError::new("E_UNAVAILABLE", "task store write failed");
             self.mark_store_unavailable();
             self.record_refusal(&err);
             return Err(err);
         }
-        if let Err(e) = tx.commit().await {
-            let err = SwarmError::new("E_UNAVAILABLE", format!("task store commit failed: {e}"));
+        if let Err(_) = tx.commit().await {
+            let err = SwarmError::new("E_UNAVAILABLE", "task store commit failed");
             self.mark_store_unavailable();
             self.record_refusal(&err);
             return Err(err);
@@ -1002,8 +1002,8 @@ impl SwarmSurface {
                 self.mark_store_available();
                 v
             }
-            Err(e) => {
-                let err = SwarmError::new("E_UNAVAILABLE", format!("task store read failed: {e}"));
+            Err(_) => {
+                let err = SwarmError::new("E_UNAVAILABLE", "task store read failed");
                 self.mark_store_unavailable();
                 self.record_refusal(&err);
                 return Err(err);
