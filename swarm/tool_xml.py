@@ -450,7 +450,11 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
     for key, found in catalog_problems.items():
         for problem in found:
             add(key, problem)
-            if key in by_name and key not in (CATALOG_KEY, INVENTORY_KEY):
+            if key == CATALOG_KEY:
+                for name in by_name:
+                    add(name, problem)
+                    layer_bad["catalog"].add(name)
+            elif key in by_name:
                 layer_bad["catalog"].add(key)
 
     # Prompt layer: TOOL_INVENTORY grammar per tool, plus each agent's
@@ -458,7 +462,6 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
     prompt_texts = prompt_texts or {}
     inventory_problems = validate_prompt_inventories(prompt_texts.values())
     in_inventory: set[str] = set()
-    inventory_parsed_ok = False
     for text in prompt_texts.values():
         if _missing_close_tag(text, "TOOL_INVENTORY"):
             continue
@@ -472,7 +475,6 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
                 continue
             if root.tag != "TOOL_INVENTORY":
                 continue
-            inventory_parsed_ok = True
             for elem in root:
                 if elem.tag == "TOOL":
                     name = elem.get("name")
@@ -481,7 +483,11 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
     for key, found in inventory_problems.items():
         for problem in found:
             add(key, problem)
-            if key in by_name and key not in (CATALOG_KEY, INVENTORY_KEY):
+            if key == INVENTORY_KEY:
+                for name in by_name:
+                    add(name, problem)
+                    layer_bad["prompt"].add(name)
+            elif key in by_name:
                 layer_bad["prompt"].add(key)
     block_problems: dict[str, list[str]] = {}
     for prompt_key, text in sorted(prompt_texts.items()):
@@ -496,11 +502,13 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
         if found:
             block_problems[prompt_key] = found
             for problem in found:
-                add(INVENTORY_KEY, f"prompt layer: registry_tools block: {problem}")
+                wrapped = f"prompt layer: registry_tools block: {problem}"
+                add(INVENTORY_KEY, wrapped)
+                for name in expected:
+                    add(name, wrapped)
+                    layer_bad["prompt"].add(name)
     for name in by_name:
         if name not in in_inventory:
-            if prompt_texts and not inventory_parsed_ok:
-                continue
             add(name, "prompt layer: no <TOOL> entry in any agent prompt TOOL_INVENTORY")
             layer_bad["prompt"].add(name)
 
@@ -536,7 +544,12 @@ def conformance_report(tools: Iterable[object], prompt_texts: dict[str, str] | N
             for layer, bad in sorted(layer_bad.items())
         },
         "prompt_block_problems": block_problems,
-        "inventory_problems": problems.get(INVENTORY_KEY, []) + problems.get(CATALOG_KEY, []),
+        "inventory_problems": [
+            problem
+            for key in sorted(problems)
+            if key not in by_name
+            for problem in problems[key]
+        ],
         "conforming": conforming,
         "nonconforming": nonconforming,
     }

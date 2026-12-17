@@ -291,6 +291,36 @@ def test_duplicate_prefix_filename_keys_both_validated():
     assert report2["conforming"] == ["be_route_norm"]
 
 
+def test_report_unknown_inventory_tool_problem_surfaced():
+    bad = _inventory([c for c in CHILDREN if c != "OUTPUTS"], name="zz_unknown")
+    report = conformance_report([_tool()], {"A05": bad})
+    assert any("zz_unknown" in p and "missing tag <OUTPUTS>" in p for p in report["inventory_problems"])
+
+
+def test_report_inventory_count_mismatch_marks_prompt_layer():
+    text = _inventory().replace('count="1"', 'count="2"')
+    report = conformance_report([_tool()], {"A05": text})
+    assert report["layers"]["prompt"]["nonconforming"] == 1
+    assert "be_route_norm" in report["nonconforming"]
+    assert any("count=" in p for p in report["nonconforming"]["be_route_norm"])
+
+
+def test_report_malformed_catalog_marks_catalog_layer(monkeypatch):
+    import swarm.tool_xml as tool_xml
+
+    monkeypatch.setattr(tool_xml, "render_tool_xml", lambda items: "<TOOL_CATALOG count=1><TOOL>")
+    report = conformance_report([_tool()], {"A05": _prompt_text()})
+    assert report["layers"]["catalog"]["nonconforming"] == 1
+    assert "be_route_norm" in report["nonconforming"]
+    assert any("catalog layer" in p for p in report["inventory_problems"])
+
+
+def test_report_malformed_prompt_names_each_tool_absent():
+    report = conformance_report([_tool()], {"A05": "not xml at all"})
+    assert any("no <TOOL> entry" in p for p in report["nonconforming"]["be_route_norm"])
+    assert report["layers"]["prompt"]["nonconforming"] == 1
+
+
 def test_validate_scheme_cli_is_report_only():
     env = dict(os.environ)
     env["SWARM_PURE_PYTHON"] = "1"

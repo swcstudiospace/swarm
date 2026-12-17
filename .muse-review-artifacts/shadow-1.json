@@ -1,10 +1,10 @@
 {
-  "briefHash": "487517df224b0a06a8ae3639f24ae6b95cf0539d6a12d1a94077d26ff3c538ea",
+  "briefHash": "ff87f6dd4a600c0cdebe79c35820ed2edd094d57d2c3b8d48453bbc7d160e39d",
   "verdict": {
-    "briefHash": "487517df224b0a06a8ae3639f24ae6b95cf0539d6a12d1a94077d26ff3c538ea",
+    "briefHash": "ff87f6dd4a600c0cdebe79c35820ed2edd094d57d2c3b8d48453bbc7d160e39d",
     "repo": "swcstudiospace/swarm",
     "pr": 156,
-    "headSha": "2155da2409d651e73f9c3e4204771d215d285199",
+    "headSha": "08abe8aecbd9cf9a7efe60e8345eb2599589cfe7",
     "round": 1,
     "score": {
       "score": 2,
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 156,
-        "headSha": "2155da2409d651e73f9c3e4204771d215d285199",
+        "headSha": "08abe8aecbd9cf9a7efe60e8345eb2599589cfe7",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/tool_registry.py stores prompt_texts keyed by prompt_file.name (e.g. \"A05-foo.md\" or \"A05.md\"), but conformance_report documents the map as agent id -> text and derives agent_id via prompt_key.s",
-        "body": "swarm/tool_registry.py stores prompt_texts keyed by prompt_file.name (e.g. \"A05-foo.md\" or \"A05.md\"), but conformance_report documents the map as agent id -> text and derives agent_id via prompt_key.split(\"-\",1)[0]; for files without a hyphen (e.g. \"A05.md\") the key becomes \"A05.md\" not \"A05\", so expected permitted-callers lookup uses the wrong agent id and validate_agent_tools_xml can falsely report registry_tools mismatches. Live test uses path.stem.split(\"-\",1)[0], masking the CLI divergence.",
+        "title": "swarm/tool_xml.py conformance_report increments layer_bad only when key in by_name, so inventory-level problems keyed by <TOOL_INVENTORY>/<TOOL_CATALOG> (count mismatch, malformed XML) never mark the ",
+        "body": "swarm/tool_xml.py conformance_report increments layer_bad only when key in by_name, so inventory-level problems keyed by <TOOL_INVENTORY>/<TOOL_CATALOG> (count mismatch, malformed XML) never mark the prompt/catalog layer nonconforming and never affect conforming counts; an inventory-level failure can leave layers at 0 nonconforming and conforming_count == tool_count.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 156,
-        "headSha": "2155da2409d651e73f9c3e4204771d215d285199",
+        "headSha": "08abe8aecbd9cf9a7efe60e8345eb2599589cfe7",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "conformance_report only marks layer_bad for per-tool keys; inventory-level problems keyed by <TOOL_INVENTORY>/<TOOL_CATALOG> (count mismatch, malformed XML, unknown inventory tag) never increment laye",
-        "body": "conformance_report only marks layer_bad for per-tool keys; inventory-level problems keyed by <TOOL_INVENTORY>/<TOOL_CATALOG> (count mismatch, malformed XML, unknown inventory tag) never increment layer_bad, so headline layers[].nonconforming stays 0 even when the catalog/prompt render is non-conforming at inventory level.",
+        "title": "swarm/tool_xml.py conformance_report skips the per-tool \"no <TOOL> entry in any agent prompt TOOL_INVENTORY\" check when prompt_texts is non-empty but no inventory parses (inventory_parsed_ok False -> ",
+        "body": "swarm/tool_xml.py conformance_report skips the per-tool \"no <TOOL> entry in any agent prompt TOOL_INVENTORY\" check when prompt_texts is non-empty but no inventory parses (inventory_parsed_ok False -> continue), so a wholly malformed prompt layer adds no per-tool absence problems and can report every tool as conforming.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,12 +59,12 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 156,
-        "headSha": "2155da2409d651e73f9c3e4204771d215d285199",
+        "headSha": "08abe8aecbd9cf9a7efe60e8345eb2599589cfe7",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "When prompt_texts is non-empty but no TOOL_INVENTORY block parses successfully, inventory_parsed_ok stays False and conformance_report skips adding the per-tool \"no <TOOL> entry in any agent prompt TO",
-        "body": "When prompt_texts is non-empty but no TOOL_INVENTORY block parses successfully, inventory_parsed_ok stays False and conformance_report skips adding the per-tool \"no <TOOL> entry in any agent prompt TOOL_INVENTORY\" problem for every tool (if prompt_texts and not inventory_parsed_ok: continue). A wholly malformed prompt layer therefore hides per-tool absence instead of naming it as the spec requires.",
+        "title": "swarm/tool_xml.py conformance_report stores prompt problems via add(key,...) but builds nonconforming only from by_name and inventory_problems only from <TOOL_INVENTORY>/<TOOL_CATALOG> keys, so proble",
+        "body": "swarm/tool_xml.py conformance_report stores prompt problems via add(key,...) but builds nonconforming only from by_name and inventory_problems only from <TOOL_INVENTORY>/<TOOL_CATALOG> keys, so problems for a tool name absent from the registry are recorded then discarded and never surface in the report.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -82,7 +82,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 4 confidence 0.85"
+        "detail": "score 2 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -211,8 +211,8 @@
         }
       ]
     },
-    "synthesisAt": 1797466997466,
-    "signature": "d5eb52fe1467f18539251a47f5e49d6abc5223f0b8b2a3c0198ec03c675dda3c"
+    "synthesisAt": 1797467433091,
+    "signature": "8c13d0333566358967493bb567ccf5026f4bf702641d7f935fa1fb8f448e388f"
   },
   "panelScore": {
     "score": 2,
@@ -232,10 +232,10 @@
     "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 4,
+    "openMajors": 1,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -264,15 +264,14 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "|correctness|When prompt_texts is non-empty but no TOOL_INVENTORY block parses successfully, inventory_parsed_ok stays False and conf",
-      "|correctness|conformance_report only marks layer_bad for per-tool keys; inventory-level problems keyed by <TOOL_INVENTORY>/<TOOL_CATA",
-      "|correctness|swarm/tool_registry.py stores prompt_texts keyed by prompt_file.name (e.g. \"A05-foo.md\" or \"A05.md\"), but conformance_re"
+      "|correctness|swarm/tool_xml.py conformance_report increments layer_bad only when key in by_name, so inventory-level problems keyed by",
+      "|correctness|swarm/tool_xml.py conformance_report skips the per-tool \"no <TOOL> entry in any agent prompt TOOL_INVENTORY\" check when ",
+      "|correctness|swarm/tool_xml.py conformance_report stores prompt problems via add(key,...) but builds nonconforming only from by_name "
     ],
     "incumbentOnly": [
-      "swarm/tool_registry.py|correctness|validate-scheme CLI keys prompt_texts by prompt_file.stem, so generated copies sharing an agent prefix (e.g. A05-....md ",
-      "swarm/tool_xml.py|correctness|_extract_block grabs the first TOOL_INVENTORY block via text.find; a truncated block without its closing tag returns Non",
-      "swarm/tool_xml.py|correctness|conformance_report marks layer_bad['catalog'] for every tool when a CATALOG_KEY problem exists (layer_bad['catalog'].upd",
-      "swarm/tool_xml.py|correctness|validate_result_envelope only checks STATUS/TOOL required and order over seen tags; it never checks ERROR present exactl"
+      "swarm/tool_xml.py|correctness|catalog/prompt problems keyed by <TOOL_CATALOG>/<TOOL_INVENTORY> (malformed XML, count mismatch, unknown inventory tag) ",
+      "swarm/tool_xml.py|correctness|problems for a <TOOL> in a prompt inventory that is absent from the registry are stored under that unknown name via add(",
+      "swarm/tool_xml.py|correctness|when prompt_texts is non-empty but no TOOL_INVENTORY block parses, inventory_parsed_ok stays False and the loop skips th"
     ]
   },
   "perLens": [
@@ -313,7 +312,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-156-2155da2409d6",
+    "runId": "ci-swcstudiospace/swarm-156-08abe8aecbd9",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
