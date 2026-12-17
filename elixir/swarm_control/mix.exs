@@ -9,8 +9,7 @@ defmodule SwarmControl.MixProject do
       version: @version,
       elixir: "~> 1.17",
       start_permanent: Mix.env() == :prod,
-      deps: deps(),
-      compilers: [:rustler] ++ Mix.compilers()
+      deps: deps()
     ]
   end
 

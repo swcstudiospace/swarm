@@ -98,7 +98,11 @@ pub fn list_projects() -> Result<String, String> {
 
 /// Opens a chat thread on a project. Always `Ok(true)` on success.
 #[rustler::nif(schedule = "DirtyIo")]
-pub fn open_thread(project_name: &str, thread_id: &str, subagent_type: &str) -> Result<bool, String> {
+pub fn open_thread(
+    project_name: &str,
+    thread_id: &str,
+    subagent_type: &str,
+) -> Result<bool, String> {
     let project = project(project_name)?;
     project
         .open_thread(thread_id, subagent_type)
@@ -142,9 +146,7 @@ pub fn submit(
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn poll(project_name: &str, thread_id: &str, msg_id: &str) -> Result<String, String> {
     let project = project(project_name)?;
-    let status = project
-        .poll(thread_id, msg_id)
-        .map_err(|e| e.message())?;
+    let status = project.poll(thread_id, msg_id).map_err(|e| e.message())?;
     let (status, payload, error) = match status {
         TicketStatus::Unknown => ("unknown", String::new(), String::new()),
         TicketStatus::Pending => ("pending", String::new(), String::new()),
@@ -166,9 +168,7 @@ pub fn poll(project_name: &str, thread_id: &str, msg_id: &str) -> Result<String,
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn cancel_thread(project_name: &str, thread_id: &str) -> Result<String, String> {
     let project = project(project_name)?;
-    let report = project
-        .cancel_thread(thread_id)
-        .map_err(|e| e.message())?;
+    let report = project.cancel_thread(thread_id).map_err(|e| e.message())?;
     let refs = |items: Vec<gsd_pool::MessageRef>| -> Vec<serde_json::Value> {
         items
             .into_iter()
@@ -186,9 +186,7 @@ pub fn cancel_thread(project_name: &str, thread_id: &str) -> Result<String, Stri
 #[rustler::nif(schedule = "DirtyIo")]
 pub fn delete_thread(project_name: &str, thread_id: &str) -> Result<bool, String> {
     let project = project(project_name)?;
-    project
-        .delete_thread(thread_id)
-        .map_err(|e| e.message())?;
+    project.delete_thread(thread_id).map_err(|e| e.message())?;
     Ok(true)
 }
 

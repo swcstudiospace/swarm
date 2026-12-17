@@ -8,6 +8,11 @@ license = "MIT OR Apache-2.0"
 [lib]
 name = "gsd_nif"
 crate-type = ["cdylib", "rlib"]
+# The NIF links against the BEAM's enif_* symbols, which only the Erlang VM
+# provides: cargo test --workspace must not try to link a standalone test
+# binary for this crate. The Elixir `mix test` job loads the cdylib instead.
+test = false
+doctest = false
 
 [dependencies]
 rustler = { workspace = true }

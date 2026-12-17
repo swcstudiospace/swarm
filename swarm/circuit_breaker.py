@@ -40,7 +40,7 @@ _SNAPSHOT_KEYS = (
 def _load_native() -> type[Any] | None:
     """Return ``swarm._native.CircuitBreakerRegistry`` when the extension is importable, else None."""
     try:
-        from swarm import _native  # type: ignore[attr-defined]
+        from swarm import _native
     except ImportError:
         return None
     return getattr(_native, "CircuitBreakerRegistry", None)

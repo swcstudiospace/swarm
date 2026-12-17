@@ -115,9 +115,9 @@ impl ProjectError {
     /// Wire-coded error text (`"E-XXX: message"`) shared by HTTP and NIF callers.
     pub fn message(&self) -> String {
         match self {
-            ProjectError::CircuitOpen { retry_after_ms } => format!(
-                "E-CIRCUIT: circuit breaker open (retry after {retry_after_ms} ms)"
-            ),
+            ProjectError::CircuitOpen { retry_after_ms } => {
+                format!("E-CIRCUIT: circuit breaker open (retry after {retry_after_ms} ms)")
+            }
             ProjectError::InvalidInput(message) => format!("E-INPUT: {message}"),
             ProjectError::TooManyTickets => "E-CAPACITY: too many pending tickets".to_string(),
             ProjectError::Pool(err) => {

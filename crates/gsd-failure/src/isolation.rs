@@ -80,9 +80,9 @@ impl CircuitBreaker {
     pub fn remaining_cooldown_at(&self, now: Instant) -> Duration {
         match self.state {
             CircuitState::Open => {
-                let elapsed = self
-                    .opened_at
-                    .map_or(Duration::ZERO, |opened| now.saturating_duration_since(opened));
+                let elapsed = self.opened_at.map_or(Duration::ZERO, |opened| {
+                    now.saturating_duration_since(opened)
+                });
                 self.cooldown.saturating_sub(elapsed)
             }
             CircuitState::Closed | CircuitState::HalfOpen => Duration::ZERO,

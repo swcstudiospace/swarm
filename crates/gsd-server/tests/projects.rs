@@ -38,7 +38,11 @@ async fn call_full(
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .expect("body collects");
-    (status, headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        headers,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 async fn call(app: Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -106,17 +110,17 @@ async fn projects_are_isolated_and_listed() {
         assert_eq!(status, StatusCode::ACCEPTED, "submit {project}");
         assert_eq!(body["outcome"], "Enqueued");
     }
-    assert_eq!(result_of(&app, "alpha", "t1", "m1").await["payload"], "hello-alpha");
-    assert_eq!(result_of(&app, "beta", "t1", "m1").await["payload"], "hello-beta");
+    assert_eq!(
+        result_of(&app, "alpha", "t1", "m1").await["payload"],
+        "hello-alpha"
+    );
+    assert_eq!(
+        result_of(&app, "beta", "t1", "m1").await["payload"],
+        "hello-beta"
+    );
 
     // Deleting the thread in alpha leaves beta untouched.
-    let (status, _) = call(
-        app.clone(),
-        "DELETE",
-        "/v1/projects/alpha/threads/t1",
-        None,
-    )
-    .await;
+    let (status, _) = call(app.clone(), "DELETE", "/v1/projects/alpha/threads/t1", None).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _) = call(
         app.clone(),
@@ -126,7 +130,10 @@ async fn projects_are_isolated_and_listed() {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(result_of(&app, "beta", "t1", "m2").await["payload"], "still-beta");
+    assert_eq!(
+        result_of(&app, "beta", "t1", "m2").await["payload"],
+        "still-beta"
+    );
 
     let (status, body) = call(app, "GET", "/v1/projects", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -172,15 +179,7 @@ async fn circuit_breaker_opens_denies_half_opens_and_closes() {
     let open = |id: &str| {
         let app = app.clone();
         let body = json!({"id": id, "subagent_type": "coder"});
-        async move {
-            call(
-                app,
-                "POST",
-                "/v1/projects/p/threads",
-                Some(body),
-            )
-            .await
-        }
+        async move { call(app, "POST", "/v1/projects/p/threads", Some(body)).await }
     };
 
     let (status, _) = open("t1").await;
@@ -251,13 +250,7 @@ async fn circuit_reset_closes_and_zeroes_counters() {
     let (_, body) = call(app.clone(), "GET", "/v1/projects/p/circuit", None).await;
     assert_eq!(body["state"], "open");
 
-    let (status, body) = call(
-        app.clone(),
-        "POST",
-        "/v1/projects/p/circuit/reset",
-        None,
-    )
-    .await;
+    let (status, body) = call(app.clone(), "POST", "/v1/projects/p/circuit/reset", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["reset"], true);
     let (_, body) = call(app, "GET", "/v1/projects/p/circuit", None).await;
@@ -269,7 +262,11 @@ async fn circuit_reset_closes_and_zeroes_counters() {
 #[tokio::test]
 async fn project_routes_require_bearer_when_token_set() {
     let registry = registry_with(4, 5, 1000);
-    let app = router_with_projects(registry, Some(Arc::new("secret".to_string())), ServerConfig::default());
+    let app = router_with_projects(
+        registry,
+        Some(Arc::new("secret".to_string())),
+        ServerConfig::default(),
+    );
     let (status, body) = call(app.clone(), "GET", "/v1/projects", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "unauthorized");

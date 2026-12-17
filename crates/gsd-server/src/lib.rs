@@ -228,7 +228,10 @@ pub fn router_with_projects(
         .route("/v1/metrics", get(metrics))
         .route("/v1/projects", get(list_projects))
         .route("/v1/projects/:project", delete(delete_project))
-        .route("/v1/projects/:project/threads", post(create_thread_in_project))
+        .route(
+            "/v1/projects/:project/threads",
+            post(create_thread_in_project),
+        )
         .route(
             "/v1/projects/:project/threads/:id/messages",
             post(submit_message_in_project),
@@ -365,7 +368,8 @@ fn error_response(err: ProjectError) -> Response {
         ProjectError::CircuitOpen { retry_after_ms } => {
             let retry_secs = retry_after_ms.saturating_add(999) / 1000;
             let retry_secs = retry_secs.max(1);
-            let message = format!("E-CIRCUIT: circuit breaker open (retry after {retry_after_ms} ms)");
+            let message =
+                format!("E-CIRCUIT: circuit breaker open (retry after {retry_after_ms} ms)");
             let mut resp = json_resp(
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({ "error": message, "retry_after_ms": retry_after_ms }),
