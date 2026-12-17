@@ -946,7 +946,7 @@ impl SwarmSurface {
             self.record_refusal(&err);
             return Err(err);
         }
-        if let Err(_) = sqlx::query(
+        if sqlx::query(
             "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) \
              VALUES (?, ?, ?, ?, ?, ?)",
         )
@@ -958,13 +958,14 @@ impl SwarmSurface {
         .bind(now_s())
         .execute(&mut *tx)
         .await
+        .is_err()
         {
             let err = SwarmError::new("E_UNAVAILABLE", "task store write failed");
             self.mark_store_unavailable();
             self.record_refusal(&err);
             return Err(err);
         }
-        if let Err(_) = tx.commit().await {
+        if tx.commit().await.is_err() {
             let err = SwarmError::new("E_UNAVAILABLE", "task store commit failed");
             self.mark_store_unavailable();
             self.record_refusal(&err);
