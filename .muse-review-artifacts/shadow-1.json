@@ -1,19 +1,19 @@
 {
-  "briefHash": "ff87f6dd4a600c0cdebe79c35820ed2edd094d57d2c3b8d48453bbc7d160e39d",
+  "briefHash": "5ac5f643e6c8d5c287866bdc2cb996581364005b60e9de78a8c0711d61c78613",
   "verdict": {
-    "briefHash": "ff87f6dd4a600c0cdebe79c35820ed2edd094d57d2c3b8d48453bbc7d160e39d",
+    "briefHash": "5ac5f643e6c8d5c287866bdc2cb996581364005b60e9de78a8c0711d61c78613",
     "repo": "swcstudiospace/swarm",
-    "pr": 156,
-    "headSha": "08abe8aecbd9cf9a7efe60e8345eb2599589cfe7",
+    "pr": 157,
+    "headSha": "11208378f1d1f3ff356f771885bfdca15105d9ba",
     "round": 1,
     "score": {
-      "score": 2,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
-      "openMinors": 0,
+      "openMajors": 1,
+      "openMinors": 2,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 1,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -24,13 +24,13 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 156,
-        "headSha": "08abe8aecbd9cf9a7efe60e8345eb2599589cfe7",
+        "pr": 157,
+        "headSha": "11208378f1d1f3ff356f771885bfdca15105d9ba",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/tool_xml.py conformance_report increments layer_bad only when key in by_name, so inventory-level problems keyed by <TOOL_INVENTORY>/<TOOL_CATALOG> (count mismatch, malformed XML) never mark the ",
-        "body": "swarm/tool_xml.py conformance_report increments layer_bad only when key in by_name, so inventory-level problems keyed by <TOOL_INVENTORY>/<TOOL_CATALOG> (count mismatch, malformed XML) never mark the prompt/catalog layer nonconforming and never affect conforming counts; an inventory-level failure can leave layers at 0 nonconforming and conforming_count == tool_count.",
+        "title": "crates/gsd-server/src/swarm_surface.rs: sqlx error Display ({e}) is formatted into SwarmError messages (task store write/read/commit failed) and returned verbatim by error_body() to the HTTP caller, l",
+        "body": "crates/gsd-server/src/swarm_surface.rs: sqlx error Display ({e}) is formatted into SwarmError messages (task store write/read/commit failed) and returned verbatim by error_body() to the HTTP caller, leaking internal SQLite details that should be sanitized to a generic E_UNAVAILABLE message with the detail logged server-side.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -41,13 +41,17 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 156,
-        "headSha": "08abe8aecbd9cf9a7efe60e8345eb2599589cfe7",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/tool_xml.py conformance_report skips the per-tool \"no <TOOL> entry in any agent prompt TOOL_INVENTORY\" check when prompt_texts is non-empty but no inventory parses (inventory_parsed_ok False -> ",
-        "body": "swarm/tool_xml.py conformance_report skips the per-tool \"no <TOOL> entry in any agent prompt TOOL_INVENTORY\" check when prompt_texts is non-empty but no inventory parses (inventory_parsed_ok False -> continue), so a wholly malformed prompt layer adds no per-tool absence problems and can report every tool as conforming.",
+        "pr": 157,
+        "headSha": "11208378f1d1f3ff356f771885bfdca15105d9ba",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "crates/gsd-server/src/swarm_surface.rs"
+        },
+        "title": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields allow any token holder to harvest a victim workflow's correlation_id and inject a forged task that executes ",
+        "body": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields allow any token holder to harvest a victim workflow's correlation_id and inject a forged task that executes as a trusted workflow member with the forged agent/capability. check_auth in lib.rs is a single uniform bearer check with no caller identity or scope; get_task returns correlation_id, agent_id, capability, title and acceptance to any bearer holder, and dispatch validates only shape plus agents.json binding with no caller-scope, correlation ownership, or risk-to-capability binding. The downstream scheduler treats tasks.db as authoritative orchestration state.\n\nChain: 1. Attacker obtains the single server-wide GSD_SERVER_TOKEN (or localhost auth-disabled deployment). 2. Enumerate GET /swarm/tasks/{id} (guessable ids, only bearer+shape check) to harvest victim correlation_id, agent_id, capability and acceptance. 3. POST /swarm/dispatch reusing harvested correlation_id with attacker-chosen agent/capability, risk_class=low, priority=P0, and initial_transition=CLAIMED (PLANNED->CLAIMED is legal, skipping scheduler claim). 4. record_dispatch commits CREATED->VALIDATED->PLANNED->CLAIMED to shared tasks.db. 5. Downstream executor reads tasks.db and runs injected task as trusted member of victim correlation with forged agent privileges (confused-deputy / privilege escalation).",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs uniform check_auth on swarm_dispatch/swarm_get_task and swarm_surface.rs get_task/validate/dispatch returning full task and accepting client-supplied correlation_id/agent/capability/risk/priority/initial_transition with no ownership binding\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -58,13 +62,17 @@
       {
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
-        "pr": 156,
-        "headSha": "08abe8aecbd9cf9a7efe60e8345eb2599589cfe7",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/tool_xml.py conformance_report stores prompt problems via add(key,...) but builds nonconforming only from by_name and inventory_problems only from <TOOL_INVENTORY>/<TOOL_CATALOG> keys, so proble",
-        "body": "swarm/tool_xml.py conformance_report stores prompt problems via add(key,...) but builds nonconforming only from by_name and inventory_problems only from <TOOL_INVENTORY>/<TOOL_CATALOG> keys, so problems for a tool name absent from the registry are recorded then discarded and never surface in the report.",
+        "pr": 157,
+        "headSha": "11208378f1d1f3ff356f771885bfdca15105d9ba",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "crates/gsd-server/src/swarm_surface.rs"
+        },
+        "title": "Creation walk does not verify rows_affected on its UPDATE steps unlike transition(), yet unconditionally inserts audit rows and returns success. A concurrent Python scheduler/transition between INSERT",
+        "body": "Creation walk does not verify rows_affected on its UPDATE steps unlike transition(), yet unconditionally inserts audit rows and returns success. A concurrent Python scheduler/transition between INSERT and UPDATE makes the WHERE state=? update match 0 rows; code still inserts VALIDATED/PLANNED (and initial_transition) audit rows, advances in-memory state, commits, and returns PLANNED/CLAIMED while DB state remains CREATED or the concurrently set state. Audit log then forges a transition history the DB never applied, creating phantom trusted state or masking a concurrent state change.\n\nChain: 1. Token holder POSTs /swarm/dispatch (or legitimate dispatcher does). 2. record_dispatch INSERTs CREATED and CREATED audit row in tx. 3. Before Rust UPDATE CREATED->VALIDATED or PLANNED->initial_transition executes, concurrent scheduler transition (Python TaskStore.transition) changes tasks.state so WHERE task_id=? AND state=? matches 0 rows. 4. Rust code ignores rows_affected, inserts VALIDATED/PLANNED/initial_transition audit rows anyway and sets state=to in memory. 5. tx.commit succeeds and API returns PLANNED/CLAIMED success; tasks.state in DB diverges from returned state and transitions table claims moves that never applied, misleading downstream trust/audit checks.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"swarm_surface.rs transition() explicitly checks cur.rows_affected()!=1 and rolls back with E_CONFLICT, while record_dispatch UPDATE+INSERT blocks have no such check\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -77,12 +85,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 6 files"
+        "detail": "4 parts across 8 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 2 confidence 0.85"
+        "detail": "score 4 confidence 0.8"
       },
       {
         "stage": "claude",
@@ -92,7 +100,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "2 trio findings"
       },
       {
         "stage": "sca",
@@ -102,12 +110,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "2 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -211,17 +219,17 @@
         }
       ]
     },
-    "synthesisAt": 1797467433091,
-    "signature": "8c13d0333566358967493bb567ccf5026f4bf702641d7f935fa1fb8f448e388f"
+    "synthesisAt": 1797472153511,
+    "signature": "83d9511cdfbe4aea3f4ccd5e86b0c8d392f34096a2b2365e09f99a0319bd699c"
   },
   "panelScore": {
-    "score": 2,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 0,
+    "openMajors": 1,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -253,25 +261,25 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement"
+      "detail": "1 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "|correctness|swarm/tool_xml.py conformance_report increments layer_bad only when key in by_name, so inventory-level problems keyed by",
-      "|correctness|swarm/tool_xml.py conformance_report skips the per-tool \"no <TOOL> entry in any agent prompt TOOL_INVENTORY\" check when ",
-      "|correctness|swarm/tool_xml.py conformance_report stores prompt problems via add(key,...) but builds nonconforming only from by_name "
+      "crates/gsd-server/src/swarm_surface.rs|security|Creation walk does not verify rows_affected on its UPDATE steps unlike transition(), yet unconditionally inserts audit r",
+      "crates/gsd-server/src/swarm_surface.rs|security|Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields allow any token holder to ha",
+      "|correctness|crates/gsd-server/src/swarm_surface.rs: sqlx error Display ({e}) is formatted into SwarmError messages (task store write"
     ],
     "incumbentOnly": [
-      "swarm/tool_xml.py|correctness|catalog/prompt problems keyed by <TOOL_CATALOG>/<TOOL_INVENTORY> (malformed XML, count mismatch, unknown inventory tag) ",
-      "swarm/tool_xml.py|correctness|problems for a <TOOL> in a prompt inventory that is absent from the registry are stored under that unknown name via add(",
-      "swarm/tool_xml.py|correctness|when prompt_texts is non-empty but no TOOL_INVENTORY block parses, inventory_parsed_ok stays False and the loop skips th"
+      "crates/gsd-server/src/swarm_surface.rs|correctness|record_dispatch UPDATEs for VALIDATED/PLANNED and initial_transition do not check rows_affected() unlike transition(); a",
+      "crates/gsd-server/src/swarm_surface.rs|security|Shared bearer token plus client-authoritative agent/correlation and a CLAIMED fast-path at dispatch lets any token holde",
+      "crates/gsd-server/src/swarm_surface.rs|security|sqlx DatabaseError Display ({e}) is formatted into SwarmError message (task store unavailable/write/read/commit failed) "
     ]
   },
   "perLens": [
@@ -284,7 +292,7 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 1,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -298,9 +306,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 2,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -312,7 +320,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-156-08abe8aecbd9",
+    "runId": "ci-swcstudiospace/swarm-157-11208378f1d1",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
