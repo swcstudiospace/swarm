@@ -98,8 +98,11 @@ def test_resolve_tool_fails_fast_naming_missing_capability() -> None:
     first = next(tool for tool in tools if isinstance(tool, dict) and tool.get("name"))
     resolved = resolve_tool(manifest, first["name"])
     assert resolved["name"] == first["name"]
-    assert isinstance(resolved["required_scopes"], list)
-    assert set(resolved["limits"]) == {"timeout_s", "idempotency"}
+    from swarm.capability_scopes import build_tool_scope_catalog
+
+    entry = build_tool_scope_catalog()["tools"][resolved["name"]]
+    assert isinstance(entry["required_scopes"], list)
+    assert set(entry["limits"]) == {"timeout_s", "idempotency"}
     with pytest.raises(SwarmError) as excinfo:
         resolve_tool(manifest, "ghost_tool_xyz")
     assert excinfo.value.code is ErrorCode.E_INPUT
