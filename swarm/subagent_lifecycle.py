@@ -74,6 +74,27 @@ def resolve_max_parallel(requested: int | None = None) -> int:
     return min(parallel_ceiling(), max(1, want))
 
 
+def agent_max_parallel(agent_id: str | None) -> int | None:
+    """One agent's per-lane cap: its `max_parallel` in agents.json, or None.
+
+    None means no per-agent cap applies — the agent is unknown to the
+    manifest or its record carries no valid cap — and the global cap alone
+    governs. This is the resolution the Workpool runtime (PR-5) applies;
+    the Scheduler's own per-agent enforcement in select_batch is unchanged."""
+    if not agent_id:
+        return None
+    try:
+        from .manifest import get_agent
+
+        record = get_agent(agent_id)
+    except Exception:  # noqa: BLE001 - an unreadable manifest must not invent a cap
+        return None
+    raw = record.get("max_parallel")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return None
+    return raw
+
+
 def _exp_backoff(attempt: int, base: float = 1.0) -> float:
     """Exponential backoff (base * 2**attempt, capped at 60s) plus up to 0.5s jitter."""
     return min(base * 2.0 ** attempt, 60.0) + random.uniform(0, 0.5)
