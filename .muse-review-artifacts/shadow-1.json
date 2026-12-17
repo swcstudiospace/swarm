@@ -1,19 +1,19 @@
 {
-  "briefHash": "f6bfce922f9d994bcd70079d31d73cc574138a63609774bbb50b5db0ed19cfab",
+  "briefHash": "0220149d5e371bf4748cb30a9f522797c682eb4ceed2f0c458176f59118fb992",
   "verdict": {
-    "briefHash": "f6bfce922f9d994bcd70079d31d73cc574138a63609774bbb50b5db0ed19cfab",
+    "briefHash": "0220149d5e371bf4748cb30a9f522797c682eb4ceed2f0c458176f59118fb992",
     "repo": "swcstudiospace/swarm",
     "pr": 161,
-    "headSha": "de35ea734994342a269496c5295ce48ea174f3df",
+    "headSha": "3e8629828c89aafc89c9f73848c1a3112487a7b2",
     "round": 1,
     "score": {
-      "score": 3,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 2,
-      "openMinors": 0,
+      "openMajors": 0,
+      "openMinors": 2,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 1,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,12 +25,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 161,
-        "headSha": "de35ea734994342a269496c5295ce48ea174f3df",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/idempotency.py: module docstring and IdempotencyStore.reserve docstring promise a different fingerprint on the same key is a typed E-CONFLICT refusal, but reserve raises ErrorCode.E_INPUT (and t",
-        "body": "swarm/idempotency.py: module docstring and IdempotencyStore.reserve docstring promise a different fingerprint on the same key is a typed E-CONFLICT refusal, but reserve raises ErrorCode.E_INPUT (and tests assert E_INPUT), so callers branching on the documented E-CONFLICT code misclassify the refusal.",
+        "headSha": "3e8629828c89aafc89c9f73848c1a3112487a7b2",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "crates/gsd-failure/src/circuit_store.rs"
+        },
+        "title": "Durable breaker store writes via a predictable sibling temp file (pid + monotonic counter) using fs::write, which follows symlinks, then renames. A local attacker who can pre-create a symlink at the p",
+        "body": "Durable breaker store writes via a predictable sibling temp file (pid + monotonic counter) using fs::write, which follows symlinks, then renames. A local attacker who can pre-create a symlink at the predicted temp path redirects the atomic write to truncate/overwrite a victim file; the subsequent rename leaves the store path as a symlink. Loading also trusts unvalidated BreakerRecord fields (state, counters, opened_at, updated_at, seq), so a forged record with a far-future updated_at_unix_ms wins merge_records forever, keeping the breaker closed despite repeated dependency failures.\n\nChain: 1) Attacker predicts temp name .{file}.{pid}.{counter}.tmp and plants symlink to victim file. 2) Victim calls save/save_records: fs::write follows symlink and overwrites victim with attacker-chosen JSON payload bytes. 3) fs::rename replaces store file with the symlink, so subsequent load reads attacker content. 4) Attacker forges BreakerRecord state=closed with inflated updated_at_unix_ms/seq and zeroed failures. 5) merge_records picks forged record as newest (updated_at, seq) over any legitimate open record on every merge/restore. 6) BreakerRegistry::from_records restores closed state, bypassing circuit breaker protection for that dependency permanently.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Diff shows fs::write to predictable tmp name in circuit_store.rs save_records plus unvalidated serde deserialization and timestamp-based merge in circuit.rs merge_records/from_records, two independent signals: symlink-following write and unauthenticated record trust.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +46,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 161,
-        "headSha": "de35ea734994342a269496c5295ce48ea174f3df",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-failure/src/circuit.rs: BreakerRegistry::reset discards the previous entry and installs seq=1; BreakerRecord documents seq as monotonic per key, so a reset after higher seq values regresses",
-        "body": "crates/gsd-failure/src/circuit.rs: BreakerRegistry::reset discards the previous entry and installs seq=1; BreakerRecord documents seq as monotonic per key, so a reset after higher seq values regresses seq and merge_records can resurrect the pre-reset record over the reset on an equal updated_at_unix_ms tie; reset should carry forward max-seq+1.",
+        "headSha": "3e8629828c89aafc89c9f73848c1a3112487a7b2",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/scheduler_delegate.py"
+        },
+        "title": "Scheduler delegation treats any 409/E_INPUT conflict on POST /swarm/dispatch as admission success after fetching the existing task, and ServerDelegate._matches skips comparison when the existing task ",
+        "body": "Scheduler delegation treats any 409/E_INPUT conflict on POST /swarm/dispatch as admission success after fetching the existing task, and ServerDelegate._matches skips comparison when the existing task omits a field or has it as None. A sparse or attacker-created task row with the same task_id and only the checked fields present can therefore satisfy _matches, causing the scheduler to submit/execute work the server never validated (capability, agent, title, acceptance, risk_class, priority are not reliably compared).\n\nChain: 1) Attacker pre-creates (or leaves) a task row under a predictable task_id with minimal fields. 2) Scheduler in delegate mode calls ServerDelegate.dispatch for that task_id, server returns 409 conflict. 3) GsdServerClient surfaces E_INPUT with conflict flag; ServerDelegate.dispatch fetches the existing task via swarm_task. 4) _matches iterates field pairs but continues when the existing field is missing or None, so absent capability/agent/title/acceptance does not cause mismatch. 5) dispatch returns {'existing': True} as if admitted. 6) admit_dispatch returns None (not skipped, not raised), swarm_run proceeds to submit/claim the pair, executing a task whose server-side validation was bypassed.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Diff shows 409-to-existing fallback in swarm/scheduler_delegate.py ServerDelegate.dispatch together with skip-on-missing logic in _matches, plus swarm_dispatch conflict mapping in swarm/gsd_server_client.py, two independent signals: conflict fallback and lax field comparison.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -65,7 +73,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 4 confidence 0.8"
+        "detail": "score 5 confidence 0.83"
       },
       {
         "stage": "claude",
@@ -75,7 +83,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "2 trio findings"
       },
       {
         "stage": "sca",
@@ -90,7 +98,7 @@
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "2 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -194,17 +202,17 @@
         }
       ]
     },
-    "synthesisAt": 1797506900586,
-    "signature": "1e93cc38134470f7ef5e37717131c5e921a749f3df01638274b9e3b70ebf8b38"
+    "synthesisAt": 1797507992887,
+    "signature": "140da59b757afc50ddb6645147bebf072f4b5a58beccccfa2c7e34aee6cfd21c"
   },
   "panelScore": {
-    "score": 3,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 0,
+    "openMajors": 0,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -212,13 +220,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 5,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -241,23 +249,21 @@
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "3 AI finding(s) after ceiling enforcement"
+      "detail": "2 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "|correctness|crates/gsd-failure/src/circuit.rs: BreakerRegistry::reset discards the previous entry and installs seq=1; BreakerRecord ",
-      "|correctness|swarm/idempotency.py: module docstring and IdempotencyStore.reserve docstring promise a different fingerprint on the sam"
+      "crates/gsd-failure/src/circuit_store.rs|security|Durable breaker store writes via a predictable sibling temp file (pid + monotonic counter) using fs::write, which follow",
+      "swarm/scheduler_delegate.py|security|Scheduler delegation treats any 409/E_INPUT conflict on POST /swarm/dispatch as admission success after fetching the exi"
     ],
     "incumbentOnly": [
-      "crates/gsd-failure/src/circuit.rs|correctness|BreakerRegistry::reset inserts a fresh Entry with seq=1 regardless of the previous sequence for the key, so seq regresse",
-      "crates/gsd-failure/src/circuit.rs|security|Breaker persistence trusts attacker-controlled merge keys and reset regresses seq, allowing forged or stale records to f",
-      "crates/gsd-failure/src/circuit_store.rs|security|Durable breaker store writes via a predictable sibling temp name using fs::write, which follows symlinks, giving a local",
-      "swarm/bulkhead.py|correctness|Bulkhead._release calls Condition.notify() to wake a single waiter, but Bulkhead.acquire on the timeout path increments ",
-      "swarm/idempotency.py|correctness|The module docstring states a different fingerprint on the same key is a typed E-CONFLICT refusal, but IdempotencyStore.",
-      "swarm/scheduler_delegate.py|security|Scheduler delegation treats any 409 on dispatch as admission success by fetching whatever exists under task_id, without ",
-      "swarm/scheduler_delegate.py|security|ServerDelegate.dispatch treats any 409/E_INPUT conflict as success by fetching whatever task exists under the task_id an"
+      "crates/gsd-failure/src/circuit_store.rs|security|BreakerStore temp-file name is predictable and the temp write follows symlinks, giving a local attacker a file-overwrite",
+      "crates/gsd-failure/src/circuit_store.rs|security|BreakerStore.save_records uses fs::write to a predictable sibling temp name (.{file}.{pid}.{counter}.tmp), which follows",
+      "scripts/swarm_run.py|correctness|In Scheduler dispatch delegation, only SwarmError during admit_dispatch releases pending+admitted batches; any other exc",
+      "swarm/scheduler_delegate.py|correctness|ServerDelegate._matches skips any compared field that is absent or None in the existing task row, so a 409 fallback succ",
+      "swarm/scheduler_delegate.py|security|ServerDelegate treats 409 as success and validates with a sparse-field comparison, letting a pre-planted task with missi"
     ]
   },
   "perLens": [
@@ -270,9 +276,9 @@
     },
     {
       "lens": "ember",
-      "raised": 2,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -284,9 +290,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 2,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -298,7 +304,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-161-de35ea734994",
+    "runId": "ci-swcstudiospace/swarm-161-3e8629828c89",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

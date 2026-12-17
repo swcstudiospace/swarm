@@ -65,7 +65,7 @@ class ServerDelegate:
         ]
         for payload_key, existing_key in pairs:
             if existing_key not in existing or existing[existing_key] is None:
-                continue
+                return False
             if existing[existing_key] != payload.get(payload_key):
                 return False
         return True

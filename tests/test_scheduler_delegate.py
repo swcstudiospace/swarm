@@ -22,7 +22,7 @@ class Stub(BaseHTTPRequestHandler):
     ready_body: dict[str, Any] = {"status": "ready", "degraded": False, "open_circuits": [], "projects": 1}
     dispatch_status: int = 201
     dispatch_body: dict[str, Any] | None = None
-    task_body: dict[str, Any] = {"task_id": "T1", "state": "PLANNED"}
+    task_body: dict[str, Any] = {"task_id": "T1", "state": "PLANNED", "correlation_id": "c1", "capability": "code.backend", "agent_id": "A05", "title": "Do the thing", "acceptance": ["it works"], "risk_class": "medium", "priority": "P1"}
     seen_paths: list[str] = []
     seen_auth: list[str | None] = []
     seen_bodies: list[Any] = []
@@ -84,7 +84,7 @@ def _reset() -> None:
     Stub.ready_body = {"status": "ready", "degraded": False, "open_circuits": [], "projects": 1}
     Stub.dispatch_status = 201
     Stub.dispatch_body = None
-    Stub.task_body = {"task_id": "T1", "state": "PLANNED"}
+    Stub.task_body = {"task_id": "T1", "state": "PLANNED", "correlation_id": "c1", "capability": "code.backend", "agent_id": "A05", "title": "Do the thing", "acceptance": ["it works"], "risk_class": "medium", "priority": "P1"}
     Stub.seen_paths = []
     Stub.seen_auth = []
     Stub.seen_bodies = []
@@ -219,7 +219,7 @@ def test_transition_and_task(client: GsdServerClient) -> None:
     assert tr == {"task_id": "T1", "state": "RUNNING"}
     assert Stub.seen_paths[-1] == "/swarm/tasks/T1/transition"
     assert Stub.seen_bodies[-1] == {"to_state": "RUNNING", "reason": "started"}
-    assert d.task("T1") == {"task_id": "T1", "state": "PLANNED"}
+    assert d.task("T1") == Stub.task_body
     assert Stub.seen_paths[-1] == "/swarm/tasks/T1"
 
 

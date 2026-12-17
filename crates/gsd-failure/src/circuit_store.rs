@@ -5,7 +5,7 @@
 //! yields an empty list; a corrupt file is an error, never silently reset.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -62,7 +62,12 @@ impl BreakerStore {
         let tmp = self
             .path
             .with_file_name(format!(".{file_name}.{}.{unique}.tmp", std::process::id()));
-        let outcome = fs::write(&tmp, encoded).and_then(|()| fs::rename(&tmp, &self.path));
+        let outcome = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(&encoded))
+            .and_then(|()| fs::rename(&tmp, &self.path));
         if outcome.is_err() {
             let _ = fs::remove_file(&tmp);
         }

@@ -3251,6 +3251,12 @@ class Scheduler:
                         pending = []
                         admitted = []
                         raise
+                    except BaseException:
+                        # Unexpected failure (e.g. malformed task): still give back admitted pairs.
+                        self._release_unsubmitted(pending + admitted)
+                        pending = []
+                        admitted = []
+                        raise
                     pending.pop(0)
                     if reason is not None:
                         skipped[t["task_id"]] = reason
