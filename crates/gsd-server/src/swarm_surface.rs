@@ -699,6 +699,18 @@ impl SwarmSurface {
         // Bounded admission: refuse with a recorded reason at the bound,
         // never queue without limit or spawn past it.
         let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.is_draining() {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let err = SwarmError::new(
+                "E_DRAINING",
+                format!(
+                    "dispatch refused: swarm surface draining (grace {}s)",
+                    self.config.drain_grace.as_secs()
+                ),
+            );
+            self.record_refusal(&err);
+            return Err(err);
+        }
         if in_flight > u64::from(self.config.max_in_flight) {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             let err = SwarmError::new(
@@ -898,6 +910,7 @@ impl SwarmSurface {
                 "E_UNAVAILABLE",
                 "transition failed closed: task store unavailable",
             );
+            self.mark_store_unavailable();
             self.record_refusal(&err);
             return Err(err);
         };
@@ -905,6 +918,7 @@ impl SwarmSurface {
             Ok(tx) => tx,
             Err(e) => {
                 let err = SwarmError::new("E_UNAVAILABLE", format!("task store unavailable: {e}"));
+                self.mark_store_unavailable();
                 self.record_refusal(&err);
                 return Err(err);
             }
@@ -922,12 +936,14 @@ impl SwarmSurface {
             Ok(v) => v,
             Err(e) => {
                 let err = SwarmError::new("E_UNAVAILABLE", format!("task store write failed: {e}"));
+                self.mark_store_unavailable();
                 self.record_refusal(&err);
                 return Err(err);
             }
         };
         if cur.rows_affected() != 1 {
             let _ = tx.rollback().await;
+            self.mark_store_available();
             let err = SwarmError::new("E_CONFLICT", format!("concurrent transition on {task_id}"));
             self.record_refusal(&err);
             return Err(err);
@@ -946,14 +962,17 @@ impl SwarmSurface {
         .await
         {
             let err = SwarmError::new("E_UNAVAILABLE", format!("task store write failed: {e}"));
+            self.mark_store_unavailable();
             self.record_refusal(&err);
             return Err(err);
         }
         if let Err(e) = tx.commit().await {
             let err = SwarmError::new("E_UNAVAILABLE", format!("task store commit failed: {e}"));
+            self.mark_store_unavailable();
             self.record_refusal(&err);
             return Err(err);
         }
+        self.mark_store_available();
         self.get_task(task_id).await
     }
 
@@ -969,6 +988,7 @@ impl SwarmSurface {
                 "E_UNAVAILABLE",
                 "task read failed closed: task store unavailable",
             );
+            self.mark_store_unavailable();
             self.record_refusal(&err);
             return Err(err);
         };
@@ -980,9 +1000,13 @@ impl SwarmSurface {
         .fetch_optional(pool)
         .await
         {
-            Ok(v) => v,
+            Ok(v) => {
+                self.mark_store_available();
+                v
+            }
             Err(e) => {
                 let err = SwarmError::new("E_UNAVAILABLE", format!("task store read failed: {e}"));
+                self.mark_store_unavailable();
                 self.record_refusal(&err);
                 return Err(err);
             }
@@ -1140,6 +1164,75 @@ mod tests {
         assert_eq!(log.len(), 1);
         assert!(log[0].len() <= MAX_REFUSAL_REASON_BYTES);
         assert_eq!(surface.refusals.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn draining_dispatch_releases_admission_slot() {
+        let surface = SwarmSurface::unavailable(
+            SwarmConfig {
+                store_path: PathBuf::from("/nonexistent/tasks.db"),
+                agents_path: PathBuf::from("/nonexistent/agents.json"),
+                max_in_flight: 4,
+                drain_grace: Duration::from_secs(30),
+            },
+            agents(),
+        );
+        surface.begin_drain();
+        let err = surface.dispatch(&req()).await.unwrap_err();
+        assert_eq!(err.code, "E_DRAINING");
+        assert_eq!(surface.in_flight(), 0);
+        assert_eq!(surface.wait_drained().await, 0);
+    }
+
+    #[tokio::test]
+    async fn get_task_latches_store_unavailable_and_success_clears() {
+        let dir = std::env::temp_dir().join(format!(
+            "gsd-swarm-latch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let agents_path = dir.join("agents.json");
+        std::fs::write(
+            &agents_path,
+            r#"{"agents":[{"id":"A01","capabilities":["plan.schedule"]}]}"#,
+        )
+        .expect("agents manifest");
+        let surface = SwarmSurface::open(SwarmConfig {
+            store_path: dir.join("tasks.db"),
+            agents_path,
+            max_in_flight: 4,
+            drain_grace: Duration::from_millis(200),
+        })
+        .await
+        .expect("surface opens");
+        assert_eq!(surface.health().dispatch, "accepting");
+        {
+            let pool = surface.pool.as_ref().unwrap();
+            sqlx::query("DROP TABLE tasks")
+                .execute(pool)
+                .await
+                .expect("drop tasks");
+        }
+        let err = surface.get_task("SWU-test-1").await.unwrap_err();
+        assert_eq!(err.code, "E_UNAVAILABLE");
+        assert_eq!(surface.health().dispatch, "unavailable");
+        {
+            let pool = surface.pool.as_ref().unwrap();
+            for stmt in STORE_SCHEMA.split(';') {
+                let stmt = stmt.trim();
+                if !stmt.is_empty() {
+                    sqlx::query(stmt).execute(pool).await.expect("schema init");
+                }
+            }
+        }
+        let err = surface.get_task("SWU-test-1").await.unwrap_err();
+        assert_eq!(err.code, "E_NOT_FOUND");
+        assert_eq!(surface.health().dispatch, "accepting");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

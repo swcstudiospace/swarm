@@ -1,16 +1,16 @@
 {
-  "briefHash": "75c5c1a377d7a196087fb4018fd0fec9ed6d8d933011f661f187bd560031326b",
+  "briefHash": "d8ec2add7e109d3dba4149c7a3c411834b8695569546a5e030da0102f357e26b",
   "verdict": {
-    "briefHash": "75c5c1a377d7a196087fb4018fd0fec9ed6d8d933011f661f187bd560031326b",
+    "briefHash": "d8ec2add7e109d3dba4149c7a3c411834b8695569546a5e030da0102f357e26b",
     "repo": "swcstudiospace/swarm",
     "pr": 157,
-    "headSha": "6c3b4d3671d3b35d972217a2f538a70a6821a5bb",
+    "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
     "round": 1,
     "score": {
-      "score": 3,
+      "score": 0,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 1,
+      "openMajors": 4,
       "openMinors": 2,
       "openNits": 0,
       "minorDeduction": 1,
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 157,
-        "headSha": "6c3b4d3671d3b35d972217a2f538a70a6821a5bb",
+        "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs health() reports dispatch=\"unavailable\" only when pool is None, but SwarmSurface::open always sets pool to Some and no code ever sets it back to None except test",
-        "body": "crates/gsd-server/src/swarm_surface.rs health() reports dispatch=\"unavailable\" only when pool is None, but SwarmSurface::open always sets pool to Some and no code ever sets it back to None except test-only unavailable(); if the store becomes unreachable at runtime health keeps reporting \"accepting\"/\"draining\" while dispatch() fails closed with E_UNAVAILABLE, making the documented unavailable branch unreachable in production.",
+        "title": "crates/gsd-server/src/swarm_surface.rs dispatch(): is_draining() is checked before fetch_add/validate, so a dispatch that starts before begin_drain() but increments after it is admitted and not refuse",
+        "body": "crates/gsd-server/src/swarm_surface.rs dispatch(): is_draining() is checked before fetch_add/validate, so a dispatch that starts before begin_drain() but increments after it is admitted and not refused with E_DRAINING.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,16 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 157,
-        "headSha": "6c3b4d3671d3b35d972217a2f538a70a6821a5bb",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/swarm_surface.rs"
-        },
-        "title": "Shared bearer token plus client-authoritative agent/correlation assignment lets any token holder create PLANNED/CLAIMED tasks as any agent with any capability, then downstream scheduler executes them ",
-        "body": "Shared bearer token plus client-authoritative agent/correlation assignment lets any token holder create PLANNED/CLAIMED tasks as any agent with any capability, then downstream scheduler executes them with that agent's privileges (confused-deputy / privilege escalation).\n\nChain: 1. Attacker obtains the single server-wide GSD_SERVER_TOKEN shared by all callers (check_auth is uniform in lib.rs). 2. POST /swarm/dispatch with attacker-chosen agent (e.g. A05/code.write), correlation_id, capability, acceptance fields (DispatchReq in swarm_surface.rs). 3. validate() only checks the agent exists in agents.json and offers the capability — no caller identity, scope, or correlation ownership check. 4. record_dispatch walks CREATED->VALIDATED->PLANNED (plus caller-supplied initial_transition PLANNED->CLAIMED) and commits to shared tasks.db. 5. Downstream executor/scheduler reads tasks.db as authoritative orchestration state (orch_plan path) and runs the task as the forged agent/capability, granting code/tool execution beyond the caller's entitlement.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs: single Option<Arc<String>> token applied uniformly to swarm routes; swarm_surface.rs validate()/record_dispatch(): binding check against agents.json only, agent/correlation_id/title/acceptance are client-supplied with no caller-scope binding\" is not driver-verifiable and does not lift the ceiling",
+        "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "crates/gsd-server/src/swarm_surface.rs record_dispatch(): UPDATES for VALIDATED/PLANNED and initial_transition do not check rows_affected() unlike transition(); a 0-row update still inserts an audit r",
+        "body": "crates/gsd-server/src/swarm_surface.rs record_dispatch(): UPDATES for VALIDATED/PLANNED and initial_transition do not check rows_affected() unlike transition(); a 0-row update still inserts an audit row, commits and returns success.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -63,7 +59,62 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 157,
-        "headSha": "6c3b4d3671d3b35d972217a2f538a70a6821a5bb",
+        "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "crates/gsd-server/src/swarm_surface.rs health(): store_unavailable latch is only set/cleared in dispatch(); get_task()/transition() E_UNAVAILABLE do not latch and get_task() success does not clear, so",
+        "body": "crates/gsd-server/src/swarm_surface.rs health(): store_unavailable latch is only set/cleared in dispatch(); get_task()/transition() E_UNAVAILABLE do not latch and get_task() success does not clear, so health() can report accepting while reads fail or stay unavailable after recovery.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 157,
+        "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "crates/gsd-server/src/swarm_surface.rs: sqlx error Display ({e}) is formatted into SwarmError message (task store write/read/commit failed) and returned verbatim by error_body(), leaking internal SQLi",
+        "body": "crates/gsd-server/src/swarm_surface.rs: sqlx error Display ({e}) is formatted into SwarmError message (task store write/read/commit failed) and returned verbatim by error_body(), leaking internal SQLite details to the HTTP caller.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 157,
+        "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "crates/gsd-server/src/swarm_surface.rs"
+        },
+        "title": "Shared bearer token plus client-authoritative agent/correlation assignment lets any token holder create PLANNED/CLAIMED tasks as any agent with any capability, then downstream scheduler executes them ",
+        "body": "Shared bearer token plus client-authoritative agent/correlation assignment lets any token holder create PLANNED/CLAIMED tasks as any agent with any capability, then downstream scheduler executes them with that agent's privileges (confused-deputy / privilege escalation).\n\nChain: 1. Attacker obtains the single server-wide GSD_SERVER_TOKEN shared by all callers (uniform check_auth with no caller identity). 2. POST /swarm/dispatch with attacker-chosen agent (e.g. A05/code.write), correlation_id, capability, acceptance fields (DispatchReq in swarm_surface.rs). 3. validate() only checks agent exists in agents.json and offers capability — no caller identity, scope, or correlation ownership check. 4. record_dispatch walks CREATED->VALIDATED->PLANNED plus caller-supplied initial_transition PLANNED->CLAIMED and commits to shared tasks.db. 5. Downstream executor/scheduler reads tasks.db as authoritative orchestration state (orch_plan path) and runs the task as forged agent/capability, granting code/tool execution beyond caller's entitlement.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs: single Option<Arc<String>> token applied uniformly via check_auth to swarm_dispatch/swarm_get_task; swarm_surface.rs validate()/record_dispatch(): binding check against agents.json only, agent/correlation_id/title/acceptance client-supplied with no caller-scope binding\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 157,
+        "headSha": "d9f59b0482ac364bcfcba400c16bc79eeb5edd30",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
@@ -72,7 +123,7 @@
         },
         "title": "Unauthenticated-by-ownership task read enables enumeration and harvest of workflow identifiers, which then enables injection of forged tasks into victim correlation workflows.",
         "body": "Unauthenticated-by-ownership task read enables enumeration and harvest of workflow identifiers, which then enables injection of forged tasks into victim correlation workflows.\n\nChain: 1. Attacker with shared token enumerates GET /swarm/tasks/{id} — only bearer+shape check, no ownership/caller-scope check (swarm_surface.rs get_task() + lib.rs swarm_get_task). 2. Harvests victim correlation_id, agent_id, capability, acceptance/title from guessable task ids. 3. POST /swarm/dispatch reusing harvested correlation_id (with new task_id to avoid E_CONFLICT) and attacker-chosen agent/capability, optionally initial_transition=CLAIMED to skip scheduler claim. 4. Injected task lands in victim's correlation in tasks.db; execution layer treats same-correlation tasks as trusted workflow members, executing/smuggling content into victim workflow.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs swarm_get_task: check_auth only then shape-validated lookup; swarm_surface.rs get_task returns correlation_id/agent_id/capability/acceptance to any bearer holder with no ACL, and DispatchReq correlation_id is client-controlled with no binding to task owner\" is not driver-verifiable and does not lift the ceiling",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs swarm_get_task: check_auth only then shape-validated lookup; swarm_surface.rs get_task returns correlation_id/agent_id/capability/acceptance to any bearer holder with no ACL, and DispatchReq correlation_id client-controlled with no binding to task owner\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -90,7 +141,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 4 confidence 0.85"
+        "detail": "score 3 confidence 0.8"
       },
       {
         "stage": "claude",
@@ -219,14 +270,14 @@
         }
       ]
     },
-    "synthesisAt": 1797465712997,
-    "signature": "5fd96f4a9fe42f43e4726f3cbb8d24a89add204f555b69c58b9d32913730d185"
+    "synthesisAt": 1797467382849,
+    "signature": "eed6c532a8046f72261c259e4393bd0ec40ad855d8ede6e06bfee54a47fe231c"
   },
   "panelScore": {
-    "score": 3,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
+    "openMajors": 4,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -240,10 +291,10 @@
     "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 0,
+    "openMajors": 1,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -274,11 +325,15 @@
     "panelOnly": [
       "crates/gsd-server/src/lib.rs|security|Unauthenticated-by-ownership task read enables enumeration and harvest of workflow identifiers, which then enables injec",
       "crates/gsd-server/src/swarm_surface.rs|security|Shared bearer token plus client-authoritative agent/correlation assignment lets any token holder create PLANNED/CLAIMED ",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs health() reports dispatch=\"unavailable\" only when pool is None, but SwarmSurface:"
+      "|correctness|crates/gsd-server/src/swarm_surface.rs dispatch(): is_draining() is checked before fetch_add/validate, so a dispatch tha",
+      "|correctness|crates/gsd-server/src/swarm_surface.rs health(): store_unavailable latch is only set/cleared in dispatch(); get_task()/t",
+      "|correctness|crates/gsd-server/src/swarm_surface.rs record_dispatch(): UPDATES for VALIDATED/PLANNED and initial_transition do not ch",
+      "|correctness|crates/gsd-server/src/swarm_surface.rs: sqlx error Display ({e}) is formatted into SwarmError message (task store write/"
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/swarm_surface.rs|correctness|health() reports dispatch=\"unavailable\" only when pool is None, but SwarmSurface::open always sets Some and no code ever",
-      "crates/gsd-server/src/swarm_surface.rs|security|Single server-wide bearer token is the only authorization, but dispatch trusts client-supplied agent and correlation_id "
+      "crates/gsd-server/src/swarm_surface.rs|correctness|health() documents unavailable as 'the last store operation failed', but only dispatch() updates store_unavailable. get_",
+      "crates/gsd-server/src/swarm_surface.rs|runtime|dispatch() checks is_draining() before incrementing in_flight, with no atomic coordination with begin_drain(). A dispatc",
+      "crates/gsd-server/src/swarm_surface.rs|security|Shared bearer token plus client-authoritative dispatch and task-read exposes correlation/agent identity that a downstrea"
     ]
   },
   "perLens": [
@@ -291,7 +346,7 @@
     },
     {
       "lens": "ember",
-      "raised": 1,
+      "raised": 4,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -319,7 +374,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-157-6c3b4d3671d3",
+    "runId": "ci-swcstudiospace/swarm-157-d9f59b0482ac",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
