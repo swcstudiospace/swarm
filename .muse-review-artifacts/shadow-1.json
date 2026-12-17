@@ -1,79 +1,38 @@
 {
-  "briefHash": "0220149d5e371bf4748cb30a9f522797c682eb4ceed2f0c458176f59118fb992",
+  "briefHash": "55c1d9d38f7b9a9c21adfd9d074fa551f838841620505f64adf0f2a27aecdff3",
   "verdict": {
-    "briefHash": "0220149d5e371bf4748cb30a9f522797c682eb4ceed2f0c458176f59118fb992",
+    "briefHash": "55c1d9d38f7b9a9c21adfd9d074fa551f838841620505f64adf0f2a27aecdff3",
     "repo": "swcstudiospace/swarm",
-    "pr": 161,
-    "headSha": "3e8629828c89aafc89c9f73848c1a3112487a7b2",
+    "pr": 163,
+    "headSha": "ab6f6c8c2789f0167252266779d487c1dc6fe26d",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 2,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 161,
-        "headSha": "3e8629828c89aafc89c9f73848c1a3112487a7b2",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-failure/src/circuit_store.rs"
-        },
-        "title": "Durable breaker store writes via a predictable sibling temp file (pid + monotonic counter) using fs::write, which follows symlinks, then renames. A local attacker who can pre-create a symlink at the p",
-        "body": "Durable breaker store writes via a predictable sibling temp file (pid + monotonic counter) using fs::write, which follows symlinks, then renames. A local attacker who can pre-create a symlink at the predicted temp path redirects the atomic write to truncate/overwrite a victim file; the subsequent rename leaves the store path as a symlink. Loading also trusts unvalidated BreakerRecord fields (state, counters, opened_at, updated_at, seq), so a forged record with a far-future updated_at_unix_ms wins merge_records forever, keeping the breaker closed despite repeated dependency failures.\n\nChain: 1) Attacker predicts temp name .{file}.{pid}.{counter}.tmp and plants symlink to victim file. 2) Victim calls save/save_records: fs::write follows symlink and overwrites victim with attacker-chosen JSON payload bytes. 3) fs::rename replaces store file with the symlink, so subsequent load reads attacker content. 4) Attacker forges BreakerRecord state=closed with inflated updated_at_unix_ms/seq and zeroed failures. 5) merge_records picks forged record as newest (updated_at, seq) over any legitimate open record on every merge/restore. 6) BreakerRegistry::from_records restores closed state, bypassing circuit breaker protection for that dependency permanently.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Diff shows fs::write to predictable tmp name in circuit_store.rs save_records plus unvalidated serde deserialization and timestamp-based merge in circuit.rs merge_records/from_records, two independent signals: symlink-following write and unauthenticated record trust.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 161,
-        "headSha": "3e8629828c89aafc89c9f73848c1a3112487a7b2",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/scheduler_delegate.py"
-        },
-        "title": "Scheduler delegation treats any 409/E_INPUT conflict on POST /swarm/dispatch as admission success after fetching the existing task, and ServerDelegate._matches skips comparison when the existing task ",
-        "body": "Scheduler delegation treats any 409/E_INPUT conflict on POST /swarm/dispatch as admission success after fetching the existing task, and ServerDelegate._matches skips comparison when the existing task omits a field or has it as None. A sparse or attacker-created task row with the same task_id and only the checked fields present can therefore satisfy _matches, causing the scheduler to submit/execute work the server never validated (capability, agent, title, acceptance, risk_class, priority are not reliably compared).\n\nChain: 1) Attacker pre-creates (or leaves) a task row under a predictable task_id with minimal fields. 2) Scheduler in delegate mode calls ServerDelegate.dispatch for that task_id, server returns 409 conflict. 3) GsdServerClient surfaces E_INPUT with conflict flag; ServerDelegate.dispatch fetches the existing task via swarm_task. 4) _matches iterates field pairs but continues when the existing field is missing or None, so absent capability/agent/title/acceptance does not cause mismatch. 5) dispatch returns {'existing': True} as if admitted. 6) admit_dispatch returns None (not skipped, not raised), swarm_run proceeds to submit/claim the pair, executing a task whose server-side validation was bypassed.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Diff shows 409-to-existing fallback in swarm/scheduler_delegate.py ServerDelegate.dispatch together with skip-on-missing logic in _matches, plus swarm_dispatch conflict mapping in swarm/gsd_server_client.py, two independent signals: conflict fallback and lax field comparison.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "8 parts across 36 files"
+        "detail": "2 parts across 2 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 5 confidence 0.83"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -83,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -93,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (36 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "0 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -202,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1797507992887,
-    "signature": "140da59b757afc50ddb6645147bebf072f4b5a58beccccfa2c7e34aee6cfd21c"
+    "synthesisAt": 1797539579365,
+    "signature": "12f6b7c8a659e664e1ccb95719bcd6e6d9cb2aa7d87bb3f5fbcdc9ca975697a7"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 2,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 5,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -244,26 +205,21 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (36 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement"
+      "detail": "1 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "crates/gsd-failure/src/circuit_store.rs|security|Durable breaker store writes via a predictable sibling temp file (pid + monotonic counter) using fs::write, which follow",
-      "swarm/scheduler_delegate.py|security|Scheduler delegation treats any 409/E_INPUT conflict on POST /swarm/dispatch as admission success after fetching the exi"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-failure/src/circuit_store.rs|security|BreakerStore temp-file name is predictable and the temp write follows symlinks, giving a local attacker a file-overwrite",
-      "crates/gsd-failure/src/circuit_store.rs|security|BreakerStore.save_records uses fs::write to a predictable sibling temp name (.{file}.{pid}.{counter}.tmp), which follows",
-      "scripts/swarm_run.py|correctness|In Scheduler dispatch delegation, only SwarmError during admit_dispatch releases pending+admitted batches; any other exc",
-      "swarm/scheduler_delegate.py|correctness|ServerDelegate._matches skips any compared field that is absent or None in the existing task row, so a 409 fallback succ",
-      "swarm/scheduler_delegate.py|security|ServerDelegate treats 409 as success and validates with a sparse-field comparison, letting a pre-planted task with missi"
+      "swarm/tool_registry.py|correctness|In _enforce_tagged_result only EnvelopeError is mapped to the DEPENDENCY_UNAVAILABLE refusal. Any other exception raised",
+      "swarm/tool_registry.py|security|PR adds free-text `reason` to `swarm.tool.call` audit rows (_audit_reason) and documents/tests it as registry-generated ",
+      "tests/test_tool_tagged_enforcement.py|test-quality|test_enforcement_refusal_is_itself_audited claims the enforcement refusal is the audited state but never reads an audit "
     ]
   },
   "perLens": [
@@ -290,9 +246,9 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -304,7 +260,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-161-3e8629828c89",
+    "runId": "ci-swcstudiospace/swarm-163-ab6f6c8c2789",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

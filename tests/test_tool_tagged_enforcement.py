@@ -115,7 +115,7 @@ def test_the_audit_reason_never_carries_a_payload_value(state):
     assert secret_shaped not in json.dumps(rows[0])
 
 
-def test_enforcement_refusal_is_itself_audited(monkeypatch):
+def test_enforcement_refusal_is_itself_audited(state, monkeypatch):
     """A result that cannot be carried in a conforming envelope is refused, and the refusal is the audited state."""
     import swarm.tool_envelope as envelope_module
 
@@ -132,3 +132,26 @@ def test_enforcement_refusal_is_itself_audited(monkeypatch):
         monkeypatch.setattr(envelope_module, "render_call_result", real_render)
     assert result["state"] == "DEPENDENCY_UNAVAILABLE"
     assert "does not conform to the XML tag scheme" in result["message"]
+    rows = _audit_rows(state)
+    assert len(rows) == 1
+    body = rows[0]["payload"]
+    assert body["tool"] == TOOL and body["caller"] == CALLER
+    assert body["state"] == "DEPENDENCY_UNAVAILABLE" and body["error_state"] == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_non_envelope_render_error_is_refused_and_audited(state, monkeypatch):
+    """A non-EnvelopeError render failure (e.g. TypeError serializing an unusual result) is still a fail-closed refusal, audited as such."""
+    import swarm.tool_envelope as envelope_module
+
+    data = tool_registry.load_document()
+
+    def exploding_render(name, caller, result, **kw):
+        raise TypeError("cannot serialize result")
+
+    monkeypatch.setattr(envelope_module, "render_call_result", exploding_render)
+    result = tool_registry.call_tool(TOOL, CALLER, {"token": "ping"}, data=data)
+    assert result["state"] == "DEPENDENCY_UNAVAILABLE"
+    assert "does not conform to the XML tag scheme" in result["message"]
+    rows = _audit_rows(state)
+    assert len(rows) == 1
+    assert rows[0]["payload"]["state"] == "DEPENDENCY_UNAVAILABLE"

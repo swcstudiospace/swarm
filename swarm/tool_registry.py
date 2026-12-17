@@ -283,6 +283,11 @@ def _enforce_tagged_result(name: str, caller: str, result: dict[str, Any]) -> di
             "state": "DEPENDENCY_UNAVAILABLE",
             "message": f"call result does not conform to the XML tag scheme: {exc}",
         }
+    except Exception as exc:  # noqa: BLE001 - any other render/parse failure (e.g. TypeError/ValueError serializing an unusual result) is still a non-conforming result, so it is refused rather than crashing
+        return {
+            "state": "DEPENDENCY_UNAVAILABLE",
+            "message": f"call result does not conform to the XML tag scheme: {exc}",
+        }
     if result.get("state") in ("SUCCESS", "PARTIAL_SUCCESS"):
         carried = parsed.get("result")
         try:
