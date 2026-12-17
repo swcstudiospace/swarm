@@ -7,7 +7,7 @@ from typing import Any
 from .errors import ErrorCode, SwarmError
 from .gsd_server_client import GsdServerClient
 
-__all__ = ["ENV_FLAG", "SKIP_CODES", "ServerDelegate", "admit_dispatch"]
+__all__ = ["ENV_FLAG", "SKIP_CODES", "ServerDelegate", "admit_dispatch", "from_env"]
 
 ENV_FLAG = "SWARM_SCHEDULER_DELEGATE"
 SKIP_CODES: frozenset[ErrorCode] = frozenset({ErrorCode.E_CAPACITY, ErrorCode.E_TIMEOUT})
@@ -76,3 +76,7 @@ def admit_dispatch(delegate: ServerDelegate, task: dict[str, Any], agent: dict[s
             return f"delegate:{exc.code.value}"
         raise
     return None
+
+def from_env(env: dict[str, str] | None = None, *, client: GsdServerClient | None = None) -> ServerDelegate | None:
+    """Module-level resolver used by `scripts/swarm_run.py`: None when disabled, a delegate when enabled."""
+    return ServerDelegate.from_env(env, client=client)

@@ -284,3 +284,18 @@ def test_delegate_respects_wired_circuit_breaker(server: str) -> None:
     with pytest.raises(SwarmError) as e:
         ServerDelegate(c).dispatch(TASK, AGENT)
     assert e.value.code is ErrorCode.E_CAPACITY
+
+
+def test_module_level_from_env_matches_classmethod() -> None:
+    from swarm import scheduler_delegate
+    assert scheduler_delegate.from_env({}) is None
+    assert scheduler_delegate.from_env({"SWARM_SCHEDULER_DELEGATE": "off"}) is None
+    client = GsdServerClient("http://127.0.0.1:1", "tok", timeout_s=1)
+    d = scheduler_delegate.from_env({"SWARM_SCHEDULER_DELEGATE": "gsd-server"}, client=client)
+    assert isinstance(d, scheduler_delegate.ServerDelegate)
+    with pytest.raises(SwarmError) as excinfo:
+        scheduler_delegate.from_env({"SWARM_SCHEDULER_DELEGATE": "gsd-server", "GSD_SERVER_TOKEN": ""})
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    with pytest.raises(SwarmError) as excinfo:
+        scheduler_delegate.from_env({"SWARM_SCHEDULER_DELEGATE": "bogus"})
+    assert excinfo.value.code is ErrorCode.E_INPUT
