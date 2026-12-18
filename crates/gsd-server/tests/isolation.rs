@@ -57,7 +57,11 @@ fn admission_minted_scope_authorizes_only_its_project_with_typed_rejection() {
     );
     let alpha = ProjectId::parse("alpha").expect("valid");
     let beta = ProjectId::parse("beta").expect("valid");
-    let scope = registry.get_or_create("alpha").expect("alpha").scope().clone();
+    let scope = registry
+        .get_or_create("alpha")
+        .expect("alpha")
+        .scope()
+        .clone();
     assert_eq!(scope.project(), &alpha);
     assert_eq!(scope.project_name(), "alpha");
     assert!(scope.authorizes(&alpha));
@@ -122,7 +126,11 @@ fn canonical_project_root_rejects_symlink_escape_and_accepts_real_dirs() {
         gsd_failure::BreakerConfig::default(),
     );
 
-    let alpha = registry.get_or_create("alpha").expect("alpha").scope().clone();
+    let alpha = registry
+        .get_or_create("alpha")
+        .expect("alpha")
+        .scope()
+        .clone();
     let resolved = alpha
         .resolve_project_root(&base)
         .expect("inside root resolves");
@@ -130,7 +138,11 @@ fn canonical_project_root_rejects_symlink_escape_and_accepts_real_dirs() {
         resolved,
         std::fs::canonicalize(base.join("alpha")).expect("canonical alpha")
     );
-    let fresh = registry.get_or_create("fresh").expect("fresh").scope().clone();
+    let fresh = registry
+        .get_or_create("fresh")
+        .expect("fresh")
+        .scope()
+        .clone();
     assert_eq!(
         fresh
             .resolve_project_root(&base)
@@ -173,7 +185,11 @@ fn resolve_relative_rejects_parent_absolute_and_symlink_escape() {
         ),
         gsd_failure::BreakerConfig::default(),
     );
-    let scope = registry.get_or_create("alpha").expect("alpha").scope().clone();
+    let scope = registry
+        .get_or_create("alpha")
+        .expect("alpha")
+        .scope()
+        .clone();
     let canonical_alpha = std::fs::canonicalize(base.join("alpha")).expect("canonical");
 
     assert_eq!(
