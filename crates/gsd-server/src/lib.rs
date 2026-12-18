@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
 pub mod projects;
+pub mod scope;
 pub mod swarm_surface;
 
 pub use projects::{
@@ -462,6 +463,24 @@ fn error_response(err: ProjectError) -> Response {
         ProjectError::TooManyProjects => json_resp(
             StatusCode::TOO_MANY_REQUESTS,
             json!({ "error": "too many projects" }),
+        ),
+        ProjectError::CrossProject { expected, actual } => json_resp(
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": format!(
+                    "E-POLICY: cross-project access denied (scope {expected}, requested {actual})"
+                ),
+                "code": "E-POLICY",
+                "expected": expected,
+                "actual": actual,
+            }),
+        ),
+        ProjectError::ScopeEscape(message) => json_resp(
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": format!("E-POLICY: scope path escape rejected: {message}"),
+                "code": "E-POLICY",
+            }),
         ),
         ProjectError::Pool(err) => {
             let (status, Json(body)) = chat_error_response(*err);

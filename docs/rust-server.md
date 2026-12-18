@@ -38,6 +38,25 @@ The Python scheduler can delegate dispatch admission to this server (`SWARM_SCHE
   reason `delegate:E-...` so it is retried on the next pass; other refusals abort the run;
 - `POST /swarm/tasks/{id}/transition` applies server-side FSM moves through the same Task Store.
 
+## Project isolation (Wave 8)
+
+`crates/gsd-server/src/scope.rs` adds the isolation core:
+
+- `ProjectId` - validated newtype (same rule as `valid_project_name`: 1..=64 bytes from
+  `[A-Za-z0-9._-]`, not `.`/`..`). It intentionally implements no `Default`: an absent project
+  identity is a compile-time error, never an implicit `"default"`.
+- `ScopeAdmission::admit(ProjectId) -> ProjectScope` - the only way to mint a scope handle; every
+  `Project` carries an admission-minted `ProjectScope` (`Project::scope()`).
+- `ProjectScope::authorize(&other)` - typed `ProjectError::CrossProject { expected, actual }`
+  (`E-POLICY: cross-project access denied ...`); HTTP maps it to `403 {"error": ...,
+  "code": "E-POLICY", "expected", "actual"}`, and the NIF edge maps the same `ProjectError` via
+  `message()`.
+- `resolve_project_root` / `ProjectScope::resolve_relative` canonicalize the base root, reject
+  symlinked project roots and any canonical path escaping the base root, and reject absolute or
+  `..` relative paths (`ProjectError::ScopeEscape`, HTTP `403 E-POLICY`).
+
+Tests: `crates/gsd-server/tests/isolation.rs`.
+
 ## Swarm surface (PR-1, SPE-49769)
 
 The same binary also serves swarm dispatch, fronting the existing dispatch path: it validates and

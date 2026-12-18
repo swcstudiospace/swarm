@@ -1,19 +1,19 @@
 {
-  "briefHash": "69671e283dca55f53ea2c18cf4d568667217fecb683dab1aec83c30786347578",
+  "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
   "verdict": {
-    "briefHash": "69671e283dca55f53ea2c18cf4d568667217fecb683dab1aec83c30786347578",
+    "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
     "repo": "swcstudiospace/swarm",
-    "pr": 163,
-    "headSha": "e4f2cca93ebcdc6ba045fd7832aef310be9b6a30",
+    "pr": 164,
+    "headSha": "70a16dc710786eccc7ddb8b862a8f13a4fca11bb",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 1,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 0.5,
+      "minorDeduction": 0,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,41 +22,17 @@
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 163,
-        "headSha": "e4f2cca93ebcdc6ba045fd7832aef310be9b6a30",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/tool_registry.py",
-          "lineStart": 187,
-          "side": "RIGHT"
-        },
-        "title": "New _audit_reason copies any result reason/message for INVALID_INPUT/UNAUTHORIZED into the trusted swarm.tool.call audit row as registry-generated text, while _enforce_tagged_result/_xml_safe lets att",
-        "body": "New _audit_reason copies any result reason/message for INVALID_INPUT/UNAUTHORIZED into the trusted swarm.tool.call audit row as registry-generated text, while _enforce_tagged_result/_xml_safe lets attacker-influenced non-success messages containing control/ANSI characters pass through unaltered. Together an untrusted input echoed into a tool error message can plant a forged forensic narrative (and terminal escape sequences) in events.jsonl that reviewers treat as schema/parser/caller registry text, which neither change alone would achieve: audit forwarding alone would normally be blocked for non-XML-safe text, and enforcement alone does not write the audit log.\n\nChain: 1) Attacker supplies input that a tool handler (or the malformed-tagged-input parser path in _untagged_payload_message) echoes into an INVALID_INPUT/UNAUTHORIZED message/reason, including forged text and/or ESC/NUL control characters. 2) _enforce_tagged_result.verify() only checks envelope parseability for non-SUCCESS results (round-trip equality is only enforced for SUCCESS/PARTIAL_SUCCESS), and if raw rendering fails the _xml_safe fallback returns the original result unaltered, so the hostile message survives enforcement. 3) _audit_reason() accepts result.reason or result.message without proving registry origin, only dropping secret-shaped text and truncating to 200 chars (strip only trims ends, so internal ESC/control chars remain). 4) _audit_call() writes that text as body['reason'] in the events.jsonl swarm.tool.call row, documented and tested as registry-generated (schema/parser/caller text, never payload value). 5) Downstream audit consumers / incident reviewers trust the reason as authoritative, so the attacker gains audit poisoning, misattribution or terminal ANSI spoofing despite having no direct write access to the audit log.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: _enforce_tagged_result/_xml_safe test explicitly retains a message with NUL and ESC verbatim, combined with the separate _audit_reason path copying result.message into body.reason - two new code blocks forming the chain\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 3 files"
+        "detail": "12 parts across 59 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 5 confidence 0.9"
       },
       {
         "stage": "claude",
@@ -66,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -76,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement"
+        "detail": "0 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -185,17 +161,17 @@
         }
       ]
     },
-    "synthesisAt": 1797544268627,
-    "signature": "ccce8a831eadec4afae6c1d00d691b5185ea0573e6f8ac4c48b633b288332aa1"
+    "synthesisAt": 1797582242153,
+    "signature": "a002e0865cedb6003e8cb0f91e94b08b92a0463e9d737ab213d34a0bd33be9c1"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 1,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 0,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -205,10 +181,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 2,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -229,22 +205,22 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "0 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "swarm/tool_registry.py|security|New _audit_reason copies any result reason/message for INVALID_INPUT/UNAUTHORIZED into the trusted swarm.tool.call audit"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "swarm/tool_registry.py|security|PR adds free-text `reason` to `swarm.tool.call` audit rows via `_audit_reason`, which copies `result['reason']`/`result[",
-      "swarm/tool_registry.py|security|_audit_reason copies result['reason'] or result['message'] for any INVALID_INPUT/UNAUTHORIZED result, but that text is n"
+      "crates/gsd-nif-core/src/lib.rs|correctness|json_depth (and json_depth_bytes) returns as soon as depth exceeds MAX_INPUT_DEPTH, reporting 9 for any deeper value (e.",
+      "swarm/circuit_breaker.py|runtime|release_trial silently returns when _native is not None, leaving a half-open trial outstanding with no release. A caller",
+      "swarm/tool_audit.py|correctness|AuditLog.record validates duration_ms only with >=0, so float('inf') passes and is serialized by json.dumps as Infinity ",
+      "swarm/tool_audit.py|security|redact_payload scrubs values but never scrubs mapping keys for secret substrings. If a caller puts a secret string as a "
     ]
   },
   "perLens": [
@@ -271,9 +247,9 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -285,7 +261,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-163-e4f2cca93ebc",
+    "runId": "ci-swcstudiospace/swarm-164-70a16dc71078",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

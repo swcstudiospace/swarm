@@ -16,6 +16,7 @@ completed side effect.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -25,7 +26,8 @@ from pathlib import Path
 from .atomic_file import write_text_atomic
 from .errors import ErrorCode, SwarmError
 
-__all__ = ["IdempotencyRecord", "IdempotencyStore"]
+__all__ = [
+    "derive_child_key","IdempotencyRecord", "IdempotencyStore"]
 
 _STATUSES = frozenset({"in_progress", "done", "failed"})
 
@@ -215,3 +217,28 @@ class IdempotencyStore:
         """Every stored key, sorted."""
         with self._lock:
             return sorted(self._records)
+
+
+def derive_child_key(parent_key: str, phase_step: str, subtask_index: int) -> str:
+    """Derive a deterministic child idempotency key from parent key, phase-step and subtask index.
+
+    Attempt numbers are intentionally excluded: a retried attempt of the same subtask reuses the
+    same key and therefore replays the recorded effect instead of producing a second one.
+    """
+    parent = IdempotencyStore._require_key(parent_key)
+    if not isinstance(phase_step, str) or not phase_step.strip():
+        raise SwarmError(ErrorCode.E_INPUT, "phase_step is required", field="phase_step")
+    if (
+        isinstance(subtask_index, bool)
+        or not isinstance(subtask_index, int)
+        or subtask_index < 0
+    ):
+        raise SwarmError(
+            ErrorCode.E_INPUT, "subtask_index must be a non-negative integer", field="subtask_index"
+        )
+    material = json.dumps(
+        {"parent": parent, "phase_step": phase_step.strip(), "subtask_index": subtask_index},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "child-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]

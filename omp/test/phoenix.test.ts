@@ -104,7 +104,8 @@ describe("triggerPhoenix", () => {
     try {
       const env = { SWARM_PHOENIX_URL: url, SWARM_PHOENIX_TOKEN: "tok" };
       const out = await triggerPhoenix({ task: "build the thing", workspace: "/tmp/my project", sessionId: "s1" }, env);
-      expect(out).toEqual({ ok: true, status: 202 });
+      expect(out).toMatchObject({ ok: true, status: 202 });
+      expect(typeof out.correlation).toBe("string");
       expect(seen).toHaveLength(2);
       expect(seen[0]).toMatchObject({
         method: "POST",
@@ -128,7 +129,8 @@ describe("triggerPhoenix", () => {
     const { server, seen, url } = startServer();
     try {
       const out = await triggerPhoenix({ task: "x", project: "explicit" }, { SWARM_PHOENIX_URL: url });
-      expect(out).toEqual({ ok: true, status: 202 });
+      expect(out).toMatchObject({ ok: true, status: 202 });
+      expect(typeof out.correlation).toBe("string");
       expect(seen[0].path).toBe("/api/projects/explicit/threads");
       expect(seen[0].auth).toBeNull();
       expect(seen[1].auth).toBeNull();
@@ -195,7 +197,8 @@ describe("triggerPhoenix explicit project validation", () => {
       const { server, seen, url } = startServer();
       try {
         const out = await triggerPhoenix({ task: "x", project: bad, workspace: "/tmp/proj" }, { SWARM_PHOENIX_URL: url });
-        expect(out).toEqual({ ok: true, status: 202 });
+        expect(out).toMatchObject({ ok: true, status: 202 });
+        expect(typeof out.correlation).toBe("string");
         expect(seen[0].path).toBe("/api/projects/proj/threads");
       } finally {
         server.stop(true);
@@ -226,8 +229,8 @@ describe("triggerPhoenix job-id idempotency", () => {
       const env = { SWARM_PHOENIX_URL: url };
       const first = await triggerPhoenix({ task: "x", jobId: "job-42" }, env);
       const second = await triggerPhoenix({ task: "x", jobId: "job-42" }, env);
-      expect(first).toEqual({ ok: true, status: 202 });
-      expect(second).toEqual({ ok: true, status: 202 });
+      expect(first).toEqual({ ok: true, status: 202, correlation: phoenixMessageId("job-42") });
+      expect(second).toEqual({ ok: true, status: 202, correlation: phoenixMessageId("job-42") });
       const bodies = seen.filter((entry) => entry.path.endsWith("/messages")).map((entry) => entry.body as { msg_id: string; payload: string });
       expect(bodies).toHaveLength(2);
       expect(bodies[0].msg_id).toBe(bodies[1].msg_id);
@@ -244,7 +247,8 @@ describe("triggerPhoenix job-id idempotency", () => {
     const { server, seen, url } = startServer();
     try {
       const out = await triggerPhoenix({ task: "y" }, { SWARM_PHOENIX_URL: url });
-      expect(out).toEqual({ ok: true, status: 202 });
+      expect(out).toMatchObject({ ok: true, status: 202 });
+      expect(typeof out.correlation).toBe("string");
       const body = seen.find((entry) => entry.path.endsWith("/messages"))!.body as { msg_id: string; payload: string };
       expect(body.msg_id.length).toBeGreaterThan(0);
       expect(body.msg_id.startsWith("omp-")).toBe(false);

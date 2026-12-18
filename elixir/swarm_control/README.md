@@ -48,6 +48,7 @@ Other wire codes map to 400.
 | `SWARM_PHOENIX_TOKEN` | Bearer token for `/api`; overrides `config :swarm_control, :api_token`. If both are unset or empty the API fails closed (401 on every `/api` route). |
 | `SWARM_PHOENIX_SECRET_KEY_BASE` | Endpoint secret (>= 64 bytes), read at boot by `config/runtime.exs`; required outside `MIX_ENV=test` (boot fails closed). The test env uses a test-only value. |
 | `SWARM_PHOENIX_PORT` | HTTP port for the loopback listener; defaults to `4041`. |
+| `GSD_NIF_CALLER_PROJECTS` | Comma-separated project allowlist the BEAM node may access through the NIF; fail-closed when unset; `*` is an explicit single-tenant/test wildcard. |
 
 Native tuning can be set with `config :swarm_control, :swarm` keys
 `worker_threads`, `max_threads`, `failure_threshold`, `cooldown_ms`; unset
@@ -58,7 +59,7 @@ values use the Rust defaults.
 ```bash
 cd elixir/swarm_control
 PATH=/opt/elixir-1.17.3/bin:$PATH mix deps.get
-PATH=/opt/elixir-1.17.3/bin:$PATH mix test
+PATH=/opt/elixir-1.17.3/bin:$PATH GSD_NIF_CALLER_PROJECTS="*" mix test
 ```
 
 `mix test` compiles the Rustler NIF (debug build of `crates/gsd-nif`) and runs

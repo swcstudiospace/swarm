@@ -517,6 +517,11 @@ Only a run with hundreds of ready tasks that all declare `notes.claims` gains fr
 | `SWARM_HITL_DECISIONS_JSON` | unset | `elixir/swarm_control` `GET /api/hitl/queue` | Path to the HITL ledger JSON (env fallback for `config :swarm_control, :hitl_ledger_path`); missing file reports `configured:false` |
 | `SWARM_SOAK_BREAKER_DIR` | temp dir | `crates/gsd-server/src/bin/soak_two_projects.rs` | Directory for the soak binary's durable breaker store evidence file (`breakers.json`); default is a temp dir cleaned up at exit |
 | `SWARM_TRACKER_TOKEN` | unset | `swarm/tracker_sync.py` | Fixture tracker secret env: read for redaction only; never persisted in state/mapping/errors (`[redacted]`) |
+| `SWARM_DECOMPOSE_MAX_DEPTH` | `4` | `swarm/decompose_bounds.py` | Max decomposition depth (validated int 1..64; offending keys listed on invalid env) |
+| `SWARM_DECOMPOSE_MAX_FANOUT` | `8` | `swarm/decompose_bounds.py` | Max fan-out per decomposition (validated int 1..64) |
+| `SWARM_DECOMPOSE_MAX_TOTAL_SUBTASKS` | `64` | `swarm/decompose_bounds.py` | Max total subtasks (validated int 1..4096) |
+| `SWARM_NOTION_TOKEN` | unset | `swarm/tracker_transports.py` | Notion fixture transport bearer token (loopback http only; redacted from errors/state) |
+| `SWARM_LINEAR_TOKEN` | unset | `swarm/tracker_transports.py` | Linear fixture transport bearer token (loopback http only; redacted from errors/state) |
 | `SWARM_PHOENIX_SECRET_KEY_BASE` | unset (required outside `MIX_ENV=test`) | `elixir/swarm_control/config/runtime.exs` | Phoenix endpoint secret (>= 64 bytes); boot fails closed when missing or short |
 | `SWARM_BAR` | on | `omp/src/swarm_bar.ts` | `off` disables the bar and its token chips |
 | `SWARM_BAR_LINGER_S` / `SWARM_BAR_FAIL_LINGER_S` | 20 / 600 | bar | How long a finished / failed row stays |

@@ -1,0 +1,21 @@
+{
+  "pages": [
+    {
+      "id": "page-phase-PH-101",
+      "properties": {
+        "body": "Extract phase records from the roadmap and per-phase artifacts with exact line provenance.",
+        "provenance": "phase:PH-101",
+        "title": "Alpha extraction"
+      }
+    },
+    {
+      "id": "page-step-PH-101-s1",
+      "properties": {
+        "body": "Parse PH checkbox phase lines and record the source line number. Continuation lines belong to the same unit.",
+        "provenance": "phase:PH-101:step:PH-101.s1",
+        "title": "Roadmap parser"
+      }
+    }
+  ],
+  "schema": "notion.recorded.fixture.v1"
+}

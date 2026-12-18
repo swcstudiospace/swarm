@@ -68,3 +68,23 @@ no production callers beyond tests (declared surface).
 | Phoenix boot + routes | `elixir/swarm_control/lib/swarm_control/boot.ex`, `router.ex`, `controllers/project_controller.ex` | `GET /api/version`, `GET /api/hitl/queue`, `GET /api/projects/:project/workpool`; boot validation in `application.ex`; `docs/phoenix-control-plane.md` |
 | Omp trigger idempotency | `omp/src/phoenix.ts` | optional `jobId` -> deterministic `msg_id` (`omp-<sha256 prefix>`), payload `job_id` |
 | Degradation suite | `tests/test_degradation_control.py`, `elixir/swarm_control/test/degradation_test.exs` | RB-* invariants offline; `docs/degradation-matrix.md` |
+
+## v2.9 additions (2026-12-17)
+
+| Unit | Entrypoint | Notes |
+|---|---|---|
+| `gsd-nif-core` pure leaf | `crates/gsd-nif-core/src/lib.rs`, `crates/gsd-nif-core/tests/primitives.rs` | `tagged` catch_unwind, `version_payload`, `validate_project_name`, `check_id`, `check_payload_len`, `parse_bounded_json`; no PyO3/tokio |
+| `gsd-nif` classification + caps | `crates/gsd-nif/src/lib.rs` | `version/0` normal; DirtyIo queue ops; DirtyCpu registry/mutating; wires leaf caps |
+| NIF purity audit | `scripts/verify_nif_purity.py`, `tests/test_nif_purity.py` | leaf deps, panic profiles, cargo tree, classifier attrs, ldd/nm zero libpython |
+| Isolation core | `crates/gsd-server/src/scope.rs`, `crates/gsd-server/tests/isolation.rs` | `ProjectId` (no Default), admission-minted `ProjectScope`, CrossProject/ScopeEscape errors, symlink-escape rejection |
+| Breaker policy core | `crates/gsd-failure/src/breaker_policy.rs`, `tests/breaker_policy.rs` | validated config listing offending keys, failure classifier, `record_classified` |
+| Degradation suite (Rust) | `crates/gsd-failure/tests/degradation.rs` | RB-BREAKER-DURABILITY, RB-OPEN-CIRCUIT, RB-ISOLATION, RB-BULKHEAD |
+| Dependency guards | `swarm/dependency_guards.py`, `tests/test_dependency_guards.py` | 7 dependencies (omp/linear/notion/muse/python_bridge/nif_edge/http_edge), per-project-per-dependency breaker+bulkhead, global backstop, typed CircuitOpen/BulkheadSaturated |
+| Decomposition bounds + fairness | `swarm/decompose_bounds.py`, `swarm/project_fairness.py`, `tests/test_decompose_bounds.py`, `tests/test_project_fairness.py` | validated limits listing offending keys, typed self-decomposition/bound refusal, round-robin cross-project queue |
+| Child idempotency keys | `swarm/idempotency.py` (`derive_child_key`) | parent key + phase-step + subtask index (attempt excluded) |
+| omp correlation + fixtures + drift | `omp/src/phoenix.ts`, `omp/src/capabilities.ts`, `omp/src/index.ts`, `tests/fixtures/omp/trigger_cases.json`, `omp/test/{phoenix,capabilities,omp_fixtures}.test.ts` | result `correlation`; byte-identical manifest drift check fails startup; recorded fixtures replay with non-loopback fetch denied |
+| Tracker HTTP transports | `swarm/tracker_transports.py`, `tests/fixtures/{notion,linear}/`, `tests/test_tracker_transports.py` | loopback fixture-only Notion/Linear transports, token redaction, upsert/conflict/429/zero-duplicate, provenance mapping; `TrackerSync` fixture_only hook |
+| Config registry + preflight | `swarm/config_registry.py`, `scripts/config_check.py`, `tests/test_config_registry.py` | single validated env table, offending keys listed, boot preflight exit 2 |
+| Tool audit + capability scope catalog | `swarm/tool_audit.py`, `swarm/capability_scopes.py`, `scripts/_write_capability_scopes.py`, `docs/capability-scopes.json`, `tests/test_tool_audit.py`, `tests/test_capability_scopes.py` | invocation audit (correlation/project/worker/tool/duration/outcome, redacted payloads), `resolve_tool` fail-fast, `required_scopes`/`limits` in manifest |
+| Reachability audit | `scripts/reachability_audit.py`, `tests/test_reachability_audit.py` | reachable modules vs flagged orphans (never deleted); report in `.planning/phases/PH-20-audit-closeout/` |
+

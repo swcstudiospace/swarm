@@ -201,3 +201,67 @@ Fixture-only tracker sync (`swarm/tracker_sync.py`).
 - Secrets: `SWARM_TRACKER_TOKEN` and any supplied secrets are redacted (`[redacted]`) from every
   persisted field and error; never paste a token into a record or log.
 - Verification: `pytest -q tests/test_tracker_sync.py tests/test_phase_content.py`.
+
+## RB-BOOT-DEGRADED
+
+Boot refuses to start when configuration or the native handshake is invalid:
+- Elixir `SwarmControl.Boot.validate!/0` raises on invalid port (`{:invalid_port, port}`), missing
+  token when `SWARM_PHOENIX_REQUIRE_TOKEN=1` (`:token_required`), or a `version/0` payload whose
+  `api` is not `swarm.nif.v1` / `crate` is empty (`:version_mismatch`; native errors become
+  `{:version_unavailable, message}`).
+- Python preflight: `python3 scripts/config_check.py --json` validates the declarative env table
+  (`swarm/config_registry.py`) and exits 2 listing every offending key; `load_env()` raises
+  `E-INPUT` with `offending_keys`.
+- Expected: bad config never boots half-configured; fix the named key(s) and retry.
+- Verification: `pytest -q tests/test_config_registry.py tests/test_nif_purity.py`, Elixir
+  `test/boot_test.exs`.
+
+## RB-SYNC-CONFLICT
+
+Tracker sync conflict state (`swarm/tracker_sync.py`; detail in RB-TRACKER-SYNC):
+- `CONFLICT` means the remote record changed since the last synced base (human edit). The engine
+  never overwrites it (HITL-06 default: Notion drives, never overwrite).
+- Forged loopback transports (`NotionHttpTransport`/`LinearHttpTransport`, `fixture_only = True`)
+  exercise upsert/update/conflict/429 paths offline; live (non-fixture) transports stay
+  `SKIPPED_UNAVAILABLE` with `BLOCKED-ON-HITL-06` and zero calls.
+- Recovery: resolve the human edit in place (the next sync sees remote==local and marks `SYNCED`)
+  or answer HITL-06 to allow live writes.
+- Verification: `pytest -q tests/test_tracker_sync.py tests/test_tracker_transports.py`.
+
+## RB-* degradation test map (v2.9)
+
+| RB id | Passing test(s) |
+|---|---|
+| RB-NIF-CRASH | `crates/gsd-failure/tests/panic_guard.rs`, `crates/gsd-nif-core/tests/primitives.rs`, `scripts/verify_nif_purity.py` |
+| RB-NIF-PANIC | `crates/gsd-failure/tests/panic_guard.rs`, `crates/gsd-nif-core/tests/primitives.rs` |
+| RB-SCHEDULER | `tests/test_scheduler_delegate.py`, `tests/test_project_fairness.py`, `tests/test_dependency_guards.py` |
+| RB-PY-BRIDGE | `tests/test_degradation_control.py`, `tests/test_nif_purity.py` |
+| RB-IDEMPOTENCY | `tests/test_idempotency.py`, `tests/test_degradation_control.py` |
+| RB-BREAKER-DURABILITY | `crates/gsd-failure/tests/degradation.rs`, `crates/gsd-failure/tests/circuit_store.rs` |
+| RB-OPEN-CIRCUIT | `crates/gsd-failure/tests/degradation.rs`, `tests/test_dependency_guards.py`, `tests/test_degradation_control.py` |
+| RB-ISOLATION | `crates/gsd-server/tests/isolation.rs`, `crates/gsd-server/tests/soak_two_projects.rs` |
+| RB-HITL | `tests/test_hitl_gate.py`, `tests/test_hitl_queue.py` |
+| RB-OMP-NOCONTROLPLANE | `omp/test/phoenix.test.ts`, `omp/test/omp_fixtures.test.ts` |
+| RB-BOOT-DEGRADED | `elixir/swarm_control/test/boot_test.exs`, `tests/test_config_registry.py`, `tests/test_nif_purity.py` |
+| RB-SYNC-CONFLICT | `tests/test_tracker_sync.py`, `tests/test_tracker_transports.py` |
+| RB-MERGE-GATE | `tests/test_merge_gate.py`, `tests/test_merge_lease.py`, `tests/test_degradation_control.py` |
+| RB-DEGRADED-READINESS | `crates/gsd-server/tests/readiness_and_transitions.rs` |
+| RB-GSD-SERVER-DOWN | `tests/test_degradation_control.py`, `tests/test_scheduler_delegate.py` |
+| RB-PHOENIX-DOWN | `tests/test_degradation_control.py`, `omp/test/phoenix.test.ts` |
+| RB-TRACKER-SYNC | `tests/test_tracker_sync.py`, `tests/test_tracker_transports.py`, `tests/test_phase_content.py` |
+| RB-SOAK-RESTART | `crates/gsd-server/tests/soak_two_projects.rs` + soak evidence in `.planning/phases/PH-20-audit-closeout/` |
+
+## Capacity status and phase rollback paths (v2.9)
+
+- Confirmed: `max_projects = 64`, NIF request caps (id <= 256 B, payload <= 1 MiB, JSON depth <= 8),
+  project name 64 bytes.
+- Non-production proposed defaults (HITL-10, override via validated env): `BreakerPolicyConfig`
+  window 10 / minimum_samples 5 / consecutive_trip 3 / cooldown 30000 ms / probe_count 1;
+  decomposition bounds depth 4 / fan-out 8 / total subtasks 64; gsd-server `SWARM_MAX_IN_FLIGHT` 4.
+- Rollback paths: PH-17 (NIF leaf/classification) -> revert commit; `gsd-nif` falls back to
+  `gsd_failure::catch_nif` and single-crate build. PH-18 (isolation/guards/bounds) -> revert
+  commit; new modules are additive (`ProjectError` variants only). PH-19 (omp correlation/drift,
+  tracker transports) -> revert commit; `correlation` field and `capabilities.ts` are additive,
+  transports are fixture-only. PH-20 (config/tool audit/reachability/docs) -> revert commit;
+  `.planning` records are local only.
+

@@ -8,6 +8,7 @@ import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { type Bridge, type Inflight, killInflight, runPy } from "./bridge.ts";
+import { verifyCapabilityManifestAtStartup } from "./capabilities.ts";
 import { swarmCommand } from "./commands.ts";
 import { callingAgent, inPlanMode, sessionAgent } from "./context.ts";
 import { GUARD_ERROR_PREFIX, type GuardFacts, guardToolCall, inSwarm, ORCHESTRATOR, parseSignerDenyPaths } from "./guard.ts";
@@ -66,6 +67,10 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
     // move the other bars (the restack protocol keeps the order: swarm above Ultrathink)
     for (const name of ["session_start", "session_switch", "agent_start", "turn_start", "turn_end", "tool_execution_start", "tool_execution_end", "agent_end"] as const) {
       pi.on(name, (event, ctx) => {
+        // Startup drift check (TOOL-01: the factory stays I/O-free): on session_start the published
+        // omp/capability-manifest.json must be byte-identical to docs/capability-manifest.json;
+        // drift throws and fails startup.
+        if (name === "session_start") verifyCapabilityManifestAtStartup();
         // omp emits tool_execution_end for every outcome, including a call another extension blocked or an abort: unlike
         // tool_result it always arrives, so it is what settles a `task` row whose call never ran
         if (name === "tool_execution_end") {

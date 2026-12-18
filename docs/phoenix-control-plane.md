@@ -85,6 +85,37 @@ The omp trigger (`omp/src/phoenix.ts`) accepts an optional `jobId`: when present
 is `omp-<first 32 hex of sha256("omp.trigger:" + jobId)>` and the payload carries `job_id`, so
 repeated triggers for the same Omp job are idempotent on the server's ticket dedupe.
 
+## 2b. NIF leaf purity and scheduler classification
+
+
+NIF caller identity: `GSD_NIF_CALLER_PROJECTS` names the comma-separated project allowlist a BEAM
+node may access; it is fail-closed when unset. `*` is an explicit single-tenant/test wildcard
+(the CI `elixir` job and the README test command set it for tests); production nodes should list their projects explicitly.
+
+The Rustler edge is split: `crates/gsd-nif` (the NIF entry) delegates pure bounded helpers to the
+leaf crate `crates/gsd-nif-core` (dependencies: `serde_json` only; no PyO3, no tokio net/io, no
+global mutable state): `tagged` (`catch_unwind` -> `E-INTERNAL: panic in native call: ...`),
+`version_payload`, `validate_project_name`, `check_id`/`check_payload_len` caps (`thread_id`,
+`msg_id`, `session_id`, `subagent_type` <= 256 bytes; payload <= 1 MiB), `parse_bounded_json`
+(depth <= 8, bytes <= 1 MiB).
+
+Scheduler classification (HITL-02 option a): only `version/0` (pure, bounded, lock-free) runs on a
+normal scheduler. `open_thread`, `submit`, `poll`, `cancel_thread` and `delete_thread` declare
+`schedule = "DirtyIo"`; `start`, `list_projects`, `project_summary`, `circuit_status`,
+`circuit_reset` and `remove_project` declare `schedule = "DirtyCpu"`.
+
+Purity audit:
+
+```sh
+python3 scripts/verify_nif_purity.py --json
+```
+
+It checks (1) `gsd-nif-core` is a workspace member with no PyO3/tokio/python/rustler dependencies,
+(2) no workspace Cargo profile sets `panic = "abort"`, (3) `cargo tree -e features -p gsd-nif-core`
+shows no pyo3 and no tokio net/io features, (4) every `#[rustler::nif]` is classified (only
+`version` is on the pure allowlist), and (5) `ldd` and `nm -D` on `target/debug/libgsd_nif.so`
+show zero libpython/Python symbols.
+
 ## 3. Environment variables
 
 | Variable | Read by | Meaning |

@@ -1,0 +1,49 @@
+{
+  "cases": [
+    {
+      "env": {
+        "SWARM_PHOENIX_TOKEN": "tok-1"
+      },
+      "expect": {
+        "deterministic_msg_id": false,
+        "payload": {
+          "kind": "omp.trigger",
+          "task": "implement endpoint",
+          "workspace": ""
+        },
+        "project": "alpha",
+        "session_id": "sess-1",
+        "subagent_type": "a01-orchestrator"
+      },
+      "input": {
+        "project": "alpha",
+        "sessionId": "sess-1",
+        "task": "implement endpoint"
+      },
+      "name": "explicit project without job id"
+    },
+    {
+      "env": {},
+      "expect": {
+        "deterministic_msg_id": true,
+        "msg_id": "omp-e619d965193ccdb5b4934b0afec2833b",
+        "payload": {
+          "job_id": "job-42",
+          "kind": "omp.trigger",
+          "task": "build the thing",
+          "workspace": "/tmp/my project"
+        },
+        "project": "my-project",
+        "session_id": "omp",
+        "subagent_type": "a01-orchestrator"
+      },
+      "input": {
+        "jobId": "job-42",
+        "task": "build the thing",
+        "workspace": "/tmp/my project"
+      },
+      "name": "workspace-derived project with job id"
+    }
+  ],
+  "schema": "omp.trigger.fixtures.v1"
+}

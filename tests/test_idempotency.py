@@ -134,3 +134,32 @@ def test_concurrent_reserve_yields_exactly_one_claim(tmp_path: Path):
         t.join()
     assert results.count("claimed") == 1
     assert results.count("existing") == 7
+
+
+def test_derive_child_key_is_deterministic_and_attempt_independent(tmp_path) -> None:
+    from swarm.idempotency import derive_child_key
+
+    key = derive_child_key("root-job-1", "PH-17.step-2", 0)
+    assert key == derive_child_key("root-job-1", "PH-17.step-2", 0)
+    assert key.startswith("child-") and len(key) == len("child-") + 32
+    others = {
+        key,
+        derive_child_key("root-job-1", "PH-17.step-2", 1),
+        derive_child_key("root-job-1", "PH-17.step-3", 0),
+        derive_child_key("root-job-2", "PH-17.step-2", 0),
+    }
+    assert len(others) == 4
+    # Attempt numbers are excluded: a retry of the same subtask reuses the key and replays the effect.
+    store = IdempotencyStore(tmp_path / "effects.json")
+    status, record = store.reserve(key, fingerprint="effect-v1")
+    assert status == "claimed"
+    store.complete(key, "done-once")
+    retry_status, retry_record = store.reserve(
+        derive_child_key("root-job-1", "PH-17.step-2", 0), fingerprint="effect-v1"
+    )
+    assert retry_status == "existing"
+    assert retry_record.result == "done-once"
+    for bad in [("", "step", 0), ("root", "  ", 0), ("root", "step", -1), ("root", "step", True)]:
+        with pytest.raises(SwarmError) as excinfo:
+            derive_child_key(*bad)  # type: ignore[arg-type]
+        assert excinfo.value.code is ErrorCode.E_INPUT

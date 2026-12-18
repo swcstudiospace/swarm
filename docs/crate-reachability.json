@@ -36,6 +36,11 @@
       "via": "gsd-scheduler"
     },
     {
+      "crate": "gsd-nif-core",
+      "door": "library",
+      "via": "gsd_nif"
+    },
+    {
       "crate": "gsd-observability",
       "door": "library",
       "via": "gsd-governor"

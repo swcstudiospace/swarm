@@ -333,7 +333,12 @@ class TrackerSync:
         remote_id: str,
         local_fp: str,
     ) -> None:
-        body = {"title": intent.title, "body": intent.body, "status_fake": "open"}
+        body = {
+            "title": intent.title,
+            "body": intent.body,
+            "status_fake": "open",
+            "provenance": intent.external_id,
+        }
         if remote_record is None:
             self._tracker.create_or_return(
                 idempotency_key=intent.external_id, fake_id=remote_id, body=body
@@ -415,7 +420,10 @@ class TrackerSync:
         stamp = now or datetime.now(timezone.utc).isoformat(timespec="seconds")
         intents = _intents(self._snapshot)
         base_url = str(getattr(self._tracker, "base_url", "") or "")
-        if not base_url.startswith("fake://"):
+        fixture_allowed = base_url.startswith("fake://") or bool(
+            getattr(self._tracker, "fixture_only", False)
+        )
+        if not fixture_allowed:
             blocked_records = self._blocked_records(intents, stamp)
             self._records = blocked_records
             if not dry_run:
@@ -451,14 +459,17 @@ class TrackerSync:
                 remote_record = self._tracker.get(remote_id)
             except SwarmError as exc:
                 retryable = exc.code in _RETRYABLE
+                if self._circuit is not None and retryable:
+                    self._circuit.record_failure(self._circuit_key)
                 state = SyncState.PENDING if retryable else SyncState.FAILED
+                label = "retryable" if retryable else "non-retryable"
                 records[ext] = replace(
                     previous,
                     title=intent.title,
                     body=intent.body,
                     local_fingerprint=local_fp,
                     state=state,
-                    error=self._redacted(f"read failed ({exc.code.value}): {exc}"),
+                    error=self._redacted(f"read failed ({label} {exc.code.value}): {exc}"),
                     updated_at=stamp,
                 )
                 continue

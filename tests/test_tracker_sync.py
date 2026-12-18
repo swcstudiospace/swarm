@@ -221,6 +221,32 @@ def test_corrupt_state_fails_closed(tmp_path: Path) -> None:
     assert excinfo.value.code is ErrorCode.E_INTERNAL
 
 
+class ReadFailingTransport:
+    """Fixture transport whose reads always fail with a non-retryable error."""
+
+    base_url = "fake://linear"
+
+    def get(self, fake_id: str) -> dict[str, Any] | None:
+        raise SwarmError(ErrorCode.E_INPUT, "bad read")
+
+    def create_or_return(self, *, idempotency_key: str, fake_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        raise AssertionError("write must not be attempted after a failed read")
+
+    def update(self, *, idempotency_key: str, fake_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        raise AssertionError("write must not be attempted after a failed read")
+
+
+def test_non_retryable_read_failure_is_neutral_on_circuit(tmp_path: Path) -> None:
+    circuit = CircuitBreaker(failure_threshold=2, cooldown_s=60.0, use_native=False)
+    circuit.record_failure("tracker")
+    report = _sync(ReadFailingTransport(), tmp_path, circuit=circuit).sync(now="2026-12-17T00:00:00Z")
+    assert report.counts["failed"] == 7
+    snap = circuit.snapshot("tracker")
+    assert snap["failures_total"] == 1  # non-retryable read left the counter untouched
+    assert snap["successes_total"] == 0  # and did not reset it via a success record
+    assert circuit.state("tracker") == "closed"
+
+
 def test_secret_hygiene_redacts_token_from_state_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     sentinel = "sentinel-tracker-token-123"
     monkeypatch.setenv("SWARM_TRACKER_TOKEN", sentinel)
