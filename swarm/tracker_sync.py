@@ -459,11 +459,8 @@ class TrackerSync:
                 remote_record = self._tracker.get(remote_id)
             except SwarmError as exc:
                 retryable = exc.code in _RETRYABLE
-                if self._circuit is not None:
-                    if retryable:
-                        self._circuit.record_failure(self._circuit_key)
-                    else:
-                        self._circuit.record_success(self._circuit_key)
+                if self._circuit is not None and retryable:
+                    self._circuit.record_failure(self._circuit_key)
                 state = SyncState.PENDING if retryable else SyncState.FAILED
                 label = "retryable" if retryable else "non-retryable"
                 records[ext] = replace(

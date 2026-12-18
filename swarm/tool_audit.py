@@ -85,8 +85,9 @@ class ToolInvocation:
 class AuditLog:
     """Append-only JSONL audit log of tool invocations (atomic per record under a lock)."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, secrets: Iterable[str] = ()) -> None:
         self._path = path
+        self._secrets = list(secrets)
         self._lock = threading.Lock()
 
     @property
@@ -101,7 +102,7 @@ class AuditLog:
             return []
         return [line for line in raw.splitlines() if line.strip()]
 
-    def record(self, invocation: ToolInvocation) -> ToolInvocation:
+    def record(self, invocation: ToolInvocation, *, secrets: Iterable[str] | None = None) -> ToolInvocation:
         for field_name in ("correlation_id", "project", "worker", "tool"):
             value = getattr(invocation, field_name)
             if not isinstance(value, str) or not value.strip():
@@ -122,7 +123,7 @@ class AuditLog:
             or not (invocation.duration_ms >= 0)
         ):
             raise SwarmError(ErrorCode.E_INPUT, "duration_ms must be >= 0", field="duration_ms")
-        redacted: Any = redact_payload(invocation.payload)
+        redacted: Any = redact_payload(invocation.payload, self._secrets if secrets is None else secrets)
         cleaned_payload: dict[str, Any]
         if isinstance(redacted, dict):
             cleaned_payload = {str(k): v for k, v in redacted.items()}
@@ -234,7 +235,8 @@ class AuditedCall:
                 duration_ms=duration_ms,
                 outcome=outcome,
                 payload=redacted if isinstance(redacted, dict) else {"value": redacted},
-            )
+            ),
+            secrets=self._secrets,
         )
         return False
 

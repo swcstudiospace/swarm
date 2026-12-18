@@ -1,19 +1,19 @@
 {
-  "briefHash": "d3c2795ec05c03ed2fdd0a6913fbd3967a76a290fdfd2f15781f89bcc7332a18",
+  "briefHash": "841dcf5f1a7a9db09aa3bb8d11314f19d70b4c8bca2615b25fb7bd7cf9b8629e",
   "verdict": {
-    "briefHash": "d3c2795ec05c03ed2fdd0a6913fbd3967a76a290fdfd2f15781f89bcc7332a18",
+    "briefHash": "841dcf5f1a7a9db09aa3bb8d11314f19d70b4c8bca2615b25fb7bd7cf9b8629e",
     "repo": "swcstudiospace/swarm",
     "pr": 164,
-    "headSha": "33ce8e182e20750dd0140ae2d885d03d9922cf46",
+    "headSha": "9ee89e9260bfea7b66ca59b88fb2cf901d056572",
     "round": 1,
     "score": {
-      "score": 3.5,
+      "score": 1,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 1,
-      "openMinors": 1,
+      "openMajors": 3,
+      "openMinors": 2,
       "openNits": 0,
-      "minorDeduction": 0.5,
+      "minorDeduction": 1,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "33ce8e182e20750dd0140ae2d885d03d9922cf46",
+        "headSha": "9ee89e9260bfea7b66ca59b88fb2cf901d056572",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/dependency_guards.py _acquire/_release record breaker+backstop success on bulkhead saturation, project-circuit rejection, and non-retryable permanent/internal/non-Swarm outcomes, resetting conse",
-        "body": "swarm/dependency_guards.py _acquire/_release record breaker+backstop success on bulkhead saturation, project-circuit rejection, and non-retryable permanent/internal/non-Swarm outcomes, resetting consecutive-failure counts so interleaved transient failures never trip; this contradicts crates/gsd-failure/src/breaker_policy.rs record_classified neutral semantics where non-tripping outcomes leave counters untouched.",
+        "title": "swarm/tracker_sync.py retryable handling calls self._circuit.record_success on non-retryable SwarmError, resetting consecutive-failure counts instead of neutral semantics required by crates/gsd-failur",
+        "body": "swarm/tracker_sync.py retryable handling calls self._circuit.record_success on non-retryable SwarmError, resetting consecutive-failure counts instead of neutral semantics required by crates/gsd-failure/src/breaker_policy.rs record_classified and swarm/dependency_guards.py _release (pass for non-tripping), allowing interleaved transient failures to never trip.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,16 +42,71 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "33ce8e182e20750dd0140ae2d885d03d9922cf46",
+        "headSha": "9ee89e9260bfea7b66ca59b88fb2cf901d056572",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "tests/test_dependency_guards.py test_permanent_errors_and_non_swarm_exceptions_never_trip asserts snapshot.successes_total >= 6 after only non-tripping E_INPUT/RuntimeError calls, while swarm/dependen",
+        "body": "tests/test_dependency_guards.py test_permanent_errors_and_non_swarm_exceptions_never_trip asserts snapshot.successes_total >= 6 after only non-tripping E_INPUT/RuntimeError calls, while swarm/dependency_guards.py _release makes those outcomes neutral via pass with no record_success, so the test contradicts the implementation contract and will fail / encodes inflated success totals.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 164,
+        "headSha": "9ee89e9260bfea7b66ca59b88fb2cf901d056572",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "crates/gsd-server/src/scope.rs ProjectScope::authorize and resolve_project_root/resolve_relative have no production caller in the diff (only crates/gsd-server/tests/isolation.rs); crates/gsd-nif/src/l",
+        "body": "crates/gsd-server/src/scope.rs ProjectScope::authorize and resolve_project_root/resolve_relative have no production caller in the diff (only crates/gsd-server/tests/isolation.rs); crates/gsd-nif/src/lib.rs project/existing_project and Project::guard trust caller-supplied project_name after validate_project_name/ProjectId::parse format check only, so the isolation claimed in docs/rust-server.md is minted but never enforced.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 164,
+        "headSha": "9ee89e9260bfea7b66ca59b88fb2cf901d056572",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "crates/gsd-server/src/scope.rs"
+          "path": "crates/gsd-nif/src/lib.rs"
         },
-        "title": "Isolation core mints a ProjectScope via ScopeAdmission::admit as the sole authority and exposes ProjectScope::authorize() returning a typed CrossProject E-POLICY error, but no production path enforces",
-        "body": "Isolation core mints a ProjectScope via ScopeAdmission::admit as the sole authority and exposes ProjectScope::authorize() returning a typed CrossProject E-POLICY error, but no production path enforces it. The NIF edge (gsd-nif) and project guard treat a caller-supplied project_name string as authority after only format validation (validate_project_name / ProjectId::parse), never requiring possession or presentation of the admitted handle. An attacker able to invoke the NIF/HTTP edge can therefore address any victim project by name and read/write its threads, tickets, circuit and scoped filesystem root. Scope minting alone does not control access and name validation alone is only a format check; the combination creates an unguarded confused-deputy path the isolation feature appears to close.\n\nChain: 1) crates/gsd-server/src/scope.rs defines ScopeAdmission::admit minting ProjectScope and ProjectScope::authorize(other) returning ProjectError::CrossProject. 2) crates/gsd-server/src/projects.rs ProjectRegistry stores ScopeAdmission and embeds scope in each Project, and Project::guard() only checks breaker.allow by name with no authorize() call; crates/gsd-nif/src/lib.rs project()/existing_project() only call validate_project_name (1..=64 char format check) then registry get/get_or_create. 3) Every NIF entry (open_thread, submit, poll, cancel_thread, delete_thread, circuit_status/reset) trusts the caller-provided project_name as the project identifier. 4) Attacker obtains or guesses a victim project name (e.g. from list_projects) and passes it to submit/poll/cancel/delete without presenting any victim-minted ProjectScope. 5) The edge returns the victim Project with its pool, breaker, tickets and filesystem scope; attacker reads victim payloads via poll, injects into victim threads via submit, or denies service via cancel/delete/circuit_reset.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: ProjectScope::authorize has no production caller in the diff (only isolation.rs tests call authorize/authorizes) while NIF project()/existing_project() and Project::guard() authorize by name alone\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Isolation core mints ProjectScope via ScopeAdmission::admit as the sole authority and exposes ProjectScope::authorize returning typed CrossProject E-POLICY, but the NIF edge and project guard treat a ",
+        "body": "Isolation core mints ProjectScope via ScopeAdmission::admit as the sole authority and exposes ProjectScope::authorize returning typed CrossProject E-POLICY, but the NIF edge and project guard treat a caller-supplied project_name string as authority after only format validation. An attacker able to invoke the NIF/HTTP edge can address any victim project by name and read/write its threads, tickets, circuit and scoped filesystem state. Scope minting alone does not control access and name validation alone is only a format check; the combination creates an unguarded confused-deputy path the isolation feature appears to close.\n\nChain: 1) crates/gsd-server/src/scope.rs defines ScopeAdmission::admit minting ProjectScope and ProjectScope::authorize(other) returning ProjectError::CrossProject. 2) crates/gsd-server/src/projects.rs ProjectRegistry stores ScopeAdmission and embeds scope in each Project, but Project::guard() only checks breaker.allow by name with no authorize() call; crates/gsd-nif/src/lib.rs project()/existing_project() only call validate_project_name then registry get/get_or_create. 3) Every NIF entry (open_thread, submit, poll, cancel_thread, delete_thread, circuit_status/reset, remove_project) trusts the caller-provided project_name as the project identifier. 4) Attacker obtains or guesses a victim project name (for example via list_projects) and passes it to submit/poll/cancel/delete without presenting any victim-minted ProjectScope. 5) The edge returns the victim Project with its pool, breaker, tickets and filesystem scope; attacker reads victim payloads via poll, injects into victim threads via submit, or denies service via cancel/delete/circuit_reset.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"ProjectScope::authorize has no production caller (only isolation.rs tests call authorizes/authorize) while NIF project()/existing_project() and Project::guard() authorize by name alone after validate_project_name format check\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 164,
+        "headSha": "9ee89e9260bfea7b66ca59b88fb2cf901d056572",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/tracker_sync.py"
+        },
+        "title": "TrackerSync records breaker success on non-retryable read failures, contradicting the neutral-counter invariant established by breaker_policy record_classified and DependencyGuards neutral release. Re",
+        "body": "TrackerSync records breaker success on non-retryable read failures, contradicting the neutral-counter invariant established by breaker_policy record_classified and DependencyGuards neutral release. Recording success resets consecutive-failure counts so interleaved transient failures never trip, masking capacity/429/5xx pressure and defeating the circuit that is supposed to confine a noisy dependency.\n\nChain: 1) crates/gsd-failure/src/breaker_policy.rs record_classified states non-tripping outcomes are neutral: they neither reset consecutive failures nor inflate success totals; swarm/dependency_guards.py _release likewise does pass for Permanent/Internal/non-Swarm outcomes. 2) swarm/tracker_sync.py on tracker get exception does if retryable: record_failure else: record_success on the same self._circuit. 3) An attacker or failing backend that alternates a transient E-TIMEOUT/E-DEP/E-CAPACITY (429/5xx) with a permanent E-POLICY/E-INPUT/E-CONTRACT (401/403/400) resets the consecutive-failure counter on each non-retryable step. 4) The breaker therefore never reaches its failure threshold despite sustained transient failures. 5) Requests continue to be admitted to the failing dependency at full rate instead of being rejected with typed backpressure, sustaining load on Linear/Notion and starving callers that rely on the circuit to fail closed.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"breaker_policy record_classified neutral semantics (non-tripping leaves counters untouched) plus DependencyGuards _release neutral pass, versus TrackerSync else-branch record_success on the identical retryable classification\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -69,7 +124,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 4 confidence 0.75"
+        "detail": "score 3 confidence 0.8"
       },
       {
         "stage": "claude",
@@ -79,7 +134,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "2 trio findings"
       },
       {
         "stage": "sca",
@@ -94,7 +149,7 @@
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement"
+        "detail": "2 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -198,17 +253,17 @@
         }
       ]
     },
-    "synthesisAt": 1797573873743,
-    "signature": "e3931a666f9cb73c96af76a8e0fff49ddd5fd0117ccf02a449894d06027b76ba"
+    "synthesisAt": 1797574791926,
+    "signature": "50972c14dcc337e183f57d7f29827f3ec116097ecfcaee55956cb7b83f1957c8"
   },
   "panelScore": {
-    "score": 3.5,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 1,
+    "openMajors": 3,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -216,13 +271,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 1.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 2,
-    "openMinors": 2,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -245,20 +300,24 @@
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement"
+      "detail": "3 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-server/src/scope.rs|security|Isolation core mints a ProjectScope via ScopeAdmission::admit as the sole authority and exposes ProjectScope::authorize(",
-      "|correctness|swarm/dependency_guards.py _acquire/_release record breaker+backstop success on bulkhead saturation, project-circuit rej"
+      "crates/gsd-nif/src/lib.rs|security|Isolation core mints ProjectScope via ScopeAdmission::admit as the sole authority and exposes ProjectScope::authorize re",
+      "swarm/tracker_sync.py|security|TrackerSync records breaker success on non-retryable read failures, contradicting the neutral-counter invariant establis",
+      "|correctness|crates/gsd-server/src/scope.rs ProjectScope::authorize and resolve_project_root/resolve_relative have no production call",
+      "|correctness|swarm/tracker_sync.py retryable handling calls self._circuit.record_success on non-retryable SwarmError, resetting conse",
+      "|correctness|tests/test_dependency_guards.py test_permanent_errors_and_non_swarm_exceptions_never_trip asserts snapshot.successes_tot"
     ],
     "incumbentOnly": [
-      "crates/gsd-nif-core/src/lib.rs|security|Verbatim NIF panic text crosses the FFI boundary as a free-text E-INTERNAL string in gsd-nif-core::tagged() and is then ",
-      "crates/gsd-nif-core/src/lib.rs|security|tagged() in gsd-nif-core concatenates the raw catch_unwind panic payload verbatim into the E-INTERNAL error string (\"E-I",
-      "swarm/dependency_guards.py|security|DependencyGuards records success on the project breaker and global backstop for non-retryable outcomes (_release records",
-      "swarm/dependency_guards.py|security|Python DependencyGuards records success on non-retryable outcomes and on bulkhead/project-circuit rejections, resetting "
+      "crates/gsd-nif/src/lib.rs|security|Project isolation mints admission-only ProjectScope handles in crates/gsd-server/src/scope.rs (ScopeAdmission::admit, Pr",
+      "swarm/tool_audit.py|security|AuditLog.record() calls redact_payload(invocation.payload) without secrets, so secret values under non-sensitive keys ar",
+      "swarm/tool_audit.py|security|Capability scope cataloging is unenforced. swarm/capability_scopes.py build_tool_scope_catalog() records per-tool requir",
+      "swarm/tracker_sync.py|correctness|swarm/tracker_sync.py records success on the circuit for non-retryable read failures (else: record_success), resetting c",
+      "|security|TrackerSync records breaker success for non-retryable read failures, contradicting the neutral semantics defined in crat"
     ]
   },
   "perLens": [
@@ -271,7 +330,7 @@
     },
     {
       "lens": "ember",
-      "raised": 1,
+      "raised": 3,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -285,7 +344,7 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 2,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -299,7 +358,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-33ce8e182e20",
+    "runId": "ci-swcstudiospace/swarm-164-9ee89e9260bf",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

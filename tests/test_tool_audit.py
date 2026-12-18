@@ -78,6 +78,22 @@ def test_audit_log_records_invocations_with_redaction_and_persists(tmp_path: Pat
     assert '"project": "alpha"' in text
 
 
+def test_audit_log_record_redacts_secret_values_under_plain_keys(tmp_path: Path) -> None:
+    secret = "s3cr3t-value-9"
+    log = AuditLog(tmp_path / "audit.jsonl")
+    cleaned = log.record(
+        ToolInvocation("c1", "p", "w", "t", 1.0, "success", {"note": f"leaked {secret} here"}),
+        secrets=[secret],
+    )
+    assert cleaned.payload == {"note": "leaked [redacted] here"}
+    by_default = AuditLog(tmp_path / "audit2.jsonl", secrets=[secret]).record(
+        ToolInvocation("c2", "p", "w", "t", 1.0, "success", {"note": secret})
+    )
+    assert by_default.payload == {"note": "[redacted]"}
+    assert secret not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+    assert secret not in (tmp_path / "audit2.jsonl").read_text(encoding="utf-8")
+
+
 def test_audit_log_rejects_invalid_field_and_corrupt_log(tmp_path: Path) -> None:
     log = AuditLog(tmp_path / "audit.jsonl")
     with pytest.raises(SwarmError) as excinfo:
