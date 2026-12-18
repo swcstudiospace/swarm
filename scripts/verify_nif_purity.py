@@ -110,9 +110,18 @@ def check_artifact(root: Path, *, build: bool) -> tuple[list[str], dict[str, obj
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-build", action="store_true", help="do not build the cdylib if missing")
     parser.add_argument("--skip-artifact", action="store_true", help="skip ldd/nm checks")
     args = parser.parse_args(argv)
+    if args.dry_run:
+        if args.json:
+            print(json.dumps({"status": "ok", "dry_run": True, "agent": "A01", "script": "verify_nif_purity",
+                              "summary": "dry-run: verify_nif_purity would audit the NIF leaf, profiles, tree and artifact"},
+                             sort_keys=True))
+        else:
+            print("dry-run: verify_nif_purity would audit the NIF leaf, profiles, tree and artifact")
+        return 0
     problems = check_manifest(ROOT) + check_classification(ROOT)
     tree_problems, _tree = check_cargo_tree(ROOT)
     problems += tree_problems

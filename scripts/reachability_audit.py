@@ -152,7 +152,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--write", type=Path, default=None, help="write JSON report to this path")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.dry_run:
+        print(json.dumps({"status": "ok", "dry_run": True, "agent": "A01", "script": "reachability_audit",
+                          "summary": "dry-run: reachability_audit would report reachable modules and orphans"},
+                         sort_keys=True))
+        return 0
     report = audit_reachability(args.root.resolve())
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.write is not None:
