@@ -1213,10 +1213,11 @@ def _pool_records(packed: str | None) -> list[dict[str, Any]]:
     if not packed or packed == "[]":
         return []
     pools: list[dict[str, Any]] = []
-    for rec in _loads(packed, []):
+    records: list[Any] = _loads(packed, [])
+    for rec in records:
         if not isinstance(rec, dict):
             continue
-        waves = _loads(rec.get("waves"), [])
+        waves: list[Any] = _loads(rec.get("waves"), [])
         lanes = [t for wave in waves if isinstance(wave, list) for t in wave if isinstance(t, str)]
         pools.append({"pool_id": rec.get("pool_id"), "correlation_id": rec.get("correlation_id"),
                       "graph_id": rec.get("graph_id"), "capacity": int(rec.get("capacity") or 0),
