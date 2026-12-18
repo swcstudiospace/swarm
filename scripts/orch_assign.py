@@ -127,10 +127,10 @@ def run(args, ctx: Ctx) -> dict:
         # spawn) unless its Realm lane is active. The typed E_DEP refusal propagates; the
         # task's stored state is untouched (this operation never claims or mutates).
         sandbox_binding = realm.resolve_spawn_lane(
-            task["notes_json"], transport=getattr(args, "sandbox_transport", None))
+            task.get("notes_json"), transport=getattr(args, "sandbox_transport", None))
         prompt_task = task
         if sandbox_binding is not None:
-            prompt_task = {**task, "notes_json": {**task["notes_json"],
+            prompt_task = {**task, "notes_json": {**(task.get("notes_json") or {}),
                                                    "sandbox_binding": sandbox_binding.to_record()}}
         try:
             prompt = assignment_prompt(store, prompt_task, agent, ctx.root)
