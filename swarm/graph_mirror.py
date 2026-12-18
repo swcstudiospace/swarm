@@ -20,7 +20,7 @@ class GraphMirrorMismatch(RuntimeError):
 
 def _native_module() -> Any | None:
     try:
-        from . import _native  # type: ignore[attr-defined]
+        from . import _native
     except ImportError:
         return None
     return _native

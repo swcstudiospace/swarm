@@ -23,7 +23,7 @@ import shutil
 import time
 import uuid
 import zlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -139,7 +139,7 @@ def _event_files(log_file: Path) -> list[Path]:
     return files
 
 
-def _iter_event_lines(log_file: Path):
+def _iter_event_lines(log_file: Path) -> Iterator[str]:
     for path in _event_files(log_file):
         try:
             if path.suffix == ".gz":
