@@ -5,9 +5,15 @@ defmodule SwarmControl.Projects do
   Each function delegates to `SwarmControl.Native`. JSON payloads from the NIF
   are decoded with Jason; all functions return `{:ok, value}` or
   `{:error, message}` where `message` is a wire-coded `E-...` string.
+
+  Runtime calls are gated by `SwarmControl.NativeLifecycle`: while the native
+  dependency is degraded they return a typed `E-DEP` error instead of calling
+  the NIF. `start/0` and `version/0` stay direct so the lifecycle owner and boot
+  handshake can probe the dependency itself.
   """
 
   alias SwarmControl.Native
+  alias SwarmControl.NativeLifecycle
 
   @type project :: String.t()
   @type thread_id :: String.t()
@@ -38,85 +44,95 @@ defmodule SwarmControl.Projects do
   @doc "Returns the native version handshake payload (`api` and `crate`)."
   @spec version() :: {:ok, map()} | {:error, error()}
   def version do
-    case Native.version() |> decode_json() do
-      {:ok, %{"api" => api, "crate" => crate} = payload}
-      when is_binary(api) and is_binary(crate) ->
-        {:ok, payload}
+    try do
+      case Native.version() |> decode_json() do
+        {:ok, %{"api" => api, "crate" => crate} = payload}
+        when is_binary(api) and is_binary(crate) ->
+          {:ok, payload}
 
-      {:ok, _other} ->
-        {:error, "E-CONTRACT: malformed native version payload"}
+        {:ok, _other} ->
+          {:error, "E-CONTRACT: malformed native version payload"}
 
-      {:error, message} ->
-        {:error, message}
+        {:error, message} ->
+          {:error, message}
+      end
+    rescue
+      error -> {:error, "E-DEP: native control plane unavailable: #{Exception.message(error)}"}
+    catch
+      kind, reason -> {:error, "E-DEP: native control plane unavailable: #{kind}: #{inspect(reason)}"}
     end
   end
 
   @doc "Lists every known project summary (decoded JSON)."
   @spec list() :: {:ok, term()} | {:error, error()}
   def list do
-    Native.list_projects() |> decode_json()
+    with_native(fn -> Native.list_projects() |> decode_json() end)
   end
 
   @doc "Returns one existing project's summary (decoded JSON map)."
   @spec project_summary(project()) :: {:ok, map()} | {:error, error()}
   def project_summary(project) do
-    case Native.project_summary(project) |> decode_json() do
-      {:ok, %{} = summary} -> {:ok, summary}
-      {:ok, _other} -> {:error, "E-CONTRACT: malformed project summary"}
-      {:error, message} -> {:error, message}
-    end
+    with_native(fn ->
+      case Native.project_summary(project) |> decode_json() do
+        {:ok, %{} = summary} -> {:ok, summary}
+        {:ok, _other} -> {:error, "E-CONTRACT: malformed project summary"}
+        {:error, message} -> {:error, message}
+      end
+    end)
   end
 
   @doc "Opens a chat thread on a project."
   @spec open_thread(project(), thread_id(), String.t()) ::
           {:ok, boolean()} | {:error, error()}
   def open_thread(project, thread_id, subagent_type) do
-    Native.open_thread(project, thread_id, subagent_type)
+    with_native(fn -> Native.open_thread(project, thread_id, subagent_type) end)
   end
 
   @doc "Submits a message to a thread (decoded JSON with `outcome`)."
   @spec submit(project(), thread_id(), msg_id(), String.t(), String.t()) ::
           {:ok, map()} | {:error, error()}
   def submit(project, thread_id, msg_id, session_id, payload) do
-    Native.submit(project, thread_id, msg_id, session_id, payload)
-    |> decode_json()
+    with_native(fn ->
+      Native.submit(project, thread_id, msg_id, session_id, payload)
+      |> decode_json()
+    end)
   end
 
   @doc "Polls a submitted message ticket (decoded JSON with `status`)."
   @spec poll(project(), thread_id(), msg_id()) :: {:ok, map()} | {:error, error()}
   def poll(project, thread_id, msg_id) do
-    Native.poll(project, thread_id, msg_id) |> decode_json()
+    with_native(fn -> Native.poll(project, thread_id, msg_id) |> decode_json() end)
   end
 
   @doc "Cancels every queued and in-flight message on a thread (decoded JSON)."
   @spec cancel_thread(project(), thread_id()) :: {:ok, map()} | {:error, error()}
   def cancel_thread(project, thread_id) do
-    Native.cancel_thread(project, thread_id) |> decode_json()
+    with_native(fn -> Native.cancel_thread(project, thread_id) |> decode_json() end)
   end
 
   @doc "Deletes a thread from a project."
   @spec delete_thread(project(), thread_id()) ::
           {:ok, boolean()} | {:error, error()}
   def delete_thread(project, thread_id) do
-    Native.delete_thread(project, thread_id)
+    with_native(fn -> Native.delete_thread(project, thread_id) end)
   end
 
   @doc "Returns a project's circuit-breaker snapshot (decoded JSON map)."
   @spec circuit_status(project()) :: {:ok, map()} | {:error, error()}
   def circuit_status(project) do
-    Native.circuit_status(project) |> decode_json()
+    with_native(fn -> Native.circuit_status(project) |> decode_json() end)
   end
 
   @doc "Resets a project's circuit breaker."
   @spec circuit_reset(project()) :: {:ok, boolean()} | {:error, error()}
   def circuit_reset(project) do
-    Native.circuit_reset(project)
+    with_native(fn -> Native.circuit_reset(project) end)
   end
 
   @doc "Removes a project; the boolean reports whether it existed."
   @spec remove_project(project()) :: {:ok, boolean()} | {:error, error()}
   def remove_project(project) do
-    Native.remove_project(project)
+    with_native(fn -> Native.remove_project(project) end)
   end
 
   @doc "Maps a wire-coded native error message to an HTTP status code."
@@ -128,6 +144,7 @@ defmodule SwarmControl.Projects do
       String.starts_with?(message, "E-CONFLICT") -> 409
       String.starts_with?(message, "E-CAPACITY") -> 429
       String.starts_with?(message, "E-CIRCUIT") -> 503
+      String.starts_with?(message, "E-DEP") -> 503
       String.starts_with?(message, "E-POLICY") -> 403
       true -> 400
     end
@@ -152,6 +169,13 @@ defmodule SwarmControl.Projects do
   end
 
   def retry_after_ms(_message), do: 0
+
+  defp with_native(fun) do
+    case NativeLifecycle.status() do
+      %{state: :ready} -> fun.()
+      status -> {:error, NativeLifecycle.degradation_error(status)}
+    end
+  end
 
   defp decode_json({:ok, json}) when is_binary(json) do
     case Jason.decode(json) do

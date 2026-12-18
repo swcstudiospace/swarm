@@ -1,34 +1,32 @@
 defmodule SwarmControl.Application do
   @moduledoc """
-  Starts the native control plane, the per-project runtime Registry and
-  `SwarmControl.ProjectSupervisor`, then the HTTP endpoint supervised under
-  `SwarmControl.Supervisor`. A native start failure fails application boot.
+  Starts the supervised `SwarmControl.NativeLifecycle` owner, the per-project
+  runtime Registry and `SwarmControl.ProjectSupervisor`, then the HTTP endpoint
+  supervised under `SwarmControl.Supervisor`.
+
+  Configuration errors (bad port, missing required token, native version
+  mismatch) still fail boot closed. A missing or failing native dependency is
+  recorded as a degraded lifecycle state by `SwarmControl.NativeLifecycle`
+  instead of crashing application boot; the API answers `503 E-DEP` until the
+  owner recovers.
   """
 
   use Application
 
   @impl true
   def start(_type, _args) do
-    SwarmControl.Boot.validate!()
+    SwarmControl.Boot.validate!(allow_native_unavailable: true)
 
-    case SwarmControl.Projects.start() do
-      {:ok, _started} ->
-        children = [
-          {Registry, keys: :unique, name: SwarmControl.ProjectRegistry},
-          SwarmControl.ProjectSupervisor,
-          SwarmControl.Endpoint
-        ]
+    children = [
+      SwarmControl.NativeLifecycle,
+      {Registry, keys: :unique, name: SwarmControl.ProjectRegistry},
+      SwarmControl.ProjectSupervisor,
+      SwarmControl.Endpoint
+    ]
 
-        Supervisor.start_link(children,
-          strategy: :one_for_one,
-          name: SwarmControl.Supervisor
-        )
-
-      {:error, message} ->
-        raise "SwarmControl native runtime failed to start: #{message}"
-
-      other ->
-        raise "SwarmControl native runtime returned unexpected start result: #{inspect(other)}"
-    end
+    Supervisor.start_link(children,
+      strategy: :one_for_one,
+      name: SwarmControl.Supervisor
+    )
   end
 end
