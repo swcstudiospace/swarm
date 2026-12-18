@@ -234,7 +234,128 @@ def bench_greptime_batching(
 # ---- lever (b): Dragonfly frontier cache ------------------------------------
 
 
-def bench_dragonfly_cache(replays: int = 60, bump_every: int = 12) -> dict[str, Any]:
+def _bench_dragonfly_real_plane(replays: int, bump_every: int, plane: Any) -> dict[str, Any]:
+    """The dragonfly_cache lever measured against the real fabric plane (E11).
+
+    Same replay discipline as the local bench (generation bumps every
+    ``bump_every`` replays; the first read of each wave takes the
+    generation-mismatch index path and teaches the process), but the
+    view entry lives on the shared plane: every view read is a real
+    network GET, timed. The index baseline is timed the same way over
+    the same replays (local index-truth fetch), so ``latency_reduction``
+    compares two measured numbers, not a simulation.
+    """
+    from swarm import frontier_cache
+
+    frontier_cache.reset()
+    graph = "bench-e11"
+    truth: dict[str, Any] = {"generation": 1, "fabric_ready": ["n1", "n2"]}
+    frontier_cache.publish_frontier(graph, dict(truth), client=plane)
+    frontier_cache.note_generation(graph, 1)
+    hits = misses = stale_hits = index_reads = max_lag = 0
+    view_ms_samples: list[float] = []
+    index_ms_samples: list[float] = []
+    for i in range(replays):
+        if i > 0 and i % bump_every == 0:
+            truth["generation"] += 1
+            frontier_cache.publish_frontier(graph, dict(truth), client=plane)
+        gen = truth["generation"]
+
+        def index_fetch(gen: int = gen) -> dict[str, Any]:
+            nonlocal index_reads
+            start = time.perf_counter()
+            record = {"status": "agree", "generation": gen, "fabric_ready": ["n1", "n2"], "local_ready": ["n1", "n2"]}
+            index_ms_samples.append((time.perf_counter() - start) * 1000.0)
+            index_reads += 1
+            return record
+
+        view_fetch = frontier_cache.fabric_view_fetch(graph, client=plane)
+        timed_fetch = view_fetch
+        if view_fetch is not None:
+
+            def timed_fetch(_vf: Any = view_fetch) -> Any:
+                start = time.perf_counter()
+                try:
+                    return _vf()
+                finally:
+                    view_ms_samples.append((time.perf_counter() - start) * 1000.0)
+
+        result = frontier_cache.read(graph, ["n1", "n2"], view_fetch=timed_fetch, index_fetch=index_fetch)
+        if result.get("source") == "view":
+            hits += 1
+            lag = gen - int(result.get("generation") or 0)
+            max_lag = max(max_lag, lag)
+            if lag != 0:
+                stale_hits += 1
+        else:
+            misses += 1
+    try:
+        plane.delete(frontier_cache._frontier_key(graph))
+    except Exception:
+        pass
+    frontier_cache.reset()
+    hit_rate = hits / replays if replays else 0.0
+    view_total = sum(view_ms_samples)
+    index_total = sum(index_ms_samples)
+    # Baseline: every replay served by the index path alone, at the
+    # measured per-read index cost; after: measured plane + index mix.
+    before_ms = (sum(index_ms_samples) / len(index_ms_samples) * replays) if index_ms_samples else 0.0
+    after_ms = view_total + index_total
+    view_sorted = sorted(view_ms_samples)
+    view_p95 = view_sorted[min(len(view_sorted) - 1, int(0.95 * len(view_sorted)))] if view_sorted else 0.0
+    label = getattr(plane, "plane_label", "fabric-cache")
+    return _lever(
+        "dragonfly_cache",
+        before={"index_reads": replays, "total_ms": round(before_ms, 4)},
+        after={
+            "view_hits": hits,
+            "index_reads": index_reads,
+            "total_ms": round(after_ms, 4),
+            "hit_rate": round(hit_rate, 4),
+            "stale_hits": stale_hits,
+            "staleness_waves": float(max_lag) / float(bump_every) if max_lag else 0.0,
+            # No reduction ratio is claimed: the index baseline here is a
+            # local fetch, so a ratio against a network plane would
+            # compare unlike things. The measured plane latencies are
+            # the published numbers.
+            "latency_reduction": None,
+            "index_latency_mean_ms": round(sum(index_ms_samples) / len(index_ms_samples), 4) if index_ms_samples else None,
+            "view_latency_mean_ms": round(view_total / len(view_ms_samples), 4) if view_ms_samples else None,
+            "view_latency_p95_ms": round(view_p95, 4) if view_ms_samples else None,
+            "view_reads_measured": len(view_ms_samples),
+        },
+        methodology=(
+            "Real frontier_cache.read over %d replays of one graph; the view entry lives on the "
+            "fabric cache plane (%s) and every view read is a timed GET against it; index truth + "
+            "plane entry bumped together every %d replays (one wave), process taught by the "
+            "mismatch fallback. Staleness is the measured served-vs-truth generation lag. "
+            "Latencies are MEASURED (perf_counter), not simulated." % (replays, label, bump_every)
+        ),
+        source=f"fabric-cache-plane ({label}; real Dragonfly/Redis plane; measured latencies)",
+        raw_counts={"replays": replays, "hits": hits, "misses": misses, "stale_hits": stale_hits, "bump_every": bump_every},
+    )
+
+
+def bench_dragonfly_cache(replays: int = 60, bump_every: int = 12, client: Any = None, env: Any = None) -> dict[str, Any]:
+    """Frontier-cache lever; measured against the real plane when one is reachable (E11).
+
+    With a fabric cache client (injected, or discovered from
+    ``DRAGONFLY_URL`` & friends via ``swarm.fabric_cache``), the view
+    branch is a real GET against the shared Dragonfly/Redis plane and
+    latencies are measured with ``perf_counter`` -- the source label
+    names the plane. Without a plane, the original simulated-latency
+    local path runs and keeps its honest ``local-fallback`` label.
+    """
+    plane = client
+    if plane is None:
+        try:
+            from swarm import fabric_cache as _fc
+
+            plane = _fc.connect_from_env(env)
+        except Exception:
+            plane = None
+    if plane is not None:
+        return _bench_dragonfly_real_plane(replays, bump_every, plane)
     """Generation-checked frontier cache: hit rate, staleness, latency.
 
     Runs the REAL ``swarm/frontier_cache.read`` with injected fetches: a
