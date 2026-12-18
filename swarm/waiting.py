@@ -13,7 +13,10 @@ the producing layers wrote it — never invented:
   waiting-on-realm node (kind ``realm``, project ``realm``).
 - ``notes["bus_wait"]`` — an HTIL item pending on the F6 shared
   bus: ``{item_id, project, sla_class, created_s}`` (kind ``bus``;
-  the burn is computed with `fsm_map.htil_burn`).
+  the burn is computed with `fsm_map.htil_burn`). Since P-SPE-20 E6
+  the record is written by a real publish (`swarm.htil_bus`) and may
+  carry the bus identity — ``fingerprint``, ``published``,
+  ``due_at``, ``graph_id``, ``node_id`` — surfaced verbatim here.
 - ``notes["plane_wait"]`` — a node waiting on an F2 embedding
   plane: ``{plane, state}`` (kind ``plane``, project
   ``substrate``).
@@ -76,6 +79,9 @@ def explain_task(task: Mapping[str, Any], *, now_s: float) -> dict[str, Any] | N
             "foreign_state": "pending",
             "item_id": bus.get("item_id"),
         }
+        for key in ("fingerprint", "published", "due_at", "graph_id", "node_id"):
+            if bus.get(key) is not None:
+                out[key] = bus[key]
         created, sla = bus.get("created_s"), bus.get("sla_class")
         if isinstance(created, (int, float)) and not isinstance(created, bool) and isinstance(sla, str):
             out["burn_s"] = fsm_map.htil_burn(str(bus["item_id"]), sla, now_s, float(created))["burn_s"]

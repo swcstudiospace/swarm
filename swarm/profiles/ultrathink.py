@@ -7,10 +7,15 @@ states, never blockers for sibling branches:
 
 - ``NODE_WAITING_ON_DECISION`` — a decision answer is still owed;
 - ``NODE_WAITING_ON_HTIL`` — an HTIL answer is still owed. The SB-4
-  F6 shared-bus surface does not exist in this repo (checked: only
-  ``swarm.fsm_map.htil_burn`` and ``swarm.waiting``'s ``bus_wait``
-  record contract name HTIL), so an HTIL wait is a *local stub*
-  recording that contract's shape. No bus round-trip is claimed.
+  F6 shared bus exists server-side (agent-substrate `htil_ask` /
+  `htil_queue` / `htil_answer`); since P-SPE-20 E6, when
+  :func:`execute_uplift_dag` is given an ``htil_bus`` client
+  (`swarm.htil_bus.HtilBusClient`) the wait is *published* to that
+  bus and the trace detail carries the bus record (fingerprint
+  included). With no client the wait remains a *local stub*
+  recording the `bus_wait` contract's shape — no bus round-trip is
+  claimed for that mode. Answer-driven transitions live in
+  `swarm.htil_bus.HtilScheduler` (delivery via the E5 wake channel).
 
 Each node that reaches recall gets a :class:`RecallPack` carrying
 per-plane provenance, read from :mod:`swarm.embedding_reach`
@@ -53,9 +58,9 @@ STATES: tuple[str, ...] = tuple(s.value for s in NodeState)
 #: Wait kinds a node may declare.
 WAIT_KINDS: tuple[str, ...] = ("decision", "htil")
 
-#: Where an HTIL wait is recorded while SB-4 is absent: the record
-#: shape ``swarm.waiting`` explains as ``notes["bus_wait"]``.
-HTIL_STUB_SB4 = "SB-4 F6 HTIL bus surface absent in repo; local stub records bus_wait shape only, no bus round-trip"
+#: What an HTIL wait records when no bus client is supplied: the record
+#: shape ``swarm.waiting`` explains as ``notes["bus_wait"]``, unpublished.
+HTIL_STUB_SB4 = "SB-4 F6 HTIL bus not engaged (no bus client supplied); local stub records bus_wait shape only, no bus round-trip"
 
 
 def _embedding_reach() -> Any | None:
@@ -240,13 +245,18 @@ def execute_uplift_dag(
     answers: Mapping[str, Any] | None = None,
     *,
     local_items: Mapping[str, Iterable[Any]] | None = None,
+    htil_bus: Any | None = None,
+    graph_id: str = "ultrathink-uplift",
 ) -> TraceResult:
     """Schedule a Graph-of-Thought uplift DAG; never raises for waits/budgets.
 
     ``answers`` maps node_id → the decision/HTIL answer that unlocks
     that node; a waiting node with no answer stays in its waiting
     state while independent siblings proceed. ``local_items`` maps
-    node_id → the local items for its recall pack.
+    node_id → the local items for its recall pack. ``htil_bus`` (a
+    `swarm.htil_bus.HtilBusClient`) publishes each HTIL wait to the
+    shared bus under ``graph_id``; the emitted detail then carries
+    the publish outcome and the bus_wait record instead of the stub.
 
     Raises ``ValueError`` only for malformed input (empty/duplicate
     ids, unknown dep/wait_kind, cycle). Budget excess is the ordinary
@@ -305,20 +315,32 @@ def execute_uplift_dag(
             if node.wait_kind == "decision":
                 emit(nid, NodeState.NODE_WAITING_ON_DECISION, {"wait_kind": "decision"})
             else:
-                emit(
-                    nid,
-                    NodeState.NODE_WAITING_ON_HTIL,
-                    {
-                        "wait_kind": "htil",
-                        "stub": True,
-                        "sb4": HTIL_STUB_SB4,
-                        "bus_wait": {
-                            "item_id": node.item_id or nid,
-                            "project": "ultrathink",
-                            "sla_class": "standard",
-                        },
-                    },
-                )
+                bus_wait: dict[str, Any] = {
+                    "item_id": node.item_id or nid,
+                    "project": "ultrathink",
+                    "sla_class": "standard",
+                }
+                detail: dict[str, Any] = {"wait_kind": "htil", "bus_wait": bus_wait}
+                if htil_bus is not None:
+                    outcome = htil_bus.publish_wait(
+                        question_id=node.item_id or nid,
+                        project="ultrathink",
+                        graph_id=graph_id,
+                        node_id=nid,
+                        header=f"HTIL answer owed: {nid}",
+                        question=node.query or f"An HTIL answer is owed for node {nid}.",
+                        sla_class="standard",
+                    )
+                    detail["stub"] = False
+                    detail["publish_status"] = outcome.status
+                    if outcome.record:
+                        detail["bus_wait"] = dict(outcome.record)
+                    else:
+                        detail["publish_rule"] = outcome.rule
+                else:
+                    detail["stub"] = True
+                    detail["sb4"] = HTIL_STUB_SB4
+                emit(nid, NodeState.NODE_WAITING_ON_HTIL, detail)
             if nid not in answers:
                 # Still waiting: leave the state; siblings proceed.
                 continue
