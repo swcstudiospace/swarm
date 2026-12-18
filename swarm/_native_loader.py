@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import struct
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -44,7 +45,6 @@ def load_native() -> ModuleType:
         raise ImportError(f"{_INSTALL_HINT} Import failed with: {exc}") from exc
 
 
-_DEBUG_SECTION_MARKERS = (b".debug_info", b".debug_line", b".debug_str")
 _DEBUG_SIZE_HEURISTIC = 30 * 1024 * 1024
 
 
@@ -61,23 +61,52 @@ def native_module_path(module: ModuleType | None = None) -> Path | None:
 
 
 def _elf_has_debug_sections(path: Path) -> bool:
-    """True when the ELF extension carries DWARF debug info (the debug build default)."""
+    """True when the ELF section table carries a non-empty DWARF/debug section.
+
+    Release wheels are stripped (`strip = "symbols"`) and may still contain stale
+    `.debug_*` strings in data, so only real section headers count. A stripped ELF
+    with no section table has no debug sections (profile determined by size).
+    """
     try:
+        file_size = path.stat().st_size
         with path.open("rb") as fh:
-            head = fh.read(4)
-            if head != b"\x7fELF":
+            head = fh.read(64)
+            if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2 or head[5] != 1:
                 return False
-            overlap = 32
-            tail = b""
-            while True:
-                chunk = fh.read(1024 * 1024)
-                if not chunk:
+            shoff = struct.unpack_from("<Q", head, 0x28)[0]
+            shentsize = struct.unpack_from("<H", head, 0x3A)[0]
+            shnum = struct.unpack_from("<H", head, 0x3C)[0]
+            shstrndx = struct.unpack_from("<H", head, 0x3E)[0]
+            if shoff == 0 or shnum == 0 or shstrndx >= shnum or shentsize < 64:
+                return False
+            if shoff + shnum * shentsize > file_size:
+                return False
+            fh.seek(shoff + shstrndx * shentsize)
+            shstr_hdr = fh.read(64)
+            if len(shstr_hdr) < 64:
+                return False
+            shstr_off = struct.unpack_from("<Q", shstr_hdr, 0x18)[0]
+            shstr_size = struct.unpack_from("<Q", shstr_hdr, 0x20)[0]
+            if shstr_size == 0 or shstr_off + shstr_size > file_size:
+                return False
+            fh.seek(shstr_off)
+            names = fh.read(shstr_size)
+            fh.seek(shoff)
+            headers = fh.read(shnum * shentsize)
+            for index in range(shnum):
+                entry = headers[index * shentsize : index * shentsize + 64]
+                if len(entry) < 64:
                     return False
-                window = tail + chunk
-                if any(marker in window for marker in _DEBUG_SECTION_MARKERS):
+                name_off = struct.unpack_from("<I", entry, 0)[0]
+                section_size = struct.unpack_from("<Q", entry, 0x20)[0]
+                if section_size == 0 or name_off >= len(names):
+                    continue
+                end = names.find(b"\x00", name_off)
+                name = names[name_off:end if end >= 0 else len(names)]
+                if name.startswith(b".debug_") or name.startswith(b".zdebug_"):
                     return True
-                tail = window[-overlap:]
-    except OSError:
+            return False
+    except (OSError, struct.error):
         return False
 
 
