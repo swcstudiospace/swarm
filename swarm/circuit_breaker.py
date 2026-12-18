@@ -234,6 +234,13 @@ class CircuitBreaker:
         must be able to take the trial instead of the circuit wedging in half-open.
         """
         if self._native is not None:
+            release = getattr(self._native, "release_trial", None)
+            if release is None:
+                raise RuntimeError(
+                    "CircuitBreakerRegistry.release_trial is not available in swarm._native "
+                    "(stale build: reinstall with `pip install .`)"
+                )
+            release(key)
             return
         assert self._lock is not None
         with self._lock:

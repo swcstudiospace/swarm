@@ -7,6 +7,7 @@ explicit secret values are redacted. Unregistered or unavailable tools fail fast
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -50,10 +51,12 @@ def redact_payload(payload: Any, secrets: Iterable[str] = ()) -> Any:
             out: dict[str, Any] = {}
             for key in sorted(value, key=lambda k: str(k)):
                 raw_value = value.get(key)
-                if _sensitive_key(str(key)):
-                    out[str(key)] = "[redacted]"
+                raw_key = str(key)
+                clean_key = scrub(raw_key)
+                if _sensitive_key(raw_key):
+                    out[clean_key] = "[redacted]"
                 else:
-                    out[str(key)] = walk(raw_value, depth + 1)
+                    out[clean_key] = walk(raw_value, depth + 1)
             return out
         if isinstance(value, (list, tuple)):
             return [walk(item, depth + 1) for item in value]
@@ -120,9 +123,10 @@ class AuditLog:
         if (
             isinstance(invocation.duration_ms, bool)
             or not isinstance(invocation.duration_ms, (int, float))
+            or not math.isfinite(invocation.duration_ms)
             or not (invocation.duration_ms >= 0)
         ):
-            raise SwarmError(ErrorCode.E_INPUT, "duration_ms must be >= 0", field="duration_ms")
+            raise SwarmError(ErrorCode.E_INPUT, "duration_ms must be a finite number >= 0", field="duration_ms")
         redacted: Any = redact_payload(invocation.payload, self._secrets if secrets is None else secrets)
         cleaned_payload: dict[str, Any]
         if isinstance(redacted, dict):

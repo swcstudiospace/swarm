@@ -93,11 +93,10 @@ pub fn check_payload_len(payload: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns the nesting depth of `value` (scalars are depth 0, one array/object is depth 1).
+/// Returns the true nesting depth of `value` (scalars are depth 0, one array/object is depth 1).
+/// No truncation: a value nested 20 deep reports 20 even though [`MAX_INPUT_DEPTH`] is 8.
 pub fn json_depth(value: &Value) -> usize {
     // Iterative: avoids recursion so deep structures cannot overflow the stack.
-    // Early exit only past the cap so over-deep values still report above
-    // `MAX_INPUT_DEPTH`, keeping the caller's post-parse check reachable.
     let mut max = 0usize;
     let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
     while let Some((current, parent)) = stack.pop() {
@@ -105,17 +104,11 @@ pub fn json_depth(value: &Value) -> usize {
             Value::Array(items) => {
                 let depth = parent + 1;
                 max = max.max(depth);
-                if depth > MAX_INPUT_DEPTH {
-                    return depth;
-                }
                 stack.extend(items.iter().map(|v| (v, depth)));
             }
             Value::Object(map) => {
                 let depth = parent + 1;
                 max = max.max(depth);
-                if depth > MAX_INPUT_DEPTH {
-                    return depth;
-                }
                 stack.extend(map.values().map(|v| (v, depth)));
             }
             _ => {}
@@ -125,8 +118,8 @@ pub fn json_depth(value: &Value) -> usize {
 }
 
 /// Scans raw JSON bytes tracking bracket depth outside strings (iterative, no allocation).
-/// Returns the maximum nesting depth; string contents/escapes are skipped so markers
-/// inside string literals do not count.
+/// Returns the true maximum nesting depth; string contents/escapes are skipped so markers
+/// inside string literals do not count. No truncation at [`MAX_INPUT_DEPTH`].
 pub fn json_depth_bytes(input: &str) -> usize {
     let bytes = input.as_bytes();
     let mut depth = 0usize;
@@ -149,9 +142,6 @@ pub fn json_depth_bytes(input: &str) -> usize {
             b'{' | b'[' => {
                 depth += 1;
                 max = max.max(depth);
-                if max > MAX_INPUT_DEPTH {
-                    return max;
-                }
             }
             b'}' | b']' => {
                 depth = depth.saturating_sub(1);

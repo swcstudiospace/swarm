@@ -1,10 +1,10 @@
 {
-  "briefHash": "43f42d827ce9e8c7cf9d4ba66faffd6ec18e5b65b2bd971b5559963eca555466",
+  "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
   "verdict": {
-    "briefHash": "43f42d827ce9e8c7cf9d4ba66faffd6ec18e5b65b2bd971b5559963eca555466",
+    "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
     "repo": "swcstudiospace/swarm",
     "pr": 164,
-    "headSha": "5312b80ae9295e606b6389a5f7842553baf30695",
+    "headSha": "70a16dc710786eccc7ddb8b862a8f13a4fca11bb",
     "round": 1,
     "score": {
       "score": 4,
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1797581974624,
-    "signature": "3fa957caa3d1b13ef233f3a1b36c6060b8c8f0d104d65446a591a266392e7eec"
+    "synthesisAt": 1797582242153,
+    "signature": "a002e0865cedb6003e8cb0f91e94b08b92a0463e9d737ab213d34a0bd33be9c1"
   },
   "panelScore": {
     "score": 4,
@@ -181,13 +181,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 1,
+    "openMajors": 2,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -217,7 +217,10 @@
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-nif-core/src/lib.rs|correctness|json_depth returns MAX_INPUT_DEPTH (8) as soon as any node reaches depth 8 without traversing deeper levels, so a value "
+      "crates/gsd-nif-core/src/lib.rs|correctness|json_depth (and json_depth_bytes) returns as soon as depth exceeds MAX_INPUT_DEPTH, reporting 9 for any deeper value (e.",
+      "swarm/circuit_breaker.py|runtime|release_trial silently returns when _native is not None, leaving a half-open trial outstanding with no release. A caller",
+      "swarm/tool_audit.py|correctness|AuditLog.record validates duration_ms only with >=0, so float('inf') passes and is serialized by json.dumps as Infinity ",
+      "swarm/tool_audit.py|security|redact_payload scrubs values but never scrubs mapping keys for secret substrings. If a caller puts a secret string as a "
     ]
   },
   "perLens": [
@@ -258,7 +261,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-5312b80ae929",
+    "runId": "ci-swcstudiospace/swarm-164-70a16dc71078",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
