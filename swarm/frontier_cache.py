@@ -17,8 +17,15 @@ Laws (PLAN X4):
   would justify an unheld claim; same-generation forgery is out of scope
   here and belongs to the claim-time holder check (``claim_map`` /
   ``claim_via_fabric`` dependency, named not called).
-- Per-process view only: ``_GENERATIONS`` is a plain process-local dict.
-  No files, no shared memory, no cross-session mutable state is created.
+- Per-process view only (degraded mode): ``_GENERATIONS`` is a plain
+  process-local dict. E11 (SPE-47422) adds the real shared plane:
+  :func:`publish_frontier` / :func:`fabric_view_fetch` /
+  :func:`read_via_fabric` put the frontier entry on the fabric cache
+  plane (``swarm.fabric_cache``, DragonflyDB/Redis) so it is shared
+  cross-session and cross-process. The generation discipline is
+  unchanged -- the plane entry is a copy; the index still teaches the
+  generation and still wins on any mismatch, and a plane outage takes
+  the same labelled index fallback as any other view outage.
 - Fail-open: the view branch never raises; the index branch is truth and
   its errors propagate (there is nothing safer to fall back to).
 
@@ -37,8 +44,11 @@ __all__ = [
     "FALLBACK",
     "WINDOW",
     "current_generation",
+    "fabric_view_fetch",
     "note_generation",
+    "publish_frontier",
     "read",
+    "read_via_fabric",
     "reset",
 ]
 
@@ -193,3 +203,70 @@ def read(
         "cache_reason": "view-hit",
         "generation": known,
     }
+
+
+# ---- E11: the frontier entry on the real fabric cache plane -------------------
+
+
+def _frontier_key(graph_id: str) -> str:
+    return f"frontier:{graph_id}"
+
+
+def publish_frontier(graph_id: str, entry: Mapping[str, Any], client: Any = None, env: Any = None) -> bool:
+    """Publish a frontier entry to the fabric cache plane.
+
+    Returns ``True`` when the plane accepted the entry. ``False`` is
+    the honest degraded signal (no plane configured, plane down): the
+    caller keeps its local/index path and labels it. Never raises.
+    The entry is a copy -- index truth remains re-derivable without it.
+    """
+    try:
+        from swarm import fabric_cache as fc
+
+        plane = client if client is not None else fc.connect_from_env(env)
+        if plane is None:
+            return False
+        plane.set_json(_frontier_key(str(graph_id)), dict(entry))
+        return True
+    except Exception:
+        return False
+
+
+def fabric_view_fetch(graph_id: str, client: Any = None, env: Any = None) -> Callable[[], Any] | None:
+    """A ``view_fetch`` for :func:`read` backed by the fabric cache plane.
+
+    Returns ``None`` when no plane is reachable (the read then takes
+    the labelled ``view-absent`` index fallback). The returned callable
+    raises on a mid-read plane failure, which :func:`read` already maps
+    to the labelled ``view-outage`` index fallback -- never a false hit.
+    """
+    try:
+        from swarm import fabric_cache as fc
+
+        plane = client if client is not None else fc.connect_from_env(env)
+        if plane is None:
+            return None
+        key = _frontier_key(str(graph_id))
+
+        def _fetch() -> Any:
+            return plane.get_json(key)
+
+        return _fetch
+    except Exception:
+        return None
+
+
+def read_via_fabric(
+    graph_id: str,
+    local_ready: Any,
+    client: Any = None,
+    env: Any = None,
+    index_fetch: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Read the frontier through the shared fabric cache plane (E11).
+
+    The view branch is the plane entry published by
+    :func:`publish_frontier`; every miss/outage/mismatch takes the
+    ordinary labelled index fallback in :func:`read`.
+    """
+    return read(graph_id, local_ready, view_fetch=fabric_view_fetch(graph_id, client=client, env=env), index_fetch=index_fetch)
