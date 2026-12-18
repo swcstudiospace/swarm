@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
@@ -133,6 +134,25 @@ def _first_str(answer: Mapping[str, Any], *keys: str) -> str | None:
     return None
 
 
+def _answer_state(answer: Mapping[str, Any]) -> str | None:
+    """The lifecycle state in a Realm status answer, flat or nested.
+
+    The live CLI's `realm status` reply nests the state at `snapshot.state`
+    (with `sessionId` flat at the top level); fixture and MCP answers carry
+    it flat. Both shapes are the daemon's answer — a reader that only looks
+    flat reads every live lane as `unknown` and refuses it (found by the E4
+    live proof, 2026-12-19: the active sandbox was refused REALM_NOT_ACTIVE
+    state=unknown through the default transport).
+    """
+    state = _first_str(answer, "state", "lifecycle", "status")
+    if state:
+        return state
+    snapshot = answer.get("snapshot")
+    if isinstance(snapshot, Mapping):
+        return _first_str(snapshot, "state", "lifecycle", "status")
+    return None
+
+
 def default_transport(requirement: SandboxRequirement, *, binary: str | None = None,
                       timeout: float = _DEFAULT_TIMEOUT_S, workspace: str | None = None) -> dict[str, Any]:
     """Probe Realm state through its CLI: `realm status` as an argv list (never a shell).
@@ -181,7 +201,7 @@ class Resolver:
             raise SwarmError(ErrorCode.E_DEP, "REALM_NOT_ACTIVE: sandbox returned no usable answer",
                              sandbox_id=requirement.project, state="unknown",
                              project=requirement.project, profile=requirement.profile)
-        state = _first_str(answer, "state", "lifecycle", "status") or "unknown"
+        state = _answer_state(answer) or "unknown"
         sandbox_id = _first_str(answer, "sandbox_id", "sandboxId", "id", "name") or requirement.project
         if state != "active":
             raise SwarmError(ErrorCode.E_DEP,
@@ -217,32 +237,118 @@ def resolve_spawn_lane(notes: Mapping[str, Any] | None, *,
     return Resolver(transport=transport).resolve(requirement)
 
 
+def _mcp_is_not_active(reply: Mapping[str, Any] | None) -> bool:
+    """True when an MCP reply is the retryable REALM_NOT_ACTIVE refusal."""
+    if not isinstance(reply, Mapping):
+        return False
+    result = reply.get("result")
+    if not isinstance(result, Mapping):
+        return False
+    structured = result.get("structuredContent")
+    if isinstance(structured, Mapping) and structured.get("code") == "REALM_NOT_ACTIVE":
+        return True
+    for part in result.get("content") or []:
+        if isinstance(part, Mapping) and "REALM_NOT_ACTIVE" in str(part.get("text", "")):
+            return True
+    return False
+
+
 def _realm_mcp_exec(binary: str | None, sandbox_id: str, argv: Sequence[str], timeout: float) -> dict[str, Any]:
-    """Best-effort default exec: one `tools/call` (`exec`, argv form) over `realm mcp` stdio."""
+    """Default exec: one `tools/call` (`exec`, argv form) over a held, labelled `realm mcp` stdio session.
+
+    The live daemon (Realm PR #379) only serves an attach that boots with a
+    `--host` label and settles: `status` answers REALM_NOT_ACTIVE (retryable)
+    for the first seconds while the driver attaches, then the client is
+    verified. So: spawn `realm mcp --host <label>` (label from
+    `REALM_MCP_HOST`, default `muse-ssh`; `--workspace` from `REALM_WORKSPACE`
+    when set), initialize, send `notifications/initialized`, then poll
+    `status` on the SAME connection until the refusal clears before sending
+    the exec call. The pre-E4 form (unlabelled, no initialized notification,
+    no settle poll, protocol 2024-11-05) was refused REALM_NOT_ACTIVE by the
+    live daemon every time (E4 live proof, 2026-12-19).
+    """
+    import select
+
     program = binary or os.environ.get("REALM_BIN") or "realm"
+    command = [program, "mcp"]
+    host = (os.environ.get("REALM_MCP_HOST") or "muse-ssh").strip()
+    if host:
+        command += ["--host", host]
+    workspace = (os.environ.get("REALM_WORKSPACE") or "").strip()
+    if workspace:
+        command += ["--workspace", workspace]
     try:
-        proc = subprocess.Popen([program, "mcp"], shell=False, stdin=subprocess.PIPE,
+        proc = subprocess.Popen(command, shell=False, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     except OSError as e:
         raise RealmUnavailable(f"realm mcp spawn failed: {e}") from e
+    deadline = time.monotonic() + timeout
+    replies: dict[Any, Any] = {}
+    buf = ""
+
+    def _pump(wait_s: float) -> None:
+        nonlocal buf
+        if proc.stdout is None:
+            return
+        ready, _, _ = select.select([proc.stdout], [], [], max(0.0, wait_s))
+        if not ready:
+            return
+        chunk = os.read(proc.stdout.fileno(), 65536).decode("utf-8", "replace")
+        if not chunk:
+            return
+        buf += chunk
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and "id" in msg:
+                replies[msg["id"]] = msg
+
+    def _send(obj: Mapping[str, Any]) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+
+    def _wait_for(request_id: int, limit: float) -> Mapping[str, Any] | None:
+        while request_id not in replies and time.monotonic() < limit:
+            _pump(min(1.0, max(0.0, limit - time.monotonic())))
+        reply = replies.get(request_id)
+        return reply if isinstance(reply, Mapping) else None
+
     try:
-        requests = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-             "params": {"name": "exec", "arguments": {"argv": list(argv)}}},
-        ]
-        out, _err = proc.communicate("\n".join(json.dumps(r) for r in requests) + "\n", timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        proc.kill()
+        _send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                          "clientInfo": {"name": "swarm-realm-lane", "version": "1"}}})
+        if _wait_for(1, deadline) is None:
+            raise RealmUnavailable("realm mcp exec: no initialize reply")
+        _send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        poll_id = 100
+        while time.monotonic() < deadline:
+            _send({"jsonrpc": "2.0", "id": poll_id, "method": "tools/call",
+                   "params": {"name": "status", "arguments": {}}})
+            reply = _wait_for(poll_id, min(deadline, time.monotonic() + 20.0))
+            if not _mcp_is_not_active(reply):
+                break
+            poll_id += 1
+            time.sleep(1.0)
+        _send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "exec", "arguments": {"argv": list(argv)}}})
+        reply = _wait_for(2, deadline)
+        if reply is None:
+            raise RealmUnavailable("realm mcp exec: no reply")
+        return dict(reply)
+    except (OSError, ValueError) as e:
         raise RealmUnavailable(f"realm mcp exec failed: {e}") from e
-    lines = [line for line in (out or "").splitlines() if line.strip()]
-    if not lines:
-        raise RealmUnavailable("realm mcp exec: no reply")
-    try:
-        reply = json.loads(lines[-1])
-    except ValueError as e:
-        raise RealmUnavailable(f"realm mcp exec: unparseable reply: {lines[-1][:120]!r}") from e
-    return reply if isinstance(reply, dict) else {"result": reply}
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 def exec_in_sandbox(sandbox_id: str, argv: Sequence[str], *, exec_transport: ExecTransport | None = None,
@@ -328,7 +434,7 @@ StatusTransport = Callable[[str], Mapping[str, Any]]
 def _raw_realm_state(answer: Mapping[str, Any]) -> str | None:
     """GraphState keys first (the X8 seam), then the lifecycle keys `Resolver` reads."""
     return _first_str(answer, "graph_state", "graphState", "worktree_state",
-                      "worktreeState", "state", "lifecycle", "status")
+                      "worktreeState") or _answer_state(answer)
 
 
 def map_realm_state(raw_state: str | None) -> str:
