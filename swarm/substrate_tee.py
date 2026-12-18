@@ -132,6 +132,8 @@ TYPE_KINDS: dict[str, str] = {
     "substrate.wake.completed": "note",  # a claimed work order closed as done by its standing claimant
     "substrate.wake.failed": "warning",  # a claimed work order closed as failed, with its diagnosis
     "substrate.steering.observed": "note",  # a steering directive / HTIL answer observed by the running swarm
+    "htil.bus.published": "note",  # an HTIL wait published to the shared bus (swarm.htil_bus, P-SPE-20 E6)
+    "htil.transition": "note",  # an HTIL answer-driven scheduler transition (swarm.htil_bus, P-SPE-20 E6)
     "lease.unleased": "warning",  # dispatched without a lease (substrate unreachable or erroring): fail-open
     "lease.refused": "warning",  # the server refused this agent's claim (token / session): not dispatched
     "lease.lost": "warning",  # a refused heartbeat stopped a session or dropped a held lease
