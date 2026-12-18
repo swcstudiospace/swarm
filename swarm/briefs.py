@@ -25,13 +25,19 @@ The laws:
   raises: with the substrate off or down the brief is the empty brief
   with its degradations labelled, exactly as the recall layer's own
   contract promises. The gate decides; the brief informs.
+* **Docs freshness is measured (E9).** The brief also carries the
+  docs plane's material (:mod:`swarm.docs_recall`): its freshness is
+  a measurement recorded in the brief (corpus as-of, age, item
+  count), and a stale, degraded or absent docs plane degrades the
+  brief labelled — the same posture stale Hindsight packs already
+  get from the recall layer.
 """
 
 from __future__ import annotations
 
 from typing import Any, Mapping
 
-from . import memory, recall, substrate_client
+from . import docs_recall, memory, recall, substrate_client
 
 __all__ = ["build_brief", "render_brief"]
 
@@ -54,9 +60,10 @@ def build_brief(
     """Assemble the assignment brief for ``node_id``.
 
     Returns ``{"node_id", "archetype", "context", "context_source",
-    "recall", "degradations", "present", "section"}``: ``context`` is the
+    "recall", "docs", "degradations", "present", "section"}``: ``context`` is the
     substrate's run-start brief (``context_source`` ``"substrate"`` or
-    ``"absent"``), ``recall`` is the recall layer's own pack dict
+    ``"absent"``), ``docs`` is the docs plane's answer with its measured
+    ``freshness`` (:mod:`swarm.docs_recall`), ``recall`` is the recall layer's own pack dict
     (``source`` memory / stale / absent, with its degradations carried
     through untouched), ``degradations`` is the union of both halves'
     labels, ``present`` says whether the brief carries any material at
@@ -76,6 +83,11 @@ def build_brief(
         context_source = "absent"
         degradations.append(_degradation("memory", _CONTEXT_WINDOW, "substrate-off"))
 
+    docs = docs_recall.fetch_docs(" ".join(part for part in (node_id, archetype) if part).strip(), env)
+    docs_degradations = docs.get("degradations")
+    if isinstance(docs_degradations, list):
+        degradations.extend(dict(d) for d in docs_degradations if isinstance(d, Mapping))
+
     pack = recall.fetch_pack(node_id, archetype, env)
     pack_degradations = pack.get("degradations")
     if isinstance(pack_degradations, list):
@@ -91,8 +103,9 @@ def build_brief(
         "context": context,
         "context_source": context_source,
         "recall": pack,
+        "docs": docs,
         "degradations": degradations,
-        "present": bool(context or pack.get("pack")),
+        "present": bool(context or pack.get("pack") or docs.get("items")),
     }
     brief["section"] = render_brief(brief)
     return brief
@@ -114,4 +127,9 @@ def render_brief(brief: Mapping[str, Any]) -> str:
         section = recall.render_section(pack)
         if section:
             parts.append(section.strip())
+    docs = brief.get("docs")
+    if isinstance(docs, Mapping):
+        docs_section = docs_recall.render_docs_section(docs)
+        if docs_section:
+            parts.append(docs_section.strip())
     return "\n\n".join(parts) + ("\n" if parts else "")
