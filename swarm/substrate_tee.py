@@ -124,6 +124,12 @@ TYPE_KINDS: dict[str, str] = {
     "security.dev_key": "warning",  # an envelope was signed with the development key
     # the runner's substrate leases (substrate_lease.py); grants, releases and completions are written by the server itself
     "lease.denied": "note",  # another holder has the node: the task waits, nothing went wrong
+    # the Substrate -> Swarm wake & steering channel (substrate_wake.py, P-SPE-20 E5): fabric events observed
+    # and acted on by a running/waiting swarm; the fabric actions themselves ride in the payload.
+    "substrate.wake.claimed": "claim",  # a work order claimed from the substrate queue, first-claim-wins
+    "substrate.wake.completed": "note",  # a claimed work order closed as done by its standing claimant
+    "substrate.wake.failed": "warning",  # a claimed work order closed as failed, with its diagnosis
+    "substrate.steering.observed": "note",  # a steering directive / HTIL answer observed by the running swarm
     "lease.unleased": "warning",  # dispatched without a lease (substrate unreachable or erroring): fail-open
     "lease.refused": "warning",  # the server refused this agent's claim (token / session): not dispatched
     "lease.lost": "warning",  # a refused heartbeat stopped a session or dropped a held lease
