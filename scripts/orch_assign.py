@@ -4,6 +4,14 @@
 This operation never claims a task, starts a runner, or records task/gate/log state.
 Only the signed envelope conveys authority; the canonical prompt's resource and
 upstream sections remain untrusted context, not additional signed permissions.
+
+Realm lane (E3, P-SPE-20 Phase 5): this is the interactive session spawn path — the
+assignment handed out here is what authorises A01's host `task` spawn. A task whose
+notes carry a sandbox requirement is gated through `swarm.realm.resolve_spawn_lane`
+before any assignment is produced: an inactive or unreachable lane raises the typed
+`E_DEP, REALM_NOT_ACTIVE` refusal and no assignment (hence no spawn) is handed out;
+an active lane's binding rides the assignment prompt and the result's
+`sandbox_binding` record, and the spawned session executes inside the sandbox.
 """
 from __future__ import annotations
 
@@ -19,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from swarm.envelope import real_key_configured, signing_config_error, verify_envelope  # noqa: E402
 from swarm.errors import ErrorCode, SwarmError  # noqa: E402
+from swarm import realm  # noqa: E402
 from swarm.manifest import get_agent  # noqa: E402
 from swarm.paths import swarm_dir  # noqa: E402
 from swarm.script_base import AgentScript, Ctx, check_task_id  # noqa: E402
@@ -114,17 +123,29 @@ def run(args, ctx: Ctx) -> dict:
             raise SwarmError(ErrorCode.E_CONTRACT, "task requires an assigned manifest agent") from None
         if task["capability"] not in agent["capabilities"] or agent["id"] == "A01":
             raise SwarmError(ErrorCode.E_CONTRACT, "task requires a matching specialist capability")
+        # E3 spawn gate: a sandbox-required task gets no assignment (and so no interactive
+        # spawn) unless its Realm lane is active. The typed E_DEP refusal propagates; the
+        # task's stored state is untouched (this operation never claims or mutates).
+        sandbox_binding = realm.resolve_spawn_lane(
+            task.get("notes_json"), transport=getattr(args, "sandbox_transport", None))
+        prompt_task = task
+        if sandbox_binding is not None:
+            prompt_task = {**task, "notes_json": {**(task.get("notes_json") or {}),
+                                                   "sandbox_binding": sandbox_binding.to_record()}}
         try:
-            prompt = assignment_prompt(store, task, agent, ctx.root)
+            prompt = assignment_prompt(store, prompt_task, agent, ctx.root)
         except Exception as exc:
             _LOG.warning("orch_assign: canonical specialist prompt unavailable (%s)", type(exc).__name__)
             raise SwarmError(ErrorCode.E_CONTRACT, "canonical specialist prompt is unavailable") from None
         assignment = _assignment(prompt, task, agent)
         if not real_key_configured():
             raise SwarmError(ErrorCode.E_POLICY, "fail-closed: a real controller signer is required")
-        return {"status": "ok", "task_id": task_id, "correlation_id": correlation_id,
-                "agent_slug": agent["slug"], "assignment_verified": True,
-                "assignment": assignment, "prompt": prompt}
+        result = {"status": "ok", "task_id": task_id, "correlation_id": correlation_id,
+                  "agent_slug": agent["slug"], "assignment_verified": True,
+                  "assignment": assignment, "prompt": prompt}
+        if sandbox_binding is not None:
+            result["sandbox_binding"] = sandbox_binding.to_record()
+        return result
     finally:
         store.conn.close()
 
