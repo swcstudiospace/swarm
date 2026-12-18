@@ -108,6 +108,8 @@ TYPE_KINDS: dict[str, str] = {
     "build.eviction": "note",  # Phase 5 build-output eviction of one idle worktree target dir (scripts/swarm_build.py, tee=False local only)
     "hindsight.offered": "note",  # X2 lane lesson offered at unit close (scripts/swarm_run.py, fail-open)
     "fabric.write": "note",  # Phase 4 governed memory write record (swarm.fabric_client): provenance + outcome
+    "fabric.parked": "warning",  # Phase 5 E1: a fabric-required run parked on an unacknowledged/unanswered surface (swarm.fabric_mode)
+    "fabric.annotated": "note",  # Phase 5 E1: an ungated run annotated a fabric degradation and proceeded (swarm.fabric_mode)
     # a task changing hands -> claim
     "task.claimed": "claim",  # an agent took a task (ingest of a task.result that skipped the claim)
     # gate verdict / findings housekeeping and rejected or escalated work -> warning
