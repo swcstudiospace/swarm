@@ -186,6 +186,9 @@ TYPE_KINDS: dict[str, str] = {
     # Realm sandbox lanes (swarm/realm.py + scripts/swarm_run.py): a bound sandbox session, or a refusal before claim
     "sandbox.session": "note",  # a task resolved to an active Realm sandbox; carries sandbox_id + Realm session id so S2 can join graph -> Realm audit root
     "sandbox.refused": "warning",  # REALM_NOT_ACTIVE: no sandbox, no claim, no host side effects
+    "workbook.ticket.issued": "claim",  # E13: a dispatch ticket issued against a digest-verified workbook (swarm.workbook_dispatch)
+    "workbook.tools.released": "claim",  # E13: a dispatch ticket's claim state reached tools-released (swarm.workbook_dispatch)
+    "workbook.dispatch.refused": "warning",  # E13: workbook-first dispatch / ingest refused with a typed finding (swarm.workbook_dispatch)
     # recall-fed span telemetry (W7): tool-call and gate spans as runlog events, keyed correlation+task+step; the
     # mapping is enforced by tests/test_substrate_tee.py (every emitted type literal must be registered here).
     "span.tool": "tool.call",  # a tool-call span (substrate_tee.emit_span): routine usage sampled 1-in-N (SWARM_SPAN_SAMPLE, default 1-in-10); failures always sampled

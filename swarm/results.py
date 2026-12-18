@@ -285,6 +285,26 @@ def _workbook_proof_error(task: dict[str, Any], result: dict[str, Any]) -> Swarm
     return None
 
 
+def _dispatch_ticket_error(task: dict[str, Any]) -> SwarmError | None:
+    """Why this workbook-bound task's result must be refused under E13, or None.
+
+    Workbook-first dispatch enforcement (swarm.workbook_dispatch): a task
+    carrying a ``workbook_ref`` (or a dispatch ticket) may not ingest an
+    IN_REVIEW result until its dispatch ticket's claim state reaches
+    tools-released. Tasks with no workbook binding are untouched.
+    """
+    notes = task["notes_json"]
+    if not (notes.get("workbook_ref") or notes.get("dispatch_ticket")):
+        return None
+    from . import workbook_dispatch
+
+    try:
+        workbook_dispatch.require_tools_released(task)
+    except workbook_dispatch.DispatchRefused as err:
+        return err
+    return None
+
+
 # Replay keys: the newest INGEST_KEYS_BOUND entries of `notes.ingest_keys` are kept. A replay is a retry of one delivery
 # (a lost reply, a re-run of the same command), which comes within a few ingests of the original; 32 distinct results
 # for one task is far beyond a task's heartbeats plus its rework loops (MAX_REWORK_LOOPS = 2). A replay older than the
@@ -427,6 +447,11 @@ def apply_result(store: TaskStore, task: dict[str, Any], *, agent_id: str, resul
             if mode == "headless":
                 return reject(store, tid, attempt=task["attempt"], reason=str(workbook_err), mode=mode, emit=emit)
             raise workbook_err
+        ticket_err = _dispatch_ticket_error(task)
+        if ticket_err is not None:
+            if mode == "headless":
+                return reject(store, tid, attempt=task["attempt"], reason=str(ticket_err), mode=mode, emit=emit)
+            raise ticket_err
     # Workbook step protocol: a result may carry workbook_steps keyed by (digest, step id);
     # passing steps need evidence and steps are worked sequentially. Validated before any
     # claim/transition so a refusal leaves the task unclaimed, like the proofs above.
