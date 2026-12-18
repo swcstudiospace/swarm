@@ -19,11 +19,18 @@ Fail-closed only when a requirement is present: an inactive or unreachable Realm
 raises `SwarmError(E_DEP, REALM_NOT_ACTIVE)`, and the runner records a typed lane
 failure without claiming the task, writing claim notes, or spawning a session.
 
+Spawn wiring (E3, P-SPE-20 Phase 5): `resolve_spawn_lane` is the one spawn-path
+gate, called by both session spawn paths before any claim or spawn — the headless
+runner (`scripts/swarm_run.py` `_execute_one`, before the claim) and the interactive
+session spawn (`scripts/orch_assign.py`, before the signed assignment that authorises
+the host `task` spawn is handed out). A sandbox-required task whose lane is inactive
+is refused typed (`E_DEP, REALM_NOT_ACTIVE`) and stays unclaimed/unspawned on both
+paths; an active lane's binding rides the claim/assignment record and the spawned
+session executes its commands inside the sandbox through `exec_in_sandbox`.
+
 Honest limit: a live end-to-end in-sandbox lane proof needs a Realm daemon plus
 podman/OpenShell on the UAT host. Fixtures with an injectable transport prove the
-contract. The live proof is UAT, not a claim. `exec_in_sandbox` is a documented
-best-effort helper; it is NOT wired into the interactive session spawn in this slice.
-Wiring into the session spawn is the UAT step.
+contract. The live proof is UAT (E4), not a claim.
 """
 from __future__ import annotations
 
@@ -191,6 +198,25 @@ def requirement_from_notes(notes: Mapping[str, Any] | None) -> SandboxRequiremen
     return SandboxRequirement.from_notes(notes)
 
 
+def resolve_spawn_lane(notes: Mapping[str, Any] | None, *,
+                       transport: Transport | None = None) -> SandboxBinding | None:
+    """The spawn-path gate (E3): resolve a task's sandbox lane before spawn.
+
+    Both session spawn paths call this before any claim or spawn: the headless
+    runner (before the claim) and the interactive spawn (before the assignment
+    is handed out). No requirement -> None and the transport is never called
+    (host execution exactly as today). A requirement resolves through the
+    injectable transport: active -> the `SandboxBinding` the spawned session
+    executes under; inactive or unreachable -> `SwarmError(E_DEP,
+    REALM_NOT_ACTIVE)` and the caller must refuse the spawn, leaving the task
+    unclaimed/unspawned — never silently run unsandboxed.
+    """
+    requirement = requirement_from_notes(notes)
+    if requirement is None:
+        return None
+    return Resolver(transport=transport).resolve(requirement)
+
+
 def _realm_mcp_exec(binary: str | None, sandbox_id: str, argv: Sequence[str], timeout: float) -> dict[str, Any]:
     """Best-effort default exec: one `tools/call` (`exec`, argv form) over `realm mcp` stdio."""
     program = binary or os.environ.get("REALM_BIN") or "realm"
@@ -221,7 +247,7 @@ def _realm_mcp_exec(binary: str | None, sandbox_id: str, argv: Sequence[str], ti
 
 def exec_in_sandbox(sandbox_id: str, argv: Sequence[str], *, exec_transport: ExecTransport | None = None,
                     timeout: float = _DEFAULT_TIMEOUT_S) -> dict[str, Any]:
-    """Run `argv` inside `sandbox_id` (best-effort helper, NOT wired into session spawn).
+    """Run `argv` inside `sandbox_id`: the lane's exec surface for spawned sessions.
 
     `argv` is a list, run directly through Realm's MCP `exec` tool (argv form) — never
     through a host shell. `exec_transport` is injectable for tests; the default speaks

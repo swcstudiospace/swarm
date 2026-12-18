@@ -181,7 +181,7 @@ function assignmentVisibleText(result: Record<string, unknown>): string {
     assignment_verified: result.assignment_verified,
     task_id: result.task_id,
     correlation_id: result.correlation_id,
-    agent_slug: result.agent_slug,
+    agent_slug: result.agent_slug, sandbox_binding: isObject(result.sandbox_binding) ? result.sandbox_binding : undefined,
   });
   return `${header}${ASSIGNMENT_PROMPT_MARKER}${result.prompt as string}`;
 }

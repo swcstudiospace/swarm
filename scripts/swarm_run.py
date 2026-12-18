@@ -548,14 +548,15 @@ def assignment_prompt(store: TaskStore, task: dict, agent: dict, repo: Path, lea
     sandbox_note = ""
     _sb_binding = notes.get("sandbox_binding")
     if isinstance(_sb_binding, dict) and _sb_binding.get("sandbox_id"):
-        # Realm sandbox lane (W3): this task is bound to an active Realm sandbox. In this slice the session itself
-        # runs on the host; sandboxed commands run through swarm.realm.exec_in_sandbox (best-effort helper).
+        # Realm sandbox lane (W3 contract, E3 spawn wiring): the lane was resolved active at spawn
+        # (realm.resolve_spawn_lane, before claim/assignment); this session executes inside the sandbox.
         sandbox_note = (
             f"\n## Realm sandbox lane\nThis task is bound to Realm sandbox `{_sb_binding['sandbox_id']}`"
             f" (project `{_sb_binding.get('project') or ''}`, profile `{_sb_binding.get('profile') or ''}`"
             + (f", Realm session `{_sb_binding['session_id']}`" if _sb_binding.get("session_id") else "")
-            + "). The session runs on the host in this slice; to run a command inside the sandbox, use "
-            "`swarm.realm.exec_in_sandbox(sandbox_id, argv)` (argv list, never a shell string).\n"
+            + "). The lane is this session's execution path: run every command inside the sandbox via "
+            "`swarm.realm.exec_in_sandbox(sandbox_id, argv)` (argv list, never a shell string); do not "
+            "run task commands on the host.\n"
         )
     workbook_note = ""
     workbook_ref = notes.get("workbook_ref")
@@ -2123,11 +2124,10 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
     # failure before any claim, claim note, or session spawn: no host side effects, no retry
     # loop on policy; the FAILED row only re-enters resolution on the scheduler's ladder.
     _sandbox_binding: realm.SandboxBinding | None = None
-    _sandbox_req = realm.requirement_from_notes(task["notes_json"])
-    if _sandbox_req is not None:
+    if realm.requirement_from_notes(task["notes_json"]) is not None:
         try:
-            _sandbox_transport = getattr(args, "sandbox_transport", None)
-            _sandbox_binding = realm.Resolver(transport=_sandbox_transport or realm.default_transport).resolve(_sandbox_req)
+            _sandbox_binding = realm.resolve_spawn_lane(
+                task["notes_json"], transport=getattr(args, "sandbox_transport", None))
         except SwarmError as e:
             ctx.emit(
                 "sandbox.refused", {"task_id": tid, "reason": str(e)[:500], **{k: v for k, v in e.details.items() if isinstance(v, str)}}
