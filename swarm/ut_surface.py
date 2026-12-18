@@ -103,8 +103,10 @@ def extract_uplift(session_doc: Any) -> dict[str, Any]:
     if not isinstance(session_doc, dict):
         raise _bad(f"session document is not a mapping: {type(session_doc).__name__}")
     session_id = session_doc.get("sessionId") or session_doc.get("session_id")
-    graph = session_doc.get("graph") if isinstance(session_doc.get("graph"), dict) else session_doc
-    plan = session_doc.get("plan") if isinstance(session_doc.get("plan"), dict) else {}
+    graph_raw = session_doc.get("graph")
+    graph: dict[str, Any] = graph_raw if isinstance(graph_raw, dict) else session_doc
+    plan_raw = session_doc.get("plan")
+    plan: dict[str, Any] = plan_raw if isinstance(plan_raw, dict) else {}
     graph_id = plan.get("graphId") or graph.get("graph_id") or graph.get("graphId") or session_doc.get("graph_id")
     nodes = graph.get("nodes")
     if not session_id or not str(session_id).strip():
