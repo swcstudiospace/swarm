@@ -1,19 +1,19 @@
 {
-  "briefHash": "85427caa15626281071de4695b30134087fd1b27e51d55e4c87878a9400af104",
+  "briefHash": "c074d3864017f7ec957e78877b3821ca6a18f619aa752b8b265396a0b43bb66b",
   "verdict": {
-    "briefHash": "85427caa15626281071de4695b30134087fd1b27e51d55e4c87878a9400af104",
+    "briefHash": "c074d3864017f7ec957e78877b3821ca6a18f619aa752b8b265396a0b43bb66b",
     "repo": "swcstudiospace/swarm",
     "pr": 164,
-    "headSha": "d82c91011f4a0422de404cc6b4d6a270b4ca84ef",
+    "headSha": "18d4b8393e6a481fd497f4ba90e68c7fd3aad732",
     "round": 1,
     "score": {
-      "score": 1.5,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 2,
-      "openMinors": 3,
+      "openMajors": 1,
+      "openMinors": 2,
       "openNits": 0,
-      "minorDeduction": 1.5,
+      "minorDeduction": 1,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "d82c91011f4a0422de404cc6b4d6a270b4ca84ef",
+        "headSha": "18d4b8393e6a481fd497f4ba90e68c7fd3aad732",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/scope.rs: ScopeAdmission derives Default with pub new()/admit() so any code with crate access can mint a ProjectScope for any ProjectId, ProjectScope::authorize only compares str",
-        "body": "crates/gsd-server/src/scope.rs: ScopeAdmission derives Default with pub new()/admit() so any code with crate access can mint a ProjectScope for any ProjectId, ProjectScope::authorize only compares strings, and resolve_project_root is a free function, so scopes do not provide unforgeable isolation authority as documented.",
+        "title": "crates/gsd-server/tests/isolation.rs fails to compile: uses undefined `admission` and calls `ScopeAdmission::new()/admit` (pub(crate), not imported) from an integration-test crate, so `cargo test -p g",
+        "body": "crates/gsd-server/tests/isolation.rs fails to compile: uses undefined `admission` and calls `ScopeAdmission::new()/admit` (pub(crate), not imported) from an integration-test crate, so `cargo test -p gsd-server` cannot build",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +42,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "d82c91011f4a0422de404cc6b4d6a270b4ca84ef",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/project_fairness.py: FairProjectQueue.add validates project/task_id via strip() but stores raw values as _queues keys and returned task ids, so 'alpha' and ' alpha ' create separate queues and s",
-        "body": "swarm/project_fairness.py: FairProjectQueue.add validates project/task_id via strip() but stores raw values as _queues keys and returned task ids, so 'alpha' and ' alpha ' create separate queues and split round-robin order and depth/turns accounting.",
+        "headSha": "18d4b8393e6a481fd497f4ba90e68c7fd3aad732",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/dependency_guards.py"
+        },
+        "title": "Python DependencyGuards reset consecutive-failure counting on non-transient paths, allowing indefinite hammering of a failing dependency without circuit trip. _release() records breaker+backstop succe",
+        "body": "Python DependencyGuards reset consecutive-failure counting on non-transient paths, allowing indefinite hammering of a failing dependency without circuit trip. _release() records breaker+backstop success for any non-retryable SwarmError or non-Swarm exception, and _acquire() records success on bulkhead saturation (and backstop success on project-circuit rejection). Interleaving transient failures with permanent/internal errors or intentional bulkhead saturation erases the consecutive-failure count, so the circuit never opens and global bulkhead slots stay held.\n\nChain: 1) Attacker obtains admitted guard calls against a dependency. 2) Transient failures (E-TIMEOUT/E-DEP/E-CAPACITY) increment consecutive failures toward threshold in CircuitBreaker. 3) Before tripping, attacker injects one or more permanent/internal errors (E-INPUT/E-POLICY/E-CONTRACT or non-Swarm) or forces BulkheadSaturated via filling per-project/global bulkheads, or a project-open rejection. 4) _release() / _acquire() paths record success on both project breaker and global backstop, resetting consecutive failures to 0 and incrementing successes_total. 5) Repeat: breaker never reaches consecutive_trip, stays Closed indefinitely, attacker continues hammering failing dependency and holds global backstop bulkhead capacity, starving quiet projects. Neither breaker policy alone (threshold) nor bulkhead saturation alone would reset state; the combination of success-recording release + saturation success is required.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: swarm/dependency_guards.py _release() treating non-retryable as success combined with _acquire() bulkhead-saturation and advance-rejection paths in same file also recording breaker/backstop success. No deterministic D-ref on record.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,58 +63,16 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "d82c91011f4a0422de404cc6b4d6a270b4ca84ef",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/project_fairness.py"
-        },
-        "title": "FairProjectQueue stores raw project/task_id strings while DependencyGuards canonicalizes the same project via strip(), so whitespace variants form distinct fairness lanes but share one breaker/bulkhea",
-        "body": "FairProjectQueue stores raw project/task_id strings while DependencyGuards canonicalizes the same project via strip(), so whitespace variants form distinct fairness lanes but share one breaker/bulkhead.\n\nChain: 1) Attacker supplies project names differing only by whitespace (e.g. 'alpha' vs ' alpha ') via task/queue submissions. 2) FairProjectQueue.add validates with strip() but keys _queues/_order by the raw value, creating a separate round-robin lane and depth/turn entry per variant. 3) DependencyGuards._require_project strip()es to one canonical breaker/bulkhead key, so all variants contend on the same per-project bulkhead while each receives an independent fairness turn. 4) Attacker multiplies round-robin share and starves quiet projects and amplifies bulkhead contention beyond either subsystem's isolation claim alone.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: strip-validation without canonicalization in swarm/project_fairness.py combined with strip-canonicalization for breaker/bulkhead keys in swarm/dependency_guards.py.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "d82c91011f4a0422de404cc6b4d6a270b4ca84ef",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-failure/src/breaker_policy.rs"
-        },
-        "title": "Failure classification in two new layers treats non-transient outcomes as breaker success, allowing an attacker to keep circuits closed indefinitely while interleaving transient failures.",
-        "body": "Failure classification in two new layers treats non-transient outcomes as breaker success, allowing an attacker to keep circuits closed indefinitely while interleaving transient failures.\n\nChain: 1) Rust breaker_policy::record_classified records Permanent (E-INPUT/E-CONTRACT/E-POLICY) and Internal as registry.record_success, resetting consecutive failures. 2) Python DependencyGuards._release similarly records success on both project breaker and global backstop for any non-retryable SwarmError/non-Swarm exception. 3) Attacker triggers permanent/internal errors (invalid input, contract/policy refusals, or NIF tagged E-INTERNAL panics) between transient dependency failures so the consecutive-failure/threshold counters never trip. 4) The dependency stays admitted forever, letting the attacker hammer a failing dependency and hold global bulkhead/backstop slots without fail-fast circuit opening.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: success-recording of non-tripping classes in crates/gsd-failure/src/breaker_policy.rs combined with success-recording of non-retryable errors in swarm/dependency_guards.py.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "d82c91011f4a0422de404cc6b4d6a270b4ca84ef",
+        "headSha": "18d4b8393e6a481fd497f4ba90e68c7fd3aad732",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "crates/gsd-nif-core/src/lib.rs"
         },
-        "title": "Raw panic text is disclosed across the NIF boundary into a free-text E-INTERNAL string, while the new audit redaction only masks sensitive dict keys and does not scrub free-text values unless the call",
-        "body": "Raw panic text is disclosed across the NIF boundary into a free-text E-INTERNAL string, while the new audit redaction only masks sensitive dict keys and does not scrub free-text values unless the caller supplies the exact secret.\n\nChain: 1) A Rust NIF body panics with a payload containing internal paths, file contents, or a secret-adjacent value; gsd-nif-core::tagged concatenates panic_text verbatim into E-INTERNAL: panic in native call: ... returned to the Elixir/Python caller. 2) Caller code surfaces that string in tool payloads/errors, often as a plain string value under a non-sensitive key such as note, error, or message. 3) swarm/tool_audit.py::redact_payload only replaces dict keys containing token/secret/password/authorization/api_key/cookie and only scrubs substrings in the explicit secrets list; AuditLog.record calls it without secrets, so the verbatim panic string persists to events.jsonl/audit.jsonl. 4) Attacker who can induce a panic with attacker-influenced data recovers it in the audit store, turning panic containment into secret/internal-information disclosure through the audit pipeline.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: verbatim panic_text inclusion in crates/gsd-nif-core/src/lib.rs tagged() combined with key-only redaction and secret-list-free AuditLog.record in swarm/tool_audit.py.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Verbatim NIF panic text is carried across the FFI boundary into a free-text E-INTERNAL string, then persisted to the audit log because audit redaction is key-name-only and secret-list-free on the Audi",
+        "body": "Verbatim NIF panic text is carried across the FFI boundary into a free-text E-INTERNAL string, then persisted to the audit log because audit redaction is key-name-only and secret-list-free on the AuditLog.record path. An attacker who can trigger a Rust NIF panic with attacker-influenced data recovers internal paths / secret-adjacent values from the audit store.\n\nChain: 1) Rust NIF body panics with payload containing internal path, file contents, or secret-adjacent value; crates/gsd-nif-core/src/lib.rs tagged() concatenates panic_text verbatim into E-INTERNAL: panic in native call: ... . 2) Caller surfaces that string in tool payloads/errors as plain string under non-sensitive key such as note/error/message. 3) swarm/tool_audit.py AuditLog.record() calls redact_payload without secrets list; redact_payload only replaces dict keys containing token/secret/password/authorization/api_key/cookie and only scrubs explicit secret substrings, otherwise persists free-text values truncated to 200 chars. 4) Verbatim panic string reaches events/audit JSONL. 5) Attacker induces panic and reads audit store to extract internal details. Panic containment alone would not leak to audit store; key-only redaction alone would not leak if panic text were absent — the chain requires both verbatim disclosure and non-scrubbing redaction.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: verbatim panic_text inclusion in crates/gsd-nif-core/src/lib.rs tagged()/panic_text combined with key-only redaction and secret-list-free AuditLog.record in swarm/tool_audit.py. No deterministic D-ref on record.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -128,7 +90,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 3 confidence 0.8"
+        "detail": "score 3 confidence 0.9"
       },
       {
         "stage": "claude",
@@ -138,7 +100,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "3 trio findings"
+        "detail": "2 trio findings"
       },
       {
         "stage": "sca",
@@ -153,7 +115,7 @@
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "3 AI finding(s) after ceiling enforcement"
+        "detail": "2 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -257,17 +219,17 @@
         }
       ]
     },
-    "synthesisAt": 1797572812610,
-    "signature": "c41de9a95689f99d5919b945ab322e4df4d055de3c326a6adecfa75452148514"
+    "synthesisAt": 1797573443039,
+    "signature": "5009fc7df7252a7e80463aac8cabcca4d73c244e2faaad84e4170147296d6b56"
   },
   "panelScore": {
-    "score": 1.5,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 3,
+    "openMajors": 1,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -275,14 +237,16 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 2,
     "rubricVersion": "v2",
-    "openBlockers": 0,
-    "openMajors": 5,
+    "openBlockers": 1,
+    "openMajors": 0,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
-    "caps": [],
+    "caps": [
+      "1 open blocker(s): capped at 2/5"
+    ],
     "missingStages": [],
     "stagesComplete": true
   },
@@ -304,25 +268,19 @@
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "3 AI finding(s) after ceiling enforcement"
+      "detail": "1 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-failure/src/breaker_policy.rs|security|Failure classification in two new layers treats non-transient outcomes as breaker success, allowing an attacker to keep ",
-      "crates/gsd-nif-core/src/lib.rs|security|Raw panic text is disclosed across the NIF boundary into a free-text E-INTERNAL string, while the new audit redaction on",
-      "swarm/project_fairness.py|security|FairProjectQueue stores raw project/task_id strings while DependencyGuards canonicalizes the same project via strip(), s",
-      "|correctness|crates/gsd-server/src/scope.rs: ScopeAdmission derives Default with pub new()/admit() so any code with crate access can ",
-      "|correctness|swarm/project_fairness.py: FairProjectQueue.add validates project/task_id via strip() but stores raw values as _queues k"
+      "crates/gsd-nif-core/src/lib.rs|security|Verbatim NIF panic text is carried across the FFI boundary into a free-text E-INTERNAL string, then persisted to the aud",
+      "swarm/dependency_guards.py|security|Python DependencyGuards reset consecutive-failure counting on non-transient paths, allowing indefinite hammering of a fa",
+      "|correctness|crates/gsd-server/tests/isolation.rs fails to compile: uses undefined `admission` and calls `ScopeAdmission::new()/admit"
     ],
     "incumbentOnly": [
-      "crates/gsd-failure/src/breaker_policy.rs|correctness|record_classified records Permanent/Internal outcomes as success, resetting consecutive-failure counters; a dependency r",
-      "crates/gsd-failure/src/breaker_policy.rs|security|Breaker evasion via Permanent/Internal-as-success plus guard success-on-release: breaker_policy records non-transient ou",
-      "crates/gsd-server/src/scope.rs|correctness|ScopeAdmission derives Default and exposes pub new()/admit(), so any code in the crate can mint a ProjectScope for any P",
-      "crates/gsd-server/src/scope.rs|security|Wave 8 isolation is forgeable and unenforced: ScopeAdmission derives Default with pub new()/admit() and ProjectScope::au",
-      "swarm/project_fairness.py|correctness|FairProjectQueue.add validates project/task_id with strip() but stores the raw values as dict keys and returned ids, so ",
-      "swarm/project_fairness.py|security|Fairness bypass via inconsistent strip semantics: FairProjectQueue validates with strip() but stores the raw project/tas"
+      "crates/gsd-nif-core/src/lib.rs|security|Raw panic text is disclosed across the NIF boundary into a free-text E-INTERNAL string, while the new audit redaction on",
+      "crates/gsd-server/tests/isolation.rs|correctness|crates/gsd-server/tests/isolation.rs does not compile, so cargo test -p gsd-server fails at build time: the canonical-ro"
     ]
   },
   "perLens": [
@@ -335,7 +293,7 @@
     },
     {
       "lens": "ember",
-      "raised": 2,
+      "raised": 1,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -349,7 +307,7 @@
     },
     {
       "lens": "security",
-      "raised": 3,
+      "raised": 2,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -363,7 +321,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-d82c91011f4a",
+    "runId": "ci-swcstudiospace/swarm-164-18d4b8393e6a",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

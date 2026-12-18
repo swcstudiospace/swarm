@@ -130,7 +130,7 @@ fn canonical_project_root_rejects_symlink_escape_and_accepts_real_dirs() {
         resolved,
         std::fs::canonicalize(base.join("alpha")).expect("canonical alpha")
     );
-    let fresh = admission.admit(ProjectId::parse("fresh").expect("valid"));
+    let fresh = registry.get_or_create("fresh").expect("fresh").scope().clone();
     assert_eq!(
         fresh
             .resolve_project_root(&base)
@@ -163,7 +163,17 @@ fn resolve_relative_rejects_parent_absolute_and_symlink_escape() {
     std::fs::create_dir_all(base.join("alpha")).expect("alpha");
     std::fs::create_dir_all(base.join("alpha/sub")).expect("alpha sub");
     symlink(&outside, base.join("alpha/link")).expect("symlink");
-    let scope = ScopeAdmission::new().admit(ProjectId::parse("alpha").expect("valid"));
+    let registry = ProjectRegistry::with_pool(
+        std::sync::Arc::new(
+            gsd_pool::ChatPool::new(
+                gsd_pool::ChatRuntimeConfig::default(),
+                std::sync::Arc::new(gsd_server::AcceptAllBudget),
+            )
+            .expect("pool"),
+        ),
+        gsd_failure::BreakerConfig::default(),
+    );
+    let scope = registry.get_or_create("alpha").expect("alpha").scope().clone();
     let canonical_alpha = std::fs::canonicalize(base.join("alpha")).expect("canonical");
 
     assert_eq!(
