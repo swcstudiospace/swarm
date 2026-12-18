@@ -1,0 +1,66 @@
+"""Thin verified Python mirror of the canonical Rust graph authority (U6).
+
+Authority: ``crates/gsd-sched-core/src/graph/simple.rs`` (exported through
+``swarm._native.graph_validate`` / ``graph_schedule``). Python endpoints that need a graph order
+delegate here; the existing ``swarm.graph_planner`` planner is the checked Python mirror and the
+drift tests in ``tests/test_graph_equivalence.py`` prove both agree on validity, error classes and
+topological order properties.
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+__all__ = ["GraphMirrorMismatch", "check_order", "native_graph_order", "python_graph_order"]
+
+
+class GraphMirrorMismatch(RuntimeError):
+    """The mirror or a candidate ordering disagrees with the canonical graph authority."""
+
+
+def _native_module() -> Any | None:
+    try:
+        from . import _native  # type: ignore[attr-defined]
+    except ImportError:
+        return None
+    return _native
+
+
+def native_graph_order(nodes: Sequence[str], edges: Sequence[tuple[str, str]], *, legacy_fallback: bool = False) -> list[str]:
+    """Delegate to the canonical Rust graph authority for a validated deterministic order."""
+    module = _native_module()
+    if module is None:
+        raise GraphMirrorMismatch("swarm._native is unavailable; the canonical graph authority is required")
+    return [str(item) for item in module.graph_schedule(list(nodes), [tuple(edge) for edge in edges], legacy_fallback=legacy_fallback)]
+
+
+def python_graph_order(nodes: Sequence[str], edges: Sequence[tuple[str, str]]) -> list[str]:
+    """Compute the checked Python mirror order from ``swarm.graph_planner`` waves."""
+    from .graph_planner import DuplicateNodeError, UnknownDependencyError, plan_graph
+
+    deps: dict[str, list[str]] = {}
+    for node in nodes:
+        key = str(node)
+        if key in deps:
+            raise DuplicateNodeError(f"duplicate node {key!r}")
+        deps[key] = []
+    for source, target in edges:
+        source_key, target_key = str(source), str(target)
+        if source_key not in deps:
+            raise UnknownDependencyError(f"unknown dependency {source_key!r}")
+        if target_key not in deps:
+            raise UnknownDependencyError(f"unknown dependency {target_key!r}")
+        deps[target_key].append(source_key)
+    payload = [{"id": key, "dependencies": dependencies} for key, dependencies in deps.items()]
+    plan = plan_graph(payload)
+    return list(plan.order)
+
+
+def check_order(order: Sequence[str], nodes: Sequence[str], edges: Sequence[tuple[str, str]]) -> None:
+    """Verify ``order`` contains every node once and puts every edge's source before its target."""
+    if len(order) != len(nodes) or set(order) != set(nodes):
+        raise GraphMirrorMismatch(f"order nodes {sorted(order)!r} do not match graph nodes {sorted(nodes)!r}")
+    position = {node: index for index, node in enumerate(order)}
+    for source, target in edges:
+        if position[str(source)] >= position[str(target)]:
+            raise GraphMirrorMismatch(f"edge {source!r}->{target!r} is not topologically ordered in {list(order)!r}")

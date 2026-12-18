@@ -16,8 +16,6 @@
 //! family `graph`); this module's boundary is unchanged so rollback is
 //! "stop registering / flip the family flag off" — the 18 legacy exports
 //! and this `legacy_fallback=True` default keep serving either way.
-use std::collections::{HashMap, HashSet};
-
 use ::pyo3::prelude::*;
 use ::pyo3::types::{PyAnyMethods, PyTypeMethods};
 
@@ -41,86 +39,24 @@ pub fn topo_order(
     edges: &[(String, String)],
     legacy_fallback: bool,
 ) -> Result<Vec<String>, BridgeError> {
-    // Validate: duplicates first, then unknown endpoints.
-    let mut seen: HashSet<&str> = HashSet::with_capacity(nodes.len());
-    for node in nodes {
-        if !seen.insert(node.as_str()) {
-            return Err(BridgeError::InvalidInput {
+    // Single authority: the scheduler core owns simple-graph validation and ordering; this binding
+    // only maps its typed refusal into the wire error classes (duplicate/unknown -> E-INPUT, cycle -> E-CONTRACT).
+    match gsd_sched_core::graph::simple_topological_order(nodes, edges, legacy_fallback) {
+        Ok(order) => Ok(order),
+        Err(gsd_sched_core::graph::SimpleGraphError::DuplicateNode(node)) => {
+            Err(BridgeError::InvalidInput {
                 op,
                 detail: format!("duplicate node {node:?}"),
-            });
+            })
         }
-    }
-    for (from, to) in edges {
-        for endpoint in [from, to] {
-            if !seen.contains(endpoint.as_str()) {
-                return Err(BridgeError::InvalidInput {
-                    op,
-                    detail: format!("edge references unknown node {endpoint:?}"),
-                });
-            }
+        Err(gsd_sched_core::graph::SimpleGraphError::UnknownNode(node)) => {
+            Err(BridgeError::InvalidInput {
+                op,
+                detail: format!("edge references unknown node {node:?}"),
+            })
         }
+        Err(gsd_sched_core::graph::SimpleGraphError::Cycle) => Err(BridgeError::Cycle { op }),
     }
-    // Fallback only selects the emitted order. Validation is identical on
-    // both routes (duplicate/unknown/cycle refuse everywhere), matching the
-    // registry dispatcher's contract: fallback never launders an invalid
-    // graph as success.
-    // Deterministic Kahn topological sort: ties broken by insertion order,
-    // so the same input always yields the same output.
-    let index: HashMap<&str, usize> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, node)| (node.as_str(), i))
-        .collect();
-    let mut indegree: HashMap<&str, usize> = nodes.iter().map(|n| (n.as_str(), 0)).collect();
-    let mut outgoing: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (from, to) in edges {
-        outgoing.entry(from.as_str()).or_default().push(to.as_str());
-        match indegree.get_mut(to.as_str()) {
-            Some(degree) => *degree += 1,
-            // Unreachable: every edge endpoint was validated above.
-            None => return Err(BridgeError::Internal { op }),
-        }
-    }
-    let mut ready: Vec<&str> = nodes
-        .iter()
-        .map(String::as_str)
-        .filter(|node| indegree[node] == 0)
-        .collect();
-    let mut order: Vec<String> = Vec::with_capacity(nodes.len());
-    while let Some(pos) = ready
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, n)| index[*n])
-        .map(|(i, _)| i)
-    {
-        let node = ready.remove(pos);
-        order.push(node.to_owned());
-        if let Some(nexts) = outgoing.get(node) {
-            for next in nexts {
-                match indegree.get_mut(next) {
-                    Some(degree) => {
-                        *degree -= 1;
-                        if *degree == 0 {
-                            ready.push(next);
-                        }
-                    }
-                    // Unreachable: every edge endpoint was validated above.
-                    None => return Err(BridgeError::Internal { op }),
-                }
-            }
-        }
-    }
-    if order.len() != nodes.len() {
-        return Err(BridgeError::Cycle { op });
-    }
-    // Legacy fallback emits insertion order; native emits the Kahn order.
-    // Both were fully validated above, cycles included.
-    Ok(if legacy_fallback {
-        nodes.to_vec()
-    } else {
-        order
-    })
 }
 
 /// Deterministic FNV-1a receipt for a validated graph. Pure, no I/O.
