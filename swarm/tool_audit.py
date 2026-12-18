@@ -274,11 +274,7 @@ def resolve_tool(
             tool=tool_name,
             missing_capability=tool_name,
         )
-    permitted = entry.get("permitted_callers")
-    effective_scopes = caller_scopes
-    if effective_scopes is None:
-        effective_scopes = []
-    if effective_scopes is not None:
+    if caller_scopes is not None:
         permitted = entry.get("permitted_callers")
         allowed = (
             {item for item in permitted if isinstance(item, str)}

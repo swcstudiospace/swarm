@@ -20,8 +20,11 @@ from .bulkhead import Bulkhead
 from .circuit_breaker import CircuitBreaker
 from .errors import ErrorCode, SwarmError
 
+DEFAULT_MAX_PROJECTS = 64
+
 __all__ = [
     "DEFAULT_DEPENDENCIES",
+    "DEFAULT_MAX_PROJECTS",
     "CircuitOpen",
     "DependencyGuard",
     "DependencyGuards",
@@ -129,10 +132,14 @@ class DependencyGuards:
         bulkhead_limit: int = 4,
         global_bulkhead_limit: int = 8,
         clock: Callable[[], float] | None = None,
+        max_projects: int = 64,
     ) -> None:
         if not dependencies:
             raise SwarmError(ErrorCode.E_INPUT, "at least one dependency must be wired")
+        if isinstance(max_projects, bool) or not isinstance(max_projects, int) or max_projects < 1:
+            raise SwarmError(ErrorCode.E_INPUT, "max_projects must be an integer >= 1", field="max_projects")
         self._dependencies = tuple(sorted(set(dependencies)))
+        self._max_projects = max_projects
         self._project_failure_threshold = project_failure_threshold
         self._project_cooldown_s = project_cooldown_s
         self._backstop_failure_threshold = backstop_failure_threshold
@@ -174,11 +181,22 @@ class DependencyGuards:
             raise SwarmError(ErrorCode.E_INPUT, "project must be a non-empty string", field="project")
         return project.strip()
 
+    def _check_project_cap_locked(self, project: str) -> None:
+        known = {p for (p, _dep) in self._breakers} | {p for (p, _dep) in self._bulkheads}
+        if project not in known and len(known) >= self._max_projects:
+            raise SwarmError(
+                ErrorCode.E_CAPACITY,
+                f"too many projects (limit {self._max_projects})",
+                project=project,
+                max_projects=self._max_projects,
+            )
+
     def _get_breaker(self, project: str, dependency: str) -> CircuitBreaker:
         key = (project, dependency)
         with self._lock:
             breaker = self._breakers.get(key)
             if breaker is None:
+                self._check_project_cap_locked(project)
                 breaker = self._make_breaker(
                     self._project_failure_threshold, self._project_cooldown_s
                 )
@@ -190,6 +208,7 @@ class DependencyGuards:
         with self._lock:
             bulkhead = self._bulkheads.get(key)
             if bulkhead is None:
+                self._check_project_cap_locked(project)
                 bulkhead = Bulkhead(f"{project}:{dependency}", self._bulkhead_limit)
                 self._bulkheads[key] = bulkhead
             return bulkhead

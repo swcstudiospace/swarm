@@ -8,13 +8,19 @@ from typing import Any
 
 from .errors import ErrorCode, SwarmError
 
-__all__ = ["FairProjectQueue"]
+__all__ = ["DEFAULT_MAX_PROJECTS", "FairProjectQueue"]
+
+
+DEFAULT_MAX_PROJECTS = 64
 
 
 class FairProjectQueue:
     """FIFO per project with round-robin selection across projects."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_projects: int = DEFAULT_MAX_PROJECTS) -> None:
+        if isinstance(max_projects, bool) or not isinstance(max_projects, int) or max_projects < 1:
+            raise SwarmError(ErrorCode.E_INPUT, "max_projects must be an integer >= 1", field="max_projects")
+        self._max_projects = max_projects
         self._lock = threading.Lock()
         self._queues: dict[str, deque[str]] = {}
         self._order: deque[str] = deque()
@@ -30,6 +36,14 @@ class FairProjectQueue:
         with self._lock:
             queue = self._queues.get(project)
             if queue is None:
+                known = set(self._queues) | set(self._turns)
+                if project not in known and len(known) >= self._max_projects:
+                    raise SwarmError(
+                        ErrorCode.E_CAPACITY,
+                        f"too many projects (limit {self._max_projects})",
+                        project=project,
+                        max_projects=self._max_projects,
+                    )
                 queue = deque()
                 self._queues[project] = queue
                 self._order.append(project)
