@@ -410,10 +410,10 @@ class TestRunlogIntegration:
         assert rec["payload"] == {"text": f"tok {REDACTED}"}
 
     def test_read_events_roundtrip_keeps_structure(self, tmp_path):
-        runlog.emit("swarm.run.activity", {"run_id": "T1.a1", "tokens": 5, "text": "edit swarm/x.py"}, source="telemetry",
+        runlog.emit("swarm.run.activity", {"run_id": "T1.a1", "agent": "a05-backend", "tool": "edit", "tokens": 5, "text": "edit swarm/x.py", "tool_calls": 1, "turns": 1}, source="telemetry",
                     correlation_id="c2", root=tmp_path, tee=False)
         [rec] = runlog.read_events(correlation_id="c2", root=tmp_path)
-        assert rec["payload"] == {"run_id": "T1.a1", "tokens": 5, "text": "edit swarm/x.py"}
+        assert rec["payload"] == {"run_id": "T1.a1", "agent": "a05-backend", "tool": "edit", "tokens": 5, "text": "edit swarm/x.py", "tool_calls": 1, "turns": 1}
 
 
 # --- W1 review R1 fix-ups -------------------------------------------------------------------------------------------
@@ -892,10 +892,12 @@ def test_runlog_keeps_identifier_fields_and_redacts_free_text(tmp_path, monkeypa
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
     from swarm import runlog
     rec = runlog.emit("swarm.run.activity", {"run_id": f"{task_id}.a1", "handover_id": f"H-{task_id}", "task_id": task_id,
-                                             "text": f"token {GHP} ok", "agent": "a05-backend"},
+                                             "text": f"token {GHP} ok", "agent": "a05-backend", "tool": "edit",
+                                             "tool_calls": 1, "turns": 1, "tokens": 0},
                       source="test", correlation_id="c1", task_id=task_id, root=tmp_path, tee=False)
     assert rec["payload"] == {"run_id": f"{task_id}.a1", "handover_id": f"H-{task_id}", "task_id": task_id,
-                              "text": f"token {REDACTED} ok", "agent": "a05-backend"}
+                              "text": f"token {REDACTED} ok", "agent": "a05-backend", "tool": "edit",
+                              "tool_calls": 1, "turns": 1, "tokens": 0}
     assert runlog.read_events(task_id=task_id, root=tmp_path)[0]["payload"]["run_id"] == f"{task_id}.a1"
 
 

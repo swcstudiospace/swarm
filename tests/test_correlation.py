@@ -137,7 +137,7 @@ def test_fixture_flow_task_context_carries_through_both_record_styles(swarm_dir)
 
     emit("agent.log", {"msg": "offer"}, source="agent", correlation_id=ctx.correlation_id,
          task_id=row["task_id"], node_id=ctx.node_id, tee=False)
-    emit("swarm.run.activity", {"event": "verdict"}, source="swarm_run", correlation_id=ctx.correlation_id,
+    emit("swarm.run.activity", {"event": "verdict", "run_id": "T-1.a1", "agent": "a05-backend", "tool": "bash", "text": "verdict", "tool_calls": 1, "turns": 1, "tokens": 0}, source="swarm_run", correlation_id=ctx.correlation_id,
          task_id=row["task_id"], node_id=ctx.node_id, tee=False)
 
     stored = _records(swarm_dir)
