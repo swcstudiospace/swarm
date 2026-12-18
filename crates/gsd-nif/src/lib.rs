@@ -176,11 +176,12 @@ pub fn version() -> Result<String, String> {
 pub fn list_projects() -> Result<String, String> {
     tagged(|| {
         let allowed = caller_project_names()?;
+        let allow_all = allowed.iter().any(|name| name == "*");
         let registry = registry()?;
         let summaries: Vec<_> = registry
             .list()
             .into_iter()
-            .filter(|summary| allowed.contains(&summary.name))
+            .filter(|summary| allow_all || allowed.contains(&summary.name))
             .collect();
         serde_json::to_string(&summaries).map_err(|e| format!("E-INTERNAL: {e}"))
     })
