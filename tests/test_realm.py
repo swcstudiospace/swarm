@@ -78,6 +78,44 @@ def test_resolve_active_returns_binding():
                                    "profile": "p1", "session_id": "sess-1"}
 
 
+# The live `realm status` CLI shape (E4, 2026-12-19): state nested at
+# `snapshot.state`, `sessionId` flat. The flat fixture shape above is NOT what
+# the daemon answers; a reader that only looks flat refuses every live lane.
+_LIVE_CLI_ANSWER = {
+    "snapshot": {"state": "active", "reason": "container running",
+                 "lastTransitionAt": "2026-12-18T10:45:32.631Z"},
+    "display": {"label": "realm active", "reason": "container running"},
+    "mode": "fail-closed",
+    "boundRoot": "/root/src/repos/agent-swarm",
+    "sessionId": "p523b38a4814c",
+    "usage": {"checkpoints": 0},
+}
+
+
+def test_resolve_reads_live_cli_status_shape():
+    binding = realm.Resolver(transport=lambda r: dict(_LIVE_CLI_ANSWER)).resolve(
+        realm.SandboxRequirement(project="agent-swarm"))
+    assert binding.state == "active"
+    assert binding.session_id == "p523b38a4814c"
+    assert binding.to_record()["session_id"] == "p523b38a4814c"
+
+
+def test_resolve_live_cli_inactive_shape_still_refuses_typed():
+    answer = dict(_LIVE_CLI_ANSWER)
+    answer["snapshot"] = {"state": "stopping"}
+    with pytest.raises(SwarmError) as excinfo:
+        realm.Resolver(transport=lambda r: answer).resolve(realm.SandboxRequirement(project="app"))
+    assert excinfo.value.code is ErrorCode.E_DEP
+    assert excinfo.value.details["state"] == "stopping"
+
+
+def test_poll_lane_state_reads_live_cli_status_shape():
+    poll = realm.poll_lane_state("agent-swarm", status_transport=lambda sid: dict(_LIVE_CLI_ANSWER))
+    assert poll["realm_state"] == "active"
+    assert poll["lane_state"] == "running"
+    assert poll["waiting_on_realm"] is False
+
+
 def test_default_transport_absent_binary_is_realm_not_active(monkeypatch):
     monkeypatch.setenv("REALM_BIN", "/definitely/not/here/realm-xyz")
     with pytest.raises(SwarmError) as excinfo:
