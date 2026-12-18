@@ -3,12 +3,17 @@
 Maps pstack vocabulary into profile states and runs verification bundles as
 gate lanes. Verdicts are cached keyed by diff hash + generation, so a
 generation bump honestly invalidates (the old key is simply never hit
-again) without any deletion or proof faking. The cache consults
-``swarm.store_capabilities`` cache state on every access; no fabric cache
-client surface exists in-repo, so the fabric backend is named but the
-cache honestly degrades to a local dict fallback
-(``backend == "local-fallback"``) recording the observed fabric state.
-Only verified verdicts are cached; failures are never cached.
+again) without any deletion or proof faking. E11 (SPE-47422): the cache
+now sits on the real fabric cache plane when one is configured --
+``swarm.fabric_cache`` (DragonflyDB/Redis via ``DRAGONFLY_URL``) -- so
+verdicts are shared cross-session and cross-process, with
+``backend == "fabric-cache"`` and ``plane`` naming the endpoint
+(credential-free). The plane is cache only, never the sole holder:
+verdicts remain re-derivable from their run records. When no plane is
+configured or the plane is down, the cache honestly degrades to a
+local dict fallback (``backend == "local-fallback"``) -- the degraded
+mode, not the only mode -- and a plane failure never yields a false
+hit. Only verified verdicts are cached; failures are never cached.
 
 Deslop / prove-it outcomes are written as lane lessons via
 ``swarm.lane_lessons.build_candidate`` into a profile-local store (the
@@ -154,17 +159,29 @@ def cache_key(diff_hash: str, generation: int) -> str:
     return f"{diff_hash}:{gen}"
 
 
-def cache_backend() -> tuple[str, str]:
-    """``(fabric_state, backend)`` consulted from store capabilities.
+def cache_backend(env: Any = None, client: Any = None) -> tuple[str, str]:
+    """``(fabric_state, backend)`` for the verdict cache.
 
-    ``fabric_state`` is the ``cache`` function state from
-    ``swarm.store_capabilities`` (``"unknown"`` when the sibling map is
-    absent or unreadable). ``backend`` is ``"fabric-cache"`` only when
-    that state is ``"up"``; otherwise ``"local-fallback"``. No fabric
-    cache client surface exists in-repo, so even the ``"up"`` case
-    degrades to the local fallback storage (see :class:`VerdictCache`).
+    E11: when a fabric cache plane is configured (``DRAGONFLY_URL`` /
+    ``SWARM_FABRIC_CACHE_URL`` / ``FABRIC_CACHE_URL``) and answers a
+    ping, the backend is the real plane: ``("up", "fabric-cache")``.
+    A configured-but-unreachable plane is ``("down", "local-fallback")``.
+    With no plane configured, the ``swarm.store_capabilities`` cache
+    state is consulted as before and the backend is the local fallback.
     Never raises.
     """
+    try:
+        from swarm import fabric_cache as fc  # lazy, defensive
+
+        if client is not None:
+            return ("up", "fabric-cache") if client.ping() else ("down", "local-fallback")
+        if fc.configured_url(env) is not None:
+            probe = client if client is not None else fc.connect_from_env(env)
+            if probe is not None and probe.ping():
+                return "up", "fabric-cache"
+            return "down", "local-fallback"
+    except Exception:
+        pass
     state = "unknown"
     try:
         from swarm import store_capabilities as caps  # lazy, defensive
@@ -176,7 +193,7 @@ def cache_backend() -> tuple[str, str]:
                 state = got.strip().lower()
     except Exception:
         state = "unknown"
-    return state, ("fabric-cache" if state == "up" else "local-fallback")
+    return state, "local-fallback"
 
 
 class _CacheDict(Protocol):
@@ -187,36 +204,79 @@ class _CacheDict(Protocol):
 class VerdictCache:
     """Verdict cache keyed by :func:`cache_key`.
 
-    Storage is a local dict. Every access consults
-    :func:`cache_backend`: when the fabric cache function is not ``up``
-    the backend is ``"local-fallback"``; when it is ``up`` the backend is
-    named ``"fabric-cache"`` but, there being no fabric cache client
-    surface in-repo, storage still falls back locally and
-    ``fabric_state``/``backend`` record what was observed. Nothing here
-    claims a fabric write happened.
+    Storage order (E11): an explicitly injected ``storage`` wins (tests
+    and embedders); otherwise a configured, reachable fabric cache
+    plane (``swarm.fabric_cache``) is the storage, shared across
+    sessions and processes; otherwise -- and whenever the plane fails
+    mid-operation -- a local dict is the labelled degraded fallback.
+    A plane failure on read returns the local value or ``None``: never
+    a false hit. ``plane`` is the credential-free plane label when the
+    fabric backend is in use, else ``None``.
     """
 
-    def __init__(self, storage: _CacheDict | None = None) -> None:
+    def __init__(self, storage: _CacheDict | None = None, fabric_client: Any = None, env: Any = None) -> None:
         self._store: dict[str, Any] = {}
         self._external = storage
+        self._env = env
+        self._fabric = fabric_client
+        self.plane: str | None = None
+        if self._fabric is None and storage is None:
+            try:
+                from swarm import fabric_cache as fc
+
+                self._fabric = fc.connect_from_env(env)
+            except Exception:
+                self._fabric = None
+        if self._fabric is not None:
+            self.plane = getattr(self._fabric, "plane_label", None)
         self.fabric_state = "unknown"
         self.backend = "local-fallback"
         self.hits = 0
         self.misses = 0
+        self._consult()
 
     def _consult(self) -> None:
-        self.fabric_state, self.backend = cache_backend()
+        if self._fabric is not None:
+            self.fabric_state, self.backend = cache_backend(self._env, client=self._fabric)
+            if self.backend == "fabric-cache":
+                self.plane = getattr(self._fabric, "plane_label", None)
+                return
+            self._fabric = None
+            self.plane = None
+            return
+        self.fabric_state, self.backend = cache_backend(self._env)
+
+    @staticmethod
+    def _fabric_key(key: str) -> str:
+        return f"verdict:{key}"
 
     def _get_raw(self, key: str) -> Any:
         if self._external is not None:
             return self._external.get(key)
+        if self._fabric is not None:
+            try:
+                return self._fabric.get_json(self._fabric_key(key))
+            except Exception:
+                self._fabric = None
+                self.plane = None
+                self.backend = "local-fallback"
+                self.fabric_state = "down"
         return self._store.get(key)
 
     def _put_raw(self, key: str, value: Any) -> None:
         if self._external is not None:
             self._external.put(key, value)
-        else:
-            self._store[key] = value
+            return
+        if self._fabric is not None:
+            try:
+                self._fabric.set_json(self._fabric_key(key), value)
+                return
+            except Exception:
+                self._fabric = None
+                self.plane = None
+                self.backend = "local-fallback"
+                self.fabric_state = "down"
+        self._store[key] = value
 
     def get(self, key: str) -> Any:
         """Cached verdict for ``key`` or ``None`` (counts hit/miss)."""
