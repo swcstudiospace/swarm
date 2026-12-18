@@ -83,6 +83,20 @@ fn bounded_json_enforces_depth_bytes_and_shape() {
 }
 
 #[test]
+fn json_depth_reports_over_deep_beyond_max() {
+    // Regression: json_depth must not cap at MAX_INPUT_DEPTH for over-deep
+    // values, or the post-parse check in parse_bounded_json stays dead code.
+    let over = format!(
+        "{}1{}",
+        "[".repeat(MAX_INPUT_DEPTH + 1),
+        "]".repeat(MAX_INPUT_DEPTH + 1)
+    );
+    let value: serde_json::Value = serde_json::from_str(&over).expect("valid json");
+    assert_eq!(json_depth(&value), MAX_INPUT_DEPTH + 1);
+    assert!(json_depth(&value) > MAX_INPUT_DEPTH);
+}
+
+#[test]
 fn tagged_passes_ok_and_err_and_contains_panics() {
     assert_eq!(tagged(|| Ok(7)), Ok(7));
     assert_eq!(

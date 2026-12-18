@@ -1,137 +1,28 @@
 {
-  "briefHash": "edbaae3e9a1eaa77aeed06cdd75d66813f7a314ab8cd0699feece995702ce5df",
+  "briefHash": "43f42d827ce9e8c7cf9d4ba66faffd6ec18e5b65b2bd971b5559963eca555466",
   "verdict": {
-    "briefHash": "edbaae3e9a1eaa77aeed06cdd75d66813f7a314ab8cd0699feece995702ce5df",
+    "briefHash": "43f42d827ce9e8c7cf9d4ba66faffd6ec18e5b65b2bd971b5559963eca555466",
     "repo": "swcstudiospace/swarm",
     "pr": 164,
-    "headSha": "a7db4a40208ab6ba58205003f1059bb776c1e928",
+    "headSha": "5312b80ae9295e606b6389a5f7842553baf30695",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 4,
-      "openMinors": 2,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "a7db4a40208ab6ba58205003f1059bb776c1e928",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/dependency_guards.py:_acquire admits the backstop half-open trial before _get_breaker; when _get_breaker raises E-CAPACITY for too many projects the backstop trial is never released and wedges s",
-        "body": "swarm/dependency_guards.py:_acquire admits the backstop half-open trial before _get_breaker; when _get_breaker raises E-CAPACITY for too many projects the backstop trial is never released and wedges subsequent backstop calls.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "a7db4a40208ab6ba58205003f1059bb776c1e928",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/project_fairness.py:FairProjectQueue._turns is never evicted and is included in the max_projects known set (set(_queues)|set(_turns)), so after 64 distinct projects have ever been served new pro",
-        "body": "swarm/project_fairness.py:FairProjectQueue._turns is never evicted and is included in the max_projects known set (set(_queues)|set(_turns)), so after 64 distinct projects have ever been served new projects are refused with E-CAPACITY even when all queues are empty.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "a7db4a40208ab6ba58205003f1059bb776c1e928",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/tool_audit.py:_SENSITIVE_MARKERS contains 'api_key'/'apikey' but not 'api-key', so _sensitive_key('api-key') is false and the secret value under that key is stored verbatim/redacted only by valu",
-        "body": "swarm/tool_audit.py:_SENSITIVE_MARKERS contains 'api_key'/'apikey' but not 'api-key', so _sensitive_key('api-key') is false and the secret value under that key is stored verbatim/redacted only by value scrub.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "a7db4a40208ab6ba58205003f1059bb776c1e928",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-nif/src/lib.rs:project() mints/obtains the scope for the caller-supplied name then authorize_requested(same name) which is tautological, existing_project() performs no authorization, and li",
-        "body": "crates/gsd-nif/src/lib.rs:project() mints/obtains the scope for the caller-supplied name then authorize_requested(same name) which is tautological, existing_project() performs no authorization, and list_projects() enumerates projects, so any NIF caller can read/submit/cancel/delete another project's threads with no caller-identity binding.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "a7db4a40208ab6ba58205003f1059bb776c1e928",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-nif/src/lib.rs"
-        },
-        "title": "NIF edge ProjectScope is tautological and existing_project performs no authorization, so any local/Elixir caller maps caller-supplied name to itself then unlocks full cross-project access.",
-        "body": "NIF edge ProjectScope is tautological and existing_project performs no authorization, so any local/Elixir caller maps caller-supplied name to itself then unlocks full cross-project access.\n\nChain: 1) Attacker calls list_projects/project_summary and enumerates victim project names. 2) Attacker calls poll/submit/cancel_thread/delete_thread/remove_project with victim name; each routes via existing_project which only validates syntax and does registry.get with no scope.authorize and no caller token. 3) open_thread path calls project() which get_or_create(name) mints a scope for that same requested name then authorize_requested(name) always succeeds, giving create/read/write even for fresh victim names. 4) Attacker reads payloads via poll, injects via submit, or destroys data via cancel_delete/remove_project, crossing tenant isolation with no credential.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: scope.rs admission-minted ProjectScope authorize/Authority model is never consulted at the NIF edge combined with the separate list_projects enumeration entry point introduced in the same change\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "a7db4a40208ab6ba58205003f1059bb776c1e928",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/project_fairness.py"
-        },
-        "title": "Unauthenticated project minting exhausts capped known-project sets that never evict, converting a per-registry capacity limit into a permanent global denial for legitimate new projects.",
-        "body": "Unauthenticated project minting exhausts capped known-project sets that never evict, converting a per-registry capacity limit into a permanent global denial for legitimate new projects.\n\nChain: 1) Attacker mints 64 distinct valid project names via unauthenticated NIF project()/open_thread, each admitted by ScopeAdmission and tracked in registry. 2) FairProjectQueue.add() counts known as queues union _turns and _turns entries are incremented on every next() but never evicted; DependencyGuards._check_project_cap_locked similarly counts breaker/bulkhead keys. 3) After 64 distinct projects have ever been served, add()/_get_breaker/_get_bulkhead raise E-CAPACITY for any new project even when queues are empty and registry projects are removed. 4) Legitimate tenant can never enqueue again without restart, so attacker achieves persistent cross-tenant starvation beyond a transient rate limit.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: FairProjectQueue._turns retention counted in max_projects plus NIF get_or_create minting without caller binding, two new subsystems that together produce a permanent lockout\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
@@ -141,7 +32,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 0 confidence 0.9"
+        "detail": "score 5 confidence 0.9"
       },
       {
         "stage": "claude",
@@ -151,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -166,12 +57,12 @@
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "0 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -270,28 +161,30 @@
         }
       ]
     },
-    "synthesisAt": 1797581385707,
-    "signature": "ab9f11bfb09024353f0616aa8abe7134651659b8df3dd6c5b8a0e009d99aa4cd"
+    "synthesisAt": 1797581974624,
+    "signature": "3fa957caa3d1b13ef233f3a1b36c6060b8c8f0d104d65446a591a266392e7eec"
   },
   "panelScore": {
-    "score": 0,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
-    "openMinors": 2,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 6,
+    "openMajors": 0,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
@@ -317,27 +210,14 @@
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "3 AI finding(s) after ceiling enforcement"
+      "detail": "0 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "crates/gsd-nif/src/lib.rs|security|NIF edge ProjectScope is tautological and existing_project performs no authorization, so any local/Elixir caller maps ca",
-      "swarm/project_fairness.py|security|Unauthenticated project minting exhausts capped known-project sets that never evict, converting a per-registry capacity ",
-      "|correctness|crates/gsd-nif/src/lib.rs:project() mints/obtains the scope for the caller-supplied name then authorize_requested(same n",
-      "|correctness|swarm/dependency_guards.py:_acquire admits the backstop half-open trial before _get_breaker; when _get_breaker raises E-",
-      "|correctness|swarm/project_fairness.py:FairProjectQueue._turns is never evicted and is included in the max_projects known set (set(_q",
-      "|correctness|swarm/tool_audit.py:_SENSITIVE_MARKERS contains 'api_key'/'apikey' but not 'api-key', so _sensitive_key('api-key') is fa"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-nif/src/lib.rs|security|The NIF edge does not bind caller identity to project scope: project() calls get_or_create() for the caller-supplied nam",
-      "crates/gsd-nif/src/lib.rs|security|Unauthenticated NIF enumeration plus tautological project authorization plus unauthenticated existing_project lookup yie",
-      "swarm/dependency_guards.py|correctness|DependencyGuards._acquire calls backstop.allow() before _get_breaker(), and the try/except that releases admitted trials",
-      "swarm/dependency_guards.py|security|Project-cap exhaustion in two independent queues combined with a backstop trial leak in DependencyGuards._acquire perman",
-      "swarm/project_fairness.py|correctness|FairProjectQueue counts _turns toward the max_projects cap in add(), but _turns entries are never evicted when a project",
-      "swarm/tool_audit.py|security|Opt-in caller scope check combined with hyphenated api-key redaction gap turns a no-scope tool invocation into persisten",
-      "swarm/tool_audit.py|security|_SENSITIVE_MARKERS contains 'api_key'/'apikey' but not 'api-key', and _sensitive_key() does a substring check on the low"
+      "crates/gsd-nif-core/src/lib.rs|correctness|json_depth returns MAX_INPUT_DEPTH (8) as soon as any node reaches depth 8 without traversing deeper levels, so a value "
     ]
   },
   "perLens": [
@@ -350,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 4,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -364,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -378,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-a7db4a40208a",
+    "runId": "ci-swcstudiospace/swarm-164-5312b80ae929",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

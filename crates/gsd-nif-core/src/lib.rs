@@ -96,6 +96,8 @@ pub fn check_payload_len(payload: &str) -> Result<(), String> {
 /// Returns the nesting depth of `value` (scalars are depth 0, one array/object is depth 1).
 pub fn json_depth(value: &Value) -> usize {
     // Iterative: avoids recursion so deep structures cannot overflow the stack.
+    // Early exit only past the cap so over-deep values still report above
+    // `MAX_INPUT_DEPTH`, keeping the caller's post-parse check reachable.
     let mut max = 0usize;
     let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
     while let Some((current, parent)) = stack.pop() {
@@ -103,7 +105,7 @@ pub fn json_depth(value: &Value) -> usize {
             Value::Array(items) => {
                 let depth = parent + 1;
                 max = max.max(depth);
-                if depth >= MAX_INPUT_DEPTH {
+                if depth > MAX_INPUT_DEPTH {
                     return depth;
                 }
                 stack.extend(items.iter().map(|v| (v, depth)));
@@ -111,7 +113,7 @@ pub fn json_depth(value: &Value) -> usize {
             Value::Object(map) => {
                 let depth = parent + 1;
                 max = max.max(depth);
-                if depth >= MAX_INPUT_DEPTH {
+                if depth > MAX_INPUT_DEPTH {
                     return depth;
                 }
                 stack.extend(map.values().map(|v| (v, depth)));
