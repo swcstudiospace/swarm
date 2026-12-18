@@ -87,7 +87,7 @@ def test_permanent_errors_and_non_swarm_exceptions_never_trip() -> None:
     assert guards.backstop_state("notion") == "closed"
     snap = next(i for i in guards.snapshot() if i.dependency == "notion")
     assert snap.failures_total == 0
-    assert snap.successes_total >= 6
+    assert snap.successes_total == 0
 
 
 def test_dedicated_bulkheads_per_project_and_dependency_are_isolated() -> None:
