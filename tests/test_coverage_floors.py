@@ -129,3 +129,79 @@ def test_shipped_config_has_no_invented_numbers():
         "ts": {"baseline": None, "floor": None, "report": "coverage/lcov.info"},
     }}
     assert Path(SCRIPTS / "ts" / "coverage_floors.ts").exists()
+
+
+def _args(**overrides):
+    values = {"config": None, "report_only": False, "baseline_report": None, "check_ratchet": None, "ratchet_decision": None}
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_report_only_measures_below_floor_without_failing(tmp_path):
+    (tmp_path / "coverage.json").write_text(json.dumps({"totals": {"percent_covered": 80.0}}), encoding="utf-8")
+    result = cf.run(
+        _args(report_only=True),
+        _ctx(tmp_path),
+    ) if (tmp_path / "coverage-floors.json").write_text(json.dumps({
+        "version": 1, "surfaces": {"python": {"baseline": 90.0, "floor": 90.0, "report": "coverage.json"}}
+    }), encoding="utf-8") else None
+    assert result is not None
+    assert result["status"] == "ok-with-notes"
+    assert result["surfaces"]["python"]["coverage_pct"] == 80.0
+    assert result["surfaces"]["python"]["status"] == "below-floor"
+    assert any("report-only" in note for note in result["notes"])
+
+
+def test_baseline_report_records_measured_values_only_and_does_not_arm(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "coverage.json").write_text(json.dumps({"totals": {"percent_covered": 12.5}}), encoding="utf-8")
+    config = {"version": 1, "surfaces": {
+        "python": {"baseline": None, "floor": None, "report": "coverage.json"},
+        "rust": {"baseline": None, "floor": None, "report": "lcov.info"},
+    }}
+    (tmp_path / "coverage-floors.json").write_text(json.dumps(config), encoding="utf-8")
+    result = cf.run(_args(baseline_report="baseline.json"), _ctx(tmp_path))
+    assert result["status"] == "ok-with-notes"
+    raw = json.loads((tmp_path / "baseline.json").read_text(encoding="utf-8"))
+    assert raw["schema"] == "coverage-baseline/v1"
+    assert raw["report_only"] is True and raw["floors_armed"] is False
+    assert raw["surfaces"]["python"]["measured"] == 12.5
+    assert raw["surfaces"]["python"]["floor"] is None
+    assert raw["surfaces"]["rust"]["measured"] is None and raw["surfaces"]["rust"]["status"] == "report-missing"
+    # The config itself is untouched: no invented baselines or armed floors.
+    assert json.loads((tmp_path / "coverage-floors.json").read_text(encoding="utf-8")) == config
+
+
+def test_ratchet_guard_refuses_unapproved_lower_and_arming_and_allows_with_decision(tmp_path):
+    current = {"version": 1, "surfaces": {"python": {"baseline": 80.0, "floor": 80.0, "report": "coverage.json"}}}
+    (tmp_path / "coverage-floors.json").write_text(json.dumps(current), encoding="utf-8")
+    (tmp_path / "lower.json").write_text(json.dumps({
+        "version": 1, "surfaces": {"python": {"baseline": 75.0, "floor": 75.0, "report": "coverage.json"}}
+    }), encoding="utf-8")
+    refused = cf.run(_args(check_ratchet="lower.json"), _ctx(tmp_path))
+    assert refused["status"] == "fail"
+    assert refused["ratchet_violations"]
+
+    decision = {"schema": "coverage-floor-decision/v1", "approved_by": "owner-test", "reason": "measured regression",
+                "surfaces": {"python": {"from": 80.0, "to": 75.0}}}
+    (tmp_path / "decision.json").write_text(json.dumps(decision), encoding="utf-8")
+    allowed = cf.run(_args(check_ratchet="lower.json", ratchet_decision="decision.json"), _ctx(tmp_path))
+    assert allowed["status"] == "ok" and allowed["ratchet_violations"] == []
+
+    (tmp_path / "raise.json").write_text(json.dumps({
+        "version": 1, "surfaces": {"python": {"baseline": 90.0, "floor": 90.0, "report": "coverage.json"}}
+    }), encoding="utf-8")
+    raised = cf.run(_args(check_ratchet="raise.json"), _ctx(tmp_path))
+    assert raised["status"] == "ok"
+
+    # Arming a null floor requires a recorded owner decision too (HITL-03 careful mode).
+    (tmp_path / "coverage-floors.json").write_text(json.dumps({"version": 1, "surfaces": {
+        "python": {"baseline": None, "floor": None, "report": "coverage.json"}
+    }}), encoding="utf-8")
+    arm_refused = cf.run(_args(check_ratchet="raise.json"), _ctx(tmp_path))
+    assert arm_refused["status"] == "fail"
+    arm_decision = {"schema": "coverage-floor-decision/v1", "approved_by": "owner-test", "reason": "baseline sign-off",
+                    "surfaces": {"python": {"from": None, "to": 90.0}}}
+    (tmp_path / "arm-decision.json").write_text(json.dumps(arm_decision), encoding="utf-8")
+    arm_allowed = cf.run(_args(check_ratchet="raise.json", ratchet_decision="arm-decision.json"), _ctx(tmp_path))
+    assert arm_allowed["status"] == "ok"
