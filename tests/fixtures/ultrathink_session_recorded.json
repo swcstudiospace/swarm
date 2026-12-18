@@ -1,0 +1,70 @@
+{
+  "recorded_from": "/root/.omp/agent/ultrathink/sessions/01a204be-6bd0-73d8-951f-4a9f182c9203.json",
+  "source_sha256": "f86a15641199249f25d2387646e7e7642c3ee9ca4b71b8ee9ebda37a8bfec257",
+  "extraction": "sessionId, plan.graphId, graph.goal and per-node id/title/kind/dependsOn copied verbatim from the recorded Ultrathink session file; thinking/conclusion prose omitted",
+  "sessionId": "01a204be-6bd0-73d8-951f-4a9f182c9203",
+  "graphId": "ut-9d9ac2fb4f-28374980",
+  "graph": {
+    "goal": "Orchestrate outstanding GSD milestones phase-by-phase with enterprise-grade quality, Linear-Notion tracking fidelity, HITL blockers, green-CI PRs to Main, and narrow FSM plus Graph plugin optimisations for Omp.",
+    "nodes": [
+      {
+        "id": "n1",
+        "title": "Ground outstanding work and repo truth",
+        "kind": "understand",
+        "dependsOn": []
+      },
+      {
+        "id": "n2",
+        "title": "Decompose autonomous phase machine",
+        "kind": "decompose",
+        "dependsOn": [
+          "n1"
+        ]
+      },
+      {
+        "id": "n3",
+        "title": "Define quality and patterns bar",
+        "kind": "generate",
+        "dependsOn": [
+          "n1"
+        ]
+      },
+      {
+        "id": "n4",
+        "title": "Compare tracking and merge options",
+        "kind": "compare",
+        "dependsOn": [
+          "n1"
+        ]
+      },
+      {
+        "id": "n5",
+        "title": "Expose blockers and ambiguities",
+        "kind": "critique",
+        "dependsOn": [
+          "n1",
+          "n2"
+        ]
+      },
+      {
+        "id": "n6",
+        "title": "Refine FSM graph and Omp optimisation",
+        "kind": "refine",
+        "dependsOn": [
+          "n3",
+          "n4"
+        ]
+      },
+      {
+        "id": "n7",
+        "title": "Synthesize wave execution plan",
+        "kind": "synthesize",
+        "dependsOn": [
+          "n2",
+          "n5",
+          "n6"
+        ]
+      }
+    ]
+  }
+}
