@@ -17,7 +17,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gsd_failure::BreakerConfig;
-use gsd_nif_core::{check_id, check_payload_len, tagged, validate_project_name, version_payload};
+use gsd_nif_core::{
+    check_id, check_payload_len, parse_bounded_json, tagged, validate_project_name,
+    version_payload,
+};
 use gsd_pool::{ChatRuntimeConfig, SubmitOutcome};
 use gsd_server::projects::{Project, ProjectConfig, ProjectRegistry, TicketStatus};
 use serde_json::json;
@@ -45,9 +48,12 @@ fn registry() -> Result<Arc<ProjectRegistry>, String> {
 }
 
 /// Returns the named project, creating it on first use, or its wire-coded error.
+/// The caller-requested name is authorized against the project's minted scope.
 fn project(name: &str) -> Result<Arc<Project>, String> {
     let name = validate_project_name(name)?;
-    registry()?.get_or_create(&name).map_err(|e| e.message())
+    let obtained = registry()?.get_or_create(&name).map_err(|e| e.message())?;
+    obtained.authorize_requested(&name).map_err(|e| e.message())?;
+    Ok(obtained)
 }
 
 /// Returns an existing project without creating one, or a wire-coded error.
@@ -171,6 +177,12 @@ pub fn submit(
         check_id("msg_id", msg_id)?;
         check_id("session_id", session_id)?;
         check_payload_len(payload)?;
+        // Enforce the advertised MAX_INPUT_DEPTH cap at the edge: JSON-shaped
+        // payloads must parse within the depth/byte bounds; opaque plain-text
+        // payloads (no `{`/`[` lead) stay size-capped only.
+        if matches!(payload.trim_start().as_bytes().first(), Some(b'{') | Some(b'[')) {
+            parse_bounded_json(payload)?;
+        }
         let project = existing_project(project_name)?;
         let outcome = project
             .submit(thread_id, msg_id, session_id, payload)

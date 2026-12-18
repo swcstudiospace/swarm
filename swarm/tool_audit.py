@@ -246,8 +246,11 @@ def resolve_tool(
     tool_name: str,
     *,
     available: Iterable[str] | None = None,
+    caller_scopes: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """Looks up a tool in the capability manifest; fails fast naming the missing capability."""
+    """Looks up a tool; fails fast on unknown/unavailable and, when
+    ``caller_scopes`` is given, when none of the caller's scopes is in the
+    entry's ``permitted_callers`` (the catalog's ``required_scopes``)."""
     tools = manifest.get("tools")
     if not isinstance(tools, list):
         raise SwarmError(ErrorCode.E_CONTRACT, "capability manifest has no tools list")
@@ -271,6 +274,25 @@ def resolve_tool(
             tool=tool_name,
             missing_capability=tool_name,
         )
+    permitted = entry.get("permitted_callers")
+    effective_scopes = caller_scopes
+    if effective_scopes is None:
+        effective_scopes = []
+    if effective_scopes is not None:
+        permitted = entry.get("permitted_callers")
+        allowed = (
+            {item for item in permitted if isinstance(item, str)}
+            if isinstance(permitted, list)
+            else set()
+        )
+        given = {item for item in caller_scopes if isinstance(item, str)}
+        if not allowed or not (given & allowed):
+            raise SwarmError(
+                ErrorCode.E_POLICY,
+                f"tool {tool_name!r} requires caller scope in {sorted(allowed)} (missing capability)",
+                tool=tool_name,
+                missing_capability=tool_name,
+            )
     if available is not None and tool_name not in set(available):
         raise SwarmError(
             ErrorCode.E_DEP,

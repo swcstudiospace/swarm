@@ -263,8 +263,14 @@ impl Project {
     }
 
     /// Admits one call through the project's circuit breaker.
+    pub fn authorize_requested(&self, requested: &str) -> Result<(), ProjectError> {
+        let id = ProjectId::parse(requested)?;
+        self.scope.authorize(&id)
+    }
+
     fn guard(&self) -> Result<(), ProjectError> {
-        if self.breaker.allow(&self.name) {
+        self.authorize_requested(&self.name.clone())?;
+        if self.breaker.allow(self.scope.project_name()) {
             Ok(())
         } else {
             Err(ProjectError::CircuitOpen {

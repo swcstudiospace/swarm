@@ -1,16 +1,16 @@
 {
-  "briefHash": "f56fdf476f74cce2f7de1314d774d281c281a414b328f98d5c93ef02d7478248",
+  "briefHash": "62f616be999f915801adb05c3bac93fdb1ff8c83852eac65ba5d1ea7059c5762",
   "verdict": {
-    "briefHash": "f56fdf476f74cce2f7de1314d774d281c281a414b328f98d5c93ef02d7478248",
+    "briefHash": "62f616be999f915801adb05c3bac93fdb1ff8c83852eac65ba5d1ea7059c5762",
     "repo": "swcstudiospace/swarm",
     "pr": 164,
-    "headSha": "55f7b80d564c0a92101b73f18f5aa76682be9e8b",
+    "headSha": "b38a2b9359bc786b2d40e3095f8f3a7b03501cc5",
     "round": 1,
     "score": {
-      "score": 1,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
+      "openMajors": 0,
       "openMinors": 2,
       "openNits": 0,
       "minorDeduction": 1,
@@ -25,12 +25,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "55f7b80d564c0a92101b73f18f5aa76682be9e8b",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/dependency_guards.py _acquire after CircuitBreaker.allow succeeds does not release a half-open probe when bulkhead acquire fails, violating the documented release invariant and wedging the circu",
-        "body": "swarm/dependency_guards.py _acquire after CircuitBreaker.allow succeeds does not release a half-open probe when bulkhead acquire fails, violating the documented release invariant and wedging the circuit in CircuitOpen after saturation",
+        "headSha": "b38a2b9359bc786b2d40e3095f8f3a7b03501cc5",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/dependency_guards.py"
+        },
+        "title": "Unbounded per-project state allocation on caller-supplied project strings (dependency guards + fair queue memory exhaustion). No single piece is the hole: per-project breakers/bulkheads and queues are",
+        "body": "Unbounded per-project state allocation on caller-supplied project strings (dependency guards + fair queue memory exhaustion). No single piece is the hole: per-project breakers/bulkheads and queues are correct in isolation, but the Python edge imposes no cardinality cap (unlike the Rust max_projects=64) while every new project name allocates persistent objects, so attacker-controlled cardinality becomes memory/CPU exhaustion.\n\nChain: 1) Attacker supplies distinct project names to DependencyGuards.guard(dependency, project) and/or FairProjectQueue.add(project, task_id); _require_project/add only require a non-empty string, with no allowlist, count cap or reuse check. 2) _get_breaker/_get_bulkhead immediately create and cache a CircuitBreaker and Bulkhead in self._breakers/self._bulkheads, and FairProjectQueue.add caches a deque in self._queues/self._order. 3) The Rust registry caps projects at 64, but the Python guards/queue have no equivalent limit and no eviction; snapshot()/depth() iterate all cached pairs. 4) Attacker loops millions of unique names (e.g. enumerated via list_projects then invented variants through the NIF/HTTP project_name parameter), growing resident memory and snapshot cost without bound. 5) Legitimate projects then suffer slow guard acquisition and restart/OOM, a denial-of-service no individual allocator site shows alone.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: FairProjectQueue.add/_queues and DependencyGuards._breakers/_bulkheads/_get_breaker/_get_bulkhead both allocate persistent per-project state keyed only by the non-empty project string with no cap or eviction.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,71 +46,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "55f7b80d564c0a92101b73f18f5aa76682be9e8b",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/dependency_guards.py tests/test_dependency_guards.py test_permanent_errors_and_non_swarm_exceptions_never_trip asserts successes_total >= 6 for neutral E_INPUT/RuntimeError outcomes while swarm/",
-        "body": "swarm/dependency_guards.py tests/test_dependency_guards.py test_permanent_errors_and_non_swarm_exceptions_never_trip asserts successes_total >= 6 for neutral E_INPUT/RuntimeError outcomes while swarm/dependency_guards.py _release makes non-tripping outcomes neutral (pass), contradicting the neutral-counter contract",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "55f7b80d564c0a92101b73f18f5aa76682be9e8b",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/scope.rs ProjectScope::authorize and resolve_project_root/resolve_relative have no production caller in the diff (only crates/gsd-server/tests/isolation.rs); crates/gsd-nif/src/l",
-        "body": "crates/gsd-server/src/scope.rs ProjectScope::authorize and resolve_project_root/resolve_relative have no production caller in the diff (only crates/gsd-server/tests/isolation.rs); crates/gsd-nif/src/lib.rs project/existing_project and Project::guard trust caller-supplied project_name after validate_project_name/ProjectId::parse format check only, so the isolation claimed in docs/rust-server.md is minted but never enforced",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "55f7b80d564c0a92101b73f18f5aa76682be9e8b",
+        "headSha": "b38a2b9359bc786b2d40e3095f8f3a7b03501cc5",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "crates/gsd-nif/src/lib.rs"
+          "path": "crates/gsd-nif-core/src/lib.rs"
         },
-        "title": "ProjectScope minted but never enforced at NIF/HTTP edge; caller-supplied project_name treated as authority after format check only enabling cross-project read/write/DoS.",
-        "body": "ProjectScope minted but never enforced at NIF/HTTP edge; caller-supplied project_name treated as authority after format check only enabling cross-project read/write/DoS.\n\nChain: 1) ScopeAdmission::admit mints ProjectScope and ProjectScope::authorize returns CrossProject, Project carries scope via Project::scope(). 2) Project::guard only checks breaker.allow by name, ProjectRegistry never calls authorize. 3) NIF project()/existing_project() only call validate_project_name then registry get/get_or_create. 4) Attacker calls list_projects to enumerate victim names. 5) Attacker calls submit/poll/cancel_thread/delete_thread/circuit_reset with victim project_name and no victim scope, receiving victim Project pool/breaker/tickets. 6) Attacker exfiltrates payloads via poll, injects via submit/open_thread, denies service via cancel/delete/circuit_reset, bypassing claimed isolation.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"scope.rs authorize/resolve have no production caller (only isolation tests); NIF lib.rs project()/existing_project() authorize by name alone\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "55f7b80d564c0a92101b73f18f5aa76682be9e8b",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/tool_audit.py"
-        },
-        "title": "Unenforced capability scopes plus key-name-only audit redaction let any caller invoke scoped tools and persist secrets in audit log under benign keys.",
-        "body": "Unenforced capability scopes plus key-name-only audit redaction let any caller invoke scoped tools and persist secrets in audit log under benign keys.\n\nChain: 1) build_tool_scope_catalog records per-tool required_scopes/limits into docs/capability-scopes.json. 2) resolve_tool only checks manifest tools list and serving_layers, never compares caller scopes to required_scopes, so scope check is catalog-only. 3) redact_payload redacts only keys containing token/secret/password/authorization/api_key/apikey/cookie and replaces values in explicit secrets list. 4) AuditLog with default secrets=() and AuditedCall with secrets=() pass empty secret list, so secret value under non-sensitive key e.g. note is stored verbatim. 5) Attacker invokes tool with secret-bearing payload under benign key, tool runs without scope check, AuditLog.record writes secret plaintext to events JSONL. 6) Anyone reading audit log harvests credentials, turning scoped-tool invocation into persistent secret exfiltration.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"capability_scopes.py catalogs required_scopes without enforcement in resolve_tool; tool_audit.py _sensitive_key substring allowlist plus empty default secrets list in AuditLog.record\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Dead JSON depth cap at the NIF edge plus panic-only containment allows deeply-nested payload DoS that the advertised 1 MiB byte cap cannot stop. The depth limit and the catch_unwind wrapper each look ",
+        "body": "Dead JSON depth cap at the NIF edge plus panic-only containment allows deeply-nested payload DoS that the advertised 1 MiB byte cap cannot stop. The depth limit and the catch_unwind wrapper each look sound alone; the chain is that the only depth-enforcing parser is never invoked on untrusted input and stack overflow is not a catchable panic.\n\nChain: 1) gsd-nif-core defines MAX_INPUT_DEPTH=8 and parse_bounded_json (byte cap plus json_depth check) and docs/phoenix-control-plane.md advertises depth<=8, bytes<=1 MiB as enforced. 2) The NIF edge in crates/gsd-nif/src/lib.rs (submit/open_thread/poll/cancel_thread/delete_thread) never calls parse_bounded_json; it only calls check_id/check_payload_len (bytes only), so the depth check is dead code at the trust boundary. 3) Attacker sends a payload within the 1 MiB byte cap but with nesting depth >>8 (e.g. ~hundreds of thousands of '[' or nested objects). check_payload_len passes. 4) The payload is forwarded to downstream JSON consumers (pool/Elixir/Python parsers) that parse without the 8-depth limit; recursive deserialization recurses proportional to depth and can overflow the stack. 5) gsd_nif_core::tagged/catch_unwind only converts a Rust panic into E-INTERNAL; stack exhaustion aborts/segfaults the BEAM node rather than unwinding, defeating the stated panic containment and yielding a crash/DoS the byte cap and panic wrapper individually do not prevent.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: parse_bounded_json/MAX_INPUT_DEPTH are defined and tested in gsd-nif-core (and absent from every gsd-nif call site), while submit calls check_payload_len only; tagged is catch_unwind-only with no stack-depth guard.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -119,12 +68,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "12 parts across 57 files"
+        "detail": "12 parts across 59 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 3 confidence 0.7"
+        "detail": "score 5 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -144,7 +93,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (60 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -253,14 +202,14 @@
         }
       ]
     },
-    "synthesisAt": 1797575999153,
-    "signature": "c1f3f7745353d9897e4dbe8536df5dbefe1eb68b3219a58731d0c97b2f74f0a4"
+    "synthesisAt": 1797579955728,
+    "signature": "5e44870c4df6ba2f88073b1a240e01093273e7020f0e06bf43ceee86dc6e2476"
   },
   "panelScore": {
-    "score": 1,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
+    "openMajors": 0,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -271,13 +220,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1.5,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 1,
+    "openMajors": 6,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 0,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -295,7 +244,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (60 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -306,17 +255,16 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-nif/src/lib.rs|security|ProjectScope minted but never enforced at NIF/HTTP edge; caller-supplied project_name treated as authority after format ",
-      "swarm/tool_audit.py|security|Unenforced capability scopes plus key-name-only audit redaction let any caller invoke scoped tools and persist secrets i",
-      "|correctness|crates/gsd-server/src/scope.rs ProjectScope::authorize and resolve_project_root/resolve_relative have no production call",
-      "|correctness|swarm/dependency_guards.py _acquire after CircuitBreaker.allow succeeds does not release a half-open probe when bulkhead",
-      "|correctness|swarm/dependency_guards.py tests/test_dependency_guards.py test_permanent_errors_and_non_swarm_exceptions_never_trip ass"
+      "crates/gsd-nif-core/src/lib.rs|security|Dead JSON depth cap at the NIF edge plus panic-only containment allows deeply-nested payload DoS that the advertised 1 M",
+      "swarm/dependency_guards.py|security|Unbounded per-project state allocation on caller-supplied project strings (dependency guards + fair queue memory exhaust"
     ],
     "incumbentOnly": [
-      "crates/gsd-nif/src/lib.rs|security|Dead depth cap + catch_unwind-only containment = parser DoS bypass. gsd-nif-core advertises MAX_INPUT_DEPTH=8 via parse_",
-      "crates/gsd-nif/src/lib.rs|security|Unenforced isolation core + NIF name-authority = cross-project confused deputy. ScopeAdmission mints ProjectScope and Pr",
-      "swarm/tool_audit.py|security|Unenforced capability scopes + key-only redaction = low-scope tool invocation and secret persistence. capability_scopes.",
-      "tests/test_dependency_guards.py|test-quality|test_permanent_errors_and_non_swarm_exceptions_never_trip asserts successes_total >= 6 after only neutral outcomes, but "
+      "crates/gsd-nif-core/src/lib.rs|security|Dead depth cap plus length-only checks and catch_unwind-only containment enables parser resource-exhaustion DoS. gsd-nif",
+      "crates/gsd-nif-core/src/lib.rs|security|parse_bounded_json (MAX_INPUT_DEPTH=8) is defined in gsd-nif-core and tested but never called by crates/gsd-nif/src/lib.",
+      "crates/gsd-nif/src/lib.rs|security|Minted-but-never-enforced ProjectScope plus NIF name-authority enables cross-project read/write/delete. ScopeAdmission m",
+      "crates/gsd-server/src/scope.rs|security|ProjectScope::authorize, resolve_project_root/resolve_relative have no production caller (only isolation tests); Project",
+      "swarm/tool_audit.py|security|Unenforced capability scopes plus key-name-only audit redaction enables low-scope tool invocation and persistent secret ",
+      "swarm/tool_audit.py|security|resolve_tool only checks that the tool is in the manifest's tools list and has serving_layers (and available set); it ne"
     ]
   },
   "perLens": [
@@ -329,9 +277,9 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -357,7 +305,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-55f7b80d564c",
+    "runId": "ci-swcstudiospace/swarm-164-b38a2b9359bc",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
