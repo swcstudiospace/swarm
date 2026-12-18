@@ -15,11 +15,18 @@ local dict fallback (``backend == "local-fallback"``) -- the degraded
 mode, not the only mode -- and a plane failure never yields a false
 hit. Only verified verdicts are cached; failures are never cached.
 
-Deslop / prove-it outcomes are written as lane lessons via
-``swarm.lane_lessons.build_candidate`` into a profile-local store (the
-governed substrate write in ``lane_lessons.offer`` is not used — see
-``SUMMARY.md``). The next bundle on the same store recalls prior lessons
-in its recall pack.
+Deslop / prove-it outcomes are written as lane lessons at production
+time (E7, P-SPE-20 Phase 5): each candidate built by
+``swarm.lane_lessons.build_candidate`` is offered through the governed
+door (``lane_lessons.offer`` -> ``swarm.memory.memory_write``) first.
+Only when the governed door does not admit the lesson (unavailable,
+quarantined, proposal, conflict) does the profile-local store keep it,
+labelled ``storage == "local-fallback"`` with the governed state that
+refused it — the local store is the degraded fallback, not the primary
+path. Governed-admitted lessons are labelled ``storage == "governed"``
+with their entry id and the ``lane-writeback`` origin marker, and are
+recalled cross-session through governed memory search, not from the
+local store.
 
 Stdlib-only, typed. Imports of sibling ``swarm`` modules are lazy and
 defensive (as in ``swarm/fabric.py``) so this module also loads standalone
@@ -55,6 +62,7 @@ __all__ = [
     "cache_key",
     "cache_backend",
     "VerdictCache",
+    "GOVERNED_STATES",
     "LocalLessonStore",
     "BundleResult",
     "run_bundle",
@@ -294,21 +302,56 @@ class VerdictCache:
         self._put_raw(key, value)
 
 
+#: Governed offer states that mean the lesson lives behind the governed
+#: door (admitted, already present, or filed as a supersession proposal):
+#: the profile-local store must NOT also keep it as its own record.
+GOVERNED_STATES: tuple[str, ...] = ("ADMITTED", "CITED", "SUPERSESSION_CANDIDATE")
+
+
 class LocalLessonStore:
-    """Profile-local lane-lesson store built on ``lane_lessons`` candidates.
+    """Lane-lesson store: governed write-back first, local fallback second.
 
     ``write_outcome`` builds a structured candidate with
     ``swarm.lane_lessons.build_candidate`` (kind/scope/subject/capped
-    text) and keeps it locally; ``recall`` returns every prior lesson as
-    plain dicts for the next bundle's recall pack. The governed substrate
-    write (``lane_lessons.offer``) is deliberately not attempted here.
+    text) and offers it through the governed door
+    (``swarm.lane_lessons.offer``, injectable for tests). When the door
+    admits the lesson (state in :data:`GOVERNED_STATES`) the returned
+    lesson is labelled ``storage == "governed"`` with the governed
+    ``entry_id`` and the ``origin == "lane-writeback"`` provenance
+    marker, and only a citation is kept here (``governed``), never a
+    local copy. When the door does not admit it — unavailable,
+    quarantined, proposal, conflict, or the offer itself failing — the
+    lesson is kept in the profile-local store as the degraded fallback,
+    labelled ``storage == "local-fallback"`` with the governed state and
+    reason recorded. ``recall`` returns the local fallback lessons only:
+    governed lessons are recalled through governed memory search.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, offer_fn: Callable[..., Any] | None = None) -> None:
         self._lessons: list[dict[str, Any]] = []
+        self.governed: list[dict[str, Any]] = []
+        self._offer_fn = offer_fn
+
+    def _offer(self, candidate: Any) -> Any:
+        """Offer ``candidate`` through the governed door. Never raises."""
+        try:
+            if self._offer_fn is not None:
+                return self._offer_fn(candidate)
+            from swarm import lane_lessons as ll  # lazy, defensive
+
+            return ll.offer(candidate)
+        except Exception as exc:  # the door itself failed: degrade, labelled
+            from types import SimpleNamespace
+
+            return SimpleNamespace(
+                state="UNAVAILABLE",
+                entry_id=None,
+                reason=f"offer raised: {exc}",
+                idempotency_key="",
+            )
 
     def write_outcome(self, outcome: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Build + store a lesson from ``outcome``; ``None`` if no lesson."""
+        """Build + write back a lesson from ``outcome``; ``None`` if no lesson."""
         try:
             from swarm import lane_lessons as ll  # lazy, defensive
 
@@ -329,21 +372,47 @@ class LocalLessonStore:
                 "text": subject,
                 "correlation_id": str(outcome.get("correlation_id") or ""),
                 "task_id": str(outcome.get("task_id") or ""),
+                "origin": "lane-writeback",
+                "storage": "local-fallback",
+                "governed_state": "not-attempted",
+                "governed_reason": "no structured candidate to offer",
             }
+            self._lessons.append(lesson)
+            return lesson
+        lesson = {
+            "kind": candidate.kind,
+            "scope": candidate.scope,
+            "subject": candidate.subject,
+            "text": candidate.text,
+            "correlation_id": candidate.correlation_id,
+            "task_id": candidate.task_id,
+            "origin": "lane-writeback",
+        }
+        result = self._offer(candidate)
+        state = str(getattr(result, "state", "UNAVAILABLE") or "UNAVAILABLE")
+        lesson["governed_state"] = state
+        lesson["governed_reason"] = str(getattr(result, "reason", "") or "")
+        entry_id = getattr(result, "entry_id", None)
+        if isinstance(entry_id, str) and entry_id:
+            lesson["entry_id"] = entry_id
+        idem = getattr(result, "idempotency_key", "")
+        if isinstance(idem, str) and idem:
+            lesson["idempotency_key"] = idem
+        if state in GOVERNED_STATES:
+            lesson["storage"] = "governed"
+            self.governed.append(lesson)
         else:
-            lesson = {
-                "kind": candidate.kind,
-                "scope": candidate.scope,
-                "subject": candidate.subject,
-                "text": candidate.text,
-                "correlation_id": candidate.correlation_id,
-                "task_id": candidate.task_id,
-            }
-        self._lessons.append(lesson)
+            lesson["storage"] = "local-fallback"
+            self._lessons.append(lesson)
         return lesson
 
     def recall(self) -> tuple[dict[str, Any], ...]:
-        """All prior lessons, as the recall pack for the next bundle."""
+        """Local-fallback lessons, as the recall pack for the next bundle.
+
+        Governed lessons are deliberately absent here: they are recalled
+        through governed memory search (``swarm.memory.memory_query``),
+        which is what makes them visible across sessions.
+        """
         return tuple(self._lessons)
 
     def __len__(self) -> int:
@@ -365,6 +434,7 @@ class BundleResult:
     lanes_run: tuple[str, ...]
     lane_verdicts: dict[str, str] = field(default_factory=dict)
     lesson: dict[str, Any] | None = None
+    lesson_storage: str = ""  # "governed" | "local-fallback" | "" (no lesson)
     recall_pack: tuple[dict[str, Any], ...] = ()
     backend: str = "local-fallback"
     fabric_state: str = "unknown"
@@ -396,6 +466,8 @@ def run_bundle(
     lessons: LocalLessonStore | None = None,
     correlation_id: str = "",
     task_id: str = "",
+    repo: str = "",
+    graph_id: str = "",
 ) -> BundleResult:
     """Run one verification bundle (gate lanes) for ``diff``.
 
@@ -464,6 +536,8 @@ def run_bundle(
                 "correlation_id": correlation_id,
                 "task_id": task_id,
                 "agent": "pstack-profile",
+                **({"repo": repo} if repo else {}),
+                **({"graph_id": graph_id} if graph_id else {}),
             }
         )
         if lesson is not None:
@@ -484,6 +558,7 @@ def run_bundle(
         lanes_run=lane_names,
         lane_verdicts=lane_verdicts,
         lesson=lesson,
+        lesson_storage=str(lesson.get("storage") or "") if lesson else "",
         recall_pack=recall_pack,
         backend=cache.backend,
         fabric_state=cache.fabric_state,
