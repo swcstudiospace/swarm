@@ -7,6 +7,7 @@
  */
 import { type Bridge, type BridgeResult, type Script, SwarmToolError, writeInputFile } from "./bridge.ts";
 import { callingAgent, GATE_AGENTS, inPlanMode } from "./context.ts";
+import { settleEngagedFromPlan } from "./dispatch_outcome.ts";
 import { ORCHESTRATOR, SWARM_SLUGS } from "./guard.ts";
 import type { ExtensionContext, JsonSchema, ToolDefinition, ToolResult } from "./omp-api.ts";
 import { gitToplevel } from "./paths.ts";
@@ -370,7 +371,18 @@ export function buildTools(bridge: Bridge): SwarmTool[] {
     },
     mutating: true,
     async run(_toolCallId, params, signal, ctx) {
-      return planResult(await bridge({ script: "orch_plan", args: planArgs(ctx, params), cwd: ctx.cwd, signal }));
+      const res = await bridge({ script: "orch_plan", args: planArgs(ctx, params), cwd: ctx.cwd, signal });
+      // E2: the orchestrator's first real (non-dry-run) swarm_plan reconciles the steered decision
+      // that dispatched it — the engaged outcome record carries this plan's correlation id. Fail-open:
+      // outcome eventing never changes the plan result the model sees.
+      if (!params.dry_run && res.exitCode === 0 && typeof res.json.correlation_id === "string") {
+        try {
+          settleEngagedFromPlan(res.swarmDir, params.brief, res.json.correlation_id);
+        } catch {
+          // fail-open by design (see dispatch_outcome.ts)
+        }
+      }
+      return planResult(res);
     },
   });
 

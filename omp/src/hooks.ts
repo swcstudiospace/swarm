@@ -4,6 +4,8 @@
  *   hooks/user_prompt_submit.py mirrors classifyPrompt (D-10); tests/fixtures/classifier_prompts.json pins both.
  * - Engagement record (Phase 1): a deterministic structured decision plus a JSONL append
  *   (node:fs/node:crypto only in engagementRecord/appendEngagement; callers swallow failures).
+ * - Dispatch outcome (E2): what actually happened after the decision — engaged / not-engaged /
+ *   refused — is recorded by ./dispatch_outcome.ts in the same events.jsonl stream.
  * - Runtime part (Phase 7 OPEN-3 R1): swarm-slug sessions get the absolute runtime root, resolved in the handler
  *   with swarmRoot() (an fs existence check, never a spawn), so specialists find `scripts/` from any workspace.
  */

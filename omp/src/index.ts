@@ -12,6 +12,7 @@ import { verifyCapabilityManifestAtStartup } from "./capabilities.ts";
 import { swarmCommand } from "./commands.ts";
 import { callingAgent, inPlanMode, sessionAgent } from "./context.ts";
 import { GUARD_ERROR_PREFIX, type GuardFacts, guardToolCall, inSwarm, ORCHESTRATOR, parseSignerDenyPaths } from "./guard.ts";
+import { appendDispatchOutcome, DispatchOutcomeTracker, settleDispatchClose, targetsOrchestrator } from "./dispatch_outcome.ts";
 import { appendEngagement, engagementRecord, runtimeContext, swarmContext } from "./hooks.ts";
 import { realmCommand } from "./realm_command.ts";
 import { type BarEvent, createSwarmBar, type SwarmBarOptions } from "./swarm_bar.ts";
@@ -40,6 +41,21 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
     // the third bar is per session, like inflight: a sibling session never paints this session's rows
     const bar = createSwarmBar(pi, barOptions);
     const scoped: Bridge = (req) => bridge({ ...req, inflight });
+    // E2 dispatch outcome: this session's pending steered dispatch, settled by the handlers below
+    const dispatch = new DispatchOutcomeTracker();
+    // The .swarm dir holding this session's events.jsonl, or undefined when the cwd does not exist
+    // (a nonexistent cwd has no swarm dir: skip the event rather than create one; never spawn to resolve it)
+    const outcomeDir = (ctx: ExtensionContext): string | undefined =>
+      existsSync(ctx.cwd) ? (process.env.SWARM_DIR ? resolve(process.env.SWARM_DIR) : join(ctx.cwd, ".swarm")) : undefined;
+    // Close the pending dispatch against the stream (an engaged record may already be there); fail-open.
+    const closeDispatch = (ctx: ExtensionContext): void => {
+      try {
+        const dir = outcomeDir(ctx);
+        if (dir !== undefined && dispatch.hasPending) settleDispatchClose(dispatch, dir);
+      } catch {
+        // fail-open: outcome eventing never blocks the session
+      }
+    };
     for (const tool of buildTools(scoped)) pi.registerTool(tool);
     // ORCH-03 (D-11): the same scoped bridge, so session_shutdown also sweeps the command's python child
     pi.registerCommand("swarm", swarmCommand(pi, scoped, {}));
@@ -59,7 +75,8 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
     };
     const barEvent = (ctx: ExtensionContext, name: BarEvent): void => display(() => bar.event(ctx, name));
     // D-07: group-kill this session's in-flight python children when it ends (registration only, no I/O)
-    pi.on("session_shutdown", () => {
+    pi.on("session_shutdown", (_event, ctx) => {
+      closeDispatch(ctx);
       killInflight(inflight);
       display(() => bar.stop());
     });
@@ -73,6 +90,7 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
         if (name === "session_start") verifyCapabilityManifestAtStartup();
         // omp emits tool_execution_end for every outcome, including a call another extension blocked or an abort: unlike
         // tool_result it always arrives, so it is what settles a `task` row whose call never ran
+        if (name === "agent_end") closeDispatch(ctx);
         if (name === "tool_execution_end") {
           display(() => {
             const result = taskResult(event);
@@ -87,8 +105,8 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
     pi.on("before_agent_start", (event, ctx) => {
       barEvent(ctx, "before_agent_start");
       let result: BeforeAgentStartResult | undefined;
+      let hasTask: boolean | undefined;
       try {
-        let hasTask: boolean | undefined;
         try {
           hasTask = pi.getActiveTools().includes("task");
         } catch {
@@ -99,10 +117,13 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
         return undefined;
       }
       try {
-        // a nonexistent cwd has no swarm dir: skip the event rather than create one; never spawn to resolve it
-        if (existsSync(ctx.cwd)) {
-          const dir = process.env.SWARM_DIR ? resolve(process.env.SWARM_DIR) : join(ctx.cwd, ".swarm");
-          appendEngagement(engagementRecord(event, ctx, process.env), dir);
+        const dir = outcomeDir(ctx);
+        if (dir !== undefined) {
+          const record = engagementRecord(event, ctx, process.env);
+          appendEngagement(record, dir);
+          // E2: a steered decision opens a pending dispatch; the preflight steer settles refused at once
+          const immediate = dispatch.begin(record, { hasTask });
+          if (immediate !== null) appendDispatchOutcome(immediate, dir);
         }
       } catch {
         // fail-open: engagement eventing never blocks or rewrites the prompt
@@ -130,6 +151,20 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
         const signerReadPaths = parseSignerDenyPaths(env.SWARM_SIGNER_DENY_PATHS);
         const facts = { ...known, restricted, planMode: inPlanMode(ctx), hasTask, activeTools, env, cwd: ctx.cwd, home: homedir(), tmp: tmpdir(), runtimeRoots, signerReadPaths };
         const decision = guardToolCall(event, facts);
+        // E2: an orchestrator `task` call the guard blocks settles the pending dispatch refused; an accepted one is noted
+        if (event.toolName === "task" && dispatch.hasPending && targetsOrchestrator(event.input)) {
+          if (decision?.block) {
+            try {
+              const dir = outcomeDir(ctx);
+              const refused = dispatch.settleBlocked();
+              if (dir !== undefined && refused !== null) appendDispatchOutcome(refused, dir);
+            } catch {
+              // fail-open: outcome eventing never changes the guard decision
+            }
+          } else {
+            dispatch.noteTaskCall(event.input);
+          }
+        }
         // an accepted `task` call is the bar's last-resort row source (the bus and live.json are richer when present)
         if (!decision?.block && event.toolName === "task") display(() => bar.taskSpawn(ctx, event.input, event.toolCallId));
         return decision;
@@ -144,6 +179,24 @@ export function createSwarmExtension({ bridge, bar: barOptions }: SwarmExtension
         const result = taskResult(event);
         if (result) bar.taskResult(ctx, result.toolCallId, result.isError);
       });
+      // E2: a settled orchestrator `task` call decides the pending dispatch — an error is a refusal;
+      // a success is engaged only when the plan tool already reconciled it in the stream, else not-engaged
+      try {
+        const result = taskResult(event);
+        if (result && dispatch.hasPending && dispatch.taskSeen) {
+          const dir = outcomeDir(ctx);
+          if (dir !== undefined) {
+            if (result.isError) {
+              const refused = dispatch.settleTaskFailed();
+              if (refused !== null) appendDispatchOutcome(refused, dir);
+            } else {
+              settleDispatchClose(dispatch, dir);
+            }
+          }
+        }
+      } catch {
+        // fail-open: outcome eventing never changes a tool result
+      }
     });
   };
 }
