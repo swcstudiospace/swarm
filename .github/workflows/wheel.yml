@@ -95,6 +95,37 @@ jobs:
         run: |
           cd /tmp
           python -c "import swarm._native"
+      - name: native release-profile probe
+        run: |
+          cd /tmp
+          python - <<'PY' | tee /tmp/native-profile-report.txt
+          import json, time
+          from swarm._native_loader import load_native, native_build_report
+          started = time.perf_counter()
+          module = load_native()
+          import_ms = round((time.perf_counter() - started) * 1000.0, 3)
+          report = native_build_report(module)
+          call_name = next((n for n in ("graph_api_version", "wire_codes") if hasattr(module, n)), None)
+          call_ms = None
+          if call_name:
+              fn = getattr(module, call_name)
+              fn()
+              started = time.perf_counter()
+              for _ in range(1000):
+                  fn()
+              call_ms = round((time.perf_counter() - started) * 1000.0, 3)
+          report.update({"import_ms": import_ms, "call_name": call_name, "call_ms": call_ms})
+          print("NATIVE_PROFILE_REPORT=" + json.dumps(report, sort_keys=True))
+          assert report["profile"] == "release", report
+          assert report["bytes"] < 30_000_000, report
+          assert report["debug_info"] is False, report
+          PY
+      - name: upload native profile report
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-profile-release-report
+          path: /tmp/native-profile-report.txt
+          if-no-files-found: error
       - uses: actions/download-artifact@v4
         with:
           name: agent-swarm-smoke-sources
