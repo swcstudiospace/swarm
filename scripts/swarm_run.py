@@ -2144,6 +2144,21 @@ def _execute_one(store_path, task, agent, args, ctx, repo, leases, handoffs):
     if task["state"] != S.IN_PROGRESS.value:
         store.transition(tid, S.CLAIMED, reason=f"awarded to {agent['id']}")
         store.transition(tid, S.IN_PROGRESS, reason="lease started")
+    # E13 workbook-first dispatch enforcement: a workbook-bound task is dispatched only
+    # against a digest-verified dispatch ticket, and its tools are released (claim state
+    # ticketed -> tools-released) here, at claim time, before any session spawns. A ticket
+    # refusal fails the task instead of dispatching it — no ticket, no dispatch.
+    _fresh = store.get(tid)
+    if _fresh["notes_json"].get("workbook_ref"):
+        from swarm import workbook_dispatch as _wd
+
+        try:
+            _wd.issue_ticket(store, _fresh, agent_id=agent["id"])
+            _wd.release_tools(store, store.get(tid))
+        except SwarmError as e:
+            ctx.emit("workbook.dispatch.refused", {"task_id": tid, "agent": agent["id"], "reason": str(e)[:500]})
+            store.transition(tid, S.FAILED, reason=str(e)[:500])
+            return tid, agent["id"], "FAILED"
     # A01 is the only writer of notes.dry_run: dry-run gate rows record and count only on flagged tasks,
     # and a real dispatch clears a flag left by an earlier dry-run
     # running_deadline is wall-clock time a later process can see. While it is in the future the task is live and
