@@ -132,24 +132,32 @@ class WorkOrder:
 
     @classmethod
     def from_reply(cls, row: Mapping[str, Any]) -> WorkOrder:
-        ref = row.get("ref") if isinstance(row.get("ref"), Mapping) else {}
-        trigger = row.get("trigger") if isinstance(row.get("trigger"), Mapping) else {}
-        result = row.get("result") if isinstance(row.get("result"), Mapping) else None
+        raw_ref = row.get("ref")
+        ref: dict[str, Any] = dict(raw_ref) if isinstance(raw_ref, Mapping) else {}
+        raw_trigger = row.get("trigger")
+        trigger: dict[str, Any] = dict(raw_trigger) if isinstance(raw_trigger, Mapping) else {}
+        raw_result = row.get("result")
+        result: dict[str, Any] | None = dict(raw_result) if isinstance(raw_result, Mapping) else None
+
+        def _str(key: str) -> str | None:
+            value = row.get(key)
+            return value if isinstance(value, str) else None
+
         return cls(
             order_id=str(row.get("order_id") or ""),
             status=str(row.get("status") or ""),
             task=str(row.get("task") or ""),
             repo=str(row.get("repo") or ""),
             engine=str(row.get("engine") or ""),
-            ref=dict(ref),
-            head_sha=row.get("head_sha") if isinstance(row.get("head_sha"), str) else None,
-            trigger=dict(trigger),
-            requester=row.get("requester") if isinstance(row.get("requester"), str) else None,
-            claimed_by=row.get("claimed_by") if isinstance(row.get("claimed_by"), str) else None,
-            claimed_at=row.get("claimed_at") if isinstance(row.get("claimed_at"), str) else None,
-            opened_at=row.get("opened_at") if isinstance(row.get("opened_at"), str) else None,
-            closed_at=row.get("closed_at") if isinstance(row.get("closed_at"), str) else None,
-            result=dict(result) if result is not None else None,
+            ref=ref,
+            head_sha=_str("head_sha"),
+            trigger=trigger,
+            requester=_str("requester"),
+            claimed_by=_str("claimed_by"),
+            claimed_at=_str("claimed_at"),
+            opened_at=_str("opened_at"),
+            closed_at=_str("closed_at"),
+            result=result,
         )
 
 
@@ -466,7 +474,8 @@ class WakeConsumer:
         for row in rows:
             if not isinstance(row, Mapping):
                 continue
-            payload = row.get("payload") if isinstance(row.get("payload"), Mapping) else {}
+            raw_payload = row.get("payload")
+            payload: dict[str, Any] = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
             action = payload.get("action")
             if action not in actions:
                 continue
@@ -480,22 +489,28 @@ class WakeConsumer:
                 self._steering_cursor_ts = ts
             note = SteeringNote(
                 action=str(action),
-                payload=dict(payload),
+                payload=payload,
                 ts=ts,
                 session_id=str(row.get("session_id") or ""),
                 graph_id=str(row.get("graph_id") or payload.get("graph_id") or ""),
                 node_id=str(row.get("node_id") or payload.get("node_id") or ""),
             )
             notes.append(note)
-            self._guard(lambda note=note: runlog.emit("substrate.steering.observed", {
+            self._record_steering(note)
+        return notes
+
+    def _record_steering(self, note: SteeringNote) -> None:
+        def write() -> dict[str, Any]:
+            return runlog.emit("substrate.steering.observed", {
                 "action": note.action,
                 "graph_id": note.graph_id,
                 "node_id": note.node_id,
                 "session_id": note.session_id,
                 "ts": note.ts,
             }, source="substrate_wake", correlation_id=self._correlation_id,
-                root=self._root, state_dir=self._state_dir))
-        return notes
+                root=self._root, state_dir=self._state_dir)
+
+        self._guard(write)
 
     def wait_for_steering(
         self,
