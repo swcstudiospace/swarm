@@ -8,6 +8,13 @@ change is emitted through `swarm.runlog.emit` (redacted there) and mirrored into
 `events.jsonl`, so an in-session run (A01 driving `scripts/orch_status.py`, no scheduler process) also feeds the bar.
 `TaskStore.transition` calls `refresh_live` after a committed transition.
 
+E17 (SPE-46169's missing half): the stateless path also reads the store's genuine Workpool records (the `workpools`
+table, packed into the task-row statement — the refresh's statement budget is a pinned cost contract) for the
+snapshot's correlation. They land in the document as `pools` — one record per
+pool, with its FSM state, capacity, waves and per-lane task states — and the singular `pool` record is backed by the
+primary pool record (its real `pool_id`, capacity and FSM state, `source: "workpool"`) instead of the correlation-id
+synthesis. A correlation with no pool records keeps the synthesised projection exactly as before.
+
 Durations are ALWAYS differences of `Clock.monotonic()`; `wall()` only stamps display fields. The stateless path has no
 monotonic origin across processes, so it uses stored wall timestamps clamped at zero.
 """
@@ -466,13 +473,22 @@ def _reason_is_held(reason: dict[str, Any] | None) -> bool:
 
 def _document(counts: dict[str, int], stalled: int, runs: list[dict[str, Any]], *, empty: bool, correlation_id: str | None, seq: int,
               updated_wall: float, elapsed_s: float, max_parallel: int, effective_parallel: int,
-              degraded: dict[str, Any] | None, longest_waiting_s: float | None = None) -> dict[str, Any]:
+              degraded: dict[str, Any] | None, longest_waiting_s: float | None = None,
+              pools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """The `swarm.live.v1` document for counted runs: `runs` is the already ordered and capped list, `empty` says there are no runs.
 
     Migration: existing runs are projected as the single pool in `pool` — one record whose `pool_id` is the
     correlation id, whose capacity mirrors the swarm parallelism and whose `lanes` are the capped, ordered
     `runs`. `claims` is reserved (`[]`) for a future multi-pool scheduler; consumers must not infer claims
-    from lanes yet."""
+    from lanes yet.
+
+    E17: when `pools` carries genuine Workpool records for the correlation (the stateless path reads them
+    from the store's `workpools` table), the single pool is backed by the primary (earliest-formed) record
+    instead: its real `pool_id` and capacity, its FSM state as `workpool_state`, its graph id and waves, and
+    `source: "workpool"` saying where the record came from. The run-derived fields (state, lanes, stall
+    verdict) stay — they describe the lanes the pool record names. Every record also lands verbatim in the
+    document's `pools` list — a key present only when the correlation has pool records, so a pool-less
+    document keeps the pre-E17 shape byte for byte."""
     if empty:
         state = "idle"
     elif counts["running"] or counts["queued"] or counts["waiting"]:
@@ -509,6 +525,10 @@ def _document(counts: dict[str, int], stalled: int, runs: list[dict[str, Any]], 
     pool: dict[str, Any] = {"pool_id": correlation_id, "correlation_id": correlation_id, "capacity": max_parallel,
                             "effective_parallel": effective_parallel, "state": state, "lanes": lanes, "claims": [],
                             "stalled": pool_stalled, "stall_verdict": stall_verdict, "workflow_stage_projection": None}
+    if pools:
+        primary = pools[0]
+        pool.update({"pool_id": primary["pool_id"], "capacity": primary["capacity"], "source": "workpool",
+                     "workpool_state": primary["state"], "graph_id": primary["graph_id"], "waves": primary["waves"]})
     if pool_stalled:
         pool["stall_reason"] = "waiting_no_running"
     if stall_verdict == "held":
@@ -516,13 +536,16 @@ def _document(counts: dict[str, int], stalled: int, runs: list[dict[str, Any]], 
                            if isinstance(r.get("detail"), dict) and r["detail"].get("project")})
         if projects:
             pool["held_by"] = projects  # SW-9: the bar can say which project holds the pool
-    return {
+    doc: dict[str, Any] = {
         "schema": LIVE_SCHEMA, "correlation_id": correlation_id, "seq": seq, "updated_wall": updated_wall,
         "swarm": {"state": state, "elapsed_s": round(max(0.0, elapsed_s), 3), "max_parallel": max_parallel,
                   "effective_parallel": effective_parallel, **counts, "stalled": stalled, "degraded": degraded},
         "pool": pool,
         "runs": runs,
     }
+    if pools:
+        doc["pools"] = pools
+    return doc
 
 
 def build_snapshot(rows: list[dict[str, Any]], *, correlation_id: str | None, seq: int, updated_wall: float, elapsed_s: float,
@@ -1108,6 +1131,18 @@ def _read_tail(path: Path, max_bytes: int = TAIL_BYTES) -> list[dict[str, Any]]:
 #: The columns the derivation reads, in the order `derive_snapshot` unpacks them (the large JSON columns are never fetched).
 _TASKS_OF = ("SELECT task_id, state, depends_on, attempt, updated_at, created_at, agent_id, capability, parent_id FROM tasks "
              "WHERE correlation_id=? ORDER BY dag_depth, created_at")
+#: `_TASKS_OF` plus the correlation's Workpool records packed as one JSON column (E17): the pool feed rides the
+#: task-row statement itself, so a refresh keeps its constant statement count. The packed value is identical on
+#: every row (it is keyed by the correlation, not the task); `_load_tasks` reads it off the first row and strips
+#: the column, so task rows keep the `_TASKS_OF` shape. A store predating the `workpools` table makes this
+#: statement fail, and `_load_tasks` falls back to `_TASKS_OF` (an absent feed, not a derivation failure).
+_TASKS_OF_POOLED = (
+    "SELECT task_id, state, depends_on, attempt, updated_at, created_at, agent_id, capability, parent_id, "
+    "(SELECT json_group_array(json_object('pool_id', wp.pool_id, 'correlation_id', wp.correlation_id, "
+    "'graph_id', wp.graph_id, 'capacity', wp.capacity, 'state', wp.state, 'waves', wp.waves, "
+    "'created_at', wp.created_at, 'updated_at', wp.updated_at)) "
+    "FROM (SELECT * FROM workpools WHERE correlation_id=? ORDER BY created_at, pool_id) wp) "
+    "FROM tasks WHERE correlation_id=? ORDER BY dag_depth, created_at")
 #: Per task of one correlation, one row: (task_id, first ts, last ts, last reason, newest-CLAIMED transition id, its ts); the
 #: transition history is folded inside SQLite instead of being fetched row by row and folded in Python.
 _TRANSITIONS_OF = (
@@ -1117,11 +1152,15 @@ _TRANSITIONS_OF = (
     " JOIN transitions f ON f.id=a.first_id JOIN transitions l ON l.id=a.last_id LEFT JOIN transitions c ON c.id=a.claimed")
 
 
-def _load_tasks(db: Path, correlation_id: str | None, state_dir: Path, conn: sqlite3.Connection | None = None
+def _load_tasks(db: Path, correlation_id: str | None, state_dir: Path, conn: sqlite3.Connection | None = None,
+                pools_out: list[dict[str, Any]] | None = None
                 ) -> tuple[str | None, list[tuple[Any, ...]], dict[str, tuple[Any, ...]]]:
     """(correlation, task rows, transition summary by task) from `conn` or, without one, a read-only connection of its own;
     nothing when there is no store. A task row is the `_TASKS_OF` columns; a summary is `(first ts, last ts, last reason,
-    newest-CLAIMED transition id or None, its ts)` and is absent for a task without transitions."""
+    newest-CLAIMED transition id or None, its ts)` and is absent for a task without transitions.
+
+    `pools_out`, when a list is passed, is filled with the correlation's genuine Workpool records (E17, see
+    `_pool_records`) read by the same task-row statement — no extra statement, no extra connection."""
     if not db.exists():
         return correlation_id, [], {}
     own = conn is None
@@ -1138,19 +1177,53 @@ def _load_tasks(db: Path, correlation_id: str | None, state_dir: Path, conn: sql
                 correlation_id = None
         cur = conn.cursor()
         cur.row_factory = None  # plain tuples whatever the connection's factory is
+
+        def tasks_of(corr: str) -> list[tuple[Any, ...]]:
+            if pools_out is None:
+                return cur.execute(_TASKS_OF, (corr,)).fetchall()
+            try:
+                pooled = cur.execute(_TASKS_OF_POOLED, (corr, corr)).fetchall()
+            except sqlite3.Error:
+                return cur.execute(_TASKS_OF, (corr,)).fetchall()  # pre-workpools store: no pool feed
+            if pooled:
+                pools_out.extend(_pool_records(pooled[0][9]))
+            return [row[:9] for row in pooled]
+
         rows = []
         if correlation_id is not None:
-            rows = cur.execute(_TASKS_OF, (correlation_id,)).fetchall()
+            rows = tasks_of(correlation_id)
         if not rows:
             newest = cur.execute("SELECT correlation_id FROM tasks ORDER BY updated_at DESC LIMIT 1").fetchone()
             if newest is None:
                 return correlation_id, [], {}
             correlation_id = newest[0]
-            rows = cur.execute(_TASKS_OF, (correlation_id,)).fetchall()
+            rows = tasks_of(correlation_id)
         return correlation_id, rows, {t[0]: t[1:] for t in cur.execute(_TRANSITIONS_OF, (correlation_id,))}
     finally:
         if own:
             conn.close()
+
+
+def _pool_records(packed: str | None) -> list[dict[str, Any]]:
+    """Decode the Workpool records `_TASKS_OF_POOLED` packed into one task row (E17): one dict per pool —
+    the record as persisted (`pool_id`, FSM `state`, `capacity`, `waves`, the lane task ids flattened from
+    the waves, wall stamps) plus `source: "workpool"`. Oldest-formed first, so index 0 is the primary pool.
+    An empty pack (`[]`, or nothing) decodes to no records without a JSON decode — the steady-state refresh
+    over a pool-less store must stay decode-free."""
+    if not packed or packed == "[]":
+        return []
+    pools: list[dict[str, Any]] = []
+    for rec in _loads(packed, []):
+        if not isinstance(rec, dict):
+            continue
+        waves = _loads(rec.get("waves"), [])
+        lanes = [t for wave in waves if isinstance(wave, list) for t in wave if isinstance(t, str)]
+        pools.append({"pool_id": rec.get("pool_id"), "correlation_id": rec.get("correlation_id"),
+                      "graph_id": rec.get("graph_id"), "capacity": int(rec.get("capacity") or 0),
+                      "state": rec.get("state"), "waves": waves, "lanes": lanes,
+                      "created_at": float(rec.get("created_at") or 0.0),
+                      "updated_at": float(rec.get("updated_at") or 0.0), "source": "workpool"})
+    return pools
 
 
 _T = TypeVar("_T")
@@ -1168,7 +1241,9 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
                     correlation_id: str | None = None, stall_after_s: float | None = None,
                     conn: sqlite3.Connection | None = None) -> dict[str, Any]:
     """A `swarm.live.v1` document rebuilt, statelessly, from Task Store rows (mapped with `lifecycle.from_task_state`)
-    and the `events.jsonl` tail (activity and heartbeat). Runs without a scheduler process show up too.
+    and the `events.jsonl` tail (activity and heartbeat). Runs without a scheduler process show up too. The
+    store's Workpool records for the correlation feed the document's `pools` list and back its `pool` record
+    (E17) — the same stateless rebuild, so a restart re-derives the pool projection from the persisted records.
 
     The Task Store keeps wall timestamps only, so elapsed values here are wall differences clamped at zero;
     `Telemetry.snapshot` is the producer-monotonic variant. Writes nothing. `conn`, when given, is an open connection to
@@ -1182,7 +1257,8 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
         sdir = swarm_dir(root)
         db = sdir / "tasks.db"
     stall_after = stall_after_s if stall_after_s is not None else stall_after_default()
-    corr, tasks, trans = _load_tasks(db, correlation_id, sdir, conn)
+    pools: list[dict[str, Any]] = []
+    corr, tasks, trans = _load_tasks(db, correlation_id, sdir, conn, pools_out=pools)
     now_wall = clock.wall()
 
     events = _read_tail(sdir / "events.jsonl")
@@ -1293,10 +1369,13 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
     max_parallel = int((tick or {}).get("max_parallel") or _env_int("SWARM_MAX_PARALLEL", DEFAULT_MAX_PARALLEL))
     effective = int((tick or {}).get("effective_parallel") or max_parallel)
     elapsed = (max(ends) - min(starts)) if tasks else 0.0
+    for pool_rec in pools:  # each lane's current Task Store state, from the same rows the runs were derived from
+        pool_rec["lane_states"] = {task_id: state_of.get(task_id) for task_id in pool_rec["lanes"]}
     return _document(counts, stalled_count, runs, empty=not tasks, correlation_id=corr, seq=0, updated_wall=now_wall, elapsed_s=elapsed,
                      max_parallel=max_parallel, effective_parallel=effective, degraded=degraded,
                      longest_waiting_s=max((max(0.0, item[6] - item[4]) for item in light if item[2] is RunState.WAITING),
-                                           default=0.0))
+                                           default=0.0),
+                     pools=pools)
 
 
 def refresh_live(root: str | Path | None = None, *, db_path: str | Path | None = None, clock: Clock = SYSTEM_CLOCK,

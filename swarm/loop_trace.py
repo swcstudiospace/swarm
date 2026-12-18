@@ -36,15 +36,38 @@ ledger-backed (the X6 proof shape: an int ``seq`` on the record); records
 without one keep their local runlog file order as ``seq`` and are labelled
 ``seq_proxy: True``. A layer with no source data appears as
 ``{"layer": ..., "absent": True, "reason": ...}`` — never synthesized.
+
+Workpool spans (E17, SPE-46160's trace-side half): workpool lifecycle
+transitions are emitted by the Task Store in the same F1 envelope under
+``table="swarm.workpool"`` (see ``swarm.workpool`` / ``create_workpool`` /
+``transition_workpool``). :func:`pool_spans` assembles those records —
+bare F1 events or the ``loop.transition`` runlog records wrapping them —
+into spans on the ``swarm`` layer, one span per lifecycle transition,
+ordered by the events' ledger ``seq``; :func:`trace_for_pool` is the
+trace query over a real workpool run, folding the spans into the
+five-layer trace as the pool's ``swarm``-layer entries. Span assembly is
+a local projection over emitted records only: a span claims the
+transition its source event records, nothing about the ledger chain
+itself (the one-writer honesty rule of ``swarm.ledger_proof`` — Swarm
+mints no chain, and no span here claims one).
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Mapping
 
 from .errors import ErrorCode, SwarmError
 
-__all__ = ["LAYERS", "SOURCE_DOCS", "trace_for_node"]
+__all__ = [
+    "LAYERS",
+    "SOURCE_DOCS",
+    "WORKPOOL_TABLE",
+    "pool_spans",
+    "pool_spans_from_runlog",
+    "trace_for_node",
+    "trace_for_pool",
+]
 
 #: The five loop layers in canonical order (also the stable tiebreak order).
 LAYERS: tuple[str, ...] = ("ultrathink", "swarm", "workbook", "realm", "pstack")
@@ -54,7 +77,8 @@ SOURCE_DOCS: dict[str, str] = {
     "ultrathink": "phase_state table (<swarm_dir>/tasks.db) via phase_state_store; "
     "FSM JSON files via stage_projection.read_fsm_state + derive_lifecycle",
     "swarm": "runlog events.jsonl loop.transition events (table swarm.lifecycle/swarm.workflow) "
-    "via loop_contract.emit_transition; read via runlog.read_events",
+    "via loop_contract.emit_transition; read via runlog.read_events; workpool lifecycle "
+    "events (table swarm.workpool) assemble into spans via pool_spans / trace_for_pool",
     "workbook": "task-notes workbook_steps dict merged by validate_workbook_steps; "
     "per-step loop.transition events (table swarm.workbook)",
     "realm": "not persisted: pass realm.poll_lane_state return dicts in explicitly",
@@ -68,6 +92,10 @@ _ABSENT_REASONS: dict[str, str] = {
     "realm": "no poll record supplied (poll_lane_state is return-only, never persisted)",
     "pstack": "no host records supplied (no Swarm-readable pstack host source)",
 }
+
+#: The Loop Contract table the Task Store emits workpool lifecycle
+#: transitions under (``swarm.workpool`` in the F1 registry).
+WORKPOOL_TABLE = "swarm.workpool"
 
 
 def _records_for(layer: str, recs: Any) -> list[Mapping[str, Any]]:
@@ -145,3 +173,142 @@ def trace_for_node(
             present.append(_entry(layer, rec, i))
     present.sort(key=lambda e: (e["seq"], order[e["layer"]]))
     return present + absent
+
+
+# ---- workpool spans (E17) -----------------------------------------------------------------
+
+
+def _f1_event(rec: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The F1 transition event inside `rec`: the record itself when it is a
+    bare event (it names a ``table``), else the ``payload`` of a runlog
+    record wrapping one (``loop.transition`` via the default sink)."""
+    if rec.get("table") is not None or rec.get("kind") == "transition":
+        return rec
+    payload = rec.get("payload")
+    if isinstance(payload, Mapping) and (payload.get("table") is not None or payload.get("kind") == "transition"):
+        return payload
+    return None
+
+
+def pool_spans(events: Any, *, pool_id: str | None = None) -> list[dict[str, Any]]:
+    """Assemble workpool lifecycle spans from F1 transition records.
+
+    `events` is one record or a list of records — bare F1 events as built
+    by ``loop_contract.build_transition_event``, or runlog records
+    (``{"type": "loop.transition", "payload": <event>, "ts": ...}``) as
+    read back via ``runlog.read_events``. Only ``swarm.workpool`` events
+    whose entity is a workpool are assembled (further narrowed to
+    `pool_id` when given); every other record is ignored, never an error.
+
+    One span per lifecycle transition, ordered by the event's ledger
+    ``seq`` (records without an int ``seq`` keep input order as ``seq``
+    with ``seq_proxy: True``, the ``trace_for_node`` convention). A span
+    carries the pool id, the FSM ``event`` (``None`` on the entry span),
+    ``from`` / ``state`` (the transition's endpoints; ``from`` is ``None``
+    on the entry span), ``at`` (the wrapping runlog record's ``ts`` when
+    there is one, else the event's own ``at``), and the correlation /
+    graph ids the event cites — so consecutive spans chain:
+    ``spans[i + 1]["from"] == spans[i]["state"]`` for a complete lifecycle.
+    Spans are shaped as ``swarm``-layer records, so they feed
+    :func:`trace_for_node` directly. Pure: no reads, no writes.
+    """
+    if events is None:
+        raw: list[Mapping[str, Any]] = []
+    elif isinstance(events, Mapping):
+        raw = [events]
+    elif isinstance(events, (list, tuple)):
+        raw = [r for r in events if isinstance(r, Mapping)]
+    else:
+        raise SwarmError(ErrorCode.E_INPUT, "pool_spans: events must be a mapping or a list of mappings")
+    spans: list[dict[str, Any]] = []
+    for order, rec in enumerate(raw):
+        ev = _f1_event(rec)
+        if ev is None or ev.get("table") != WORKPOOL_TABLE:
+            continue
+        entity = ev.get("entity")
+        if not isinstance(entity, Mapping) or entity.get("kind") != "workpool":
+            continue
+        pid = entity.get("id")
+        if not isinstance(pid, str) or not pid:
+            continue
+        if pool_id is not None and pid != pool_id:
+            continue
+        seq = ev.get("seq")
+        ledger_backed = isinstance(seq, int) and not isinstance(seq, bool)
+        span: dict[str, Any] = {
+            "span_id": f"{pid}@{seq if ledger_backed else order}",
+            "pool_id": pid,
+            "layer": "swarm",
+            "origin": WORKPOOL_TABLE,
+            "event": ev.get("event"),
+            "from": ev.get("from"),
+            "state": ev.get("to"),
+            "at": rec.get("ts") if rec is not ev else ev.get("at"),
+            "seq": seq if ledger_backed else order,
+            "correlation_id": ev.get("correlation_id"),
+            "graph_id": ev.get("graph_id"),
+        }
+        if not ledger_backed:
+            span["seq_proxy"] = True
+        spans.append(span)
+    spans.sort(key=lambda s: s["seq"])
+    return spans
+
+
+def trace_for_pool(
+    correlation_id: str,
+    pool_id: str,
+    *,
+    events: Any = None,
+    ultrathink: Any = None,
+    workbook: Any = None,
+    realm: Any = None,
+    pstack: Any = None,
+) -> dict[str, Any]:
+    """The trace query over one workpool run: its lifecycle spans, folded
+    into the five-layer trace.
+
+    `events` is the run's record source for span assembly (see
+    :func:`pool_spans`); the remaining layer arguments are
+    :func:`trace_for_node`'s, for callers holding records for the pool's
+    other layers. Returns ``{"correlation_id", "pool_id", "spans",
+    "trace"}``: the spans in ledger order, and the five-layer trace whose
+    ``swarm`` entries are exactly those spans (the pool is the traced
+    entity, so the pool id is the trace's node id). Layers with no records
+    — including ``swarm`` when the run emitted no pool events — appear as
+    absent markers, never synthesized. Pure: no reads, no writes.
+    """
+    spans = pool_spans(events, pool_id=pool_id)
+    trace = trace_for_node(
+        correlation_id,
+        pool_id,
+        ultrathink=ultrathink,
+        swarm=spans,
+        workbook=workbook,
+        realm=realm,
+        pstack=pstack,
+    )
+    return {"correlation_id": correlation_id, "pool_id": pool_id, "spans": spans, "trace": trace}
+
+
+def pool_spans_from_runlog(
+    correlation_id: str,
+    pool_id: str,
+    *,
+    root: str | Path | None = None,
+    state_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """One pool's lifecycle spans, queried from the local runlog.
+
+    Reads ``loop.transition`` records for `correlation_id` via
+    ``runlog.read_events`` (the records the default F1 sink wrote when the
+    pool transitioned) and assembles them with :func:`pool_spans`. This is
+    a read of the local record only — the spans describe the emitted
+    events; they are not a ledger-chain claim (see the module docstring).
+    """
+    from . import runlog  # lazy: runlog sits below this module in the import order
+
+    records = runlog.read_events(
+        correlation_id=correlation_id, event_type="loop.transition", root=root, state_dir=state_dir
+    )
+    return pool_spans(records, pool_id=pool_id)
