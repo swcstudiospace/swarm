@@ -41,7 +41,13 @@ class _Resp:
 
 
 class FakeSubstrate:
-    """Stands in for substrate_client._open: /brief answers `brief`; MCP memory_search answers `entries`."""
+    """Stands in for substrate_client._open: /brief answers `brief`; MCP tools answer by name.
+
+    memory_search answers `entries`; docs_search answers a fresh docs
+    reply and corpus_status a fresh manifest status (E9: the brief also
+    measures the docs plane, so the fake must model it — fresh, so the
+    full-brief test keeps its no-degradation expectation).
+    """
 
     def __init__(self, entries=(), brief="# Run context\n- decided: postgres\n"):
         self.entries = list(entries)
@@ -53,8 +59,21 @@ class FakeSubstrate:
         if path == "/brief":
             return _Resp(self.brief)
         assert path == "/mcp", path
+        tool = body["params"]["name"]
+        if tool == "docs_search":
+            payload = {"chunks": [{"title": "Recall guide", "source_url": "docs/recall.md", "heading_path": "",
+                                   "commit": "abc", "snippet": "recall packs are advisory", "score": 1,
+                                   "document_id": "d1", "chunk_id": "c1"}],
+                       "corpus_root": "root1", "corpus_count": 3}
+        elif tool == "corpus_status":
+            from datetime import datetime, timezone
+            payload = {"total": 3, "active": 3, "tombstoned": 0, "quarantined": 0,
+                       "lastIngestAt": datetime.now(timezone.utc).isoformat(),
+                       "lagSeconds": 0, "manifestVersion": 7}
+        else:
+            payload = self.entries
         rpc = {"jsonrpc": "2.0", "id": body["id"],
-               "result": {"content": [{"type": "text", "text": json.dumps(self.entries)}]}}
+               "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
         return _Resp(json.dumps(rpc))
 
 
@@ -106,6 +125,10 @@ def test_full_brief_joins_context_and_recall_without_degradation(serve):
     assert "## Brief context" in brief["section"]
     assert "## Recall" in brief["section"]
     assert ENTRY["text"] in brief["section"]
+    assert brief["docs"]["source"] == "docs"
+    assert brief["docs"]["freshness"]["state"] == "fresh"
+    assert brief["docs"]["freshness"]["item_count"] == 3
+    assert "## Docs" in brief["section"]
 
 
 def test_substrate_off_brief_is_empty_and_labelled():
