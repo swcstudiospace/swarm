@@ -530,6 +530,12 @@ Only a run with hundreds of ready tasks that all declare `notes.claims` gains fr
 | `notes.claims` | none | `select_batch` | Task notes: file claims (section 4) |
 | `SWARM_CLAIMS_ENGINE` | `python` | `swarm/claims.py` (`make_claim_table`, called by `Scheduler`) | Opt-in, default python, no flip: `rust` decides file-claim conflicts in `swarm._native.ClaimTable` through `NativeClaimTable` (same results, held view, first conflict owner and idempotent release as the Python table). Unset, empty or `python` uses Python; any other value warns once and uses Python; `SWARM_PURE_PYTHON=1` wins (one warning); a missing or stale extension falls back when the table is built, a native error later falls back in mid-run keeping the claims held, one warning per reason per process. CPU of 50 single-claim acquires: 2.2 ms Python (11.9 ms on first sight), 0.26 ms native; of 500: 5.2 s and 10.6 ms (`tests/perf/records/14.4/claims-engine.txt`) |
 | `notes.retry_after` | none | `Scheduler._schedule` | Task notes: epoch wall time before which the task is not re-dispatched; written by the scheduler |
+| `SWARM_EVENTS_MAX_BYTES` | 67108864 | `swarm/runlog.py` | Rotate `<swarm_dir>/events.jsonl` to `events-YYYYMMDD-HHMMSS-<seq>.jsonl.gz` when it grows past this many bytes; a malformed or non-positive value falls back to the default |
+| `SWARM_EVENTS_ROTATE_AGE_S` | 604800 | `swarm/runlog.py` | Rotate the current events file after this many seconds without rotation (positive int, default 7 days; invalid falls back) |
+| `SWARM_EVENTS_MAX_ARCHIVES` | 20 | `swarm/runlog.py` | Keep at most this many rotated `.jsonl.gz` archives after each rotation; older ones are pruned fail-open |
+| `SWARM_EVENTS_RETENTION_DAYS` | 30 | `swarm/runlog.py` | Prune rotated archives older than this many days (positive number; invalid falls back) |
+
+`swarm.runlog.emit` validates every record against `swarm/schemas/swarm.event.v1.json` before writing: malformed schema-known `swarm.*` payloads raise typed `E-INPUT`, while unknown event types are accepted when the baseline record shape is valid. `read_events` and `digest_events` read rotated archives in chronological order followed by the fresh `events.jsonl`; a torn line or a retained-away archive is skipped without failing the reader.
 
 A malformed `SWARM_CANCEL_GRACE_S`, `SWARM_SHUTDOWN_BUDGET_S` or `SWARM_FAIL_STREAK` exits 2 with E-INPUT before anything
 runs; the retry, limiter, heartbeat, handover, output-limit and bar variables fall back to their defaults on a bad value
