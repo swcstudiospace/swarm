@@ -5,7 +5,7 @@ use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
 use gsd_server::projects::ProjectError;
-use gsd_server::scope::{resolve_project_root, ProjectId, ScopeAdmission};
+use gsd_server::scope::{resolve_project_root, ProjectId};
 use gsd_server::ProjectRegistry;
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -45,10 +45,19 @@ fn project_id_parse_accepts_safe_names_and_rejects_unsafe_ones() {
 
 #[test]
 fn admission_minted_scope_authorizes_only_its_project_with_typed_rejection() {
-    let admission = ScopeAdmission::new();
+    let registry = ProjectRegistry::with_pool(
+        std::sync::Arc::new(
+            gsd_pool::ChatPool::new(
+                gsd_pool::ChatRuntimeConfig::default(),
+                std::sync::Arc::new(gsd_server::AcceptAllBudget),
+            )
+            .expect("pool"),
+        ),
+        gsd_failure::BreakerConfig::default(),
+    );
     let alpha = ProjectId::parse("alpha").expect("valid");
     let beta = ProjectId::parse("beta").expect("valid");
-    let scope = admission.admit(alpha.clone());
+    let scope = registry.get_or_create("alpha").expect("alpha").scope().clone();
     assert_eq!(scope.project(), &alpha);
     assert_eq!(scope.project_name(), "alpha");
     assert!(scope.authorizes(&alpha));
@@ -102,9 +111,18 @@ fn canonical_project_root_rejects_symlink_escape_and_accepts_real_dirs() {
     std::fs::create_dir_all(outside.join("alpha")).expect("outside alpha");
     symlink(&outside, base.join("escape")).expect("symlink escape");
     symlink(outside.join("alpha"), base.join("linked")).expect("symlink linked");
-    let admission = ScopeAdmission::new();
+    let registry = ProjectRegistry::with_pool(
+        std::sync::Arc::new(
+            gsd_pool::ChatPool::new(
+                gsd_pool::ChatRuntimeConfig::default(),
+                std::sync::Arc::new(gsd_server::AcceptAllBudget),
+            )
+            .expect("pool"),
+        ),
+        gsd_failure::BreakerConfig::default(),
+    );
 
-    let alpha = admission.admit(ProjectId::parse("alpha").expect("valid"));
+    let alpha = registry.get_or_create("alpha").expect("alpha").scope().clone();
     let resolved = alpha
         .resolve_project_root(&base)
         .expect("inside root resolves");

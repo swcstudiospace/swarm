@@ -1,19 +1,19 @@
 {
-  "briefHash": "94f32d9a9a828088b80e5af20fa2a976d9f720bcfc91ee05ac581ceac602a877",
+  "briefHash": "85427caa15626281071de4695b30134087fd1b27e51d55e4c87878a9400af104",
   "verdict": {
-    "briefHash": "94f32d9a9a828088b80e5af20fa2a976d9f720bcfc91ee05ac581ceac602a877",
+    "briefHash": "85427caa15626281071de4695b30134087fd1b27e51d55e4c87878a9400af104",
     "repo": "swcstudiospace/swarm",
     "pr": 164,
-    "headSha": "ba956d1282754f5c596b9bf248086e5d6661bd6e",
+    "headSha": "d82c91011f4a0422de404cc6b4d6a270b4ca84ef",
     "round": 1,
     "score": {
-      "score": 2,
+      "score": 1.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
-      "openMinors": 0,
+      "openMajors": 2,
+      "openMinors": 3,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 1.5,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "ba956d1282754f5c596b9bf248086e5d6661bd6e",
+        "headSha": "d82c91011f4a0422de404cc6b4d6a270b4ca84ef",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/dependency_guards.py DependencyGuards._acquire consumes backstop.allow() and breaker.allow() before bulkhead acquires and never records the consumed half-open probe when the project breaker reje",
-        "body": "swarm/dependency_guards.py DependencyGuards._acquire consumes backstop.allow() and breaker.allow() before bulkhead acquires and never records the consumed half-open probe when the project breaker rejects or a bulkhead saturates (global saturation records success only on the project breaker), leaving the breaker stuck half-open so the next allow fails and the circuit wedges under contention",
+        "title": "crates/gsd-server/src/scope.rs: ScopeAdmission derives Default with pub new()/admit() so any code with crate access can mint a ProjectScope for any ProjectId, ProjectScope::authorize only compares str",
+        "body": "crates/gsd-server/src/scope.rs: ScopeAdmission derives Default with pub new()/admit() so any code with crate access can mint a ProjectScope for any ProjectId, ProjectScope::authorize only compares strings, and resolve_project_root is a free function, so scopes do not provide unforgeable isolation authority as documented.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "ba956d1282754f5c596b9bf248086e5d6661bd6e",
+        "headSha": "d82c91011f4a0422de404cc6b4d6a270b4ca84ef",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/project_fairness.py FairProjectQueue.add validates project/task_id via strip() but stores the raw values as dict keys and returned task ids, so 'alpha' and ' alpha ' create separate queues and b",
-        "body": "swarm/project_fairness.py FairProjectQueue.add validates project/task_id via strip() but stores the raw values as dict keys and returned task ids, so 'alpha' and ' alpha ' create separate queues and break round-robin fairness and depth/turn accounting",
+        "title": "swarm/project_fairness.py: FairProjectQueue.add validates project/task_id via strip() but stores raw values as _queues keys and returned task ids, so 'alpha' and ' alpha ' create separate queues and s",
+        "body": "swarm/project_fairness.py: FairProjectQueue.add validates project/task_id via strip() but stores raw values as _queues keys and returned task ids, so 'alpha' and ' alpha ' create separate queues and split round-robin order and depth/turns accounting.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,12 +59,58 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "ba956d1282754f5c596b9bf248086e5d6661bd6e",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/scope.rs ScopeAdmission derives Default with pub new()/admit(), so any code with crate access can mint a ProjectScope for any ProjectId without the owning registry and ProjectSco",
-        "body": "crates/gsd-server/src/scope.rs ScopeAdmission derives Default with pub new()/admit(), so any code with crate access can mint a ProjectScope for any ProjectId without the owning registry and ProjectScope::authorize only compares strings, so admission-minted handles are forgeable and do not provide unforgeable isolation authority",
+        "headSha": "d82c91011f4a0422de404cc6b4d6a270b4ca84ef",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/project_fairness.py"
+        },
+        "title": "FairProjectQueue stores raw project/task_id strings while DependencyGuards canonicalizes the same project via strip(), so whitespace variants form distinct fairness lanes but share one breaker/bulkhea",
+        "body": "FairProjectQueue stores raw project/task_id strings while DependencyGuards canonicalizes the same project via strip(), so whitespace variants form distinct fairness lanes but share one breaker/bulkhead.\n\nChain: 1) Attacker supplies project names differing only by whitespace (e.g. 'alpha' vs ' alpha ') via task/queue submissions. 2) FairProjectQueue.add validates with strip() but keys _queues/_order by the raw value, creating a separate round-robin lane and depth/turn entry per variant. 3) DependencyGuards._require_project strip()es to one canonical breaker/bulkhead key, so all variants contend on the same per-project bulkhead while each receives an independent fairness turn. 4) Attacker multiplies round-robin share and starves quiet projects and amplifies bulkhead contention beyond either subsystem's isolation claim alone.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: strip-validation without canonicalization in swarm/project_fairness.py combined with strip-canonicalization for breaker/bulkhead keys in swarm/dependency_guards.py.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 164,
+        "headSha": "d82c91011f4a0422de404cc6b4d6a270b4ca84ef",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "crates/gsd-failure/src/breaker_policy.rs"
+        },
+        "title": "Failure classification in two new layers treats non-transient outcomes as breaker success, allowing an attacker to keep circuits closed indefinitely while interleaving transient failures.",
+        "body": "Failure classification in two new layers treats non-transient outcomes as breaker success, allowing an attacker to keep circuits closed indefinitely while interleaving transient failures.\n\nChain: 1) Rust breaker_policy::record_classified records Permanent (E-INPUT/E-CONTRACT/E-POLICY) and Internal as registry.record_success, resetting consecutive failures. 2) Python DependencyGuards._release similarly records success on both project breaker and global backstop for any non-retryable SwarmError/non-Swarm exception. 3) Attacker triggers permanent/internal errors (invalid input, contract/policy refusals, or NIF tagged E-INTERNAL panics) between transient dependency failures so the consecutive-failure/threshold counters never trip. 4) The dependency stays admitted forever, letting the attacker hammer a failing dependency and hold global bulkhead/backstop slots without fail-fast circuit opening.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: success-recording of non-tripping classes in crates/gsd-failure/src/breaker_policy.rs combined with success-recording of non-retryable errors in swarm/dependency_guards.py.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 164,
+        "headSha": "d82c91011f4a0422de404cc6b4d6a270b4ca84ef",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "crates/gsd-nif-core/src/lib.rs"
+        },
+        "title": "Raw panic text is disclosed across the NIF boundary into a free-text E-INTERNAL string, while the new audit redaction only masks sensitive dict keys and does not scrub free-text values unless the call",
+        "body": "Raw panic text is disclosed across the NIF boundary into a free-text E-INTERNAL string, while the new audit redaction only masks sensitive dict keys and does not scrub free-text values unless the caller supplies the exact secret.\n\nChain: 1) A Rust NIF body panics with a payload containing internal paths, file contents, or a secret-adjacent value; gsd-nif-core::tagged concatenates panic_text verbatim into E-INTERNAL: panic in native call: ... returned to the Elixir/Python caller. 2) Caller code surfaces that string in tool payloads/errors, often as a plain string value under a non-sensitive key such as note, error, or message. 3) swarm/tool_audit.py::redact_payload only replaces dict keys containing token/secret/password/authorization/api_key/cookie and only scrubs substrings in the explicit secrets list; AuditLog.record calls it without secrets, so the verbatim panic string persists to events.jsonl/audit.jsonl. 4) Attacker who can induce a panic with attacker-influenced data recovers it in the audit store, turning panic containment into secret/internal-information disclosure through the audit pipeline.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: verbatim panic_text inclusion in crates/gsd-nif-core/src/lib.rs tagged() combined with key-only redaction and secret-list-free AuditLog.record in swarm/tool_audit.py.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -82,7 +128,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 3 confidence 0.75"
+        "detail": "score 3 confidence 0.8"
       },
       {
         "stage": "claude",
@@ -92,7 +138,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "3 trio findings"
       },
       {
         "stage": "sca",
@@ -102,12 +148,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (58 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (59 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "3 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -211,17 +257,17 @@
         }
       ]
     },
-    "synthesisAt": 1797572544861,
-    "signature": "02dba31d61a5ca0a442294ab8551fdb579912a9da90a19a81138d05e3fb9f2e3"
+    "synthesisAt": 1797572812610,
+    "signature": "c41de9a95689f99d5919b945ab322e4df4d055de3c326a6adecfa75452148514"
   },
   "panelScore": {
-    "score": 2,
+    "score": 1.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 0,
+    "openMajors": 2,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -229,13 +275,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 2,
+    "openMajors": 5,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -253,25 +299,30 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (58 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (59 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement"
+      "detail": "3 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "|correctness|crates/gsd-server/src/scope.rs ScopeAdmission derives Default with pub new()/admit(), so any code with crate access can ",
-      "|correctness|swarm/dependency_guards.py DependencyGuards._acquire consumes backstop.allow() and breaker.allow() before bulkhead acqui",
-      "|correctness|swarm/project_fairness.py FairProjectQueue.add validates project/task_id via strip() but stores the raw values as dict k"
+      "crates/gsd-failure/src/breaker_policy.rs|security|Failure classification in two new layers treats non-transient outcomes as breaker success, allowing an attacker to keep ",
+      "crates/gsd-nif-core/src/lib.rs|security|Raw panic text is disclosed across the NIF boundary into a free-text E-INTERNAL string, while the new audit redaction on",
+      "swarm/project_fairness.py|security|FairProjectQueue stores raw project/task_id strings while DependencyGuards canonicalizes the same project via strip(), s",
+      "|correctness|crates/gsd-server/src/scope.rs: ScopeAdmission derives Default with pub new()/admit() so any code with crate access can ",
+      "|correctness|swarm/project_fairness.py: FairProjectQueue.add validates project/task_id via strip() but stores raw values as _queues k"
     ],
     "incumbentOnly": [
-      "crates/gsd-failure/src/breaker_policy.rs|security|Breaker evasion: Permanent/Internal outcomes are recorded as success in both new layers, so a failing dependency never t",
-      "crates/gsd-server/src/scope.rs|security|ProjectScope is a forgeable capability: ScopeAdmission minting is public, and the NIF/registry edge never enforces scope",
-      "swarm/dependency_guards.py|correctness|DependencyGuards._acquire leaks circuit-breaker admissions on failure paths: it calls backstop.allow() then project brea"
+      "crates/gsd-failure/src/breaker_policy.rs|correctness|record_classified records Permanent/Internal outcomes as success, resetting consecutive-failure counters; a dependency r",
+      "crates/gsd-failure/src/breaker_policy.rs|security|Breaker evasion via Permanent/Internal-as-success plus guard success-on-release: breaker_policy records non-transient ou",
+      "crates/gsd-server/src/scope.rs|correctness|ScopeAdmission derives Default and exposes pub new()/admit(), so any code in the crate can mint a ProjectScope for any P",
+      "crates/gsd-server/src/scope.rs|security|Wave 8 isolation is forgeable and unenforced: ScopeAdmission derives Default with pub new()/admit() and ProjectScope::au",
+      "swarm/project_fairness.py|correctness|FairProjectQueue.add validates project/task_id with strip() but stores the raw values as dict keys and returned ids, so ",
+      "swarm/project_fairness.py|security|Fairness bypass via inconsistent strip semantics: FairProjectQueue validates with strip() but stores the raw project/tas"
     ]
   },
   "perLens": [
@@ -284,7 +335,7 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 2,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -298,9 +349,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 3,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -312,7 +363,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-ba956d128275",
+    "runId": "ci-swcstudiospace/swarm-164-d82c91011f4a",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

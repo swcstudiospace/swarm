@@ -58,19 +58,23 @@ impl From<ProjectId> for String {
 }
 
 /// Authority that mints [`ProjectScope`] handles. Cloneable and cheap; each registry owns one.
-#[derive(Debug, Clone, Copy, Default)]
+///
+/// Intentionally has no `Default` and no public constructor: only [`crate::projects::ProjectRegistry`]
+/// may create an admission authority and mint scopes. External callers obtain scopes from
+/// `Project::scope()`.
+#[derive(Debug, Clone, Copy)]
 pub struct ScopeAdmission {
     _private: (),
 }
 
 impl ScopeAdmission {
-    /// Creates a new admission authority.
-    pub fn new() -> Self {
-        Self::default()
+    /// Creates a new admission authority (crate-only).
+    pub(crate) fn new() -> Self {
+        Self { _private: () }
     }
 
-    /// Mints the scope handle for `project`. The only way to obtain a [`ProjectScope`].
-    pub fn admit(&self, project: ProjectId) -> ProjectScope {
+    /// Mints the scope handle for `project` (crate-only; called by `ProjectRegistry`).
+    pub(crate) fn admit(&self, project: ProjectId) -> ProjectScope {
         ProjectScope {
             project,
             _minted: (),

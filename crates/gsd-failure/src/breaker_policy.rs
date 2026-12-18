@@ -73,9 +73,10 @@ impl BreakerPolicyConfig {
 pub enum FailureClass {
     /// Transient upstream failure: counts toward tripping the breaker.
     Transient,
-    /// Caller/validation/policy error: the dependency answered; never trips.
+    /// Caller/validation/policy error: the dependency answered; never trips
+    /// and leaves breaker counters untouched.
     Permanent,
-    /// Internal fault: recorded as a success (dependency answered); never trips.
+    /// Internal fault: never trips and leaves breaker counters untouched.
     Internal,
 }
 
@@ -99,12 +100,13 @@ pub fn classify_error(code: ErrorCode) -> FailureClass {
 }
 
 /// Records a classified outcome against `key`; returns true when a failure was recorded.
+/// Non-tripping outcomes are neutral: they neither reset consecutive failures nor
+/// inflate success totals.
 pub fn record_classified(registry: &BreakerRegistry, key: &str, class: FailureClass) -> bool {
     if class.trips() {
         registry.record_failure(key);
         true
     } else {
-        registry.record_success(key);
         false
     }
 }

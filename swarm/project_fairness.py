@@ -25,6 +25,8 @@ class FairProjectQueue:
             raise SwarmError(ErrorCode.E_INPUT, "project must be a non-empty string", field="project")
         if not isinstance(task_id, str) or not task_id.strip():
             raise SwarmError(ErrorCode.E_INPUT, "task_id must be a non-empty string", field="task_id")
+        project = project.strip()
+        task_id = task_id.strip()
         with self._lock:
             queue = self._queues.get(project)
             if queue is None:
