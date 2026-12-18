@@ -97,9 +97,8 @@ jobs:
           python -c "import swarm._native"
       - name: native release-profile probe
         run: |
-          set -o pipefail
           cd /tmp
-          python - <<'PY' | tee /tmp/native-profile-report.txt
+          python - <<'PY' > /tmp/native-profile-report.txt
           import json, subprocess, sys, time
           fresh = subprocess.run(
               [sys.executable, "-c", "import time; t=time.perf_counter(); import swarm._native; print((time.perf_counter()-t)*1000.0)"],
@@ -124,6 +123,7 @@ jobs:
           assert report["bytes"] < 30_000_000, report
           assert report["debug_info"] is False, report
           PY
+          cat /tmp/native-profile-report.txt
       - name: upload native profile report
         uses: actions/upload-artifact@v4
         with:
