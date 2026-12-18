@@ -18,8 +18,7 @@ use std::time::Duration;
 
 use gsd_failure::BreakerConfig;
 use gsd_nif_core::{
-    check_id, check_payload_len, parse_bounded_json, tagged, validate_project_name,
-    version_payload,
+    check_id, check_payload_len, parse_bounded_json, tagged, validate_project_name, version_payload,
 };
 use gsd_pool::{ChatRuntimeConfig, SubmitOutcome};
 use gsd_server::projects::{Project, ProjectConfig, ProjectRegistry, TicketStatus};
@@ -228,7 +227,10 @@ pub fn submit(
         // payload regardless of lead byte; over-deep input is rejected here
         // (pre-parse byte scan) before it can reach downstream parsers.
         gsd_nif_core::check_json_depth(payload)?;
-        if matches!(payload.trim_start().as_bytes().first(), Some(b'{') | Some(b'[')) {
+        if matches!(
+            payload.trim_start().as_bytes().first(),
+            Some(b'{') | Some(b'[')
+        ) {
             parse_bounded_json(payload)?;
         }
         let project = existing_project(project_name)?;
