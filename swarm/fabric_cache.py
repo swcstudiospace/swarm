@@ -214,7 +214,7 @@ class FabricCacheClient:
 
     def ping(self) -> bool:
         try:
-            return self.command("PING") == "PONG"
+            return bool(self.command("PING") == "PONG")
         except Exception:
             return False
 
@@ -266,7 +266,7 @@ class FabricCacheClient:
         return int(self.command("DEL", *[self._key(k) for k in keys]) or 0)
 
 
-class FabricCacheMapping(MutableMapping):
+class FabricCacheMapping(MutableMapping[str, Any]):
     """The plane as a mutable mapping of JSON values (DisciplinedCache-ready).
 
     This is the adapter Phase 4 anticipated: ``DisciplinedCache``
