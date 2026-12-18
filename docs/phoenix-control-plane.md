@@ -87,6 +87,11 @@ repeated triggers for the same Omp job are idempotent on the server's ticket ded
 
 ## 2b. NIF leaf purity and scheduler classification
 
+
+NIF caller identity: `GSD_NIF_CALLER_PROJECTS` names the comma-separated project allowlist a BEAM
+node may access; it is fail-closed when unset. `*` is an explicit single-tenant/test wildcard
+(Elixir's test helper sets it); production nodes should list their projects explicitly.
+
 The Rustler edge is split: `crates/gsd-nif` (the NIF entry) delegates pure bounded helpers to the
 leaf crate `crates/gsd-nif-core` (dependencies: `serde_json` only; no PyO3, no tokio net/io, no
 global mutable state): `tagged` (`catch_unwind` -> `E-INTERNAL: panic in native call: ...`),

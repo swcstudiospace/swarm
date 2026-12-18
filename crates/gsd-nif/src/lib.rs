@@ -57,12 +57,18 @@ const CALLER_PROJECTS_ENV: &str = "GSD_NIF_CALLER_PROJECTS";
 /// authentication channel, so an unconfigured node can access no project.
 fn caller_project_names() -> Result<Vec<String>, String> {
     let raw = std::env::var(CALLER_PROJECTS_ENV).unwrap_or_default();
-    let names: Vec<String> = raw
+    let mut names: Vec<String> = Vec::new();
+    for entry in raw
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(validate_project_name)
-        .collect::<Result<Vec<_>, _>>()?;
+    {
+        if entry == "*" {
+            // Explicit wildcard for single-tenant/dev/test hosts; unset stays fail-closed.
+            return Ok(vec!["*".to_string()]);
+        }
+        names.push(validate_project_name(entry)?);
+    }
     if names.is_empty() {
         return Err(format!(
             "E-POLICY: nif caller identity not configured ({CALLER_PROJECTS_ENV} is empty)"
@@ -78,7 +84,8 @@ fn caller_project_names() -> Result<Vec<String>, String> {
 /// allowlist fails with E-POLICY before any project is created or opened.
 fn authorize_caller(requested: &str) -> Result<(), String> {
     let requested = validate_project_name(requested)?;
-    if caller_project_names()?.contains(&requested) {
+    let names = caller_project_names()?;
+    if names.iter().any(|name| name == "*") || names.contains(&requested) {
         Ok(())
     } else {
         Err("E-POLICY: cross-project access denied (caller identity does not include requested project)".to_string())
