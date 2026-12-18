@@ -24,7 +24,7 @@ __all__ = [
     "resolve_tool",
 ]
 
-_SENSITIVE_MARKERS = ("token", "secret", "password", "authorization", "api_key", "apikey", "cookie")
+_SENSITIVE_MARKERS = ("token", "secret", "password", "authorization", "api_key", "apikey", "api-key", "cookie")
 _OUTCOMES = frozenset({"success", "failure", "refused", "timeout"})
 
 

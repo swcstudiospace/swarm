@@ -232,10 +232,11 @@ class DependencyGuards:
         backstop_allowed = backstop.allow(dependency)
         if not backstop_allowed:
             raise CircuitOpen(dependency, project, backstop.retry_after_s(dependency), scope="global")
-        breaker = self._get_breaker(project, dependency)
+        breaker: CircuitBreaker | None = None
         breaker_allowed = False
         prj_permit: Any = None
         try:
+            breaker = self._get_breaker(project, dependency)
             breaker_allowed = breaker.allow(dependency)
             if not breaker_allowed:
                 # Project rejected: neutral on backstop (do not reset consecutive failures).
@@ -254,7 +255,7 @@ class DependencyGuards:
         except BaseException:
             # Any half-open trial admitted above is released: the rejection was downstream
             # admission, not a call result, so neither success nor failure is recorded.
-            if breaker_allowed:
+            if breaker is not None and breaker_allowed:
                 breaker.release_trial(dependency)
             if backstop_allowed:
                 backstop.release_trial(dependency)

@@ -36,7 +36,9 @@ class FairProjectQueue:
         with self._lock:
             queue = self._queues.get(project)
             if queue is None:
-                known = set(self._queues) | set(self._turns)
+                # The cap counts live (non-drained) project queues only: a project
+                # whose queue drained frees its slot, while _turns keeps its history.
+                known = set(self._queues)
                 if project not in known and len(known) >= self._max_projects:
                     raise SwarmError(
                         ErrorCode.E_CAPACITY,

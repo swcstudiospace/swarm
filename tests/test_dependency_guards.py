@@ -205,6 +205,32 @@ def test_project_rejection_releases_backstop_half_open_probe() -> None:
     assert guards.backstop_state("linear") == "closed"
 
 
+def test_project_cap_refusal_releases_backstop_half_open_probe() -> None:
+    clock = FakeClock()
+    guards = DependencyGuards(
+        project_failure_threshold=10,
+        project_cooldown_s=60.0,
+        backstop_failure_threshold=1,
+        backstop_cooldown_s=30.0,
+        max_projects=1,
+        clock=clock,
+    )
+    with pytest.raises(SwarmError):
+        with guards.guard("linear", "alpha"):
+            raise SwarmError(ErrorCode.E_TIMEOUT, "linear timeout")
+    assert guards.backstop_state("linear") == "open"
+    clock.advance(31.0)
+    # A new project beyond max_projects is refused with E-CAPACITY; the admitted
+    # backstop half-open trial must be released, not wedged.
+    with pytest.raises(SwarmError) as excinfo:
+        guards.guard("linear", "beta").__enter__()
+    assert excinfo.value.code is ErrorCode.E_CAPACITY
+    clock.advance(30.0)
+    with guards.guard("linear", "alpha"):
+        pass
+    assert guards.backstop_state("linear") == "closed"
+
+
 def test_global_bulkhead_saturation_releases_backstop_half_open_probe() -> None:
     clock = FakeClock()
     guards = DependencyGuards(

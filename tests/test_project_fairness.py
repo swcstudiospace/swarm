@@ -29,6 +29,18 @@ def test_round_robin_serves_quiet_project_between_noisy_items() -> None:
     assert queue.as_dict() == {"size": 0, "depth": {}, "turns": {"noisy": 20, "quiet": 2}}
 
 
+def test_drained_projects_free_their_capacity_slot() -> None:
+    queue = FairProjectQueue(max_projects=2)
+    queue.add("alpha", "a-1")
+    assert queue.next() == ("alpha", "a-1")
+    queue.add("beta", "b-1")
+    assert queue.next() == ("beta", "b-1")
+    # Both earlier projects drained: a third distinct project must fit.
+    queue.add("gamma", "g-1")
+    assert queue.next() == ("gamma", "g-1")
+    assert queue.turns() == {"alpha": 1, "beta": 1, "gamma": 1}
+
+
 def test_quiet_project_latency_is_bounded_regardless_of_noisy_backlog() -> None:
     queue = FairProjectQueue()
     for index in range(100):

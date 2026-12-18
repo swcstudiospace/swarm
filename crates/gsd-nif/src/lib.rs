@@ -47,18 +47,59 @@ fn registry() -> Result<Arc<ProjectRegistry>, String> {
         .ok_or_else(|| "E-INTERNAL: swarm control plane not started".to_string())
 }
 
+/// Environment variable naming the project identities this BEAM node may use,
+/// comma-separated (operator-configured caller identity, e.g. an authenticated
+/// Elixir host granting one project per node/session host).
+const CALLER_PROJECTS_ENV: &str = "GSD_NIF_CALLER_PROJECTS";
+
+/// Returns the configured caller project identities for this node.
+///
+/// Fails closed when no identity is configured: the NIF has no other caller
+/// authentication channel, so an unconfigured node can access no project.
+fn caller_project_names() -> Result<Vec<String>, String> {
+    let raw = std::env::var(CALLER_PROJECTS_ENV).unwrap_or_default();
+    let names: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(validate_project_name)
+        .collect::<Result<Vec<_>, _>>()?;
+    if names.is_empty() {
+        return Err(format!(
+            "E-POLICY: nif caller identity not configured ({CALLER_PROJECTS_ENV} is empty)"
+        ));
+    }
+    Ok(names)
+}
+
+/// Authorizes the node's caller identity for `requested`.
+///
+/// The identity is operator configuration, never a value the NIF caller can
+/// mint for itself at this layer, so a victim project name outside the
+/// allowlist fails with E-POLICY before any project is created or opened.
+fn authorize_caller(requested: &str) -> Result<(), String> {
+    let requested = validate_project_name(requested)?;
+    if caller_project_names()?.contains(&requested) {
+        Ok(())
+    } else {
+        Err("E-POLICY: cross-project access denied (caller identity does not include requested project)".to_string())
+    }
+}
+
 /// Returns the named project, creating it on first use, or its wire-coded error.
-/// The caller-requested name is authorized against the project's minted scope.
+/// Creation is allowed only for a project named by the caller's configured identity.
 fn project(name: &str) -> Result<Arc<Project>, String> {
     let name = validate_project_name(name)?;
-    let obtained = registry()?.get_or_create(&name).map_err(|e| e.message())?;
-    obtained.authorize_requested(&name).map_err(|e| e.message())?;
-    Ok(obtained)
+    authorize_caller(&name)?;
+    registry()?.get_or_create(&name).map_err(|e| e.message())
 }
 
 /// Returns an existing project without creating one, or a wire-coded error.
+/// The node's caller identity must include the requested project; no check is
+/// performed against the returned project's own scope (that would be tautological).
 fn existing_project(name: &str) -> Result<Arc<Project>, String> {
     let name = validate_project_name(name)?;
+    authorize_caller(&name)?;
     registry()?
         .get(&name)
         .ok_or_else(|| "E-NOTFOUND: unknown project".to_string())
@@ -124,12 +165,18 @@ pub fn version() -> Result<String, String> {
     tagged(version_payload)
 }
 
-/// Lists every known project summary as a JSON array.
+/// Lists only the caller-identity projects' summaries as a JSON array.
 #[rustler::nif(schedule = "DirtyCpu")]
 pub fn list_projects() -> Result<String, String> {
     tagged(|| {
+        let allowed = caller_project_names()?;
         let registry = registry()?;
-        serde_json::to_string(&registry.list()).map_err(|e| format!("E-INTERNAL: {e}"))
+        let summaries: Vec<_> = registry
+            .list()
+            .into_iter()
+            .filter(|summary| allowed.contains(&summary.name))
+            .collect();
+        serde_json::to_string(&summaries).map_err(|e| format!("E-INTERNAL: {e}"))
     })
 }
 
@@ -282,11 +329,12 @@ pub fn circuit_reset(project_name: &str) -> Result<bool, String> {
     })
 }
 
-/// Removes a project from the registry; returns whether it existed.
+/// Removes a caller-identity project from the registry; returns whether it existed.
 #[rustler::nif(schedule = "DirtyCpu")]
 pub fn remove_project(project_name: &str) -> Result<bool, String> {
     tagged(|| {
         let name = validate_project_name(project_name)?;
+        authorize_caller(&name)?;
         Ok(registry()?.remove(&name))
     })
 }

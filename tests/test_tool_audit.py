@@ -36,6 +36,16 @@ def test_redact_payload_removes_sensitive_keys_and_secret_values() -> None:
     assert "[truncated]" in str(redact_payload(deep))
 
 
+def test_redact_payload_recognizes_hyphenated_api_key_names() -> None:
+    redacted = redact_payload(
+        {"api-key": "one", "x-api-key": "two", "API-KEY": "three", "task": "deploy"}
+    )
+    assert redacted["api-key"] == "[redacted]"
+    assert redacted["x-api-key"] == "[redacted]"
+    assert redacted["API-KEY"] == "[redacted]"
+    assert redacted["task"] == "deploy"
+
+
 def test_audit_log_records_invocations_with_redaction_and_persists(tmp_path: Path) -> None:
     log = AuditLog(tmp_path / "audit.jsonl")
     secret = "sk-live-sentinel"
