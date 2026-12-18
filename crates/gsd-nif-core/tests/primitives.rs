@@ -90,11 +90,12 @@ fn tagged_passes_ok_and_err_and_contains_panics() {
         Err("E-INPUT: bad".to_string())
     );
     let panicked = tagged::<_, ()>(|| panic!("boom str")).unwrap_err();
-    assert!(panicked.starts_with("E-INTERNAL: panic in native call: boom str"));
+    assert_eq!(panicked, "E-INTERNAL: panic in native call");
+    assert!(!panicked.contains("boom str"));
     let owned = tagged::<_, ()>(|| panic!("{}", String::from("owned boom"))).unwrap_err();
-    assert!(owned.contains("owned boom"));
+    assert_eq!(owned, "E-INTERNAL: panic in native call");
+    assert!(!owned.contains("owned boom"));
     let non_string = tagged::<_, ()>(|| std::panic::panic_any(42u32)).unwrap_err();
-    assert!(non_string.contains("E-INTERNAL"));
-    assert!(non_string.contains("non-string"));
+    assert_eq!(non_string, "E-INTERNAL: panic in native call");
     assert_eq!(tagged(|| Ok("after".to_string())), Ok("after".to_string()));
 }

@@ -12,7 +12,6 @@
 //! There is no global mutable state; every function is deterministic except for panic payloads
 //! observed by [`tagged`].
 
-use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use serde_json::{json, Value};
@@ -30,28 +29,16 @@ pub const MAX_INPUT_DEPTH: usize = 8;
 
 /// Runs a NIF body under `catch_unwind`, mapping a panic to a tagged `E-INTERNAL` error string.
 ///
-/// `Ok` and `Err` results pass through unchanged. A panic payload that is a `&str` or `String`
-/// is included in the error; any other payload is reported as a non-string panic payload.
+/// `Ok` and `Err` results pass through unchanged. A panic is reported as a generic redacted
+/// message without the raw payload, so internal paths or secret-adjacent values from
+/// attacker-triggered panics cannot cross the FFI boundary into the audit store.
 pub fn tagged<F, T>(f: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String>,
 {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(result) => result,
-        Err(payload) => Err(format!(
-            "E-INTERNAL: panic in native call: {}",
-            panic_text(payload.as_ref())
-        )),
-    }
-}
-
-fn panic_text(payload: &(dyn Any + Send)) -> String {
-    if let Some(text) = payload.downcast_ref::<&str>() {
-        (*text).to_string()
-    } else if let Some(text) = payload.downcast_ref::<String>() {
-        text.clone()
-    } else {
-        "non-string panic payload".to_string()
+        Err(_) => Err("E-INTERNAL: panic in native call".to_string()),
     }
 }
 

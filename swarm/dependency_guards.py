@@ -214,8 +214,7 @@ class DependencyGuards:
             raise CircuitOpen(dependency, project, backstop.retry_after_s(dependency), scope="global")
         breaker = self._get_breaker(project, dependency)
         if not breaker.allow(dependency):
-            # Project rejected: release the backstop admission without counting a failure.
-            backstop.record_success(dependency)
+            # Project rejected: neutral on backstop (do not reset consecutive failures).
             raise CircuitOpen(dependency, project, breaker.retry_after_s(dependency), scope="project")
         deadline = time.monotonic() + timeout_s
         prj_permit: Any = None
@@ -226,9 +225,7 @@ class DependencyGuards:
         except BaseException:
             if prj_permit is not None:
                 prj_permit.__exit__(None, None, None)
-            # Saturation releases both circuit admissions without counting a dependency failure.
-            breaker.record_success(dependency)
-            backstop.record_success(dependency)
+            # Saturation is neutral for both circuits (do not reset consecutive failures).
             guard._prj_permit = None
             raise
         guard._prj_permit = prj_permit
@@ -251,12 +248,16 @@ class DependencyGuards:
             breaker = self._get_breaker(project, dependency)
             backstop = self._backstops[dependency]
             retryable = isinstance(exc, SwarmError) and exc.code in _RETRYABLE
-            if retryable:
+            if exc is None:
+                breaker.record_success(dependency)
+                backstop.record_success(dependency)
+            elif retryable:
                 breaker.record_failure(dependency)
                 backstop.record_failure(dependency)
             else:
-                breaker.record_success(dependency)
-                backstop.record_success(dependency)
+                # Non-tripping outcomes (Permanent/Internal/non-SwarmError) are neutral:
+                # do not reset consecutive failures nor inflate success totals.
+                pass
 
     def breaker_state(self, project: str, dependency: str) -> str:
         self._check_dependency(dependency)
