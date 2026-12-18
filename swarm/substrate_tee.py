@@ -189,6 +189,8 @@ TYPE_KINDS: dict[str, str] = {
     "workbook.ticket.issued": "claim",  # E13: a dispatch ticket issued against a digest-verified workbook (swarm.workbook_dispatch)
     "workbook.tools.released": "claim",  # E13: a dispatch ticket's claim state reached tools-released (swarm.workbook_dispatch)
     "workbook.dispatch.refused": "warning",  # E13: workbook-first dispatch / ingest refused with a typed finding (swarm.workbook_dispatch)
+    "core.dispatch.received": "claim",  # E15: a Core (gsd-pstack) work order dispatch recorded into Swarm (swarm.core_dispatch)
+    "core.dispatch.refused": "warning",  # E15: a Core work order refused at the dispatch surface with a typed finding (swarm.core_dispatch)
     # recall-fed span telemetry (W7): tool-call and gate spans as runlog events, keyed correlation+task+step; the
     # mapping is enforced by tests/test_substrate_tee.py (every emitted type literal must be registered here).
     "span.tool": "tool.call",  # a tool-call span (substrate_tee.emit_span): routine usage sampled 1-in-N (SWARM_SPAN_SAMPLE, default 1-in-10); failures always sampled
