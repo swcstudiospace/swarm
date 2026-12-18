@@ -226,6 +226,21 @@ class CircuitBreaker:
                 entry.opened_at = now
                 entry.trial_outstanding = False
 
+    def release_trial(self, key: str) -> None:
+        """Releases an admitted half-open trial without counting success or failure.
+
+        Used when the circuit admitted the call but a downstream guard (the second breaker or a
+        bulkhead) rejected it, or when the outcome is explicitly neutral: the next eligible caller
+        must be able to take the trial instead of the circuit wedging in half-open.
+        """
+        if self._native is not None:
+            return
+        assert self._lock is not None
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and entry.state == "half_open":
+                entry.trial_outstanding = False
+
     def state(self, key: str) -> str:
         """``"closed"``, ``"open"`` or ``"half_open"`` (read-only)."""
         if self._native is not None:

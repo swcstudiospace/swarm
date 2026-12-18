@@ -298,10 +298,10 @@ def test_submit_orchestrate_requires_correlation(tmp_path):
 def test_get_quality_crates_live_members(tmp_path):
     from swarm.graph_quality import cargo_workspace_members
 
-    assert len(cargo_workspace_members(ROOT)) == 24
+    assert len(cargo_workspace_members(ROOT)) == 25
     status, body = call(make_ctx(tmp_path), "GET", "/graph/quality/crates")
     assert status == 200
-    assert body == {"crates": 24, "findings": 0, "exit_code": 0}
+    assert body == {"crates": 25, "findings": 0, "exit_code": 0}
 
 
 def test_get_quality_crates_aggregates_snapshot_findings(tmp_path):
@@ -465,7 +465,7 @@ def test_submit_orchestrate_with_explicit_task_id(tmp_path):
 def test_new_ops_answer_without_store(tmp_path):
     ctx = AppContext(store=None, root=ROOT)
     assert call(ctx, "GET", "/graph/validation")[0] == 200
-    assert call(ctx, "GET", "/graph/quality/crates")[1]["crates"] == 24
+    assert call(ctx, "GET", "/graph/quality/crates")[1]["crates"] == 25
     assert call(ctx, "GET", "/graph/parity/coverage")[1]["entries"] == 364
     status, body = call(ctx, "POST", "/graph/orchestrate", {"correlation_id": "c-nostore"})
     assert status == 202

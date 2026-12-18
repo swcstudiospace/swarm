@@ -210,23 +210,35 @@ class DependencyGuards:
         project, dependency = guard.project, guard.dependency
         timeout_s = float(getattr(guard, "_timeout_s", 0.0))
         backstop = self._backstops[dependency]
-        if not backstop.allow(dependency):
+        backstop_allowed = backstop.allow(dependency)
+        if not backstop_allowed:
             raise CircuitOpen(dependency, project, backstop.retry_after_s(dependency), scope="global")
         breaker = self._get_breaker(project, dependency)
-        if not breaker.allow(dependency):
-            # Project rejected: neutral on backstop (do not reset consecutive failures).
-            raise CircuitOpen(dependency, project, breaker.retry_after_s(dependency), scope="project")
-        deadline = time.monotonic() + timeout_s
+        breaker_allowed = False
         prj_permit: Any = None
         try:
-            prj_permit = self._get_bulkhead(project, dependency).acquire(timeout_s)
-            remaining = max(0.0, deadline - time.monotonic())
-            global_permit = self._global_bulkheads[dependency].acquire(remaining)
+            breaker_allowed = breaker.allow(dependency)
+            if not breaker_allowed:
+                # Project rejected: neutral on backstop (do not reset consecutive failures).
+                raise CircuitOpen(dependency, project, breaker.retry_after_s(dependency), scope="project")
+            deadline = time.monotonic() + timeout_s
+            try:
+                prj_permit = self._get_bulkhead(project, dependency).acquire(timeout_s)
+                remaining = max(0.0, deadline - time.monotonic())
+                global_permit = self._global_bulkheads[dependency].acquire(remaining)
+            except BaseException:
+                if prj_permit is not None:
+                    prj_permit.__exit__(None, None, None)
+                # Saturation is neutral for both circuits (do not reset consecutive failures).
+                guard._prj_permit = None
+                raise
         except BaseException:
-            if prj_permit is not None:
-                prj_permit.__exit__(None, None, None)
-            # Saturation is neutral for both circuits (do not reset consecutive failures).
-            guard._prj_permit = None
+            # Any half-open trial admitted above is released: the rejection was downstream
+            # admission, not a call result, so neither success nor failure is recorded.
+            if breaker_allowed:
+                breaker.release_trial(dependency)
+            if backstop_allowed:
+                backstop.release_trial(dependency)
             raise
         guard._prj_permit = prj_permit
         guard._global_permit = global_permit
@@ -256,8 +268,10 @@ class DependencyGuards:
                 backstop.record_failure(dependency)
             else:
                 # Non-tripping outcomes (Permanent/Internal/non-SwarmError) are neutral:
-                # do not reset consecutive failures nor inflate success totals.
-                pass
+                # do not reset consecutive failures nor inflate success totals, but release
+                # any half-open trial so the next call can take it.
+                breaker.release_trial(dependency)
+                backstop.release_trial(dependency)
 
     def breaker_state(self, project: str, dependency: str) -> str:
         self._check_dependency(dependency)
