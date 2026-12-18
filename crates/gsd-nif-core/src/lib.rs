@@ -95,14 +95,87 @@ pub fn check_payload_len(payload: &str) -> Result<(), String> {
 
 /// Returns the nesting depth of `value` (scalars are depth 0, one array/object is depth 1).
 pub fn json_depth(value: &Value) -> usize {
-    match value {
-        Value::Array(items) => 1 + items.iter().map(json_depth).max().unwrap_or(0),
-        Value::Object(map) => 1 + map.values().map(json_depth).max().unwrap_or(0),
-        _ => 0,
+    // Iterative: avoids recursion so deep structures cannot overflow the stack.
+    let mut max = 0usize;
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
+    while let Some((current, parent)) = stack.pop() {
+        match current {
+            Value::Array(items) => {
+                let depth = parent + 1;
+                max = max.max(depth);
+                if depth >= MAX_INPUT_DEPTH {
+                    return depth;
+                }
+                stack.extend(items.iter().map(|v| (v, depth)));
+            }
+            Value::Object(map) => {
+                let depth = parent + 1;
+                max = max.max(depth);
+                if depth >= MAX_INPUT_DEPTH {
+                    return depth;
+                }
+                stack.extend(map.values().map(|v| (v, depth)));
+            }
+            _ => {}
+        }
     }
+    max
+}
+
+/// Scans raw JSON bytes tracking bracket depth outside strings (iterative, no allocation).
+/// Returns the maximum nesting depth; string contents/escapes are skipped so markers
+/// inside string literals do not count.
+pub fn json_depth_bytes(input: &str) -> usize {
+    let bytes = input.as_bytes();
+    let mut depth = 0usize;
+    let mut max = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                max = max.max(depth);
+                if max > MAX_INPUT_DEPTH {
+                    return max;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    max
+}
+
+/// Pre-parse depth gate: rejects inputs deeper than [`MAX_INPUT_DEPTH`] before serde runs,
+/// so deep nesting never reaches a recursive parser regardless of the lead byte.
+pub fn check_json_depth(input: &str) -> Result<(), String> {
+    let depth = json_depth_bytes(input);
+    if depth > MAX_INPUT_DEPTH {
+        return Err(format!(
+            "E-INPUT: input depth {depth} exceeds {MAX_INPUT_DEPTH}"
+        ));
+    }
+    Ok(())
 }
 
 /// Parses a JSON value enforcing the byte cap and [`MAX_INPUT_DEPTH`].
+///
+/// The depth check runs on raw bytes before `serde_json` parses, so an over-deep
+/// payload is rejected without a full recursive parse.
 pub fn parse_bounded_json(input: &str) -> Result<Value, String> {
     if input.len() > MAX_PAYLOAD_BYTES {
         return Err(format!(
@@ -110,6 +183,7 @@ pub fn parse_bounded_json(input: &str) -> Result<Value, String> {
             input.len()
         ));
     }
+    check_json_depth(input)?;
     let value: Value =
         serde_json::from_str(input).map_err(|e| format!("E-INPUT: invalid json: {e}"))?;
     let depth = json_depth(&value);

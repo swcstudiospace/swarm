@@ -1,16 +1,16 @@
 {
-  "briefHash": "54b423179dd36fde19d92ec8edc652ee80dcebd26ba8336a4f60c794ae1f0080",
+  "briefHash": "66f046c8c64633223c8f1a54e9d9e5293da1ee3899a31fb5f71af0e7cefb8e39",
   "verdict": {
-    "briefHash": "54b423179dd36fde19d92ec8edc652ee80dcebd26ba8336a4f60c794ae1f0080",
+    "briefHash": "66f046c8c64633223c8f1a54e9d9e5293da1ee3899a31fb5f71af0e7cefb8e39",
     "repo": "swcstudiospace/swarm",
     "pr": 164,
-    "headSha": "784b100ad01a6803d4343555b675fdd22ae806d7",
+    "headSha": "7cf37738f59e4d7541f245a4e1d0cdafd501a065",
     "round": 1,
     "score": {
       "score": 0,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 6,
+      "openMajors": 4,
       "openMinors": 2,
       "openNits": 0,
       "minorDeduction": 1,
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "784b100ad01a6803d4343555b675fdd22ae806d7",
+        "headSha": "7cf37738f59e4d7541f245a4e1d0cdafd501a065",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/tool_audit.py:resolve_tool crashes when caller_scopes is None (given={item for item in caller_scopes...}) and always enforces scopes because effective_scopes is coerced to [] not None, contradic",
-        "body": "swarm/tool_audit.py:resolve_tool crashes when caller_scopes is None (given={item for item in caller_scopes...}) and always enforces scopes because effective_scopes is coerced to [] not None, contradicting docstring that check applies only when given and breaking existing callers; test calls resolve_tool(manifest,name) without scopes.",
+        "title": "swarm/dependency_guards.py:DependencyGuards._acquire admits the backstop half-open trial before _get_breaker; if _get_breaker raises E_CAPACITY for too many projects the backstop trial is never releas",
+        "body": "swarm/dependency_guards.py:DependencyGuards._acquire admits the backstop half-open trial before _get_breaker; if _get_breaker raises E_CAPACITY for too many projects the backstop trial is never released and wedges subsequent backstop calls.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "784b100ad01a6803d4343555b675fdd22ae806d7",
+        "headSha": "7cf37738f59e4d7541f245a4e1d0cdafd501a065",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/dependency_guards.py:DependencyGuards._get_breaker/_get_bulkhead cache per (project,dependency) CircuitBreaker/Bulkhead with no cardinality cap/eviction unlike Rust max_projects=64; swarm/projec",
-        "body": "swarm/dependency_guards.py:DependencyGuards._get_breaker/_get_bulkhead cache per (project,dependency) CircuitBreaker/Bulkhead with no cardinality cap/eviction unlike Rust max_projects=64; swarm/project_fairness.py FairProjectQueue._turns/_queues similarly unbounded — caller-controlled distinct project strings give unbounded memory growth.",
+        "title": "swarm/project_fairness.py:FairProjectQueue._turns entries are never evicted and are counted in the max_projects known set, so after 64 distinct projects have ever been served new projects are refused ",
+        "body": "swarm/project_fairness.py:FairProjectQueue._turns entries are never evicted and are counted in the max_projects known set, so after 64 distinct projects have ever been served new projects are refused even when all queues are empty.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,12 +59,12 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "784b100ad01a6803d4343555b675fdd22ae806d7",
+        "headSha": "7cf37738f59e4d7541f245a4e1d0cdafd501a065",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "crates/gsd-nif/src/lib.rs:project()/existing_project() trust caller-supplied project_name with no authentication; project() calls authorize_requested(&name) on the scope just minted for that same name",
-        "body": "crates/gsd-nif/src/lib.rs:project()/existing_project() trust caller-supplied project_name with no authentication; project() calls authorize_requested(&name) on the scope just minted for that same name (tautology), existing_project() does no authorization, so CrossProject/ScopeEscape unreachable in production and isolation unenforced.",
+        "title": "crates/gsd-nif-core/src/lib.rs:parse_bounded_json runs serde_json::from_str before json_depth, so MAX_INPUT_DEPTH is not enforced before parsing and deep JSON is parsed before rejection.",
+        "body": "crates/gsd-nif-core/src/lib.rs:parse_bounded_json runs serde_json::from_str before json_depth, so MAX_INPUT_DEPTH is not enforced before parsing and deep JSON is parsed before rejection.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -76,12 +76,12 @@
         "id": "F-4",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "784b100ad01a6803d4343555b675fdd22ae806d7",
+        "headSha": "7cf37738f59e4d7541f245a4e1d0cdafd501a065",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/tool_audit.py:redact_payload only redacts keys containing markers and values under non-sensitive keys stored verbatim except explicit secrets list, so secrets under innocuous keys (e.g. note) pe",
-        "body": "swarm/tool_audit.py:redact_payload only redacts keys containing markers and values under non-sensitive keys stored verbatim except explicit secrets list, so secrets under innocuous keys (e.g. note) persist in AuditLog; misses hyphenated api-key and other variants.",
+        "title": "swarm/tool_audit.py:_SENSITIVE_MARKERS lacks 'api-key' (only 'api_key'/'apikey'), so a key named 'api-key' passes _sensitive_key and its value is stored verbatim.",
+        "body": "swarm/tool_audit.py:_SENSITIVE_MARKERS lacks 'api-key' (only 'api_key'/'apikey'), so a key named 'api-key' passes _sensitive_key and its value is stored verbatim.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -93,12 +93,16 @@
         "id": "F-5",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "784b100ad01a6803d4343555b675fdd22ae806d7",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/circuit_breaker.py:CircuitBreaker.release_trial early-returns when _native is not None, leaving native half-open trial_outstanding wedged, breaking DependencyGuards half-open probe release path.",
-        "body": "swarm/circuit_breaker.py:CircuitBreaker.release_trial early-returns when _native is not None, leaving native half-open trial_outstanding wedged, breaking DependencyGuards half-open probe release path.",
+        "headSha": "7cf37738f59e4d7541f245a4e1d0cdafd501a065",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "crates/gsd-nif/src/lib.rs"
+        },
+        "title": "ProjectScope mints per project name but NIF edge never binds caller identity: project() authorizes the caller-supplied name against the scope just minted for that name (tautology), existing_project() ",
+        "body": "ProjectScope mints per project name but NIF edge never binds caller identity: project() authorizes the caller-supplied name against the scope just minted for that name (tautology), existing_project() does no authorization at all, and list_projects() enumerates victim projects, so any local/Elixir caller able to invoke NIFs can read, inject into, cancel or delete another project's threads with no credential.\n\nChain: 1) Attacker calls list_projects/project_summary to enumerate existing project names. 2) Attacker calls poll/submit/cancel_thread/delete_thread with victim name; each routes via existing_project which only validates name and looks it up, with no scope.authorize and no caller token. 3) open_thread path calls project() which creates scope for the same requested name then authorize_requested(&name) always passes. 4) Attacker reads payloads via poll, injects messages via submit, or disrupts data via cancel/delete, achieving cross-project read/write/delete.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: scope.rs authorize/Authority model versus existing_project lacking any authorize call plus list_projects enumeration, both introduced together in this PR\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -110,54 +114,16 @@
         "id": "F-6",
         "repo": "swcstudiospace/swarm",
         "pr": 164,
-        "headSha": "784b100ad01a6803d4343555b675fdd22ae806d7",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-nif-core/src/lib.rs:parse_bounded_json serde_json::from_str before json_depth and json_depth recurses, so stack overflow precedes depth cap; crates/gsd-nif/src/lib.rs submit only caps when ",
-        "body": "crates/gsd-nif-core/src/lib.rs:parse_bounded_json serde_json::from_str before json_depth and json_depth recurses, so stack overflow precedes depth cap; crates/gsd-nif/src/lib.rs submit only caps when first non-space byte is {/[ bypassable by other JSON leads parsed downstream.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "784b100ad01a6803d4343555b675fdd22ae806d7",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-nif/src/lib.rs"
-        },
-        "title": "Minted ProjectScope does not bind caller identity; the NIF edge authorizes the caller-supplied name against itself, and most entrypoints do not authorize at all, so any caller who can name a project c",
-        "body": "Minted ProjectScope does not bind caller identity; the NIF edge authorizes the caller-supplied name against itself, and most entrypoints do not authorize at all, so any caller who can name a project can operate on it.\n\nChain: 1) ScopeAdmission::admit mints a ProjectScope per project and Project::guard/authorize_requested checks scope.authorize(ProjectId::parse(requested)). 2) NIF project() does validate_project_name(name) then registry.get_or_create(&name) then obtained.authorize_requested(&name) - the same caller-supplied string, so it always passes. 3) submit/poll/cancel_thread/delete_thread/circuit_status/circuit_reset use existing_project(name) which only validates the name and looks it up, with no authorize call and no caller token/identity binding. 4) list_projects enumerates all project names. 5) Attacker enumerates a victim project and calls poll to read its thread payloads, submit to inject messages, or delete_thread/cancel_thread to disrupt/delete it, achieving cross-project read/write/delete despite the scope design.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: scope.rs authorize/authorize_requested and gsd-nif project() tautological check versus existing_project() used by all other NIF entrypoints with no authorize call, combined with list_projects enumeration\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-8",
-        "repo": "swcstudiospace/swarm",
-        "pr": 164,
-        "headSha": "784b100ad01a6803d4343555b675fdd22ae806d7",
+        "headSha": "7cf37738f59e4d7541f245a4e1d0cdafd501a065",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "crates/gsd-nif-core/src/lib.rs"
         },
-        "title": "Advertised JSON depth cap is bypassable by lead-byte gating and is itself stack-unsafe: serde_json parsing recurses before the depth check, and catch_unwind does not contain stack exhaustion.",
-        "body": "Advertised JSON depth cap is bypassable by lead-byte gating and is itself stack-unsafe: serde_json parsing recurses before the depth check, and catch_unwind does not contain stack exhaustion.\n\nChain: 1) gsd-nif-core defines MAX_INPUT_DEPTH=8 and parse_bounded_json enforcing bytes+depth, advertised as the NIF edge bound. 2) gsd-nif submit only calls parse_bounded_json when the first non-whitespace byte is '{' or '['; payloads with a BOM/other lead, a JSON string/number lead, or a deeply nested JSON string inside an outer object pass check_payload_len (1MiB) with only shallow outer depth, then downstream parsers that decode the inner/content value recurse. 3) Even on the gated path, parse_bounded_json calls serde_json::from_str before json_depth, and both serde_json parsing and json_depth recurse proportionally to nesting, so ~500k '[' within 1MiB can exhaust the stack during parsing before any depth rejection. 4) gsd_nif_core::tagged only uses catch_unwind for panics; stack overflow aborts/segfaults the BEAM node rather than returning E-INTERNAL. 5) Attacker achieves BEAM crash/DoS within the byte cap that neither the byte cap, the depth constant, nor the panic wrapper alone prevents.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: submit lead-byte gate and check_payload_len-only path in gsd-nif/src/lib.rs combined with recursive serde_json::from_str/json_depth before depth check and catch_unwind-only tagged in gsd-nif-core/src/lib.rs\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Advertised MAX_INPUT_DEPTH cap does not hold at edge and parser stack-exhausts before check: submit only runs parse_bounded_json when first non-space byte is { or [, other leads pass with only byte ca",
+        "body": "Advertised MAX_INPUT_DEPTH cap does not hold at edge and parser stack-exhausts before check: submit only runs parse_bounded_json when first non-space byte is { or [, other leads pass with only byte cap, and parse_bounded_json calls serde_json::from_str then recursive json_depth, so deeply nested input recurses during parse before depth rejection; tagged/catch_unwind does not contain stack overflow, aborting the BEAM node.\n\nChain: 1) Attacker sends submit payload without { or [ lead (BOM/string/nested-in-string) to bypass depth gate, passing check_payload_len up to 1MiB with shallow outer depth, or with {/[ lead to hit recursive parser. 2) serde_json::from_str recurses proportional to nesting (~500k brackets fits in 1MiB) before json_depth runs. 3) Stack exhaust aborts process because unwind-only tagged wrapper cannot catch stack overflow. 4) Attacker crashes BEAM/NIF host without exceeding byte cap, bypassing depth defense.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: submit lead-byte gating and 1MiB-only path in gsd-nif/src/lib.rs combined with recursive from_str/json_depth before cap in gsd-nif-core/src/lib.rs\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -175,7 +141,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 2 confidence 0.88"
+        "detail": "score 4 confidence 0.85"
       },
       {
         "stage": "claude",
@@ -304,14 +270,14 @@
         }
       ]
     },
-    "synthesisAt": 1797580459635,
-    "signature": "309382f9157b0e90267371c78879ca1a24ba2f685cc20ff44f55992f07abdaec"
+    "synthesisAt": 1797580912064,
+    "signature": "188a4e46d439cce48622459c2289d19ce482a74c7dcbe5fed291e52e01c30fa5"
   },
   "panelScore": {
     "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 6,
+    "openMajors": 4,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -322,16 +288,14 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 0,
     "rubricVersion": "v2",
-    "openBlockers": 1,
-    "openMajors": 0,
-    "openMinors": 3,
+    "openBlockers": 0,
+    "openMajors": 5,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1.5,
-    "caps": [
-      "1 open blocker(s): capped at 2/5"
-    ],
+    "minorDeduction": 0.5,
+    "caps": [],
     "missingStages": [],
     "stagesComplete": true
   },
@@ -359,20 +323,20 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-nif-core/src/lib.rs|security|Advertised JSON depth cap is bypassable by lead-byte gating and is itself stack-unsafe: serde_json parsing recurses befo",
-      "crates/gsd-nif/src/lib.rs|security|Minted ProjectScope does not bind caller identity; the NIF edge authorizes the caller-supplied name against itself, and ",
-      "|correctness|crates/gsd-nif-core/src/lib.rs:parse_bounded_json serde_json::from_str before json_depth and json_depth recurses, so sta",
-      "|correctness|crates/gsd-nif/src/lib.rs:project()/existing_project() trust caller-supplied project_name with no authentication; projec",
-      "|correctness|swarm/circuit_breaker.py:CircuitBreaker.release_trial early-returns when _native is not None, leaving native half-open t",
-      "|correctness|swarm/dependency_guards.py:DependencyGuards._get_breaker/_get_bulkhead cache per (project,dependency) CircuitBreaker/Bul",
-      "|correctness|swarm/tool_audit.py:redact_payload only redacts keys containing markers and values under non-sensitive keys stored verba",
-      "|correctness|swarm/tool_audit.py:resolve_tool crashes when caller_scopes is None (given={item for item in caller_scopes...}) and alwa"
+      "crates/gsd-nif-core/src/lib.rs|security|Advertised MAX_INPUT_DEPTH cap does not hold at edge and parser stack-exhausts before check: submit only runs parse_boun",
+      "crates/gsd-nif/src/lib.rs|security|ProjectScope mints per project name but NIF edge never binds caller identity: project() authorizes the caller-supplied n",
+      "|correctness|crates/gsd-nif-core/src/lib.rs:parse_bounded_json runs serde_json::from_str before json_depth, so MAX_INPUT_DEPTH is not",
+      "|correctness|swarm/dependency_guards.py:DependencyGuards._acquire admits the backstop half-open trial before _get_breaker; if _get_br",
+      "|correctness|swarm/project_fairness.py:FairProjectQueue._turns entries are never evicted and are counted in the max_projects known se",
+      "|correctness|swarm/tool_audit.py:_SENSITIVE_MARKERS lacks 'api-key' (only 'api_key'/'apikey'), so a key named 'api-key' passes _sensi"
     ],
     "incumbentOnly": [
-      "crates/gsd-nif/src/lib.rs|security|Admission-minted ProjectScope authorization is tautological: it checks the project handle against its own name with no c",
-      "swarm/dependency_guards.py|security|DependencyGuards._get_breaker/_get_bulkhead and FairProjectQueue.add allocate per-project breaker/bulkhead/queue state f",
-      "swarm/tool_audit.py|correctness|resolve_tool crashes when caller_scopes is None (the default): it sets effective_scopes to [] then iterates the original",
-      "swarm/tool_audit.py|security|Redaction is value-only while audit persistence is field-wide: secrets supplied as dict keys or as non-payload invocatio"
+      "crates/gsd-nif-core/src/lib.rs|correctness|Advertised MAX_INPUT_DEPTH cap is not enforced at the edge as documented: parse_bounded_json calls serde_json::from_str(",
+      "crates/gsd-nif/src/lib.rs|security|NIF authorization is tautological: project() validates the caller-supplied name, looks up/mints the Project for that sam",
+      "crates/gsd-nif/src/lib.rs|security|Unauthenticated cross-project NIF access combined with the recursive JSON parser gives any caller a node-wide BEAM crash",
+      "swarm/circuit_breaker.py|correctness|CircuitBreaker.release_trial() silently no-ops for native breakers: `if self._native is not None: return` leaves native ",
+      "swarm/tool_audit.py|security|Audit redaction has field gaps: _SENSITIVE_MARKERS uses underscore forms (`api_key`/`apikey`) so hyphenated `api-key` ke",
+      "swarm/tool_audit.py|security|Caller-opt-in scope enforcement combined with value-only redaction lets an unauthenticated caller invoke privileged tool"
     ]
   },
   "perLens": [
@@ -385,7 +349,7 @@
     },
     {
       "lens": "ember",
-      "raised": 6,
+      "raised": 4,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -413,7 +377,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-784b100ad01a",
+    "runId": "ci-swcstudiospace/swarm-164-7cf37738f59e",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

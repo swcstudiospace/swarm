@@ -177,9 +177,10 @@ pub fn submit(
         check_id("msg_id", msg_id)?;
         check_id("session_id", session_id)?;
         check_payload_len(payload)?;
-        // Enforce the advertised MAX_INPUT_DEPTH cap at the edge: JSON-shaped
-        // payloads must parse within the depth/byte bounds; opaque plain-text
-        // payloads (no `{`/`[` lead) stay size-capped only.
+        // Enforce the advertised MAX_INPUT_DEPTH cap at the edge for every
+        // payload regardless of lead byte; over-deep input is rejected here
+        // (pre-parse byte scan) before it can reach downstream parsers.
+        gsd_nif_core::check_json_depth(payload)?;
         if matches!(payload.trim_start().as_bytes().first(), Some(b'{') | Some(b'[')) {
             parse_bounded_json(payload)?;
         }
