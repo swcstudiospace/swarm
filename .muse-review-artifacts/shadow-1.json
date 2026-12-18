@@ -1,22 +1,20 @@
 {
-  "briefHash": "69671e283dca55f53ea2c18cf4d568667217fecb683dab1aec83c30786347578",
+  "briefHash": "94f32d9a9a828088b80e5af20fa2a976d9f720bcfc91ee05ac581ceac602a877",
   "verdict": {
-    "briefHash": "69671e283dca55f53ea2c18cf4d568667217fecb683dab1aec83c30786347578",
+    "briefHash": "94f32d9a9a828088b80e5af20fa2a976d9f720bcfc91ee05ac581ceac602a877",
     "repo": "swcstudiospace/swarm",
-    "pr": 163,
-    "headSha": "e4f2cca93ebcdc6ba045fd7832aef310be9b6a30",
+    "pr": 164,
+    "headSha": "ba956d1282754f5c596b9bf248086e5d6661bd6e",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 2,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
-      "openMinors": 1,
+      "openMajors": 3,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 0.5,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 0,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
@@ -26,19 +24,47 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 163,
-        "headSha": "e4f2cca93ebcdc6ba045fd7832aef310be9b6a30",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/tool_registry.py",
-          "lineStart": 187,
-          "side": "RIGHT"
+        "pr": 164,
+        "headSha": "ba956d1282754f5c596b9bf248086e5d6661bd6e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/dependency_guards.py DependencyGuards._acquire consumes backstop.allow() and breaker.allow() before bulkhead acquires and never records the consumed half-open probe when the project breaker reje",
+        "body": "swarm/dependency_guards.py DependencyGuards._acquire consumes backstop.allow() and breaker.allow() before bulkhead acquires and never records the consumed half-open probe when the project breaker rejects or a bulkhead saturates (global saturation records success only on the project breaker), leaving the breaker stuck half-open so the next allow fails and the circuit wedges under contention",
+        "disposition": {
+          "status": "open",
+          "round": 1
         },
-        "title": "New _audit_reason copies any result reason/message for INVALID_INPUT/UNAUTHORIZED into the trusted swarm.tool.call audit row as registry-generated text, while _enforce_tagged_result/_xml_safe lets att",
-        "body": "New _audit_reason copies any result reason/message for INVALID_INPUT/UNAUTHORIZED into the trusted swarm.tool.call audit row as registry-generated text, while _enforce_tagged_result/_xml_safe lets attacker-influenced non-success messages containing control/ANSI characters pass through unaltered. Together an untrusted input echoed into a tool error message can plant a forged forensic narrative (and terminal escape sequences) in events.jsonl that reviewers treat as schema/parser/caller registry text, which neither change alone would achieve: audit forwarding alone would normally be blocked for non-XML-safe text, and enforcement alone does not write the audit log.\n\nChain: 1) Attacker supplies input that a tool handler (or the malformed-tagged-input parser path in _untagged_payload_message) echoes into an INVALID_INPUT/UNAUTHORIZED message/reason, including forged text and/or ESC/NUL control characters. 2) _enforce_tagged_result.verify() only checks envelope parseability for non-SUCCESS results (round-trip equality is only enforced for SUCCESS/PARTIAL_SUCCESS), and if raw rendering fails the _xml_safe fallback returns the original result unaltered, so the hostile message survives enforcement. 3) _audit_reason() accepts result.reason or result.message without proving registry origin, only dropping secret-shaped text and truncating to 200 chars (strip only trims ends, so internal ESC/control chars remain). 4) _audit_call() writes that text as body['reason'] in the events.jsonl swarm.tool.call row, documented and tested as registry-generated (schema/parser/caller text, never payload value). 5) Downstream audit consumers / incident reviewers trust the reason as authoritative, so the attacker gains audit poisoning, misattribution or terminal ANSI spoofing despite having no direct write access to the audit log.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: _enforce_tagged_result/_xml_safe test explicitly retains a message with NUL and ESC verbatim, combined with the separate _audit_reason path copying result.message into body.reason - two new code blocks forming the chain\" is not driver-verifiable and does not lift the ceiling",
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 164,
+        "headSha": "ba956d1282754f5c596b9bf248086e5d6661bd6e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/project_fairness.py FairProjectQueue.add validates project/task_id via strip() but stores the raw values as dict keys and returned task ids, so 'alpha' and ' alpha ' create separate queues and b",
+        "body": "swarm/project_fairness.py FairProjectQueue.add validates project/task_id via strip() but stores the raw values as dict keys and returned task ids, so 'alpha' and ' alpha ' create separate queues and break round-robin fairness and depth/turn accounting",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 164,
+        "headSha": "ba956d1282754f5c596b9bf248086e5d6661bd6e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "crates/gsd-server/src/scope.rs ScopeAdmission derives Default with pub new()/admit(), so any code with crate access can mint a ProjectScope for any ProjectId without the owning registry and ProjectSco",
+        "body": "crates/gsd-server/src/scope.rs ScopeAdmission derives Default with pub new()/admit(), so any code with crate access can mint a ProjectScope for any ProjectId without the owning registry and ProjectScope::authorize only compares strings, so admission-minted handles are forgeable and do not provide unforgeable isolation authority",
         "disposition": {
           "status": "open",
           "round": 1
@@ -51,12 +77,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 3 files"
+        "detail": "12 parts across 56 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 3 confidence 0.75"
       },
       {
         "stage": "claude",
@@ -66,7 +92,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -76,12 +102,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (58 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement"
+        "detail": "0 AI finding(s) after ceiling enforcement"
       },
       {
         "stage": "adversary",
@@ -185,30 +211,28 @@
         }
       ]
     },
-    "synthesisAt": 1797544268627,
-    "signature": "ccce8a831eadec4afae6c1d00d691b5185ea0573e6f8ac4c48b633b288332aa1"
+    "synthesisAt": 1797572544861,
+    "signature": "02dba31d61a5ca0a442294ab8551fdb579912a9da90a19a81138d05e3fb9f2e3"
   },
   "panelScore": {
-    "score": 4,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 1,
+    "openMajors": 3,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 0.5,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 0,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 1,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -229,22 +253,25 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (58 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "2 AI finding(s) after ceiling enforcement"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/tool_registry.py|security|New _audit_reason copies any result reason/message for INVALID_INPUT/UNAUTHORIZED into the trusted swarm.tool.call audit"
+      "|correctness|crates/gsd-server/src/scope.rs ScopeAdmission derives Default with pub new()/admit(), so any code with crate access can ",
+      "|correctness|swarm/dependency_guards.py DependencyGuards._acquire consumes backstop.allow() and breaker.allow() before bulkhead acqui",
+      "|correctness|swarm/project_fairness.py FairProjectQueue.add validates project/task_id via strip() but stores the raw values as dict k"
     ],
     "incumbentOnly": [
-      "swarm/tool_registry.py|security|PR adds free-text `reason` to `swarm.tool.call` audit rows via `_audit_reason`, which copies `result['reason']`/`result[",
-      "swarm/tool_registry.py|security|_audit_reason copies result['reason'] or result['message'] for any INVALID_INPUT/UNAUTHORIZED result, but that text is n"
+      "crates/gsd-failure/src/breaker_policy.rs|security|Breaker evasion: Permanent/Internal outcomes are recorded as success in both new layers, so a failing dependency never t",
+      "crates/gsd-server/src/scope.rs|security|ProjectScope is a forgeable capability: ScopeAdmission minting is public, and the NIF/registry edge never enforces scope",
+      "swarm/dependency_guards.py|correctness|DependencyGuards._acquire leaks circuit-breaker admissions on failure paths: it calls backstop.allow() then project brea"
     ]
   },
   "perLens": [
@@ -257,9 +284,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 3,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -271,9 +298,9 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -285,7 +312,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-163-e4f2cca93ebc",
+    "runId": "ci-swcstudiospace/swarm-164-ba956d128275",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

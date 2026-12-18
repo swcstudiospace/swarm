@@ -214,16 +214,21 @@ class DependencyGuards:
             raise CircuitOpen(dependency, project, backstop.retry_after_s(dependency), scope="global")
         breaker = self._get_breaker(project, dependency)
         if not breaker.allow(dependency):
+            # Project rejected: release the backstop admission without counting a failure.
+            backstop.record_success(dependency)
             raise CircuitOpen(dependency, project, breaker.retry_after_s(dependency), scope="project")
         deadline = time.monotonic() + timeout_s
-        prj_permit = self._get_bulkhead(project, dependency).acquire(timeout_s)
+        prj_permit: Any = None
         try:
+            prj_permit = self._get_bulkhead(project, dependency).acquire(timeout_s)
             remaining = max(0.0, deadline - time.monotonic())
             global_permit = self._global_bulkheads[dependency].acquire(remaining)
         except BaseException:
-            prj_permit.__exit__(None, None, None)
-            # Saturation releases the circuit admission without counting a dependency failure.
+            if prj_permit is not None:
+                prj_permit.__exit__(None, None, None)
+            # Saturation releases both circuit admissions without counting a dependency failure.
             breaker.record_success(dependency)
+            backstop.record_success(dependency)
             guard._prj_permit = None
             raise
         guard._prj_permit = prj_permit

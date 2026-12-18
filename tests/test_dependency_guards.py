@@ -149,3 +149,85 @@ def test_guard_input_validation() -> None:
     with pytest.raises(SwarmError) as excinfo:
         guards.breaker_state("alpha", "unknown")
     assert excinfo.value.code is ErrorCode.E_INPUT
+
+
+def test_project_bulkhead_saturation_releases_half_open_probe() -> None:
+    clock = FakeClock()
+    guards = DependencyGuards(
+        project_failure_threshold=1,
+        project_cooldown_s=60.0,
+        backstop_failure_threshold=10,
+        backstop_cooldown_s=60.0,
+        bulkhead_limit=1,
+        global_bulkhead_limit=4,
+        clock=clock,
+    )
+    with pytest.raises(SwarmError):
+        with guards.guard("linear", "alpha"):
+            raise SwarmError(ErrorCode.E_DEP, "linear down")
+    assert guards.breaker_state("alpha", "linear") == "open"
+    clock.advance(61.0)
+    holder = guards._get_bulkhead("alpha", "linear").acquire()
+    try:
+        with pytest.raises(BulkheadSaturated):
+            guards.guard("linear", "alpha").__enter__()
+    finally:
+        holder.__exit__(None, None, None)
+    # The half-open probe was released: a fresh call enters instead of wedging in CircuitOpen.
+    with guards.guard("linear", "alpha"):
+        pass
+    assert guards.breaker_state("alpha", "linear") == "closed"
+
+
+def test_project_rejection_releases_backstop_half_open_probe() -> None:
+    clock = FakeClock()
+    guards = DependencyGuards(
+        project_failure_threshold=1,
+        project_cooldown_s=60.0,
+        backstop_failure_threshold=1,
+        backstop_cooldown_s=30.0,
+        clock=clock,
+    )
+    with pytest.raises(SwarmError):
+        with guards.guard("linear", "alpha"):
+            raise SwarmError(ErrorCode.E_DEP, "linear down")
+    assert guards.breaker_state("alpha", "linear") == "open"
+    assert guards.backstop_state("linear") == "open"
+    clock.advance(31.0)
+    with pytest.raises(CircuitOpen) as excinfo:
+        guards.guard("linear", "alpha").__enter__()
+    assert excinfo.value.scope == "project"
+    clock.advance(30.0)
+    # The backstop probe was released: once the project cooldown elapses the call can enter.
+    with guards.guard("linear", "alpha"):
+        pass
+    assert guards.breaker_state("alpha", "linear") == "closed"
+    assert guards.backstop_state("linear") == "closed"
+
+
+def test_global_bulkhead_saturation_releases_backstop_half_open_probe() -> None:
+    clock = FakeClock()
+    guards = DependencyGuards(
+        project_failure_threshold=10,
+        project_cooldown_s=60.0,
+        backstop_failure_threshold=1,
+        backstop_cooldown_s=30.0,
+        bulkhead_limit=4,
+        global_bulkhead_limit=1,
+        clock=clock,
+    )
+    with pytest.raises(SwarmError):
+        with guards.guard("linear", "alpha"):
+            raise SwarmError(ErrorCode.E_TIMEOUT, "linear timeout")
+    assert guards.backstop_state("linear") == "open"
+    clock.advance(31.0)
+    holder = guards._global_bulkheads["linear"].acquire()
+    try:
+        with pytest.raises(BulkheadSaturated):
+            guards.guard("linear", "beta").__enter__()
+    finally:
+        holder.__exit__(None, None, None)
+    # The backstop probe was released: a fresh call enters instead of wedging in CircuitOpen.
+    with guards.guard("linear", "beta"):
+        pass
+    assert guards.backstop_state("linear") == "closed"
