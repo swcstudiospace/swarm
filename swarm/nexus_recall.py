@@ -151,7 +151,7 @@ def fetch_blended_pack(query: str, archetype: str = "", env: Mapping[str, str] |
                     "degradations": [{"function": "recall", "window": _WINDOW, "fallback": "substrate-off"}]}
         q = " ".join(part for part in (str(query or ""), str(archetype or "")) if part).strip()
         responses: dict[str, Any] = {}
-        args = {"hindsight": {"query": q, "limit": limit}, "nexus": {"query": q, "limit": limit}, "docs": {"question": q}}
+        args: dict[str, dict[str, Any]] = {"hindsight": {"query": q, "limit": limit}, "nexus": {"query": q, "limit": limit}, "docs": {"question": q}}
         for source in SOURCES:
             reply = substrate_client.mcp_call_json(_TOOL_BY_SOURCE[source], args[source], env)
             if reply is not None:
