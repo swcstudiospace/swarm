@@ -551,7 +551,7 @@ def test_derive_uses_events_tail_for_activity_and_stall(env):
     env.runlog.emit("swarm.run.activity", {"run_id": "T-run.a1", "agent": "a05-backend", "tool": "edit",
                                            "text": "edit swarm/x.py", "tool_calls": 12, "turns": 3, "tokens": 5},
                     source="telemetry", correlation_id="c1", task_id="T-run", root=env.root, tee=False)
-    env.runlog.emit("swarm.run.activity", {"run_id": "OTHER.a1", "text": "not mine", "tool_calls": 99},
+    env.runlog.emit("swarm.run.activity", {"run_id": "OTHER.a1", "agent": "a05-backend", "tool": "bash", "text": "not mine", "tool_calls": 99, "turns": 1, "tokens": 0},
                     source="telemetry", correlation_id="c1", task_id="OTHER", root=env.root, tee=False)
     fresh = env.tel.derive_snapshot(env.root, clock=_wallclock(env, 2))
     r = fresh["runs"][0]
@@ -564,8 +564,8 @@ def test_derive_uses_events_tail_for_activity_and_stall(env):
 def test_derive_heartbeat_extends_the_activity_window(env):
     store = _store(env)
     _task(store, "T-run", ["VALIDATED", "PLANNED", "CLAIMED", "IN_PROGRESS"])
-    env.runlog.emit("swarm.run.heartbeat", {"run_id": "T-run.a1", "state": "running", "since_activity_s": 1.0,
-                                            "tool_calls": 4, "last_tool": "read", "activity": "reading"},
+    env.runlog.emit("swarm.run.heartbeat", {"run_id": "T-run.a1", "agent": "a05-backend", "state": "running", "elapsed_s": 2.0, "state_elapsed_s": 2.0, "since_activity_s": 1.0,
+                                            "stalled": False, "tool_calls": 4, "last_tool": "read", "activity": "reading"},
                     source="telemetry", correlation_id="c1", task_id="T-run", root=env.root, tee=False)
     r = env.tel.derive_snapshot(env.root, clock=_wallclock(env, 3))["runs"][0]
     assert (r["activity"], r["tool_calls"], r["last_tool"]) == ("reading", 4, "read")
@@ -574,7 +574,7 @@ def test_derive_heartbeat_extends_the_activity_window(env):
 def test_derive_handles_a_torn_events_tail_and_timed_out_overrides(env):
     store = _store(env)
     _task(store, "T-to", ["VALIDATED", "PLANNED", "CLAIMED", "IN_PROGRESS", "FAILED"])
-    env.runlog.emit("swarm.run.finished", {"run_id": "T-to.a1", "state": "timed_out", "outcome": "timed_out"},
+    env.runlog.emit("swarm.run.finished", {"run_id": "T-to.a1", "agent": "a05-backend", "state": "timed_out", "outcome": "timed_out", "duration_s": 0.0, "error_code": None, "error": None},
                     source="telemetry", correlation_id="c1", task_id="T-to", root=env.root, tee=False)
     with (env.sdir / "events.jsonl").open("a") as fh:
         fh.write('{"type": "swarm.run.activity", "payload": {"run_')  # half-written record
@@ -602,7 +602,7 @@ def test_derive_keeps_activity_handover_and_timeout_for_token_shaped_task_ids(en
     t.run_started(run_id, sid="s1", runtime="omp")
     t.activity(run_id, tool="bash", text="compiling module")
     t.handover(run_id, to_agent="a09-reviewer", handover_id=f"H-{task_id}", digest=None, nbytes=10)
-    env.runlog.emit("swarm.run.finished", {"run_id": run_id, "state": "timed_out", "outcome": "timed_out"},
+    env.runlog.emit("swarm.run.finished", {"run_id": run_id, "agent": "a05-backend", "state": "timed_out", "outcome": "timed_out", "duration_s": 0.0, "error_code": None, "error": None},
                     source="telemetry", correlation_id="c1", task_id=task_id, root=env.root, tee=False)
     row = env.tel.derive_snapshot(env.root)["runs"][0]
     assert (row["run_id"], row["state"]) == (run_id, "timed_out")
@@ -931,7 +931,7 @@ def test_unchanged_live_json_is_not_revalidated_on_the_next_refresh(env, monkeyp
 
 
 def _emit_activity(env, run_id, text, **kw):
-    env.runlog.emit("swarm.run.activity", {"run_id": run_id, "text": text, "tool_calls": 1}, source="telemetry",
+    env.runlog.emit("swarm.run.activity", {"run_id": run_id, "agent": "a05-backend", "tool": "bash", "text": text, "tool_calls": 1, "turns": 1, "tokens": 0}, source="telemetry",
                     correlation_id="c1", root=env.root, tee=False, **kw)
 
 

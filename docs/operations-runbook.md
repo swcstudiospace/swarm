@@ -4,6 +4,47 @@ Commands assume the repo root. The registry command is `python3 -m swarm.tool_re
 
 CI (`.github/workflows/ci.yml`) has seven jobs on every push to `main` and every pull request, all on the Omega runner pool: `test` (`ruff`, `pytest`, `build_agents.py --check`, `scripts/_check_pins.py`, the tool registry `check`, `docs --check` and `gen-tests --check`, the skill registry `check` and `docs --check`, `scripts/_registry_intake.py --check`, both TS suites), `rust` (build and test), `clippy` (`cargo fmt --check` and clippy), `parity-rust`, `scheduler` (`scripts/ci_scheduler_rust.sh OUT_DIR`, the fail-closed native scheduler gate; it needs the repository variable `SCHEDULER_CONTINUOUS_SHA256` and no feature-branch trigger yet), `browser` and `supply-chain`. `.github/workflows/wheel.yml` (job `wheel`, then `install-and-gate`) is the one GitHub-hosted workflow. Commands, knobs and rollback are in "CI gates" below. `.pre-commit-config.yaml` runs the registry, skill and intake checks (not the TS suites or pytest) before a commit when the hook is installed. Both are read-only: drift fails instead of silently regenerating files. CI remains the enforced branch gate.
 
+## Native extension build profile (U19)
+
+The repository-local default remains the debug build (`maturin develop --locked`, ~66 MiB with DWARF) by HITL-12 decision until release-wheel evidence is attached to U19. The wheel workflow already builds the release profile (`scripts/ci_build_wheel.sh` passes `maturin build --release --locked`); `install-and-gate` now runs a release-profile probe on the installed wheel and fails unless the extension reports `profile=release`, no DWARF debug sections, and size below 30 MiB.
+
+Build and measure locally:
+
+```bash
+maturin develop --locked                         # current default (debug)
+python3 scripts/_native_profile_probe.py --json
+maturin develop --release --locked               # release artifact for comparison/evidence
+python3 scripts/_native_profile_probe.py --json
+```
+
+Record the profile, size, import latency and call latency from both runs in the U19 PR body before switching the default import. Do not claim release default until that evidence is accepted.
+
+## Coverage floors report-only baseline (U35)
+
+`coverage-floors.json` keeps every `baseline` and `floor` null until the operator signs off a measured
+baseline (HITL-03 careful mode). Run the report-only capture against reports produced by the
+toolchains:
+
+```bash
+python3 scripts/coverage_floors.py --root . --json --report-only --baseline-report coverage-baseline.json
+```
+
+The baseline snapshot (`coverage-baseline/v1`) records measured values only from real report files,
+leaves null for missing/unparseable reports, and never modifies `coverage-floors.json` or arms a floor.
+Check a candidate floor change against the ratchet policy with
+`python3 scripts/coverage_floors.py --root . --check-ratchet candidate.json [--ratchet-decision decision.json]`:
+raising a floor is allowed, while arming a null floor or lowering/clearing a non-null floor requires an
+approved `coverage-floor-decision/v1` record naming the surface and exact from/to values.
+
+## Graph authority and verified mirror (U6)
+
+`crates/gsd-sched-core/src/graph/simple.rs` is the single authority for flat `(nodes, edges)` graph
+validation and deterministic ordering; the PyO3 `graph_validate`/`graph_schedule` exports delegate to
+it and map typed refusals to `E-INPUT`/`E-CONTRACT`. `swarm/graph_mirror.py` wraps the native export and
+the checked Python `graph_planner` mirror; `tests/test_graph_authority_mirror.py` proves the canonical
+vectors, error classes and generated graphs agree and includes a negative control that fails on a
+deliberately swapped order. Run it in CI after the native extension is built.
+
 ## Enable the commit-time drift gate
 
 Install the optional `pre-commit` development tool, then run:

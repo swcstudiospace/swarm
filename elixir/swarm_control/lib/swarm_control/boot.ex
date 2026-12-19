@@ -21,12 +21,24 @@ defmodule SwarmControl.Boot do
     port = Keyword.get(opts, :port, configured_port())
     token = Keyword.get(opts, :token, configured_token())
     require_token = Keyword.get(opts, :require_token, configured_require_token())
+    allow_unavailable = Keyword.get(opts, :allow_native_unavailable, false)
 
     with :ok <- validate_port(port),
-         :ok <- validate_token(token, require_token),
-         {:ok, payload} <- fetch_version(opts),
-         :ok <- validate_version(payload) do
-      :ok
+         :ok <- validate_token(token, require_token) do
+      case fetch_version(opts) do
+        {:ok, payload} ->
+          validate_version(payload)
+
+        {:error, {:version_unavailable, message}} ->
+          if allow_unavailable do
+            :ok
+          else
+            {:error, {:version_unavailable, message}}
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+      end
     end
   end
 
@@ -54,7 +66,12 @@ defmodule SwarmControl.Boot do
     end
   end
 
-  defp validate_version(payload) when is_map(payload) do
+  @doc """
+  Validates a native version handshake payload (`api` equals `swarm.nif.v1` and
+  `crate` is non-empty).
+  """
+  @spec validate_version(term()) :: :ok | {:error, :version_mismatch}
+  def validate_version(payload) when is_map(payload) do
     api = Map.get(payload, "api") || Map.get(payload, :api)
     crate = Map.get(payload, "crate") || Map.get(payload, :crate)
 
@@ -65,7 +82,7 @@ defmodule SwarmControl.Boot do
     end
   end
 
-  defp validate_version(_payload), do: {:error, :version_mismatch}
+  def validate_version(_payload), do: {:error, :version_mismatch}
 
   defp fetch_version(opts) do
     case Keyword.fetch(opts, :version_payload) do
@@ -78,11 +95,25 @@ defmodule SwarmControl.Boot do
             {:ok, payload}
 
           _other ->
-            case SwarmControl.Projects.version() do
+            case safe_native_version() do
               {:ok, payload} -> {:ok, payload}
               {:error, message} -> {:error, {:version_unavailable, message}}
             end
         end
+    end
+  end
+
+  defp safe_native_version do
+    try do
+      case SwarmControl.Projects.version() do
+        {:ok, payload} -> {:ok, payload}
+        {:error, message} -> {:error, to_string(message)}
+        other -> {:error, "unexpected native version result: #{inspect(other)}"}
+      end
+    rescue
+      error -> {:error, Exception.message(error)}
+    catch
+      kind, reason -> {:error, "#{kind}: #{inspect(reason)}"}
     end
   end
 

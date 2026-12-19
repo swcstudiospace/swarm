@@ -26,7 +26,7 @@ def _emit_ledger(root: Path) -> list[dict]:
                 source="swarm.loop_contract", correlation_id="c-1", task_id="T-1",
                 root=root, tee=False)
     runlog.emit("swarm.run.state",
-                {"run_id": "T-1.a1", "from": "queued", "to": "running", "event": "process_started"},
+                {"run_id": "T-1.a1", "agent": "a05-backend", "from": "queued", "to": "running", "event": "process_started", "reason": None, "wait_kind": None},
                 source="telemetry", correlation_id="c-1", task_id="T-1", root=root, tee=False)
     return runlog.read_events(root=root)
 

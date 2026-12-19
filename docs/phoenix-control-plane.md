@@ -174,6 +174,25 @@ input). Lifecycle states are `running`, `paused` and `stopped`: `running -> paus
 and `running | paused -> stopped` are legal; every other move answers `409 {"error":"invalid transition"}`.
 `DELETE /api/projects/:project` also best-effort terminates the project's runtime.
 
+## 5.2 Native lifecycle owner
+
+`SwarmControl.NativeLifecycle` is a supervised GenServer that owns availability of the native
+control-plane dependency. At boot it starts the Rust registry and validates the `swarm.nif.v1` wire
+version; success enters `:ready`, and a missing or crashing dependency is recorded as
+`:degraded` with the reason, attempt/failure counters and `degraded_since_ms` instead of crashing
+application boot or returning a silent `None`.
+
+- Telemetry metric `[:swarm_control, :native, :availability]` carries `ready`, `degraded`, `attempts`
+  and `consecutive_failures`; transitions emit `[:swarm_control, :native, :degraded]` and
+  `[:swarm_control, :native, :recovered]`.
+- `GET /health` is `200 {"status":"ok"}` when ready and `503` with explicit degraded state/reason when
+  absent; the `/api` pipeline includes `SwarmControl.NativeGuard`, which fails closed with
+  `503 E-DEP` (`degraded: true`, `Retry-After`) until the owner recovers.
+- Recovery is automatic on `retry_interval_ms` (default 5000 ms) or on demand with
+  `NativeLifecycle.retry_now/0`; recovery clears the degraded state and emits the recovered event.
+- Tests: `elixir/swarm_control/test/native_lifecycle_test.exs` (degraded/recovered telemetry, crash
+  containment, retry timer, health and `/api` 503 fallback).
+
 ## 6. Rollback
 
 The control plane is opt-in and removed from the hot path with one variable:

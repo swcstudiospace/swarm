@@ -21,6 +21,7 @@
 
 pub mod model;
 pub mod schedule;
+pub mod simple;
 pub mod state;
 pub mod validation;
 
@@ -29,5 +30,6 @@ pub use schedule::{
     dump, schedule_waves, topological_order, Aggregate, CancellationToken, DumpedNode, GraphDump,
     NodeOutcome, Planner, Wave,
 };
+pub use simple::{simple_topological_order, SimpleGraphError};
 pub use state::{NodeState, State, TransitionError, LEGAL_TRANSITIONS};
 pub use validation::{ValidationError, ValidationLimits};

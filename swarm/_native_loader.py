@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import importlib
 import os
+import struct
+import sys
+from pathlib import Path
 from types import ModuleType
 
 _MODULE = "swarm._native"
@@ -40,3 +43,90 @@ def load_native() -> ModuleType:
         if str(exc) == _MISSING_TEXT:
             raise ImportError(_INSTALL_HINT) from None
         raise ImportError(f"{_INSTALL_HINT} Import failed with: {exc}") from exc
+
+
+_DEBUG_SIZE_HEURISTIC = 30 * 1024 * 1024
+
+
+def native_module_path(module: ModuleType | None = None) -> Path | None:
+    """Return the compiled extension file backing ``swarm._native`` (or a supplied module), if known."""
+    mod = module if module is not None else sys.modules.get(_MODULE)
+    if mod is None:
+        try:
+            mod = load_native()
+        except ImportError:
+            return None
+    file = getattr(mod, "__file__", None)
+    return Path(file) if isinstance(file, str) and file else None
+
+
+def _elf_has_debug_sections(path: Path) -> bool:
+    """True when the ELF section table carries a non-empty DWARF/debug section.
+
+    Release wheels are stripped (`strip = "symbols"`) and may still contain stale
+    `.debug_*` strings in data, so only real section headers count. A stripped ELF
+    with no section table has no debug sections (profile determined by size).
+    """
+    try:
+        file_size = path.stat().st_size
+        with path.open("rb") as fh:
+            head = fh.read(64)
+            if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2 or head[5] != 1:
+                return False
+            shoff = struct.unpack_from("<Q", head, 0x28)[0]
+            shentsize = struct.unpack_from("<H", head, 0x3A)[0]
+            shnum = struct.unpack_from("<H", head, 0x3C)[0]
+            shstrndx = struct.unpack_from("<H", head, 0x3E)[0]
+            if shoff == 0 or shnum == 0 or shstrndx >= shnum or shentsize < 64:
+                return False
+            if shoff + shnum * shentsize > file_size:
+                return False
+            fh.seek(shoff + shstrndx * shentsize)
+            shstr_hdr = fh.read(64)
+            if len(shstr_hdr) < 64:
+                return False
+            shstr_off = struct.unpack_from("<Q", shstr_hdr, 0x18)[0]
+            shstr_size = struct.unpack_from("<Q", shstr_hdr, 0x20)[0]
+            if shstr_size == 0 or shstr_off + shstr_size > file_size:
+                return False
+            fh.seek(shstr_off)
+            names = fh.read(shstr_size)
+            fh.seek(shoff)
+            headers = fh.read(shnum * shentsize)
+            for index in range(shnum):
+                entry = headers[index * shentsize : index * shentsize + 64]
+                if len(entry) < 64:
+                    return False
+                name_off = struct.unpack_from("<I", entry, 0)[0]
+                section_size = struct.unpack_from("<Q", entry, 0x20)[0]
+                if section_size == 0 or name_off >= len(names):
+                    continue
+                end = names.find(b"\x00", name_off)
+                name = names[name_off:end if end >= 0 else len(names)]
+                if name.startswith(b".debug_") or name.startswith(b".zdebug_"):
+                    return True
+            return False
+    except (OSError, struct.error):
+        return False
+
+
+def native_build_report(module: ModuleType | None = None) -> dict[str, object]:
+    """Describe the loaded native artifact: path, bytes, profile (debug/release/unknown) and debug info presence.
+
+    Release wheel builds use `strip = "symbols"` (Cargo.toml) with default `debug = false`, so they lack
+    DWARF sections and are well under the 30 MiB heuristic. The repository-local `maturin develop`
+    artifact is currently the debug build (U19 careful mode keeps it the default until release evidence).
+    """
+    path = native_module_path(module)
+    if path is None:
+        return {"path": None, "bytes": None, "profile": "unknown", "debug_info": False}
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return {"path": str(path), "bytes": None, "profile": "unknown", "debug_info": False}
+    has_debug = _elf_has_debug_sections(path)
+    if has_debug or size >= _DEBUG_SIZE_HEURISTIC:
+        profile = "debug"
+    else:
+        profile = "release"
+    return {"path": str(path), "bytes": size, "profile": profile, "debug_info": has_debug}

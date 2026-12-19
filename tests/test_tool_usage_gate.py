@@ -144,7 +144,7 @@ class Rig:
         return tid
 
     def call(self, **kw) -> None:
-        runlog.emit("swarm.tool.call", {"tool": kw.get("tool", TOOL), "caller": AGENT, "state": "SUCCESS"},
+        runlog.emit("swarm.tool.call", {"tool": kw.get("tool", TOOL), "caller": AGENT, "state": "SUCCESS", "duration_ms": 1.0},
                     source="registry", correlation_id="c", state_dir=self.ts.path.parent, tee=False)
 
     def review(self, tid: str) -> str:
