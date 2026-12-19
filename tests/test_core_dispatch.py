@@ -151,13 +151,16 @@ def _run_cli(tmp_path, order, *extra):
         capture_output=True, text=True, env=env, timeout=60)
 
 
-def test_cli_dry_run_writes_nothing(tmp_path):
+def test_cli_dry_run_writes_no_task_store(tmp_path):
     proc = _run_cli(tmp_path, WORK_ORDER, "--dry-run")
     assert proc.returncode == 0, proc.stderr
     record = json.loads(proc.stdout)
-    assert record["status"] == "would-dispatch"
-    assert record["correlation_id"] == CORRELATION
-    assert not (tmp_path / "state").exists()
+    assert record["status"] == "ok"
+    assert record["would_dispatch"]["correlation_id"] == CORRELATION
+    assert record["would_dispatch"]["task_id"] == cd.task_id_for(WORK_ORDER["run_id"])
+    # the repo script contract lets a dry run write its local script.*
+    # runlog record, but the Task Store — the dispatch itself — is never created
+    assert not (tmp_path / "state" / "tasks.db").exists()
 
 
 def test_cli_end_to_end_and_replay(tmp_path):
@@ -180,5 +183,5 @@ def test_cli_refuses_non_swarm_kind_with_exit_1(tmp_path):
     proc = _run_cli(tmp_path, {**WORK_ORDER, "kind": "task"})
     assert proc.returncode == 1
     payload = json.loads(proc.stdout)
-    assert payload["status"] == "refused"
+    assert payload["status"] == "fail"
     assert payload["reason"] == "not-swarm-kind"

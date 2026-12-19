@@ -4,6 +4,7 @@
   python3 scripts/core_dispatch.py --work-order ORDER.json [--prompt TEXT] [--json]
   python3 scripts/core_dispatch.py --work-order - < ORDER.json   # read the order from stdin
   python3 scripts/core_dispatch.py --work-order ORDER.json --dry-run --json
+  python3 scripts/core_dispatch.py --dry-run --json              # canned status record, no input read
 
 The stable code path a gsd-pstack suite entry invokes to dispatch its
 execution to Swarm (swarm/core_dispatch.py, contract core.work-order.v1):
@@ -14,10 +15,11 @@ core.dispatch.received runlog record teed on the closed substrate
 vocabulary. The printed record is the swarm run reference the Core
 caller cites (correlation id + task id).
 
---dry-run validates the order and prints the record it WOULD create;
-it writes nothing (no store, no runlog record). Exit codes: 0 =
-dispatched (or already-dispatched / dry-run valid), 1 = refused
-(typed finding on stderr, or as JSON with --json), 2 = usage error.
+Built on swarm.script_base.AgentScript, so the repo's script contract
+holds: --dry-run --json prints a status record and writes nothing to
+the Task Store (validation only, when an order is supplied); exit
+codes 0 = dispatched / already-dispatched / dry-run ok, 1 = refused
+(status "fail" with the typed finding), 2 = usage / error.
 """
 from __future__ import annotations
 
@@ -37,7 +39,8 @@ from swarm.core_dispatch import (  # noqa: E402
     parse_work_order,
     task_id_for,
 )
-from swarm.errors import SwarmError  # noqa: E402
+from swarm.errors import ErrorCode, SwarmError  # noqa: E402
+from swarm.script_base import AgentScript, Ctx  # noqa: E402
 from swarm.taskstore import TaskStore  # noqa: E402
 
 
@@ -46,70 +49,50 @@ def _load_order(spec: str) -> Any:
     return json.loads(text)
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="core_dispatch.py",
-        description="Record one Core (gsd-pstack) work order's dispatch into Swarm (E15).")
-    parser.add_argument("--work-order", required=True,
-                        help="path to the work-order JSON file, or - for stdin")
-    parser.add_argument("--prompt", default=None,
-                        help="the dispatch prompt (recorded hash-only, never in clear)")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="validate only; print the would-be record and write nothing")
-    parser.add_argument("--json", action="store_true", help="print the record as JSON")
-    args = parser.parse_args(argv)
+def _add_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--work-order", default=None,
+                   help="path to the work-order JSON file, or - for stdin (required outside --dry-run)")
+    p.add_argument("--prompt", default=None,
+                   help="the dispatch prompt (recorded hash-only, never in clear)")
 
+
+def run(args: argparse.Namespace, ctx: Ctx) -> dict[str, Any]:
+    if args.dry_run and not args.work_order:
+        return {"status": "ok", "contract": CONTRACT, "dry_run": True,
+                "note": "no work order supplied; nothing validated, nothing written"}
+    if not args.work_order:
+        raise SwarmError(ErrorCode.E_INPUT, "--work-order is required outside --dry-run")
     try:
         raw = _load_order(args.work_order)
     except (OSError, ValueError) as exc:
-        print(f"core_dispatch: cannot read work order: {exc}", file=sys.stderr)
-        return 2
+        raise SwarmError(ErrorCode.E_INPUT, f"cannot read work order: {exc}") from exc
 
-    if args.dry_run:
+    if ctx.dry_run:
         try:
             order = parse_work_order(raw)
         except CoreDispatchRefused as refused:
-            payload = {"contract": CONTRACT, "status": "refused", **refused.finding.as_dict()}
-            print(json.dumps(payload, indent=2) if args.json else
-                  f"refused ({refused.finding.reason}): {refused.finding.detail}",
-                  file=sys.stderr if not args.json else sys.stdout)
-            return 1
-        record = {
-            "contract": CONTRACT,
-            "status": "would-dispatch",
-            "correlation_id": correlation_for(str(order["run_id"])),
-            "task_id": task_id_for(str(order["run_id"])),
-            "core_run_id": order["run_id"],
-            "tool": order["tool"],
-            "workbook": order["workbook"],
-            "dry_run": True,
-        }
-        print(json.dumps(record, indent=2) if args.json else
-              f"would dispatch core run {order['run_id']} as {record['task_id']} "
-              f"under {record['correlation_id']}")
-        return 0
+            return {"status": "fail", "contract": CONTRACT, "dry_run": True,
+                    **refused.finding.as_dict()}
+        return {"status": "ok", "contract": CONTRACT, "dry_run": True,
+                "would_dispatch": {
+                    "correlation_id": correlation_for(str(order["run_id"])),
+                    "task_id": task_id_for(str(order["run_id"])),
+                    "core_run_id": order["run_id"],
+                    "tool": order["tool"],
+                    "workbook": order["workbook"],
+                }}
 
     store = TaskStore()
     try:
-        record = dispatch_work_order(store, raw, prompt=args.prompt)
+        return dispatch_work_order(store, raw, prompt=args.prompt)
     except CoreDispatchRefused as refused:
-        if args.json:
-            print(json.dumps({"contract": CONTRACT, "status": "refused",
-                              **refused.finding.as_dict()}, indent=2))
-        else:
-            print(f"refused ({refused.finding.reason}): {refused.finding.detail}", file=sys.stderr)
-        return 1
-    except SwarmError as err:
-        print(f"core_dispatch: {err}", file=sys.stderr)
-        return 1
+        return {"status": "fail", "contract": CONTRACT, **refused.finding.as_dict()}
     finally:
         store.close()
 
-    print(json.dumps(record, indent=2) if args.json else
-          f"{record['status']}: core run {record['core_run_id']} -> task {record['task_id']} "
-          f"under {record['correlation_id']} (state {record['state']})")
-    return 0
-
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(AgentScript(
+        "A01", "core_dispatch", run,
+        description="Record one Core (gsd-pstack) work order's dispatch into Swarm (E15).",
+        add_args=_add_args).main())
