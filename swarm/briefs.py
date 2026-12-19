@@ -37,7 +37,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from . import docs_recall, memory, recall, substrate_client
+from . import docs_recall, memory, nexus_recall, recall, substrate_client
 
 __all__ = ["build_brief", "render_brief"]
 
@@ -88,6 +88,11 @@ def build_brief(
     if isinstance(docs_degradations, list):
         degradations.extend(dict(d) for d in docs_degradations if isinstance(d, Mapping))
 
+    blend = nexus_recall.fetch_blended_pack(node_id, archetype, env)
+    blend_degradations = blend.get("degradations")
+    if isinstance(blend_degradations, list):
+        degradations.extend(dict(d) for d in blend_degradations if isinstance(d, Mapping))
+
     pack = recall.fetch_pack(node_id, archetype, env)
     pack_degradations = pack.get("degradations")
     if isinstance(pack_degradations, list):
@@ -103,9 +108,10 @@ def build_brief(
         "context": context,
         "context_source": context_source,
         "recall": pack,
+        "blend": blend,
         "docs": docs,
         "degradations": degradations,
-        "present": bool(context or pack.get("pack") or docs.get("items")),
+        "present": bool(context or pack.get("pack") or blend.get("pack") or docs.get("items")),
     }
     brief["section"] = render_brief(brief)
     return brief
@@ -127,6 +133,11 @@ def render_brief(brief: Mapping[str, Any]) -> str:
         section = recall.render_section(pack)
         if section:
             parts.append(section.strip())
+    blend = brief.get("blend")
+    if isinstance(blend, Mapping):
+        blend_section = nexus_recall.render_blended_section(blend)
+        if blend_section:
+            parts.append(blend_section.strip())
     docs = brief.get("docs")
     if isinstance(docs, Mapping):
         docs_section = docs_recall.render_docs_section(docs)
