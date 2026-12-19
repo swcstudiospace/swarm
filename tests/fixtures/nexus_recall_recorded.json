@@ -1,0 +1,54 @@
+{
+  "query": "nexus recall blend provenance",
+  "responses": {
+    "hindsight": [
+      {
+        "id": "h1",
+        "kind": "outcome",
+        "text": "prior lane outcome from hindsight",
+        "score": 0.9
+      },
+      {
+        "id": "h2",
+        "kind": "lesson",
+        "text": "hindsight lesson",
+        "score": 0.4
+      }
+    ],
+    "nexus": [
+      {
+        "id": "n1",
+        "kind": "outcome",
+        "text": "nexus plane result",
+        "score": 0.8,
+        "plane": "nexus-graph"
+      },
+      {
+        "id": "n2",
+        "kind": "lesson",
+        "text": "nexus lesson"
+      }
+    ],
+    "docs": {
+      "chunks": [
+        {
+          "snippet": "docs plane chunk",
+          "score": 0.7,
+          "title": "Recall guide"
+        }
+      ]
+    }
+  },
+  "nexus_down": {
+    "hindsight": [
+      {
+        "id": "h1",
+        "kind": "outcome",
+        "text": "prior lane outcome from hindsight",
+        "score": 0.9
+      }
+    ],
+    "nexus": null,
+    "docs": null
+  }
+}
