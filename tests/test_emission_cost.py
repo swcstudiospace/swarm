@@ -202,7 +202,7 @@ EVENTS: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
     ("secret", {"token": _FAKE_KEY, "task_id": "sk-onboarding-flow-v2", "note": f"key {_FAKE_KEY}"}, {"task_id": "T-1", "source": "x"}),
     ("lease", {"lease_id": "L-secret", "notes": json.dumps({"lease_id": "L-secret", "k": 1}), "k": "v"}, {"source": "x"}),
     ("big", {"blob": "x" * 60_000, "rows": [{"i": i} for i in range(100)]}, {"source": "x"}),
-    ("empty", {}, {"source": ""}),
+    ("empty", {}, {"source": "x"}),
 ]
 
 
