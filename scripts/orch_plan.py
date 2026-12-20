@@ -147,8 +147,118 @@ def _budget(risk: str) -> dict:
             "high": {"max_tokens": 600_000, "max_wall_s": 3600, "max_cost_usd": 20}}[risk]
 
 
+# The typed registry surface never accepts gates, notes, paths, commands, budgets or leases.
+# Legacy --plan files retain their gate-task syntax; inline callers cannot offer that authority.
+_CUSTOM_ID = {"type": "string", "minLength": 1, "maxLength": 128}
+_CUSTOM_ACCEPTANCE = {"type": "array", "maxItems": 100,
+                      "items": {"type": "string", "minLength": 1, "maxLength": 4000}}
+CUSTOM_TASK_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "required": ["id", "capability", "agent", "title"],
+    "properties": {
+        "id": _CUSTOM_ID,
+        "capability": {"type": "string", "minLength": 1, "maxLength": 128},
+        "agent": {"type": "string", "minLength": 3, "maxLength": 3},
+        "title": {"type": "string", "minLength": 1, "maxLength": 1000},
+        "depends_on": {"type": "array", "maxItems": 100, "items": _CUSTOM_ID},
+        "acceptance": _CUSTOM_ACCEPTANCE,
+        "risk_class": {"type": "string", "enum": list(GATES_BY_RISK)},
+    },
+}
+CUSTOM_INPUT_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "required": ["brief", "correlation_id", "risk_class", "tasks"],
+    "properties": {
+        "brief": {"type": "string", "minLength": 1, "maxLength": 100000},
+        "correlation_id": _CUSTOM_ID,
+        "risk_class": {"type": "string", "enum": list(GATES_BY_RISK)},
+        "tasks": {"type": "array", "minItems": 1, "maxItems": 100, "items": CUSTOM_TASK_SCHEMA},
+        "prefix": _CUSTOM_ID,
+        "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+        "acceptance": _CUSTOM_ACCEPTANCE,
+        "probe": {"type": "string", "enum": ["dependency", "partial", "sleep"]},
+    },
+}
+
+
+def _custom_schema(schema: dict, data: object) -> None:
+    # Reuse the registry's supported schema subset, including strict nested objects.
+    from swarm.tool_registry import _payload_errors
+
+    if not isinstance(data, dict):
+        raise SwarmError(ErrorCode.E_INPUT, "custom plan must be an object", field="payload")
+    errors = _payload_errors(schema, data)
+    if errors:
+        field, message = errors[0]
+        raise SwarmError(ErrorCode.E_INPUT, message, field=field)
+
+
+def _custom_text(value: str, field: str) -> None:
+    if not value.strip():
+        raise SwarmError(ErrorCode.E_INPUT, f"{field} must not be blank", field=field)
+
+
+def _custom_acceptance(criteria: list[str], field: str) -> None:
+    for criterion in criteria:
+        _custom_text(criterion, field)
+
+
+def validate_custom_input(payload: dict) -> None:
+    """Validate registry metadata without resolving an offered file or writing any state."""
+    _custom_schema(CUSTOM_INPUT_SCHEMA, payload)
+    _custom_text(payload["brief"], "brief")
+    check_task_id(payload["correlation_id"], "correlation id")
+    if "prefix" in payload:
+        check_task_id(payload["prefix"], "task prefix")
+    _custom_acceptance(payload.get("acceptance", []), "acceptance")
+
+
+def load_custom_inline(data: dict, risk_class: str) -> list[tuple]:
+    """Strict custom input, followed by the same row normalization as canonical --plan.
+
+    Dependencies must precede their consumers. This excludes self-edges and cycles before
+    TaskStore construction (including schema initialization), rather than relying on rollback.
+    """
+    _custom_schema({
+        "type": "object", "additionalProperties": False, "required": ["tasks"],
+        "properties": {"tasks": CUSTOM_INPUT_SCHEMA["properties"]["tasks"]},
+    }, data)
+    if risk_class not in GATES_BY_RISK:
+        raise SwarmError(ErrorCode.E_INPUT, "invalid custom plan risk class", field="risk_class")
+    seen: set[str] = set()
+    for task in data["tasks"]:
+        ident = check_task_id(task["id"])
+        if ident in seen:
+            raise SwarmError(ErrorCode.E_INPUT, f"duplicate custom task id {ident}", field="tasks")
+        _custom_text(task["title"], "tasks.title")
+        _custom_text(task["capability"], "tasks.capability")
+        try:
+            owner = get_agent(task["agent"])
+        except KeyError as exc:
+            raise SwarmError(ErrorCode.E_INPUT, f"task {ident}: unknown agent", field="tasks") from exc
+        if task["agent"] != owner["id"] or task["capability"] not in owner["capabilities"]:
+            raise SwarmError(ErrorCode.E_INPUT, f"task {ident}: agent does not offer capability", field="tasks")
+        deps = task.get("depends_on", [])
+        if len(set(deps)) != len(deps):
+            raise SwarmError(ErrorCode.E_INPUT, f"task {ident}: duplicate dependency", field="tasks")
+        for dep in deps:
+            check_task_id(dep, "dependency id")
+            if dep not in seen:
+                raise SwarmError(ErrorCode.E_INPUT,
+                                 f"task {ident}: dependencies must reference earlier tasks", field="tasks")
+        risk = task.get("risk_class", risk_class)
+        if list(GATES_BY_RISK).index(risk) < list(GATES_BY_RISK).index(risk_class):
+            raise SwarmError(ErrorCode.E_INPUT, f"task {ident}: risk cannot be lower than plan risk", field="tasks")
+        _custom_acceptance(task.get("acceptance", []), "tasks.acceptance")
+        seen.add(ident)
+    return _load_custom_data(data)
+
+
 def load_custom(path: Path) -> list[tuple]:
-    data = json.loads(path.read_text())
+    return _load_custom_data(json.loads(path.read_text()))
+
+
+def _load_custom_data(data: dict) -> list[tuple]:
     rows = []
     for t in data["tasks"]:
         agent = t.get("agent")
@@ -369,15 +479,17 @@ def _bind_graph(args, ctx, corr: str, brief: str, tasks: list[dict]) -> None:
         pass
 
 
-def run(args, ctx) -> dict:
+def run(args, ctx, *, custom_plan: dict | None = None) -> dict:
     if args.graph_id is not None and not substrate_tee.is_graph_id(args.graph_id):
         raise SwarmError(ErrorCode.E_INPUT, f"invalid --graph-id {args.graph_id!r}: expected ut-<base36>-<8 hex>")
+    if custom_plan is not None and (args.brief or args.plan or args.slices or args.slices_json):
+        raise SwarmError(ErrorCode.E_INPUT, "inline custom plans cannot use file inputs or blast-radius slices")
     brief = ""
     if args.brief and Path(args.brief).exists():
         brief = Path(args.brief).read_text(encoding="utf-8")
     elif args.brief_text:
         brief = args.brief_text
-    if not brief and not args.plan:
+    if not brief and not args.plan and custom_plan is None:
         if not ctx.dry_run:
             raise SwarmError(ErrorCode.E_INPUT, "provide --brief FILE, --brief-text, or --plan plan.json")
         brief = "(dry-run placeholder brief)"
@@ -385,7 +497,18 @@ def run(args, ctx) -> dict:
     corr = ctx.correlation_id or str(uuid.uuid4())
     if args.plan and (args.slices or args.slices_json or "```blast-radii" in brief):
         raise SwarmError(ErrorCode.E_INPUT, "--plan is a custom DAG; it cannot be combined with blast-radius slices")
-    if args.plan:
+    if custom_plan is not None:
+        args.pattern = "custom"
+        rows = [_as_row(row) for row in load_custom_inline(custom_plan, args.risk_class)]
+        check_task_id(corr, "correlation id")
+        if args.prefix is not None:
+            check_task_id(args.prefix, "task prefix")
+        # Check both derived-prefix candidates before persistence or a dry-run result.
+        prefixes = [args.prefix] if args.prefix is not None else [_derived_prefix(corr, n) for n in (4, 6)]
+        for prefix in prefixes:
+            for row in rows:
+                check_task_id(f"{prefix}-{row[0]}")
+    elif args.plan:
         args.pattern = "custom"
         rows = [_as_row(row) for row in load_custom(Path(args.plan))]
     else:

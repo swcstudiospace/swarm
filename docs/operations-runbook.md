@@ -64,6 +64,18 @@ deterministically resolved signer reads, but is not an OS sandbox for opaque cod
 Run only trusted controller code and preserve normal approvals. Restart the OMP process to load
 updated extension code; changing a separate shell cannot refresh an already-running host.
 
+## Custom operational planning
+
+A01 can call `swarm_tool_call` with `name: "orch_plan_custom"` and an `input` containing
+`brief`, `correlation_id`, `risk_class`, and 1–100 `tasks`. Each task requires `id`, an exact
+manifest `agent` ID, a supported `capability`, and `title`; dependencies must name earlier tasks.
+The strict contract rejects caller-selected paths, commands, gate overrides, and risk downgrades.
+Persistence uses the canonical planner; planning does not lease tasks, dispatch work, or satisfy gates.
+Canonical leasing and verified signed assignments remain required before specialist dispatch.
+Register through the maintained intake workflow below. Registry changes load on the next call;
+extension transport-schema changes require a normal OMP process restart. Runtime source maintenance
+must use a session started inside the runtime checkout, not a shell-only cwd override.
+
 
 ## Add a tool or a skill
 

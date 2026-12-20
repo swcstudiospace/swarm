@@ -8315,6 +8315,40 @@ def test_orch_plan_partial():
     assert isinstance(result["completed_fraction"], (int, float))
 
 
+def test_orch_plan_custom_success():
+    result = call_tool('orch_plan_custom', 'A01', {'brief': 'Plan read-only maintenance analysis; execute no host changes.', 'correlation_id': 'custom-plan-example', 'prefix': 'Tcustomexample', 'risk_class': 'high', 'tasks': [{'id': 'rca', 'capability': 'maint.rca', 'agent': 'A14', 'title': 'Read-only maintenance analysis'}]})
+    assert result["state"] == "SUCCESS"
+
+
+def test_orch_plan_custom_invalid_input():
+    result = call_tool('orch_plan_custom', 'A01', {})
+    assert result["state"] == "INVALID_INPUT"
+    assert result["field"]
+
+
+def test_orch_plan_custom_unauthorized():
+    result = call_tool('orch_plan_custom', 'A05', {'brief': 'Plan read-only maintenance analysis; execute no host changes.', 'correlation_id': 'custom-plan-example', 'prefix': 'Tcustomexample', 'risk_class': 'high', 'tasks': [{'id': 'rca', 'capability': 'maint.rca', 'agent': 'A14', 'title': 'Read-only maintenance analysis'}]})
+    assert result["state"] == "UNAUTHORIZED"
+    assert result['caller'] == 'A05'
+    assert result['target'] == 'orch_plan_custom'
+
+
+def test_orch_plan_custom_dependency():
+    result = call_tool('orch_plan_custom', 'A01', {'brief': 'Plan read-only maintenance analysis; execute no host changes.', 'correlation_id': 'custom-plan-example', 'prefix': 'Tcustomexample', 'risk_class': 'high', 'tasks': [{'id': 'rca', 'capability': 'maint.rca', 'agent': 'A14', 'title': 'Read-only maintenance analysis'}], 'probe': 'dependency'})
+    assert result["state"] == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_orch_plan_custom_timeout():
+    result = call_tool('orch_plan_custom', 'A01', {'brief': 'Plan read-only maintenance analysis; execute no host changes.', 'correlation_id': 'custom-plan-example', 'prefix': 'Tcustomexample', 'risk_class': 'high', 'tasks': [{'id': 'rca', 'capability': 'maint.rca', 'agent': 'A14', 'title': 'Read-only maintenance analysis'}], 'probe': 'sleep'}, timeout_s=0.05)
+    assert result["state"] == "TIMEOUT"
+
+
+def test_orch_plan_custom_partial():
+    result = call_tool('orch_plan_custom', 'A01', {'brief': 'Plan read-only maintenance analysis; execute no host changes.', 'correlation_id': 'custom-plan-example', 'prefix': 'Tcustomexample', 'risk_class': 'high', 'tasks': [{'id': 'rca', 'capability': 'maint.rca', 'agent': 'A14', 'title': 'Read-only maintenance analysis'}], 'probe': 'partial'})
+    assert result["state"] == "PARTIAL_SUCCESS"
+    assert isinstance(result["completed_fraction"], (int, float))
+
+
 def test_orch_reconcile_success():
     result = call_tool('orch_reconcile', 'A01', {'correlation_id': 'Tdemo'})
     assert result["state"] == "SUCCESS"
