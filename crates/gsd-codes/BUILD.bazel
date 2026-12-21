@@ -8,6 +8,9 @@ rust_library(
     visibility = ["//visibility:public"],
 )
 
+# Covers the crate's #[cfg(test)] unit tests. tests/errors_parity.rs reads
+# swarm/errors.py by a path relative to the crate, which the Bazel sandbox does
+# not provide, so it runs under `cargo test` instead.
 rust_test(
     name = "gsd_codes_unit_test",
     crate = ":gsd_codes",
