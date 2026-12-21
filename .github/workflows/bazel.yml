@@ -31,7 +31,7 @@ jobs:
           bazelisk-cache: true
           repository-cache: true
           # Only trusted pushes to main write caches; pull requests restore them and never save.
-          cache-save: ${{ github.event_name == 'push' }}
+          cache-save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Resolve the module lockfile
         run: |
