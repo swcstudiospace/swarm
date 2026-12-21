@@ -25,13 +25,21 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Refuse a committed user.bazelrc
+        run: |
+          set -euo pipefail
+          if [ -n "$(git ls-files -- user.bazelrc)" ]; then
+            echo "::error file=user.bazelrc::user.bazelrc is personal and must not be committed; .bazelrc try-imports it."
+            exit 1
+          fi
+
       - name: Set up Bazel
         uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
         with:
           bazelisk-cache: true
           repository-cache: true
           # Only trusted pushes to main write caches; pull requests restore them and never save.
-          cache-save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          cache-save: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
 
       - name: Resolve the module lockfile
         run: |
