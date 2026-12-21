@@ -30,13 +30,15 @@ jobs:
         with:
           bazelisk-cache: true
           repository-cache: true
+          # Only trusted pushes to main write caches; pull requests restore them and never save.
+          cache-save: ${{ github.event_name == 'push' }}
 
       - name: Resolve the module lockfile
         run: |
           set -euo pipefail
           bazel mod deps --lockfile_mode=update
           if [ -n "$(git status --porcelain -- MODULE.bazel.lock)" ]; then
-            echo "::error file=MODULE.bazel.lock::MODULE.bazel.lock is missing or stale. Run 'bazel mod deps' locally and commit the result."
+            echo "::error file=MODULE.bazel.lock::MODULE.bazel.lock is missing or stale. Run 'bazel mod deps --lockfile_mode=update' locally and commit the result."
             exit 1
           fi
 

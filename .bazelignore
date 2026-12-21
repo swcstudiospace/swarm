@@ -4,3 +4,9 @@ node_modules
 dist
 .venv
 __pycache__
+# Literal paths from the root: .bazelignore takes no globs, so nested dependency
+# and build directories are listed one by one. Add a line when a package is added.
+# Cargo target directory at the root and the omp package's build trees.
+target
+omp/node_modules
+omp/dist

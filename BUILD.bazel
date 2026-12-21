@@ -11,7 +11,7 @@ sh_test(
 
 py_test(
     name = "python_smoke",
-    srcs = ["bazel/python_smoke_test.py"],
-    main = "bazel/python_smoke_test.py",
+    srcs = ["bazel/python_smoke.py"],
+    main = "bazel/python_smoke.py",
     python_version = "3.13",
 )

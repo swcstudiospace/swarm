@@ -34,7 +34,7 @@ and must not be committed.
    `load("@rules_python//python:defs.bzl", "py_test")`.
 2. If the rules need a new module, add `bazel_dep(name = ..., version = ...)` with an exact version to
    `MODULE.bazel`.
-3. Run `bazel mod deps` and commit `MODULE.bazel.lock` with the change.
+3. Run `bazel mod deps --lockfile_mode=update` and commit `MODULE.bazel.lock` with the change.
 4. Run `bazel test //path/to/package/...` before you push.
 
 ## Lockfile policy
