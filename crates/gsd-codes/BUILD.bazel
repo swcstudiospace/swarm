@@ -1,0 +1,14 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "gsd_codes",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "gsd_codes",
+    edition = "2021",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd_codes_unit_test",
+    crate = ":gsd_codes",
+)
