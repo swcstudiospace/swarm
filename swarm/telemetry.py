@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover - non-POSIX: derived writers fall back t
 from .clock import SYSTEM_CLOCK, Clock
 from .errors import ErrorCode, SwarmError
 from .lifecycle import (RunEvent, RunState, TERMINAL_STATES, WAIT_BUS, WAIT_DEPENDENCY, WAIT_FOREIGN, WAIT_INPUT,
-                        WAIT_KIND_OF_STATE, WAIT_KINDS, WAIT_PLANE, WAIT_REALM, _KIND_EDGES,
+                        WAIT_KIND_OF_STATE, WAIT_KINDS, WAIT_PLANE, WAIT_REALM, _ENTRY_EVENTS, _KIND_EDGES,
                         _canonical_wait_kind, _safe_str, from_task_state, is_terminal, next_state)
 from .paths import swarm_dir
 from .redact import redact_text
@@ -753,7 +753,12 @@ class Telemetry:
                                      wait_kind=_safe_str(wait_kind) if wait_kind is not None else None)
                 after = next_state(before, ev, wait_kind=kind_of_before)
         if after is None:
-            after = next_state(before, event, wait_kind=recorded if before is RunState.WAITING else wait_kind)
+            # F-42: lifecycle requires an explicit matching kind for a
+            # `running --await_*-->` entry; telemetry derives it from the
+            # entry event itself when the caller omitted it (a mismatched
+            # caller kind still refuses in next_state).
+            _entry_kind = _ENTRY_EVENTS.get(ev) if ev is not None else None
+            after = next_state(before, event, wait_kind=recorded if before is RunState.WAITING else (wait_kind if wait_kind is not None or _entry_kind is None else _entry_kind))
         now = self.clock.monotonic()
         run.state = after
         run.state_mono = now
@@ -1352,10 +1357,15 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
             try:
                 state = known[task_state] = from_task_state(task_state, deps_met=deps_met)
             except SwarmError:
-                # F-15: kind-less waiting projections refuse; this rebuild
-                # is display-only (no deadline/resolution is derived from
-                # it), so fall back to legacy `waiting` for display.
-                state = known[task_state] = RunState.WAITING
+                # F-42: kind-less waiting projections refuse; retry with
+                # the row's bound kind instead of falling back to legacy
+                # unsorted `waiting`. Only an unknown task state (no bound
+                # kind) keeps the display-only legacy fallback.
+                _bound = WAIT_INPUT if task_state == "CHANGES_REQUESTED" else WAIT_DEPENDENCY
+                try:
+                    state = known[task_state] = from_task_state(task_state, deps_met=deps_met, wait_kind=_bound)
+                except SwarmError:
+                    state = known[task_state] = RunState.WAITING
         attempt = int(attempt_raw or 0)
         if attempt < 1:
             attempt = 1

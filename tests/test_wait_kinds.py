@@ -93,21 +93,27 @@ def test_legacy_waiting_behaviour_preserved():
                                 ("realm_resolved", "realm", RunState.RUNNING),
                                 ("foreign_resolved", "foreign", RunState.RUNNING),
                                 ("plane_resolved", "plane", RunState.RUNNING)):
-        # F-35: direct resolution from waiting works with matching kind only.
-        assert can_transition("waiting", event, wait_kind=kind)
-        assert next_state("waiting", event, wait_kind=kind) is target
+        # F-40: no direct resolution from legacy waiting, with any kind.
+        assert not can_transition("waiting", event, wait_kind=kind)
+        with pytest.raises(SwarmError):
+            next_state("waiting", event, wait_kind=kind)
         assert not can_transition("waiting", event)
         with pytest.raises(SwarmError):
             next_state("waiting", event)
         assert next_state(next_state("waiting", _entry[event], wait_kind=kind), event, wait_kind=kind) is target
-    assert next_state("running", "await_input") is RunState.WAITING_INPUT  # F-26: kind bound by target
+    # F-42: running --await_input--> requires the explicit matching kind.
+    with pytest.raises(SwarmError):
+        next_state("running", "await_input")
+    assert next_state("running", "await_input", wait_kind="input") is RunState.WAITING_INPUT
     refined = next_state("waiting", "await_input", wait_kind="input")
     assert refined is RunState.WAITING_INPUT
     assert next_state(refined, "input_received", wait_kind="input") is RunState.RUNNING
-    # F-33: kind-less waiting projections return legacy WAITING.
-    assert from_task_state("BLOCKED") is RunState.WAITING
+    # F-42: kind-less waiting projections refuse.
+    with pytest.raises(SwarmError):
+        from_task_state("BLOCKED")
     assert from_task_state("PLANNED", deps_met=True) is RunState.QUEUED
-    assert from_task_state("PLANNED", deps_met=False) is RunState.WAITING
+    with pytest.raises(SwarmError):
+        from_task_state("PLANNED", deps_met=False)
     assert from_task_state("PLANNED", deps_met=False, wait_kind="dependency") is RunState.WAITING_DEPENDENCY
     assert from_task_state("IN_PROGRESS") is RunState.RUNNING
 
@@ -273,6 +279,12 @@ def test_deadline_exotic_values_and_single_kind_isolation():
     assert wait_deadline_s("plane", {_HostileKey("plane"): 999.0}) == validated_wait_deadlines()["plane"]
     with pytest.raises(SwarmError):
         validated_wait_deadlines({_HostileKey("plane"): 999.0})
+    # F-43: deterministic regardless of dict ordering -- the hostile key
+    # always refuses/skips, the genuine plain key always wins for its kind.
+    assert wait_deadline_s("plane", {_HostileKey("plane"): 999.0, "plane": 42}) == 42.0
+    assert wait_deadline_s("plane", {"plane": 42, _HostileKey("plane"): 999.0}) == 42.0
+    assert wait_deadline_s("bus", {_HostileKey("plane"): 999.0, "bus": 7}) == 7.0
+    assert wait_deadline_s("bus", {"bus": 7, _HostileKey("plane"): 999.0}) == 7.0
 
     class _EqCountingStr(str):
         __hash__ = str.__hash__
@@ -307,7 +319,7 @@ def test_per_kind_entry_metrics():
     # legacy transitions and resolutions do not count as kind entries
     _refined = next_state("waiting", "await_dependency", wait_kind="dependency", count_entry=False)
     next_state(_refined, "deps_satisfied", wait_kind="dependency")
-    next_state("running", "await_input", count_entry=False)
+    next_state("running", "await_input", wait_kind="input", count_entry=False)
     assert all(v == 0 for v in wait_kind_entry_counts().values())
     for kind, (entry, resolved, _) in KINDS.items():
         state = next_state("waiting", entry, wait_kind=kind)
@@ -367,7 +379,7 @@ def test_fsm_map_kind_rows():
     # F-25: only derivable kinds are bound to a task state; all other
     # waiting rows carry their kind explicitly in snapshots.
     assert fsm_map.WAIT_KIND_TASK_EQUIVALENTS == {
-        "dependency": ("BLOCKED",), "input": ("CHANGES_REQUESTED",)}
+        "dependency": ("BLOCKED", "CREATED", "VALIDATED"), "input": ("CHANGES_REQUESTED",)}
     # canonical rows unchanged: snapshots pinned to TABLE_VERSION stay valid
     assert fsm_map.MAPPING["CREATED"]["run"] == "waiting"
 
@@ -376,36 +388,43 @@ def test_snapshot_restore_preserves_wait_kind():
     # F-10 regress: a run in a kind state restored through the task layer must
     # not collapse to legacy `waiting` (where any caller-asserted kind's
     # resolution would be accepted).
+    # F-41: CREATED binds to dependency; every other kind refuses, even with a correct digest.
     for kind in WAIT_KINDS:
-        saved = fsm_map.persist_state("CREATED", wait_kind=kind)  # CREATED has no derivable kind (F-25)
-        assert saved["table_version"] == fsm_map.TABLE_VERSION and saved["task_state"] == "CREATED" and saved["wait_kind"] == kind and saved["snapshot_digest"]
-        restored = fsm_map.restore_state(saved)
-        assert restored["run"] == f"waiting_{kind}"
-        assert fsm_map.readiness("CREATED", wait_kind=kind)["run"] == f"waiting_{kind}"
-        assert from_task_state("CREATED", wait_kind=kind) is WAIT_KIND_STATES[kind]
-        # the restored kind state refuses other kinds' resolutions and omission
-        wrong_event = next(r for (k2, (_, r, _)) in KINDS.items() if k2 != kind)
-        wrong_kind = next(k for k in WAIT_KINDS if k != kind)
-        with pytest.raises(SwarmError):
-            next_state(restored["run"], wrong_event, wait_kind=wrong_kind)
-        with pytest.raises(SwarmError):
-            next_state(restored["run"], KINDS[kind][1])
-    assert fsm_map.persist_state("CREATED", run_state="waiting_bus")["wait_kind"] == "bus"
+        if kind != "dependency":
+            with pytest.raises(ValueError):
+                fsm_map.persist_state("CREATED", wait_kind=kind)
+            with pytest.raises(ValueError):
+                fsm_map.restore_state({"table_version": fsm_map.TABLE_VERSION, "task_state": "CREATED",
+                                       "wait_kind": kind, "snapshot_digest": fsm_map._snapshot_digest("CREATED", kind)})
+    kind = "dependency"
+    saved = fsm_map.persist_state("CREATED", wait_kind=kind)
+    assert saved["table_version"] == fsm_map.TABLE_VERSION and saved["task_state"] == "CREATED" and saved["wait_kind"] == kind and saved["snapshot_digest"]
+    restored = fsm_map.restore_state(saved)
+    assert restored["run"] == f"waiting_{kind}"
+    assert fsm_map.readiness("CREATED", wait_kind=kind)["run"] == f"waiting_{kind}"
+    assert from_task_state("CREATED", wait_kind=kind) is WAIT_KIND_STATES[kind]
+    wrong_event = next(r for (k2, (_, r, _)) in KINDS.items() if k2 != kind)
+    wrong_kind = next(k for k in WAIT_KINDS if k != kind)
+    with pytest.raises(SwarmError):
+        next_state(restored["run"], wrong_event, wait_kind=wrong_kind)
+    with pytest.raises(SwarmError):
+        next_state(restored["run"], KINDS[kind][1])
+    assert fsm_map.persist_state("CREATED", run_state="waiting_dependency")["wait_kind"] == "dependency"
     # F-6/F-7: a matching wait_kind/run_state pair agrees on the kind.
-    assert fsm_map.persist_state("CREATED", wait_kind="bus", run_state="waiting_bus")["wait_kind"] == "bus"
-    _saved = fsm_map.persist_state("CREATED", wait_kind="bus", run_state="waiting_bus")
-    assert fsm_map.restore_state(_saved)["run"] == "waiting_bus"
+    assert fsm_map.persist_state("CREATED", wait_kind="dependency", run_state="waiting_dependency")["wait_kind"] == "dependency"
+    _saved = fsm_map.persist_state("CREATED", wait_kind="dependency", run_state="waiting_dependency")
+    assert fsm_map.restore_state(_saved)["run"] == "waiting_dependency"
     # F-25: a relabelled snapshot (stale digest) and BLOCKED relabel both refuse.
     _tampered = {**_saved, "wait_kind": "input"}
     with pytest.raises(ValueError):
         fsm_map.restore_state(_tampered)
     with pytest.raises(ValueError):
         fsm_map.persist_state("BLOCKED", wait_kind="input")  # BLOCKED binds to dependency
-    assert fsm_map.restore_state(fsm_map.persist_state("CREATED", run_state="waiting_bus"))["run"] == "waiting_bus"
+    assert fsm_map.restore_state(fsm_map.persist_state("CREATED", run_state="waiting_dependency"))["run"] == "waiting_dependency"
     # F-9: the restored kind state re-derives its per-kind deadline.
     assert wait_deadline_s(
-        fsm_map.restore_state(fsm_map.persist_state("CREATED", run_state="waiting_bus"))["run"]
-    ) == validated_wait_deadlines()["bus"]
+        fsm_map.restore_state(fsm_map.persist_state("CREATED", run_state="waiting_dependency"))["run"]
+    ) == validated_wait_deadlines()["dependency"]
     # F-3/F-8: waiting-row snapshots always record a concrete kind; a
     # kind-less two-key snapshot and a fabricated explicit-None snapshot
     # alike refuse rather than collapsing a kind-scoped wait to legacy
@@ -515,12 +534,12 @@ def test_telemetry_refuses_caller_kind_resolution_without_recorded_kind(tmp_path
     with pytest.raises(SwarmError) as ei:
         tel.transition("r1.a1", "bus_resolved", wait_kind="bus")
     assert ei.value.code == ErrorCode.E_CONTRACT
-    assert tel.snapshot()["runs"][0]["state"] == "waiting"
+    assert tel.snapshot()["runs"][0]["state"] == "waiting_input"
     # F-40: an `await_*` refinement from a kind-less WAITING is equally
     # caller-asserted and must refuse, not record the asserted kind.
     with pytest.raises(SwarmError):
         tel.transition("r1.a1", "await_bus", wait_kind="bus")
-    assert tel.snapshot()["runs"][0]["state"] == "waiting"
+    assert tel.snapshot()["runs"][0]["state"] == "waiting_input"
 
 
 def test_telemetry_exotic_wait_kind_refuses_as_contract(tmp_path):
@@ -565,6 +584,6 @@ def test_gate_canonicalises_exotic_wait_kinds():
             from_task_state("BLOCKED", wait_kind=bad)
     # benign subclass canonicalises and works through the gate
     assert next_state("waiting_bus", "bus_resolved", wait_kind=_BenignStr("bus")) is RunState.RUNNING
-    assert from_task_state("CREATED", wait_kind=_BenignStr("bus")) is RunState.WAITING_BUS
+    assert from_task_state("CREATED", wait_kind=_BenignStr("dependency")) is RunState.WAITING_DEPENDENCY
     with pytest.raises(SwarmError):
         from_task_state("BLOCKED", wait_kind=_BenignStr("bus"))

@@ -32,7 +32,7 @@ EXPECTED = {
     ("starting", "finish_error", None): "failed",
     ("starting", "cancel", None): "cancelled",
     ("starting", "deadline_exceeded", None): "timed_out",
-    ("running", "await_input", None): "waiting",
+    ("running", "await_input", "input"): "waiting_input",
     ("running", "begin_handoff", None): "handing_off",
     ("running", "finish_ok", None): "completed",
     ("running", "finish_error", None): "failed",
@@ -190,14 +190,17 @@ class TestWaitKind:
         assert both == dep | inp | rel | frn | bus | pln
 
     def test_await_input_roundtrip(self):
-        s = next_state("running", "await_input")
-        assert s is RunState.WAITING
-        # F-16: no direct resolution from legacy waiting; refine first.
+        # F-42: running --await_input--> requires the explicit matching kind.
         with pytest.raises(SwarmError):
-            next_state(s, "input_received", wait_kind="input")
-        s = next_state(s, "await_input", wait_kind="input")
+            next_state("running", "await_input")
+        s = next_state("running", "await_input", wait_kind="input")
         assert s is RunState.WAITING_INPUT
         assert next_state(s, "input_received", wait_kind="input") is RunState.RUNNING
+        # F-16/F-40: no direct resolution from legacy waiting; refine first.
+        with pytest.raises(SwarmError):
+            next_state("waiting", "input_received", wait_kind="input")
+        s = next_state("waiting", "await_input", wait_kind="input")
+        assert s is RunState.WAITING_INPUT
 
 
 class TestTerminal:
@@ -268,9 +271,10 @@ class TestFromTaskState:
     @pytest.mark.parametrize("task_state", [t.value for t in TaskState])
     def test_mapping(self, task_state):
         if self.EXPECTED_MAP[task_state] == "waiting":
-            # F-33: kind-less waiting projections return legacy WAITING.
-            assert from_task_state(task_state) is RunState.WAITING
-            _k = {"BLOCKED": "dependency", "CHANGES_REQUESTED": "input"}.get(task_state, "input")
+            # F-42: kind-less waiting projections refuse (no bound kind/deadline).
+            with pytest.raises(SwarmError):
+                from_task_state(task_state)
+            _k = {"BLOCKED": "dependency", "CHANGES_REQUESTED": "input"}.get(task_state, "dependency")
             assert from_task_state(task_state, wait_kind=_k) is RunState(f"waiting_{_k}")
             return
         assert from_task_state(task_state) is RunState(self.EXPECTED_MAP[task_state])
@@ -278,14 +282,16 @@ class TestFromTaskState:
 
     @pytest.mark.parametrize("task_state", ["PLANNED", "RETRY"])
     def test_unmet_deps_wait(self, task_state):
-        assert from_task_state(task_state, deps_met=False) is RunState.WAITING
+        with pytest.raises(SwarmError):
+            from_task_state(task_state, deps_met=False)
         assert from_task_state(task_state, deps_met=False, wait_kind="dependency") is RunState.WAITING_DEPENDENCY
 
     @pytest.mark.parametrize("task_state", [t.value for t in TaskState if t.value not in ("PLANNED", "RETRY")])
     def test_deps_met_flag_only_affects_planned_and_retry(self, task_state):
         if self.EXPECTED_MAP[task_state] == "waiting":
             for met in (False, True):
-                assert from_task_state(task_state, deps_met=met) is RunState.WAITING
+                with pytest.raises(SwarmError):
+                    from_task_state(task_state, deps_met=met)
             return
         assert from_task_state(task_state, deps_met=False) is from_task_state(task_state, deps_met=True)
 
@@ -316,12 +322,17 @@ class TestFromTaskState:
                 from_task_state(bad)  # type: ignore[arg-type]
             assert ei.value.code == ErrorCode.E_CONTRACT
         # a lying __eq__ cannot alias: only the underlying plain str counts
-        # (F-15: unknown/BLOCKED/PLANNED-unmet projections need a kind now)
-        assert from_task_state(_LyingStr("napping")) is RunState.WAITING
+        # (F-42: unknown/BLOCKED/PLANNED-unmet projections need a kind now)
+        with pytest.raises(SwarmError):
+            from_task_state(_LyingStr("napping"))
         assert from_task_state(_LyingStr("DONE")) is RunState.COMPLETED
-        assert from_task_state(_BenignStr("BLOCKED")) is RunState.WAITING
-        assert from_task_state(_BenignStr("PLANNED"), deps_met=False) is RunState.WAITING
-        assert from_task_state(_BenignStr("CREATED"), wait_kind="bus") is RunState.WAITING_BUS
+        with pytest.raises(SwarmError):
+            from_task_state(_BenignStr("BLOCKED"))
+        with pytest.raises(SwarmError):
+            from_task_state(_BenignStr("PLANNED"), deps_met=False)
+        assert from_task_state(_BenignStr("CREATED"), wait_kind="dependency") is RunState.WAITING_DEPENDENCY
+        with pytest.raises(SwarmError):
+            from_task_state(_BenignStr("CREATED"), wait_kind="bus")
         with pytest.raises(SwarmError):
             from_task_state(_BenignStr("BLOCKED"), wait_kind="bus")
 

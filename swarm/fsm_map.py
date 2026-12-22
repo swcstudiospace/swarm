@@ -149,7 +149,7 @@ WAIT_KIND_RUN_STATES: dict[str, str] = {
 #: `restore_state`) and refining projections (`readiness(wait_kind=...)`,
 #: `lifecycle.from_task_state(wait_kind=...)`), never guessed.
 WAIT_KIND_TASK_EQUIVALENTS: dict[str, tuple[str, ...]] = {
-    "dependency": ("BLOCKED",),
+    "dependency": ("BLOCKED", "CREATED", "VALIDATED"),
     "input": ("CHANGES_REQUESTED",),
 }
 
@@ -160,8 +160,10 @@ def _snapshot_digest(task_name: str, kind: str | None) -> str:
     A rewritten snapshot that merely relabels `wait_kind` carries a stale
     digest and refuses in `restore_state`; `persist_state` mints it. This
     is integrity binding to the snapshot content, not authentication (no
-    secret lives in this module) -- tasks in `WAIT_KIND_TASK_EQUIVALENTS`
-    are additionally bound to their derivable kind outright."""
+    secret lives in this module) -- so every waiting row is additionally
+    bound outright to its derivable kind in `WAIT_KIND_TASK_EQUIVALENTS`
+    (F-41): a fabricated `CREATED`+`input` record refuses even with a
+    correctly recomputed digest, because CREATED binds to `dependency`."""
     return hashlib.sha256(f"{TABLE_VERSION}\0{task_name}\0{kind or ''}".encode()).hexdigest()
 
 #: Inverse of `WAIT_KIND_RUN_STATES`: wait-kind run state -> kind.
@@ -204,7 +206,17 @@ def _canon(value: Any, candidates: Iterable[str]) -> str | None:
     plain = _plain(value)
     if plain is None:
         return None
-    for cand in candidates:
+    cands = list(candidates)
+    # F-43: deterministic refusal -- a caller hash colliding with a
+    # *different* candidate refuses outright, so ordering can never alias.
+    try:
+        value_hash = hash(value)
+    except Exception:  # noqa: BLE001 - _plain already refused raising hashes; belt
+        return None
+    for cand in cands:
+        if cand != plain and value_hash == hash(cand):
+            return None
+    for cand in cands:
         if cand == plain:
             return cand
     return None
@@ -291,8 +303,15 @@ def readiness(task_state: Any, *, wait_kind: Any = None) -> dict[str, str]:
     row = dict(MAPPING[name])
     kind = _resolve_wait_kind(wait_kind)
     _require_waiting_row(name, kind)
-    # F-34: kind-less readiness returns the legacy row (display contract);
-    # persist_state/restore_state remain strict about concrete kinds.
+    # F-42: a waiting row without a concrete kind refuses instead of
+    # returning legacy unsorted `waiting` (no recorded kind, no per-kind
+    # deadline). Every waiting row's kind is bound in
+    # WAIT_KIND_TASK_EQUIVALENTS, so callers supply that kind explicitly.
+    if kind is None and row["run"] == "waiting":
+        raise ValueError(
+            f"task_state {name!r} is a 'waiting' row and requires a concrete "
+            "wait_kind/run_state; kind-less readiness would return legacy "
+            "unsorted 'waiting' with no bindable kind or deadline")
     if kind is not None:
         row["run"] = WAIT_KIND_RUN_STATES[kind]
     return row

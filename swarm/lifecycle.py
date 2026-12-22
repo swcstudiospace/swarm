@@ -146,14 +146,6 @@ _WAIT_KIND_REQUIRED: dict[RunEvent, str] = {
 #: event names the kind and only a mismatched explicit kind refuses).
 _ENTRY_EVENTS: dict[RunEvent, str] = {entry: kind for kind, (entry, _, _) in _KIND_EDGES.items()}
 
-#: Resolution events out of a wait. From legacy `waiting` they are legal
-#: only with the matching `wait_kind` (F-36 direct lifecycle contract);
-#: telemetry additionally refuses them there when the run has no recorded
-#: kind (F-34), requiring an explicit `await_*` refinement first.
-_RESOLUTION_EVENTS: frozenset[RunEvent] = frozenset(
-    resolved for _entry, resolved, _target in _KIND_EDGES.values()
-)
-
 #: Default per-kind wait deadlines, seconds (validated data; see
 #: `validated_wait_deadlines`). Input waits on a human, hence the longest.
 DEFAULT_WAIT_DEADLINES_S: dict[str, float] = {
@@ -216,8 +208,15 @@ def _canonical_wait_kind(value: object, *, allow_state: bool = True) -> str | No
         if not isinstance(value, str):
             return None
         plain = str.__str__(value)
-        if hash(value) != hash(plain):
+        value_hash = hash(value)
+        if value_hash != hash(plain):
             return None
+        # F-43: deterministic refusal -- a hash colliding with a *different*
+        # kind refuses outright, even if that hash also matches `plain`
+        # (plain-string hash collision), so ordering can never alias it.
+        for cand in WAIT_KINDS:
+            if cand != plain and value_hash == hash(cand):
+                return None
         for cand in WAIT_KINDS:
             if cand == plain:
                 return cand
@@ -380,11 +379,12 @@ def _check_wait_kind(wait_kind: object) -> str | None:
 
 
 def allowed_events(state: RunState | str, *, wait_kind: str | None = None) -> list[RunEvent]:
-    """Events legal from `state`, in table order. For `waiting`, a known `wait_kind` filters kind-specific events
-    (entries and direct resolutions alike, F-36); with `wait_kind=None` every `waiting` event is listed and the
-    caller must supply the matching kind to take a kind-specific one. For a wait-kind state the resolution is
-    listed only with that state's own kind (None hides it): its kind is derivable from the state, so the
-    enumerator must never advertise an event `can_transition` refuses for omission."""
+    """Events legal from `state`, in table order. For `waiting`, a known `wait_kind` filters kind-specific entry events;
+    with `wait_kind=None` the entry events are listed and the caller must supply the matching kind to take one.
+    Legacy `waiting` never lists a resolution event (F-16/F-24/F-40): refine via `await_*` first. For a wait-kind state
+    the resolution is listed only with that state's own kind (None hides it): its kind is derivable from the state, so the
+    enumerator must never advertise an event `can_transition` refuses for omission. From `running`, an `await_*` entry
+    is listed only with its matching `wait_kind` (the kind must be bound explicitly, F-42)."""
     st = _coerce_state(state)
     wait_kind = _check_wait_kind(wait_kind)
     out: list[RunEvent] = []
@@ -395,13 +395,8 @@ def allowed_events(state: RunState | str, *, wait_kind: str | None = None) -> li
         if need is not None and wait_kind is not None and wait_kind != need:
             continue
         if st is RunState.RUNNING and ev in _ENTRY_EVENTS:
-            _ek = _ENTRY_EVENTS[ev]
-            if wait_kind is not None and wait_kind != _ek:
+            if wait_kind != _ENTRY_EVENTS[ev]:
                 continue
-        # Direct resolutions from legacy `waiting` (F-35 contract) are
-        # advertised only with the matching kind; omission hides them.
-        if st is RunState.WAITING and ev in _RESOLUTION_EVENTS and wait_kind != need:
-            continue
         # Kind states: only the resolution event is kind-scoped (cancel /
         # deadline / finish_error stay kind-agnostic, mirroring `waiting`).
         # A mismatched explicit wait_kind -- and omission (None), whose
@@ -418,20 +413,15 @@ def allowed_events(state: RunState | str, *, wait_kind: str | None = None) -> li
 
 
 def can_transition(state: RunState | str, event: RunEvent | str, *, wait_kind: str | None = None) -> bool:
-    """True when `event` is legal from `state`. From `waiting`, `deps_satisfied` needs `wait_kind="dependency"` and
-    `input_received` needs `wait_kind="input"`; from a wait-kind state its resolution event likewise needs that
-    state's kind; any other `wait_kind` (including None) makes them illegal."""
+    """True when `event` is legal from `state`. Legacy `waiting` has NO direct resolution edges (F-16/F-24/F-40):
+    refine via `await_*` into the kind state first, then its resolution event needs that state's kind explicitly.
+    From `running`, an `await_*` entry likewise needs the matching `wait_kind` explicitly (None/currently bound
+    by target state alone is not accepted, F-42); any other `wait_kind` (including None) makes them illegal."""
     try:
         st, ev = _coerce_state(state), _coerce_event(event)
         wait_kind = _check_wait_kind(wait_kind)
     except SwarmError:
         return False
-    if st is RunState.WAITING and ev in _RESOLUTION_EVENTS:
-        # F-35: the documented direct contract -- a resolution from
-        # legacy `waiting` is legal with its matching wait_kind (stateful
-        # callers such as telemetry additionally bind the recorded kind).
-        # Not a TRANSITIONS row, so the registry table is unchanged.
-        return wait_kind == _WAIT_KIND_REQUIRED.get(ev)
     if not _fsm_allowed(_FSM_EVENT_TABLE, st, ev):
         return False
     if st is RunState.WAITING:
@@ -439,10 +429,10 @@ def can_transition(state: RunState | str, event: RunEvent | str, *, wait_kind: s
         if need is not None and wait_kind != need:
             return False
     elif st is RunState.RUNNING and ev in _ENTRY_EVENTS:
-        # F-26: `running --await_*--> waiting_*` binds the kind in the target
-        # state; omission is legal (the event names the kind) but an explicit
-        # mismatched wait_kind refuses instead of parking in legacy `waiting`.
-        if wait_kind is not None and wait_kind != _ENTRY_EVENTS[ev]:
+        # F-42: `running --await_*--> waiting_*` requires the matching
+        # explicit wait_kind; omission/mismatch refuses instead of letting
+        # a caller-asserted (or absent) kind park the run unsorted.
+        if wait_kind != _ENTRY_EVENTS[ev]:
             return False
     else:
         # Kind-state resolution requires the state's own kind explicitly,
@@ -466,9 +456,8 @@ def next_state(state: RunState | str, event: RunEvent | str, *, wait_kind: str |
     if not can_transition(st, ev, wait_kind=wait_kind):
         allowed = [e.value for e in allowed_events(st, wait_kind=wait_kind)]
         why = ""
-        if st is RunState.WAITING and ev in _RESOLUTION_EVENTS:
-            _rk = _WAIT_KIND_REQUIRED.get(ev)
-            why = f" (resolution from 'waiting' requires wait_kind={_rk!r}, got {wait_kind!r})" if _rk else ""
+        if st is RunState.WAITING and ev in _WAIT_KIND_REQUIRED and (st, ev) not in TRANSITIONS:
+            why = f" (direct resolution from legacy 'waiting' is illegal: refine via its await_* entry into the kind state first)"
         elif st is RunState.WAITING and ev in _WAIT_KIND_REQUIRED and (st, ev) in TRANSITIONS:
             why = f" (event requires wait_kind={_WAIT_KIND_REQUIRED[ev]!r}, got {wait_kind!r})"
         elif WAIT_KIND_OF_STATE.get(st) is not None and ev is _KIND_EDGES[WAIT_KIND_OF_STATE[st]][1] \
@@ -480,9 +469,7 @@ def next_state(state: RunState | str, event: RunEvent | str, *, wait_kind: str |
             f"allowed events: {allowed or 'none (terminal state)'}",
             state=st.value, event=ev.value, allowed=allowed, wait_kind=wait_kind,
         )
-    target = TRANSITIONS.get((st, ev))
-    if target is None:  # direct waiting resolution (F-35), gated above
-        target = _KIND_EDGES[_WAIT_KIND_REQUIRED[ev]][2]
+    target = TRANSITIONS[(st, ev)]  # F-40: no bypass -- can_transition above already refused every non-table pair
     kind = WAIT_KIND_OF_STATE.get(target)
     if kind is not None and count_entry:
         with _WAIT_KIND_COUNTS_LOCK:
@@ -538,15 +525,21 @@ def from_task_state(task_state: str, *, deps_met: bool = True, wait_kind: str | 
     name = _canonical_task_name(task_state)
     if name is None:
         raise SwarmError(ErrorCode.E_CONTRACT, f"task_state must be a string, got {type(task_state).__name__}")
-    if name not in ("CREATED", "VALIDATED", "PLANNED", "RETRY", "CHANGES_REQUESTED", *_TASK_TO_RUN):
-        # F-33: unknown task states keep the legacy WAITING default
-        # (exotic non-string values still refuse above via _canonical).
-        pass
     wait_kind = _check_wait_kind(wait_kind)
     if name == "PLANNED" or name == "RETRY":
         base = RunState.QUEUED if deps_met else RunState.WAITING
     else:
         base = _TASK_TO_RUN.get(name, RunState.WAITING)
+    if base is RunState.WAITING and wait_kind is None:
+        # F-42: a kind-less waiting projection refuses instead of returning
+        # legacy unsorted WAITING (no recorded kind, no per-kind deadline
+        # to arm). Callers must supply the kind explicitly; derivable
+        # kinds (BLOCKED/CREATED/VALIDATED -> dependency,
+        # CHANGES_REQUESTED -> input, PLANNED/RETRY unmet -> dependency)
+        # are bound and validated below.
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"task_state {name!r} projects to legacy 'waiting' and requires an explicit wait_kind",
+                         state=name)
     if wait_kind is not None and base is not RunState.WAITING:
         # A valid kind on a non-waiting projection is a caller error, not a
         # no-op: fail closed (as fsm_map._require_waiting_row does) instead
@@ -559,7 +552,8 @@ def from_task_state(task_state: str, *, deps_met: bool = True, wait_kind: str | 
         # F-31: derivable kinds bind outright (BLOCKED/PLANNED-unmet ->
         # dependency, CHANGES_REQUESTED -> input); a relabelled kind
         # refuses instead of yielding a bypassing kind state.
-        _derivable = {"BLOCKED": WAIT_DEPENDENCY, "CHANGES_REQUESTED": WAIT_INPUT}.get(name)
+        _derivable = {"BLOCKED": WAIT_DEPENDENCY, "CREATED": WAIT_DEPENDENCY,
+                      "VALIDATED": WAIT_DEPENDENCY, "CHANGES_REQUESTED": WAIT_INPUT}.get(name)
         if name in ("PLANNED", "RETRY") and not deps_met:
             _derivable = WAIT_DEPENDENCY
         if _derivable is not None and wait_kind != _derivable:
@@ -567,7 +561,4 @@ def from_task_state(task_state: str, *, deps_met: bool = True, wait_kind: str | 
                              f"wait_kind {wait_kind!r} does not bind task_state {name!r}; its derivable kind is {_derivable!r}",
                              wait_kind=wait_kind)
         return WAIT_KIND_STATES[wait_kind]
-    # F-33: kind-less waiting projections return legacy WAITING (the
-    # pre-existing display/projection contract); persistence strictness
-    # lives in fsm_map.persist_state/restore_state, not here.
     return base

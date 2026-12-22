@@ -127,8 +127,8 @@ def test_allowed_events_filters_by_realm_kind():
     # advertised (resolutions require refinement into the kind state).
     realm_events = {e.value for e in allowed_events("waiting", wait_kind="realm")}
     input_events = {e.value for e in allowed_events("waiting", wait_kind=WAIT_INPUT)}
-    assert realm_events == {"await_realm", "realm_resolved", "cancel", "deadline_exceeded", "finish_error"}
-    assert input_events == {"await_input", "input_received", "cancel", "deadline_exceeded", "finish_error"}
+    assert realm_events == {"await_realm", "cancel", "deadline_exceeded", "finish_error"}
+    assert input_events == {"await_input", "cancel", "deadline_exceeded", "finish_error"}
     assert {e.value for e in allowed_events("waiting")} == realm_events | input_events | {
         e.value for e in allowed_events("waiting", wait_kind="dependency")} | {
         e.value for e in allowed_events("waiting", wait_kind="foreign")} | {
@@ -235,7 +235,7 @@ def test_pre_existing_lifecycle_table_is_unchanged():
               ("starting", "finish_error", None): "failed",
               ("starting", "cancel", None): "cancelled",
               ("starting", "deadline_exceeded", None): "timed_out",
-              ("running", "await_input", None): "waiting_input",
+              ("running", "await_input", "input"): "waiting_input",
               ("running", "begin_handoff", None): "handing_off",
               ("running", "finish_ok", None): "completed",
               ("running", "finish_error", None): "failed",

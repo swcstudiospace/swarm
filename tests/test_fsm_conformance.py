@@ -216,7 +216,7 @@ def test_restart_fixture_re_derives_identical_readiness(task_state):
             fsm_map.restore_state(json.loads(json.dumps(
                 {"table_version": "1", "task_state": task_state, "wait_kind": None})))
         # F-36: select the derivable kind per task (BLOCKED/CHANGES_REQUESTED bind).
-        kind = {"BLOCKED": "dependency", "CHANGES_REQUESTED": "input"}.get(task_state, "bus")
+        kind = {"BLOCKED": "dependency", "CHANGES_REQUESTED": "input"}.get(task_state, "dependency")
         kind_saved = fsm_map.persist_state(task_state, wait_kind=kind)
         assert kind_saved == {"table_version": "1", "task_state": task_state, "wait_kind": kind,
                               "snapshot_digest": fsm_map._snapshot_digest(task_state, kind)}
@@ -347,16 +347,20 @@ def test_lifecycle_wait_kind_gate_survives_shared_guard():
 def test_restart_snapshot_preserves_wait_kind():
     # F-10 regress: snapshots pin wait_kind so a kind-state run does not
     # collapse to legacy `waiting` on restore through the task layer.
-    saved = fsm_map.persist_state("CREATED", wait_kind="bus")
-    assert saved["table_version"] == "1" and saved["task_state"] == "CREATED" and saved["wait_kind"] == "bus" and saved["snapshot_digest"]
-    assert fsm_map.restore_state(json.loads(json.dumps(saved)))["run"] == "waiting_bus"
+    saved = fsm_map.persist_state("CREATED", wait_kind="dependency")
+    assert saved["table_version"] == "1" and saved["task_state"] == "CREATED" and saved["wait_kind"] == "dependency" and saved["snapshot_digest"]
+    assert fsm_map.restore_state(json.loads(json.dumps(saved)))["run"] == "waiting_dependency"
+    # F-41: a fabricated CREATED+input record refuses even with a correct digest.
+    with pytest.raises(ValueError):
+        fsm_map.restore_state({"table_version": "1", "task_state": "CREATED", "wait_kind": "input",
+                               "snapshot_digest": fsm_map._snapshot_digest("CREATED", "input")})
     # F-3/F-8/F-9: waiting-row snapshots always record a concrete kind;
     # a kind-less two-key snapshot and a fabricated explicit-None one
     # alike refuse, so a restored wait keeps its kind state and deadline.
     # F-6/F-7: run_state resolves to its kind, matching pairs agree.
-    assert fsm_map.persist_state("CREATED", run_state="waiting_bus")["wait_kind"] == "bus"
+    assert fsm_map.persist_state("CREATED", run_state="waiting_dependency")["wait_kind"] == "dependency"
     assert fsm_map.persist_state(
-        "CREATED", wait_kind="bus", run_state="waiting_bus")["wait_kind"] == "bus"
+        "CREATED", wait_kind="dependency", run_state="waiting_dependency")["wait_kind"] == "dependency"
     with pytest.raises(ValueError):
         fsm_map.persist_state("BLOCKED")
     with pytest.raises(ValueError):
@@ -417,13 +421,31 @@ def test_fsm_map_canonicalises_exotic_wait_kinds():
             fsm_map.persist_state("BLOCKED", run_state=bad)
         with pytest.raises(ValueError):
             fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED", "wait_kind": bad})
+    class _HostileKey(str):
+        def __hash__(self): return hash("bus")
+        def __eq__(self, other): return True
+
+    # F-43: a hash colliding with another kind deterministically refuses
+    # at every entry point (never aliases by ordering).
+    for _hk in (_HostileKey("plane"), _HostileKey("dependency")):
+        with pytest.raises(ValueError):
+            fsm_map.readiness("BLOCKED", wait_kind=_hk)
+        with pytest.raises(ValueError):
+            fsm_map.persist_state("BLOCKED", wait_kind=_hk)
     with pytest.raises(ValueError):
         fsm_map.readiness(_RaisingStr("BLOCKED"), wait_kind="bus")
-    saved = fsm_map.persist_state("BLOCKED", wait_kind=_BenignStr("bus"))
-    assert saved == {"table_version": "1", "task_state": "BLOCKED", "wait_kind": "bus"}
+    # F-43: BLOCKED binds to dependency, so bus refuses; the valid benign
+    # subclass canonicalises to a plain str and always mints a digest.
+    with pytest.raises(ValueError):
+        fsm_map.persist_state("BLOCKED", wait_kind=_BenignStr("bus"))
+    with pytest.raises(ValueError):
+        fsm_map.readiness("BLOCKED", wait_kind=_BenignStr("bus"))
+    saved = fsm_map.persist_state("BLOCKED", wait_kind=_BenignStr("dependency"))
+    assert saved == {"table_version": "1", "task_state": "BLOCKED", "wait_kind": "dependency",
+                     "snapshot_digest": fsm_map._snapshot_digest("BLOCKED", "dependency")}
     assert type(saved["wait_kind"]) is str
-    assert fsm_map.readiness("BLOCKED", wait_kind=_BenignStr("bus"))["run"] == "waiting_bus"
-    assert fsm_map.persist_state("BLOCKED", run_state=_BenignStr("waiting_bus"))["wait_kind"] == "bus"
+    assert fsm_map.readiness("BLOCKED", wait_kind=_BenignStr("dependency"))["run"] == "waiting_dependency"
+    assert fsm_map.persist_state("BLOCKED", run_state=_BenignStr("waiting_dependency"))["wait_kind"] == "dependency"
 
 
 def test_restore_state_uses_validated_task_state_once():

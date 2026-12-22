@@ -225,13 +225,18 @@ def emit_inline_transition(store: TaskStore, task: dict[str, Any], from_state: s
     telemetry.py."""
     if (task.get("notes_json") or {}).get("running") is not None:
         return []
-    def _project(s: Any) -> RunState:
+    def _project(s: Any) -> RunState | None:
         try:
             return from_task_state(s)
-        except Exception:  # noqa: BLE001 - F-15: kind-less waiting projections refuse; display fallback
-            return RunState.WAITING
+        except Exception:  # noqa: BLE001 - F-42: kind-less waiting projections refuse; retry bound kind, never legacy WAITING
+            try:
+                return from_task_state(s, wait_kind="input" if s == "CHANGES_REQUESTED" else "dependency")
+            except Exception:  # noqa: BLE001 - unknown state: no projection, emit nothing
+                return None
 
     before, after = _project(from_state), _project(to_state)
+    if before is None or after is None:
+        return []
     event = next((ev for (src, ev), dst in TRANSITIONS.items() if src is before and dst is after), None)
     if before is after or event is None:
         return []
