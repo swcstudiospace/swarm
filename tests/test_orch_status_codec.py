@@ -124,6 +124,54 @@ def test_decode_history_fields():
     )
 
 
+def test_oversize_int_anywhere_is_invalid_json_on_every_path():
+    big = 2**63
+    for payload in (
+        {**LIST_REQUEST, "unknown": big},
+        {**LIST_REQUEST, "tasks": [{**LIST_REQUEST["tasks"][0], "n": big}]},
+        {**LIST_REQUEST, "verdicts": [{"task_id": "T-A", "rows": [{"ts": big}]}]},
+        {**HISTORY_REQUEST, "tasks": [{"n": big}]},
+    ):
+        for data in (payload, _wire(payload)):
+            with pytest.raises(OrchStatusCodecError) as excinfo:
+                decode_request(data)
+            assert str(excinfo.value) == "E-INPUT: invalid JSON"
+
+
+def test_noncanonical_ignored_field_normalizes_to_host_form():
+    listed = decode_request({**LIST_REQUEST, "history": HISTORY_REQUEST["history"]})
+    assert listed.history is None
+    assert json.loads(encode_request(listed))["history"] is None
+    histored = decode_request({**HISTORY_REQUEST, "tasks": LIST_REQUEST["tasks"]})
+    assert histored.tasks == ()
+    assert json.loads(encode_request(histored))["tasks"] == []
+    missing = {k: v for k, v in HISTORY_REQUEST.items() if k != "tasks"}
+    assert decode_request(missing).tasks == ()
+    decode_request({k: v for k, v in LIST_REQUEST.items() if k != "history"})
+
+
+def test_encode_rejects_non_finite_now_wall():
+    request = decode_request(LIST_REQUEST)
+    bad = OrchStatusRequest(**{**request.__dict__, "now_wall": float("inf")})
+    with pytest.raises(ValueError):
+        encode_request(bad)
+
+
+def test_schema_requires_mode_field_only_conditionally():
+    from pathlib import Path
+
+    schema = json.loads(
+        (Path(__file__).parent.parent / "schemas" / "orch_status_invoke.v1.json").read_text()
+    )
+    request = schema["$defs"]["request"]
+    assert "tasks" not in request["required"] and "history" not in request["required"]
+    required_by_mode = {
+        clause["if"]["properties"]["mode"]["const"]: clause["then"]["required"]
+        for clause in request["allOf"]
+    }
+    assert required_by_mode == {"history": ["history"], "list": ["tasks"]}
+
+
 def test_absent_optionals_normalize_like_the_guest():
     payload = {k: v for k, v in LIST_REQUEST.items() if k not in ("now_wall", "event_walls")}
     request = decode_request(payload)
@@ -178,6 +226,10 @@ def test_reply_wire_round_trip_byte_identical():
         (
             {**LIST_REQUEST, "event_walls": {"T-A": ["x"]}},
             "E-INPUT: request field event_walls is missing or has the wrong type",
+        ),
+        (
+            {**LIST_REQUEST, "verdicts": [{"task_id": "T-A", "rows": [1]}]},
+            "E-INPUT: request field verdicts rows is missing or has the wrong type",
         ),
         (
             {**HISTORY_REQUEST, "history": {**HISTORY_REQUEST["history"], "task": "T-A"}},

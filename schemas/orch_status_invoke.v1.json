@@ -30,7 +30,7 @@
     },
     "request": {
       "type": "object",
-      "required": ["mode", "agent", "script", "correlation", "db_path", "swarm_dir", "events", "tasks", "verdicts", "history"],
+      "required": ["mode", "agent", "script", "correlation", "db_path", "swarm_dir", "events", "verdicts"],
       "properties": {
         "mode": {"enum": ["list", "history"]},
         "agent": {"type": "string"},

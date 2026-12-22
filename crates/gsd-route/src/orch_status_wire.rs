@@ -389,6 +389,9 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
         let entry_fields = object_of(entry, "verdicts")?;
         let task_id = str_of(entry_fields, "task_id")?;
         let rows = list_of(entry_fields, "rows")?;
+        for row in rows {
+            object_of(row, "verdicts rows")?;
+        }
         if verdicts.iter().any(|seen: &VerdictEntry<'_>| seen.task_id == task_id) {
             return Err(SeamError::new(
                 ErrorCode::Input,
@@ -453,10 +456,28 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
     })
 }
 
+/// Every float in `value` must be finite: NaN/Infinity render as the non-JSON tokens
+/// `NaN`/`Infinity`, which [`parse_json`] (and Python's strict decoder) reject, so a
+/// typed request carrying one cannot be put on the wire.
+fn ensure_finite(value: &Json) -> Result<(), SeamError> {
+    match value {
+        Json::Float(number) if !number.is_finite() => Err(SeamError::new(
+            ErrorCode::Input,
+            "request contains a non-finite number",
+        )),
+        Json::Arr(items) => items.iter().try_for_each(ensure_finite),
+        Json::Obj(fields) => fields.iter().try_for_each(|(_, item)| ensure_finite(item)),
+        _ => Ok(()),
+    }
+}
+
 /// Renders a typed request in the host builder's key order (`strangler_seam::request_json`),
 /// byte for byte what [`decode_request`] reads back. Absent list-mode `history` renders as
-/// `null` and history-mode `tasks` as `[]`, as the host sends them.
-pub fn encode_request(request: &OrchStatusRequest<'_>) -> String {
+/// `null` and history-mode `tasks` as `[]`, as the host sends them (the opposite-mode field
+/// is ignored on decode, so this canonical form is what a non-canonical ignored field
+/// normalizes to). Fails with `E-INPUT` when `now_wall`, an `event_walls` entry, or any
+/// row float is non-finite, since that would render non-JSON `NaN`/`Infinity` tokens.
+pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamError> {
     let history = match &request.history {
         None => Json::Null,
         Some(history) => Json::Obj(vec![
@@ -473,7 +494,7 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> String {
             ),
         ]),
     };
-    to_python_json(&Json::Obj(vec![
+    let value = Json::Obj(vec![
         ("mode".to_string(), jstr(request.mode.as_str())),
         ("agent".to_string(), jstr(request.agent)),
         ("script".to_string(), jstr(request.script)),
@@ -517,7 +538,9 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> String {
                     .collect(),
             ),
         ),
-    ]))
+    ]);
+    ensure_finite(&value)?;
+    Ok(to_python_json(&value))
 }
 
 /// Encodes a reply as the wire bytes [`decode_reply_wire`] reads back — the same bytes
@@ -884,7 +907,7 @@ mod tests {
             Json::Null,
         );
         let typed = decode_request(&list).map_err(message)?;
-        let wire = encode_request(&typed);
+        let wire = encode_request(&typed).map_err(message)?;
         let reparsed = parse_json(&wire).map_err(message)?;
         assert_eq!(decode_request(&reparsed).map_err(message)?, typed);
         let history = Json::Obj(cols(&[
@@ -897,7 +920,7 @@ mod tests {
         ]));
         let req = request("history", Vec::new(), vec![verdict_entry("T-A")], history);
         let typed = decode_request(&req).map_err(message)?;
-        let reparsed = parse_json(&encode_request(&typed)).map_err(message)?;
+        let reparsed = parse_json(&encode_request(&typed).map_err(message)?).map_err(message)?;
         assert_eq!(decode_request(&reparsed).map_err(message)?, typed);
         Ok(())
     }
@@ -914,6 +937,19 @@ mod tests {
             message(decode_request(&bogus).err().ok_or("expected an error")?),
             "E-INPUT: request field mode must be \"list\" or \"history\""
         );
+        let bad_rows = request(
+            "list",
+            Vec::new(),
+            vec![Json::Obj(cols(&[
+                ("task_id", jstr("T-A")),
+                ("rows", Json::Arr(vec![Json::Int(1)])),
+            ]))],
+            Json::Null,
+        );
+        assert_eq!(
+            message(decode_request(&bad_rows).err().ok_or("expected an error")?),
+            "E-INPUT: request field verdicts rows is missing or has the wrong type"
+        );
         let duplicate = request(
             "list",
             Vec::new(),
@@ -924,6 +960,25 @@ mod tests {
             message(decode_request(&duplicate).err().ok_or("expected an error")?),
             "E-INPUT: request field verdicts has a duplicate task entry"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn oversize_int_in_a_row_is_invalid_json_and_non_finite_encode_fails() -> TestResult {
+        let err = orch_status_invoke(br#"{"tasks":[{"n":99999999999999999999}]}"#)
+            .err()
+            .ok_or("expected an error")?;
+        assert_eq!(message(err), "E-INPUT: invalid JSON");
+        let list = request("list", Vec::new(), Vec::new(), Json::Null);
+        let mut typed = decode_request(&list).map_err(message)?;
+        typed.now_wall = f64::INFINITY;
+        assert_eq!(
+            encode_request(&typed).err().map(|e| e.code()),
+            Some(ErrorCode::Input)
+        );
+        typed.now_wall = 0.0;
+        typed.event_walls.push(("T-A".to_string(), vec![f64::NAN]));
+        assert!(encode_request(&typed).is_err());
         Ok(())
     }
 

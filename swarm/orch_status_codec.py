@@ -12,7 +12,13 @@ Rust guest, so the first fault reported here is the fault the guest would report
 Encode always emits the full canonical field set (the host form), so a host-built request
 round-trips byte-identically. Decoding a minimal request (absent ``now_wall`` /
 ``event_walls``) normalizes those to ``0.0`` / ``{}`` exactly as the guest does; re-encoding
-that is a semantic, not byte, identity.
+that is a semantic, not byte, identity. The opposite-mode field is likewise ignored on
+decode (as the guest ignores it) and re-encoded in canonical host form (``tasks: []`` in
+history mode, ``history: null`` in list mode), so a non-empty ignored field is normalized
+away rather than round-tripping byte-identically; byte identity holds for canonical host
+requests. Oversize integers are checked over the whole value on every input path (bytes,
+text or mapping), matching the guest parser, which rejects an out-of-i64 integer anywhere
+-- including inside row or unknown values -- as invalid JSON.
 """
 
 from __future__ import annotations
@@ -112,6 +118,10 @@ def _check_i64(value: Any) -> Any:
         raise OverflowError(value)
     if isinstance(value, list):
         return [_check_i64(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_check_i64(item) for item in value)
+    if isinstance(value, Mapping):
+        return {key: _check_i64(item) for key, item in value.items()}
     if isinstance(value, dict):
         return {key: _check_i64(item) for key, item in value.items()}
     return value
@@ -194,7 +204,10 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
     fault, in the guest's validation order.
     """
     if isinstance(data, Mapping):
-        fields: Mapping[str, Any] = data
+        try:
+            fields = _check_i64(data)
+        except (OverflowError, RecursionError):
+            raise OrchStatusCodecError("E-INPUT", "invalid JSON") from None
     elif isinstance(data, (bytes, bytearray, str)):
         value = _loads(
             data,
@@ -304,8 +317,14 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
 
 
 def encode_request(request: OrchStatusRequest) -> bytes:
-    """Render a typed request exactly as the host builder does (canonical key order)."""
-    return json.dumps(_request_value(request), indent=2, ensure_ascii=True).encode("utf-8")
+    """Render a typed request exactly as the host builder does (canonical key order).
+
+    Raises ``ValueError`` on a non-finite float (``allow_nan=False``): NaN/Infinity have
+    no JSON spelling the guest parser accepts, so they must not reach the wire.
+    """
+    return json.dumps(
+        _request_value(request), indent=2, ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
 
 
 def encode_reply_wire(reply: ReplyWire) -> bytes:
