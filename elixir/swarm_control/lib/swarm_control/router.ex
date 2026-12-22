@@ -32,6 +32,8 @@ defmodule SwarmControl.Router do
     pipe_through :api
 
     get "/version", ProjectController, :version
+    get "/tasks", ProjectController, :list_tasks
+    get "/tasks/:task_id/history", ProjectController, :task_history
     get "/hitl/queue", ProjectController, :hitl_queue
     post "/hitl/queue/:item_id/answer", ProjectController, :hitl_answer_queue_item
     get "/projects", ProjectController, :list_projects

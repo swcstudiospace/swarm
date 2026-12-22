@@ -194,6 +194,83 @@ defmodule SwarmControl.ProjectController do
     end
   end
 
+  @doc """
+  Lists one filtered, paginated page of Task Store tasks.
+
+  The read itself is delegated to `python3 -m swarm.task_read` (run from the
+  swarm root, mirroring the U16 HITL-answer seam): the python helper opens
+  the store read-only and owns filtering/pagination validation, so this
+  action only forwards the query params and maps the helper's typed reply.
+  Unconfigured store path or swarm root fails closed with `E-DEP` (503).
+  Query params are forwarded verbatim (strings); the helper refuses bad
+  values with typed `E-INPUT`.
+  """
+  @spec list_tasks(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def list_tasks(conn, params) do
+    case {task_store_path(), swarm_root()} do
+      {store, root} when is_binary(store) and is_binary(root) ->
+        args =
+          ["-m", "swarm.task_read", "--store", store] ++
+            query_args(params, ["correlation_id", "state", "limit", "offset"])
+
+        run_task_read(conn, root, args, ["tasks", "total", "limit", "offset"])
+
+      _other ->
+        error(conn, "E-DEP: Task Store reads are not configured (no task store path or swarm root)")
+    end
+  end
+
+  @doc """
+  Returns one task's transition history from the Task Store.
+
+  Same seam and fail-closed posture as `list_tasks/2`; an unknown task id is
+  the helper's typed `E-INPUT` refusal (400 via `error/2`).
+  """
+  @spec task_history(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def task_history(conn, %{"task_id" => task_id}) do
+    case {task_store_path(), swarm_root()} do
+      {store, root} when is_binary(store) and is_binary(root) ->
+        args = ["-m", "swarm.task_read", "--store", store, "--task-id", task_id]
+        run_task_read(conn, root, args, ["task_id", "history"])
+
+      _other ->
+        error(conn, "E-DEP: Task Store reads are not configured (no task store path or swarm root)")
+    end
+  end
+
+  defp query_args(params, keys) do
+    Enum.flat_map(keys, fn key ->
+      case Map.fetch(params, key) do
+        {:ok, value} when is_binary(value) -> ["--" <> String.replace(key, "_", "-"), value]
+        _other -> []
+      end
+    end)
+  end
+
+  defp run_task_read(conn, root, args, required_keys) do
+    case System.cmd("python3", args, cd: root, stderr_to_stdout: false) do
+      {output, _exit_status} ->
+        case Jason.decode(String.trim(output)) do
+          {:ok, %{"error" => message}} when is_binary(message) ->
+            error(conn, message)
+
+          {:ok, payload} when is_map(payload) ->
+            if Enum.all?(required_keys, &Map.has_key?(payload, &1)) do
+              json(conn, payload)
+            else
+              error(conn, "E-DEP: malformed Task Store read response")
+            end
+
+          _other ->
+            error(conn, "E-DEP: malformed Task Store read response")
+        end
+    end
+  rescue
+    exc -> error(conn, "E-DEP: Task Store read helper unavailable: #{Exception.message(exc)}")
+  catch
+    kind, reason -> error(conn, "E-DEP: Task Store read helper unavailable: #{kind}: #{inspect(reason)}")
+  end
+
   defp run_hitl_answer(conn, root, args) do
     case System.cmd("python3", args, cd: root, stderr_to_stdout: false) do
       {output, _exit_status} ->
@@ -212,6 +289,17 @@ defmodule SwarmControl.ProjectController do
     exc -> error(conn, "E-DEP: HITL answer helper unavailable: #{Exception.message(exc)}")
   catch
     kind, reason -> error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}")
+  end
+
+  defp task_store_path do
+    configured =
+      Application.get_env(:swarm_control, :task_store_path) ||
+        System.get_env("SWARM_TASK_STORE_PATH")
+
+    case configured do
+      path when is_binary(path) and path != "" -> path
+      _other -> nil
+    end
   end
 
   defp hitl_store_path do
