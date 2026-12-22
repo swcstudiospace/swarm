@@ -1,168 +1,38 @@
 {
-  "briefHash": "eaa5d58d7ca5925fde6fa023c0d06703bfcca8e887eea70e1e4d35a4f8342145",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "eaa5d58d7ca5925fde6fa023c0d06703bfcca8e887eea70e1e4d35a4f8342145",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 208,
-    "headSha": "07b5b129ba1a55cab8ef6e8983f174897742e6ce",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 4,
-      "openMinors": 3,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1.5,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 208,
-        "headSha": "07b5b129ba1a55cab8ef6e8983f174897742e6ce",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/phase_state_store.py transition_phase: 'passed_with_recorded_debt' does not route to apply_verdict (it is not a PhaseVerdict value; PASSED_WITH_DEBT maps to it), so the fallback path writes stag",
-        "body": "swarm/phase_state_store.py transition_phase: 'passed_with_recorded_debt' does not route to apply_verdict (it is not a PhaseVerdict value; PASSED_WITH_DEBT maps to it), so the fallback path writes stage=passed_with_recorded_debt with verdict unchanged (e.g. unverified) after only the LEGAL_TRANSITIONS check plus _check_guards on the old verdict. From verification (the legal edge exercised by test_apply_each_live_verdict_from_verification) this manufactures a passed-with-debt stage with no evidence_digest/debt guard enforcement and no verdict update; conversely to_stage='passed_with_debt' fails the legal-table check against a stage name that never appears there.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 208,
-        "headSha": "07b5b129ba1a55cab8ef6e8983f174897742e6ce",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/phase_state_store.py put_phase_state fresh-row restriction: _FRESH_PUT_REST_VERDICTS contains 'passed_with_recorded_debt' (a stage name, not a verdict value) and omits both 'gaps_found' and the ",
-        "body": "swarm/phase_state_store.py put_phase_state fresh-row restriction: _FRESH_PUT_REST_VERDICTS contains 'passed_with_recorded_debt' (a stage name, not a verdict value) and omits both 'gaps_found' and the actual verdict 'passed_with_debt'. A fresh raw put with stage='verification' and verdict='passed_with_debt' plus a fabricated format-valid verifier_digest/debt, or verdict='gaps_found', passes the restriction and the format-level _check_guards, seeding a verdict row without apply_verdict or a legal predecessor edge.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 208,
-        "headSha": "07b5b129ba1a55cab8ef6e8983f174897742e6ce",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/phase_state_store.py _check_put_fence same-stage branch: on a verdict-parked row only verifier_digest/ruling_ref/awaiting/debt must match the stored row; correlation_id and holds are unchecked. ",
-        "body": "swarm/phase_state_store.py _check_put_fence same-stage branch: on a verdict-parked row only verifier_digest/ruling_ref/awaiting/debt must match the stored row; correlation_id and holds are unchecked. A raw put that copies the guard fields (readable via get_phase_state) but supplies a foreign correlation_id or altered holds succeeds, rewriting provenance and hold state on the parked row and breaking _check_redelivery's stored-correlation match for the legitimate redeliverer.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 208,
-        "headSha": "07b5b129ba1a55cab8ef6e8983f174897742e6ce",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/phase_state_store.py _check_redelivery: 'passed' requires evidence_digest to be re-supplied but 'passed_with_recorded_debt' only requires debt; candidate=dict(current) inherits the stored eviden",
-        "body": "swarm/phase_state_store.py _check_redelivery: 'passed' requires evidence_digest to be re-supplied but 'passed_with_recorded_debt' only requires debt; candidate=dict(current) inherits the stored evidence.verifier_digest so _check_guards passes on the inherited digest and the mismatch check is skipped when evidence_digest is omitted. A passed_with_debt redelivery without the digest is therefore accepted (and flushes any pending outbox event), unlike a passed redelivery.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 208,
-        "headSha": "07b5b129ba1a55cab8ef6e8983f174897742e6ce",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/phase_state_store.py"
-        },
-        "title": "transition_phase('passed_with_recorded_debt') does not route to apply_verdict because the routing predicate requires to_stage to be a PhaseVerdict value whose mapped stage equals itself; 'passed_with_",
-        "body": "transition_phase('passed_with_recorded_debt') does not route to apply_verdict because the routing predicate requires to_stage to be a PhaseVerdict value whose mapped stage equals itself; 'passed_with_recorded_debt' is the mapped stage for verdict 'passed_with_debt', not a verdict value, so phasedebt/digest guards in apply_verdict/_check_redelivery are bypassed. The fallback writer checks LEGAL_TRANSITIONS[verification->passed_with_recorded_debt] (a legal edge proven for the apply_verdict path), then _check_guards on the unchanged old verdict (e.g. unverified, which requires no digest and no accepted debt), sets stage without setting verdict, records no evidence-digest guard (only literal 'passed' is checked), and writes a pending emit via _insert_conn directly, bypassing put_phase_state's fence. Downstream stage-trusting consumers see passed_with_recorded_debt while verdict remains unverified with no verifier digest and no accepted debt record.\n\nChain: 1) Phase sits at verification/verdict=unverified (predecessor of passed_with_recorded_debt). 2) Compromised component calls transition_phase(phase,'passed_with_recorded_debt',correlation_id=attacker) with no evidence_digest and no debt. 3) Routing condition fails ('passed_with_recorded_debt' not in PhaseVerdict values), so apply_verdict and its verdict-keyed guards are skipped. 4) Fallback passes LEGAL_TRANSITIONS, _check_guards('unverified',...) passes trivially, _insert_conn stores stage=passed_with_recorded_debt verdict=unverified. 5) Stage-keyed consumers treat unverified work as passed-with-debt; later raw puts are additionally trapped by _check_put_fence verdict-parked logic keyed on the mismatched verdict.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent code signals in diff: VERDICT_TO_PHASE_STATE maps PASSED_WITH_DEBT->passed_with_recorded_debt and test_apply_each_live_verdict_from_verification proves verification->passed_with_recorded_debt is a legal edge, while transition routing requires mapped==to_stage and verdict-value membership\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 208,
-        "headSha": "07b5b129ba1a55cab8ef6e8983f174897742e6ce",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/phase_state_store.py"
-        },
-        "title": "_FRESH_PUT_REST_VERDICTS omits 'gaps_found' (and, if the enum value is passed_with_debt, that verdict string), while _FRESH_PUT_REST_STAGES only blocks when stage itself is a verdict-state. A fresh ra",
-        "body": "_FRESH_PUT_REST_VERDICTS omits 'gaps_found' (and, if the enum value is passed_with_debt, that verdict string), while _FRESH_PUT_REST_STAGES only blocks when stage itself is a verdict-state. A fresh raw put with a non-rest stage (e.g. verification/undiscussed) and verdict='gaps_found' passes the fresh-row fence, then only format-level _check_guards (no digest/debt/awaiting required for gaps_found), and is inserted with pending_emit_json=None so no loop_contract emit records it. Verdict-trusting consumers read a terminal gaps_found verdict manufactured without the legal predecessor edge through apply_verdict and without any audit event.\n\nChain: 1) Attacker reaches shared store API before a predictable numeric phase_id is created. 2) put_phase_state({stage:'verification',verdict:'gaps_found',correlation_id:attacker}) - stage not in _FRESH_PUT_REST_STAGES and verdict not in _FRESH_PUT_REST_VERDICTS, so fresh fence skipped; _check_guards('gaps_found',...) requires no evidence. 3) Row inserted with pending=None, no emit. 4) Idempotence/parked logic in apply_verdict/_check_put_fence (stage!=mapped gaps_found) makes later correction take unintended paths, and verdict-keyed downstream treats phase as terminally gapped.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Code inspection: _FRESH_PUT_REST_STAGES includes gaps_found but _FRESH_PUT_REST_VERDICTS = {passed,passed_with_recorded_debt,human_needed,failed} omits gaps_found; put_phase_state fresh branch checks stage membership OR verdict membership, so a mismatched stage/verdict pair evades both\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 208,
-        "headSha": "07b5b129ba1a55cab8ef6e8983f174897742e6ce",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/phase_state_store.py"
-        },
-        "title": "For non-parked rows _check_put_fence returns early on same stage/verdict with no protection at all, and even for parked rows it protects only verifier_digest/ruling_ref/awaiting/debt - not holds, corr",
-        "body": "For non-parked rows _check_put_fence returns early on same stage/verdict with no protection at all, and even for parked rows it protects only verifier_digest/ruling_ref/awaiting/debt - not holds, correlation_id, or other evidence keys. put_phase_state now preserves pending_emit_json (fixing erasure) but still writes attacker-supplied holds/correlation via _insert_conn. Clearing holds removes the blocked/held guard that transition_phase checks before executing, and rewriting correlation_id breaks F5 redelivery correlation matching so the legitimate owner can no longer flush the preserved pending outbox event, while DB state diverges from the audit stream.\n\nChain: 1) Row at executing/blocked_hold with holds=[{kind:blocked_hold}] or a passed row with pending emit after a failed emit. 2) Attacker raw put same stage/verdict preserving digest/debt if parked (passes fence) but setting holds=[] and correlation_id=foreign. 3) _insert_conn writes cleared holds and foreign correlation, pending preserved verbatim with original correlation in payload. 4) transition_phase hold-exit/held-never-runnable checks now see no holds, so held work becomes runnable; legitimate redelivery fails _check_redelivery correlation match, so pending loop_contract event cannot be flushed by its owner and audit provenance diverges from DB.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Code inspection of two independent mechanisms: _check_put_fence same-stage early return with parked-field list omitting holds/correlation_id, and _check_redelivery F5 correlation_id strict match plus _flush_pending outbox design in diff tests (test_failed_emit_stays_pending_and_redelivery_reemits)\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 6 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 2 confidence 0.8"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -172,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "3 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -182,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -291,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1797968828705,
-    "signature": "916cfbf1c4c8536469282d2b1c8dab1eb921057cc93acc75ab6f81d76ed0c720"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 0,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1.5,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 7,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -333,36 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "swarm/phase_state_store.py|security|For non-parked rows _check_put_fence returns early on same stage/verdict with no protection at all, and even for parked ",
-      "swarm/phase_state_store.py|security|_FRESH_PUT_REST_VERDICTS omits 'gaps_found' (and, if the enum value is passed_with_debt, that verdict string), while _FR",
-      "swarm/phase_state_store.py|security|transition_phase('passed_with_recorded_debt') does not route to apply_verdict because the routing predicate requires to_",
-      "|correctness|swarm/phase_state_store.py _check_put_fence same-stage branch: on a verdict-parked row only verifier_digest/ruling_ref/a",
-      "|correctness|swarm/phase_state_store.py _check_redelivery: 'passed' requires evidence_digest to be re-supplied but 'passed_with_recor",
-      "|correctness|swarm/phase_state_store.py put_phase_state fresh-row restriction: _FRESH_PUT_REST_VERDICTS contains 'passed_with_recorde",
-      "|correctness|swarm/phase_state_store.py transition_phase: 'passed_with_recorded_debt' does not route to apply_verdict (it is not a Ph"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "swarm/phase_state_store.py|correctness|_check_redelivery strictness is bypassable when stored evidence lacks the key: `if evidence_digest and stored.get('verif",
-      "swarm/phase_state_store.py|runtime|_flush_pending holds BEGIN IMMEDIATE across loop_contract.emit_transition via _tx, but on emit failure _tx rolls back; i",
-      "swarm/phase_state_store.py|security|Existing-row same-stage fence in _check_put_fence only compares verifier_digest, ruling_ref, awaiting and debt when the ",
-      "swarm/phase_state_store.py|security|For a verdict-parked row, _check_put_fence's same-stage branch now protects verifier_digest, ruling_ref, awaiting and de",
-      "swarm/phase_state_store.py|security|The fresh raw-put restriction lists verdicts passed, passed_with_recorded_debt, human_needed and failed, but gaps_found ",
-      "swarm/phase_state_store.py|security|_FRESH_PUT_REST_VERDICTS contains 'passed_with_recorded_debt' (a stage, not a PhaseVerdict value) and omits 'passed_with",
-      "swarm/phase_state_store.py|security|apply_verdict's first-application branch builds nxt from the current row (nxt=dict(current); nxt.update(fields)) and onl",
-      "swarm/phase_state_store.py|security|transition_phase routes to apply_verdict only when to_stage is a PhaseVerdict value whose mapped stage equals to_stage. ",
-      "swarm/phase_state_store.py|security|transition_phase to 'passed_with_recorded_debt' (the mapped stage for PASSED_WITH_DEBT) does not route to apply_verdict ",
-      "tests/test_u30_verdict_phase_state.py|test-quality|test_redelivery_missing_or_mismatched_payload_is_e_contract redelivers PASSED_WITH_DEBT under correlation_id='c2' differ"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -375,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 4,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -389,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -403,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-208-07b5b129ba1a",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
