@@ -46,12 +46,22 @@ def test_unknown_verdict_is_loud(store):
 
 
 def test_apply_each_verdict_fresh_phase_lands_on_mapped_state(store):
-    for i, verdict in enumerate(PhaseVerdict):
+    # F4: a fresh phase's predecessor is the undiscussed default, so only
+    # verdicts with a legal edge from there land directly; the rest are
+    # refused until a legal predecessor stage is established.
+    for i, verdict in enumerate([PhaseVerdict.GAPS_FOUND, PhaseVerdict.HUMAN_NEEDED]):
         phase_id = str(i + 1)
         got = store.apply_verdict(phase_id, verdict, correlation_id=f"c-{verdict.value}",
                                   **_kwargs(verdict))
         assert got["stage"] == VERDICT_TO_PHASE_STATE[verdict]
         assert got["verdict"] == verdict.value
+    for verdict in [PhaseVerdict.PASSED, PhaseVerdict.PASSED_WITH_DEBT,
+                    PhaseVerdict.FAILED, PhaseVerdict.UNVERIFIED, PhaseVerdict.NOT_RUN]:
+        with pytest.raises(SwarmError) as ei:
+            store.apply_verdict("7", verdict, correlation_id=f"c-{verdict.value}",
+                                **_kwargs(verdict))
+        assert ei.value.code is ErrorCode.E_CONTRACT
+        assert store.get_phase_state("7")["verdict"] == "not_run"
 
 
 @pytest.mark.parametrize("verdict", [PhaseVerdict.PASSED, PhaseVerdict.PASSED_WITH_DEBT,
@@ -121,11 +131,12 @@ def test_duplicate_application_is_noop_winner_return(store):
     again = store.apply_verdict("9", PhaseVerdict.PASSED, correlation_id="c1",
                                 evidence_digest=DIGEST)
     assert again == first  # same updated_at/correlation: one transition only
-    # state-based idempotence: a redelivery under a new correlation also
-    # no-ops when it re-supplies the same required payload
-    redelivered = store.apply_verdict("9", "passed", correlation_id="c-other",
-                                      evidence_digest=DIGEST)
-    assert redelivered == first
+    # F5: a redelivery under a foreign correlation is not the same
+    # delivery — it is refused, not silently treated as a winner return.
+    with pytest.raises(SwarmError) as ei:
+        store.apply_verdict("9", "passed", correlation_id="c-other",
+                            evidence_digest=DIGEST)
+    assert ei.value.code is ErrorCode.E_CONTRACT
     # and via the routed transition_phase path
     assert store.transition_phase("9", "passed", correlation_id="c1",
                                   evidence_digest=DIGEST) == first
@@ -142,6 +153,8 @@ def test_redelivery_missing_or_mismatched_payload_is_e_contract(store):
     with pytest.raises(SwarmError) as ei:  # mismatched digest
         store.apply_verdict("9", "passed", correlation_id="c2", evidence_digest="b" * 64)
     assert ei.value.code is ErrorCode.E_CONTRACT
+    store.put_phase_state({"phase_id": "10", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
     store.apply_verdict("10", PhaseVerdict.PASSED_WITH_DEBT, correlation_id="c1",
                         evidence_digest=DIGEST, debt=DEBT)
     with pytest.raises(SwarmError) as ei:  # different debt on redelivery
@@ -198,10 +211,18 @@ def test_fields_cannot_override_owned_keys(store):
 
 
 def test_fresh_transition_phase_establishes_directly(store):
-    got = store.transition_phase("7", "passed", correlation_id="c1", evidence_digest=DIGEST)
-    assert got["verdict"] == "passed" and got["stage"] == "passed"
-    got = store.transition_phase("8", "failed", correlation_id="c1")
-    assert got["verdict"] == "failed" and got["stage"] == "failed"
+    # F4: fresh transitions take legal edges from the undiscussed
+    # default only — passed/failed have none, gaps_found/human_needed do.
+    with pytest.raises(SwarmError) as ei:
+        store.transition_phase("7", "passed", correlation_id="c1", evidence_digest=DIGEST)
+    assert ei.value.code is ErrorCode.E_CONTRACT
+    with pytest.raises(SwarmError) as ei:
+        store.transition_phase("8", "failed", correlation_id="c1")
+    assert ei.value.code is ErrorCode.E_CONTRACT
+    got = store.transition_phase("7", "gaps_found", correlation_id="c1")
+    assert got["verdict"] == "gaps_found" and got["stage"] == "gaps_found"
+    got = store.transition_phase("8", "human_needed", correlation_id="c1", awaiting=AWAITING)
+    assert got["verdict"] == "human_needed" and got["stage"] == "human_needed"
 
 
 def test_failed_emit_stays_pending_and_redelivery_reemits(store, monkeypatch):
@@ -255,3 +276,129 @@ def test_concurrent_apply_verdict_exactly_one_wins(store):
     for t in threads:
         t.join(timeout=30)
     assert sorted(k for k, _ in outcomes) == ["err", "ok"]
+
+
+def test_raw_put_preserves_pending_and_cannot_rewrite_guard_evidence(store, monkeypatch):
+    from swarm import loop_contract
+
+    store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    real_emit = loop_contract.emit_transition
+    calls = []
+
+    def flaky(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            raise RuntimeError("sink down")
+        return real_emit(**kw)
+
+    monkeypatch.setattr(loop_contract, "emit_transition", flaky)
+    with pytest.raises(RuntimeError):
+        store.apply_verdict("9", PhaseVerdict.PASSED, correlation_id="c1",
+                            evidence_digest=DIGEST)
+    # F3: same stage/verdict raw put cannot rewrite the guard digest.
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "passed", "verdict": "passed",
+                               "correlation_id": "foreign",
+                               "evidence": {"verifier_digest": "b" * 64}})
+    assert ei.value.code is ErrorCode.E_POLICY
+    # F1: a same-verdict raw put that keeps the guard evidence preserves
+    # the unflushed outbox event instead of erasing it.
+    store.put_phase_state({"phase_id": "9", "stage": "passed", "verdict": "passed",
+                           "correlation_id": "c1",
+                           "evidence": {"verifier_digest": DIGEST}})
+    got = store.apply_verdict("9", PhaseVerdict.PASSED, correlation_id="c1",
+                              evidence_digest=DIGEST)
+    assert got["verdict"] == "passed"
+    assert len(calls) == 2  # pending event survived the raw put and re-emitted
+
+
+def test_concurrent_flush_emits_pending_exactly_once(store, monkeypatch):
+    import threading
+    import time
+
+    from swarm import loop_contract
+
+    store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    real_emit = loop_contract.emit_transition
+    state = {"seen": 0, "ok": 0}
+
+    def slow(**kw):
+        state["seen"] += 1
+        if state["seen"] == 1:
+            raise RuntimeError("sink down")
+        time.sleep(0.3)  # widen the read-emit-clear race window (F2)
+        ev = real_emit(**kw)
+        state["ok"] += 1
+        return ev
+
+    monkeypatch.setattr(loop_contract, "emit_transition", slow)
+    with pytest.raises(RuntimeError):
+        store.apply_verdict("9", PhaseVerdict.PASSED, correlation_id="c1",
+                            evidence_digest=DIGEST)
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def run():
+        barrier.wait(timeout=10)
+        try:
+            store.apply_verdict("9", PhaseVerdict.PASSED, correlation_id="c1",
+                                evidence_digest=DIGEST)
+        except Exception as exc:  # noqa: BLE001 - collected and asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert errors == []
+    assert state["ok"] == 1  # exactly one emission despite the race
+
+
+def test_fresh_raw_put_cannot_manufacture_verdict_row(store):
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "passed", "verdict": "passed",
+                               "correlation_id": "x",
+                               "evidence": {"verifier_digest": DIGEST}})
+    assert ei.value.code is ErrorCode.E_POLICY
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "passed",
+                               "correlation_id": "x",
+                               "evidence": {"verifier_digest": DIGEST}})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert store.get_phase_state("9")["verdict"] == "not_run"
+
+
+def test_redelivery_hold_exit_ruling_and_strict_evidence(store):
+    # Verdict reached by leaving blocked_hold: the ruling is recorded in
+    # evidence and must be re-supplied (and match) on redelivery (F5).
+    store.put_phase_state({"phase_id": "9", "stage": "blocked_hold", "verdict": "gaps_found",
+                           "correlation_id": "seed",
+                           "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
+    store.transition_phase("9", "verification", correlation_id="c1", ruling_ref="ruling-1")
+    store.apply_verdict("9", PhaseVerdict.PASSED, correlation_id="c1",
+                        evidence_digest=DIGEST)
+    with pytest.raises(SwarmError) as ei:  # ruling_ref omitted on redelivery
+        store.apply_verdict("9", "passed", correlation_id="c1", evidence_digest=DIGEST)
+    assert ei.value.code is ErrorCode.E_CONTRACT
+    with pytest.raises(SwarmError) as ei:  # wrong ruling_ref
+        store.apply_verdict("9", "passed", correlation_id="c1", evidence_digest=DIGEST,
+                            ruling_ref="ruling-2")
+    assert ei.value.code is ErrorCode.E_CONTRACT
+    got = store.apply_verdict("9", "passed", correlation_id="c1", evidence_digest=DIGEST,
+                              ruling_ref="ruling-1")
+    assert got["evidence"]["ruling_ref"] == "ruling-1"
+    # F6: a row whose stored evidence lacks a digest matches no digest.
+    store.put_phase_state({"phase_id": "10", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    store.apply_verdict("10", PhaseVerdict.GAPS_FOUND, correlation_id="c1")
+    with pytest.raises(SwarmError) as ei:
+        store.apply_verdict("10", "gaps_found", correlation_id="c1",
+                            evidence_digest="b" * 64)
+    assert ei.value.code is ErrorCode.E_CONTRACT
+    with pytest.raises(SwarmError) as ei:
+        store.apply_verdict("10", "gaps_found", correlation_id="c1",
+                            ruling_ref="invented-ruling")
+    assert ei.value.code is ErrorCode.E_CONTRACT
