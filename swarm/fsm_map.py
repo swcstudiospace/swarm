@@ -12,10 +12,14 @@ taken along the canonical happy path
 APPROVED -> DONE``. Projections into the table reuse existing seams where
 they exist (``run`` mirrors ``swarm.lifecycle.from_task_state`` with
 ``deps_met=True``; multi-valued realities such as the deps-unmet
-``waiting`` variant of ``PLANNED``/``RETRY``, the record-level ``paused`` /
-``cleaned-up`` overrides and the unprojected run states ``handing_off`` /
-``timed_out`` / stage ``discussed`` are noted in the row comments, not in
-second rows).
+``waiting`` variant of ``PLANNED``/``RETRY`` and the record-level ``paused`` /
+``cleaned-up`` overrides are noted in the row comments, not in second rows.
+The reverse direction is total (U2): ``RUN_TASK_EQUIVALENTS`` accounts for
+every run state explicitly -- canonical runs by inverting ``MAPPING``, the
+U1 wait-kind states at waiting-family granularity, and the gap states
+``handing_off`` / ``timed_out`` by explicit entries -- and
+:func:`run_task_equivalents` refuses unknown run states loudly. There is no
+default/fallback projection anywhere in this module.
 
 ``ALLOWLIST`` is the table-allowlist: the set of canonical
 ``(task, run, stage, lifecycle)`` tuples, one per mapping row, with task
@@ -54,6 +58,8 @@ __all__ = [
     "impossible",
     "WAIT_KIND_RUN_STATES",
     "WAIT_KIND_TASK_EQUIVALENTS",
+    "RUN_TASK_EQUIVALENTS",
+    "run_task_equivalents",
     "is_possible",
     "readiness",
     "persist_state",
@@ -136,18 +142,51 @@ WAIT_KIND_RUN_STATES: dict[str, str] = {
     if state.startswith("waiting_")
 }
 
-#: No task-state equivalents for the wait-kind states, by design: they
-#: join the run-gap states (`handing_off` / `timed_out`) at `MAPPING`
-#: granularity. Mapping every kind onto the whole waiting-family tuple
-#: (tasks whose canonical run is `waiting` for unrelated reasons) would
-#: let reverse-mapping consumers treat e.g. a dependency-blocked task as
-#: input-blocked; there is no authoritative kind-specific task mapping in
-#: the registry, so this fails closed (empty) instead of guessing. The
+_WAITING_FAMILY_TASKS: tuple[str, ...] = tuple(
+    sorted(task for task, row in MAPPING.items() if row["run"] == "waiting")
+)
+
+#: Task-state equivalents for the wait-kind states, at family granularity
+#: (U2): each kind state maps to the whole waiting-family tuple (tasks whose
+#: canonical `MAPPING` run is `waiting`). Every kind carries the *identical*
+#: tuple, so this discriminates no kind -- a dependency-blocked task is not
+#: thereby input-blocked; there is still no kind-specific task mapping. The
 #: kind is therefore not derivable from the task state: it is carried
 #: explicitly in snapshots (`persist_state(wait_kind=...)` /
 #: `restore_state`) and refining projections (`readiness(wait_kind=...)`,
-#: `lifecycle.from_task_state(wait_kind=...)`), never guessed.
-WAIT_KIND_TASK_EQUIVALENTS: dict[str, tuple[str, ...]] = {}
+#: `lifecycle.from_task_state(wait_kind=...)`), never guessed (F-15).
+WAIT_KIND_TASK_EQUIVALENTS: dict[str, tuple[str, ...]] = {
+    state: _WAITING_FAMILY_TASKS for state in WAIT_KIND_RUN_STATES.values()
+}
+
+#: Explicit equivalents for the two run states no canonical row projects to:
+#: `handing_off` is entered only from `running` (`BEGIN_HANDOFF`) and its
+#: task is IN_PROGRESS; `timed_out` is the deadline-exceeded terminal whose
+#: task side is FAILED.
+_RUN_GAP_TASK_EQUIVALENTS: dict[str, tuple[str, ...]] = {
+    "handing_off": ("IN_PROGRESS",),
+    "timed_out": ("FAILED",),
+}
+
+#: The total reverse projection (U2): every run state -> the task states
+#: that project to it. Built by construction -- inverse of `MAPPING` for
+#: the canonical runs, `WAIT_KIND_TASK_EQUIVALENTS` for the wait-kind
+#: states, `_RUN_GAP_TASK_EQUIVALENTS` for the gap states -- and guarded
+#: below so a run state without an explicit entry fails loud at import
+#: instead of ever falling back to a default.
+RUN_TASK_EQUIVALENTS: dict[str, tuple[str, ...]] = {
+    run: tuple(sorted(task for task, row in MAPPING.items() if row["run"] == run))
+    for run in {row["run"] for row in MAPPING.values()}
+}
+RUN_TASK_EQUIVALENTS.update(WAIT_KIND_TASK_EQUIVALENTS)
+RUN_TASK_EQUIVALENTS.update(_RUN_GAP_TASK_EQUIVALENTS)
+if set(RUN_TASK_EQUIVALENTS) != RUN_STATES:
+    raise RuntimeError(
+        "RUN_TASK_EQUIVALENTS is not total over RUN_STATES: "
+        f"missing {sorted(RUN_STATES - set(RUN_TASK_EQUIVALENTS))}, "
+        f"extra {sorted(set(RUN_TASK_EQUIVALENTS) - RUN_STATES)}; "
+        "add explicit task equivalents for the new run state(s)"
+    )
 
 #: Inverse of `WAIT_KIND_RUN_STATES`: wait-kind run state -> kind.
 _RUN_STATE_KIND: dict[str, str] = {state: kind for kind, state in WAIT_KIND_RUN_STATES.items()}
@@ -229,9 +268,10 @@ def _resolve_wait_kind(wait_kind: Any = None, run_state: Any = None) -> str | No
             raise ValueError(f"unknown wait_kind {_safe_repr(wait_kind)}; known: {sorted(WAIT_KIND_RUN_STATES)}")
     run_kind = None
     if run_state is not None:
-        run_kind = _canon(run_state, _RUN_STATE_KIND)
-        if run_kind is None:
+        canon_state = _canon(run_state, _RUN_STATE_KIND)
+        if canon_state is None:
             raise ValueError(f"run_state {_safe_repr(run_state)} is not a wait-kind run state; known: {sorted(WAIT_KIND_RUN_STATES.values())}")
+        run_kind = _RUN_STATE_KIND[canon_state]
     if kind is not None and run_kind is not None and kind != run_kind:
         raise ValueError(f"conflicting wait_kind {_safe_repr(kind)} and run_state {_safe_repr(run_state)}")
     return kind or run_kind
@@ -250,8 +290,9 @@ def _require_waiting_row(task_name: str, kind: str | None) -> None:
 
 def _require_snapshot_kind(task_name: str, kind: str | None) -> None:
     """A snapshot of a `waiting` row must pin its kind (F-15). The kind is
-    not derivable from the task state (`WAIT_KIND_TASK_EQUIVALENTS` is
-    empty), so a kind-less snapshot of a waiting row is ambiguous between
+    not derivable from the task state (the waiting-family tuple in
+    `WAIT_KIND_TASK_EQUIVALENTS` is identical for every kind), so a
+    kind-less snapshot of a waiting row is ambiguous between
     a genuinely unsorted legacy wait and a kind-scoped run whose kind was
     dropped; restoring either to plain `waiting` would let any
     caller-asserted kind resume it. Fail closed instead."""
@@ -261,6 +302,22 @@ def _require_snapshot_kind(task_name: str, kind: str | None) -> None:
             f"snapshot would downgrade a kind-scoped run to legacy 'waiting'; "
             f"pass wait_kind (one of {sorted(WAIT_KIND_RUN_STATES)}) or run_state"
         )
+
+
+def run_task_equivalents(run_state: Any) -> tuple[str, ...]:
+    """Return the explicit task-state equivalents for ``run_state``.
+
+    Accepts a ``RunState`` or its string value. Total over ``RUN_STATES``
+    by construction (see ``RUN_TASK_EQUIVALENTS``): every known run state
+    returns its entry, and an unknown/exotic value fails closed with
+    ``ValueError`` -- never a default tuple or sentinel.
+    """
+    name = _plain(run_state)
+    if name is None or name not in RUN_TASK_EQUIVALENTS:
+        raise ValueError(
+            f"unknown run_state {_safe_repr(run_state)}; known: {sorted(RUN_TASK_EQUIVALENTS)}"
+        )
+    return RUN_TASK_EQUIVALENTS[name]
 
 
 def readiness(task_state: Any, *, wait_kind: Any = None) -> dict[str, str]:

@@ -176,6 +176,64 @@ def test_run_and_stage_edges_reference_known_values():
     assert fsm_map.LIFECYCLES - used_lifecycles == {"paused", "cleaned-up"}
 
 
+# U2: the reverse projection is total over both enums. The pin above is the
+# MAPPING-granularity run gap (canonical rows unchanged); RUN_TASK_EQUIVALENTS
+# accounts for every RunState explicitly on top of it.
+_EXPECTED_RUN_TASK_EQUIVALENTS = {
+    "cancelled": ("CANCELLED",),
+    "completed": ("APPROVED", "DONE", "IN_REVIEW"),
+    "failed": ("ESCALATED", "FAILED"),
+    "handing_off": ("IN_PROGRESS",),
+    "queued": ("PLANNED", "RETRY"),
+    "running": ("IN_PROGRESS",),
+    "starting": ("CLAIMED",),
+    "timed_out": ("FAILED",),
+    "waiting": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
+    "waiting_bus": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
+    "waiting_dependency": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
+    "waiting_foreign": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
+    "waiting_input": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
+    "waiting_plane": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
+    "waiting_realm": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
+}
+
+
+def test_run_projection_is_total_over_both_enums():
+    from swarm.lifecycle import from_task_state
+
+    # Every RunState maps explicitly: exact keys, exact tuples, no sentinel.
+    assert set(fsm_map.RUN_TASK_EQUIVALENTS) == {s.value for s in RunState}
+    assert fsm_map.RUN_TASK_EQUIVALENTS == _EXPECTED_RUN_TASK_EQUIVALENTS
+    for state in RunState:
+        equivalents = fsm_map.run_task_equivalents(state)
+        assert equivalents == fsm_map.run_task_equivalents(state.value)
+        assert equivalents == _EXPECTED_RUN_TASK_EQUIVALENTS[state.value]
+        assert equivalents, state  # explicit non-empty, never a fallback
+        assert set(equivalents) <= {t.value for t in TaskState}
+    # Every TaskState projects (forward, unchanged) and is accounted for in
+    # the reverse projection of its canonical run.
+    for task in TaskState:
+        row = fsm_map.readiness(task)
+        assert row["run"] in fsm_map.RUN_STATES
+        assert task.value in fsm_map.RUN_TASK_EQUIVALENTS[row["run"]]
+        # lifecycle's forward projection agrees on the canonical run
+        # (deps_met=True: PLANNED/RETRY -> queued, as in MAPPING).
+        assert from_task_state(task).value == row["run"]
+    # Wait kinds: family granularity (identical tuple for every kind).
+    waiting_family = _EXPECTED_RUN_TASK_EQUIVALENTS["waiting"]
+    assert fsm_map.WAIT_KIND_TASK_EQUIVALENTS == {
+        state: waiting_family for state in fsm_map.WAIT_KIND_RUN_STATES.values()
+    }
+    # Unknown inputs are refused loudly on every projection entry point:
+    # no silent default row / WAITING sentinel.
+    for bad_run in ("BOGUS", "waiting_napping", "", None, 42):
+        with pytest.raises(ValueError):
+            fsm_map.run_task_equivalents(bad_run)
+    with pytest.raises(SwarmError) as ei:
+        from_task_state("BOGUS")
+    assert ei.value.code == ErrorCode.E_CONTRACT
+
+
 def test_seeded_legal_walks_never_produce_an_impossible_combo():
     rng = random.Random(SEED)
     for _ in range(12):

@@ -309,8 +309,12 @@ class TestFromTaskState:
             with pytest.raises(SwarmError) as ei:
                 from_task_state(bad)  # type: ignore[arg-type]
             assert ei.value.code == ErrorCode.E_CONTRACT
-        # a lying __eq__ cannot alias: only the underlying plain str counts
-        assert from_task_state(_LyingStr("napping")) is RunState.WAITING
+        # a lying __eq__ cannot alias: only the underlying plain str counts.
+        # U2: an unknown plain value is refused loudly (E_CONTRACT) — the
+        # silent WAITING fallback is gone; known plain values still project.
+        with pytest.raises(SwarmError) as ei:
+            from_task_state(_LyingStr("napping"))  # type: ignore[arg-type]
+        assert ei.value.code == ErrorCode.E_CONTRACT
         assert from_task_state(_LyingStr("DONE")) is RunState.COMPLETED
         assert from_task_state(_BenignStr("BLOCKED")) is RunState.WAITING
         assert from_task_state(_BenignStr("PLANNED"), deps_met=False) is RunState.WAITING

@@ -469,6 +469,9 @@ def is_terminal(state: RunState | str) -> bool:
 
 
 _TASK_TO_RUN: dict[str, RunState] = {
+    "CREATED": RunState.WAITING,
+    "VALIDATED": RunState.WAITING,
+    "CHANGES_REQUESTED": RunState.WAITING,
     "CLAIMED": RunState.STARTING,
     "IN_PROGRESS": RunState.RUNNING,
     "IN_REVIEW": RunState.COMPLETED,
@@ -505,7 +508,9 @@ def _canonical_task_name(value: object) -> str | None:
 
 def from_task_state(task_state: str, *, deps_met: bool = True, wait_kind: str | None = None) -> RunState:
     """Project a Task Store state onto a `RunState`. PLANNED and RETRY are `queued` once dependencies are met, else
-    `waiting`; every other state (CREATED, VALIDATED, CHANGES_REQUESTED, ...) is `waiting`.
+    `waiting`; every other known TaskState maps explicitly via `_TASK_TO_RUN` (CREATED, VALIDATED and
+    CHANGES_REQUESTED are `waiting`). An unknown task state raises `SwarmError(E_CONTRACT)` — there is
+    no silent default projection (U2).
     When the projection lands on legacy `waiting` and `wait_kind` is given, it refines to that kind's
     first-class state (the kind cannot be recovered from the task state alone, so snapshot/restore
     through the task layer must carry it — see `swarm.fsm_map.persist_state`)."""
@@ -515,8 +520,12 @@ def from_task_state(task_state: str, *, deps_met: bool = True, wait_kind: str | 
     wait_kind = _check_wait_kind(wait_kind)
     if name == "PLANNED" or name == "RETRY":
         base = RunState.QUEUED if deps_met else RunState.WAITING
+    elif name in _TASK_TO_RUN:
+        base = _TASK_TO_RUN[name]
     else:
-        base = _TASK_TO_RUN.get(name, RunState.WAITING)
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"unknown task_state {name!r}; known: {sorted([*_TASK_TO_RUN, 'PLANNED', 'RETRY'])}",
+                         state=name)
     if wait_kind is not None and base is not RunState.WAITING:
         # A valid kind on a non-waiting projection is a caller error, not a
         # no-op: fail closed (as fsm_map._require_waiting_row does) instead

@@ -323,9 +323,13 @@ def test_fsm_map_kind_rows():
     assert fsm_map.WAIT_KIND_RUN_STATES == {k: s.value for k, s in WAIT_KIND_STATES.items()}
     for kind, state in WAIT_KIND_STATES.items():
         assert state.value in fsm_map.RUN_STATES
-    # No task equivalents: kind states are run-gap states like handing_off;
-    # the whole waiting family must not be exposed as every kind's equivalent.
-    assert fsm_map.WAIT_KIND_TASK_EQUIVALENTS == {}
+    # U2: kind states carry the waiting-family tuple at family granularity
+    # (identical for every kind, so it discriminates no kind); the total
+    # reverse projection is pinned in test_fsm_conformance.
+    _waiting_family = ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED")
+    assert fsm_map.WAIT_KIND_TASK_EQUIVALENTS == {
+        state: _waiting_family for state in fsm_map.WAIT_KIND_RUN_STATES.values()
+    }
     # canonical rows unchanged: snapshots pinned to TABLE_VERSION stay valid
     assert fsm_map.MAPPING["CREATED"]["run"] == "waiting"
 
