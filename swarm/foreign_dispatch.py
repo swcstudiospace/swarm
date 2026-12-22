@@ -32,8 +32,12 @@ callers inject ``now`` so tests and the runner control the clock.
 
 from __future__ import annotations
 
+import copy
 import json
+import math
 import os
+import time
+from collections.abc import Callable, Collection
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -297,3 +301,195 @@ class OutboxSurface:
             "lease_expires_at": (claim or {}).get("expires_at"),
             "observed_at": _iso(now),
         }
+
+
+# -- foreign-dispatch receiver (U32, agent-swarm side) -----------------------
+#
+# The receiving end of the contract above, as DATA: an envelope
+# ``{source, operation, payload, deadline}`` arrives, is strictly validated,
+# policy-checked against a constructor allowlist, deadline-checked on the
+# receive path, and only then handed — payload deep-copied — to the one
+# capability injected at construction. The receiver itself reads no
+# environment, filesystem, or network and consults no globals for behaviour;
+# the injected capability is its only authority. The live Realm-side
+# deployment is external (UNKNOWN-02) and deferred: see
+# :class:`DeferredRealmReceiver`.
+
+#: The exact field set of a foreign-dispatch receive envelope. Extra fields
+#: are refused: they are how smuggled authority (env, command, capabilities)
+#: would enter the receive path.
+RECEIVE_FIELDS = frozenset({"source", "operation", "payload", "deadline"})
+
+
+class ForeignReceiveError(SwarmError):
+    """Base for typed foreign-receiver refusals (taxonomy codes pinned per subclass)."""
+
+
+class ForeignEnvelopeError(ForeignReceiveError):
+    """Malformed receive envelope (peer data violating the contract)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.E_CONTRACT, message)
+
+
+class ForeignPolicyError(ForeignReceiveError):
+    """Non-allowlisted (source, operation), refused before dispatch."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.E_POLICY, message)
+
+
+class ForeignTimeoutError(ForeignReceiveError):
+    """Deadline already expired on the receive path, refused before dispatch."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.E_TIMEOUT, message)
+
+
+class ForeignDeferredError(ForeignReceiveError):
+    """The external Realm-side receiver is not deployed yet (deferred)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.E_DEP, message)
+
+
+def _require_json_like(value: Any, path: str) -> None:
+    """Refuse payload values that are not plain JSON-shaped DATA."""
+    if value is None or isinstance(value, (str, bool)):
+        return
+    if isinstance(value, int):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ForeignEnvelopeError(f"foreign dispatch payload {path} must be finite, got {value!r}")
+        return
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _require_json_like(item, f"{path}[{index}]")
+        return
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ForeignEnvelopeError(f"foreign dispatch payload {path} keys must be strings, got {key!r}")
+            _require_json_like(item, f"{path}.{key}")
+        return
+    raise ForeignEnvelopeError(f"foreign dispatch payload {path} is not JSON-like data, got {type(value).__name__}")
+
+
+def _deadline_epoch(value: Any) -> float:
+    """Normalise a deadline (epoch number or ISO-8601 string) to epoch seconds."""
+    if isinstance(value, bool):
+        raise ForeignEnvelopeError(f"foreign dispatch deadline must be epoch seconds or ISO-8601, got {value!r}")
+    if isinstance(value, (int, float)):
+        epoch = float(value)
+        if not math.isfinite(epoch):
+            raise ForeignEnvelopeError(f"foreign dispatch deadline must be finite, got {value!r}")
+        return epoch
+    if isinstance(value, str):
+        parsed = _parse_iso(value)
+        if parsed is not None:
+            return parsed.timestamp()
+    raise ForeignEnvelopeError(f"foreign dispatch deadline must be epoch seconds or ISO-8601, got {value!r}")
+
+
+def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, Any], float]:
+    """Strictly validate one receive envelope (fail-closed, pre-policy)."""
+    if not isinstance(envelope, Mapping):
+        raise ForeignEnvelopeError("foreign dispatch envelope is not a mapping")
+    fields = set(envelope.keys())
+    if fields != RECEIVE_FIELDS:
+        raise ForeignEnvelopeError(
+            f"foreign dispatch envelope fields must be exactly {sorted(RECEIVE_FIELDS)}, "
+            f"got {sorted(str(f) for f in fields)}")
+    source = envelope["source"]
+    if not isinstance(source, str) or not source.strip():
+        raise ForeignEnvelopeError(f"foreign dispatch source must be a non-empty string, got {source!r}")
+    operation = envelope["operation"]
+    if not isinstance(operation, str) or not operation.strip():
+        raise ForeignEnvelopeError(f"foreign dispatch operation must be a non-empty string, got {operation!r}")
+    payload = envelope["payload"]
+    if not isinstance(payload, Mapping):
+        raise ForeignEnvelopeError("foreign dispatch payload must be a mapping")
+    _require_json_like(payload, "payload")
+    return source.strip(), operation.strip(), payload, _deadline_epoch(envelope["deadline"])
+
+
+class ForeignReceiver:
+    """Receive foreign-dispatch envelopes and dispatch to an injected capability.
+
+    ``allowed`` maps source → operations that source may invoke; it is copied
+    and frozen at construction, so mutating the caller's mapping afterwards
+    cannot widen policy. ``capability(operation, payload)`` is the ONLY
+    authority the receive path can reach — passed in, never read from globals,
+    environment, filesystem, or network. ``clock`` defaults to
+    :func:`time.time` (the ``RealmProfile`` injection pattern).
+    """
+
+    def __init__(
+        self,
+        *,
+        allowed: Mapping[str, Collection[str]],
+        capability: Callable[[str, Mapping[str, Any]], Any],
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        if not isinstance(allowed, Mapping):
+            raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: allowed must map source to operations")
+        frozen: dict[str, frozenset[str]] = {}
+        for source, operations in allowed.items():
+            if not isinstance(source, str) or not source.strip():
+                raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: allowlist source must be a non-empty string, got {source!r}")
+            if isinstance(operations, (str, bytes)) or not isinstance(operations, Collection):
+                raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: operations for {source!r} must be a collection of strings, got {operations!r}")
+            ops: set[str] = set()
+            for operation in operations:
+                if not isinstance(operation, str) or not operation.strip():
+                    raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: allowlisted operation must be a non-empty string, got {operation!r}")
+                ops.add(operation.strip())
+            frozen[source.strip()] = frozenset(ops)
+        if not callable(capability):
+            raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: capability must be callable")
+        if clock is not None and not callable(clock):
+            raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: clock must be callable")
+        self._allowed = frozen
+        self._capability = capability
+        self._clock = clock or time.time
+
+    def receive(self, envelope: Any) -> dict[str, Any]:
+        """Validate → policy → deadline → dispatch, in that pinned order.
+
+        Refusals are typed and pre-dispatch (the capability is untouched):
+        malformed envelope ``E-CONTRACT``, non-allowlisted
+        source/operation ``E-POLICY``, expired deadline ``E-TIMEOUT``.
+        Enforcement is at the receive boundary; a synchronous capability
+        cannot be preempted mid-call.
+        """
+        source, operation, payload, deadline = _validate_receive_envelope(envelope)
+        if operation not in self._allowed.get(source, frozenset()):
+            raise ForeignPolicyError(
+                f"foreign dispatch refused by policy: ({source!r}, {operation!r}) is not allowlisted")
+        try:
+            now = float(self._clock())
+        except (TypeError, ValueError) as exc:
+            raise SwarmError(ErrorCode.E_INTERNAL, f"ForeignReceiver: clock returned a non-numeric reading: {exc}") from exc
+        if now > deadline:
+            raise ForeignTimeoutError(
+                f"foreign dispatch deadline expired for ({source!r}, {operation!r}): deadline {deadline!r} < now {now!r}")
+        try:
+            result = self._capability(operation, copy.deepcopy(payload))
+        except SwarmError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - mapped onto the taxonomy, never leaked raw
+            raise SwarmError(
+                ErrorCode.E_INTERNAL,
+                f"foreign dispatch capability fault for operation {operation!r}: {exc}") from exc
+        return {"source": source, "operation": operation, "status": "completed", "result": result}
+
+
+class DeferredRealmReceiver:
+    """Fail-closed stand-in until the Realm-side receiver is deployed (UNKNOWN-02)."""
+
+    def receive(self, envelope: Any) -> dict[str, Any]:
+        raise ForeignDeferredError(
+            "Realm foreign-dispatch receiver is deferred (DECISION-D10, UNKNOWN-02: "
+            "external Realm repo is not in this workspace); inject a capability into "
+            "ForeignReceiver, or deploy the Realm-side receiver in a later unit")
