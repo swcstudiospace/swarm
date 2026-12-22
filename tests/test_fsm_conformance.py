@@ -459,9 +459,14 @@ def test_restore_state_uses_validated_task_state_once():
     from collections.abc import Mapping as _Mapping
 
     class _Flip(_Mapping):
-        def __init__(self): self._n = 0; self._d = {"table_version": "1"}
+        def __init__(self):
+            self._n = 0
+            self._d = {"table_version": "1"}
+
         def __getitem__(self, k): raise KeyError(k)
+
         def __iter__(self): return iter(self._d)
+
         def __len__(self): return len(self._d)
         def get(self, k, default=None):
             if k == "task_state":
