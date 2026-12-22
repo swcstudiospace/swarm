@@ -335,6 +335,11 @@ MAX_PAYLOAD_DEPTH = 32
 MAX_PAYLOAD_ELEMENTS = 10_000
 MAX_PAYLOAD_STRING_CHARS = 100_000
 MAX_PAYLOAD_INT_BITS = 4096
+#: Aggregate bound over every string/key char and scalar magnitude in one
+#: payload, charged per occurrence: aliasing one huge string under many
+#: keys must not expand the pre-auth canonical message without bound.
+MAX_PAYLOAD_TOTAL_CHARS = 1_000_000
+MAX_CANONICAL_RECEIVE_BYTES = 8_000_000
 
 #: Receiver-imposed deadline horizon: a (signed) deadline further than this
 #: many seconds beyond the receiver's clock is refused.
@@ -377,6 +382,14 @@ class ForeignDeferredError(ForeignReceiveError):
         super().__init__(ErrorCode.E_DEP, message)
 
 
+def _require_utf8_encodable(text: str, path: str) -> None:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ForeignEnvelopeError(
+            f"foreign dispatch payload {path} contains a lone surrogate") from exc
+
+
 def _freeze_json_like(value: Any, path: str, depth: int = 0, budget: dict[str, int] | None = None) -> Any:
     """Validate and rebuild ``value`` as plain JSON data, within bounds.
 
@@ -391,13 +404,19 @@ def _freeze_json_like(value: Any, path: str, depth: int = 0, budget: dict[str, i
     of exhausting the stack or forcing an unbounded copy.
     """
     if budget is None:
-        budget = {"remaining": MAX_PAYLOAD_ELEMENTS}
+        budget = {"remaining": MAX_PAYLOAD_ELEMENTS, "chars": MAX_PAYLOAD_TOTAL_CHARS}
 
     def _charge(n: int = 1) -> None:
         budget["remaining"] -= n
         if budget["remaining"] < 0:
             raise ForeignEnvelopeError(
                 f"foreign dispatch payload exceeds {MAX_PAYLOAD_ELEMENTS} elements at {path}")
+
+    def _charge_chars(n: int) -> None:
+        budget["chars"] -= n
+        if budget["chars"] < 0:
+            raise ForeignEnvelopeError(
+                f"foreign dispatch payload exceeds {MAX_PAYLOAD_TOTAL_CHARS} aggregate characters at {path}")
 
     if depth > MAX_PAYLOAD_DEPTH:
         raise ForeignEnvelopeError(
@@ -409,15 +428,19 @@ def _freeze_json_like(value: Any, path: str, depth: int = 0, budget: dict[str, i
         if len(value) > MAX_PAYLOAD_STRING_CHARS:
             raise ForeignEnvelopeError(
                 f"foreign dispatch payload {path} string exceeds {MAX_PAYLOAD_STRING_CHARS} characters")
+        _charge_chars(len(value))
+        _require_utf8_encodable(str(value), path)
         return str(value)
     if isinstance(value, int):
         if value.bit_length() > MAX_PAYLOAD_INT_BITS:
             raise ForeignEnvelopeError(
                 f"foreign dispatch payload {path} integer exceeds {MAX_PAYLOAD_INT_BITS} bits")
+        _charge_chars((value.bit_length() + 7) // 8 + 1)
         return int(value)
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ForeignEnvelopeError(f"foreign dispatch payload {path} must be finite, got {value!r}")
+        _charge_chars(32)
         return float(value)
     if isinstance(value, list):
         return [_freeze_json_like(item, f"{path}[{index}]", depth + 1, budget)
@@ -430,23 +453,31 @@ def _freeze_json_like(value: Any, path: str, depth: int = 0, budget: dict[str, i
             if len(key) > MAX_PAYLOAD_STRING_CHARS:
                 raise ForeignEnvelopeError(
                     f"foreign dispatch payload {path} key exceeds {MAX_PAYLOAD_STRING_CHARS} characters")
+            _charge_chars(len(key))
+            _require_utf8_encodable(str(key), path)
             frozen[str(key)] = _freeze_json_like(item, f"{path}.{key}", depth + 1, budget)
         return frozen
     raise ForeignEnvelopeError(f"foreign dispatch payload {path} is not JSON-like data, got {type(value).__name__}")
 
 
-def _deadline_epoch(value: Any) -> float:
-    """Normalise a deadline (epoch number or ISO-8601 string) to epoch seconds."""
+def _deadline_epoch(value: Any) -> int | float:
+    """Normalise a deadline (epoch number or ISO-8601 string) to epoch seconds.
+
+    Integral deadlines stay ``int`` end-to-end so values beyond float53
+    canonicalise to the literal signed int (horizon refusal happens
+    after authentication in ``receive``); only absurd magnitudes
+    beyond ``MAX_PAYLOAD_INT_BITS`` are refused here.
+    """
     if isinstance(value, bool):
         raise ForeignEnvelopeError(f"foreign dispatch deadline must be epoch seconds or ISO-8601, got {value!r}")
-    if isinstance(value, (int, float)):
-        try:
-            epoch = float(value)
-        except OverflowError as exc:
-            raise ForeignEnvelopeError(f"foreign dispatch deadline must be finite, got {value!r}") from exc
-        if not math.isfinite(epoch):
+    if isinstance(value, int):
+        if value.bit_length() > MAX_PAYLOAD_INT_BITS:
             raise ForeignEnvelopeError(f"foreign dispatch deadline must be finite, got {value!r}")
-        return epoch
+        return int(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ForeignEnvelopeError(f"foreign dispatch deadline must be finite, got {value!r}")
+        return float(value)
     if isinstance(value, str):
         parsed = _parse_iso(value)
         if parsed is not None:
@@ -466,7 +497,7 @@ def _secret_bytes(secret: Any) -> bytes:
     raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: per-source secret must be a non-empty str or bytes")
 
 
-def _canonical_receive_message(source: str, operation: str, payload: Any, deadline_epoch: float) -> bytes:
+def _canonical_receive_message(source: str, operation: str, payload: Any, deadline_epoch: int | float) -> bytes:
     """The one wire canonical form (pinned cross-language).
 
     JSON with sorted keys and ``(",", ":")`` separators over
@@ -479,11 +510,21 @@ def _canonical_receive_message(source: str, operation: str, payload: Any, deadli
     the raw int, float, or ISO spelling interchangeably then verifies
     identically.
     """
-    epoch = float(deadline_epoch)
-    canonical_deadline: int | float = int(epoch) if epoch.is_integer() else epoch
-    return json.dumps(
-        {"source": source, "operation": operation, "payload": payload, "deadline": canonical_deadline},
-        sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if isinstance(deadline_epoch, int):
+        canonical_deadline: int | float = int(deadline_epoch)
+    else:
+        epoch = float(deadline_epoch)
+        canonical_deadline = int(epoch) if epoch.is_integer() else epoch
+    try:
+        encoded = json.dumps(
+            {"source": source, "operation": operation, "payload": payload, "deadline": canonical_deadline},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError) as exc:
+        raise ForeignEnvelopeError("foreign dispatch envelope is not UTF-8 encodable") from exc
+    if len(encoded) > MAX_CANONICAL_RECEIVE_BYTES:
+        raise ForeignEnvelopeError(
+            f"foreign dispatch canonical message exceeds {MAX_CANONICAL_RECEIVE_BYTES} bytes")
+    return encoded
 
 
 def _accepts_cancel_argument(capability: Callable[..., Any]) -> bool:
@@ -530,7 +571,7 @@ def receive_signature(secret: str | bytes, source: str, operation: str, payload:
     return hmac.new(_secret_bytes(secret), message, hashlib.sha256).hexdigest()
 
 
-def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, Any], float, str]:
+def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, Any], int | float, str]:
     """Cheap shape validation only (fail-closed); payload NOT yet frozen.
 
     Field set, source/operation/signature shapes, payload-is-a-mapping,
@@ -553,12 +594,18 @@ def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, An
     source = envelope["source"]
     if not isinstance(source, str) or not source.strip():
         raise ForeignEnvelopeError(f"foreign dispatch source must be a non-empty string, got {source!r}")
+    _require_utf8_encodable(source, "source")
     operation = envelope["operation"]
     if not isinstance(operation, str) or not operation.strip():
         raise ForeignEnvelopeError(f"foreign dispatch operation must be a non-empty string, got {operation!r}")
+    _require_utf8_encodable(operation, "operation")
     signature = envelope["signature"]
     if not isinstance(signature, str) or not signature or len(signature) > 128:
         raise ForeignEnvelopeError(f"foreign dispatch signature must be a non-empty string, got {signature!r}")
+    try:
+        signature.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ForeignEnvelopeError("foreign dispatch signature must be ASCII") from exc
     payload = envelope["payload"]
     if not isinstance(payload, Mapping):
         raise ForeignEnvelopeError("foreign dispatch payload must be a mapping")
@@ -718,20 +765,17 @@ class ForeignReceiver:
         # Atomic admission (F-4): check, reserve, and start under ONE lock
         # hold, so two concurrent receive() calls cannot both pass and run
         # capabilities concurrently. A timed-out worker that is still alive
-        # blocks admission only until its abandon time (F-1): after
-        # `timeout_grace_s` past the timeout it is abandoned (the daemon
-        # thread cannot be force-killed and may still run/side-effect —
-        # documented residual) and the receiver recovers instead of being
-        # wedged with E-CAPACITY forever.
+        # blocks admission indefinitely (`timeout_grace_s` no longer abandons
+        # it): only its actual exit frees the receiver, so a zombie worker
+        # can never race a later dispatch.
         with self._worker_lock:
             active = self._active_worker
             if active is not None and active.is_alive():
-                abandoned = (self._abandon_after_monotonic is not None
-                             and time.monotonic() >= self._abandon_after_monotonic)
-                if not abandoned:
-                    raise SwarmError(ErrorCode.E_CAPACITY,
-                                     "ForeignReceiver: a previous capability is still running; "
-                                     "refusing a concurrent dispatch that could race it")
+                # No grace-based abandonment: refuse until the timed-out
+                # worker actually exits, so it can never race a later dispatch.
+                raise SwarmError(ErrorCode.E_CAPACITY,
+                                 "ForeignReceiver: a previous capability is still running; "
+                                 "refusing a concurrent dispatch that could race it")
             self._active_worker = worker
             self._abandon_after_monotonic = None
             try:

@@ -366,7 +366,7 @@ def test_timeout_sets_cancellation_and_blocks_racing_dispatch():
 
 # ---- Round-3 findings (F-1..F-6) -------------------------------------------
 
-def test_uncooperative_timeout_blocks_next_then_recovers_after_grace():
+def test_uncooperative_timeout_blocks_next_until_worker_exits():
     release = threading.Event()
     entered = threading.Event()
     calls = {"n": 0}
@@ -391,10 +391,22 @@ def test_uncooperative_timeout_blocks_next_then_recovers_after_grace():
         with pytest.raises(SwarmError) as ei:
             recv.receive(_envelope(deadline=time.time() + 5.0))
         _assert_code(ei, ErrorCode.E_CAPACITY)
-        # After grace the zombie is abandoned and the receiver recovers,
-        # even though the timed-out worker is still alive.
+        # After grace the zombie is STILL refused: no abandonment may let
+        # it race a later dispatch. Only its actual exit frees the receiver.
         time.sleep(0.45)
-        assert recv.receive(_envelope(deadline=time.time() + 5.0))["status"] == "completed"
+        with pytest.raises(SwarmError) as ei:
+            recv.receive(_envelope(deadline=time.time() + 5.0))
+        _assert_code(ei, ErrorCode.E_CAPACITY)
+        release.set()
+        for _ in range(100):
+            try:
+                assert recv.receive(_envelope(deadline=time.time() + 5.0))["status"] == "completed"
+                break
+            except SwarmError as exc:
+                _assert_code(exc, ErrorCode.E_CAPACITY)
+                time.sleep(0.02)
+        else:
+            raise AssertionError("receiver never recovered after worker exit")
     finally:
         release.set()
 
@@ -526,4 +538,47 @@ def test_unknown_source_refused_before_payload_freeze():
                     payload={"big": 1 << (fd.MAX_PAYLOAD_INT_BITS + 1)})
     with pytest.raises(fd.ForeignAuthError):
         _receiver(cap).receive(env)
+    assert cap.calls == []
+
+
+def test_aliased_huge_string_payload_refused_by_aggregate_budget():
+    cap = FixtureCapability()
+    shared = "x" * 100_000
+    env = _envelope(payload={f"k{i}": shared for i in range(9_999)})
+    with pytest.raises(fd.ForeignEnvelopeError):
+        _receiver(cap).receive(env)
+    assert cap.calls == []
+
+
+def test_lone_surrogate_refused_typed_not_unicode_crash():
+    cap = FixtureCapability()
+    for payload in ({"bad": "\ud800"}, {"\ud800": 1}, {"bad": ["ok", "\udfff"]}):
+        env = _envelope(payload=payload)
+        env["signature"] = "0" * 64
+        with pytest.raises(fd.ForeignEnvelopeError):
+            _receiver(cap).receive(env)
+    env = _envelope()
+    env["signature"] = "\ud800"
+    with pytest.raises(fd.ForeignEnvelopeError):
+        _receiver(cap).receive(env)
+    assert cap.calls == []
+
+
+def test_large_int_deadline_beyond_float53_verifies_then_horizon_refused():
+    import hashlib
+    import hmac
+    import json as _json
+
+    cap = FixtureCapability()
+    recv = _receiver(cap)
+    payload = {"lane": "alpha", "replicas": 2}
+    deadline = (1 << 53) + 12345
+    message = _json.dumps({"source": "realm-host", "operation": "lane.attach",
+                           "payload": payload, "deadline": deadline},
+                          sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    sig = hmac.new(SECRET.encode(), message, hashlib.sha256).hexdigest()
+    env = {"source": "realm-host", "operation": "lane.attach", "payload": payload,
+           "deadline": deadline, "signature": sig}
+    with pytest.raises(fd.ForeignTimeoutError):
+        recv.receive(env)
     assert cap.calls == []
