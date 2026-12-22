@@ -266,12 +266,13 @@ defmodule SwarmControl.ProjectController do
           end
 
         cond do
-          # A typed helper error wins whatever the exit status (0/1/other), so
-          # E-INPUT validation failures are not masked as generic 503s.
-          is_map(payload) and is_binary(payload["error"]) ->
+          # Typed errors only on the helper's typed-error exit (1). Any other
+          # status is a crash (503), and an "error" key on a 0 exit is
+          # malformed, never a success or a forwarded client error.
+          status == 1 and is_map(payload) and is_binary(payload["error"]) ->
             error(conn, helper_error_message(payload["error"]))
 
-          status == 0 and is_map(payload) and
+          status == 0 and is_map(payload) and not Map.has_key?(payload, "error") and
               Enum.all?(required_keys, &Map.has_key?(payload, &1)) ->
             json(conn, payload)
 
@@ -291,11 +292,11 @@ defmodule SwarmControl.ProjectController do
     _kind, _reason -> error(conn, "E-DEP: Task Store read helper unavailable")
   end
 
-  # Forward caller-input refusals verbatim; collapse every other helper code
-  # (notably E-DEP) to a generic message so server paths/details never leak.
+  # Never forward helper detail verbatim (it may embed internal paths or
+  # validation internals): keep only the code class, with a generic message.
   defp helper_error_message(message) do
     if String.starts_with?(message, "E-INPUT") do
-      message
+      "E-INPUT: invalid task read parameters"
     else
       "E-DEP: Task Store read helper failed"
     end

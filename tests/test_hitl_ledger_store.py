@@ -544,6 +544,38 @@ def test_pending_marker_cannot_roll_back_committed_record(tmp_path: Path):
     assert pending.is_file()
 
 
+def test_pending_with_restored_prev_anchor_cannot_roll_back_committed_record(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "no", "alice", "k-pend-rb", approver_proof=_proof("alice"))
+    path = tmp_path / "hitl.jsonl"
+    recs = store.records()
+    last, prev = recs[-1], recs[-2]
+    data = path.read_bytes()
+    start = len(data) - len(data.splitlines(keepends=True)[-1])
+    pending = _plant_pending(store, tmp_path, last, start)
+    store._write_head_locked(prev.seq, prev.hash)  # attacker restores pre-append anchor
+    path.write_bytes(data[:start])  # ...and truncates the committed record away
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()  # restored .pending+.head must not legitimize the rollback
+    assert path.read_bytes() == data[:start]  # bytes preserved for repair, nothing rewritten
+    assert pending.is_file()
+
+
+def test_legacy_genesis_not_upgraded_on_rolled_back_empty_chain_write(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    genesis = tmp_path / "hitl.jsonl.genesis"
+    legacy_bytes = (json.dumps({"seq": 0, "head": "0" * 64, "mac": store._legacy_genesis_mac()},
+                               sort_keys=True) + "\n").encode()
+    genesis.write_bytes(legacy_bytes)
+    (tmp_path / "hitl.jsonl").write_bytes(b"")
+    (tmp_path / "hitl.jsonl.head").write_bytes(legacy_bytes)
+    with pytest.raises(HitlStoreCorruptError):
+        store.record_answer("HITL-01", "yes", "alice", "k-launder", approver_proof=_proof("alice"))
+    assert genesis.read_bytes() == legacy_bytes  # write path did not launder/upgrade the marker
+
+
 def test_pure_read_with_lagging_anchor_writes_nothing(tmp_path: Path):
     store = _store(tmp_path)
     store.migrate_ledger(default_ledger())

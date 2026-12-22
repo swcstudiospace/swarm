@@ -532,6 +532,12 @@ class TaskStore:
             raise SwarmError(ErrorCode.E_INPUT, f"limit must be a positive integer or None, got {limit!r}")
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise SwarmError(ErrorCode.E_INPUT, f"offset must be a non-negative integer, got {offset!r}")
+        # SQLite binds int64 only: reject larger values typed instead of
+        # letting the driver raise OverflowError on bind.
+        if limit is not None and limit > 2**63 - 1:
+            raise SwarmError(ErrorCode.E_INPUT, f"limit is out of range, got {limit!r}")
+        if offset > 2**63 - 1:
+            raise SwarmError(ErrorCode.E_INPUT, f"offset is out of range, got {offset!r}")
         q, args = "SELECT * FROM tasks", []
         conds = []
         if correlation_id:

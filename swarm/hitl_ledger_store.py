@@ -523,10 +523,16 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(f"{self.path}: empty chain but genesis marker is the "
                 "legacy pre-domain-separation marker (rollback to genesis?)")
         if pending is not None:
-            rhead = records[-1].hash if records else _GENESIS
-            if self._anchor_matches_locked(len(records), rhead):
+            # Pending explains only a landed record (roll-forward): the chain
+            # must be exactly the pending seq bound by its MAC, with the anchor
+            # at that head or still at the pre-append anchor. A seq-1 prefix
+            # (record rolled back, anchor restored to prev_hash) never passes.
+            if len(records) != pending["seq"] or records[-1].hash != pending["head"] \
+                    or records[-1].prev_hash != pending["prev_hash"]:
+                raise HitlStoreCorruptError(f"{self.path}: chain desynchronised from head anchor (truncation or rewrite?)")
+            if self._anchor_matches_locked(len(records), records[-1].hash):
                 return
-            if len(records) == pending["seq"] and self._anchor_matches_locked(pending["seq"] - 1, pending["prev_hash"]):
+            if self._anchor_matches_locked(pending["seq"] - 1, pending["prev_hash"]):
                 return
             raise HitlStoreCorruptError(f"{self.path}: chain desynchronised from head anchor (truncation or rewrite?)")
         anchor = self._anchor_path
@@ -602,8 +608,15 @@ class HitlLedgerStore:
                 if hmac.compare_digest(mac, self._genesis_mac()):
                     return
                 if hmac.compare_digest(mac, self._legacy_genesis_mac()):
+                    # Never upgrade on an empty/missing chain: that state is a
+                    # rollback to genesis, and upgrading would launder the
+                    # legacy MAC (which doubles as the seq-0 head MAC) into
+                    # the domain-separated marker before anchor verification.
+                    if not self.path.is_file() or self.path.stat().st_size == 0:
+                        raise HitlStoreCorruptError(f"{self.path}: empty chain but genesis marker is the "
+                            "legacy pre-domain-separation marker (rollback to genesis?)")
                     # Upgrade a pre-domain-separation marker in place (write path
-                    # only) so its MAC no longer doubles as a valid seq-0 head.
+                    # only, verified non-empty chain) so its MAC no longer doubles as a valid seq-0 head.
                     self._atomic_write_json_locked(
                         self._genesis_path, {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
                     return
@@ -679,11 +692,11 @@ class HitlLedgerStore:
             # between the record fsync and the anchor commit). An anchor already
             # at the pending head with the record absent is a lost committed
             # append (desync), never a legitimate rollback.
-            rhead = recs[-1].hash if recs else _GENESIS
-            if self._anchor_matches_locked(len(recs), rhead):
+            if len(recs) != obj["seq"]:
+                return False  # only the landed pending record can be explained
+            if self._anchor_matches_locked(len(recs), recs[-1].hash):
                 return True
-            return (len(recs) == obj["seq"]
-                    and self._anchor_matches_locked(obj["seq"] - 1, obj["prev_hash"]))
+            return self._anchor_matches_locked(obj["seq"] - 1, obj["prev_hash"])
         fh.seek(0)
         data = fh.read()
         try:
@@ -708,20 +721,18 @@ class HitlLedgerStore:
             if not _anchor_ok(records):
                 raise HitlStoreCorruptError(
                     f"{self.path}: chain desynchronised from head anchor (pending append does not explain it)")
-            if not writable:
-                return records, obj  # in-memory rollback; a pure read writes nothing
-            fh.truncate(obj["start"])
-            fh.seek(obj["start"])
-            fh.flush()
-            os.fsync(fh.fileno())
+            # Fail closed without truncating: rolling a torn/absent pending
+            # record back would let a restored .pending+.head legitimize
+            # erasure of a committed record. Bytes stay for manual repair.
+            raise HitlStoreCorruptError(
+                f"{self.path}: torn pending append (refusing rollback)")
         if len(records) == obj["seq"] and records[-1].hash == obj["head"] \
                 and records[-1].prev_hash == obj["prev_hash"]:
             resolved = records
-        elif len(records) == obj["seq"] - 1 and (
-                (records and records[-1].hash == obj["prev_hash"])
-                or (not records and obj["prev_hash"] == _GENESIS)):
-            resolved = records
         else:
+            # seq-1 (pending record absent/rolled back) is never resolved:
+            # accepting it would erase a possibly-committed record with no
+            # audit trail. Fail closed (E-CONTRACT) for manual repair.
             raise HitlStoreCorruptError(
                 f"{self.path}: chain desynchronised from pending append (tampered?)")
         if not _anchor_ok(resolved):

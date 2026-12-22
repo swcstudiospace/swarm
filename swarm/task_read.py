@@ -48,6 +48,8 @@ def _int_param(name: str, value: Any, *, default: int) -> int:
         if not re.fullmatch(r"-?[0-9]+", text) or len(text.lstrip("-")) > 18:
             raise SwarmError(ErrorCode.E_INPUT, f"{name} must be an integer, got {value!r}")
         return int(text)
+    if value > _INT64_MAX or value < -_INT64_MAX - 1:
+        raise SwarmError(ErrorCode.E_INPUT, f"{name} is out of range, got {value!r}")
     return value
 
 
@@ -94,12 +96,22 @@ def list_tasks(
     with _open(store_path) as store:
         # One deferred read transaction: count and page read the same snapshot,
         # so a concurrent write cannot make total disagree with the page.
-        store.conn.execute("BEGIN")
+        begun = False
         try:
+            store.conn.execute("BEGIN")
+            begun = True
             total = store.count(correlation_id=correlation_id, state=state)
             rows = store.list(correlation_id=correlation_id, state=state, limit=lim, offset=off)
+        except OverflowError as exc:
+            raise SwarmError(ErrorCode.E_INPUT, "invalid integer parameter") from exc
+        except sqlite3.Error as exc:
+            raise SwarmError(ErrorCode.E_DEP, "task store unavailable") from exc
         finally:
-            store.conn.execute("ROLLBACK")
+            if begun:
+                try:
+                    store.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass  # no transaction / already rolled back: never mask the outcome
     return {"tasks": rows, "total": total, "limit": lim, "offset": off}
 
 

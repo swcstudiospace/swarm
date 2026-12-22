@@ -152,7 +152,7 @@ def test_missing_store_error_does_not_leak_path(tmp_path: Path):
     assert str(tmp_path) not in str(ei.value)
 
 
-@pytest.mark.parametrize("kwargs", [{"limit": 0}, {"limit": -5}, {"offset": -1}])
+@pytest.mark.parametrize("kwargs", [{"limit": 0}, {"limit": -5}, {"offset": -1}, {"offset": 2**63}, {"limit": 2**63}])
 def test_store_list_rejects_bad_limit_offset(tmp_path: Path, kwargs):
     db = _seed(tmp_path)
     with TaskStore(db, read_only=True) as store:
