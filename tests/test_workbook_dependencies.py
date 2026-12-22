@@ -9,8 +9,6 @@ import pytest
 
 from swarm.errors import SwarmError
 from swarm.workbook import (
-    Workbook,
-    WorkbookRef,
     WorkbookStep,
     backfill_depends_on_file,
     find_dependency_prose_candidates,
