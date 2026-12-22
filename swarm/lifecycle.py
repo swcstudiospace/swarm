@@ -103,7 +103,6 @@ TRANSITIONS: dict[tuple[RunState, RunEvent], RunState] = {
     (_S.STARTING, _E.FINISH_ERROR): _S.FAILED,
     (_S.STARTING, _E.CANCEL): _S.CANCELLED,
     (_S.STARTING, _E.DEADLINE_EXCEEDED): _S.TIMED_OUT,
-    (_S.RUNNING, _E.AWAIT_INPUT): _S.WAITING,
     (_S.RUNNING, _E.BEGIN_HANDOFF): _S.HANDING_OFF,
     (_S.RUNNING, _E.FINISH_OK): _S.COMPLETED,
     (_S.RUNNING, _E.FINISH_ERROR): _S.FAILED,
@@ -115,17 +114,17 @@ TRANSITIONS: dict[tuple[RunState, RunEvent], RunState] = {
     (_S.HANDING_OFF, _E.DEADLINE_EXCEEDED): _S.TIMED_OUT,
 }
 
-# Wait-kind states (U1): entry from legacy `waiting` (gated by wait_kind, like
-# the resolution events below) and exits mirroring `waiting`. The state itself
-# carries the kind, but its resolution still requires the matching explicit
-# `wait_kind` (None is illegal, exactly as from legacy `waiting`). Legacy
-# `waiting` also resolves directly with the matching `wait_kind` (F-36);
-# TRANSITIONS, `_FSM_EVENT_TABLE`, `can_transition` and the registry all
-# agree on those direct pairs.
+# Wait-kind states (U1): entry from legacy `waiting` (gated by wait_kind) or
+# directly from `running` (the entry event itself names the kind; an explicit
+# mismatched `wait_kind` refuses), and exits mirroring `waiting`. The state
+# itself carries the kind, but its resolution still requires the matching
+# explicit `wait_kind` (None is illegal). Legacy `waiting` has NO direct
+# resolution edges (F-24/F-26): TRANSITIONS, `_FSM_EVENT_TABLE`,
+# `can_transition` and the registry agree -- refine via `await_*` first.
 for _kind, (_entry, _resolved, _target) in _KIND_EDGES.items():
     _ks = WAIT_KIND_STATES[_kind]
     TRANSITIONS[(_S.WAITING, _entry)] = _ks
-    TRANSITIONS[(_S.WAITING, _resolved)] = _target
+    TRANSITIONS[(_S.RUNNING, _entry)] = _ks
     TRANSITIONS[(_ks, _resolved)] = _target
     TRANSITIONS[(_ks, _E.CANCEL)] = _S.CANCELLED
     TRANSITIONS[(_ks, _E.DEADLINE_EXCEEDED)] = _S.TIMED_OUT
@@ -142,6 +141,10 @@ _WAIT_KIND_REQUIRED: dict[RunEvent, str] = {
     RunEvent.PLANE_RESOLVED: WAIT_PLANE,
     **{entry: kind for kind, (entry, _, _) in _KIND_EDGES.items()},
 }
+
+#: Entry event -> kind (from `waiting` gated by kind; from `running` the
+#: event names the kind and only a mismatched explicit kind refuses).
+_ENTRY_EVENTS: dict[RunEvent, str] = {entry: kind for kind, (entry, _, _) in _KIND_EDGES.items()}
 
 #: Resolution events out of a wait. From legacy `waiting` they are legal
 #: only with the matching `wait_kind` (F-36 direct lifecycle contract);
@@ -391,6 +394,10 @@ def allowed_events(state: RunState | str, *, wait_kind: str | None = None) -> li
         need = _WAIT_KIND_REQUIRED.get(ev) if st is RunState.WAITING else None
         if need is not None and wait_kind is not None and wait_kind != need:
             continue
+        if st is RunState.RUNNING and ev in _ENTRY_EVENTS:
+            _ek = _ENTRY_EVENTS[ev]
+            if wait_kind is not None and wait_kind != _ek:
+                continue
         # F-16: resolutions are never advertised from legacy `waiting`
         # (refine via `await_*` into the kind state first).
         if st is RunState.WAITING and ev in _RESOLUTION_EVENTS:
@@ -433,6 +440,12 @@ def can_transition(state: RunState | str, event: RunEvent | str, *, wait_kind: s
             return False
         need = _WAIT_KIND_REQUIRED.get(ev)
         if need is not None and wait_kind != need:
+            return False
+    elif st is RunState.RUNNING and ev in _ENTRY_EVENTS:
+        # F-26: `running --await_*--> waiting_*` binds the kind in the target
+        # state; omission is legal (the event names the kind) but an explicit
+        # mismatched wait_kind refuses instead of parking in legacy `waiting`.
+        if wait_kind is not None and wait_kind != _ENTRY_EVENTS[ev]:
             return False
     else:
         # Kind-state resolution requires the state's own kind explicitly,
@@ -528,6 +541,14 @@ def from_task_state(task_state: str, *, deps_met: bool = True, wait_kind: str | 
     name = _canonical_task_name(task_state)
     if name is None:
         raise SwarmError(ErrorCode.E_CONTRACT, f"task_state must be a string, got {type(task_state).__name__}")
+    if name not in ("CREATED", "VALIDATED", "PLANNED", "RETRY", "CHANGES_REQUESTED", *_TASK_TO_RUN):
+        # F-28: unknown task states fail closed explicitly (never a silent
+        # WAITING default); display-only callers catch E_CONTRACT and fall
+        # back to `waiting` for display (observability/telemetry/oracle).
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"unknown task_state {_safe_repr(task_state)}; known: "
+                         f"{sorted(set(_TASK_TO_RUN) | {'CREATED', 'VALIDATED', 'PLANNED', 'RETRY', 'CHANGES_REQUESTED'})}",
+                         state=_safe_str(task_state))
     wait_kind = _check_wait_kind(wait_kind)
     if name == "PLANNED" or name == "RETRY":
         base = RunState.QUEUED if deps_met else RunState.WAITING

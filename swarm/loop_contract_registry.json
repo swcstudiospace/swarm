@@ -160,13 +160,13 @@
    "edge_guards": [
     {
      "event": "deps_satisfied",
-     "from": "waiting",
+     "from": "waiting_dependency",
      "guard": "lifecycle.wait-kind",
      "to": "queued"
     },
     {
      "event": "input_received",
-     "from": "waiting",
+     "from": "waiting_input",
      "guard": "lifecycle.wait-kind",
      "to": "running"
     }
@@ -254,9 +254,34 @@
      "to": "starting"
     },
     {
+     "event": "await_bus",
+     "from": "running",
+     "to": "waiting_bus"
+    },
+    {
+     "event": "await_dependency",
+     "from": "running",
+     "to": "waiting_dependency"
+    },
+    {
+     "event": "await_foreign",
+     "from": "running",
+     "to": "waiting_foreign"
+    },
+    {
      "event": "await_input",
      "from": "running",
-     "to": "waiting"
+     "to": "waiting_input"
+    },
+    {
+     "event": "await_plane",
+     "from": "running",
+     "to": "waiting_plane"
+    },
+    {
+     "event": "await_realm",
+     "from": "running",
+     "to": "waiting_realm"
     },
     {
      "event": "begin_handoff",
@@ -334,11 +359,6 @@
      "to": "waiting_realm"
     },
     {
-     "event": "bus_resolved",
-     "from": "waiting",
-     "to": "running"
-    },
-    {
      "event": "cancel",
      "from": "waiting",
      "to": "cancelled"
@@ -349,34 +369,9 @@
      "to": "timed_out"
     },
     {
-     "event": "deps_satisfied",
-     "from": "waiting",
-     "to": "queued"
-    },
-    {
      "event": "finish_error",
      "from": "waiting",
      "to": "failed"
-    },
-    {
-     "event": "foreign_resolved",
-     "from": "waiting",
-     "to": "running"
-    },
-    {
-     "event": "input_received",
-     "from": "waiting",
-     "to": "running"
-    },
-    {
-     "event": "plane_resolved",
-     "from": "waiting",
-     "to": "running"
-    },
-    {
-     "event": "realm_resolved",
-     "from": "waiting",
-     "to": "running"
     },
     {
      "event": "bus_resolved",

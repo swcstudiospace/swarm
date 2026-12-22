@@ -36,6 +36,7 @@ importing this module has no side effects.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum
 from typing import Any
@@ -147,7 +148,21 @@ WAIT_KIND_RUN_STATES: dict[str, str] = {
 #: explicitly in snapshots (`persist_state(wait_kind=...)` /
 #: `restore_state`) and refining projections (`readiness(wait_kind=...)`,
 #: `lifecycle.from_task_state(wait_kind=...)`), never guessed.
-WAIT_KIND_TASK_EQUIVALENTS: dict[str, tuple[str, ...]] = {}
+WAIT_KIND_TASK_EQUIVALENTS: dict[str, tuple[str, ...]] = {
+    "dependency": ("BLOCKED",),
+    "input": ("CHANGES_REQUESTED",),
+}
+
+
+def _snapshot_digest(task_name: str, kind: str | None) -> str:
+    """Integrity digest binding (version, task_state, wait_kind) (F-25).
+
+    A rewritten snapshot that merely relabels `wait_kind` carries a stale
+    digest and refuses in `restore_state`; `persist_state` mints it. This
+    is integrity binding to the snapshot content, not authentication (no
+    secret lives in this module) -- tasks in `WAIT_KIND_TASK_EQUIVALENTS`
+    are additionally bound to their derivable kind outright."""
+    return hashlib.sha256(f"{TABLE_VERSION}\0{task_name}\0{kind or ''}".encode()).hexdigest()
 
 #: Inverse of `WAIT_KIND_RUN_STATES`: wait-kind run state -> kind.
 _RUN_STATE_KIND: dict[str, str] = {state: kind for kind, state in WAIT_KIND_RUN_STATES.items()}
@@ -251,6 +266,14 @@ def _require_waiting_row(task_name: str, kind: str | None) -> None:
             f"wait_kind {kind!r} refines only a 'waiting' row; "
             f"task_state {task_name!r} canonical run is {MAPPING[task_name]['run']!r}"
         )
+    if kind is not None:
+        # F-25: tasks with a derivable kind are bound to it -- a snapshot
+        # relabelling e.g. BLOCKED (dependency) as waiting_input refuses.
+        for derivable_kind, tasks in WAIT_KIND_TASK_EQUIVALENTS.items():
+            if task_name in tasks and kind != derivable_kind:
+                raise ValueError(
+                    f"wait_kind {kind!r} does not bind task_state {task_name!r}; "
+                    f"its derivable kind is {derivable_kind!r}")
 
 
 def readiness(task_state: Any, *, wait_kind: Any = None) -> dict[str, str]:
@@ -268,6 +291,12 @@ def readiness(task_state: Any, *, wait_kind: Any = None) -> dict[str, str]:
     row = dict(MAPPING[name])
     kind = _resolve_wait_kind(wait_kind)
     _require_waiting_row(name, kind)
+    if kind is None and MAPPING[name]["run"] == "waiting":
+        # F-26: a waiting row without a bound kind is legacy unsorted
+        # `waiting` (no per-kind deadline); display callers must refine.
+        raise ValueError(
+            f"task_state {name!r} is a 'waiting' row and requires a concrete "
+            "wait_kind; kind-less readiness would return legacy 'waiting'")
     if kind is not None:
         row["run"] = WAIT_KIND_RUN_STATES[kind]
     return row
@@ -293,6 +322,7 @@ def persist_state(task_state: Any, *, wait_kind: Any = None, run_state: Any = No
     record: dict[str, Any] = {"table_version": TABLE_VERSION, "task_state": name}
     kind = _resolve_wait_kind(wait_kind, run_state)
     _require_waiting_row(name, kind)
+    record["snapshot_digest"] = _snapshot_digest(name, kind)
     if kind is not None:
         record["wait_kind"] = kind
     elif MAPPING[name]["run"] == "waiting":
@@ -347,11 +377,18 @@ def restore_state(record: Mapping[str, Any]) -> dict[str, str]:
             "snapshot of a 'waiting' row without a concrete wait_kind/run_state "
             "refuses to restore to legacy 'waiting' (kind-less and explicit-None "
             "forms alike); re-persist with wait_kind pinned")
-    # F-45: no snapshot_digest. An unauthenticated SHA-256 over the public
-    # (version, task_state, wait_kind) fields binds nothing -- any caller
-    # able to craft a record can mint a valid digest (or call
-    # `persist_state`), so it never authenticated the kind against a run.
-    # The record's kind is caller-supplied snapshot data, trusted as such.
+    # F-25: a kind-carrying snapshot must carry the digest minted by
+    # `persist_state` binding (version, task_state, wait_kind): a merely
+    # rewritten/relabelled snapshot (stale or missing digest) refuses.
+    # Derivable kinds are bound outright in `_require_waiting_row` (via
+    # `readiness` below); this digest binds the remaining kinds to the
+    # snapshot content. Integrity, not authentication -- no secret here.
+    if kind is not None:
+        raw_digest = record.get("snapshot_digest")
+        if _plain(raw_digest) != _snapshot_digest(name, kind):
+            raise ValueError(
+                "snapshot_digest does not bind the record's wait_kind "
+                "(missing or stale); re-persist with persist_state")
     return readiness(name, wait_kind=kind)
 
 

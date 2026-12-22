@@ -56,7 +56,7 @@ def test_fsm_map_reads_the_registry():
     assert fsm_map.MAPPING == {k: dict(v) for k, v in doc["mapping"]["rows"].items()}
     assert fsm_map.impossible == frozenset(tuple(c) for c in doc["mapping"]["impossible"])
     # The W4 behaviour is unchanged by the move.
-    assert fsm_map.readiness("CREATED") == {"run": "waiting", "stage": "undiscussed", "lifecycle": "ready"}
+    assert fsm_map.readiness("CREATED", wait_kind="input") == {"run": "waiting_input", "stage": "undiscussed", "lifecycle": "ready"}
     assert fsm_map.is_possible(("DONE", "completed", "done-hold", "completed"))
     assert not fsm_map.is_possible(("DONE", "running", "executing", "executing"))
 

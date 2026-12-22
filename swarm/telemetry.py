@@ -734,7 +734,7 @@ class Telemetry:
                 if recorded != res_kind or (wait_kind is not None and wait_kind != res_kind):
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"resolution {ev.value!r} from 'waiting' requires recorded wait_kind {res_kind!r}, got recorded={recorded!r} caller={wait_kind!r}",
-                                     wait_kind=str(wait_kind))
+                                     wait_kind=_safe_str(wait_kind))
                 refined = next_state(before, _KIND_EDGES[res_kind][0], wait_kind=res_kind, count_entry=False)
                 after = next_state(refined, ev, wait_kind=res_kind)
             elif entry_kind is not None:
@@ -742,7 +742,7 @@ class Telemetry:
                         or (wait_kind is None and recorded != entry_kind):
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"refining 'waiting' via {ev.value!r} requires recorded wait_kind {entry_kind!r} (or a matching caller kind), got recorded={recorded!r} caller={wait_kind!r}",
-                                     wait_kind=str(wait_kind))
+                                     wait_kind=_safe_str(wait_kind))
                 after = next_state(before, ev, wait_kind=entry_kind)
         if after is None and ev is not None and before in WAIT_KIND_OF_STATE:
             kind_of_before = WAIT_KIND_OF_STATE[before]
@@ -750,7 +750,7 @@ class Telemetry:
                 if wait_kind is not None and wait_kind != kind_of_before:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"resolution {ev.value!r} from {kind_of_before!r} state requires wait_kind {kind_of_before!r}, got {wait_kind!r}",
-                                     wait_kind=str(wait_kind))
+                                     wait_kind=_safe_str(wait_kind))
                 after = next_state(before, ev, wait_kind=kind_of_before)
         if after is None:
             after = next_state(before, event, wait_kind=recorded if before is RunState.WAITING else wait_kind)
@@ -763,7 +763,7 @@ class Telemetry:
             run.wait_kind = WAIT_KIND_OF_STATE[after]
         else:
             run.wait_kind = None
-        run.wait_detail = dict(wait_detail) if after is RunState.WAITING and isinstance(wait_detail, dict) else None
+        run.wait_detail = dict(wait_detail) if (after is RunState.WAITING or after in WAIT_KIND_OF_STATE) and isinstance(wait_detail, dict) else None
         if after is RunState.RUNNING:
             run.activity_mono = now  # entering `running` starts a fresh activity window
             run.stalled = False
@@ -946,7 +946,7 @@ class Telemetry:
             "tool_calls": run.tool_calls, "last_tool": run.last_tool, "parent": run.parent,
             "handover_in": run.handover_in, "handover_out": run.handover_out, "error": run.error,
         }
-        if run.state is RunState.WAITING:
+        if run.state is RunState.WAITING or run.state in WAIT_KIND_OF_STATE:
             row["wait_kind"] = run.wait_kind
             row["wait_detail"] = dict(run.wait_detail) if run.wait_detail else {}
             row["deps"] = list(run.deps)

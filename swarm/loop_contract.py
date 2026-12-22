@@ -202,8 +202,8 @@ EDGE_GUARDS: dict[str, tuple[dict[str, Any], ...]] = {
         {"from": "evidence-attached", "to": "waived-by-gate", "guard": "workbook.waived-requires-gate-ref"},
     ),
     "swarm.lifecycle": (
-        {"from": "waiting", "event": "deps_satisfied", "to": "queued", "guard": "lifecycle.wait-kind"},
-        {"from": "waiting", "event": "input_received", "to": "running", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_dependency", "event": "deps_satisfied", "to": "queued", "guard": "lifecycle.wait-kind"},
+        {"from": "waiting_input", "event": "input_received", "to": "running", "guard": "lifecycle.wait-kind"},
     ),
 }
 

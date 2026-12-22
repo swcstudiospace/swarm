@@ -317,8 +317,8 @@ def test_lifecycle_wait_kind_gate_survives_shared_guard():
     # F-36: `waiting` resolution pairs are in TRANSITIONS/the derived
     # table AND legal through the gate with the matching kind (parity);
     # the wrong kind / omission refuse. The await_* refinement path works too.
-    assert fsm.allowed(RUN_FSM_EVENT_TABLE, RunState.WAITING, RunEvent.DEPS_SATISFIED) is True
-    assert (RunState.WAITING, RunEvent.DEPS_SATISFIED) in RUN_TRANSITIONS
+    assert fsm.allowed(RUN_FSM_EVENT_TABLE, RunState.WAITING, RunEvent.DEPS_SATISFIED) is False  # F-24
+    assert (RunState.WAITING, RunEvent.DEPS_SATISFIED) not in RUN_TRANSITIONS
     assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="input") is False
     assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="dependency") is False
     assert next_state(next_state(RunState.WAITING, RunEvent.AWAIT_DEPENDENCY, wait_kind="dependency"), RunEvent.DEPS_SATISFIED, wait_kind="dependency") is RunState.QUEUED
@@ -343,16 +343,16 @@ def test_lifecycle_wait_kind_gate_survives_shared_guard():
 def test_restart_snapshot_preserves_wait_kind():
     # F-10 regress: snapshots pin wait_kind so a kind-state run does not
     # collapse to legacy `waiting` on restore through the task layer.
-    saved = fsm_map.persist_state("BLOCKED", wait_kind="bus")
-    assert saved == {"table_version": "1", "task_state": "BLOCKED", "wait_kind": "bus"}
+    saved = fsm_map.persist_state("CREATED", wait_kind="bus")
+    assert saved["table_version"] == "1" and saved["task_state"] == "CREATED" and saved["wait_kind"] == "bus" and saved["snapshot_digest"]
     assert fsm_map.restore_state(json.loads(json.dumps(saved)))["run"] == "waiting_bus"
     # F-3/F-8/F-9: waiting-row snapshots always record a concrete kind;
     # a kind-less two-key snapshot and a fabricated explicit-None one
     # alike refuse, so a restored wait keeps its kind state and deadline.
     # F-6/F-7: run_state resolves to its kind, matching pairs agree.
-    assert fsm_map.persist_state("BLOCKED", run_state="waiting_bus")["wait_kind"] == "bus"
+    assert fsm_map.persist_state("CREATED", run_state="waiting_bus")["wait_kind"] == "bus"
     assert fsm_map.persist_state(
-        "BLOCKED", wait_kind="bus", run_state="waiting_bus")["wait_kind"] == "bus"
+        "CREATED", wait_kind="bus", run_state="waiting_bus")["wait_kind"] == "bus"
     with pytest.raises(ValueError):
         fsm_map.persist_state("BLOCKED")
     with pytest.raises(ValueError):
