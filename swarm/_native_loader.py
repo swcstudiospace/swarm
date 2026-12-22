@@ -8,7 +8,6 @@ oracles run without building the extension.
 from __future__ import annotations
 
 import importlib
-import logging
 import os
 import struct
 import sys
@@ -17,7 +16,6 @@ from types import ModuleType
 
 _MODULE = "swarm._native"
 _MISSING_TEXT = f"No module named '{_MODULE}'"
-_MISSING_ATTR = object()
 
 PURE_PYTHON_ENV = "SWARM_PURE_PYTHON"
 
@@ -41,13 +39,14 @@ NATIVE_API_VERSION = "native/1"
 """The ``swarm._native`` module version this loader expects (U26 handshake)."""
 
 
-class NativeVersionMismatchError(ImportError):
+class NativeVersionMismatchError(RuntimeError):
     """The extension imported but its ``native_api_version()`` is not the expected module version.
 
     Carries ``expected`` and ``actual`` (``None`` when the getter is missing,
     not callable, or raised); the message names both so a stale binary is
-    diagnosable from the error alone. Subclasses ``ImportError`` so existing
-    import-failure handling still catches it.
+    diagnosable from the error alone. Deliberately not an ``ImportError``:
+    callers that catch ``ImportError`` to fall back to pure Python must not
+    swallow a version mismatch and silently degrade — it fails loudly.
     """
 
     def __init__(self, expected: str, actual: object) -> None:
@@ -87,15 +86,11 @@ def load_native() -> ModuleType:
     """Import and return ``swarm._native``; raise an actionable ImportError when it is unavailable.
 
     After a successful import the module version handshake runs outside the
-    ImportError wrap below, so a stale binary fails loudly with
-    ``NativeVersionMismatchError`` instead of the generic install hint.
-
-    Backward compatibility: a legacy binary with no ``native_api_version``
-    attribute at all (built before the handshake existed) is warned about
-    and accepted — existing deployments that upgrade only the Python package
-    degrade gracefully (engines feature-detect) instead of breaking at
-    import. A present-but-wrong/raising getter still fails via
-    ``check_native_version``.
+    ImportError wrap below, so a stale or pre-handshake binary — wrong,
+    missing, non-callable, or raising ``native_api_version`` — fails loudly
+    with ``NativeVersionMismatchError`` (a ``RuntimeError``, not an
+    ``ImportError``) instead of the generic install hint. There is no
+    legacy-binary bypass.
     """
     try:
         module = importlib.import_module(_MODULE)
@@ -103,19 +98,6 @@ def load_native() -> ModuleType:
         if str(exc) == _MISSING_TEXT:
             raise ImportError(_INSTALL_HINT) from None
         raise ImportError(f"{_INSTALL_HINT} Import failed with: {exc}") from exc
-    try:
-        getter = getattr(module, "native_api_version", _MISSING_ATTR)
-    except Exception:
-        getter = None  # attribute lookup raised; check_native_version wraps it
-    if getter is _MISSING_ATTR:
-        # logging, not warnings.warn: PYTHONWARNINGS=error must not turn
-        # this degrade-gracefully path into an import failure.
-        logging.getLogger(__name__).warning(
-            "swarm._native has no native_api_version (legacy pre-handshake build); "
-            "accepting it for backward compatibility — rebuild and reinstall the "
-            "extension (`pip install -e .` or `maturin develop`) to silence this warning."
-        )
-        return module
     check_native_version(module)
     return module
 

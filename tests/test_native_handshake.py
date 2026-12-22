@@ -119,17 +119,20 @@ def test_handshake_wraps_exceptions_and_propagates_base_exceptions() -> None:
         check_native_version(SimpleNamespace(native_api_version=raise_interrupt))
 
 
-def test_load_native_legacy_missing_getter_warns_and_returns(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_load_native_legacy_missing_getter_is_refused_loudly(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import logging
     import swarm._native_loader as loader
 
+    # F-1/F-2: no legacy bypass, and the error is not an ImportError, so
+    # `except ImportError` pure-Python fallbacks cannot swallow it.
+    assert not issubclass(loader.NativeVersionMismatchError, ImportError)
     legacy = SimpleNamespace()
     monkeypatch.setattr(loader.importlib, "import_module", lambda _name: legacy)
-    with caplog.at_level(logging.WARNING, logger="swarm._native_loader"):
-        assert loader.load_native() is legacy
-    assert "native_api_version" in caplog.text
+    with pytest.raises(loader.NativeVersionMismatchError) as caught:
+        loader.load_native()
+    assert caught.value.actual is None
+    assert loader.NATIVE_API_VERSION in str(caught.value)
 
 
 def test_rust_registration_requires_add_function_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -145,6 +148,36 @@ def test_rust_registration_requires_add_function_call(tmp_path: Path, monkeypatc
     lib_rs.write_text('const X: &str = "m.add_function(wrap_pyfunction!(native_api_version, m)?)?;";\n', encoding="utf-8")
     assert gen._rust_registers_native_api_version() is False
     lib_rs.write_text("m.add_function(wrap_pyfunction!(native_api_version, m)?)?;\n", encoding="utf-8")
+    assert gen._rust_registers_native_api_version() is False  # not inside fn _native
+    lib_rs.write_text(
+        "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {\n"
+        "    if false { m.add_function(wrap_pyfunction!(native_api_version, m)?)?; }\n    Ok(())\n}\n",
+        encoding="utf-8",
+    )
+    assert gen._rust_registers_native_api_version() is False  # dead nested block
+    lib_rs.write_text(
+        "fn unreachable_fn() { m.add_function(wrap_pyfunction!(native_api_version, m)?)?; }\n"
+        "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> { Ok(()) }\n",
+        encoding="utf-8",
+    )
+    assert gen._rust_registers_native_api_version() is False  # wrong/unreachable fn
+    lib_rs.write_text(
+        "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {\n"
+        "    return Ok(());\n    m.add_function(wrap_pyfunction!(native_api_version, m)?)?;\n}\n",
+        encoding="utf-8",
+    )
+    assert gen._rust_registers_native_api_version() is False  # after unconditional return
+    lib_rs.write_text(
+        "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {\n"
+        "    #[cfg(false)]\n    m.add_function(wrap_pyfunction!(native_api_version, m)?)?;\n    Ok(())\n}\n",
+        encoding="utf-8",
+    )
+    assert gen._rust_registers_native_api_version() is False  # cfg-disabled
+    lib_rs.write_text(
+        "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {\n"
+        "    m.add_function(wrap_pyfunction!(native_api_version, m)?)?;\n    Ok(())\n}\n",
+        encoding="utf-8",
+    )
     assert gen._rust_registers_native_api_version() is True
 
 
@@ -153,9 +186,11 @@ def test_main_check_succeeds_without_runtime_but_regenerate_succeeds(monkeypatch
     monkeypatch.setattr(gen, "probe_runtime_names", lambda: None)
     assert gen.main([]) == 0
     assert gen.main(["--check"]) == 0
-    # Unexplained runtime delta alone also does not fail --check (stub drift only).
+    # F-4: an unexplained runtime delta fails --check (exit 1); plain
+    # regeneration stays warn-only and still succeeds.
     monkeypatch.setattr(gen, "probe_runtime_names", lambda: frozenset({"bogus_export"}))
-    assert gen.main(["--check"]) == 0
+    assert gen.main(["--check"]) == 1
+    assert gen.main([]) == 0
 
 
 def test_load_runtime_module_prefers_normal_import(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

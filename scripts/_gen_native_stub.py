@@ -497,14 +497,62 @@ def _strip_rust_comments_and_strings(text: str) -> str:
 
 
 def _rust_registers_native_api_version() -> bool:
+    """True only for a live registration: an unconditional ``m.add_function`` call
+    directly in the ``#[pymodule] fn _native`` body (brace depth 1, no ``#[cfg]``
+    guard, not after an unconditional ``return``/panic). Text in comments/strings,
+    in another (possibly unreachable) function, in a nested block such as
+    ``if false { ... }``, or after ``return`` does not count."""
     try:
         text = NATIVE_LIB_RS.read_text(encoding="utf-8")
     except OSError:
         return False
     stripped = _strip_rust_comments_and_strings(text)
-    return re.search(
-        r"m\.add_function\s*\(\s*wrap_pyfunction!\s*\(\s*native_api_version\s*[,)]", stripped
-    ) is not None
+    fn = re.search(r"\bfn\s+_native\s*\(", stripped)
+    if fn is None:
+        return False
+    open_brace = stripped.find("{", fn.end())
+    if open_brace < 0:
+        return False
+    depth = 0
+    close_brace = -1
+    for i in range(open_brace, len(stripped)):
+        if stripped[i] == "{":
+            depth += 1
+        elif stripped[i] == "}":
+            depth -= 1
+            if depth == 0:
+                close_brace = i
+                break
+    if close_brace < 0:
+        return False
+    body = stripped[open_brace + 1 : close_brace]
+    for match in re.finditer(
+        r"\bm\.add_function\s*\(\s*wrap_pyfunction!\s*\(\s*native_api_version\s*[,)]", body
+    ):
+        prefix = body[: match.start()]
+        if prefix.count("{") - prefix.count("}") != 0:
+            continue  # nested in a block (if false, loop, closure, inner fn, ...)
+        tail = prefix.rsplit(";", 1)[-1]
+        if "#[cfg" in tail.replace(" ", ""):
+            continue  # conditionally compiled out
+        # Flatten depth-0 text (drop nested-block contents) and reject code
+        # made unreachable by an earlier unconditional return/panic.
+        flat: list[str] = []
+        inner = 0
+        for ch in prefix:
+            if ch == "{":
+                inner += 1
+            elif ch == "}":
+                inner = max(0, inner - 1)
+            elif inner == 0:
+                flat.append(ch)
+        flat_text = "".join(flat)
+        if re.search(r"\breturn\b", flat_text) or re.search(
+            r"\b(?:panic|unreachable|todo|unimplemented)!\s*\(", flat_text
+        ):
+            continue
+        return True
+    return False
 
 
 def reconcile_runtime(runtime_names: frozenset[str]) -> list[str]:
@@ -545,10 +593,11 @@ def main(argv: list[str]) -> int:
                   "run it without --check", file=sys.stderr)
             return 1
         print(f"OK: {STUB_PATH} matches the generator template")
-        # --check gates on stub drift only; runtime reconciliation is
-        # advisory (stderr) so a checkout without a built extension,
-        # or with an unexplained runtime delta, does not fail it.
-        _report_reconciliation()
+        # --check also fails on an unexplained template-vs-runtime delta
+        # when a built extension is importable here; with no runtime it
+        # stays a stub-drift-only check.
+        if _report_reconciliation():
+            return 1
         return 0
     if current == rendered:
         print(f"unchanged: {STUB_PATH}")
