@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -135,7 +138,28 @@ def validate_step_dependencies(steps: Any) -> None:
     the same cycle.
     """
     steps = tuple(steps)
-    ids = {step.id for step in steps}
+    seen: set[str] = set()
+    for step in steps:
+        if step.id in seen:
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"workbook step {step.id!r} is duplicated (duplicate step id)",
+            )
+        seen.add(step.id)
+        if isinstance(step.depends_on, (str, bytes)) or not isinstance(
+            step.depends_on, (list, tuple)
+        ):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"workbook step {step.id} depends_on must be a list of step ids",
+            )
+        for dep in step.depends_on:
+            if not isinstance(dep, str):
+                raise SwarmError(
+                    ErrorCode.E_INPUT,
+                    f"workbook step {step.id} depends_on entries must be strings, got {dep!r}",
+                )
+    ids = seen
     for step in steps:
         for dep in step.depends_on:
             if dep == step.id:
@@ -150,26 +174,34 @@ def validate_step_dependencies(steps: Any) -> None:
                 )
     by_id = {step.id: step for step in steps}
     state: dict[str, int] = {}  # absent/0 unvisited, 1 on stack, 2 done
-    stack: list[str] = []
-
-    def visit(node: str) -> None:
-        state[node] = 1
-        stack.append(node)
-        for dep in by_id[node].depends_on:
-            if state.get(dep, 0) == 1:
-                cycle = stack[stack.index(dep):] + [dep]
-                raise SwarmError(
-                    ErrorCode.E_CONTRACT,
-                    "workbook step dependency cycle: " + " -> ".join(cycle),
-                )
-            if state.get(dep, 0) == 0:
-                visit(dep)
-        stack.pop()
-        state[node] = 2
-
+    # Iterative DFS: an explicit iterator stack keeps a long dependency
+    # chain from hitting the Python recursion limit (RecursionError).
     for step in steps:
-        if state.get(step.id, 0) == 0:
-            visit(step.id)
+        if state.get(step.id, 0) != 0:
+            continue
+        path: list[str] = [step.id]
+        state[step.id] = 1
+        todo: list[tuple[str, Any]] = [(step.id, iter(by_id[step.id].depends_on))]
+        while todo:
+            node, deps = todo[-1]
+            pushed = False
+            for dep in deps:
+                if state.get(dep, 0) == 1:
+                    cycle = path[path.index(dep):] + [dep]
+                    raise SwarmError(
+                        ErrorCode.E_CONTRACT,
+                        "workbook step dependency cycle: " + " -> ".join(cycle),
+                    )
+                if state.get(dep, 0) == 0:
+                    state[dep] = 1
+                    path.append(dep)
+                    todo.append((dep, iter(by_id[dep].depends_on)))
+                    pushed = True
+                    break
+            if not pushed:
+                todo.pop()
+                path.pop()
+                state[node] = 2
 
 
 def serialize_workbook(workbook: Workbook) -> bytes:
@@ -191,16 +223,118 @@ def serialize_workbook(workbook: Workbook) -> bytes:
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def _json_skip_ws(text: str, i: int) -> int:
+    while i < len(text) and text[i] in " \t\r\n":
+        i += 1
+    return i
+
+
+def _json_scan_string(text: str, i: int) -> int:
+    j = i + 1
+    while j < len(text):
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == '"':
+            return j + 1
+        j += 1
+    raise ValueError("unterminated string")
+
+
+def _json_scan_value(text: str, i: int) -> int:
+    i = _json_skip_ws(text, i)
+    if i >= len(text):
+        raise ValueError("unexpected end of JSON")
+    if text[i] == '"':
+        return _json_scan_string(text, i)
+    if text[i] in "{[":
+        depth = 0
+        j = i
+        while j < len(text):
+            if text[j] == '"':
+                j = _json_scan_string(text, j)
+                continue
+            if text[j] in "{[":
+                depth += 1
+            elif text[j] in "}]":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+            j += 1
+        raise ValueError("unterminated container")
+    j = i
+    while j < len(text) and text[j] not in ",}] \t\r\n":
+        j += 1
+    return j
+
+
+def _json_object_entries(text: str, start: int) -> tuple[list[tuple[str, int, int]], int]:
+    """Top-level (key, value_start, value_end) entries of the object at ``start``."""
+    if text[start] != "{":
+        raise ValueError("expected object")
+    entries: list[tuple[str, int, int]] = []
+    i = _json_skip_ws(text, start + 1)
+    if i < len(text) and text[i] == "}":
+        return entries, i
+    while True:
+        i = _json_skip_ws(text, i)
+        if text[i] != '"':
+            raise ValueError("expected object key")
+        key_end = _json_scan_string(text, i)
+        key = json.loads(text[i:key_end])
+        i = _json_skip_ws(text, key_end)
+        if i >= len(text) or text[i] != ":":
+            raise ValueError("expected ':' in object")
+        value_start = _json_skip_ws(text, i + 1)
+        value_end = _json_scan_value(text, value_start)
+        entries.append((key, value_start, value_end))
+        i = _json_skip_ws(text, value_end)
+        if i < len(text) and text[i] == ",":
+            i += 1
+            continue
+        if i < len(text) and text[i] == "}":
+            return entries, i
+        raise ValueError("expected ',' or '}' in object")
+
+
+def _json_array_element_spans(text: str, start: int) -> list[tuple[int, int]]:
+    if text[start] != "[":
+        raise ValueError("expected array")
+    spans: list[tuple[int, int]] = []
+    i = _json_skip_ws(text, start + 1)
+    if i < len(text) and text[i] == "]":
+        return spans
+    while True:
+        elem_start = _json_skip_ws(text, i)
+        elem_end = _json_scan_value(text, elem_start)
+        spans.append((elem_start, elem_end))
+        i = _json_skip_ws(text, elem_end)
+        if i < len(text) and text[i] == ",":
+            i += 1
+            continue
+        if i < len(text) and text[i] == "]":
+            return spans
+        raise ValueError("expected ',' or ']' in array")
+
+
 def backfill_depends_on_file(path: Any) -> bool:
     """Add ``"depends_on": []`` to every step lacking the key; return True if changed.
 
     A file whose steps all carry the key is left untouched and returns False,
     so a second run is a byte-identical no-op. Handles a ``{"steps": [...]}``
-    document and a bare step list. Unreadable or non-JSON input fails loud.
+    document and a bare step list. Unreadable or non-JSON input, a missing
+    steps list, or a non-object step entry fails loud (E-INPUT).
+
+    Only the missing key is inserted into the existing text, so key order,
+    whitespace/pretty-printing, non-ASCII characters and any trailing
+    newline are preserved. The rewrite is atomic: the new text is written
+    to a temporary file in the same directory and ``os.replace``d over the
+    target, so a crash mid-write cannot corrupt the workbook.
     """
     target = Path(path)
     try:
-        doc = json.loads(target.read_text(encoding="utf-8"))
+        raw_text = target.read_text(encoding="utf-8")
+        doc = json.loads(raw_text)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
@@ -210,16 +344,72 @@ def backfill_depends_on_file(path: Any) -> bool:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: no steps list"
         )
-    changed = False
-    for step in steps:
-        if isinstance(step, dict) and "depends_on" not in step:
-            step["depends_on"] = []
-            changed = True
-    if not changed:
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"cannot backfill workbook {target}: step {index} is not an object",
+            )
+    missing = [i for i, step in enumerate(steps) if "depends_on" not in step]
+    if not missing:
         return False
-    target.write_bytes(
-        json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    )
+    try:
+        doc_start = _json_skip_ws(raw_text, 0)
+        if isinstance(doc, dict):
+            entries, _ = _json_object_entries(raw_text, doc_start)
+            steps_start = next(vs for k, vs, _ve in entries if k == "steps")
+        else:
+            steps_start = doc_start
+        spans = _json_array_element_spans(raw_text, steps_start)
+        if len(spans) != len(steps):
+            raise ValueError("steps array span mismatch")
+        insertions: list[tuple[int, str]] = []
+        for index in missing:
+            elem_start, _elem_end = spans[index]
+            entries, close = _json_object_entries(raw_text, elem_start)
+            if any(k == "depends_on" for k, _vs, _ve in entries):
+                continue
+            pos = close
+            while pos > elem_start and raw_text[pos - 1] in " \t\r\n":
+                pos -= 1
+            fragment = '"depends_on": []' if raw_text[pos - 1] == "{" else ', "depends_on": []'
+            insertions.append((pos, fragment))
+        if len(insertions) != len(missing):
+            raise ValueError("could not locate every step object to backfill")
+        new_text = raw_text
+        for pos, fragment in sorted(insertions, reverse=True):
+            new_text = new_text[:pos] + fragment + new_text[pos:]
+    except (ValueError, IndexError, StopIteration) as exc:
+        raise SwarmError(
+            ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
+        ) from exc
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        mode = None
+    tmp_name: str | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target.parent), prefix=target.name + ".", suffix=".tmp"
+        )
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(new_text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(tmp_name, mode)
+        os.replace(tmp_name, target)
+        tmp_name = None
+    except OSError as exc:
+        raise SwarmError(
+            ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
+        ) from exc
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
     return True
 
 
@@ -231,22 +421,46 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
 
     Returns one ``{path, line, text, match}`` dict per matching line, in file
     order (directories walk *.md/*.markdown/*.txt in sorted order).
+
+    Callers must not pass untrusted roots: only regular files are read,
+    symlinked directories and files are never followed (an explicitly
+    passed symlink is skipped), and undecodable/binary or unreadable
+    files are skipped rather than scanned with replacement characters.
+    The returned ``text`` is the full matching line, so treat results as
+    potentially sensitive content and do not log them verbatim for
+    untrusted inputs.
     """
     files: list[Path] = []
     for raw in paths:
         candidate = Path(raw)
+        if candidate.is_symlink():
+            continue
         if candidate.is_dir():
-            files.extend(
-                sorted(
-                    p for p in candidate.rglob("*")
-                    if p.is_file() and p.suffix.lower() in {".md", ".markdown", ".txt"}
+            walked: list[Path] = []
+            for root, dirs, names in os.walk(candidate, followlinks=False):
+                root_path = Path(root)
+                dirs[:] = sorted(
+                    d for d in dirs if not (root_path / d).is_symlink()
                 )
-            )
+                for name in sorted(names):
+                    p = root_path / name
+                    if p.is_symlink() or p.suffix.lower() not in {".md", ".markdown", ".txt"}:
+                        continue
+                    try:
+                        if not stat.S_ISREG(p.lstat().st_mode):
+                            continue
+                    except OSError:
+                        continue
+                    walked.append(p)
+            files.extend(sorted(walked))
         else:
             files.append(candidate)
     candidates: list[dict[str, Any]] = []
     for source in files:
-        text = source.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             match = _DEPENDENCY_PROSE.search(line)
             if match:
@@ -297,18 +511,54 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
         raise SwarmError(ErrorCode.E_CONTRACT, f"workbook digest mismatch: {ref.digest}")
     doc = json.loads(body.decode("utf-8"))
     steps_raw = doc.get("steps", []) if isinstance(doc, dict) else doc
-    steps = tuple(
-        WorkbookStep(
-            id=str(s["id"]),
-            tools=tuple(str(t) for t in s.get("tools", []) or []),
-            skills=tuple(str(t) for t in s.get("skills", []) or []),
-            checks=tuple(str(t) for t in s.get("checks", []) or []),
-            acceptance=str(s.get("acceptance", "") or ""),
-            guards=tuple(str(g) for g in s.get("guards", []) or []),
-            depends_on=tuple(str(d) for d in s.get("depends_on", []) or []),
+    if not isinstance(steps_raw, list):
+        raise SwarmError(ErrorCode.E_INPUT, "workbook steps must be a list")
+
+    def str_list(step: Any, field_name: str) -> tuple[str, ...]:
+        value = step.get(field_name, [])
+        if value is None:
+            return ()
+        if not isinstance(value, list):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"workbook step {step.get('id')!r} field {field_name!r} must be a list of strings",
+            )
+        result: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise SwarmError(
+                    ErrorCode.E_INPUT,
+                    f"workbook step {step.get('id')!r} field {field_name!r} entries must be strings, got {item!r}",
+                )
+            result.append(item)
+        return tuple(result)
+
+    parsed_steps: list[WorkbookStep] = []
+    for s in steps_raw:
+        if not isinstance(s, dict) or not isinstance(s.get("id"), str) or not s.get("id"):
+            raise SwarmError(
+                ErrorCode.E_INPUT, "workbook step needs a non-empty string id"
+            )
+        acceptance = s.get("acceptance", "")
+        if acceptance is None:
+            acceptance = ""
+        if not isinstance(acceptance, str):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"workbook step {s['id']!r} acceptance must be a string",
+            )
+        parsed_steps.append(
+            WorkbookStep(
+                id=s["id"],
+                tools=str_list(s, "tools"),
+                skills=str_list(s, "skills"),
+                checks=str_list(s, "checks"),
+                acceptance=acceptance,
+                guards=str_list(s, "guards"),
+                depends_on=str_list(s, "depends_on"),
+            )
         )
-        for s in steps_raw
-    )
+    steps = tuple(parsed_steps)
     from . import loop_contract
 
     for step in steps:

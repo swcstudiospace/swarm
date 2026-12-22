@@ -117,3 +117,76 @@ def test_prose_candidate_report_finds_planted_line_and_writes_nothing(tmp_path):
     report = format_prose_dependency_report(candidates)
     assert "notes.md:2:" in report and "depends on a" in report
     assert path.read_text() == original
+
+
+def test_long_dependency_chain_does_not_hit_recursion_limit():
+    from swarm.workbook import validate_step_dependencies
+
+    steps = tuple(
+        WorkbookStep(id=f"s{i}", depends_on=(f"s{i - 1}",) if i else ())
+        for i in range(5000)
+    )
+    validate_step_dependencies(steps)  # must not raise RecursionError
+    cyclic = steps[:-1] + (WorkbookStep(id="s4999", depends_on=("s0",)),)
+    with pytest.raises(SwarmError) as ei:
+        validate_step_dependencies(cyclic)
+    assert "cycle" in str(ei.value)
+
+
+def test_duplicate_step_id_refused_even_when_shadowed_step_has_unknown_dep():
+    from swarm.workbook import validate_step_dependencies
+
+    with pytest.raises(SwarmError) as ei:
+        validate_step_dependencies((
+            WorkbookStep(id="a", depends_on=("ghost",)),
+            WorkbookStep(id="a"),
+        ))
+    assert "duplicate" in str(ei.value)
+
+
+@pytest.mark.parametrize("bad", ["a", {"a": 1}, ["a", 1], [None]])
+def test_malformed_depends_on_types_refused_not_coerced(bad):
+    with pytest.raises(SwarmError):
+        _load([{"id": "a"}, {"id": "b", "depends_on": bad}])
+
+
+def test_malformed_guards_string_refused_not_coerced():
+    with pytest.raises(SwarmError):
+        _load([{"id": "a", "guards": "workbook.evidence-required"}])
+
+
+def test_backfill_preserves_formatting_and_fails_loud_on_non_object(tmp_path):
+    path = tmp_path / "wb.json"
+    original = (
+        '{\n  "steps": [\n    {\n      "id": "a",\n      "acceptance": "café"\n    },\n'
+        '    {\n      "id": "b",\n      "depends_on": [\n        "a"\n      ]\n    }\n  ]\n}\n'
+    )
+    path.write_text(original, encoding="utf-8")
+    assert backfill_depends_on_file(path) is True
+    text = path.read_text(encoding="utf-8")
+    assert text.endswith("\n") and "café" in text and "\\u00e9" not in text
+    assert '\n  "steps"' in text and '"id": "a",\n      "acceptance": "café", "depends_on": []' in text
+    assert json.loads(text)["steps"][0]["depends_on"] == []
+    assert [p.name for p in tmp_path.iterdir()] == ["wb.json"]  # no temp leftovers
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"steps": ["nope"]}')
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(bad)
+    assert bad.read_text() == '{"steps": ["nope"]}'
+
+
+def test_prose_scan_skips_symlinks_and_binary(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("x depends on y\n")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "real.md").write_text("real depends on it\n")
+    (root / "bin.md").write_bytes(b"\xff\xfe depends on z\n")
+    try:
+        (root / "linkdir").symlink_to(outside, target_is_directory=True)
+        (root / "link.md").symlink_to(outside / "secret.md")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    candidates = find_dependency_prose_candidates([root, root / "link.md"])
+    assert [c["path"] for c in candidates] == [str(root / "real.md")]
