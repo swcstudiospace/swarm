@@ -45,7 +45,7 @@ from .clock import SYSTEM_CLOCK, Clock
 from .errors import ErrorCode, SwarmError
 from .lifecycle import (RunEvent, RunState, TERMINAL_STATES, WAIT_BUS, WAIT_DEPENDENCY, WAIT_FOREIGN, WAIT_INPUT,
                         WAIT_KIND_OF_STATE, WAIT_KINDS, WAIT_PLANE, WAIT_REALM, _KIND_EDGES,
-                        _canonical_wait_kind, from_task_state, is_terminal, next_state)
+                        _canonical_wait_kind, _safe_str, from_task_state, is_terminal, next_state)
 from .paths import swarm_dir
 from .redact import redact_text
 from . import runlog
@@ -713,7 +713,7 @@ class Telemetry:
                 except Exception:  # noqa: BLE001 - exotic __repr__ must not mask the contract error
                     _wr = f"<{type(wait_kind).__name__}>"
                 raise SwarmError(ErrorCode.E_CONTRACT, f"unknown wait_kind {_wr}; expected one of {list(WAIT_KINDS)}",
-                                 wait_kind=str(wait_kind))
+                                 wait_kind=_safe_str(wait_kind))
             wait_kind = canonical
         before = run.state
         recorded = run.wait_kind if before is RunState.WAITING else None

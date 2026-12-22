@@ -221,11 +221,9 @@ def test_registry_pins_the_realm_kind_and_event():
 
 
 def test_pre_existing_lifecycle_table_is_unchanged():
-    intact = {("waiting", "deps_satisfied", "dependency"): "queued",
-              ("waiting", "cancel", None): "cancelled",
+    intact = {("waiting", "cancel", None): "cancelled",
               ("waiting", "deadline_exceeded", None): "timed_out",
               ("waiting", "finish_error", None): "failed",
-              ("waiting", "input_received", "input"): "running",
               ("queued", "slot_acquired", None): "starting",
               ("queued", "cancel", None): "cancelled",
               ("queued", "deadline_exceeded", None): "timed_out",
@@ -245,6 +243,11 @@ def test_pre_existing_lifecycle_table_is_unchanged():
               ("handing_off", "deadline_exceeded", None): "timed_out"}
     for (state, event, kind), target in intact.items():
         assert next_state(state, event, wait_kind=kind).value == target
+    # F-16: deps/input resolutions go via await_* refinement from legacy waiting.
+    assert next_state(next_state("waiting", "await_dependency", wait_kind="dependency"),
+                      "deps_satisfied", wait_kind="dependency").value == "queued"
+    assert next_state(next_state("waiting", "await_input", wait_kind="input"),
+                      "input_received", wait_kind="input").value == "running"
     assert len(TRANSITIONS) == 56  # pre-existing rows + U1 wait-kind edges (entries, direct+kind resolutions, kind exits)
     assert [s.value for s in RunState] == ["waiting", "waiting_dependency", "waiting_input", "waiting_realm",
                                            "waiting_foreign", "waiting_bus", "waiting_plane", "queued", "starting",

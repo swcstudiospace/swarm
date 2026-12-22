@@ -320,7 +320,8 @@ def test_lifecycle_wait_kind_gate_survives_shared_guard():
     assert fsm.allowed(RUN_FSM_EVENT_TABLE, RunState.WAITING, RunEvent.DEPS_SATISFIED) is True
     assert (RunState.WAITING, RunEvent.DEPS_SATISFIED) in RUN_TRANSITIONS
     assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="input") is False
-    assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="dependency") is True
+    assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="dependency") is False
+    assert next_state(next_state(RunState.WAITING, RunEvent.AWAIT_DEPENDENCY, wait_kind="dependency"), RunEvent.DEPS_SATISFIED, wait_kind="dependency") is RunState.QUEUED
     # F-16: no direct resolution from legacy `waiting`, with any kind.
     assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is False
     assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED) is False
