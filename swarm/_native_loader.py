@@ -11,11 +11,13 @@ import importlib
 import os
 import struct
 import sys
+import warnings
 from pathlib import Path
 from types import ModuleType
 
 _MODULE = "swarm._native"
 _MISSING_TEXT = f"No module named '{_MODULE}'"
+_MISSING_ATTR = object()
 
 PURE_PYTHON_ENV = "SWARM_PURE_PYTHON"
 
@@ -67,12 +69,14 @@ def check_native_version(module: ModuleType, expected: str = NATIVE_API_VERSION)
     that raises. It never selects an artifact, so the debug ``.so`` default
     import (HITL-12) is unchanged.
     """
-    getter = getattr(module, "native_api_version", None)
-    if not callable(getter):
-        raise NativeVersionMismatchError(expected, None)
     try:
+        getter = getattr(module, "native_api_version", None)
+        if not callable(getter):
+            raise NativeVersionMismatchError(expected, None)
         actual = getter()
-    except Exception as exc:
+    except NativeVersionMismatchError:
+        raise
+    except BaseException as exc:
         raise NativeVersionMismatchError(expected, f"<native_api_version raised {type(exc).__name__}: {exc}>") from exc
     if actual != expected:
         raise NativeVersionMismatchError(expected, actual)
@@ -85,6 +89,13 @@ def load_native() -> ModuleType:
     After a successful import the module version handshake runs outside the
     ImportError wrap below, so a stale binary fails loudly with
     ``NativeVersionMismatchError`` instead of the generic install hint.
+
+    Backward compatibility: a legacy binary with no ``native_api_version``
+    attribute at all (built before the handshake existed) is warned about
+    and accepted — existing deployments that upgrade only the Python package
+    degrade gracefully (engines feature-detect) instead of breaking at
+    import. A present-but-wrong/raising getter still fails via
+    ``check_native_version``.
     """
     try:
         module = importlib.import_module(_MODULE)
@@ -92,6 +103,19 @@ def load_native() -> ModuleType:
         if str(exc) == _MISSING_TEXT:
             raise ImportError(_INSTALL_HINT) from None
         raise ImportError(f"{_INSTALL_HINT} Import failed with: {exc}") from exc
+    try:
+        getter = getattr(module, "native_api_version", _MISSING_ATTR)
+    except BaseException:
+        getter = None  # attribute lookup raised; check_native_version wraps it
+    if getter is _MISSING_ATTR:
+        warnings.warn(
+            "swarm._native has no native_api_version (legacy pre-handshake build); "
+            "accepting it for backward compatibility — rebuild and reinstall the "
+            "extension (`pip install -e .` or `maturin develop`) to silence this warning.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return module
     check_native_version(module)
     return module
 

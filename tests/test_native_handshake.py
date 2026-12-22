@@ -94,3 +94,55 @@ def test_load_native_checks_the_handshake_after_import(monkeypatch: pytest.Monke
     monkeypatch.setattr(loader.importlib, "import_module", lambda _name: bad)
     with pytest.raises(loader.NativeVersionMismatchError):
         loader.load_native()
+
+
+def test_handshake_wraps_getattr_and_getter_base_exceptions() -> None:
+    from swarm._native_loader import NativeVersionMismatchError, check_native_version
+
+    class Exploding:
+        def __getattr__(self, name: str) -> object:
+            raise RuntimeError("boom")
+
+    with pytest.raises(NativeVersionMismatchError):
+        check_native_version(Exploding())  # type: ignore[arg-type]
+
+    def raise_interrupt() -> str:
+        raise KeyboardInterrupt
+
+    with pytest.raises(NativeVersionMismatchError):
+        check_native_version(SimpleNamespace(native_api_version=raise_interrupt))
+
+
+def test_load_native_legacy_missing_getter_warns_and_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+    import swarm._native_loader as loader
+
+    legacy = SimpleNamespace()
+    monkeypatch.setattr(loader.importlib, "import_module", lambda _name: legacy)
+    with pytest.warns(UserWarning, match="native_api_version"):
+        assert loader.load_native() is legacy
+
+
+def test_rust_registration_requires_add_function_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gen = _load_generator()
+    lib_rs = tmp_path / "lib.rs"
+    monkeypatch.setattr(gen, "NATIVE_LIB_RS", lib_rs)
+    lib_rs.write_text("// native_api_version mentioned in a comment\nconst X: &str = \"native_api_version\";\n", encoding="utf-8")
+    assert gen._rust_registers_native_api_version() is False
+    lib_rs.write_text("m.add_function(wrap_pyfunction!(native_api_version, m)?)?;\n", encoding="utf-8")
+    assert gen._rust_registers_native_api_version() is True
+
+
+def test_main_check_fails_without_runtime_but_regenerate_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    gen = _load_generator()
+    monkeypatch.setattr(gen, "probe_runtime_names", lambda: None)
+    assert gen.main([]) == 0
+    assert gen.main(["--check"]) == 1
+
+
+def test_load_runtime_module_prefers_normal_import(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    gen = _load_generator()
+    sentinel = SimpleNamespace()
+    monkeypatch.setattr(gen, "STUB_PATH", tmp_path / "_native.pyi")
+    (tmp_path / "_native.bogus.so").write_bytes(b"not a real extension")
+    monkeypatch.setattr(gen.importlib, "import_module", lambda _name: sentinel)
+    assert gen._load_runtime_module() is sentinel

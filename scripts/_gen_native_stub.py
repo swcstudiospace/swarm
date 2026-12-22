@@ -21,8 +21,9 @@ from __future__ import annotations
 import ast
 import importlib
 import importlib.util
+import re
 import sys
-from importlib.machinery import ExtensionFileLoader
+from importlib.machinery import EXTENSION_SUFFIXES, ExtensionFileLoader
 from pathlib import Path
 from types import ModuleType
 
@@ -370,25 +371,31 @@ def check_stub(path: Path = STUB_PATH) -> list[str]:
 def _load_runtime_module() -> ModuleType | None:
     """Load the built extension for ``dir()`` probing, or None when unavailable.
 
-    A ``swarm/_native*.so`` next to the stub is loaded directly as ``_native``:
-    importing it as ``swarm._native`` would run ``swarm/__init__`` and its
-    version handshake, which a stale binary (pre-``native_api_version``)
-    rightly fails. Falls back to a normal import (installed wheel)."""
-    for candidate in sorted(STUB_PATH.parent.glob("_native*.so")):
+    The normal import path is preferred. Only if it fails (e.g. a stale
+    binary failing ``swarm/__init__``'s handshake) is a ``swarm/_native*.so``
+    next to the stub loaded directly as ``_native``, and then only the
+    first file matching this interpreter's ``EXTENSION_SUFFIXES`` — a
+    wrong-ABI candidate is never exec'd, and a failed exec does not fall
+    through to further candidates (partial PyO3 side effects may persist)."""
+    try:
+        return importlib.import_module("swarm._native")
+    except Exception:
+        pass
+    for suffix in EXTENSION_SUFFIXES:
+        candidate = STUB_PATH.parent / f"_native{suffix}"
+        if not candidate.exists():
+            continue
         try:
             loader = ExtensionFileLoader("_native", str(candidate))
             spec = importlib.util.spec_from_loader("_native", loader)
             if spec is None:
-                continue
+                return None
             module = importlib.util.module_from_spec(spec)
             loader.exec_module(module)
             return module
         except Exception:
-            continue
-    try:
-        return importlib.import_module("swarm._native")
-    except Exception:
-        return None
+            return None
+    return None
 
 
 def probe_runtime_names() -> frozenset[str] | None:
@@ -401,9 +408,12 @@ def probe_runtime_names() -> frozenset[str] | None:
 
 def _rust_registers_native_api_version() -> bool:
     try:
-        return "native_api_version" in NATIVE_LIB_RS.read_text(encoding="utf-8")
+        text = NATIVE_LIB_RS.read_text(encoding="utf-8")
     except OSError:
         return False
+    return re.search(
+        r"m\.add_function\s*\(\s*wrap_pyfunction!\s*\(\s*native_api_version\s*[,)]", text
+    ) is not None
 
 
 def reconcile_runtime(runtime_names: frozenset[str]) -> list[str]:
@@ -421,8 +431,8 @@ def reconcile_runtime(runtime_names: frozenset[str]) -> list[str]:
 def _report_reconciliation() -> list[str]:
     runtime = probe_runtime_names()
     if runtime is None:
-        print("runtime probe: swarm._native not importable here; reconciliation skipped")
-        return []
+        print("runtime probe: swarm._native not importable here; reconciliation unavailable", file=sys.stderr)
+        return ["swarm._native not importable (runtime probe unavailable)"]
     unexplained = reconcile_runtime(runtime)
     if unexplained:
         print(f"runtime probe: UNEXPLAINED export delta vs template: {unexplained}", file=sys.stderr)
@@ -450,7 +460,8 @@ def main(argv: list[str]) -> int:
     else:
         STUB_PATH.write_text(rendered, encoding="utf-8")
         print(f"wrote {STUB_PATH}")
-    return 1 if _report_reconciliation() else 0
+    _report_reconciliation()  # warn-only here: regeneration succeeded
+    return 0
 
 
 if __name__ == "__main__":
