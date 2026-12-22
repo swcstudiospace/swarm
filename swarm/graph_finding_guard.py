@@ -199,6 +199,7 @@ def verify_finding(finding: dict[str, Any], *, key: str | bytes | None = None) -
 
 def anchor_signed_finding(
     signed_finding: dict[str, Any], *, client: HitlLedgerClient, approver: str,
+    approver_proof: str | None = None,
 ) -> Any:
     """Anchor one verified finding through the existing HITL client seam.
 
@@ -220,6 +221,7 @@ def anchor_signed_finding(
         item_id=f"graph-finding:{fid}",
         answer=f"sig:{sig}",
         approver=approver,
+        approver_proof=approver_proof,
         idempotency_key=f"graph-finding:{fid}:{sig[:16]}",
     ))
 
@@ -261,7 +263,10 @@ def require_phase_exit(
     anchored = False
     if hitl_client is not None:
         assert approver is not None  # checked above
+        from .hitl_ledger_store import approval_token
+
+        proof = approval_token(key_bytes, approver)
         for finding in findings:
-            anchor_signed_finding(finding, client=hitl_client, approver=approver)
+            anchor_signed_finding(finding, client=hitl_client, approver=approver, approver_proof=proof)
         anchored = True
     return PhaseExitReceipt(verified_finding_ids=tuple(verified), anchored=anchored)
