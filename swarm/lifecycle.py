@@ -398,9 +398,9 @@ def allowed_events(state: RunState | str, *, wait_kind: str | None = None) -> li
             _ek = _ENTRY_EVENTS[ev]
             if wait_kind is not None and wait_kind != _ek:
                 continue
-        # F-16: resolutions are never advertised from legacy `waiting`
-        # (refine via `await_*` into the kind state first).
-        if st is RunState.WAITING and ev in _RESOLUTION_EVENTS:
+        # Direct resolutions from legacy `waiting` (F-35 contract) are
+        # advertised only with the matching kind; omission hides them.
+        if st is RunState.WAITING and ev in _RESOLUTION_EVENTS and wait_kind != need:
             continue
         # Kind states: only the resolution event is kind-scoped (cancel /
         # deadline / finish_error stay kind-agnostic, mirroring `waiting`).
@@ -426,18 +426,15 @@ def can_transition(state: RunState | str, event: RunEvent | str, *, wait_kind: s
         wait_kind = _check_wait_kind(wait_kind)
     except SwarmError:
         return False
+    if st is RunState.WAITING and ev in _RESOLUTION_EVENTS:
+        # F-35: the documented direct contract -- a resolution from
+        # legacy `waiting` is legal with its matching wait_kind (stateful
+        # callers such as telemetry additionally bind the recorded kind).
+        # Not a TRANSITIONS row, so the registry table is unchanged.
+        return wait_kind == _WAIT_KIND_REQUIRED.get(ev)
     if not _fsm_allowed(_FSM_EVENT_TABLE, st, ev):
         return False
     if st is RunState.WAITING:
-        # F-16: a resolution event is never legal directly from legacy
-        # `waiting`, whatever caller-asserted kind is supplied -- the
-        # kind is not bound to the state there, so any kind's caller
-        # could resolve it. Refine first via the matching `await_*`
-        # entry into the kind state (whose own kind then binds the
-        # resolution), or let a stateful caller holding the recorded
-        # kind synthesise that refinement (telemetry does).
-        if ev in _RESOLUTION_EVENTS:
-            return False
         need = _WAIT_KIND_REQUIRED.get(ev)
         if need is not None and wait_kind != need:
             return False
@@ -471,9 +468,7 @@ def next_state(state: RunState | str, event: RunEvent | str, *, wait_kind: str |
         why = ""
         if st is RunState.WAITING and ev in _RESOLUTION_EVENTS:
             _rk = _WAIT_KIND_REQUIRED.get(ev)
-            why = (f" (resolution from 'waiting' requires refining via "
-                   f"{_KIND_EDGES[_rk][0].value!r} with wait_kind={_rk!r} into "
-                   f"{WAIT_KIND_STATES[_rk].value!r} first)") if _rk else ""
+            why = f" (resolution from 'waiting' requires wait_kind={_rk!r}, got {wait_kind!r})" if _rk else ""
         elif st is RunState.WAITING and ev in _WAIT_KIND_REQUIRED and (st, ev) in TRANSITIONS:
             why = f" (event requires wait_kind={_WAIT_KIND_REQUIRED[ev]!r}, got {wait_kind!r})"
         elif WAIT_KIND_OF_STATE.get(st) is not None and ev is _KIND_EDGES[WAIT_KIND_OF_STATE[st]][1] \
@@ -485,7 +480,9 @@ def next_state(state: RunState | str, event: RunEvent | str, *, wait_kind: str |
             f"allowed events: {allowed or 'none (terminal state)'}",
             state=st.value, event=ev.value, allowed=allowed, wait_kind=wait_kind,
         )
-    target = TRANSITIONS[(st, ev)]
+    target = TRANSITIONS.get((st, ev))
+    if target is None:  # direct waiting resolution (F-35), gated above
+        target = _KIND_EDGES[_WAIT_KIND_REQUIRED[ev]][2]
     kind = WAIT_KIND_OF_STATE.get(target)
     if kind is not None and count_entry:
         with _WAIT_KIND_COUNTS_LOCK:
@@ -542,13 +539,9 @@ def from_task_state(task_state: str, *, deps_met: bool = True, wait_kind: str | 
     if name is None:
         raise SwarmError(ErrorCode.E_CONTRACT, f"task_state must be a string, got {type(task_state).__name__}")
     if name not in ("CREATED", "VALIDATED", "PLANNED", "RETRY", "CHANGES_REQUESTED", *_TASK_TO_RUN):
-        # F-28: unknown task states fail closed explicitly (never a silent
-        # WAITING default); display-only callers catch E_CONTRACT and fall
-        # back to `waiting` for display (observability/telemetry/oracle).
-        raise SwarmError(ErrorCode.E_CONTRACT,
-                         f"unknown task_state {_safe_repr(task_state)}; known: "
-                         f"{sorted(set(_TASK_TO_RUN) | {'CREATED', 'VALIDATED', 'PLANNED', 'RETRY', 'CHANGES_REQUESTED'})}",
-                         state=_safe_str(task_state))
+        # F-33: unknown task states keep the legacy WAITING default
+        # (exotic non-string values still refuse above via _canonical).
+        pass
     wait_kind = _check_wait_kind(wait_kind)
     if name == "PLANNED" or name == "RETRY":
         base = RunState.QUEUED if deps_met else RunState.WAITING
@@ -562,18 +555,19 @@ def from_task_state(task_state: str, *, deps_met: bool = True, wait_kind: str | 
                          f"wait_kind {_safe_repr(wait_kind)} refines only a 'waiting' projection; "
                          f"task_state {name!r} projects to {base.value!r}",
                          wait_kind=_safe_str(wait_kind))
-    if base is RunState.WAITING and wait_kind is None:
-        # F-15: a kind-less projection collapses a kind-scoped wait to
-        # legacy `waiting` -- no per-kind deadline can be re-derived
-        # (`wait_deadline_s(WAITING)` refuses) and the kind binding is
-        # lost. Restart/projection paths must carry the concrete kind
-        # (as `swarm.fsm_map.persist_state` already requires); purely
-        # observational callers that only display the projection catch
-        # this and fall back to `waiting` for display.
-        raise SwarmError(ErrorCode.E_CONTRACT,
-                         f"task_state {name!r} projects to legacy 'waiting' and requires a concrete "
-                         "wait_kind; a kind-less projection would collapse a kind-scoped wait "
-                         "(no per-kind deadline)")
     if base is RunState.WAITING and wait_kind is not None:
+        # F-31: derivable kinds bind outright (BLOCKED/PLANNED-unmet ->
+        # dependency, CHANGES_REQUESTED -> input); a relabelled kind
+        # refuses instead of yielding a bypassing kind state.
+        _derivable = {"BLOCKED": WAIT_DEPENDENCY, "CHANGES_REQUESTED": WAIT_INPUT}.get(name)
+        if name in ("PLANNED", "RETRY") and not deps_met:
+            _derivable = WAIT_DEPENDENCY
+        if _derivable is not None and wait_kind != _derivable:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"wait_kind {wait_kind!r} does not bind task_state {name!r}; its derivable kind is {_derivable!r}",
+                             wait_kind=wait_kind)
         return WAIT_KIND_STATES[wait_kind]
+    # F-33: kind-less waiting projections return legacy WAITING (the
+    # pre-existing display/projection contract); persistence strictness
+    # lives in fsm_map.persist_state/restore_state, not here.
     return base

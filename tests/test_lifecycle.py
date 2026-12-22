@@ -268,26 +268,24 @@ class TestFromTaskState:
     @pytest.mark.parametrize("task_state", [t.value for t in TaskState])
     def test_mapping(self, task_state):
         if self.EXPECTED_MAP[task_state] == "waiting":
-            # F-15: kind-less waiting projections refuse; carry a kind.
-            with pytest.raises(SwarmError):
-                from_task_state(task_state)
-            assert from_task_state(task_state, wait_kind="input") is RunState.WAITING_INPUT
+            # F-33: kind-less waiting projections return legacy WAITING.
+            assert from_task_state(task_state) is RunState.WAITING
+            _k = {"BLOCKED": "dependency", "CHANGES_REQUESTED": "input"}.get(task_state, "input")
+            assert from_task_state(task_state, wait_kind=_k) is RunState(f"waiting_{_k}")
             return
         assert from_task_state(task_state) is RunState(self.EXPECTED_MAP[task_state])
         assert from_task_state(TaskState(task_state)) is RunState(self.EXPECTED_MAP[task_state])
 
     @pytest.mark.parametrize("task_state", ["PLANNED", "RETRY"])
     def test_unmet_deps_wait(self, task_state):
-        with pytest.raises(SwarmError):
-            from_task_state(task_state, deps_met=False)
+        assert from_task_state(task_state, deps_met=False) is RunState.WAITING
         assert from_task_state(task_state, deps_met=False, wait_kind="dependency") is RunState.WAITING_DEPENDENCY
 
     @pytest.mark.parametrize("task_state", [t.value for t in TaskState if t.value not in ("PLANNED", "RETRY")])
     def test_deps_met_flag_only_affects_planned_and_retry(self, task_state):
         if self.EXPECTED_MAP[task_state] == "waiting":
             for met in (False, True):
-                with pytest.raises(SwarmError):
-                    from_task_state(task_state, deps_met=met)
+                assert from_task_state(task_state, deps_met=met) is RunState.WAITING
             return
         assert from_task_state(task_state, deps_met=False) is from_task_state(task_state, deps_met=True)
 
@@ -319,14 +317,13 @@ class TestFromTaskState:
             assert ei.value.code == ErrorCode.E_CONTRACT
         # a lying __eq__ cannot alias: only the underlying plain str counts
         # (F-15: unknown/BLOCKED/PLANNED-unmet projections need a kind now)
-        with pytest.raises(SwarmError):
-            from_task_state(_LyingStr("napping"))
+        assert from_task_state(_LyingStr("napping")) is RunState.WAITING
         assert from_task_state(_LyingStr("DONE")) is RunState.COMPLETED
+        assert from_task_state(_BenignStr("BLOCKED")) is RunState.WAITING
+        assert from_task_state(_BenignStr("PLANNED"), deps_met=False) is RunState.WAITING
+        assert from_task_state(_BenignStr("CREATED"), wait_kind="bus") is RunState.WAITING_BUS
         with pytest.raises(SwarmError):
-            from_task_state(_BenignStr("BLOCKED"))
-        with pytest.raises(SwarmError):
-            from_task_state(_BenignStr("PLANNED"), deps_met=False)
-        assert from_task_state(_BenignStr("BLOCKED"), wait_kind="bus") is RunState.WAITING_BUS
+            from_task_state(_BenignStr("BLOCKED"), wait_kind="bus")
 
     def test_wait_kind_on_non_waiting_projection_rejected(self):
         # F-21: a valid kind whose projection is not `waiting` fails closed

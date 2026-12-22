@@ -291,12 +291,8 @@ def readiness(task_state: Any, *, wait_kind: Any = None) -> dict[str, str]:
     row = dict(MAPPING[name])
     kind = _resolve_wait_kind(wait_kind)
     _require_waiting_row(name, kind)
-    if kind is None and MAPPING[name]["run"] == "waiting":
-        # F-26: a waiting row without a bound kind is legacy unsorted
-        # `waiting` (no per-kind deadline); display callers must refine.
-        raise ValueError(
-            f"task_state {name!r} is a 'waiting' row and requires a concrete "
-            "wait_kind; kind-less readiness would return legacy 'waiting'")
+    # F-34: kind-less readiness returns the legacy row (display contract);
+    # persist_state/restore_state remain strict about concrete kinds.
     if kind is not None:
         row["run"] = WAIT_KIND_RUN_STATES[kind]
     return row

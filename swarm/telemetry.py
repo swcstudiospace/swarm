@@ -734,7 +734,7 @@ class Telemetry:
                 if recorded != res_kind or (wait_kind is not None and wait_kind != res_kind):
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"resolution {ev.value!r} from 'waiting' requires recorded wait_kind {res_kind!r}, got recorded={recorded!r} caller={wait_kind!r}",
-                                     wait_kind=_safe_str(wait_kind))
+                                     wait_kind=_safe_str(wait_kind) if wait_kind is not None else None)
                 refined = next_state(before, _KIND_EDGES[res_kind][0], wait_kind=res_kind, count_entry=False)
                 after = next_state(refined, ev, wait_kind=res_kind)
             elif entry_kind is not None:
@@ -742,7 +742,7 @@ class Telemetry:
                         or (wait_kind is None and recorded != entry_kind):
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"refining 'waiting' via {ev.value!r} requires recorded wait_kind {entry_kind!r} (or a matching caller kind), got recorded={recorded!r} caller={wait_kind!r}",
-                                     wait_kind=_safe_str(wait_kind))
+                                     wait_kind=_safe_str(wait_kind) if wait_kind is not None else None)
                 after = next_state(before, ev, wait_kind=entry_kind)
         if after is None and ev is not None and before in WAIT_KIND_OF_STATE:
             kind_of_before = WAIT_KIND_OF_STATE[before]
@@ -750,7 +750,7 @@ class Telemetry:
                 if wait_kind is not None and wait_kind != kind_of_before:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"resolution {ev.value!r} from {kind_of_before!r} state requires wait_kind {kind_of_before!r}, got {wait_kind!r}",
-                                     wait_kind=_safe_str(wait_kind))
+                                     wait_kind=_safe_str(wait_kind) if wait_kind is not None else None)
                 after = next_state(before, ev, wait_kind=kind_of_before)
         if after is None:
             after = next_state(before, event, wait_kind=recorded if before is RunState.WAITING else wait_kind)
@@ -758,7 +758,7 @@ class Telemetry:
         run.state = after
         run.state_mono = now
         if after is RunState.WAITING:
-            run.wait_kind = wait_kind or recorded or WAIT_INPUT
+            run.wait_kind = wait_kind or recorded  # F-32: never fabricate a kind
         elif after in WAIT_KIND_OF_STATE:
             run.wait_kind = WAIT_KIND_OF_STATE[after]
         else:

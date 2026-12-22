@@ -215,13 +215,17 @@ def test_restart_fixture_re_derives_identical_readiness(task_state):
         with pytest.raises(ValueError):
             fsm_map.restore_state(json.loads(json.dumps(
                 {"table_version": "1", "task_state": task_state, "wait_kind": None})))
-        kind_saved = fsm_map.persist_state(task_state, wait_kind="bus")
-        assert kind_saved == {"table_version": "1", "task_state": task_state, "wait_kind": "bus"}
+        # F-36: select the derivable kind per task (BLOCKED/CHANGES_REQUESTED bind).
+        kind = {"BLOCKED": "dependency", "CHANGES_REQUESTED": "input"}.get(task_state, "bus")
+        kind_saved = fsm_map.persist_state(task_state, wait_kind=kind)
+        assert kind_saved == {"table_version": "1", "task_state": task_state, "wait_kind": kind,
+                              "snapshot_digest": fsm_map._snapshot_digest(task_state, kind)}
         assert fsm_map.restore_state(json.loads(json.dumps(kind_saved))) == fsm_map.readiness(
-            task_state, wait_kind="bus")
+            task_state, wait_kind=kind)
         return
     saved = fsm_map.persist_state(task_state)
-    assert saved == {"table_version": "1", "task_state": task_state}
+    assert saved == {"table_version": "1", "task_state": task_state,
+                     "snapshot_digest": fsm_map._snapshot_digest(task_state, None)}
     restored = fsm_map.restore_state(json.loads(json.dumps(saved)))
     assert restored == fsm_map.readiness(task_state) == fsm_map.MAPPING[task_state]
     assert fsm_map.restore_state(json.loads(json.dumps(saved))) == fsm_map.restore_state(dict(saved))
