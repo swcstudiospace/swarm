@@ -16,18 +16,23 @@ from swarm.hitl_ledger_store import (
     HitlLedgerStore,
     HitlStoreCorruptError,
     AnswerRequest,
+    approval_token,
     parity_report,
 )
 
 
-_KEY = "test-signing-key-0123456789abcdef"
+_KEY = "runtime-signing-key-9f27c1a8b4d64e01"
 _APPROVERS = {"alice", "bob", "tester", "approver", "mallory"}
+
+
+def _proof(name: str) -> str:
+    return approval_token(_KEY, name)
 
 
 def _store(tmp_path: Path) -> HitlLedgerStore:
     return HitlLedgerStore(
         tmp_path / "hitl.jsonl", signing_key=_KEY,
-        authorized_approvers=_APPROVERS, migrator="alice",
+        authorized_approvers=_APPROVERS, migrator="alice", migrator_proof=_proof("alice"),
     )
 
 
@@ -56,7 +61,8 @@ def test_gate_view_parity_blocks_then_unblocks(tmp_path: Path):
     with pytest.raises(SwarmError):
         gate(store.ledger_view(), blocking_phase)
     for item_id in open_blocking_ids(ledger, blocking_phase):
-        store.record_answer(item_id, "answered in test", "tester", f"key-{item_id}")
+        store.record_answer(item_id, "answered in test", "tester", f"key-{item_id}",
+                            approver_proof=_proof("tester"))
     gate(store.ledger_view(), blocking_phase)  # no longer blocked
     assert not parity_report(ledger, store).equal  # views now legitimately diverge
 
@@ -72,7 +78,7 @@ def test_record_answer_exactly_one_under_thread_hammer(tmp_path: Path):
         try:
             results.append(
                 HitlLedgerStore(path, signing_key=_KEY, authorized_approvers=_APPROVERS).record_answer(
-                    "HITL-01", "answer", "approver", "shared-key")
+                    "HITL-01", "answer", "approver", "shared-key", approver_proof=_proof("approver"))
             )
         except BaseException as exc:  # noqa: BLE001 - collected and asserted below
             errors.append(exc)
@@ -94,8 +100,8 @@ def test_record_answer_exactly_one_under_thread_hammer(tmp_path: Path):
 def test_second_distinct_key_for_answered_item_returns_winner(tmp_path: Path):
     store = _store(tmp_path)
     store.migrate_ledger(default_ledger())
-    first = store.record_answer("HITL-01", "yes", "alice", "k1")
-    second = store.record_answer("HITL-01", "no", "bob", "k2")
+    first = store.record_answer("HITL-01", "yes", "alice", "k1", approver_proof=_proof("alice"))
+    second = store.record_answer("HITL-01", "no", "bob", "k2", approver_proof=_proof("bob"))
     assert second.already_recorded
     assert (second.seq, second.hash, second.answer, second.approver) == (
         first.seq, first.hash, first.answer, first.approver,
@@ -111,9 +117,11 @@ def test_answer_for_migrated_answered_item_returns_snapshot_winner(tmp_path: Pat
     store.migrate_ledger(ledger)
     already = next(i for i in ledger.items if i.status == "ANSWERED")
     with pytest.raises(SwarmError) as excinfo:  # differing payload conflicts, not silent winner
-        store.record_answer(already.id, "override attempt", "alice", "k-override")
+        store.record_answer(already.id, "override attempt", "alice", "k-override",
+                            approver_proof=_proof("alice"))
     assert excinfo.value.code is ErrorCode.E_POLICY
-    decision = store.record_answer(already.id, already.answer, "alice", "k-same")
+    decision = store.record_answer(already.id, already.answer, "alice", "k-same",
+                                   approver_proof=_proof("alice"))
     assert decision.already_recorded and decision.answer == already.answer
     assert not [r for r in store.records() if r.kind == "answer"]
 
@@ -122,8 +130,8 @@ def test_retry_same_key_returns_same_decision_without_append(tmp_path: Path):
     store = _store(tmp_path)
     store.migrate_ledger(default_ledger())
     n0 = len(store.records())
-    first = store.record_answer("HITL-02", "go", "alice", "retry-key")
-    again = store.record_answer("HITL-02", "go", "alice", "retry-key")
+    first = store.record_answer("HITL-02", "go", "alice", "retry-key", approver_proof=_proof("alice"))
+    again = store.record_answer("HITL-02", "go", "alice", "retry-key", approver_proof=_proof("alice"))
     assert again.already_recorded
     assert (again.seq, again.hash) == (first.seq, first.hash)
     assert len(store.records()) == n0 + 1
@@ -139,7 +147,7 @@ def test_invalid_input_is_typed_e_input(tmp_path: Path):
         ("HITL-99", "yes", "alice", "k"),
     ]:
         with pytest.raises(SwarmError) as excinfo:
-            store.record_answer(*args)
+            store.record_answer(*args, approver_proof=_proof(args[2]))
         assert excinfo.value.code is ErrorCode.E_INPUT
     assert not [r for r in store.records() if r.kind == "answer"]
 
@@ -147,7 +155,7 @@ def test_invalid_input_is_typed_e_input(tmp_path: Path):
 def test_tampered_record_fails_chain_verification(tmp_path: Path):
     store = _store(tmp_path)
     store.migrate_ledger(default_ledger())
-    store.record_answer("HITL-01", "yes", "alice", "k1")
+    store.record_answer("HITL-01", "yes", "alice", "k1", approver_proof=_proof("alice"))
     path = tmp_path / "hitl.jsonl"
     path.write_text(path.read_text(encoding="utf-8").replace('"yes"', '"tampered"'), encoding="utf-8")
     with pytest.raises(HitlStoreCorruptError) as excinfo:
@@ -165,7 +173,8 @@ def test_deferred_substrate_transport_raises_and_writes_nothing(tmp_path: Path):
     assert store.records() == ()
     store.migrate_ledger(default_ledger())
     # And the local typed client works without a transport.
-    decision = HitlLedgerClient(store).record_answer(AnswerRequest("HITL-01", "yes", "alice", "k1"))
+    decision = HitlLedgerClient(store).record_answer(
+        AnswerRequest("HITL-01", "yes", "alice", "k1", approver_proof=_proof("alice")))
     assert not decision.already_recorded
 
 
@@ -181,10 +190,12 @@ def test_real_repo_ledger_migrates_with_parity(tmp_path: Path):
 def test_unknown_item_rejected_until_migrated_then_answer_survives(tmp_path: Path):
     store = _store(tmp_path)
     with pytest.raises(SwarmError) as excinfo:  # no pre-approval of future items
-        store.record_answer("HITL-01", "pre-migration answer", "alice", "early-key")
+        store.record_answer("HITL-01", "pre-migration answer", "alice", "early-key",
+                            approver_proof=_proof("alice"))
     assert excinfo.value.code is ErrorCode.E_INPUT
     store.migrate_ledger(default_ledger())
-    store.record_answer("HITL-01", "pre-migration answer", "alice", "early-key")
+    store.record_answer("HITL-01", "pre-migration answer", "alice", "early-key",
+                        approver_proof=_proof("alice"))
     view = {i.id: i for i in store.ledger_view().items}
     assert view["HITL-01"].status == "ANSWERED"
     assert view["HITL-01"].answer == "pre-migration answer"
@@ -214,26 +225,26 @@ def test_same_key_different_item_or_payload_is_rejected(tmp_path: Path):
     store = _store(tmp_path)
     store.migrate_ledger(default_ledger())
     n0 = len(store.records())
-    first = store.record_answer("HITL-01", "yes", "alice", "k1")
+    first = store.record_answer("HITL-01", "yes", "alice", "k1", approver_proof=_proof("alice"))
     for args in [
         ("HITL-02", "yes", "alice", "k1"),
         ("HITL-01", "no", "alice", "k1"),
         ("HITL-01", "yes", "bob", "k1"),
     ]:
         with pytest.raises(SwarmError) as excinfo:
-            store.record_answer(*args)
+            store.record_answer(*args, approver_proof=_proof(args[2]))
         assert excinfo.value.code is ErrorCode.E_INPUT
     assert store.get_answer("HITL-02") is None
     assert len(store.records()) == n0 + 1
-    again = store.record_answer("HITL-01", "yes", "alice", "k1")
+    again = store.record_answer("HITL-01", "yes", "alice", "k1", approver_proof=_proof("alice"))
     assert again.already_recorded and again.seq == first.seq
 
 
 def test_clean_tail_truncation_is_detected_by_head_anchor(tmp_path: Path):
     store = _store(tmp_path)
     store.migrate_ledger(default_ledger())
-    store.record_answer("HITL-01", "yes", "alice", "k1")
-    store.record_answer("HITL-02", "go", "bob", "k2")
+    store.record_answer("HITL-01", "yes", "alice", "k1", approver_proof=_proof("alice"))
+    store.record_answer("HITL-02", "go", "bob", "k2", approver_proof=_proof("bob"))
     path = tmp_path / "hitl.jsonl"
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     path.write_text("".join(lines[:-1]), encoding="utf-8")
@@ -253,7 +264,7 @@ def test_unauthorized_approver_is_rejected(tmp_path: Path):
 def test_rewrite_with_public_unkeyed_hash_is_rejected(tmp_path: Path):
     store = _store(tmp_path)
     store.migrate_ledger(default_ledger())
-    store.record_answer("HITL-01", "no", "alice", "k1")
+    store.record_answer("HITL-01", "no", "alice", "k1", approver_proof=_proof("alice"))
     path = tmp_path / "hitl.jsonl"
     objs = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
     for obj in objs:
@@ -305,7 +316,8 @@ def test_unauthorized_migrator_rejected_and_appends_nothing(tmp_path: Path):
 
 
 def test_weak_signing_keys_rejected(tmp_path: Path):
-    for key in ("test", "secret", "dev-insecure-key", "short", " " * 16, "\t\n" + " " * 16):
+    for key in ("test", "secret", "dev-insecure-key", "short", " " * 16, "\t\n" + " " * 16,
+                "test-signing-key-0123456789abcdef", "test-signing-key-anything-else-123456"):
         store = HitlLedgerStore(tmp_path / "weakh.jsonl", signing_key=key, authorized_approvers=_APPROVERS)
         with pytest.raises(SwarmError) as excinfo:
             store.records()
@@ -396,8 +408,12 @@ def test_rollback_to_genesis_is_detected(tmp_path: Path):
     store.migrate_ledger(default_ledger())
     path = tmp_path / "hitl.jsonl"
     anchor = tmp_path / "hitl.jsonl.head"
+    genesis = tmp_path / "hitl.jsonl.genesis"
     path.write_bytes(b"")
     anchor.unlink()
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+    genesis.unlink()  # deleting both sidecars must not read as a fresh store either
     with pytest.raises(HitlStoreCorruptError):
         store.records()
     anchor.write_text(json.dumps({"seq": 0, "head": "0" * 64, "mac": "0" * 64}) + "\n", encoding="utf-8")
@@ -446,3 +462,41 @@ def test_lone_surrogates_are_typed_errors(tmp_path: Path):
     (tmp_path / "hitl.jsonl").write_text(json.dumps(obj, ensure_ascii=True) + "\n", encoding="utf-8")
     with pytest.raises(HitlStoreCorruptError):
         store.records()
+
+
+def test_answer_and_migration_require_credential_proof(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    with pytest.raises(SwarmError) as excinfo:  # knowing the name "alice" is not a credential
+        store.record_answer("HITL-01", "yes", "alice", "kp")
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    with pytest.raises(SwarmError) as excinfo:
+        store.record_answer("HITL-01", "yes", "alice", "kp", approver_proof="0" * 64)
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    unproven = HitlLedgerStore(tmp_path / "hitl2.jsonl", signing_key=_KEY,
+                               authorized_approvers=_APPROVERS, migrator="alice")
+    with pytest.raises(SwarmError) as excinfo:
+        unproven.migrate_ledger(default_ledger())
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    assert unproven.records() == ()
+    assert store.get_answer("HITL-01") is None
+
+
+def test_anchor_failure_rolls_back_append(tmp_path: Path, monkeypatch):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    path = tmp_path / "hitl.jsonl"
+    before = path.read_bytes()
+    original = store._write_anchor_locked
+
+    def fail(record):
+        raise OSError("simulated anchor ENOSPC")
+
+    monkeypatch.setattr(store, "_write_anchor_locked", fail)
+    with pytest.raises(OSError):
+        store.record_answer("HITL-01", "yes", "alice", "ka", approver_proof=_proof("alice"))
+    monkeypatch.setattr(store, "_write_anchor_locked", original)
+    assert path.read_bytes() == before  # failed append truncated back, store not bricked
+    decision = store.record_answer("HITL-01", "yes", "alice", "ka", approver_proof=_proof("alice"))
+    assert not decision.already_recorded
+    assert store.get_answer("HITL-01") is not None
