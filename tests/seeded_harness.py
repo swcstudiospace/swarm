@@ -382,6 +382,13 @@ def run_seeded(
     # interrupts a generate() that runs past the limit on the main thread.
     with _time_limit(suite, limit):
         cases = replay(derived, generate)
+        if len(cases) != count:
+            raise BudgetExceeded(
+                f"{suite}: generate() returned {len(cases)} cases, expected the declared "
+                f"count={count} (the actual generated list is checked against the case budget)"
+            )
+        if budget is not None:
+            _check_cases(suite, len(cases), budget)
         if time.monotonic() - start > limit:
             raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
         for case in cases:

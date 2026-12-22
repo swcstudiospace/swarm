@@ -201,11 +201,22 @@ def pytest_configure(config):
     _WITNESS_FILE = os.environ.pop("SWARM_SCHEDULER_WITNESS", None)
     # U38: resolve the single seed source before collection imports suites
     # (flag > SWARM_TEST_SEED > fixed default); an invalid value fails loud here.
-    flag_seed = config.getoption("--swarm-test-seed", default=None)
+    pinned_seed = os.environ.get(seeded_harness.SEED_ENV)
+    flag_seed = config.getoption("--swarm-test-seed", default=None) if config is not None else None
     if flag_seed is not None:
         os.environ[seeded_harness.SEED_ENV] = str(flag_seed)
         seeded_harness.reset_seed_cache()
-    seeded_harness.resolved_base_seed()
+    resolved = seeded_harness.resolved_base_seed()
+    # F-16: CI pins SWARM_TEST_SEED to DEFAULT_SEED in ci.yml; a flag (CLI or
+    # PYTEST_ADDOPTS) or step-env override that resolves elsewhere must fail
+    # loud instead of silently re-deriving every suite from a chosen base.
+    ci_pinned = pinned_seed == str(seeded_harness.DEFAULT_SEED) or os.environ.get("CI") in ("true", "1")
+    if ci_pinned and resolved != seeded_harness.DEFAULT_SEED:
+        raise pytest.UsageError(
+            f"resolved {seeded_harness.SEED_ENV}={resolved} defeats the pinned CI seed "
+            f"{seeded_harness.DEFAULT_SEED} (via --swarm-test-seed/PYTEST_ADDOPTS or env override); "
+            "unset the pin/CI marker for local exploration"
+        )
 
 
 def pytest_report_header(config):

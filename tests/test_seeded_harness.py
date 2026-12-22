@@ -131,9 +131,9 @@ def test_run_seeded_caps_unpinned_max_seconds_at_ceiling(monkeypatch):
         with orig(suite, seconds):
             yield
     monkeypatch.setattr(h, "_time_limit", spy)
-    h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=10, max_seconds=3600, allow_unpinned=True)
-    h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=10, max_seconds=5.0, allow_unpinned=True)
-    h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=10, allow_unpinned=True)
+    h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=200, max_seconds=3600, allow_unpinned=True)
+    h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=200, max_seconds=5.0, allow_unpinned=True)
+    h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=200, allow_unpinned=True)
     assert captured == [30.0, 5.0, 30.0]
 
 
@@ -208,7 +208,7 @@ def test_windows_accumulate_across_checks():
 def test_run_seeded_refuses_unpinned_without_explicit_allowance():
     with pytest.raises(h.SeededHarnessError):
         h.run_seeded("typo_suite", _ints, lambda c: False, count=10)
-    assert h.run_seeded("typo_suite", _ints, lambda c: False, count=10, allow_unpinned=True)
+    assert h.run_seeded("typo_suite", _ints, lambda c: False, count=200, allow_unpinned=True)
 
 
 def test_run_seeded_bounds_generation_time():
@@ -228,11 +228,56 @@ def test_budgets_are_pinned_to_the_surveyed_suite_sizes():
         assert budget.max_cases > 0 and budget.max_seconds > 0
 
 
+def test_run_seeded_rejects_generate_returning_wrong_count():
+    # F-17: the actual generated list, not just declared count, is budgeted.
+    with pytest.raises(h.BudgetExceeded, match=r"generate\(\) returned 200 cases.*count=10"):
+        h.run_seeded("loop_guard", _ints, lambda c: False, count=10)
+    with pytest.raises(h.BudgetExceeded, match=r"generate\(\) returned 200 cases.*count=10"):
+        h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=10, allow_unpinned=True)
+    with pytest.raises(h.BudgetExceeded, match=r"generate\(\) returned 0 cases.*count=10"):
+        h.run_seeded("loop_guard", lambda rng: [], lambda c: False, count=10)
+
+
+class _FakeConfig:
+    def __init__(self, seed):
+        self._seed = seed
+
+    def getoption(self, name, default=None):
+        return self._seed if name == "--swarm-test-seed" else default
+
+
+def test_pytest_configure_rejects_flag_defeating_the_ci_seed_pin(monkeypatch):
+    # F-16: flag (CLI or PYTEST_ADDOPTS, same getoption path) over the CI pin.
+    from conftest import pytest_configure
+    monkeypatch.delenv("SWARM_TEST_ENGINE", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv(h.SEED_ENV, str(h.DEFAULT_SEED))
+    h.reset_seed_cache()
+    with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
+        pytest_configure(_FakeConfig("999"))
+    h.reset_seed_cache()
+    pytest_configure(_FakeConfig(str(h.DEFAULT_SEED)))  # same seed: allowed
+    # Step-env override under CI (no flag) is also rejected.
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setenv(h.SEED_ENV, "999")
+    h.reset_seed_cache()
+    with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
+        pytest_configure(_FakeConfig(None))
+    # Local exploration without the pin/CI marker stays allowed.
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv(h.SEED_ENV, raising=False)
+    h.reset_seed_cache()
+    pytest_configure(_FakeConfig("999"))
+    assert h.resolved_base_seed() == 999
+
+
 def test_ci_test_job_pins_the_exact_default_seed_as_interim_proxy():
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     match = re.search(r'SWARM_TEST_SEED:\s*"(\d+)"', ci)
     assert match is not None, "CI test job must pin SWARM_TEST_SEED"
     assert int(match.group(1)) == h.DEFAULT_SEED
+    pytest_lines = [ln for ln in ci.splitlines() if "pytest" in ln]
+    assert all("--swarm-test-seed" not in ln and "PYTEST_ADDOPTS" not in ln for ln in pytest_lines)
     # CONFLICT-04: branch protection is 404, so this is the interim proxy,
     # never claimed as armed required-check membership.
     assert "interim proxy" in ci and "CONFLICT-04" in ci
