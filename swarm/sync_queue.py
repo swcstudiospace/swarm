@@ -36,11 +36,30 @@ from typing import Any, Callable
 from .errors import ErrorCode, SwarmError
 from .state_store import _db_path, _tx
 
-__all__ = ["SyncQueue", "MAX_ATTEMPTS", "TRANSIENT_CODES", "backoff_seconds"]
+__all__ = ["SyncQueue", "MAX_ATTEMPTS", "TERMINAL_STATES", "TRANSIENT_CODES", "TRANSITIONS", "backoff_seconds"]
 
 MAX_ATTEMPTS = 5
 TRANSIENT_CODES = frozenset({"E-TIMEOUT", "E-DEP", "E-CAPACITY"})
 TERMINAL_DETAIL = "live tracker transport denied"  # E-DEP but terminal (host-deny)
+
+#: The pinned Loop Contract table for the outbox + DLQ-entry states
+#: (``swarm.sync-queue`` v1, state-successors; U8). Entities are
+#: distinguished by ``entity_kind``: ``sync-intent`` rides the outbox
+#: states, ``sync-dlq-entry`` the DLQ ``entry_state`` values. Every
+#: edge below is a write this module performs; self-loops (a transient
+#: retry that stays ``failed_transient``) are not transitions and emit
+#: nothing.
+TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "enqueued": ("delivered", "failed_transient", "dead_lettered"),
+    "failed_transient": ("delivered", "dead_lettered"),
+    "dead_lettered": ("enqueued",),
+    "pending_redrive": ("redriven", "discarded"),
+    "delivered": (),
+    "redriven": (),
+    "discarded": (),
+}
+
+TERMINAL_STATES = frozenset({"delivered", "redriven", "discarded"})
 
 Transport = Callable[[dict[str, Any]], None]
 
@@ -98,6 +117,32 @@ class SyncQueue:
         finally:
             conn.close()
 
+    def _emit(self, *, entity_kind: str, entity_id: str, frm: str | None, to: str,
+              correlation_id: str | None = None) -> None:
+        """Emit one F1 envelope for a committed outbox/DLQ write (U8).
+
+        Called only after the writing transaction has committed; the
+        envelope is fail-open by contract, so a dropped emission can
+        never break (or roll back) the delivery it describes."""
+        if frm is not None and to == frm:
+            return
+        from . import loop_contract  # lazy, as in taskstore
+
+        loop_contract.emit_transition(
+            table="swarm.sync-queue", entity_kind=entity_kind, entity_id=entity_id,
+            frm=frm, to=to, correlation_id=correlation_id,
+            guards=("fsm.fail-closed",) if frm is not None else (),
+            state_dir=self.path.parent,
+        )
+
+    def _emit_dead_lettered(self, intent_id: str, frm: str, correlation_id: str | None) -> None:
+        """The dead-letter pair: outbox row → dead_lettered + the new
+        DLQ entry's entry event (pending_redrive)."""
+        self._emit(entity_kind="sync-intent", entity_id=intent_id, frm=frm,
+                   to="dead_lettered", correlation_id=correlation_id)
+        self._emit(entity_kind="sync-dlq-entry", entity_id=f"dlq-{intent_id}", frm=None,
+                   to="pending_redrive", correlation_id=correlation_id)
+
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path)
         conn.row_factory = sqlite3.Row
@@ -141,9 +186,11 @@ class SyncQueue:
             rec = self._outbox_row(conn.execute(
                 "SELECT * FROM sync_outbox WHERE idempotency_key=?", (key,)).fetchone())
             rec["deduped"] = False
-            return rec
         finally:
             conn.close()
+        self._emit(entity_kind="sync-intent", entity_id=rec["intent_id"], frm=None,
+                   to="enqueued", correlation_id=rec["correlation_id"])
+        return rec
 
     def pending(self) -> list[dict[str, Any]]:
         conn = self._conn()
@@ -191,6 +238,7 @@ class SyncQueue:
             backoffs: list[float] = []
             outcome = "delivered"
             attempt = row["attempt"]
+            current = row["state"]
             for _ in range(MAX_ATTEMPTS - attempt + 1):
                 try:
                     fn(self._outbox_row(row))
@@ -201,6 +249,8 @@ class SyncQueue:
                                          (attempt, row["intent_id"]))
                     finally:
                         conn.close()
+                    self._emit(entity_kind="sync-intent", entity_id=row["intent_id"],
+                               frm=current, to="delivered", correlation_id=row["correlation_id"])
                     outcome = "delivered"
                     break
                 except SwarmError as err:
@@ -211,6 +261,7 @@ class SyncQueue:
                                 self._to_dlq(conn, row, str(err))
                         finally:
                             conn.close()
+                        self._emit_dead_lettered(row["intent_id"], current, row["correlation_id"])
                         outcome = "dead_lettered"
                         return results + [{"intent_id": item["intent_id"], "outcome": outcome,
                                            "attempts": 1, "backoffs": []}]
@@ -224,6 +275,7 @@ class SyncQueue:
                                 self._to_dlq(conn, row, str(err))
                         finally:
                             conn.close()
+                        self._emit_dead_lettered(row["intent_id"], current, row["correlation_id"])
                         outcome = "dead_lettered"
                         break
                     conn = self._conn()
@@ -235,6 +287,9 @@ class SyncQueue:
                                 (attempt + 1, str(err), row["intent_id"]))
                     finally:
                         conn.close()
+                    self._emit(entity_kind="sync-intent", entity_id=row["intent_id"],
+                               frm=current, to="failed_transient", correlation_id=row["correlation_id"])
+                    current = "failed_transient"
                     attempt += 1
             results.append({"intent_id": item["intent_id"], "outcome": outcome,
                             "attempts": attempt, "backoffs": backoffs})
@@ -271,9 +326,13 @@ class SyncQueue:
         try:
             rec = self._outbox_row(conn.execute(
                 "SELECT * FROM sync_outbox WHERE intent_id=?", (row["intent_id"],)).fetchone())
-            return rec
         finally:
             conn.close()
+        self._emit(entity_kind="sync-dlq-entry", entity_id=dlq_id, frm="pending_redrive",
+                   to="redriven", correlation_id=rec["correlation_id"])
+        self._emit(entity_kind="sync-intent", entity_id=rec["intent_id"], frm="dead_lettered",
+                   to="enqueued", correlation_id=rec["correlation_id"])
+        return rec
 
     def discard(self, dlq_id: str, *, approved_by: str) -> dict[str, Any]:
         """Explicit user discard — the only path that removes a DLQ row."""
@@ -288,4 +347,6 @@ class SyncQueue:
                 conn.execute("UPDATE sync_dlq SET entry_state='discarded' WHERE dlq_id=?", (dlq_id,))
         finally:
             conn.close()
+        self._emit(entity_kind="sync-dlq-entry", entity_id=dlq_id, frm="pending_redrive",
+                   to="discarded")
         return {"dlq_id": dlq_id, "entry_state": "discarded"}

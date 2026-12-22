@@ -42,7 +42,7 @@ import os
 import re
 import threading
 import json
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Callable, Protocol, cast
 
@@ -55,6 +55,7 @@ __all__ = [
     "DeferredTransport", "RegistryTransportDeferredError",
     "extract_tables", "build_registry", "load_registry", "table_entry",
     "build_transition_event", "validate_event", "emit_transition", "evaluate_guard",
+    "apply_transition_event", "transition_dedupe_key", "transition_metrics",
     "resolve_replay_table", "resolve_replay_for_record",
     "resolve_guard", "evaluate_edge_guard", "simulate_walk",
     "set_sink", "recent_events", "dropped_events",
@@ -67,8 +68,9 @@ CONTRACT_VERSION = "1"
 
 REGISTRY_PATH = Path(__file__).with_name("loop_contract_registry.json")
 
-#: The five Swarm tables registered against the contract.
-TABLE_IDS = ("swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.workbook", "swarm.workpool")
+#: The seven Swarm tables registered against the contract.
+TABLE_IDS = ("swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.workbook", "swarm.workpool",
+             "swarm.tracker-sync", "swarm.sync-queue")
 
 #: Registry version of each table. Bump when a table's *semantics*
 #: change (a digest change alone is a content change, not a version).
@@ -83,6 +85,10 @@ TABLE_VERSIONS: dict[str, str] = {
     # v1: the workpool lifecycle (SWU-1) — formed/dispatching/running/
     # joining/held + terminal completed/failed/cancelled.
     "swarm.workpool": "1",
+    # v1 (U8): the TrackerSync record states (swarm.tracker_sync.TRANSITIONS).
+    "swarm.tracker-sync": "1",
+    # v1 (U8): the SyncQueue outbox + DLQ-entry states (swarm.sync_queue.TRANSITIONS).
+    "swarm.sync-queue": "1",
 }
 
 #: The shared guard catalogue (F1): guards cited by name, with the code
@@ -273,7 +279,7 @@ def _val(x: Any) -> str:
 
 
 def extract_tables() -> dict[str, dict[str, Any]]:
-    """Normalise the five Swarm FSM tables into canonical registry form.
+    """Normalise the seven Swarm FSM tables into canonical registry form.
 
     Lazy imports: the table modules must never import this module at
     module level (emission helpers are called from inside them).
@@ -283,6 +289,8 @@ def extract_tables() -> dict[str, dict[str, Any]]:
     from .scheduler_ports import LEGAL_TRANSITIONS as WF_TRANSITIONS, WorkflowStage
     from .taskstore import LEGAL_TRANSITIONS as TS_TRANSITIONS
     from .workpool import TERMINAL_STATES as WP_TERMINAL, TRANSITIONS as WP_TRANSITIONS
+    from .sync_queue import TERMINAL_STATES as SQ_TERMINAL, TRANSITIONS as SQ_TRANSITIONS
+    from .tracker_sync import TERMINAL_STATES as TR_TERMINAL, TRANSITIONS as TR_TRANSITIONS
 
     ts_states = sorted(_val(s) for s in TS_TRANSITIONS)
     ts_transitions = {
@@ -361,6 +369,24 @@ def extract_tables() -> dict[str, dict[str, Any]]:
             "events": wp_events,
             "transitions": wp_transitions,
             "terminal": wp_terminal,
+        },
+        # U8 (additive): TrackerSync records, state-successors pinned in
+        # swarm.tracker_sync.TRANSITIONS (no terminal states).
+        "swarm.tracker-sync": {
+            "version": TABLE_VERSIONS["swarm.tracker-sync"],
+            "kind": "state-successors",
+            "states": sorted(TR_TRANSITIONS),
+            "transitions": {frm: sorted(tos) for frm, tos in TR_TRANSITIONS.items()},
+            "terminal": sorted(s.value for s in TR_TERMINAL),
+        },
+        # U8 (additive): SyncQueue outbox + DLQ-entry states, pinned in
+        # swarm.sync_queue.TRANSITIONS.
+        "swarm.sync-queue": {
+            "version": TABLE_VERSIONS["swarm.sync-queue"],
+            "kind": "state-successors",
+            "states": sorted(SQ_TRANSITIONS),
+            "transitions": {frm: sorted(tos) for frm, tos in SQ_TRANSITIONS.items()},
+            "terminal": sorted(SQ_TERMINAL),
         },
     }
     for table_id, records in EDGE_GUARDS.items():
@@ -634,6 +660,12 @@ def _ledger_key(root: str | Path | None = None, state_dir: str | Path | None = N
 _RING: deque[dict[str, Any]] = deque(maxlen=512)
 _sink: Callable[[dict[str, Any]], Any] | None = None
 _dropped = 0
+_APPLIED: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_APPLY_LOCK = threading.Lock()
+_APPLIED_COUNT = 0
+_DUPLICATE_COUNT = 0
+_ORPHAN_COUNT = 0
+_CORRELATED_COUNT = 0
 
 
 def set_sink(fn: Callable[[dict[str, Any]], Any] | None) -> None:
@@ -651,6 +683,66 @@ def dropped_events() -> int:
     return _dropped
 
 
+_DEDUPE_FIELDS = ("contract", "contract_version", "kind", "table", "table_version",
+                  "table_digest", "entity", "graph_id", "phase_id", "correlation_id",
+                  "from", "to", "event", "guards", "seq")
+
+
+def transition_dedupe_key(ev: dict[str, Any]) -> str:
+    """Idempotent-apply identity of one transition record (U31): sha256
+    of the canonical envelope identity, ``seq`` included — ``seq`` is
+    the per-ledger cursor stamp (U11), so the same ledger record
+    replayed collides while a fresh emission (new ``seq``) applies.
+    Legacy seq-less records dedupe on the remaining content."""
+    return _digest({k: ev.get(k) for k in _DEDUPE_FIELDS})
+
+
+def _got_correlated(ev: dict[str, Any]) -> bool:
+    """GoT parent correlation: a non-empty ``graph_id`` names the
+    parent graph (U7 record). ``phase_id`` alone locates nothing."""
+    graph_id = ev.get("graph_id")
+    return isinstance(graph_id, str) and bool(graph_id)
+
+
+def transition_metrics() -> dict[str, int]:
+    """Snapshot of the apply counters (the ``dropped_events`` pattern):
+    first-applies, duplicates suppressed, and the orphan/correlated
+    split — orphans are applied transitions with no GoT parent."""
+    with _APPLY_LOCK:
+        return {"applied": _APPLIED_COUNT, "duplicates": _DUPLICATE_COUNT,
+                "orphans": _ORPHAN_COUNT, "correlated": _CORRELATED_COUNT}
+
+
+def apply_transition_event(ev: dict[str, Any], *, ledger_key: str | None = None) -> bool:
+    """Apply one transition record idempotently; True when this record
+    becomes effective, False when the same record was already applied.
+
+    The registry is scoped by ledger identity (the same keying
+    ``_next_seq`` uses): ``seq`` is only unique within its ledger, so
+    one ledger's record never suppresses another's. First apply
+    stores the record, appends it to the recent-events ring and
+    counts it (orphan when no ``graph_id`` parent); a duplicate only
+    increments the duplicate counter.
+    """
+    global _APPLIED_COUNT, _DUPLICATE_COUNT, _ORPHAN_COUNT, _CORRELATED_COUNT
+    validate_event(ev)
+    key = (ledger_key or _ledger_key(), transition_dedupe_key(ev))
+    with _APPLY_LOCK:
+        if key in _APPLIED:
+            _DUPLICATE_COUNT += 1
+            return False
+        _APPLIED[key] = ev
+        while len(_APPLIED) > 512:
+            _APPLIED.popitem(last=False)
+        _RING.append(ev)
+        _APPLIED_COUNT += 1
+        if _got_correlated(ev):
+            _CORRELATED_COUNT += 1
+        else:
+            _ORPHAN_COUNT += 1
+    return True
+
+
 def _default_sink(event: dict[str, Any], *, root: str | Path | None = None,
                   state_dir: str | Path | None = None) -> None:
     try:
@@ -666,6 +758,7 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
                            frm: str | None, to: str, event: str | None = None,
                            graph_id: str | None = None, correlation_id: str | None = None,
                            guards: tuple[str, ...] | list[str] = (),
+                           phase_id: str | None = None,
                            registry: dict[str, Any] | None = None,
                            ledger_key: str | None = None) -> dict[str, Any]:
     """Build one F1 transition event. ``frm=None`` is an entry event
@@ -684,6 +777,7 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
         "entity": {"kind": entity_kind, "id": entity_id},
         "graph_id": graph_id,
         "correlation_id": correlation_id,
+        "phase_id": phase_id,
         "from": frm,
         "to": to,
         "event": event,
@@ -702,6 +796,8 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     for key in ("contract", "contract_version", "kind", "table", "table_version", "table_digest", "entity", "to"):
         if key not in ev:
             raise SwarmError(ErrorCode.E_CONTRACT, f"loop event missing field {key!r}")
+    if ev.get("phase_id") is not None and not isinstance(ev.get("phase_id"), str):
+        raise SwarmError(ErrorCode.E_CONTRACT, f"loop event phase_id must be a string or null, got {ev.get('phase_id')!r}")
     if ev["contract"] != CONTRACT_NAME or ev["kind"] != "transition":
         raise SwarmError(ErrorCode.E_CONTRACT, f"not a {CONTRACT_NAME} transition event: {ev.get('contract')!r}/{ev.get('kind')!r}")
     entry = table_entry(str(ev["table"]), registry)
@@ -743,6 +839,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                     frm: str | None, to: str, event: str | None = None,
                     graph_id: str | None = None, correlation_id: str | None = None,
                     guards: tuple[str, ...] | list[str] = (),
+                    phase_id: str | None = None,
                     root: str | Path | None = None, state_dir: str | Path | None = None) -> dict[str, Any] | None:
     """Build, validate and emit one F1 transition event. Fail-open: any
     failure (bad registry, broken sink) is counted and ``None`` is
@@ -755,15 +852,17 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
     sink owns its destination and ignores them."""
     global _dropped
     try:
+        ledger_key = _ledger_key(root, state_dir)
         ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
                                     frm=frm, to=to, event=event, graph_id=graph_id,
                                     correlation_id=correlation_id, guards=guards,
-                                    ledger_key=_ledger_key(root, state_dir))
+                                    phase_id=phase_id, ledger_key=ledger_key)
         validate_event(ev)
+        if not apply_transition_event(ev, ledger_key=ledger_key):
+            return ev  # same ledger record replayed: already effective, sink not re-fired
     except Exception:  # noqa: BLE001 - fail-open by contract
         _dropped += 1
         return None
-    _RING.append(ev)
     try:
         if _sink is None:
             _default_sink(ev, root=root, state_dir=state_dir)
