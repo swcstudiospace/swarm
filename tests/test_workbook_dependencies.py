@@ -151,9 +151,12 @@ def test_malformed_depends_on_types_refused_not_coerced(bad):
         _load([{"id": "a"}, {"id": "b", "depends_on": bad}])
 
 
-def test_malformed_guards_string_refused_not_coerced():
-    with pytest.raises(SwarmError):
-        _load([{"id": "a", "guards": "workbook.evidence-required"}])
+def test_legacy_guards_string_and_numeric_entries_coerced_not_input_rejected():
+    wb = _load([{"id": "a", "guards": "workbook.evidence-required"}])
+    assert wb.steps[0].guards == ("workbook.evidence-required",)
+    with pytest.raises(SwarmError) as ei:
+        _load([{"id": "a", "guards": [123]}])
+    assert "unknown guard" in str(ei.value) and "123" in str(ei.value)
 
 
 def test_backfill_preserves_formatting_and_fails_loud_on_non_object(tmp_path):
@@ -227,3 +230,21 @@ def test_legacy_numeric_fields_coerced_not_rejected():
     assert wb.steps[0].checks == ("7",)
     assert wb.steps[0].acceptance == "42"
     assert wb.steps[1].depends_on == ("123",)
+
+
+def test_backfill_preserves_crlf_newlines(tmp_path):
+    path = tmp_path / "wb.json"
+    path.write_bytes(b'{\r\n  "steps": [\r\n    {"id": "a"}\r\n  ]\r\n}\r\n')
+    assert backfill_depends_on_file(path) is True
+    data = path.read_bytes()
+    assert data.count(b"\n") == data.count(b"\r\n")
+    assert json.loads(data)["steps"][0]["depends_on"] == []
+
+
+def test_backfill_uses_last_duplicate_steps_key(tmp_path):
+    path = tmp_path / "wb.json"
+    path.write_text('{"steps": [{"id": "x"}], "steps": [{"id": "a"}]}')
+    assert backfill_depends_on_file(path) is True
+    text = path.read_text()
+    assert json.loads(text)["steps"] == [{"id": "a", "depends_on": []}]
+    assert '{"id": "x"}' in text

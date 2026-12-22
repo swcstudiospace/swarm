@@ -333,7 +333,7 @@ def backfill_depends_on_file(path: Any) -> bool:
     """
     target = Path(path)
     try:
-        raw_text = target.read_text(encoding="utf-8")
+        raw_text = target.read_bytes().decode("utf-8")
         doc = json.loads(raw_text)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SwarmError(
@@ -357,7 +357,7 @@ def backfill_depends_on_file(path: Any) -> bool:
         doc_start = _json_skip_ws(raw_text, 0)
         if isinstance(doc, dict):
             entries, _ = _json_object_entries(raw_text, doc_start)
-            steps_start = next(vs for k, vs, _ve in entries if k == "steps")
+            steps_start = next(vs for k, vs, _ve in reversed(entries) if k == "steps")
         else:
             steps_start = doc_start
         spans = _json_array_element_spans(raw_text, steps_start)
@@ -560,10 +560,10 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
         return tuple(result)
 
     def coerced_str_list(step: Any, field_name: str) -> tuple[str, ...]:
-        # Legacy fields (tools/skills/checks) predate strict typing: earlier
-        # producers coerced entries via str(...), so keep loading them (e.g.
-        # tools [123] -> ("123",)) instead of failing existing workbooks.
-        # guards/depends_on stay strict via str_list above.
+        # Legacy fields (tools/skills/checks/guards) predate strict typing:
+        # earlier producers coerced entries via str(...), so keep loading
+        # them (e.g. tools [123] -> ("123",)) instead of failing existing
+        # workbooks. depends_on stays strict via str_list above.
         value = step.get(field_name, [])
         if value is None:
             return ()
@@ -592,7 +592,7 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 skills=coerced_str_list(s, "skills"),
                 checks=coerced_str_list(s, "checks"),
                 acceptance=acceptance,
-                guards=str_list(s, "guards"),
+                guards=coerced_str_list(s, "guards"),
                 depends_on=str_list(s, "depends_on"),
             )
         )
