@@ -157,18 +157,27 @@ def retry_budget_for(edge: object, *, task_max_attempts: int = DEFAULT_MAX_ATTEM
     return budget
 
 
-def retry_backoff_s(budget: Mapping[str, Any], attempt: int, *, rng: Any = None) -> float:
+def retry_backoff_s(budget: Mapping[str, Any], attempt: int, *, rng: Any = None, edge: object = None) -> float:
     """Delay before retry `attempt` under a resolved budget, delegated to
     `swarm.retry.backoff_s` (the Python surface `sched_backoff_s` mirrors).
-    Metadata only — computing a delay never sleeps."""
+    Metadata only — computing a delay never sleeps. `budget` must be a
+    complete resolved budget (all of max_attempts/base_s/cap_s/jitter, as
+    from `retry_budget_for`); `attempt` must be a positive int (1-based,
+    per `swarm.retry.backoff_s`). Passing `edge` pins validation errors to
+    that known RETRY edge and refuses unknown edges loudly."""
     import random as _random
 
     from .retry import backoff_s
 
-    resolved = _validate_retry_budget(budget, edge=RETRY_EDGES[0])
-    missing = [f for f in ("base_s", "cap_s", "jitter") if f not in resolved]
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt <= 0:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"retry attempt must be a positive int, got {attempt!r}")
+    canonical = _canonical_retry_edge(edge) if edge is not None else RETRY_EDGES[0]
+    resolved = _validate_retry_budget(budget, edge=canonical)
+    missing = [f for f in ("max_attempts", "base_s", "cap_s", "jitter") if f not in resolved]
     if missing:
-        raise SwarmError(ErrorCode.E_CONTRACT, f"retry budget is missing backoff field(s) {missing}; use retry_budget_for")
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"retry budget for {canonical[0].value}->{canonical[1].value} is missing field(s) {missing}; "
+                         f"use retry_budget_for for that edge")
     return backoff_s(attempt, base=resolved["base_s"], cap=resolved["cap_s"],
                      jitter=resolved["jitter"], rng=rng if rng is not None else _random)
 GATES_BY_RISK = {"low": ["review"], "medium": ["review", "quality"], "high": ["review", "quality", "security", "release"]}
@@ -1617,7 +1626,12 @@ class TaskStore:
                     task_max_attempts=int(task["max_attempts"] or DEFAULT_MAX_ATTEMPTS),
                     overrides=getattr(self, "_retry_budgets", None) or None,
                 )
-                retry_used = self._retry_edge_count(task_id, from_state)
+                edge_used = self._retry_edge_count(task_id, from_state)
+                explicit = (getattr(self, "_retry_budgets", None) or {}).get((from_state, to_state)) or {}
+                # Default budgets are the task's total budget across edges in
+                # the current progress window; an explicit per-edge
+                # max_attempts override is honoured per-edge as configured.
+                retry_used = edge_used if "max_attempts" in explicit else self._retry_total_count(task_id)
                 retry_exhausted = retry_used + 1 > int(retry_budget["max_attempts"])
             if to_state is S.CHANGES_REQUESTED:
                 loops = task["rework_loops"] + 1
@@ -1669,6 +1683,10 @@ class TaskStore:
                     )
             if retry_exhausted:
                 assert retry_budget is not None
+                if not _fsm_allowed(LEGAL_TRANSITIONS, S.RETRY, RETRY_EXHAUSTION_STATE):
+                    raise SwarmError(ErrorCode.E_CONTRACT,
+                                     f"illegal transition {S.RETRY.value} → {RETRY_EXHAUSTION_STATE.value} for {task_id}: "
+                                     f"retry exhaustion target is not a legal edge", task_id=task_id)
                 self._apply(task_id, from_state, S.RETRY, actor,
                             f"{RETRY_EXHAUSTION_REASON} for {from_state.value}->RETRY "
                             f"({retry_used}/{retry_budget['max_attempts']}); {reason}",
@@ -1681,11 +1699,28 @@ class TaskStore:
         self._notify_committed()
         return self.get(task_id)
 
-    def _retry_edge_count(self, task_id: str, from_state: TaskState) -> int:
-        """Prior attempts on one (task, RETRY edge), from the audit rows."""
+    def _retry_cutoff_id(self, task_id: str) -> int:
+        """Last audit row in which the task made progress (IN_REVIEW/APPROVED/DONE); retry attempts before it are stale."""
+        placeholders = ",".join("?" * len(SATISFIED_STATES))
         row = self.conn.execute(
-            "SELECT COUNT(*) FROM transitions WHERE task_id=? AND from_state=? AND to_state=?",
-            (task_id, from_state.value, S.RETRY.value),
+            f"SELECT COALESCE(MAX(id),0) FROM transitions WHERE task_id=? AND to_state IN ({placeholders})",
+            (task_id, *sorted(SATISFIED_STATES)),
+        ).fetchone()
+        return int(row[0])
+
+    def _retry_edge_count(self, task_id: str, from_state: TaskState) -> int:
+        """Prior attempts on one (task, RETRY edge) in the current progress window."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM transitions WHERE task_id=? AND from_state=? AND to_state=? AND id>?",
+            (task_id, from_state.value, S.RETRY.value, self._retry_cutoff_id(task_id)),
+        ).fetchone()
+        return int(row[0])
+
+    def _retry_total_count(self, task_id: str) -> int:
+        """All RETRY attempts in the current progress window, across edges."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM transitions WHERE task_id=? AND to_state=? AND id>?",
+            (task_id, S.RETRY.value, self._retry_cutoff_id(task_id)),
         ).fetchone()
         return int(row[0])
 
@@ -1704,7 +1739,9 @@ class TaskStore:
             key = f"{frm}->{S.RETRY.value}"
             if key in counts:
                 counts[key] = int(n)
-        xclauses, xargs = ["to_state=?", "reason LIKE ?"], [RETRY_EXHAUSTION_STATE.value, f"{RETRY_EXHAUSTION_REASON}%"]
+        # Exact, case-sensitive match on the RETRY->ESCALATED exhaustion step only:
+        # `=` (BINARY) avoids SQLite LIKE's ASCII case-insensitivity and prefix spoofing.
+        xclauses, xargs = ["from_state=?", "to_state=?", "reason=?"], [S.RETRY.value, RETRY_EXHAUSTION_STATE.value, RETRY_EXHAUSTION_REASON]
         if task_id is not None:
             xclauses.append("task_id=?")
             xargs.append(task_id)

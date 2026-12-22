@@ -152,3 +152,55 @@ def test_per_edge_budgets_are_independent(tmp_path):
     assert metrics["attempts_by_edge"] == {
         "CLAIMED->RETRY": 1, "IN_PROGRESS->RETRY": 1, "FAILED->RETRY": 0}
     assert metrics["exhausted"] == 0
+
+
+def test_exhaustion_refuses_when_retry_escalated_not_legal(tmp_path, monkeypatch):
+    import swarm.taskstore as ts
+
+    store = _store(tmp_path, retry_budgets={(TaskState.FAILED, TaskState.RETRY): {"max_attempts": 1}})
+    tid = _planned(store, "T1")
+    store.transition(tid, "FAILED")
+    store.transition(tid, "RETRY")
+    store.transition(tid, "PLANNED")
+    store.transition(tid, "FAILED")
+    legal = {k: set(v) for k, v in ts.LEGAL_TRANSITIONS.items()}
+    legal[TaskState.RETRY].discard(TaskState.ESCALATED)
+    monkeypatch.setattr(ts, "LEGAL_TRANSITIONS", legal)
+    _assert_contract(lambda: store.transition(tid, "RETRY"))
+    assert store.get(tid)["state"] == "FAILED"
+
+
+def test_retry_window_resets_on_progress_and_default_caps_total(tmp_path):
+    store = _store(tmp_path, retry_budgets={(TaskState.IN_PROGRESS, TaskState.RETRY): {"max_attempts": 1}},
+                   )
+    tid = _planned(store, "T1", max_attempts=5)
+    store.transition(tid, "CLAIMED")
+    store.transition(tid, "IN_PROGRESS")
+    store.transition(tid, "RETRY")
+    store.transition(tid, "CLAIMED")
+    store.transition(tid, "IN_PROGRESS")
+    store.transition(tid, "IN_REVIEW")  # progress resets the window
+    store.transition(tid, "CHANGES_REQUESTED")
+    store.transition(tid, "IN_PROGRESS")
+    store.transition(tid, "RETRY")  # fresh window: allowed despite prior IN_PROGRESS attempt
+    assert store.get(tid)["state"] == "RETRY"
+    # Default (no per-edge override): total across edges caps at task max_attempts.
+    tid2 = _planned(store, "T2", max_attempts=1)
+    store.transition(tid2, "CLAIMED")
+    store.transition(tid2, "RETRY")
+    store.transition(tid2, "PLANNED")
+    store.transition(tid2, "FAILED")
+    assert store.transition(tid2, "RETRY")["state"] == "ESCALATED"
+
+
+def test_metrics_ignore_spoofed_reason_and_backoff_validation(tmp_path):
+    store = _store(tmp_path)
+    tid = _planned(store, "T1")
+    store.transition(tid, "FAILED")
+    store.transition(tid, "RETRY")
+    store.transition(tid, "ESCALATED", reason="Retry Budget Exhausted spoofed")
+    assert store.retry_metrics(tid)["exhausted"] == 0
+    budget = retry_budget_for((TaskState.CLAIMED, TaskState.RETRY), task_max_attempts=3)
+    _assert_contract(lambda: retry_backoff_s(budget, 0))
+    _assert_contract(lambda: retry_backoff_s({"base_s": 0.1, "cap_s": 5.0, "jitter": 0.0}, 1))
+    _assert_contract(lambda: retry_backoff_s(budget, 1, edge=(TaskState.DONE, TaskState.RETRY)))
