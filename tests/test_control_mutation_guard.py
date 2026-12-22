@@ -12,6 +12,7 @@ from swarm.control_mutation_guard import (
     CONTROL_MUTATION_KEY_ENV,
     ControlMutationGuardError,
     anchor_signed_control_mutation,
+    canonical_control_mutation_bytes,
     control_mutation_key_id,
     make_signed_control_mutation,
     require_signed_control_mutation,
@@ -272,3 +273,25 @@ def test_consumed_signature_set_makes_entry_single_use():
     assert excinfo.value.reason == "replayed"
     # without a consumed set, offline verification stays repeatable
     assert require_signed_control_mutation(signed, key=_KEY)["sig"] == signed["sig"]
+
+
+def test_anchor_never_extracts_ledger_key_from_client_store():
+    class _Store:
+        def _key(self):
+            return _LEDGER_KEY
+
+    client = _FakeHitlClient()
+    client.store = _Store()  # duck-typed store-backed client: still no key extraction
+    signed = make_signed_control_mutation("stop", "p1", "operator-1", _iso(_now()), key=_KEY)
+    with pytest.raises(ControlMutationGuardError) as excinfo:
+        anchor_signed_control_mutation(signed, client=client, key=_KEY)
+    assert excinfo.value.reason == "missing-ledger-key"
+    assert client.requests == []
+
+
+def test_canonical_bytes_mirror_jason_html_safe_escaping():
+    signed = sign_control_mutation({**_entry(), "approver": "op<1>&\u00e9"}, key=_KEY)
+    raw = canonical_control_mutation_bytes(signed)
+    assert b"op\\u003c1\\u003e\\u0026" in raw
+    assert "\u00e9".encode("utf-8") in raw
+    assert verify_control_mutation(signed, key=_KEY)

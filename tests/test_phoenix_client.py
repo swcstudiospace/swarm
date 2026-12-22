@@ -265,6 +265,25 @@ def test_same_signed_entry_replayed_through_client_refused_before_http(client):
     assert len(Stub.seen) == seen_before
 
 
+def test_transient_failure_does_not_burn_signature_and_retry_succeeds(client, monkeypatch):
+    signed = make_signed_control_mutation("pause", "p1", "operator-1", _ts(), key=_MUTATION_KEY)
+    orig_request = client._request
+    attempts = {"n": 0}
+
+    def flaky(method, path, body=None, *, auth=True):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise SwarmError(ErrorCode.E_DEP, "phoenix control plane unreachable: boom")
+        return orig_request(method, path, body, auth=auth)
+
+    monkeypatch.setattr(client, "_request", flaky)
+    with pytest.raises(SwarmError):
+        client.pause_project("p1", mutation=signed, key=_MUTATION_KEY)
+    assert signed["sig"] not in client._consumed_mutation_sigs
+    assert client.pause_project("p1", mutation=signed, key=_MUTATION_KEY)["state"] == "paused"
+    assert signed["sig"] in client._consumed_mutation_sigs
+
+
 def test_trigger_tolerates_existing_thread_and_returns_identity(client):
     out = client.trigger("p1", payload="hello", thread_id="existing", msg_id="m1", session_id="omp")
     assert out == {"project": "p1", "thread_id": "existing", "msg_id": "m1", "outcome": "Enqueued"}

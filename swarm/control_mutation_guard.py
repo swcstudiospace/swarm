@@ -13,11 +13,13 @@ verification time, allowing a small clock skew into the future); a captured
 entry therefore stops verifying after the window instead of replaying
 forever. Pass ``max_age_seconds=None`` only for offline/local checks.
 
-Single-use note: the optional ``consumed_sigs`` set (and the server's
-consumed-signature store) is in-memory only -- it is lost on restart and
-not shared across replicas, so a captured entry replayed through a fresh
-process/replica within the freshness window is not recalled. Callers
-needing durable single-use must supply a persistent/shared store.
+Single-use note: the optional client-side ``consumed_sigs`` set is
+per-instance/in-memory only, so the server's consumed-signature store is
+authoritative: it is file-backed (path configurable, surviving restarts
+on the same filesystem and, when replicas share the filesystem path,
+across replicas) and re-read on each consume. A fresh client/direct POST
+cannot bypass it within the freshness window; only a deployment that
+points replicas at disjoint stores loses cross-replica recall.
 """
 
 from __future__ import annotations
@@ -236,9 +238,18 @@ def canonical_control_mutation_bytes(mutation: dict[str, Any]) -> bytes:
     if "key_id" in mutation:
         body["key_id"] = mutation["key_id"].strip() if isinstance(mutation["key_id"], str) else mutation["key_id"]
     try:
-        return json.dumps(
+        # Mirror Elixir Jason.encode!/1 (default html_safe escaping) exactly:
+        # non-ASCII stays raw UTF-8 (ensure_ascii=False), but &, < and >
+        # are escaped as &, <, >. Those three chars occur only
+        # inside string literals in this flat object, so a textual replace
+        # of the encoded form is safe and keeps both sides byte-identical.
+        text = json.dumps(
             body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
-        ).encode("utf-8")
+        )
+        return (
+            text.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+            .encode("utf-8")
+        )
     except (TypeError, ValueError, UnicodeEncodeError) as exc:
         raise ControlMutationGuardError(
             ErrorCode.E_POLICY,
@@ -326,10 +337,9 @@ def require_signed_control_mutation(
     given, a valid entry whose signature is already in the set is refused
     as ``replayed`` and a newly accepted signature is added to it: this is
     the single-use seam for capture/replay defence (the Phoenix server
-    keeps its own consumed set; the client passes a per-client set). The
-    set is in-memory only: it does not survive restart and is not shared
-    across replicas, so a fresh set/process can replay a captured entry
-    within its freshness window.
+    keeps its own file-backed consumed store; the client passes a
+    per-client set). The client set is in-memory only and does not survive
+    restart or span replicas; the server store is authoritative.
     ``None`` (the default) performs no consumption, for offline checks.
 
     Refuses loudly (typed error naming action/target + reason) on unsigned,
@@ -399,21 +409,21 @@ def verify_control_mutation(
 
 
 def _ledger_key_bytes(
-    client: Any, *, ledger_key: str | bytes | None, signing_key: str | bytes | None,
+    *, ledger_key: str | bytes | None, signing_key: str | bytes | None,
 ) -> bytes:
+    # Fail closed: the ledger key must be supplied explicitly by the caller.
+    # Never extract it from a duck-typed client/store (client.store._key()):
+    # holding a store-backed client must not by itself mint approver proofs.
     raw = ledger_key if ledger_key is not None else signing_key
     if isinstance(raw, (str, bytes)):
         stripped = raw.strip() if isinstance(raw, str) else raw.strip()
         if stripped:
             return stripped  # type: ignore[return-value]
-    store_key = getattr(getattr(client, "store", None), "_key", None)
-    if callable(store_key):
-        return store_key()
     raise ControlMutationGuardError(
         ErrorCode.E_DEP,
         "fail-closed: anchoring requires the HITL ledger key (pass ledger_key "
-        "or use a client backed by a HitlLedgerStore); the control-mutation "
-        "key is never substituted for it",
+        "explicitly); the control-mutation key and any client/store key are "
+        "never substituted for it",
         reason="missing-ledger-key")
 
 
@@ -431,9 +441,9 @@ def anchor_signed_control_mutation(
     re-anchoring the same entry is a deduped no-op). ``approver`` defaults
     to the entry's bound approver. The item must already exist in the
     store (the seam's inherited constraint). The approver proof is minted
-    with the HITL ledger key (``ledger_key``, its alias ``signing_key``, or
-    the client store's own key) — never the control-mutation key, so the
-    two dedicated keys stay separate; with none available this fails
+    with the HITL ledger key (``ledger_key``, alias ``signing_key``) —
+    never the control-mutation key and never extracted from the client,
+    so the two dedicated keys stay separate; without it this fails
     closed (``missing-ledger-key``) before any write.
     """
     from .hitl_ledger_store import AnswerRequest, approval_token
@@ -461,6 +471,6 @@ def anchor_signed_control_mutation(
         answer=f"sig:{sig[:16]}",
         approver=who,
         approver_proof=approval_token(
-            _ledger_key_bytes(client, ledger_key=ledger_key, signing_key=signing_key), who),
+            _ledger_key_bytes(ledger_key=ledger_key, signing_key=signing_key), who),
         idempotency_key=f"control-mutation:{action}:{target}:{sig[:16]}",
     ))

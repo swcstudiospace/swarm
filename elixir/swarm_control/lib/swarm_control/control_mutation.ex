@@ -1,16 +1,23 @@
 defmodule SwarmControl.ControlMutationSeen do
   @moduledoc """
-  In-process single-use store for consumed control-mutation signatures.
+  File-backed single-use store for consumed control-mutation signatures.
 
   Maps a signature to its expiry (unix microseconds); entries are pruned on
-  each consume so the map stays bounded by the freshness window. This store
-  is in-memory only: it is lost on restart/supervisor restart and is not
-  shared across replicas, so a captured entry replayed to a fresh process
-  or another replica within its freshness window is not recalled.
+  each consume so the map stays bounded by the freshness window. Each
+  consumed signature is appended to a file (path from config
+  `:control_mutation_seen_path` or env `SWARM_CONTROL_MUTATION_SEEN_PATH`,
+  defaulting to a tmpdir file) and re-read/merged on every consume, so
+  single-use survives process/supervisor restart on the same filesystem
+  and a fresh client/direct POST cannot bypass it. Replicas sharing the
+  configured path (shared filesystem) likewise share consumed signatures
+  (subject to filesystem visibility); replicas pointed at disjoint paths
+  lose cross-replica recall, so deployments must share the path. A failed
+  persist fails closed (`replay-store-unavailable`) without consuming.
   """
 
   def start_link(_opts) do
-    Agent.start_link(fn -> %{} end, name: __MODULE__)
+    path = seen_path()
+    Agent.start_link(fn -> {load(path), path} end, name: __MODULE__)
   end
 
   def child_spec(opts) do
@@ -22,17 +29,64 @@ defmodule SwarmControl.ControlMutationSeen do
   # (within clock skew) would otherwise be pruned while still fresh.
   @spec consume(String.t(), integer()) :: :ok | {:error, String.t()}
   def consume(sig, expires_at) do
-    now = System.os_time(:microsecond)
+    Agent.get_and_update(__MODULE__, fn {seen, path} ->
+      now = System.os_time(:microsecond)
+      merged = Map.merge(prune(seen, now), load(path, now))
 
-    Agent.get_and_update(__MODULE__, fn seen ->
-      pruned = Map.reject(seen, fn {_sig, expires} -> expires < now end)
-
-      if Map.has_key?(pruned, sig) do
-        {{:error, "replayed"}, pruned}
+      if Map.has_key?(merged, sig) do
+        {{:error, "replayed"}, {merged, path}}
       else
-        {:ok, Map.put(pruned, sig, expires_at)}
+        case persist(path, sig, expires_at) do
+          :ok -> {:ok, {Map.put(merged, sig, expires_at), path}}
+          {:error, _reason} -> {{:error, "replay-store-unavailable"}, {seen, path}}
+        end
       end
     end)
+  end
+
+  defp prune(seen, now), do: Map.reject(seen, fn {_sig, expires} -> expires < now end)
+
+  defp load(path), do: load(path, System.os_time(:microsecond))
+
+  defp load(path, now) do
+    case File.read(path) do
+      {:ok, data} ->
+        data
+        |> String.split("\n", trim: true)
+        |> Enum.reduce(%{}, fn line, acc ->
+          case String.split(line, "\t") do
+            [sig, expires] when sig != "" ->
+              case Integer.parse(expires) do
+                {value, ""} when value >= now -> Map.put(acc, sig, value)
+                _other -> acc
+              end
+
+            _other ->
+              acc
+          end
+        end)
+
+      _other ->
+        %{}
+    end
+  end
+
+  defp persist(path, sig, expires_at) do
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- File.write(path, sig <> "\t" <> Integer.to_string(expires_at) <> "\n", [:append]) do
+      :ok
+    end
+  end
+
+  defp seen_path do
+    configured =
+      Application.get_env(:swarm_control, :control_mutation_seen_path) ||
+        System.get_env("SWARM_CONTROL_MUTATION_SEEN_PATH")
+
+    case configured do
+      path when is_binary(path) and path != "" -> path
+      _other -> Path.join(System.tmp_dir!(), "swarm_control_mutation_seen.tsv")
+    end
   end
 end
 
@@ -46,11 +100,12 @@ defmodule SwarmControl.ControlMutation do
   `SWARM_CONTROL_MUTATION_KEY` (or `config :swarm_control,
   :control_mutation_key`). Bearer auth alone is not sufficient. The entry
   must bind the expected action/target, be fresh (300s window, 60s future
-  skew, mirroring the Python guard), and its signature is single-use
-  within this process's lifetime only (the consumed-signature store is
-  in-memory, lost on restart and not shared across replicas): a consumed
-  signature is rejected as replayed. A missing/weak key
-  refuses every mutation route. Non-mutation routes pass through.
+  skew, mirroring the Python guard), and its signature is single-use via
+  the file-backed consumed-signature store (`ControlMutationSeen`):
+  a consumed signature is rejected as replayed, surviving restarts on
+  the same filesystem and across replicas sharing the store path.
+  A missing/weak key refuses every mutation route. Non-mutation routes
+  pass through.
   """
 
   @behaviour Plug
@@ -214,7 +269,10 @@ defmodule SwarmControl.ControlMutation do
   end
 
   # Canonical JSON mirroring the Python guard: alphabetical keys, no
-  # spaces, stripped string values, `sig` excluded.
+  # spaces, stripped string values, `sig` excluded. Jason's default
+  # html_safe escaping (<, >, & as <, >, &) plus raw UTF-8 for
+  # non-ASCII is the shared wire spec; the Python guard mirrors it
+  # byte-for-byte, so both sides agree for unicode/special approvers.
   defp canonical_bytes(body) do
     fields = ["action", "approver", "issued_at", "key_id", "target"]
 

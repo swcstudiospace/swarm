@@ -204,4 +204,52 @@ defmodule SwarmControl.HttpTest do
     assert Projects.retry_after_ms("E-CIRCUIT: open") == 0
     assert Projects.retry_after_ms("E-INPUT: retry after 99 ms") == 0
   end
+
+  test "consumed signature remains replayed after seen-store restart" do
+    sig = Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
+    expires_at = System.os_time(:microsecond) + 300_000_000
+    assert :ok == SwarmControl.ControlMutationSeen.consume(sig, expires_at)
+
+    case Supervisor.restart_child(SwarmControl.Supervisor, SwarmControl.ControlMutationSeen) do
+      {:ok, _pid} -> :ok
+      {:ok, _pid, _info} -> :ok
+      other -> flunk("seen-store restart failed: #{inspect(other)}")
+    end
+
+    assert {:error, "replayed"} == SwarmControl.ControlMutationSeen.consume(sig, expires_at)
+  end
+
+  test "circuit reset accepts Jason-canonical approver with html-special and unicode" do
+    project = "circuit_unicode_project"
+    assert json_response(open_thread(project, "t1"), 201) == %{"id" => "t1"}
+
+    approver = "op<1>&é"
+
+    base = %{
+      "action" => "circuit-reset",
+      "target" => project,
+      "approver" => approver,
+      "issued_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+    }
+
+    key_id =
+      :crypto.hash(:sha256, mutation_key())
+      |> Base.encode16(case: :lower)
+      |> String.slice(0, 16)
+
+    canonical =
+      "{\"action\":" <> Jason.encode!(base["action"]) <>
+        ",\"approver\":" <> Jason.encode!(approver) <>
+        ",\"issued_at\":" <> Jason.encode!(base["issued_at"]) <>
+        ",\"key_id\":" <> Jason.encode!(key_id) <>
+        ",\"target\":" <> Jason.encode!(project) <> "}"
+
+    sig =
+      :crypto.mac(:hmac, :sha256, mutation_key(), canonical)
+      |> Base.encode16(case: :lower)
+
+    body = Map.merge(base, %{"key_id" => key_id, "sig" => sig})
+    conn = post_json(authed_conn(), "/api/projects/#{project}/circuit/reset", body)
+    assert json_response(conn, 200) == %{"reset" => true}
+  end
 end

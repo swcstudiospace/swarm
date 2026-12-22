@@ -26,7 +26,7 @@ import uuid
 import warnings
 from typing import Any
 
-from .control_mutation_guard import require_signed_control_mutation
+from .control_mutation_guard import ControlMutationGuardError, require_signed_control_mutation
 from .errors import ErrorCode, SwarmError
 
 __all__ = ["PhoenixClient", "DEFAULT_URL"]
@@ -255,19 +255,25 @@ class PhoenixClient:
         self, action: str, project: str, mutation: Any, key: str | bytes | None,
         *, allow_unsigned: bool = False,
     ) -> dict[str, Any] | None:
-        """Verify the signed entry BEFORE any HTTP; refuse unsigned/tampered/replayed.
+        """Verify (check-only) the signed entry BEFORE any HTTP; refuse unsigned/tampered/replayed.
 
-        Freshness is enforced here (the guard's default 300s window) and the
-        signature is consumed in this client's consumed set, so replaying
-        the same entry through this client is refused as ``replayed``
-        before any HTTP. The set is per-instance/in-memory only: a new
-        client, a restart, or another replica does not recall it, so a
-        captured entry can still replay there within the freshness window. The deprecated unsigned shim (``allow_unsigned``
-        or env ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1``) applies ONLY to
+        Freshness is enforced here (the guard's default 300s window). The
+        signature is NOT consumed here: consumption happens in
+        ``_consume_mutation`` only after the server accepts (HTTP 200).
+        A transient ``_request`` failure therefore leaves the entry
+        retryable through this client instead of burning it client-side
+        while the server never saw it. A signature already consumed by a
+        prior successful call through this client is refused as
+        ``replayed`` before any HTTP. The client set is per-instance /
+        in-memory only; the server's file-backed store is authoritative
+        (a fresh client or direct POST is still single-use server-side).
+        The deprecated unsigned shim (``allow_unsigned`` or env
+        ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1``) applies ONLY to
         legacy ``circuit-reset``: for ``pause``/``stop`` unsigned mutations
         are always refused. The shim warns and sends NO request body,
-        preserving the pre-signing wire shape for not-yet-upgraded servers;
-        a verifying server requires a signed entry for every action.
+        preserving the pre-signing wire shape ONLY for not-yet-upgraded
+        servers; against a verifying server it fails closed (403
+        E_POLICY) -- it does not keep legacy callers working there.
         """
         _validate_project(project)
         if mutation is None and action == "circuit-reset" and (
@@ -277,9 +283,22 @@ class PhoenixClient:
                 "migrate to make_signed_control_mutation",
                 DeprecationWarning, stacklevel=3)
             return None
-        return require_signed_control_mutation(
-            mutation, key=key, expected_action=action, expected_target=project,
-            consumed_sigs=self._consumed_mutation_sigs)
+        verified = require_signed_control_mutation(
+            mutation, key=key, expected_action=action, expected_target=project)
+        sig = verified.get("sig")
+        if isinstance(sig, str) and sig in self._consumed_mutation_sigs:
+            raise ControlMutationGuardError(
+                ErrorCode.E_POLICY,
+                f"control mutation refused: {action!r}->{project!r}: replayed",
+                action=action, target=project, reason="replayed")
+        return verified
+
+    def _consume_mutation(self, signed: dict[str, Any] | None) -> None:
+        """Mark a signature consumed only after the server accepted it (HTTP 200)."""
+        if isinstance(signed, dict):
+            sig = signed.get("sig")
+            if isinstance(sig, str):
+                self._consumed_mutation_sigs.add(sig)
 
     def pause_project(
         self, project: str, *, mutation: Any = None, key: str | bytes | None = None,
@@ -290,6 +309,7 @@ class PhoenixClient:
         status, body = self._request("POST", f"{self._project_path(project)}/pause", signed)
         if status != 200:
             self._raise_for(status, body, f"pause project {project}")
+        self._consume_mutation(signed)
         return self._dict_body(body, f"phoenix pause_project {project}")
 
     def stop_project(
@@ -301,6 +321,7 @@ class PhoenixClient:
         status, body = self._request("POST", f"{self._project_path(project)}/stop", signed)
         if status != 200:
             self._raise_for(status, body, f"stop project {project}")
+        self._consume_mutation(signed)
         return self._dict_body(body, f"phoenix stop_project {project}")
 
     def reset_circuit(
@@ -313,12 +334,16 @@ class PhoenixClient:
         ``mutation=make_signed_control_mutation("circuit-reset", project, ...)``
         (with ``SWARM_CONTROL_MUTATION_KEY`` set); passing
         ``allow_unsigned=True`` (or env ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1``)
-        keeps the old unsigned call working with a DeprecationWarning.
+        preserves only the old no-body wire shape for not-yet-upgraded
+        servers (with a DeprecationWarning); against a verifying server
+        the unsigned call fails closed (403). It does not keep legacy
+        callers working against an upgraded server.
         """
         signed = self._require_mutation("circuit-reset", project, mutation, key, allow_unsigned=allow_unsigned)
         status, body = self._request("POST", f"{self._project_path(project)}/circuit/reset", signed)
         if status != 200:
             self._raise_for(status, body, f"reset circuit {project}")
+        self._consume_mutation(signed)
         payload = self._dict_body(body, f"phoenix reset_circuit {project}")
         reset = payload.get("reset")
         if not isinstance(reset, bool):
