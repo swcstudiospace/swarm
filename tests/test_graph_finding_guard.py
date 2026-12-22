@@ -111,7 +111,7 @@ def test_verified_findings_anchor_through_hitl_client_seam():
     assert request.item_id == "graph-finding:GQ-1"
     assert request.answer == f"sig:{signed['sig']}"
     assert request.approver == "alice"
-    assert request.idempotency_key.startswith("graph-finding:GQ-1:")
+    assert request.idempotency_key == f"graph-finding:GQ-1:{signed['sig']}"
 
 
 def test_anchor_requires_verified_signed_finding_and_approver():
@@ -158,3 +158,81 @@ def test_partial_anchoring_failure_names_anchored_ids():
     assert excinfo.value.finding_id == "GQ-2"
     assert excinfo.value.anchored_finding_ids == ("GQ-1",)
     assert [r.item_id for r in client.requests] == ["graph-finding:GQ-1"]
+
+
+class _NoRecordClient(_FakeHitlClient):
+    """Seam that refuses/dedupes a re-anchor without raising: returns no record."""
+
+    def record_answer(self, request: AnswerRequest) -> None:
+        self.requests.append(request)
+        return None
+
+
+class _StaleRecordClient(_FakeHitlClient):
+    """Seam that dedupes to the previous record without raising."""
+
+    def record_answer(self, request: AnswerRequest) -> AnswerRequest:
+        self.requests.append(request)
+        return AnswerRequest(
+            item_id=request.item_id, answer="sig:" + "0" * 64,
+            approver=request.approver, approver_proof=request.approver_proof,
+            idempotency_key=request.idempotency_key)
+
+
+def test_empty_batch_is_never_anchored():
+    client = _FakeHitlClient()
+    receipt = require_phase_exit([], key=_KEY, hitl_client=client, approver="alice")
+    assert receipt.anchored is False
+    assert client.requests == []
+
+
+def test_unproven_anchor_outcomes_leave_anchored_false():
+    signed = sign_finding(_finding(), key=_KEY)
+    for client in (_NoRecordClient(), _StaleRecordClient()):
+        receipt = require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice")
+        assert receipt.anchored is False
+
+
+def test_anchor_signed_finding_validates_approver_and_generates_proof():
+    signed = sign_finding(_finding(), key=_KEY)
+    client = _FakeHitlClient()
+    for bad_approver in ("", "   "):
+        with pytest.raises(GraphFindingGuardError) as excinfo:
+            anchor_signed_finding(signed, client=client, approver=bad_approver, key=_KEY)
+        assert excinfo.value.reason == "missing-approver"
+    assert client.requests == []
+    anchor_signed_finding(signed, client=client, approver="alice", key=_KEY)
+    assert client.requests[0].approver_proof
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        anchor_signed_finding(signed, client=client, approver="alice",
+                              approver_proof="bogus-proof", key=_KEY)
+    assert excinfo.value.reason == "bad-approver-proof"
+    assert len(client.requests) == 1
+
+
+def test_anchor_helper_reverifies_signature_at_anchor_time():
+    from swarm.graph_finding_guard import _anchor_verified_finding
+
+    signed = sign_finding(_finding(), key=_KEY)
+    tampered = {**signed, "summary": "changed after verification"}
+    client = _FakeHitlClient()
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        _anchor_verified_finding(tampered, key_bytes=_KEY, client=client, approver="alice")
+    assert excinfo.value.reason == "tampered"
+    assert client.requests == []
+
+
+def test_idempotency_key_uses_full_signature_and_distinguishes_resigned():
+    first = sign_finding(_finding("GQ-1"), key=_KEY)
+    resigned = sign_finding(
+        {"id": "GQ-1", "severity": "info", "summary": "changed"}, key=_KEY)
+    assert first["sig"] != resigned["sig"]
+    client = _FakeHitlClient()
+    anchor_signed_finding(first, client=client, approver="alice", key=_KEY)
+    anchor_signed_finding(resigned, client=client, approver="alice", key=_KEY)
+    anchor_signed_finding(first, client=client, approver="alice", key=_KEY)
+    keys = [r.idempotency_key for r in client.requests]
+    assert keys[0] == f"graph-finding:GQ-1:{first['sig']}"
+    assert keys[1] == f"graph-finding:GQ-1:{resigned['sig']}"
+    assert keys[0] != keys[1]
+    assert keys[2] == keys[0]

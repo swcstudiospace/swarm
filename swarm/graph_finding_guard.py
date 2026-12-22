@@ -207,21 +207,140 @@ def verify_finding(finding: dict[str, Any], *, key: str | bytes | None = None) -
         return False
 
 
+def _anchor_idempotency_key(fid: str, sig: str) -> str:
+    """Full-signature idempotency key: an identical re-anchor dedupes, a re-signed finding does not."""
+    return f"graph-finding:{fid}:{sig}"
+
+
+_MISSING: Any = object()
+
+
+def _outcome_field(outcome: Any, name: str) -> Any:
+    if isinstance(outcome, dict):
+        return outcome.get(name, _MISSING)
+    return getattr(outcome, name, _MISSING)
+
+
+def _record_anchors_finding(
+    outcome: Any, *, fid: str, sig: str, approver: str, idempotency_key: str,
+) -> bool:
+    """True only when a ``record_answer`` outcome proves *this* finding was anchored.
+
+    Fail-closed over the seam's return shapes (record/response object, dict,
+    status string, bool): the outcome must not contradict this finding
+    (different answer/item/idempotency key, refused status, unapproved
+    approver) and must positively match it. ``None`` and unrecognizable
+    outcomes are not proof — a deduped/refused re-anchor that returns the
+    *previous* record (or nothing) must not read as anchored.
+    """
+    if outcome is None:
+        return False
+    if isinstance(outcome, bool):
+        return outcome
+    is_text = isinstance(outcome, str)
+
+    def field(name: str) -> Any:
+        return _MISSING if is_text else _outcome_field(outcome, name)
+
+    matched = False
+    answer = field("answer")
+    if answer is not _MISSING:
+        if answer != f"sig:{sig}":
+            return False
+        matched = True
+    item_id = field("item_id")
+    if item_id is _MISSING and answer is not _MISSING:
+        item_id = field("id")
+    if item_id is not _MISSING:
+        if item_id != f"graph-finding:{fid}":
+            return False
+        matched = True
+    idem = field("idempotency_key")
+    if idem is not _MISSING:
+        if idem != idempotency_key:
+            return False
+        matched = True
+    recorded_approver = field("approver")
+    if recorded_approver is not _MISSING and str(recorded_approver).strip() != approver.strip():
+        return False
+    for name in ("anchored", "recorded", "stored", "accepted", "verified_persisted"):
+        value = field(name)
+        if isinstance(value, bool):
+            if not value:
+                return False
+            matched = True
+    for name in ("deduped", "deduplicated", "duplicate", "already_anchored", "already_recorded", "replayed"):
+        # A dedupe is proof only when it matched this anchor above (same
+        # answer/idempotency key); deduped alone may be the previous record.
+        if field(name) is True and not matched:
+            return False
+    status: str | None = outcome if is_text else None
+    if status is None:
+        for name in ("status", "outcome", "result"):
+            value = field(name)
+            if isinstance(value, str) and value:
+                status = value
+                break
+    if status is not None:
+        lowered = status.lower()
+        if any(marker in lowered for marker in (
+            "refus", "reject", "denied", "conflict", "fail", "error", "blocked",
+            "quarantin", "unavailab", "stale", "superseded", "skipped", "ignored",
+        )):
+            return False
+        if any(marker in lowered for marker in (
+            "anchor", "accept", "stored", "record", "answered", "dedup", "replay",
+            "persist", "success", "complete",
+        )):
+            matched = True
+    return matched
+
+
 def _anchor_verified_finding(
     signed_finding: dict[str, Any], *, key_bytes: bytes, client: HitlLedgerClient,
     approver: str, approver_proof: str | None = None,
 ) -> Any:
-    """Record the anchor for a finding already verified under ``key_bytes``."""
-    from .hitl_ledger_store import AnswerRequest
+    """Verify, authorize, and record the anchor for one finding under ``key_bytes``.
+
+    Shared by every anchoring path (phase exit and the exported
+    :func:`anchor_signed_finding`), so the checks live here, not only in
+    ``require_phase_exit``: the signature is re-verified at anchor time
+    (never trusted from the caller), a non-empty ``approver`` is required,
+    and the approver proof is generated here when absent — a caller-supplied
+    proof must match the generated token, so anchoring with an empty
+    approver or no/invalid proof is refused before the seam is called.
+    """
+    from .hitl_ledger_store import AnswerRequest, approval_token
 
     fid = _require_id(signed_finding)
+    if not isinstance(approver, str) or not approver.strip():
+        raise GraphFindingGuardError(
+            ErrorCode.E_INPUT,
+            "anchoring verified findings requires an authorized approver identity",
+            finding_id=fid, reason="missing-approver")
+    reason = _verify_reason(signed_finding, key_bytes)
+    if reason:
+        raise GraphFindingGuardError(
+            ErrorCode.E_POLICY, f"graph finding {fid!r}: cannot anchor unverified finding: {reason}",
+            finding_id=fid, reason=reason)
+    expected_proof = approval_token(key_bytes, approver)
+    proof = expected_proof if approver_proof is None else approver_proof
+    try:
+        proof_ok = isinstance(proof, str) and hmac.compare_digest(proof, expected_proof)
+    except TypeError:
+        proof_ok = False
+    if not proof_ok:
+        raise GraphFindingGuardError(
+            ErrorCode.E_POLICY,
+            f"graph finding {fid!r}: invalid approver proof",
+            finding_id=fid, reason="bad-approver-proof")
     sig = signed_finding["sig"]
     return client.record_answer(AnswerRequest(
         item_id=f"graph-finding:{fid}",
         answer=f"sig:{sig}",
         approver=approver,
-        approver_proof=approver_proof,
-        idempotency_key=f"graph-finding:{fid}:{sig[:16]}",
+        approver_proof=proof,
+        idempotency_key=_anchor_idempotency_key(fid, sig),
     ))
 
 
@@ -247,12 +366,9 @@ def anchor_signed_finding(
         raise GraphFindingGuardError(
             ErrorCode.E_POLICY, f"graph finding {fid!r}: cannot anchor an unsigned finding",
             finding_id=fid, reason="missing-signature")
+    # Approver/proof validation, signature re-verification, and proof
+    # generation all live in the shared helper (see _anchor_verified_finding).
     key_bytes = _resolve_key(key)
-    reason = _verify_reason(signed_finding, key_bytes)
-    if reason:
-        raise GraphFindingGuardError(
-            ErrorCode.E_POLICY, f"graph finding {fid!r}: cannot anchor unverified finding: {reason}",
-            finding_id=fid, reason=reason)
     return _anchor_verified_finding(
         signed_finding, key_bytes=key_bytes, client=client,
         approver=approver, approver_proof=approver_proof)
@@ -298,16 +414,15 @@ def require_phase_exit(
     anchored = False
     if hitl_client is not None:
         assert approver is not None  # checked above
-        from .hitl_ledger_store import approval_token
-
-        proof = approval_token(key_bytes, approver)
         anchored_ids: list[str] = []
         for finding in findings:
             fid = _finding_id_of(finding)
+            sig = finding["sig"]
+            idem_key = _anchor_idempotency_key(fid, sig)
             try:
-                _anchor_verified_finding(
+                outcome = _anchor_verified_finding(
                     finding, key_bytes=key_bytes, client=hitl_client,
-                    approver=approver, approver_proof=proof)
+                    approver=approver)
             except Exception as exc:
                 raise GraphFindingGuardError(
                     ErrorCode.E_DEP,
@@ -315,6 +430,12 @@ def require_phase_exit(
                     f"already anchored: {tuple(anchored_ids)!r}; re-running is safe (idempotent)",
                     finding_id=fid, reason="anchor-failed",
                     anchored_finding_ids=tuple(anchored_ids)) from exc
-            anchored_ids.append(fid)
-        anchored = True
+            # Only outcomes proving *this* finding anchored count: a seam
+            # that dedupes/refuses a re-anchor without raising (previous
+            # record or no record returned) leaves anchored False.
+            if _record_anchors_finding(
+                    outcome, fid=fid, sig=sig, approver=approver,
+                    idempotency_key=idem_key):
+                anchored_ids.append(fid)
+        anchored = bool(findings) and len(anchored_ids) == len(findings)
     return PhaseExitReceipt(verified_finding_ids=tuple(verified), anchored=anchored)

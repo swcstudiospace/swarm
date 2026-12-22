@@ -1,19 +1,19 @@
 {
-  "briefHash": "466ab425d1aa0299c9a39fcac7bdd8d31b8b8e923a97e4398c19a682f395aeb1",
+  "briefHash": "4444801edccc0f7b2e7d283f8af4a2cb7c7fedc347dc0dc2092f008ffe4c31ec",
   "verdict": {
-    "briefHash": "466ab425d1aa0299c9a39fcac7bdd8d31b8b8e923a97e4398c19a682f395aeb1",
+    "briefHash": "4444801edccc0f7b2e7d283f8af4a2cb7c7fedc347dc0dc2092f008ffe4c31ec",
     "repo": "swcstudiospace/swarm",
     "pr": 202,
-    "headSha": "9d2436fc31d15453d6116fe0c9059b94798084f4",
+    "headSha": "40253863a560b1d0d31b4df53b20463069f70058",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 3.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 2,
+      "openMinors": 3,
       "openNits": 0,
-      "minorDeduction": 1,
+      "minorDeduction": 1.5,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,16 +25,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 202,
-        "headSha": "9d2436fc31d15453d6116fe0c9059b94798084f4",
+        "headSha": "40253863a560b1d0d31b4df53b20463069f70058",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/graph_finding_guard.py"
         },
-        "title": "anchor_signed_finding is exported but never verifies the finding: it has no key parameter and checks only that sig is a non-empty string, so any caller can anchor a forged/tampered finding into the HI",
-        "body": "anchor_signed_finding is exported but never verifies the finding: it has no key parameter and checks only that sig is a non-empty string, so any caller can anchor a forged/tampered finding into the HITL ledger as sig:<attacker-string>. require_phase_exit ignoring the record_answer result and unconditionally setting anchored=True, plus the idempotency key truncated to sig[:16] and the ledger exactly-one rule per item_id, lets a pre-anchored fake block or masquerade as the legitimate anchor.\n\nChain: 1) Attacker who can reach the exported anchor path (or a finding-processing path that calls it) submits finding {id:GQ-1, severity:info, sig:<arbitrary, sharing the first 16 hex chars of the expected sig>}. 2) anchor_signed_finding passes the non-empty check without HMAC/key_id verification and calls record_answer(item_id=graph-finding:GQ-1, answer=sig:<fake>, idempotency_key=graph-finding:GQ-1:<first16>). 3) The ledger now holds the attacker's record under that item/idempotency key. 4) The legitimate signed finding later anchors to the same item/idempotency prefix and is deduped or refused by the exactly-one rule, while require_phase_exit still returns anchored=True. 5) Downstream audit trusts the ledger entry as proof a verified finding was anchored, although the recorded signature was never verified.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: anchor_signed_finding contains no _verify_reason/_signature/hmac.compare_digest call and accepts no key, while its idempotency_key is built from the unverified sig[:16] and require_phase_exit sets anchored=True without inspecting the record_answer return value.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "require_phase_exit has no completeness, phase, repository, count, list-hash, or freshness binding and admits an empty batch as anchored. Canonical signed bytes cover only the individual finding minus ",
+        "body": "require_phase_exit has no completeness, phase, repository, count, list-hash, or freshness binding and admits an empty batch as anchored. Canonical signed bytes cover only the individual finding minus sig, verified items are checked independently, and anchored is set True after the loop even when findings is empty.\n\nChain: 1) An attacker on the findings channel drops a legitimate critical finding. 2) The attacker presents either an empty list or a previously signed clean finding captured from an earlier phase or repository. 3) canonical_finding_bytes contains no phase, repository, expiry, nonce, expected-id, or set-membership data, so the replayed clean finding still passes HMAC verification. 4) require_phase_exit verifies only presented items, records no missing critical id, sets anchored=True when a HITL client is supplied, and returns a clean PhaseExitReceipt. 5) The phase advances with the critical finding suppressed and the receipt falsely presents the presented set as complete and anchored.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: the empty-list clean-exit behavior is explicitly tested, and the anchoring loop unconditionally sets anchored=True after iterating however many findings were presented.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -46,16 +46,37 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 202,
-        "headSha": "9d2436fc31d15453d6116fe0c9059b94798084f4",
+        "headSha": "40253863a560b1d0d31b4df53b20463069f70058",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/graph_finding_guard.py"
         },
-        "title": "Signatures bind only each individual finding body (canonical JSON minus sig, no phase/repo/list/count/freshness binding), and require_phase_exit explicitly exits clean on an empty list. A tamperer on ",
-        "body": "Signatures bind only each individual finding body (canonical JSON minus sig, no phase/repo/list/count/freshness binding), and require_phase_exit explicitly exits clean on an empty list. A tamperer on the findings channel therefore need not forge anything: deleting or replacing findings with previously signed clean ones produces a set that verifies perfectly, defeating the guard's stated refuse-tampering purpose.\n\nChain: 1) A legitimate critical finding {id:GQ-2, severity:critical} and a clean finding {id:GQ-1, severity:info} are signed. 2) An attacker positioned between producer and phase exit drops GQ-2 and optionally replays the old signed GQ-1 (no expiry, phase, or set-membership binding in canonical bytes to refuse it). 3) require_phase_exit verifies only presented items, each HMAC-valid, and admits exit; with only GQ-1 presented, or even an empty list, it returns a clean receipt. 4) The phase advances despite the critical graph finding that the guard was meant to make non-removable.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: canonical_finding_bytes signs the finding minus sig with no list/phase/context field, the require_phase_exit loop checks items independently with no completeness/count check, and the added test explicitly asserts an empty findings list exits clean.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "A replayed validly signed clean finding can occupy the HITL ledger item for a later critical finding with the same id. anchor_signed_finding and require_phase_exit rely on item graph-finding:<id>, ans",
+        "body": "A replayed validly signed clean finding can occupy the HITL ledger item for a later critical finding with the same id. anchor_signed_finding and require_phase_exit rely on item graph-finding:<id>, answer sig:<sig>, and idempotency key graph-finding:<id>:<sig[:16]>; the module documents that the ledger exactly-one answer rule applies, while require_phase_exit ignores the record_answer result returned through _anchor_verified_finding and reports anchored=True after the loop.\n\nChain: 1) The attacker captures an old valid signed info finding for id GQ-1; no freshness or phase binding makes it stale. 2) Before the legitimate critical GQ-1 is anchored, the attacker causes the replayed finding to be anchored through a finding-processing path, directly via exported anchor_signed_finding or via require_phase_exit. 3) The ledger now contains graph-finding:GQ-1 with the attacker's sig:<old-sig> answer. 4) The legitimate critical GQ-1 has a different sig and therefore a different truncated idempotency key, but targets the same item_id and collides with the exactly-one ledger rule, producing dedupe/refusal or an anchor-failed path instead of recording the critical sig. 5) If the seam returns the existing record without raising, require_phase_exit ignores that result and still returns anchored=True, so downstream audit trusts the ledger as proving the legitimate finding was anchored when only the replayed clean sig occupies the item.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: require_phase_exit generates an approval proof and then discards the _anchor_verified_finding return value, whereas exported anchor_signed_finding accepts a caller-supplied approver_proof defaulting to None and forwards it without generating or binding a proof itself.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 202,
+        "headSha": "40253863a560b1d0d31b4df53b20463069f70058",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_finding_guard.py"
+        },
+        "title": "Anchoring in require_phase_exit is sequential and explicitly non-atomic across a batch, but retries have no expected-set or completeness requirement. A mid-batch failure therefore leaves a partial anc",
+        "body": "Anchoring in require_phase_exit is sequential and explicitly non-atomic across a batch, but retries have no expected-set or completeness requirement. A mid-batch failure therefore leaves a partial anchored prefix that can be re-presented alone on retry.\n\nChain: 1) A batch contains signed GQ-1 info and signed GQ-2 critical. 2) Verification of all findings succeeds, GQ-1 anchors, then anchoring GQ-2 fails transiently, is blocked by an exactly-one conflict, or is disrupted by the attacker. 3) require_phase_exit raises anchor-failed naming GQ-2 and anchored_finding_ids=(GQ-1,), leaving GQ-1 permanently anchored. 4) The attacker or a rushed operator retries require_phase_exit with only [GQ-1], relying on idempotent dedupe for the already-anchored finding. 5) Because there is no expected ids/count binding, the subset verifies, dedupes, returns anchored=True with verified_finding_ids=(GQ-1,), and the phase exits despite GQ-2 never being admitted or anchored.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: the module documents partial anchoring and safe re-running, the test explicitly asserts a second-anchor failure names the first anchored id, and require_phase_exit accepts any presented list with no completeness check.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -68,7 +89,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "2 parts across 3 files"
+        "detail": "4 parts across 5 files"
       },
       {
         "stage": "ember",
@@ -83,7 +104,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "3 trio findings"
       },
       {
         "stage": "sca",
@@ -93,12 +114,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -202,17 +223,17 @@
         }
       ]
     },
-    "synthesisAt": 1797953245441,
-    "signature": "e3f718ae1e739b98835417d557dc581c5c950cfbd622cc727861060c74becc64"
+    "synthesisAt": 1797958373636,
+    "signature": "963f8cb1f9c7b6b1a935fc3a3a017518a1bb50a0905ed39a46b75ccae34e0da3"
   },
   "panelScore": {
-    "score": 4,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 2,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -220,11 +241,11 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 4,
+    "openMajors": 0,
+    "openMinors": 5,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -244,7 +265,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -255,15 +276,16 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/graph_finding_guard.py|security|Signatures bind only each individual finding body (canonical JSON minus sig, no phase/repo/list/count/freshness binding)",
-      "swarm/graph_finding_guard.py|security|anchor_signed_finding is exported but never verifies the finding: it has no key parameter and checks only that sig is a "
+      "swarm/graph_finding_guard.py|security|A replayed validly signed clean finding can occupy the HITL ledger item for a later critical finding with the same id. a",
+      "swarm/graph_finding_guard.py|security|Anchoring in require_phase_exit is sequential and explicitly non-atomic across a batch, but retries have no expected-set",
+      "swarm/graph_finding_guard.py|security|require_phase_exit has no completeness, phase, repository, count, list-hash, or freshness binding and admits an empty ba"
     ],
     "incumbentOnly": [
-      "swarm/graph_finding_guard.py|correctness|In require_phase_exit, verification of all findings happens before any anchoring, but anchoring is not atomic: if anchor",
-      "swarm/graph_finding_guard.py|correctness|_resolve_key returns `raw` unstripped while length/weak checks use `stripped`/lowercased bytes. A key with surrounding w",
-      "swarm/graph_finding_guard.py|security|anchor_signed_finding is exported but never verifies the finding: it only checks that sig is a non-empty string, with no",
-      "swarm/graph_finding_guard.py|security|anchor_signed_finding only checks that sig is a non-empty string; it never verifies the signature or key_id against the ",
-      "swarm/graph_finding_guard.py|security|require_phase_exit verifies only the findings it is handed and has no completeness binding (no expected ids, count, or s"
+      "swarm/graph_finding_guard.py|correctness|The idempotency key uses only sig[:16] (64 bits of the HMAC) while item_id is graph-finding:<id>. Two legitimately re-si",
+      "swarm/graph_finding_guard.py|correctness|require_phase_exit's anchoring loop ignores record_answer's return value and unconditionally sets anchored=True (receipt",
+      "swarm/graph_finding_guard.py|security|_anchor_verified_finding trusts signed_finding['sig'] without re-verifying at anchor time, and anchor_signed_finding pas",
+      "swarm/graph_finding_guard.py|security|anchor_signed_finding verifies that a finding is signed, but because signatures carry no freshness or context binding, a",
+      "swarm/graph_finding_guard.py|security|require_phase_exit authenticates each presented finding independently, but canonical_finding_bytes binds no phase, repo,"
     ]
   },
   "perLens": [
@@ -290,7 +312,7 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 3,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -304,7 +326,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-202-9d2436fc31d1",
+    "runId": "ci-swcstudiospace/swarm-202-40253863a560",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
