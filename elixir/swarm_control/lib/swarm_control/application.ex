@@ -9,6 +9,16 @@ defmodule SwarmControl.Application do
   recorded as a degraded lifecycle state by `SwarmControl.NativeLifecycle`
   instead of crashing application boot; the API answers `503 E-DEP` until the
   owner recovers.
+
+  Supervision (U18): `:one_for_one` with bounded intensity
+  (`max_restarts: 3` per `max_seconds: 5`, matching `ProjectSupervisor`), so a
+  crashing worker restarts alone and a restart storm terminates this
+  supervisor — failing the whole tree closed instead of leaving it half-alive.
+  The pinned GenServers (lifecycle owner, polling counter, transition tailer)
+  carry explicit `restart: :permanent` child specs below; on restart each
+  re-derives its state (`NativeLifecycle` re-probes the native handshake, the
+  tailer re-derives the events-file EOF offset; the counter is in-memory and
+  resets to zero).
   """
 
   use Application
@@ -18,10 +28,10 @@ defmodule SwarmControl.Application do
     SwarmControl.Boot.validate!(allow_native_unavailable: true)
 
     children = [
-      SwarmControl.NativeLifecycle,
+      Supervisor.child_spec(SwarmControl.NativeLifecycle, restart: :permanent),
       {Phoenix.PubSub, name: SwarmControl.PubSub},
-      SwarmControl.PollingHits,
-      SwarmControl.LoopTransitionTailer,
+      Supervisor.child_spec(SwarmControl.PollingHits, restart: :permanent),
+      Supervisor.child_spec(SwarmControl.LoopTransitionTailer, restart: :permanent),
       {Registry, keys: :unique, name: SwarmControl.ProjectRegistry},
       SwarmControl.ProjectSupervisor,
       SwarmControl.Endpoint
@@ -29,6 +39,8 @@ defmodule SwarmControl.Application do
 
     Supervisor.start_link(children,
       strategy: :one_for_one,
+      max_restarts: 3,
+      max_seconds: 5,
       name: SwarmControl.Supervisor
     )
   end
