@@ -170,8 +170,28 @@ def _native_view(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def _digest(view: list[dict[str, Any]]) -> str:
-    body = [{"id": t["id"], "depends_on": sorted(t["depends_on"])} for t in view]
+def _digest(
+    view: list[dict[str, Any]], kinds: dict[str, str | None] | None = None
+) -> str:
+    # Kinds join the digested body whenever any node carries one, so two
+    # graphs differing only in kind/phase_kind digest differently. Fully
+    # kindless graphs keep the pre-phases body (and its pinned digests).
+    if kinds and any(kind is not None for kind in kinds.values()):
+        body = [
+            {
+                "id": t["id"],
+                "depends_on": sorted(t["depends_on"]),
+                "kind": kinds.get(t["id"]),
+                "phase_kind": (
+                    NODE_KIND_TO_PHASE_KIND[kinds[t["id"]]]
+                    if kinds.get(t["id"])
+                    else _KINDLESS_PHASE_KIND
+                ),
+            }
+            for t in view
+        ]
+    else:
+        body = [{"id": t["id"], "depends_on": sorted(t["depends_on"])} for t in view]
     return hashlib.sha256(
         json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -402,9 +422,13 @@ def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
             raise _bad_shape("document carries neither 'tasks' nor 'nodes'")
         tasks = _normalise_document_nodes(nodes)
     else:
+        if not isinstance(source, (list, tuple)):
+            raise _bad_shape(f"graph tasks must be a list, got {type(source).__name__}")
         tasks = source
-    kinds = _node_kinds(tasks)
+        if not all(isinstance(task, dict) for task in tasks):
+            raise _bad_shape("graph tasks must be mappings")
     validate_graph(tasks)
+    kinds = _node_kinds(tasks)
     waves = schedule_waves(tasks)
     view = _native_view(tasks)
     return {
@@ -414,7 +438,7 @@ def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
         "graph_id": str(graph_id) if graph_id is not None else None,
         "nodes": [t["id"] for t in view],
         "waves": waves,
-        "digest": _digest(view),
+        "digest": _digest(view, kinds),
         "phases": _phase_graph(tasks, waves, kinds),
     }
 

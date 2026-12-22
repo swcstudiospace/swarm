@@ -1,19 +1,19 @@
 {
-  "briefHash": "f4c52bfc4e9231f24981912877a626b944e6d094b423dca893659b498238e154",
+  "briefHash": "c6adb7b7f0ce45aa9a735d9af5ad1b1629d86dd9139142474af98c10a607dff6",
   "verdict": {
-    "briefHash": "f4c52bfc4e9231f24981912877a626b944e6d094b423dca893659b498238e154",
+    "briefHash": "c6adb7b7f0ce45aa9a735d9af5ad1b1629d86dd9139142474af98c10a607dff6",
     "repo": "swcstudiospace/swarm",
     "pr": 196,
-    "headSha": "b4bc40d880778e8b5ba1e23bfc795a97d1b0fb4d",
+    "headSha": "3d2d5a7279c517763665f361e9119d35a76c70e7",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +22,36 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 196,
+        "headSha": "3d2d5a7279c517763665f361e9119d35a76c70e7",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_compiler.py",
+          "lineStart": 418,
+          "side": "RIGHT"
+        },
+        "title": "New verdict-bearing `phases` record in swarm/graph_compiler.py is excluded from the compilation digest cited as the scheduled-graph identity: compile_graph still sets digest=_digest(view) where view=_",
+        "body": "New verdict-bearing `phases` record in swarm/graph_compiler.py is excluded from the compilation digest cited as the scheduled-graph identity: compile_graph still sets digest=_digest(view) where view=_native_view(tasks), and the diff adds phases=_phase_graph(...) outside that digest. Kind/phase_kind, phase deps, verdict and allowed_verdicts can therefore change execution semantics without changing the digest a plan record cites, and _phase_graph's own depends_on (via _node_deps) is a second, unchecked representation of ordering that need not match the digest-covered view. No deterministic corroboration exists this round, so this lands at minor.\n\nChain: 1. Attacker (or malicious/compromised upstream document/record producer) supplies or edits a compilation record whose nodes/waves/native view—and thus digest—are legitimate, but whose phases differ: e.g. a critique/verification node relabelled generate/executing via kind, a phase depends_on edge dropped, or verdict/allowed_verdicts altered toward passed/permissive. 2. Downstream verifier/plan record checks only the cited digest against the normalised graph (nodes/waves view); it passes because phases were never folded into _digest(view) and kind is not digest-bound. 3. Executor/scheduler trusting record['phases'] then runs the node in the wrong stage, out of declared order, or treats an unverified phase as verified—reaching unchecked/out-of-order execution that the digest was meant to prevent. Two graphs differing only in kind (same ids/deps/waves) likewise collide on digest while producing different phase_kinds.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: added code computes digest from _native_view(tasks) before/independently of _phase_graph(tasks,waves,kinds) and stores phases outside the digested view; the shadow artifact in the same diff lists this digest-coverage gap as an incumbentOnly signal\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "2 parts across 2 files"
+        "detail": "3 parts across 4 files"
       },
       {
         "stage": "ember",
@@ -42,7 +66,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +76,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +185,17 @@
         }
       ]
     },
-    "synthesisAt": 1797947213587,
-    "signature": "974034730b4d44be8ac0e7fce9d8eb959b94d9c0e2fc03bd593183ff35eca467"
+    "synthesisAt": 1797954200795,
+    "signature": "2568fb6c23a1c3a3d03e2da8bba681044f479daf78a6e8fad88d061f72d2fb71"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +205,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3.5,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 1,
+    "openMajors": 2,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,20 +229,24 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/graph_compiler.py|security|New verdict-bearing `phases` record in swarm/graph_compiler.py is excluded from the compilation digest cited as the sche"
+    ],
     "incumbentOnly": [
-      "swarm/graph_compiler.py|correctness|_phase_graph builds depends_on only from task.get('depends_on'), ignoring the other dep keys (_DEP_KEYS: deps/after/depe",
-      "swarm/graph_compiler.py|security|The new phases record is not covered by the compilation digest: compile_graph still computes \"digest\": _digest(view) ove"
+      "swarm/graph_compiler.py|correctness|The new phases record is not covered by the compilation digest: compile_graph still computes digest=_digest(view) over o",
+      "swarm/graph_compiler.py|runtime|_node_kinds(tasks) is now called before validate_graph(tasks). For malformed non-iterable sources (e.g. compile_graph(No",
+      "swarm/graph_compiler.py|security|New phases record is verdict-bearing but excluded from the compilation digest (digest=_digest(view) over native view, ph",
+      "swarm/graph_compiler.py|security|_phase_graph phase depends_on diverges from wave scheduling if it reads only depends_on while _DEP_KEYS (deps/after/depe"
     ]
   },
   "perLens": [
@@ -245,9 +273,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -259,7 +287,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-196-b4bc40d88077",
+    "runId": "ci-swcstudiospace/swarm-196-3d2d5a7279c5",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

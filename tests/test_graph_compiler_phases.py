@@ -93,6 +93,28 @@ def test_phase_depends_on_normalises_alternative_dep_keys(key):
     assert phases["b"]["depends_on"] == ["a"]
 
 
+def test_digest_covers_node_kinds():
+    base = {"id": "n1", "depends_on": []}
+    critique = compile_graph([{**base, "kind": "critique"}])
+    generate = compile_graph([{**base, "kind": "generate"}])
+    kindless = compile_graph([base])
+    assert critique["digest"] != generate["digest"]
+    assert critique["digest"] != kindless["digest"]
+    # Kinds mapping to the same phase_kind still digest differently.
+    understand = compile_graph([{**base, "kind": "understand"}])
+    compare = compile_graph([{**base, "kind": "compare"}])
+    assert understand["digest"] != compare["digest"]
+
+
+@pytest.mark.parametrize(
+    "bad", [None, 42, "n1", (t for t in [{"id": "a"}]), [42]]
+)
+def test_malformed_sources_refuse_with_typed_bad_shape(bad):
+    with pytest.raises(SwarmError) as ei:
+        compile_graph(bad)
+    assert "graph-bad-shape" in str(ei.value)
+
+
 def test_planner_and_mirror_negative_control():
     from swarm.graph_mirror import python_graph_order
     from swarm.graph_planner import plan_graph
