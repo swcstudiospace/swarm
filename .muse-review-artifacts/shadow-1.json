@@ -1,19 +1,19 @@
 {
-  "briefHash": "3a9f98b0db891b63e3fe234635374eb4ff11a27574695a380a70781fd10b7fe9",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "3a9f98b0db891b63e3fe234635374eb4ff11a27574695a380a70781fd10b7fe9",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 199,
-    "headSha": "53e5f984304b4a10b6944916abf0ad7a2e819719",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 1,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 0.5,
+      "minorDeduction": 0,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,34 +22,12 @@
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 199,
-        "headSha": "53e5f984304b4a10b6944916abf0ad7a2e819719",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/state_store.py"
-        },
-        "title": "Derived-mode SwarmStateStore.get() called with no corr silently falls back to a global TaskStore derivation when the fossil is missing or unreadable, contrary to its documented fossil-correlation scop",
-        "body": "Derived-mode SwarmStateStore.get() called with no corr silently falls back to a global TaskStore derivation when the fossil is missing or unreadable, contrary to its documented fossil-correlation scoping. _read_fossil() returns {} on a missing/unparseable swarm-state.json, so fossil_corr and effective_corr are both None; derive_swarm_state(root, corr=None) then calls ts.list() with no correlation filter and aggregates every correlation in the store. If the requested work has no rows (EMPTY for its correlation) but all rows belonging to other correlations are DONE/APPROVED, get() returns swarm_state=COMPLETED with global progress instead of EMPTY, and a consumer gating on swarm_state proceeds as if the absent/unfinished work completed. Existing legacy callers of get() pass no corr, so they hit this path on any first run or fossil corruption with no caller-side change.\n\nChain: 1. Attacker or fault (unlink/corrupt swarm-state.json, or fresh root before any build_swarm_state write) makes _read_fossil() return {} so fossil_corr is None. 2. Victim correlation B has no TaskStore rows yet (not yet spawned, or its rows were deleted), while other correlations in the same root store have only DONE/APPROVED rows (attacker can contribute a DONE row under their own correlation in a fresh/shared store). 3. Victim consumer calls the legacy no-arg SwarmStateStore.get() under SWARM_STATE_SOURCE=derived; the mismatched-corr guard is skipped because corr is None, effective_corr stays None, and derive_swarm_state aggregates ts.list() globally. 4. get() returns COMPLETED/global progress rather than B-scoped EMPTY, bypassing a swarm_state==COMPLETED gate for work that never ran for B.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: get() docstring and test_derived_get_without_corr_scopes_to_fossil_corr state no-corr derivation must scope to the fossil correlation and never be silently global, but that scoping depends on fossil_corr being present; _read_fossil() returning {} on missing/corrupt fossil makes effective_corr=None and derive_swarm_state's else-branch performs the unfiltered ts.list() global aggregation.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 7 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
@@ -64,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -74,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -183,17 +161,17 @@
         }
       ]
     },
-    "synthesisAt": 1797968498187,
-    "signature": "e8a162ffc0e5e374527815f1082c1a422d445a0923ffd66a13ed8d35897047c3"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 1,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 0,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -203,13 +181,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 4,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -227,26 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "swarm/state_store.py|security|Derived-mode SwarmStateStore.get() called with no corr silently falls back to a global TaskStore derivation when the fos"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "swarm/state_store.py|correctness|In get(), the mismatched-corr early return runs before the legacy check, so in legacy/rollback mode get(corr=other) retu",
-      "swarm/state_store.py|correctness|TriggerStore.record() calls warnings.warn() before delegating and, unlike SwarmStateStore.update(), does not catch Depre",
-      "swarm/state_store.py|correctness|record() silently ignores conflicting id=/trigger_id=/corr= kwargs when the explicit parameters are set (trigger_id is n",
-      "swarm/state_store.py|correctness|record(trigger_id='') or record(id='') is rejected/silently dropped: trigger_id='' is kept only if positional, but id_kw",
-      "swarm/state_store.py|security|Derived-mode get(corr=None) derives scope from the unauthenticated single-global fossil file: effective_corr=fossil_corr",
-      "tests/test_redact.py|test-quality|The redact timing test weakens the guard: absolute <3.0s for 1M input is replaced with <10.0s and t_big < t_small*8+1.0."
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -273,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -287,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-199-53e5f984304b",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
