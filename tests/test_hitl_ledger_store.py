@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import secrets
 import threading
 from pathlib import Path
 
@@ -21,7 +23,8 @@ from swarm.hitl_ledger_store import (
 )
 
 
-_KEY = hashlib.sha256(b"hitl-ledger-test-ephemeral-key").hexdigest()
+# Ephemeral per-run key: never a shipped/public deterministic value (F-3).
+_KEY = secrets.token_hex(32)
 _APPROVERS = {"alice", "bob", "tester", "approver", "mallory"}
 
 
@@ -29,10 +32,22 @@ def _proof(name: str) -> str:
     return approval_token(_KEY, name)
 
 
+class _TestStore(HitlLedgerStore):
+    """Authorized test caller: presents alice's proof on every migrate call (F-2)."""
+
+    def migrate_ledger(self, ledger, migrator=None, *, approver=None, migrator_proof=None):  # type: ignore[override]
+        return super().migrate_ledger(ledger, migrator, approver=approver,
+                                      migrator_proof=migrator_proof or _proof("alice"))
+
+    def migrate_from_json(self, json_path, migrator=None, *, approver=None, migrator_proof=None):  # type: ignore[override]
+        return super().migrate_from_json(json_path, migrator, approver=approver,
+                                         migrator_proof=migrator_proof or _proof("alice"))
+
+
 def _store(tmp_path: Path) -> HitlLedgerStore:
-    return HitlLedgerStore(
+    return _TestStore(
         tmp_path / "hitl.jsonl", signing_key=_KEY,
-        authorized_approvers=_APPROVERS, migrator="alice", migrator_proof=_proof("alice"),
+        authorized_approvers=_APPROVERS, migrator="alice",
     )
 
 
@@ -501,3 +516,56 @@ def test_anchor_failure_rolls_back_append(tmp_path: Path, monkeypatch):
     decision = store.record_answer("HITL-01", "yes", "alice", "ka", approver_proof=_proof("alice"))
     assert not decision.already_recorded
     assert store.get_answer("HITL-01") is not None
+
+
+def test_bound_migrator_proof_alone_does_not_authorize_migrate(tmp_path: Path):
+    store = HitlLedgerStore(tmp_path / "hitl.jsonl", signing_key=_KEY,
+                            authorized_approvers=_APPROVERS, migrator="alice",
+                            migrator_proof=_proof("alice"))  # bound proof is not a credential
+    with pytest.raises(SwarmError) as excinfo:
+        store.migrate_ledger(default_ledger())
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    assert store.records() == ()
+    assert store.migrate_ledger(default_ledger(), migrator_proof=_proof("alice")) > 0
+
+
+def test_formerly_shipped_test_key_digest_rejected(tmp_path: Path):
+    key = hashlib.sha256(b"hitl-ledger-test-ephemeral-key").hexdigest()
+    store = HitlLedgerStore(tmp_path / "hitl.jsonl", signing_key=key, authorized_approvers=_APPROVERS)
+    with pytest.raises(SwarmError) as excinfo:
+        store.records()
+    assert excinfo.value.code is ErrorCode.E_DEP
+
+
+def test_deleting_jsonl_and_sidecars_but_init_is_rollback_not_fresh(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    for suffix in ("", ".head", ".genesis", ".pending"):
+        (tmp_path / f"hitl.jsonl{suffix}").unlink(missing_ok=True)
+    assert (tmp_path / "hitl.jsonl.init").is_file()
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+
+
+def test_preexisting_empty_file_bootstraps(tmp_path: Path):
+    (tmp_path / "hitl.jsonl").touch()
+    store = _store(tmp_path)
+    assert store.records() == ()
+    store.migrate_ledger(default_ledger())
+    assert len(store.records()) > 0
+
+
+def test_torn_pending_marker_does_not_brick_intact_chain(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    (tmp_path / "hitl.jsonl.pending").write_bytes(b'{"seq": torn')
+    assert len(store.records()) > 0
+    assert not (tmp_path / "hitl.jsonl.pending").exists()
+
+
+def test_predictable_tmp_symlink_not_followed(tmp_path: Path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    (tmp_path / f".hitl.jsonl.head.tmp.{os.getpid()}").symlink_to(victim)
+    _store(tmp_path).migrate_ledger(default_ledger())
+    assert victim.read_text(encoding="utf-8") == "keep me"

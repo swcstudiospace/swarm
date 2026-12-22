@@ -1,16 +1,16 @@
 {
-  "briefHash": "0905b6c74de30a41241e8f51d1dd41cfd19934a6c0262fe41dfea51f51e716ae",
+  "briefHash": "7b908e6053f6d4bc5f13eb0b7823101bc6fcca760b865b1248873e1f88fa9a0e",
   "verdict": {
-    "briefHash": "0905b6c74de30a41241e8f51d1dd41cfd19934a6c0262fe41dfea51f51e716ae",
+    "briefHash": "7b908e6053f6d4bc5f13eb0b7823101bc6fcca760b865b1248873e1f88fa9a0e",
     "repo": "swcstudiospace/swarm",
     "pr": 189,
-    "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
+    "headSha": "63c2274e15bbbaed3a0c18e343a206fcd3a1f681",
     "round": 1,
     "score": {
       "score": 0,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 4,
+      "openMajors": 5,
       "openMinors": 5,
       "openNits": 0,
       "minorDeduction": 2,
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
+        "headSha": "63c2274e15bbbaed3a0c18e343a206fcd3a1f681",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py _key()/_WEAK_KEYS/_WEAK_KEY_PREFIXES: the newly shipped test key 'runtime-signing-key-9f27c1a8b4d64e01' in tests/test_hitl_ledger_store.py (_KEY) is not denylisted and match",
-        "body": "swarm/hitl_ledger_store.py _key()/_WEAK_KEYS/_WEAK_KEY_PREFIXES: the newly shipped test key 'runtime-signing-key-9f27c1a8b4d64e01' in tests/test_hitl_ledger_store.py (_KEY) is not denylisted and matches no blocked prefix, so a deployment copying it accepts a public key; anyone knowing it can forge record, attestation, head and genesis HMACs offline.",
+        "title": "swarm/hitl_ledger_store.py _atomic_write_json_locked(): sidecar temp files are predictable (.<target>.tmp.<pid>) and opened with open(tmp, 'w'), which follows symlinks; an attacker with ledger-directo",
+        "body": "swarm/hitl_ledger_store.py _atomic_write_json_locked(): sidecar temp files are predictable (.<target>.tmp.<pid>) and opened with open(tmp, 'w'), which follows symlinks; an attacker with ledger-directory write access can pre-plant a symlink at a plausible pid path to truncate/corrupt an arbitrary service-writable file on the next anchor/bootstrap write, then os.replace installs the symlink as the .head/.genesis target.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
+        "headSha": "63c2274e15bbbaed3a0c18e343a206fcd3a1f681",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py _locked()/_bootstrap_locked(): deleting the JSONL file together with the .head and .genesis sidecars makes existed=False, so bootstrap recreates a fresh MACed empty store an",
-        "body": "swarm/hitl_ledger_store.py _locked()/_bootstrap_locked(): deleting the JSONL file together with the .head and .genesis sidecars makes existed=False, so bootstrap recreates a fresh MACed empty store and _check_anchor_locked() passes; rollback protection only detects deletion of sidecars when the data file itself survives.",
+        "title": "swarm/hitl_ledger_store.py _locked()/_check_anchor_locked(): rollback protection only detects a truncated-to-empty existing file when sidecars are missing/invalid; restoring saved seq-0 .head/.genesis",
+        "body": "swarm/hitl_ledger_store.py _locked()/_check_anchor_locked(): rollback protection only detects a truncated-to-empty existing file when sidecars are missing/invalid; restoring saved seq-0 .head/.genesis sidecars with an emptied JSONL passes as a fresh empty store, and deleting the JSONL plus both sidecars (and .pending) is indistinguishable from first use and re-bootstraps a fresh genesis, erasing history with no trace (no external monotonic anchor).",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,12 +59,12 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
+        "headSha": "63c2274e15bbbaed3a0c18e343a206fcd3a1f681",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py _append_locked()/_atomic_write_json_locked(): the record is fsynced before the anchor replace and the truncate rollback only runs for in-process exceptions; a crash/power lo",
-        "body": "swarm/hitl_ledger_store.py _append_locked()/_atomic_write_json_locked(): the record is fsynced before the anchor replace and the truncate rollback only runs for in-process exceptions; a crash/power loss in that window, or a directory fsync failure after the anchor os.replace succeeds, leaves chain and anchor desynchronised with every later read raising E-CONTRACT and no in-API recovery.",
+        "title": "swarm/hitl_ledger_store.py _locked(): a pre-existing empty JSONL file, or the empty file created by open('a+b') when a first bootstrap fails (e.g. _key() raises E-DEP for a missing/weak key before any",
+        "body": "swarm/hitl_ledger_store.py _locked(): a pre-existing empty JSONL file, or the empty file created by open('a+b') when a first bootstrap fails (e.g. _key() raises E-DEP for a missing/weak key before any sidecar is written), has existed=True so bootstrap is skipped and _check_anchor_locked() raises E-CONTRACT permanently; there is no in-API recovery short of manually deleting the file.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -76,12 +76,12 @@
         "id": "F-4",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
+        "headSha": "63c2274e15bbbaed3a0c18e343a206fcd3a1f681",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py _locked()/_atomic_write_json_locked(): reads bootstrap a missing store under LOCK_SH rather than exclusive lock and temp sidecar files are named only by pid, so concurrent s",
-        "body": "swarm/hitl_ledger_store.py _locked()/_atomic_write_json_locked(): reads bootstrap a missing store under LOCK_SH rather than exclusive lock and temp sidecar files are named only by pid, so concurrent same-process readers using separate store instances race the same tmp path; a crash during bootstrap, or a pre-existing empty JSONL file which skips bootstrap, leaves an empty chain missing sidecars that raises E-CONTRACT permanently.",
+        "title": "swarm/hitl_ledger_store.py _append_locked() exception handler: after a failed append it rewrites the previous anchor best-effort (except: pass) but then unconditionally clears the .pending marker (exc",
+        "body": "swarm/hitl_ledger_store.py _append_locked() exception handler: after a failed append it rewrites the previous anchor best-effort (except: pass) but then unconditionally clears the .pending marker (except: pass); if the anchor restore failed while the pending clear succeeded, the recovery marker that _recover_pending_locked() could have used is gone and the store is left desynchronised/bricked.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -93,16 +93,12 @@
         "id": "F-5",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/hitl_ledger_store.py"
-        },
-        "title": "swarm/hitl_ledger_store.py _key()/_WEAK_KEYS/_WEAK_KEY_PREFIXES reject the old test-signing-key values by exact/prefix match, but tests/test_hitl_ledger_store.py ships a new public signing key, runtim",
-        "body": "swarm/hitl_ledger_store.py _key()/_WEAK_KEYS/_WEAK_KEY_PREFIXES reject the old test-signing-key values by exact/prefix match, but tests/test_hitl_ledger_store.py ships a new public signing key, runtime-signing-key-9f27c1a8b4d64e01, which is at least 16 bytes and matches no denylist entry or prefix, so it is accepted as strong. Every credential in the store (record HMAC, approval_token, attestation, .head MAC, .genesis MAC) is derived from that one key, so copying the test key into a deployment makes offline forgery of a fully valid chain possible with only ledger-file append access, and _winners() first-answer-wins then makes a forged answer permanent.\n\nChain: 1) Deployment uses the shipped test key runtime-signing-key-9f27c1a8b4d64e01 from tests/test_hitl_ledger_store.py; _key() accepts it because it is not in _WEAK_KEYS and does not start with test-signing-key or dev-insecure-key. 2) Attacker with only append/write access to the JSONL, .head and .genesis files reads the chain and takes a known item id and an allowlisted approver name from plaintext records already in the file. 3) Attacker crafts an answer record (or rewrites an existing NO answer and re-chains every following prev_hash/hash), computing the HMAC record hash with the public key, deriving approval_token(key, approver) and then the record attestation exactly as _attestation() does, and rewrites .head (and .genesis if needed) with MACs under the same key. 4) _parse() hash verification, _validate_record() attestation and allowlist checks, and _check_anchor_locked() MAC checks all pass because every check uses the same now-public key. 5) _winners() first-answer-wins locks the forged record in as the permanent decision: the legitimate approver's differing answer only returns the forged winner or conflicts, ledger_view() shows ANSWERED with the attacker's answer, and gate() passes on a decision no authorized human made.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: the public _KEY literal runtime-signing-key-9f27c1a8b4d64e01 in tests/test_hitl_ledger_store.py passes _key() because _WEAK_KEYS and _WEAK_KEY_PREFIXES only block test-signing-key/dev-insecure-key values, and _attestation is key-derived so the same public key forges attestations as well as hashes.\" is not driver-verifiable and does not lift the ceiling",
+        "headSha": "63c2274e15bbbaed3a0c18e343a206fcd3a1f681",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _proof_matches(): provided.strip().encode('utf-8') raises UnicodeEncodeError for lone-surrogate proofs, but only TypeError is caught, so record_answer()/migrate_ledger() lea",
+        "body": "swarm/hitl_ledger_store.py _proof_matches(): provided.strip().encode('utf-8') raises UnicodeEncodeError for lone-surrogate proofs, but only TypeError is caught, so record_answer()/migrate_ledger() leak a raw UnicodeEncodeError instead of the typed E-POLICY SwarmError for a malformed approver_proof/migrator_proof.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -114,16 +110,16 @@
         "id": "F-6",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
+        "headSha": "63c2274e15bbbaed3a0c18e343a206fcd3a1f681",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/hitl_ledger_store.py"
         },
-        "title": "Rollback protection covers truncation of an existing file, but swarm/hitl_ledger_store.py _locked() treats a missing JSONL path as a brand-new store and bootstraps MACed genesis/head sidecars, so unli",
-        "body": "Rollback protection covers truncation of an existing file, but swarm/hitl_ledger_store.py _locked() treats a missing JSONL path as a brand-new store and bootstraps MACed genesis/head sidecars, so unlinking the JSONL file itself (rather than truncating it) plus its .head and .genesis sidecars is indistinguishable from first use and passes _check_anchor_locked()._escalated with a migrator proof minted from the public test key, the store then re-signs a completely forged history over the erased one with no audit trace.\n\nChain: 1) Legitimate history exists, including a NO answer that blocks a phase. 2) Attacker with directory write/delete access (no signing key, no store API) unlinks hitl.jsonl, hitl.jsonl.head and hitl.jsonl.genesis instead of truncating the JSONL. 3) The next store call sees existed=False in _locked(), _bootstrap_locked() plants valid MACed seq-0 genesis and head sidecars, and _read_locked()/_check_anchor_locked() pass on the empty chain that truncation would have failed. 4) Attacker mints approval_token(public_test_key, 'alice') and calls migrate_ledger() with the blocking item as ANSWERED/yes and phase_blockers={}; the store signs item and gates records with valid attestations and a fresh .head. 5) verify()/ledger_view() pass on the forged chain starting again at seq 1, the legitimate NO is gone with no record distinguishing this from a genuine genesis migration, and gate() sees the phase unblocked.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _locked() bootstraps when self.path does not exist while _check_anchor_locked() only rejects empty chains whose file still exists without valid sidecars, so unlink-of-data-file and fresh-store are indistinguishable; combined with the accepted public test key this yields a signed forged genesis.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "migrate_ledger() falls back to constructor-bound migrator/migrator_proof, while _locked() treats a deleted JSONL with deleted .head/.genesis/.pending as a fresh store. Neither alone overrides an exist",
+        "body": "migrate_ledger() falls back to constructor-bound migrator/migrator_proof, while _locked() treats a deleted JSONL with deleted .head/.genesis/.pending as a fresh store. Neither alone overrides an existing record_answer NO (first-answer-wins protects it, and unlink alone leaves only an empty store), but together they erase the answer record and re-sign a forged history under the bound migrator identity with no manifest audit trail.\n\nChain: 1) Legitimate store contains an item record and a record_answer NO for a blocking item; _winners() makes that answer record win over any later ANSWERED migration snapshot. 2) Attacker with ledger-directory delete access plus access to any API surface exposing a long-lived store constructed with migrator='alice' and migrator_proof=approval_token(key,'alice') unlinks hitl.jsonl, hitl.jsonl.head, hitl.jsonl.genesis and hitl.jsonl.pending. 3) Next locked call computes existed=False, finds an empty still-sidecarless file under the flock, and _bootstrap_locked() plants valid MACed seq-0 head/genesis sidecars indistinguishable from first use. 4) Attacker calls migrate_ledger(forged) with no migrator/proof arguments; effective='alice' and proof fall back to the constructor-bound values, so the E-POLICY check passes without knowing the key or token. 5) Forged ledger marks the blocking item ANSWERED/yes with phase_blockers={}; the store appends store-signed item/gates records with alice attestation and a fresh head anchor. 6) verify()/ledger_view()/gate() pass on the forged chain, the legitimate NO is gone, a later differing record_answer only conflicts with the snapshot, and re-migrating an OPEN repair is undone by re-calling migrate_ledger() last.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _winners() answer-record precedence means the ambient-migrator path alone cannot override a recorded NO, while _locked() bootstrap on missing path+sidecars means unlink alone yields only an empty store; combined they remove the precedence-protecting record and re-mint a signed replacement.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -135,16 +131,16 @@
         "id": "F-7",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
+        "headSha": "63c2274e15bbbaed3a0c18e343a206fcd3a1f681",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/hitl_ledger_store.py"
         },
-        "title": "swarm/hitl_ledger_store.py migrate_ledger() falls back to constructor-bound ambient credentials: effective migrator is taken from self._explicit_migrator and the proof from self._explicit_migrator_pro",
-        "body": "swarm/hitl_ledger_store.py migrate_ledger() falls back to constructor-bound ambient credentials: effective migrator is taken from self._explicit_migrator and the proof from self._explicit_migrator_proof when the caller supplies neither, unlike record_answer() which requires a per-call approver_proof with no ambient fallback. A store constructed once with migrator plus migrator_proof (the pattern used by tests _store()) therefore authorizes any caller who can invoke migrate_ledger/migrate_from_json on it, with no knowledge of the key or proof, to append store-signed migration snapshots persisted under the bound migrator identity.\n\nChain: 1) Service constructs a long-lived HitlLedgerStore with migrator='alice' and migrator_proof=approval_token(key,'alice') and exposes store operations (for example a migration endpoint accepting a ledger) to a less-privileged caller. 2) Attacker calls migrate_ledger(forged) supplying no migrator and no migrator_proof; the fallback proof= self._explicit_migrator_proof matches approval_token(key,'alice'), so the E-POLICY check passes without the attacker ever knowing a credential. 3) Forged ledger has the blocking item ANSWERED/yes and phase_blockers={}; _append_locked() signs item and gates records with the store key and persists migrator='alice' and a valid attestation, indistinguishable from a legitimate alice migration. 4) The real approver's differing record_answer() hits the latest ANSWERED snapshot branch and raises E-POLICY conflict; _winners()/ledger_view() return the forged snapshot and gate() passes. 5) If an operator repairs it by migrating OPEN snapshots, the attacker simply re-calls migrate_ledger() last, and latest-snapshot/latest-gates folding restores the forged state indefinitely.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: migrate_ledger() proof fallback to self._explicit_migrator_proof combined with _winners()/record_answer() honouring the latest ANSWERED migration snapshot as a permanent conflicting decision and latest snapshot/gates winning the fold.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Pending-append crash recovery trusts any MAC-valid .pending marker encountered on read, but assumes it is fresh. A file attacker who copies the genuine MACed marker during an append can replay it afte",
+        "body": "Pending-append crash recovery trusts any MAC-valid .pending marker encountered on read, but assumes it is fresh. A file attacker who copies the genuine MACed marker during an append can replay it after the chain has advanced; the marker then matches neither the landed nor the not-landed branch and every read raises E-CONTRACT with no in-API way to clear a stale marker.\n\nChain: 1) During a legitimate append _append_locked() atomically writes .pending {seq,head,prev_hash,start,mac} and fsyncs it well before _clear_pending_locked() unlinks it on success; the window recurs on every append and persists indefinitely if clearing fails or the process is killed. 2) Attacker with ledger-directory read access copies the valid pending file in that window; no signing key is needed because the marker is genuine. 3) Legitimate appends continue past that seq and the marker is cleared/replaced. 4) Attacker restores the saved copy after a later append. 5) Next records()/record_answer()/migrate call enters _read_locked()->_recover_pending_locked(): the MAC validates, but len(records) is neither seq nor seq-1 (and head/prev_hash no longer match), so it raises HitlStoreCorruptError before any operation can proceed. 6) The store is permanently bricked until manual filesystem surgery; the documented unlink-and-remigrate recovery discards store-only record_answer decisions never written to the JSON companion.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _recover_pending_locked() validates only shape and MAC, binds no freshness/epoch beyond seq/head/start, and _clear_pending_locked() failure is explicitly tolerated as idempotent re-resolution, so a copied genuine marker is indistinguishable from a crash-interrupted append.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -156,16 +152,16 @@
         "id": "F-8",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
+        "headSha": "63c2274e15bbbaed3a0c18e343a206fcd3a1f681",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/hitl_ledger_store.py"
+          "path": "tests/test_hitl_ledger_store.py"
         },
-        "title": "swarm/hitl_ledger_store.py _append_locked() fsyncs the JSONL record before _write_anchor_locked() rewrites .head, and its rollback handler only truncates the record on a caught in-process exception. A",
-        "body": "swarm/hitl_ledger_store.py _append_locked() fsyncs the JSONL record before _write_anchor_locked() rewrites .head, and its rollback handler only truncates the record on a caught in-process exception. A kill/power loss between the record fsync and the anchor replace, or an I/O error after the anchor os.replace but before its directory fsync, leaves chain and anchor desynchronised; _read_locked() then rejects every read and every append with E-CONTRACT and there is no in-API anchor regeneration, so recovery requires manual key-holder surgery or unlinking the whole store and re-migrating, which erases store-only answer history.\n\nChain: 1) A legitimate append is in flight: the record is written and fsynced, the anchor temp write/replace is still pending (or the anchor was replaced but its directory fsync fails). 2) Attacker who can time a process kill/crash or disk fault during this window (repeated appends make the window recur) interrupts the sequence the truncate handler cannot run for. 3) After restart, records length disagrees with .head seq/head, so _check_anchor_locked() raises E-CONTRACT on every records()/append path forever; the store is bricked including all legitimate prior answers. 4) The only code-supported recovery is deleting JSONL plus both sidecars so _locked() bootstraps a fresh genesis (see unlink rollback) and re-migrating from the JSON companion. 5) Store-only record_answer() decisions (including NO answers never written to the JSON companion) are silently lost in that forced reset and the affected items reopen for a fresh, possibly different, decision.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _append_locked() truncate-on-exception handler covers caught errors only, while _atomic_write_json_locked() replaces the anchor before fsyncing its directory and _read_locked() gates all access on anchor agreement with no resync/repair API.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "The denylist blocks the old runtime-signing-key value by exact/prefix match, but tests/test_hitl_ledger_store.py now derives its shipped key deterministically as sha256(b'hitl-ledger-test-ephemeral-ke",
+        "body": "The denylist blocks the old runtime-signing-key value by exact/prefix match, but tests/test_hitl_ledger_store.py now derives its shipped key deterministically as sha256(b'hitl-ledger-test-ephemeral-key').hexdigest(), which is 64 bytes, matches no _WEAK_KEYS entry and no blocked prefix, and is accepted by _key(). Because record hash, approval_token, attestation, .head MAC, .genesis MAC and .pending MAC are all derived from that one key, copying the test store pattern into a deployment makes fully valid offline forgery possible with only file write access.\n\nChain: 1) Deployment uses the public test _KEY (recomputable by anyone from the repo). 2) Attacker with write access to hitl.jsonl/.head/.genesis reads plaintext records to learn an item id and allowlisted approver name. 3) Attacker rewrites a NO answer to yes (or appends a first forged answer), re-chains seq/prev_hash, recomputes each record hash with _KEY, derives approval_token(_KEY, approver) and the attestation exactly as _attestation() does, and rewrites .head/.genesis MACs under the same key; tests/_append_crafted demonstrates this signing pattern. 4) _parse() hash checks, _validate_record() attestation/allowlist checks and _check_anchor_locked() MAC checks all pass because every check shares the compromised key. 5) _winners() first-answer-wins (or the latest-snapshot rule) makes the forged decision permanent, ledger_view() shows ANSWERED with the attacker's answer, and gate() passes on a decision no authorized human made.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _WEAK_KEYS/_WEAK_KEY_PREFIXES in swarm/hitl_ledger_store.py block test-signing-key/runtime-signing-key values but not the sha256-hex test _KEY defined in tests/test_hitl_ledger_store.py, and _key() accepts any other >=16-byte value.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -177,16 +173,37 @@
         "id": "F-9",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
+        "headSha": "63c2274e15bbbaed3a0c18e343a206fcd3a1f681",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/hitl_ledger_store.py"
         },
-        "title": "swarm/hitl_ledger_store.py _atomic_write_json_locked() writes sidecars to a predictable temp path .<target>.tmp.<pid> in the ledger directory and opens it with open(tmp,'w'), which follows symlinks. A",
-        "body": "swarm/hitl_ledger_store.py _atomic_write_json_locked() writes sidecars to a predictable temp path .<target>.tmp.<pid> in the ledger directory and opens it with open(tmp,'w'), which follows symlinks. An attacker who can write the ledger directory can pre-plant a symlink at the predicted temp path (pid ranges are small/predictable in containers and can be brute-forced by planting many links) pointing at any service-writable file, and the next bootstrap/anchor write truncates and overwrites that victim file with anchor JSON, then renames the symlink onto the .head/.genesis path.\n\nChain: 1) Attacker with write access to the ledger directory plants symlinks named .hitl.jsonl.head.tmp.<pid> for a range of plausible service pids, each pointing at a victim file writable by the service uid (for example the HITL_DECISIONS.json companion ledger or another service data/config file). 2) Next legitimate append or bootstrap calls _write_anchor_locked()/_write_genesis_marker_locked(), which calls _atomic_write_json_locked(); open(tmp,'w') follows the symlink, truncating the victim and writing the {head,mac,seq} JSON payload plus fsync. 3) os.replace(tmp, target) then moves the symlink itself onto the .head path, leaving the victim corrupted and the anchor path a symlink to the victim. 4) Subsequent reads parse the victim as the head anchor and fail E-CONTRACT (bricked store), or migrate_from_json() fails on the corrupted companion ledger; a victim outside the ledger directory gives arbitrary-file truncation with service privileges from a foothold limited to the ledger directory.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: temp name is deterministic from os.getpid() with no O_EXCL or random component and no symlink refusal (O_NOFOLLOW) on open, combined with rename-of-symlink semantics in _atomic_write_json_locked().\" is not driver-verifiable and does not lift the ceiling",
+        "title": "_atomic_write_json_locked() writes to a predictable .<target>.tmp.<pid> path with open(tmp,'w') (follows symlinks, no O_EXCL/O_NOFOLLOW) then os.replace()s it onto the target. Combined with pending re",
+        "body": "_atomic_write_json_locked() writes to a predictable .<target>.tmp.<pid> path with open(tmp,'w') (follows symlinks, no O_EXCL/O_NOFOLLOW) then os.replace()s it onto the target. Combined with pending recovery and the unlink-bootstrap recovery path, a directory-write attacker converts a brief symlink plant into arbitrary service-writable file truncation plus permanent store bricking and loss of store-only history on forced reset.\n\nChain: 1) Attacker with ledger-directory write access plants symlinks .hitl.jsonl.pending.tmp.<pid> / .hitl.jsonl.head.tmp.<pid> for plausible pids pointing at a victim writable by the service uid, e.g. the HITL_DECISIONS.json companion in the same directory. 2) Next append/bootstrap writes the pending marker first: open(tmp,'w') follows the symlink, truncating the victim and writing pending JSON, then os.replace(tmp,.pending) moves the symlink itself onto the pending path. 3) Subsequent reads either parse the victim as the pending/head anchor and fail E-CONTRACT (pending MAC domain mismatch) or find head/genesis replaced by a symlink, bricking records(), record_answer() and migrate_*. 4) The only code-supported recovery is unlinking JSONL+sidecars so _locked() bootstraps fresh and re-migrating from the JSON companion - but the companion was the symlink victim and is corrupted, so migrate_from_json() fails. 5) Operator forced-reset therefore silently drops store-only record_answer decisions (including NO answers never in the companion), reopening items for a fresh decision, while a victim outside the directory has suffered arbitrary-file truncation with service privileges.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: temp name derived solely from os.getpid() with plain open('w') and rename-of-symlink semantics in _atomic_write_json_locked(), combined with _recover_pending_locked() treating a bad pending marker as fatal E-CONTRACT and no in-API resync.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-10",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "63c2274e15bbbaed3a0c18e343a206fcd3a1f681",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "_locked() stats the data path before flocking the opened fd, while all sidecar writes (_pending/_head/_genesis) are by path. Deleting the JSONL inode during an append lets a holder/waiter finish succe",
+        "body": "_locked() stats the data path before flocking the opened fd, while all sidecar writes (_pending/_head/_genesis) are by path. Deleting the JSONL inode during an append lets a holder/waiter finish successfully against an unlinked inode whose records vanish, leaving path-created sidecars pointing at a chain that no longer exists.\n\nChain: 1) Instance A holds the exclusive flock mid-append; instance B opens the same path (a+b) and blocks on LOCK_EX, having already computed existed=True. 2) Attacker with directory delete access unlinks hitl.jsonl (the open fds keep the inode alive) during the recurring append window. 3) A appends/fsyncs to the unlinked inode and writes .pending/.head by path; B then acquires the flock on the deleted inode, _read_locked()/_append_locked() succeed against bytes invisible at the path, and record_answer() returns a decision with already_recorded=False. 4) Caller believes the decision is durably recorded, but the next fresh open creates a new empty JSONL at the path while .head/.pending created by path writes survive with seq>0. 5) _check_anchor_locked() now sees an empty chain with a non-genesis anchor and raises E-CONTRACT on every read - acknowledged decision lost and store bricked, requiring unlink-reset that drops remaining store-only answers.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: existed is computed before the flock and the under-lock recheck only guards bootstrap for still-empty sidecarless files, while _atomic_write_json_locked() targets sidecars by pathname rather than by the locked data-file fd.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -199,12 +216,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 3 files"
+        "detail": "4 parts across 5 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 2 confidence 0.82"
+        "detail": "score 3 confidence 0.72"
       },
       {
         "stage": "claude",
@@ -224,7 +241,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -333,14 +350,14 @@
         }
       ]
     },
-    "synthesisAt": 1797947151462,
-    "signature": "f96fa454d12bd87717d94c1e8f45e98d493aeca25ff884470c11443cead69d46"
+    "synthesisAt": 1797961010320,
+    "signature": "43734d7bc60070fd7982384dc2676f089f48100ecacc78dd5170c0558ad69d66"
   },
   "panelScore": {
     "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
+    "openMajors": 5,
     "openMinors": 5,
     "openNits": 0,
     "minorDeduction": 2,
@@ -355,9 +372,9 @@
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 4,
-    "openMinors": 3,
+    "openMinors": 6,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -375,7 +392,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -386,24 +403,28 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/hitl_ledger_store.py|security|Rollback protection covers truncation of an existing file, but swarm/hitl_ledger_store.py _locked() treats a missing JSO",
-      "swarm/hitl_ledger_store.py|security|swarm/hitl_ledger_store.py _append_locked() fsyncs the JSONL record before _write_anchor_locked() rewrites .head, and it",
-      "swarm/hitl_ledger_store.py|security|swarm/hitl_ledger_store.py _atomic_write_json_locked() writes sidecars to a predictable temp path .<target>.tmp.<pid> in",
-      "swarm/hitl_ledger_store.py|security|swarm/hitl_ledger_store.py _key()/_WEAK_KEYS/_WEAK_KEY_PREFIXES reject the old test-signing-key values by exact/prefix m",
-      "swarm/hitl_ledger_store.py|security|swarm/hitl_ledger_store.py migrate_ledger() falls back to constructor-bound ambient credentials: effective migrator is t",
-      "|correctness|swarm/hitl_ledger_store.py _append_locked()/_atomic_write_json_locked(): the record is fsynced before the anchor replace",
-      "|correctness|swarm/hitl_ledger_store.py _key()/_WEAK_KEYS/_WEAK_KEY_PREFIXES: the newly shipped test key 'runtime-signing-key-9f27c1a",
-      "|correctness|swarm/hitl_ledger_store.py _locked()/_atomic_write_json_locked(): reads bootstrap a missing store under LOCK_SH rather t",
-      "|correctness|swarm/hitl_ledger_store.py _locked()/_bootstrap_locked(): deleting the JSONL file together with the .head and .genesis s"
+      "swarm/hitl_ledger_store.py|security|Pending-append crash recovery trusts any MAC-valid .pending marker encountered on read, but assumes it is fresh. A file ",
+      "swarm/hitl_ledger_store.py|security|_atomic_write_json_locked() writes to a predictable .<target>.tmp.<pid> path with open(tmp,'w') (follows symlinks, no O_",
+      "swarm/hitl_ledger_store.py|security|_locked() stats the data path before flocking the opened fd, while all sidecar writes (_pending/_head/_genesis) are by p",
+      "swarm/hitl_ledger_store.py|security|migrate_ledger() falls back to constructor-bound migrator/migrator_proof, while _locked() treats a deleted JSONL with de",
+      "tests/test_hitl_ledger_store.py|security|The denylist blocks the old runtime-signing-key value by exact/prefix match, but tests/test_hitl_ledger_store.py now der",
+      "|correctness|swarm/hitl_ledger_store.py _append_locked() exception handler: after a failed append it rewrites the previous anchor bes",
+      "|correctness|swarm/hitl_ledger_store.py _atomic_write_json_locked(): sidecar temp files are predictable (.<target>.tmp.<pid>) and ope",
+      "|correctness|swarm/hitl_ledger_store.py _locked()/_check_anchor_locked(): rollback protection only detects a truncated-to-empty exist",
+      "|correctness|swarm/hitl_ledger_store.py _locked(): a pre-existing empty JSONL file, or the empty file created by open('a+b') when a f",
+      "|correctness|swarm/hitl_ledger_store.py _proof_matches(): provided.strip().encode('utf-8') raises UnicodeEncodeError for lone-surroga"
     ],
     "incumbentOnly": [
-      "swarm/hitl_ledger_store.py|correctness|_append_locked fsyncs the JSONL record before _write_anchor_locked rewrites .head, and its except path only truncates th",
-      "swarm/hitl_ledger_store.py|runtime|_locked computes existed = self.path.exists() before opening and flocking the ledger, then bootstraps based on that stal",
-      "swarm/hitl_ledger_store.py|security|Rollback to genesis can still pass undetected. The seq-0 head anchor and the .genesis marker use the identical payload a",
-      "swarm/hitl_ledger_store.py|security|_check_anchor_locked detects truncation-to-empty when sidecars are missing, but _locked() bootstraps a brand-new store w",
-      "swarm/hitl_ledger_store.py|security|migrate_ledger retains a confused-deputy path that re-creates the old string-only forgery for holders of a pre-bound sto",
-      "tests/test_hitl_ledger_store.py|security|The fix denylists the old shipped key but not the new public test key. _key() in swarm/hitl_ledger_store.py only rejects",
-      "tests/test_hitl_ledger_store.py|security|The shipped test signing key \"runtime-signing-key-9f27c1a8b4d64e01\" is accepted by _key(): it is longer than 16 bytes, i"
+      "swarm/hitl_ledger_store.py|correctness|_append_locked() writes a .pending marker then fsyncs the JSONL record before rewriting .head; a crash/power loss betwee",
+      "swarm/hitl_ledger_store.py|correctness|_locked() checks existed=self.path.exists() before flock and open(self.path,'a+b') creates the file; the recheck require",
+      "swarm/hitl_ledger_store.py|runtime|_recover_pending_locked(): _atomic_write_json_locked() for .pending is not exception-safe in _append_locked's try block ",
+      "swarm/hitl_ledger_store.py|security|Predictable symlink-following sidecar temp files become decision-reversing when chained with the store's only recovery p",
+      "swarm/hitl_ledger_store.py|security|_atomic_write_json_locked() writes to predictable .<target>.tmp.<pid> opened with open(tmp,'w') which follows symlinks, ",
+      "swarm/hitl_ledger_store.py|security|_locked() treats a missing JSONL file with no sidecars as a brand-new store and bootstraps MACed genesis/head; deleting ",
+      "swarm/hitl_ledger_store.py|security|approval_token() uses one fixed purpose string for both approver and migrator credentials, so a token issued for one pur",
+      "swarm/hitl_ledger_store.py|security|migrate_ledger() falls back to constructor-bound self._explicit_migrator_proof when no per-call proof is supplied, unlik",
+      "tests/test_hitl_ledger_store.py|security|The denylist fix rotates the shipped test key instead of removing public key material: tests derive _KEY=sha256(b'hitl-l",
+      "tests/test_hitl_ledger_store.py|security|_key() denylists b'runtime-signing-key-9f27c1a8b4d64e01' and prefix b'runtime-signing-key', but tests/test_hitl_ledger_s"
     ]
   },
   "perLens": [
@@ -416,7 +437,7 @@
     },
     {
       "lens": "ember",
-      "raised": 4,
+      "raised": 5,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -444,7 +465,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-189-3b12e29b6977",
+    "runId": "ci-swcstudiospace/swarm-189-63c2274e15bb",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
