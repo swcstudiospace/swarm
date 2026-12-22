@@ -1,109 +1,38 @@
 {
-  "briefHash": "cb4134be80f36349ddfbfbd806d65251d7b52b847f97d8b7335b7240b54b95e2",
+  "briefHash": "33009f2d8f06cfbd4b653763eebe0be380ca58bdcf7a51477f2adc1c84d2104a",
   "verdict": {
-    "briefHash": "cb4134be80f36349ddfbfbd806d65251d7b52b847f97d8b7335b7240b54b95e2",
+    "briefHash": "33009f2d8f06cfbd4b653763eebe0be380ca58bdcf7a51477f2adc1c84d2104a",
     "repo": "swcstudiospace/swarm",
     "pr": 190,
-    "headSha": "3ec335c3a28ad2a4ab943a65431859b8380964c9",
+    "headSha": "5397959b82fcd9daef1142aac293bdcb341a3af2",
     "round": 2,
     "score": {
-      "score": 1.5,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
-      "openMinors": 1,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 0.5,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 190,
-        "headSha": "3ec335c3a28ad2a4ab943a65431859b8380964c9",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-route/src/orch_status_wire.rs encode_request and swarm/orch_status_codec.py encode_request/_request_value do not reject duplicate verdicts[].task_id entries, although decode_request in both",
-        "body": "crates/gsd-route/src/orch_status_wire.rs encode_request and swarm/orch_status_codec.py encode_request/_request_value do not reject duplicate verdicts[].task_id entries, although decode_request in both languages rejects them as a duplicate task entry; manually built typed requests therefore encode to wire their own decoder refuses.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 190,
-        "headSha": "3ec335c3a28ad2a4ab943a65431859b8380964c9",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "The same encoders do not enforce mode/opposite-field consistency (list mode with a non-null history object, or history mode with non-empty tasks), which decode_request in both languages rejects, so en",
-        "body": "The same encoders do not enforce mode/opposite-field consistency (list mode with a non-null history object, or history mode with non-empty tasks), which decode_request in both languages rejects, so encode_request can emit undecodable wire from a typed value.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 190,
-        "headSha": "3ec335c3a28ad2a4ab943a65431859b8380964c9",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/orch_status_codec.py encode_reply_wire performs no type/range validation on ReplyWire (exit_code bool or outside i32, stdout non-string) that decode_reply_wire enforces, so it can emit reply wir",
-        "body": "swarm/orch_status_codec.py encode_reply_wire performs no type/range validation on ReplyWire (exit_code bool or outside i32, stdout non-string) that decode_reply_wire enforces, so it can emit reply wire its own decoder rejects.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 190,
-        "headSha": "3ec335c3a28ad2a4ab943a65431859b8380964c9",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-route/src/orch_status_wire.rs"
-        },
-        "title": "Both typed encoders (Rust crates/gsd-route/src/orch_status_wire.rs encode_request and Python swarm/orch_status_codec.py encode_request via _request_value) emit verdicts entries without rejecting a rep",
-        "body": "Both typed encoders (Rust crates/gsd-route/src/orch_status_wire.rs encode_request and Python swarm/orch_status_codec.py encode_request via _request_value) emit verdicts entries without rejecting a repeated verdicts[].task_id, although both decoders (Rust decode_request and Python decode_request) reject it as 'request field verdicts has a duplicate task entry'. A typed OrchStatusRequest built programmatically (not via decode) with two VerdictEntry entries for the same task_id but different rows therefore encodes successfully to wire JSON that strict decode rejects, while the executing engine path orch_status_reply builds its verdict map from those entries without the decode_request duplicate-entry check (the check is documented as decode_request-specific), so map insertion makes one entry shadow the other. The verdict rows thus executed can differ from the single entry an auditor/validator deduplicating or rejecting by task_id expects.\n\nChain: 1) Caller (or attacker-influenced data reshaped into the typed struct without passing decode_request/decode_request) constructs OrchStatusRequest/VerdictEntry list with task_id 'T-A' twice, first rows benign, second rows carrying attacker-chosen verdicts. 2) encode_request (Rust) iterates verdict rows only for reject_duplicate_keys/ensure_finite and never checks seen task_ids across entries; Python _request_value likewise has no seen-set for verdicts (unlike its event_walls lane check). Both encoders emit both entries verbatim. 3) A strict consumer using decode_request rejects the wire (duplicate task entry), but the same bytes sent to the guest via orch_status_invoke reach orch_status_reply, whose verdict map construction keyed by task_id silently keeps only one entry (last insert wins in map building), so the engine evaluates latest_for() against the shadowing rows. 4) Any host-side pre-validation, logging or audit that assumes at most one entry per task_id (or that validated with the first entry) now disagrees with the verdicts actually executed, letting a forged second entry override gate/pass-fail outcomes for the task while the wire looks like a well-formed typed encode.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code-level manual review of encode_request in this diff (duplicate-key and finite checks for tasks/verdict rows/history/event_walls, no verdict task_id seen-set) cross-read against decode_request's duplicate verdict task entry rejection in both Rust and Python codecs in the same diff; no deterministic D-ref and no kb-pack on record, so capped at minor\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "5 parts across 8 files"
+        "detail": "6 parts across 9 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 4 confidence 0.7"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -113,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -123,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (9 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -232,10 +161,26 @@
         }
       ]
     },
-    "synthesisAt": 1797954025368,
-    "signature": "8d3b402e8ec9cfa891ee0eebb2ef47372beac6798db3826f87d46aa01b7720b5"
+    "synthesisAt": 1797961586495,
+    "signature": "c9af9dcc84d1473b7a320f1ca77ec7307461db19ae83ea2cdb3ea8a121b1a3f2"
   },
   "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 0,
+    "openNits": 0,
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
     "score": 1.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
@@ -243,20 +188,6 @@
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
-    "caps": [],
-    "missingStages": [
-      "incumbent"
-    ],
-    "stagesComplete": false
-  },
-  "incumbentScore": {
-    "score": 2.5,
-    "rubricVersion": "v2",
-    "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 3,
-    "openNits": 0,
-    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -274,27 +205,22 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (9 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "crates/gsd-route/src/orch_status_wire.rs|security|Both typed encoders (Rust crates/gsd-route/src/orch_status_wire.rs encode_request and Python swarm/orch_status_codec.py ",
-      "|correctness|The same encoders do not enforce mode/opposite-field consistency (list mode with a non-null history object, or history m",
-      "|correctness|crates/gsd-route/src/orch_status_wire.rs encode_request and swarm/orch_status_codec.py encode_request/_request_value do ",
-      "|correctness|swarm/orch_status_codec.py encode_reply_wire performs no type/range validation on ReplyWire (exit_code bool or outside i"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-route/src/orch_status_wire.rs|correctness|encode_request checks duplicate JSON keys and duplicate event_walls lanes but never rejects duplicate VerdictEntry task_",
-      "crates/gsd-route/src/orch_status_wire.rs|security|Numeric boundary differential between the schema, the Python codec, and the Rust guest: Python _loads/_check_i64 rejects",
-      "swarm/orch_status_codec.py|correctness|encode_request/_request_value checks duplicate event_walls lanes but never rejects duplicate VerdictEntry task_ids, so a",
-      "swarm/orch_status_codec.py|security|Both mirrored encoders can emit wire that strict decoders reject but lenient consumers execute differently: Rust encode_"
+      "crates/gsd-route/src/orch_status_wire.rs|correctness|encode_request does not enforce mode/opposite-field consistency: a type-valid OrchStatusRequest with mode List and histo",
+      "crates/gsd-route/src/orch_status_wire.rs|security|The duplicate-verdict guard was added to the typed decoders (decode_request in both languages rejects a repeated verdict",
+      "swarm/orch_status_codec.py|correctness|encode_reply_wire performs no validation on ReplyWire: exit_code=2**31 or exit_code=True and non-string stdout are dumpe",
+      "swarm/orch_status_codec.py|correctness|encode_request via _request_value does not enforce mode/opposite-field consistency: OrchStatusRequest(mode='list', histo"
     ]
   },
   "perLens": [
@@ -307,9 +233,9 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -321,9 +247,9 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -335,7 +261,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-190-3ec335c3a28a",
+    "runId": "ci-swcstudiospace/swarm-190-5397959b82fc",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

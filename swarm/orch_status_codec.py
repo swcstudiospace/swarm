@@ -345,6 +345,14 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         if entry.task_id in seen_task_ids:
             raise _input("request field verdicts has a duplicate task entry")
         seen_task_ids.add(entry.task_id)
+    if request.mode == "list":
+        if request.history is not None:
+            raise _bad_field("history")
+    elif request.mode == "history":
+        if request.tasks:
+            raise _bad_field("tasks")
+        if request.history is None:
+            raise _bad_field("history")
     seen_lanes: set[str] = set()
     for lane, walls in request.event_walls:
         if lane in seen_lanes:
@@ -396,6 +404,12 @@ def encode_request(request: OrchStatusRequest) -> bytes:
 
 def encode_reply_wire(reply: ReplyWire) -> bytes:
     """Render the reply wire object ``{"exit_code": n, "stdout": "..."}`` (no trailing newline)."""
+    if not _is_int(reply.exit_code):
+        raise _contract("reply exit_code must be an integer")
+    if not (_I32_MIN <= reply.exit_code <= _I32_MAX):
+        raise _contract("reply exit_code is out of range")
+    if not isinstance(reply.stdout, str):
+        raise _contract("reply stdout must be a string")
     return json.dumps(
         {"exit_code": reply.exit_code, "stdout": reply.stdout}, indent=2, ensure_ascii=True
     ).encode("utf-8")

@@ -697,6 +697,16 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
             }
         }
     }
+    match request.mode {
+        OrchStatusMode::List if request.history.is_some() => return Err(bad_field("history")),
+        OrchStatusMode::History if !request.tasks.is_empty() => {
+            return Err(bad_field("tasks"))
+        }
+        OrchStatusMode::History if request.history.is_none() => {
+            return Err(bad_field("history"))
+        }
+        _ => {}
+    }
     {
         let mut seen = std::collections::HashSet::new();
         for (lane, _) in &request.event_walls {
@@ -1461,6 +1471,44 @@ mod tests {
         assert_eq!(
             message(encode_request(&dup_verdicts).err().ok_or("expected an error")?),
             "E-INPUT: request field verdicts has a duplicate task entry"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn encode_rejects_mode_opposite_field_combos() -> TestResult {
+        let history = HistoryRequest {
+            task_id: "T-A",
+            task: None,
+            transitions: &[],
+        };
+        let mut listed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
+            .map_err(message)?;
+        listed.history = Some(history);
+        assert_eq!(
+            message(encode_request(&listed).err().ok_or("expected an error")?),
+            "E-INPUT: request field history is missing or has the wrong type"
+        );
+        let good_history = Json::Obj(cols(&[
+            ("task_id", jstr("T-A")),
+            ("task", Json::Null),
+            ("transitions", Json::Arr(Vec::new())),
+        ]));
+        let tasks: &'static [Json] =
+            Box::leak(vec![task_json("T-A", "PLANNED", "[]")].into_boxed_slice());
+        let mut histored =
+            decode_request(&request("history", Vec::new(), Vec::new(), good_history))
+                .map_err(message)?;
+        histored.tasks = tasks;
+        assert_eq!(
+            message(encode_request(&histored).err().ok_or("expected an error")?),
+            "E-INPUT: request field tasks is missing or has the wrong type"
+        );
+        histored.tasks = &[];
+        histored.history = None;
+        assert_eq!(
+            message(encode_request(&histored).err().ok_or("expected an error")?),
+            "E-INPUT: request field history is missing or has the wrong type"
         );
         Ok(())
     }

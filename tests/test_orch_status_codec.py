@@ -191,6 +191,49 @@ def test_encode_rejects_duplicate_verdict_task_ids():
     assert str(excinfo.value) == "E-INPUT: request field verdicts has a duplicate task entry"
 
 
+def test_encode_rejects_mode_opposite_field_combos():
+    list_base = decode_request(LIST_REQUEST)
+    history_base = decode_request(HISTORY_REQUEST)
+    cases = (
+        (
+            OrchStatusRequest(
+                **{
+                    **list_base.__dict__,
+                    "history": HistoryRequest(task_id="T-A", task=None, transitions=()),
+                }
+            ),
+            "E-INPUT: request field history is missing or has the wrong type",
+        ),
+        (
+            OrchStatusRequest(**{**history_base.__dict__, "tasks": tuple(LIST_REQUEST["tasks"])}),
+            "E-INPUT: request field tasks is missing or has the wrong type",
+        ),
+        (
+            OrchStatusRequest(**{**history_base.__dict__, "history": None}),
+            "E-INPUT: request field history is missing or has the wrong type",
+        ),
+    )
+    for bad, message in cases:
+        with pytest.raises(OrchStatusCodecError) as excinfo:
+            encode_request(bad)
+        assert str(excinfo.value) == message
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        (ReplyWire(exit_code=2**31, stdout="x"), "E-CONTRACT: reply exit_code is out of range"),
+        (ReplyWire(exit_code=True, stdout="x"), "E-CONTRACT: reply exit_code must be an integer"),
+        (ReplyWire(exit_code=0, stdout=1), "E-CONTRACT: reply stdout must be a string"),
+    ],
+)
+def test_encode_reply_wire_rejects_invalid_fields(reply, message):
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_reply_wire(reply)
+    assert str(excinfo.value) == message
+    assert excinfo.value.code == "E-CONTRACT"
+
+
 def test_schema_rejects_nonempty_opposite_mode_field():
     from pathlib import Path
 
