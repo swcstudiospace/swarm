@@ -70,6 +70,7 @@ import hashlib
 import hmac
 import json
 import os
+import stat as _stat
 import tempfile
 import threading
 from collections.abc import Iterable, Iterator
@@ -89,6 +90,8 @@ from .hitl_ledger import HitlItem, HitlLedger, HitlOption, _as_dict, load_ledger
 __all__ = [
     "AnswerRequest",
     "approval_token",
+    "approver_token",
+    "migrator_token",
     "DeferredSubstrateTransport",
     "HitlDecision",
     "HitlLedgerClient",
@@ -226,18 +229,39 @@ def _record_hash(payload: dict[str, Any], key: bytes) -> str:
     return hmac.new(key, _canonical(payload), hashlib.sha256).hexdigest()
 
 
-def approval_token(signing_key: str | bytes, approver: str) -> str:
-    """Credential an authorized approver/migrator presents with each write.
+_APPROVER_PURPOSE = "hitl-approval-token"
+_MIGRATOR_PURPOSE = "hitl-migrator-token"
 
-    Derived by HMAC from the store signing key, so only a holder of that key (or of a
-    token issued by one) can produce it; knowing the approver's name is not enough.
+
+def approval_token(
+    signing_key: str | bytes, approver: str, purpose: str = _APPROVER_PURPOSE,
+) -> str:
+    """Credential an authorized approver presents with each answer write.
+
+    Domain-separated by ``purpose``: an approver token never satisfies a migrator
+    proof (and vice versa), so a token observed from a legitimate answer cannot be
+    replayed as a migration credential. Derived by HMAC from the store signing key,
+    so only a holder of that key (or of a token issued by one) can produce it;
+    knowing the approver's name is not enough.
     """
     key = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
-    return _record_hash({"approver": approver.strip(), "purpose": "hitl-approval-token"}, key)
+    return _record_hash({"approver": approver.strip(), "purpose": purpose}, key)
 
 
-def _attestation(key: bytes, actor: str, payload: dict[str, Any]) -> str:
-    token = _record_hash({"approver": actor, "purpose": "hitl-approval-token"}, key)
+def approver_token(signing_key: str | bytes, approver: str) -> str:
+    """Approver-purpose token accepted by ``record_answer`` (see :func:`approval_token`)."""
+    return approval_token(signing_key, approver, purpose=_APPROVER_PURPOSE)
+
+
+def migrator_token(signing_key: str | bytes, migrator: str) -> str:
+    """Migrator-purpose token accepted only by ``migrate_ledger``/``migrate_from_json``."""
+    return approval_token(signing_key, migrator, purpose=_MIGRATOR_PURPOSE)
+
+
+def _attestation(
+    key: bytes, actor: str, payload: dict[str, Any], purpose: str = _APPROVER_PURPOSE,
+) -> str:
+    token = _record_hash({"approver": actor, "purpose": purpose}, key)
     return hmac.new(token.encode("utf-8"), _canonical(payload), hashlib.sha256).hexdigest()
 
 
@@ -252,11 +276,13 @@ def _proof_matches(provided: str | None, expected: str) -> bool:
 
 def _check_attestation(
     obj: dict[str, Any], at: str, signing_key: bytes | None, actor: str, payload: dict[str, Any],
+    purpose: str = _APPROVER_PURPOSE,
 ) -> None:
     if signing_key is None:
         return
     att = obj.get("attestation")
-    if not _is_hex_digest(att) or not hmac.compare_digest(att, _attestation(signing_key, actor, payload)):
+    if not _is_hex_digest(att) or not hmac.compare_digest(
+            att, _attestation(signing_key, actor, payload, purpose)):
         raise HitlStoreCorruptError(f"{at}: attestation mismatch (record not credential-bound)")
 
 
@@ -382,7 +408,7 @@ def _validate_record(
         _check_attestation(obj, at, signing_key, migrator, {
             "kind": "item", "idempotency_key": obj["idempotency_key"],
             "item_id": obj["item_id"], "item": item, "migrator": migrator,
-        })
+        }, purpose=_MIGRATOR_PURPOSE)
         return HitlRecord(**base, item_id=obj["item_id"], item=item, approver=migrator)
     if kind == "gates":
         gates = obj["phase_blockers"]
@@ -403,7 +429,7 @@ def _validate_record(
         _check_attestation(obj, at, signing_key, migrator, {
             "kind": "gates", "idempotency_key": obj["idempotency_key"],
             "phase_blockers": normalized, "migrator": migrator,
-        })
+        }, purpose=_MIGRATOR_PURPOSE)
         return HitlRecord(**base, phase_blockers=normalized, approver=migrator)
     for name in ("item_id", "answer", "approver"):
         value = obj[name]
@@ -560,8 +586,39 @@ class HitlLedgerStore:
         except (OSError, UnicodeEncodeError, ValueError):
             pass  # best-effort mirror; the local head anchor remains authoritative
 
-    def _init_mac(self) -> str:
-        return _record_hash({"purpose": "hitl-init", "seq": 0, "head": _GENESIS}, self._key())
+    def _init_mac(self, seq: int = 0, head: str = _GENESIS) -> str:
+        return _record_hash({"purpose": "hitl-init", "seq": seq, "head": head}, self._key())
+
+    def _read_init_locked(self) -> dict[str, Any] | None:
+        init = self._init_path
+        if not init.is_file():
+            return None
+        try:
+            obj = json.loads(init.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HitlStoreCorruptError(f"{init}: unreadable init marker ({exc})") from exc
+        mac = obj.get("mac") if isinstance(obj, dict) else None
+        if (
+            not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}
+            or type(obj.get("seq")) is not int or obj["seq"] < 0
+            or not _is_hex_digest(obj.get("head"))
+            or not _is_hex_digest(mac)
+            or not hmac.compare_digest(mac, self._init_mac(obj["seq"], obj["head"]))
+        ):
+            raise HitlStoreCorruptError(f"{init}: invalid init marker (tampered?)")
+        return obj
+
+    def _check_recovery_target_locked(self, seq: int, head: str) -> None:
+        # Never legitimise a rollback on a recovery path: if the external anchor
+        # or the monotonic .init marker already records a later/different head,
+        # restoring to (seq, head) and re-MACing anchors would erase that record.
+        ext = self._read_external_anchor_locked()
+        if ext is not None and (ext["seq"] > seq or (ext["seq"] == seq and ext["head"] != head)):
+            raise HitlStoreCorruptError(
+                f"{self.path}: external anchor ahead of recovery target (rollback?)")
+        init = self._read_init_locked()
+        if init is not None and (init["seq"] > seq or (init["seq"] == seq and init["head"] != head)):
+            raise HitlStoreCorruptError(f"{self.path}: init marker ahead of recovery target (rollback?)")
 
     def _genesis_mac(self) -> str:
         # Domain-separated from the seq-0 head anchor MAC (same fields, different
@@ -618,6 +675,14 @@ class HitlLedgerStore:
 
     def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
         self._check_external_anchor_locked(records)
+        init = self._read_init_locked()
+        expected_seq = len(records)
+        expected_head = records[-1].hash if records else _GENESIS
+        if init is not None and (init["seq"], init["head"]) != (expected_seq, expected_head):
+            raise HitlStoreCorruptError(
+                f"{self.path}: chain desynchronised from init marker (rollback?)")
+        if init is None and records:
+            raise HitlStoreCorruptError(f"{self.path}: init marker missing for non-empty chain")
         genesis_present = self._check_genesis_marker_locked()
         anchor = self._anchor_path
         if records:
@@ -697,15 +762,15 @@ class HitlLedgerStore:
             self._anchor_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
         self._write_external_anchor_locked(seq, head)
 
-    def _write_init_marker_locked(self) -> None:
-        if self._init_path.is_file():
-            return
+    def _write_init_marker_locked(self, seq: int = 0, head: str = _GENESIS) -> None:
+        # Monotonic: rewritten on every anchor advance so an emptied chain beside
+        # restored seq-0 sidecars desynchronises from a valid MACed .init.
         self._atomic_write_json_locked(
-            self._init_path, {"seq": 0, "head": _GENESIS, "mac": self._init_mac()})
+            self._init_path, {"seq": seq, "head": head, "mac": self._init_mac(seq, head)})
 
     def _write_anchor_locked(self, record: HitlRecord) -> None:
         self._write_genesis_marker_locked()
-        self._write_init_marker_locked()
+        self._write_init_marker_locked(record.seq, record.hash)
         self._write_head_locked(record.seq, record.hash)
 
     def _pending_mac(self, seq: int, head: str, prev_hash: str, start: int) -> str:
@@ -729,6 +794,10 @@ class HitlLedgerStore:
         return True
 
     def _anchor_matches_locked(self, records: list[HitlRecord]) -> bool:
+        # MAC-verified: a seq/head match without a valid MAC is a forged anchor
+        # (e.g. planted after a clean truncation); recovery must never re-MAC it
+        # into legitimacy. A genuine one-behind anchor from a crashed append
+        # carries a valid MAC for the previous seq and still matches here.
         anchor = self._anchor_path
         if not anchor.is_file():
             return False
@@ -736,10 +805,14 @@ class HitlLedgerStore:
             obj = json.loads(anchor.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return False
+        if not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}:
+            return False
+        seq = obj.get("seq")
+        head = records[-1].hash if records else _GENESIS
+        mac = obj.get("mac")
         return (
-            isinstance(obj, dict) and type(obj.get("seq")) is int
-            and obj.get("seq") == len(records)
-            and obj.get("head") == (records[-1].hash if records else _GENESIS)
+            type(seq) is int and seq == len(records) and obj.get("head") == head
+            and _is_hex_digest(mac) and hmac.compare_digest(mac, self._head_mac(seq, head))
         )
 
     def _rewrite_anchor_for_locked(self, records: list[HitlRecord]) -> None:
@@ -768,29 +841,32 @@ class HitlLedgerStore:
                 except HitlStoreCorruptError:
                     continue
                 if self._anchor_matches_locked(prefix):
+                    # Anchor already MAC-matches the prefix: verify external/init
+                    # agree before truncating, and never rewrite anchors here —
+                    # re-MACing would legitimise a rollback past those markers.
+                    self._check_anchor_locked(prefix)
                     fh.truncate(end)
                     fh.seek(end)
                     fh.flush()
                     os.fsync(fh.fileno())
-                    if not self._try_check_anchor_locked(prefix):
-                        self._rewrite_anchor_for_locked(prefix)
                     return
             if self._anchor_matches_locked([]):
+                self._check_anchor_locked([])
                 fh.truncate(0)
                 fh.seek(0)
                 fh.flush()
                 os.fsync(fh.fileno())
-                if not self._try_check_anchor_locked([]):
-                    self._write_head_locked(0, _GENESIS)
                 return
             raise HitlStoreCorruptError(
                 f"{self.path}: chain corrupt and pending marker invalid (no repair possible)")
         if self._try_check_anchor_locked(records):
             return
         if records and self._anchor_matches_locked(records[:-1]):
+            self._check_recovery_target_locked(len(records), records[-1].hash)
             self._write_anchor_locked(records[-1])
             return
         if not records and self._anchor_matches_locked([]):
+            self._check_recovery_target_locked(0, _GENESIS)
             self._write_head_locked(0, _GENESIS)
             return
         raise HitlStoreCorruptError(
@@ -848,10 +924,13 @@ class HitlLedgerStore:
             os.fsync(fh.fileno())
         if len(records) == obj["seq"] and records[-1].hash == obj["head"] \
                 and records[-1].prev_hash == obj["prev_hash"]:
+            self._check_recovery_target_locked(obj["seq"], obj["head"])
             self._write_anchor_locked(records[-1])
         elif len(records) == obj["seq"] - 1 and (
                 (records and records[-1].hash == obj["prev_hash"])
                 or (not records and obj["prev_hash"] == _GENESIS)):
+            self._check_recovery_target_locked(
+                len(records), records[-1].hash if records else _GENESIS)
             if records:
                 self._write_anchor_locked(records[-1])
             else:
@@ -879,8 +958,10 @@ class HitlLedgerStore:
 
     def _data_file_linked_locked(self, fh: Any) -> bool:
         try:
-            path_stat = os.stat(self.path)
+            path_stat = os.lstat(self.path)  # lstat: a symlink's own inode never matches the fd
         except OSError:
+            return False
+        if _stat.S_ISLNK(path_stat.st_mode):
             return False
         fh_stat = os.fstat(fh.fileno())
         return (path_stat.st_dev, path_stat.st_ino) == (fh_stat.st_dev, fh_stat.st_ino)
@@ -912,7 +993,22 @@ class HitlLedgerStore:
         # retained for call-site compatibility.
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(self.path, "a+b")  # noqa: SIM115 - flock needs a real fd, held for the block
+            try:
+                path_stat = os.lstat(self.path)
+            except FileNotFoundError:
+                path_stat = None
+            if path_stat is not None and _stat.S_ISLNK(path_stat.st_mode):
+                raise HitlStoreCorruptError(f"{self.path}: data file is a symlink (refusing to follow)")
+            flags = os.O_RDWR | os.O_CREAT | os.O_APPEND
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW  # atomic: a pre-planted symlink fails with ELOOP
+            if hasattr(os, "O_CLOEXEC"):
+                flags |= os.O_CLOEXEC
+            try:
+                fh = os.fdopen(os.open(str(self.path), flags, 0o600), "a+b")
+            except OSError as exc:
+                raise HitlStoreCorruptError(
+                    f"{self.path}: cannot open data file without following symlinks ({exc})") from exc
             try:
                 if fcntl is not None:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -1171,7 +1267,7 @@ class HitlLedgerStore:
         # caller on a long-lived store (unlike the migrator identity, which merely
         # names whose per-call proof is required).
         proof = migrator_proof
-        if not _proof_matches(proof, approval_token(self._key(), effective)):
+        if not _proof_matches(proof, migrator_token(self._key(), effective)):
             raise HitlStoreError(ErrorCode.E_POLICY,
                 "migrate_ledger requires a valid migrator proof (approval_token for the migrator)")
         try:
@@ -1200,7 +1296,8 @@ class HitlLedgerStore:
                         "item": snapshot, "migrator": effective,
                     }
                     payload = {**att_payload,
-                               "attestation": _attestation(self._key(), effective, att_payload)}
+                               "attestation": _attestation(self._key(), effective, att_payload,
+                                                            purpose=_MIGRATOR_PURPOSE)}
                     at = f"{self.path}:{len(records) + len(pending) + 1}"
                     _validate_record({"seq": len(records) + len(pending) + 1,
                                       "prev_hash": _GENESIS, "hash": "0" * 64, **payload},
@@ -1219,7 +1316,8 @@ class HitlLedgerStore:
                         "phase_blockers": gates, "migrator": effective,
                     }
                     gates_payload: dict[str, Any] = {**gates_att,
-                        "attestation": _attestation(self._key(), effective, gates_att)}
+                        "attestation": _attestation(self._key(), effective, gates_att,
+                                                     purpose=_MIGRATOR_PURPOSE)}
                     at = f"{self.path}:{len(records) + len(pending) + 1}"
                     _validate_record({"seq": len(records) + len(pending) + 1,
                                       "prev_hash": _GENESIS, "hash": "0" * 64, **gates_payload},

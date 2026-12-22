@@ -19,6 +19,7 @@ from swarm.hitl_ledger_store import (
     HitlStoreCorruptError,
     AnswerRequest,
     approval_token,
+    migrator_token,
     parity_report,
 )
 
@@ -32,16 +33,20 @@ def _proof(name: str) -> str:
     return approval_token(_KEY, name)
 
 
+def _migrator_proof(name: str) -> str:
+    return migrator_token(_KEY, name)
+
+
 class _TestStore(HitlLedgerStore):
-    """Authorized test caller: presents alice's proof on every migrate call (F-2)."""
+    """Authorized test caller: presents alice's migrator proof on every migrate call (F-2)."""
 
     def migrate_ledger(self, ledger, migrator=None, *, approver=None, migrator_proof=None):  # type: ignore[override]
         return super().migrate_ledger(ledger, migrator, approver=approver,
-                                      migrator_proof=migrator_proof or _proof("alice"))
+                                      migrator_proof=migrator_proof or _migrator_proof("alice"))
 
     def migrate_from_json(self, json_path, migrator=None, *, approver=None, migrator_proof=None):  # type: ignore[override]
         return super().migrate_from_json(json_path, migrator, approver=approver,
-                                         migrator_proof=migrator_proof or _proof("alice"))
+                                         migrator_proof=migrator_proof or _migrator_proof("alice"))
 
 
 def _store(tmp_path: Path) -> HitlLedgerStore:
@@ -521,12 +526,63 @@ def test_anchor_failure_rolls_back_append(tmp_path: Path, monkeypatch):
 def test_bound_migrator_proof_alone_does_not_authorize_migrate(tmp_path: Path):
     store = HitlLedgerStore(tmp_path / "hitl.jsonl", signing_key=_KEY,
                             authorized_approvers=_APPROVERS, migrator="alice",
-                            migrator_proof=_proof("alice"))  # bound proof is not a credential
+                            migrator_proof=_migrator_proof("alice"))  # bound proof is not a credential
     with pytest.raises(SwarmError) as excinfo:
         store.migrate_ledger(default_ledger())
     assert excinfo.value.code is ErrorCode.E_POLICY
     assert store.records() == ()
-    assert store.migrate_ledger(default_ledger(), migrator_proof=_proof("alice")) > 0
+    assert store.migrate_ledger(default_ledger(), migrator_proof=_migrator_proof("alice")) > 0
+
+
+def test_approver_and_migrator_tokens_are_domain_separated(tmp_path: Path):
+    assert _proof("alice") != _migrator_proof("alice")
+    store = HitlLedgerStore(tmp_path / "hitl.jsonl", signing_key=_KEY,
+                            authorized_approvers=_APPROVERS, migrator="alice")
+    with pytest.raises(SwarmError) as excinfo:  # approver token is not a migrator credential
+        store.migrate_ledger(default_ledger(), migrator="alice", migrator_proof=_proof("alice"))
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    assert store.migrate_ledger(default_ledger(), migrator="alice",
+                                migrator_proof=_migrator_proof("alice")) > 0
+    with pytest.raises(SwarmError) as excinfo:  # migrator token is not an approver credential
+        store.record_answer("HITL-01", "yes", "alice", "k-dom",
+                            approver_proof=_migrator_proof("alice"))
+    assert excinfo.value.code is ErrorCode.E_POLICY
+
+
+def test_torn_pending_forged_unsigned_anchor_does_not_legitimise(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "no", "alice", "k-forge", approver_proof=_proof("alice"))
+    records = store.records()
+    forged = {"seq": len(records) - 1, "head": records[-2].hash}  # no MAC: shape-only anchor
+    (tmp_path / "hitl.jsonl.head").write_text(json.dumps(forged) + "\n", encoding="utf-8")
+    (tmp_path / "hitl.jsonl.pending").write_bytes(b'{"seq": torn')
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+
+
+def test_symlinked_data_file_is_refused_and_victim_untouched(tmp_path: Path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    (tmp_path / "hitl.jsonl").symlink_to(victim)
+    with pytest.raises(HitlStoreCorruptError):
+        _store(tmp_path).records()
+    assert victim.read_text(encoding="utf-8") == "keep me" or victim.read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_torn_pending_genesis_rollback_does_not_rewrite_external_anchor(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "no", "alice", "k-rb", approver_proof=_proof("alice"))
+    ext_before = store._read_external_anchor_locked()
+    assert ext_before is not None and ext_before["seq"] > 0
+    (tmp_path / "hitl.jsonl").write_bytes(b"")
+    store._atomic_write_json_locked(store._anchor_path,
+        {"seq": 0, "head": "0" * 64, "mac": store._head_mac(0, "0" * 64)})
+    (tmp_path / "hitl.jsonl.pending").write_bytes(b'{"seq": torn')
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+    assert store._read_external_anchor_locked() == ext_before
 
 
 def test_formerly_shipped_test_key_digest_rejected(tmp_path: Path):
