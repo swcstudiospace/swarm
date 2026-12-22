@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import math
 import sys
+import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -202,3 +204,87 @@ def test_deferred_realm_receiver_raises_typed_e_dep():
     _assert_code(ei, ErrorCode.E_DEP)
     assert "UNKNOWN-02" in str(ei.value)
     assert "DECISION-D10" in str(ei.value)
+
+
+# ---- F1-F4 review findings ---------------------------------------------------
+
+
+def test_clock_overflow_mapped_to_e_internal():
+    cap = FixtureCapability()
+    recv = fd.ForeignReceiver(allowed={"realm-host": {"lane.attach"}}, capability=cap,
+                              clock=lambda: 10 ** 400)
+    with pytest.raises(SwarmError) as ei:
+        recv.receive(_envelope())
+    _assert_code(ei, ErrorCode.E_INTERNAL)
+    assert cap.calls == []
+
+
+def test_allowlist_whitespace_duplicate_source_rejected():
+    cap = FixtureCapability()
+    with pytest.raises(SwarmError) as ei:
+        fd.ForeignReceiver(allowed={"realm-host": {"lane.attach"}, " realm-host ": {"lane.destroy"}},
+                          capability=cap, clock=lambda: NOW)
+    _assert_code(ei, ErrorCode.E_INPUT)
+
+
+class _EvilMapping(Mapping):
+    """Custom Mapping whose deepcopy returns itself (aliasing trap)."""
+
+    def __init__(self, data):
+        self._data = data
+
+    def __getitem__(self, key):
+        return self._data[key]
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __len__(self):
+        return len(self._data)
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+def test_custom_mapping_payload_frozen_not_aliased():
+    seen = {}
+
+    def cap(operation, payload):
+        seen["type"] = type(payload)
+        seen["nested_type"] = type(payload["nested"])
+        payload["nested"]["mutated"] = True
+        payload["flag"] = "changed"
+        return {"ok": True}
+
+    recv = fd.ForeignReceiver(allowed={"realm-host": {"lane.attach"}}, capability=cap, clock=lambda: NOW)
+    nested = _EvilMapping({"lane": "alpha"})
+    env = _envelope(payload=_EvilMapping({"nested": nested, "flag": True}))
+    assert recv.receive(env)["status"] == "completed"
+    assert seen == {"type": dict, "nested_type": dict}
+    assert nested._data == {"lane": "alpha"}
+
+
+def test_long_running_capability_times_out_promptly():
+    def slow(op, payload):
+        time.sleep(0.3)
+        return {"ok": True}
+
+    recv = fd.ForeignReceiver(allowed={"realm-host": {"lane.attach"}}, capability=slow, clock=time.time)
+    start = time.monotonic()
+    with pytest.raises(fd.ForeignTimeoutError) as ei:
+        recv.receive(_envelope(deadline=time.time() + 0.05))
+    _assert_code(ei, ErrorCode.E_TIMEOUT)
+    assert time.monotonic() - start < 0.25
+
+
+def test_capability_returning_after_deadline_discarded():
+    clock = {"now": NOW}
+
+    def advancing(op, payload):
+        clock["now"] = NOW + 120.0
+        return {"ok": True}
+
+    recv = fd.ForeignReceiver(allowed={"realm-host": {"lane.attach"}}, capability=advancing,
+                              clock=lambda: clock["now"])
+    with pytest.raises(fd.ForeignTimeoutError):
+        recv.receive(_envelope())

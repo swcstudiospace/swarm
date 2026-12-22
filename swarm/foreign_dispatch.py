@@ -36,6 +36,7 @@ import copy
 import json
 import math
 import os
+import threading
 import time
 from collections.abc import Callable, Collection
 from datetime import datetime, timedelta, timezone
@@ -376,19 +377,58 @@ def _require_json_like(value: Any, path: str) -> None:
     raise ForeignEnvelopeError(f"foreign dispatch payload {path} is not JSON-like data, got {type(value).__name__}")
 
 
+def _freeze_json_like(value: Any, path: str) -> Any:
+    """Validate and rebuild ``value`` as plain JSON data.
+
+    The rebuild never aliases the caller's objects: mappings (including
+    custom ``Mapping`` implementations whose ``deepcopy``/views may leak
+    mutable state) become plain dicts, lists become plain lists,
+    and scalar subclasses (``str``/``int``/``float``) are normalised to the
+    plain builtin. ``bool`` is checked before ``int`` (bool is an int
+    subclass) so booleans stay booleans.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return str(value)
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ForeignEnvelopeError(f"foreign dispatch payload {path} must be finite, got {value!r}")
+        return float(value)
+    if isinstance(value, list):
+        return [_freeze_json_like(item, f"{path}[{index}]") for index, item in enumerate(list(value))]
+    if isinstance(value, Mapping):
+        frozen: dict[str, Any] = {}
+        for key, item in list(value.items()):
+            if not isinstance(key, str):
+                raise ForeignEnvelopeError(f"foreign dispatch payload {path} keys must be strings, got {key!r}")
+            frozen[str(key)] = _freeze_json_like(item, f"{path}.{key}")
+        return frozen
+    raise ForeignEnvelopeError(f"foreign dispatch payload {path} is not JSON-like data, got {type(value).__name__}")
+
+
 def _deadline_epoch(value: Any) -> float:
     """Normalise a deadline (epoch number or ISO-8601 string) to epoch seconds."""
     if isinstance(value, bool):
         raise ForeignEnvelopeError(f"foreign dispatch deadline must be epoch seconds or ISO-8601, got {value!r}")
     if isinstance(value, (int, float)):
-        epoch = float(value)
+        try:
+            epoch = float(value)
+        except OverflowError as exc:
+            raise ForeignEnvelopeError(f"foreign dispatch deadline must be finite, got {value!r}") from exc
         if not math.isfinite(epoch):
             raise ForeignEnvelopeError(f"foreign dispatch deadline must be finite, got {value!r}")
         return epoch
     if isinstance(value, str):
         parsed = _parse_iso(value)
         if parsed is not None:
-            return parsed.timestamp()
+            try:
+                return parsed.timestamp()
+            except (OverflowError, OSError, ValueError) as exc:
+                raise ForeignEnvelopeError(
+                    f"foreign dispatch deadline must be epoch seconds or ISO-8601, got {value!r}") from exc
     raise ForeignEnvelopeError(f"foreign dispatch deadline must be epoch seconds or ISO-8601, got {value!r}")
 
 
@@ -410,8 +450,11 @@ def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, An
     payload = envelope["payload"]
     if not isinstance(payload, Mapping):
         raise ForeignEnvelopeError("foreign dispatch payload must be a mapping")
-    _require_json_like(payload, "payload")
-    return source.strip(), operation.strip(), payload, _deadline_epoch(envelope["deadline"])
+    # Freeze BEFORE dispatch: rebuild as plain JSON data so no mutable
+    # structure of the caller's (custom Mapping / subclass) can alias
+    # into the capability's copy.
+    frozen_payload = _freeze_json_like(payload, "payload")
+    return source.strip(), operation.strip(), frozen_payload, _deadline_epoch(envelope["deadline"])
 
 
 class ForeignReceiver:
@@ -438,6 +481,12 @@ class ForeignReceiver:
         for source, operations in allowed.items():
             if not isinstance(source, str) or not source.strip():
                 raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: allowlist source must be a non-empty string, got {source!r}")
+            stripped_source = source.strip()
+            if stripped_source in frozen:
+                # Two keys differing only by surrounding whitespace would
+                # silently overwrite each other in the frozen allowlist.
+                raise SwarmError(ErrorCode.E_INPUT,
+                                 f"ForeignReceiver: duplicate allowlist source after stripping whitespace: {source!r}")
             if isinstance(operations, (str, bytes)) or not isinstance(operations, Collection):
                 raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: operations for {source!r} must be a collection of strings, got {operations!r}")
             ops: set[str] = set()
@@ -445,7 +494,7 @@ class ForeignReceiver:
                 if not isinstance(operation, str) or not operation.strip():
                     raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: allowlisted operation must be a non-empty string, got {operation!r}")
                 ops.add(operation.strip())
-            frozen[source.strip()] = frozenset(ops)
+            frozen[stripped_source] = frozenset(ops)
         if not callable(capability):
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: capability must be callable")
         if clock is not None and not callable(clock):
@@ -454,35 +503,75 @@ class ForeignReceiver:
         self._capability = capability
         self._clock = clock or time.time
 
+    def _now(self) -> float:
+        try:
+            now = float(self._clock())
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise SwarmError(ErrorCode.E_INTERNAL, f"ForeignReceiver: clock returned a non-numeric reading: {exc}") from exc
+        if not math.isfinite(now):
+            raise SwarmError(ErrorCode.E_INTERNAL, f"ForeignReceiver: clock returned a non-finite reading: {now!r}")
+        return now
+
     def receive(self, envelope: Any) -> dict[str, Any]:
         """Validate → policy → deadline → dispatch, in that pinned order.
 
         Refusals are typed and pre-dispatch (the capability is untouched):
         malformed envelope ``E-CONTRACT``, non-allowlisted
         source/operation ``E-POLICY``, expired deadline ``E-TIMEOUT``.
-        Enforcement is at the receive boundary; a synchronous capability
-        cannot be preempted mid-call.
+        The capability runs on a daemon worker thread bounded by the
+        deadline: ``receive`` raises ``E-TIMEOUT`` promptly if the
+        deadline passes before it returns (its result is then discarded;
+        the worker itself cannot be killed Python-side, but the caller
+        is unblocked), and also if the clock has passed the deadline by
+        the time the capability returns.
         """
         source, operation, payload, deadline = _validate_receive_envelope(envelope)
         if operation not in self._allowed.get(source, frozenset()):
             raise ForeignPolicyError(
                 f"foreign dispatch refused by policy: ({source!r}, {operation!r}) is not allowlisted")
-        try:
-            now = float(self._clock())
-        except (TypeError, ValueError) as exc:
-            raise SwarmError(ErrorCode.E_INTERNAL, f"ForeignReceiver: clock returned a non-numeric reading: {exc}") from exc
+        now = self._now()
         if now > deadline:
             raise ForeignTimeoutError(
                 f"foreign dispatch deadline expired for ({source!r}, {operation!r}): deadline {deadline!r} < now {now!r}")
+        # payload is already a frozen plain-data copy built by validation;
+        # deepcopy of plain data is safe defence-in-depth.
+        outcome: dict[str, Any] = {}
+
+        def _run() -> None:
+            try:
+                outcome["result"] = self._capability(operation, copy.deepcopy(payload))
+            except Exception as exc:  # noqa: BLE001 - re-raised/mapped on the caller thread below
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=_run, daemon=True, name="foreign-dispatch-capability")
         try:
-            result = self._capability(operation, copy.deepcopy(payload))
-        except SwarmError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - mapped onto the taxonomy, never leaked raw
+            worker.start()
+        except RuntimeError as exc:
+            raise SwarmError(ErrorCode.E_INTERNAL, f"ForeignReceiver: could not start capability worker: {exc}") from exc
+        remaining = deadline - now
+        slice_s = min(max(remaining, 0.001), 0.05)
+        while worker.is_alive():
+            worker.join(timeout=slice_s)
+            if not worker.is_alive():
+                break
+            checked = self._now()
+            if checked > deadline:
+                raise ForeignTimeoutError(
+                    f"foreign dispatch deadline expired for ({source!r}, {operation!r}): "
+                    f"capability did not return before deadline {deadline!r} (now {checked!r})")
+        finished = self._now()
+        if finished > deadline:
+            raise ForeignTimeoutError(
+                f"foreign dispatch deadline expired for ({source!r}, {operation!r}): "
+                f"capability returned after deadline {deadline!r} (now {finished!r}); result discarded")
+        if "error" in outcome:
+            exc = outcome["error"]
+            if isinstance(exc, SwarmError):
+                raise exc
             raise SwarmError(
                 ErrorCode.E_INTERNAL,
                 f"foreign dispatch capability fault for operation {operation!r}: {exc}") from exc
-        return {"source": source, "operation": operation, "status": "completed", "result": result}
+        return {"source": source, "operation": operation, "status": "completed", "result": outcome.get("result")}
 
 
 class DeferredRealmReceiver:

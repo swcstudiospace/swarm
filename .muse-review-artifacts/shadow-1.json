@@ -1,19 +1,19 @@
 {
-  "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+  "briefHash": "032c22fb07279379b320601cd3abcece1e429056d48f29966effa91178fb3506",
   "verdict": {
-    "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+    "briefHash": "032c22fb07279379b320601cd3abcece1e429056d48f29966effa91178fb3506",
     "repo": "swcstudiospace/swarm",
-    "pr": 164,
-    "headSha": "70a16dc710786eccc7ddb8b862a8f13a4fca11bb",
+    "pr": 201,
+    "headSha": "68d8cda04f058931cd5648782fef7b75b0552e4d",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,17 +22,41 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "68d8cda04f058931cd5648782fef7b75b0552e4d",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/foreign_dispatch.py",
+          "lineStart": 401,
+          "side": "RIGHT"
+        },
+        "title": "ForeignReceiver authorizes solely on the unauthenticated, caller-asserted envelope 'source' string, with no authentication binding the caller to that source before the allowlist check and capability d",
+        "body": "ForeignReceiver authorizes solely on the unauthenticated, caller-asserted envelope 'source' string, with no authentication binding the caller to that source before the allowlist check and capability dispatch.\n\nChain: 1. Attacker who can submit a foreign-dispatch envelope claims source='realm-host' (any allowlisted source) in the plain envelope — receive() never authenticates the peer, it only checks source.strip() is non-empty and that the claimed (source, operation) pair is in the constructor allowlist. 2. Attacker sets a far-future (finite) deadline so the E-TIMEOUT check also passes. 3. receive() passes a deep copy of the attacker-controlled payload to the sole injected capability, which performs the privileged operation (e.g. lane.attach / checkpoint.pair in the tests) believing the allowlist decision authenticates the source. Result: unauthenticated remote invocation of allowlisted privileged operations — allowlist becomes a naming convention, not an authorization boundary — unless an upstream transport authenticates the peer and overwrites source, which this receiver does not require or verify.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code inspection of receive()/_validate_receive_envelope in this diff shows source taken verbatim from envelope data with no credential, signature, or transport identity check before policy dispatch\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "12 parts across 59 files"
+        "detail": "2 parts across 3 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 5 confidence 0.9"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -42,7 +66,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +76,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +185,17 @@
         }
       ]
     },
-    "synthesisAt": 1797582242153,
-    "signature": "a002e0865cedb6003e8cb0f91e94b08b92a0463e9d737ab213d34a0bd33be9c1"
+    "synthesisAt": 1797953174175,
+    "signature": "fb211c34f9f10f5e4cdb348e00572be7db79437c36302957af63099e9a678ef1"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -184,10 +208,10 @@
     "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 2,
+    "openMajors": 1,
+    "openMinors": 5,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,22 +229,26 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/foreign_dispatch.py|security|ForeignReceiver authorizes solely on the unauthenticated, caller-asserted envelope 'source' string, with no authenticati"
+    ],
     "incumbentOnly": [
-      "crates/gsd-nif-core/src/lib.rs|correctness|json_depth (and json_depth_bytes) returns as soon as depth exceeds MAX_INPUT_DEPTH, reporting 9 for any deeper value (e.",
-      "swarm/circuit_breaker.py|runtime|release_trial silently returns when _native is not None, leaving a half-open trial outstanding with no release. A caller",
-      "swarm/tool_audit.py|correctness|AuditLog.record validates duration_ms only with >=0, so float('inf') passes and is serialized by json.dumps as Infinity ",
-      "swarm/tool_audit.py|security|redact_payload scrubs values but never scrubs mapping keys for secret substrings. If a caller puts a secret string as a "
+      "swarm/foreign_dispatch.py|correctness|Allowlist freeze incomplete: frozen stores frozenset of stripped strings but source stripping duplicates: two keys diffe",
+      "swarm/foreign_dispatch.py|correctness|Deadline check runs only before capability call: enforcement is at receive boundary, synchronous capability cannot be pr",
+      "swarm/foreign_dispatch.py|correctness|Payload immutability claim: _require_json_like allows int subclass bool confusion partially guarded, but deepcopy of pay",
+      "swarm/foreign_dispatch.py|runtime|Clock reading overflow: float(self._clock()) can raise OverflowError for huge ints not caught (only TypeError,ValueError",
+      "swarm/foreign_dispatch.py|security|ForeignReceiver policy identity and deadline are both self-asserted in the untrusted envelope: receive() takes no authen",
+      "swarm/foreign_dispatch.py|security|Untrusted payloads have no size, element-count, integer-magnitude, or nesting-depth bound: _require_json_like recurses t"
     ]
   },
   "perLens": [
@@ -247,9 +275,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -261,7 +289,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-70a16dc71078",
+    "runId": "ci-swcstudiospace/swarm-201-68d8cda04f05",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
