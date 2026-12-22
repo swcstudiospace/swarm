@@ -524,7 +524,7 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
             }
             (
                 OrchStatusMode::History,
-                &[],
+                &[] as &[Json],
                 Some(HistoryRequest {
                     task_id,
                     task,
