@@ -20,7 +20,7 @@ PINNED_BUDGETS = {
     # F-34: max_cases is the per-RNG primitive-draw ceiling for seeded_rng
     # suites (logical case counts 7300/60/300/550/2400/4000 draw several
     # primitives per case in loop_guard/claims/graph/orch).
-    "fsm_conformance": (10000, 30),
+    "fsm_conformance": (30000, 30),
     "graph_authority_mirror": (5000, 30),
     "loop_guard": (30000, 30),
     "retry_limiter": (600, 30),
@@ -274,8 +274,8 @@ def test_sealed_pins_refuse_mid_session_reset_and_reresolution(monkeypatch):
         with pytest.raises(h.SeededHarnessError, match="sealed"):
             h._reset_windows()
         monkeypatch.setenv(h.SEED_ENV, "999")
-        assert h.resolved_base_seed() == pinned
-        assert h.seed_for("loop_guard") == h.seed_for("loop_guard", base=pinned)
+        with pytest.raises(h.SeedError, match="changed after sealing"):
+            h.resolved_base_seed()
     finally:
         with h._pin_suspended():
             h._reset_seed_cache()
@@ -413,6 +413,10 @@ def test_ci_test_job_pins_the_exact_default_seed_as_interim_proxy():
     assert not re.search(r"env -u[^|\n]*(CI|GITHUB_ACTIONS|GITHUB_RUN_ID|GITHUB_WORKFLOW|GITHUB_RUN_NUMBER|SWARM_TEST_SEED)", section), (
         "test job must not unset CI/runner/seed markers around pytest"
     )
+    # F-56: env -i / unset / env --unset scrubbing every marker also fails open.
+    assert not re.search(r"(env\s+(-i|--ignore-environment|--unset)|\bunset\b)[^\n]*(CI|GITHUB_|RUNNER_|SWARM_TEST_SEED)", section)
+    assert not re.search(r"env\s+-i\b[^\n]*pytest", section)
+    assert len(re.findall(r"SWARM_TEST_SEED\s*[:=]", section)) == 1, "seed assigned only by the single pin"
     # CONFLICT-04: branch protection is 404, so this is the interim proxy,
     # never claimed as armed required-check membership.
     assert "interim proxy" in section and "CONFLICT-04" in section
@@ -501,8 +505,9 @@ def test_cumulative_breach_reported_exactly_once_across_run_seeded_paths(monkeyp
     h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
     with pytest.raises(h.BudgetExceeded, match="cumulative seeded time"):
         h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
-    assert h.run_seeded("loop_guard", lambda rng: [1, 2, 3], lambda c: False, count=3)
-    h.check_windows()  # not re-reported at teardown
+    with pytest.raises(h.BudgetExceeded, match="cumulative seeded time"):
+        h.run_seeded("loop_guard", lambda rng: [1, 2, 3], lambda c: False, count=3)
+    h.check_windows()  # teardown itself stays exactly-once
 
 
 def test_sealed_resolved_base_seed_rejects_mutated_cache(monkeypatch):

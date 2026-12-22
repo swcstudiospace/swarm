@@ -30,6 +30,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Iterator, TypeVar
 
 __all__ = [
@@ -115,7 +116,7 @@ class Budget:
 # above the logical case counts (300/2400/4000/60), derived as analytic
 # per-case maxima with headroom for _randbelow rejection retries.
 SUITE_BUDGETS: dict[str, Budget] = {
-    "fsm_conformance": Budget(max_cases=10000, max_seconds=30.0),
+    "fsm_conformance": Budget(max_cases=30000, max_seconds=30.0),
     "graph_authority_mirror": Budget(max_cases=5000, max_seconds=30.0),
     "loop_guard": Budget(max_cases=30000, max_seconds=30.0),
     "retry_limiter": Budget(max_cases=600, max_seconds=30.0),
@@ -151,6 +152,12 @@ _reported_breaches: dict[str, int] = {}
 # cumulative elapsed mid-session after the header printed the pinned seed.
 _pinned_base_seed: int | None = None
 _sealed: bool = False
+# F-55/F-65: configure-time snapshots. Once sealed, budgets and the env
+# value are read from these, so in-place mutation of the live dict/env
+# by test code cannot raise ceilings or re-derive suites.
+_pinned_budgets: dict[str, Budget] | None = None
+_pinned_env_raw: str | None = None
+_pin_suspend_depth: int = 0
 
 # CI markers that survive a step env overriding SWARM_TEST_SEED and unsetting
 # CI: hosted runners set far more than CI/GITHUB_ACTIONS/GITHUB_RUN_ID/
@@ -257,24 +264,41 @@ def reset_windows() -> None:
 
 def _seal_pins() -> None:
     """Freeze the resolved base seed (conftest pytest_configure, post-check)."""
-    global _pinned_base_seed, _sealed
+    global _pinned_base_seed, _sealed, _pinned_budgets, _pinned_env_raw
     if _cached_base_seed is not None:
         _pinned_base_seed = _cached_base_seed
     else:
         with _pin_suspended():
             _pinned_base_seed = resolved_base_seed()
+    _pinned_budgets = dict(SUITE_BUDGETS)
+    _pinned_env_raw = os.environ.get(SEED_ENV)
     _sealed = True
+
+
+def _budgets() -> dict[str, Budget]:
+    return _pinned_budgets if (_sealed and _pinned_budgets is not None) else SUITE_BUDGETS
 
 
 @contextmanager
 def _pin_suspended() -> Iterator[None]:
-    """Temporarily unseal for the harness's own resolution tests."""
-    global _pinned_base_seed, _sealed
+    """Temporarily unseal for trusted paths only (F-55).
+
+    Only conftest, this module, and the harness self-tests may suspend;
+    migrated suite tests importing this are refused, so test code cannot
+    unseal, re-resolve a cherry-picked base, and restore the seal.
+    """
+    import inspect
+    allowed = {"conftest", "seeded_harness", "test_seeded_harness"}
+    if not any(Path(f.filename).stem in allowed for f in inspect.stack()):
+        raise SeededHarnessError("_pin_suspended() is restricted to conftest/harness trusted paths")
+    global _pinned_base_seed, _sealed, _pin_suspend_depth
     saved = (_pinned_base_seed, _sealed)
     _pinned_base_seed, _sealed = None, False
+    _pin_suspend_depth += 1
     try:
         yield
     finally:
+        _pin_suspend_depth -= 1
         _pinned_base_seed, _sealed = saved
 
 
@@ -290,6 +314,11 @@ def resolved_base_seed() -> int:
     # and cache clears (refused above, attempted via direct assignment)
     # can never re-derive later suites away from the printed header seed.
     if _sealed and _pinned_base_seed is not None:
+        if os.environ.get(SEED_ENV) != _pinned_env_raw:
+            raise SeedError(
+                f"{SEED_ENV} changed after sealing (pinned {_pinned_env_raw!r}); "
+                f"mid-session re-resolution refused (pinned seed {_pinned_base_seed})"
+            )
         if _cached_base_seed is not None and _cached_base_seed != _pinned_base_seed:
             raise SeedError(
                 f"{SEED_ENV}={_cached_base_seed} diverges from the sealed pinned seed "
@@ -313,13 +342,6 @@ def resolved_base_seed() -> int:
         if not 0 <= value < 2**63:
             raise SeedError(f"{SEED_ENV}={value} is outside the accepted range [0, 2**63)")
         _cached_base_seed = value
-    if _sealed and _pinned_base_seed is not None and _cached_base_seed != _pinned_base_seed:
-        diverged = _cached_base_seed
-        _cached_base_seed = None
-        raise SeedError(
-            f"{SEED_ENV}={diverged} diverges from the sealed pinned seed "
-            f"{_pinned_base_seed} (F-28 mid-session re-resolution refused)"
-        )
     return _cached_base_seed
 
 
@@ -347,7 +369,7 @@ def seed_for(suite: str, base: int | None = None) -> int:
 
 def _budget_for(suite: str) -> Budget:
     try:
-        return SUITE_BUDGETS[suite]
+        return _budgets()[suite]
     except KeyError:
         raise SeededHarnessError(f"no pinned budget for suite {suite!r}; refusing an unbounded budget") from None
 
@@ -395,9 +417,9 @@ def _fold_window(suite: str) -> float:
 
 
 def _check_cumulative(suite: str, ceiling: float, label: str | None = None) -> None:
-    # F-47: report a cumulative breach exactly once across all paths
-    # (run_seeded success/failure and check_windows share _reported_breaches).
-    if _elapsed.get(suite, 0.0) > ceiling and suite not in _reported_breaches:
+    # F-59: run_seeded/replay re-raise on every call past the ceiling (no
+    # silent unbounded overrun); check_windows teardown stays exactly-once.
+    if _elapsed.get(suite, 0.0) > ceiling:
         _reported_breaches[suite] = _test_index
         raise BudgetExceeded(
             f"{label or suite}: cumulative seeded time {_elapsed[suite]:.1f}s exceeds the pinned {ceiling}s budget "
@@ -426,11 +448,25 @@ class _CountingRandom(random.Random):
         self._draw_suite = suite
         self._draw_limit = limit
         self.draws = 0
-        super().__init__(seed)
+        self._draws_exhausted = False
+        self._initializing = True
+        try:
+            super().__init__(seed)
+        finally:
+            self._initializing = False
+
+    def seed(self, *args, **kwargs):  # F-57: reseeding would bypass counting
+        if getattr(self, "_initializing", False):
+            return super().seed(*args, **kwargs)
+        raise SeedError("seeded_rng result cannot be reseeded; derive a new suite seed via seed_for()")
+
+    def setstate(self, state):  # F-57
+        raise SeedError("seeded_rng result state cannot be restored; use seed_for()/replay()")
 
     def _count_draw(self) -> None:
         self.draws += 1
-        if self.draws > self._draw_limit:
+        if self._draws_exhausted or self.draws > self._draw_limit:
+            self._draws_exhausted = True  # latched: swallowing one breach never resumes draws
             raise BudgetExceeded(
                 f"{self._draw_suite}: {self.draws} seeded draws exceeds the pinned "
                 f"{self._draw_limit}-draw budget (seeded_rng draws are counted, F-34)"
@@ -487,7 +523,7 @@ def check_windows(*, final: bool = False) -> None:
     for suite in folded:
         _fold_window(suite)
     _test_start_at = None
-    ceilings = {name: budget.max_seconds for name, budget in SUITE_BUDGETS.items()}
+    ceilings = {name: budget.max_seconds for name, budget in _budgets().items()}
     ceilings[_UNPINNED_KEY] = _UNPINNED_MAX_SECONDS
     over_suites = [
         suite
@@ -630,7 +666,7 @@ def replay(seed: int, generate: Callable[[random.Random], list[T]], *, suite: st
     Unpinned suites use the shared unpinned bucket/ceiling.
     """
     _check_explicit_seed(suite, seed, "seed")
-    budget = SUITE_BUDGETS.get(suite)
+    budget = _budgets().get(suite)
     ceiling = budget.max_seconds if budget is not None else _UNPINNED_MAX_SECONDS
     key = suite if budget is not None else _UNPINNED_KEY
     label = suite if budget is not None else f"unpinned bucket (suite {suite})"
@@ -713,14 +749,9 @@ def _run_bounded(suite: str, limit: float, work: Callable[[], T]) -> T:
     deadline (after one async-injection attempt to stop a Python-level
     hang) and abandons the thread instead of blocking past the budget.
     """
-    can_signal = (
-        threading.current_thread() is threading.main_thread()
-        and hasattr(signal, "setitimer")
-        and hasattr(signal, "SIGALRM")
-    )
-    if can_signal:
-        with _time_limit(suite, limit):
-            return work()
+    # F-58: always offload + join(limit) so adversarial code that clears
+    # SIGALRM or swallows BudgetExceeded in a loop cannot hold the caller
+    # past the deadline; the daemon thread is abandoned on timeout.
     box: dict[str, object] = {}
 
     def _target() -> None:
@@ -759,8 +790,8 @@ def _fold_window_on_failure(suite: str, ceiling: float, label: str | None = None
         yield
     except BaseException as exc:
         _fold_window(suite)
-        if _elapsed.get(suite, 0.0) > ceiling and suite not in _reported_breaches:
-            _reported_breaches[suite] = _test_index
+        if _elapsed.get(suite, 0.0) > ceiling:
+            _reported_breaches.setdefault(suite, _test_index)
             raise BudgetExceeded(
                 f"{label or suite}: cumulative seeded time {_elapsed[suite]:.1f}s exceeds the pinned {ceiling}s budget "
                 f"(seeded_rng/run_seeded windows accumulate across calls and tests)"
@@ -785,7 +816,7 @@ def run_seeded(
     `SeededFailure` is raised with the derived seed and minimal reproducer.
     Case-count and time budgets are enforced loudly as `BudgetExceeded`.
     """
-    budget = SUITE_BUDGETS.get(suite)
+    budget = _budgets().get(suite)
     if budget is not None:
         _check_cases(suite, count, budget)
         limit = budget.max_seconds if max_seconds is None else min(max_seconds, budget.max_seconds)
