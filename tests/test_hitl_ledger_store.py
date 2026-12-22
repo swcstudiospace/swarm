@@ -580,3 +580,34 @@ def test_legacy_genesis_marker_cannot_be_copied_to_head_and_upgrades_on_write(tm
     store2.record_answer("HITL-01", "yes", "alice", "k-up", approver_proof=_proof("alice"))
     assert json.loads(genesis2.read_text(encoding="utf-8"))["mac"] == store2._genesis_mac()
     assert store2.get_answer("HITL-01") is not None
+
+
+def test_legacy_genesis_pure_read_matches_write_without_mutating_on_lock(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    genesis = tmp_path / "hitl.jsonl.genesis"
+    legacy = {"seq": 0, "head": "0" * 64, "mac": store._legacy_genesis_mac()}
+    genesis.write_text(json.dumps(legacy, sort_keys=True) + "\n", encoding="utf-8")
+    before = genesis.read_bytes()
+    assert store.records()  # pure read accepts legacy on a non-empty chain
+    assert genesis.read_bytes() == before  # ...without mutating it
+    store.record_answer("HITL-01", "yes", "alice", "k-legacy-write", approver_proof=_proof("alice"))
+    assert json.loads(genesis.read_text(encoding="utf-8"))["mac"] == store._genesis_mac()  # append upgrades
+
+
+def test_pending_recovery_read_path_validates_genesis(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "yes", "alice", "k-pend-gen", approver_proof=_proof("alice"))
+    recs = store.records()
+    last, prev = recs[-1], recs[-2]
+    data = (tmp_path / "hitl.jsonl").read_bytes()
+    start = len(data) - len(data.splitlines(keepends=True)[-1])
+    _plant_pending(store, tmp_path, last, start)
+    store._write_head_locked(prev.seq, prev.hash)
+    genesis = tmp_path / "hitl.jsonl.genesis"
+    obj = json.loads(genesis.read_text(encoding="utf-8"))
+    obj["mac"] = "0" * 64
+    genesis.write_text(json.dumps(obj, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()  # in-memory pending resolution must still check genesis/anchor

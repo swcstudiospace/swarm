@@ -1,0 +1,313 @@
+{
+  "briefHash": "5ad4a43e1d5523d42a37a2c467cdeca14c892ee24151496c84d8df89120feded",
+  "verdict": {
+    "briefHash": "5ad4a43e1d5523d42a37a2c467cdeca14c892ee24151496c84d8df89120feded",
+    "repo": "swcstudiospace/swarm",
+    "pr": 209,
+    "headSha": "9d13356a111a29788da8799d637024941e016485",
+    "round": 4,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "9d13356a111a29788da8799d637024941e016485",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Pre-upgrade legacy .genesis MAC equals the seq-0 .head MAC, and the exclusive-lock path upgrades legacy genesis markers in place before the rolled-back chain is ever anchor-checked, so copying .genesi",
+        "body": "Pre-upgrade legacy .genesis MAC equals the seq-0 .head MAC, and the exclusive-lock path upgrades legacy genesis markers in place before the rolled-back chain is ever anchor-checked, so copying .genesis to .head plus truncating to empty is legitimized by the next honest write rather than detected as rollback-to-genesis (the pure-read test only covers the shared-lock path).\n\nChain: 1) A store created before this diff retains a legacy .genesis whose MAC is _head_mac(0,_GENESIS). 2) An attacker with ledger-directory file write truncates the JSONL to empty, erasing all answers including a blocking NO, and copies .genesis verbatim over .head. 3) The next exclusive store operation enters _locked(exclusive=True), which unconditionally calls _write_genesis_marker_locked() before yielding; that sees the legacy MAC and rewrites .genesis to the new domain-separated genesis MAC. 4) Only then does _read_locked/_check_anchor_locked run: the copied .head verifies as a valid seq-0 head anchor and the just-upgraded .genesis verifies as a valid genesis marker, so the empty chain passes as fresh. 5) The honest append/migration proceeds on the emptied chain, the erased decision is gone with no distinguishing record, and the item can be answered/migrated again with the opposite result so gate() passes.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _locked exclusive path calls _write_genesis_marker_locked (legacy-to-new upgrade) before _read_locked/_check_anchor_locked, combined with _legacy_genesis_mac payload being byte-identical to _head_mac(0,_GENESIS)\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "9d13356a111a29788da8799d637024941e016485",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Pending recovery still treats 'chain ends at pending prev_hash and anchor equals prev_hash' as a torn append, which an attacker who snapshots the previous .head and copies .pending during the append w",
+        "body": "Pending recovery still treats 'chain ends at pending prev_hash and anchor equals prev_hash' as a torn append, which an attacker who snapshots the previous .head and copies .pending during the append window can reproduce byte-for-byte after commit, converting a committed record into a legitimate-looking crash rollback.\n\nChain: 1) Attacker with ledger-directory read/write snapshots the current .head (seq N-1, prev_hash P). 2) A legitimate blocking answer (e.g. NO) is appended; during the window the attacker copies the MAC-valid .pending(seq=N, head=H, prev_hash=P, start=S) (a leftover marker from a swallowed clear failure extends this window indefinitely). 3) After the anchor commits to N/H, the attacker truncates the JSONL to S, restores the saved prev_hash .head, and restores the copied .pending. 4) The next locked read calls _recover_pending_locked: _parse accepts the prefix ending at P, the seq-1 branch matches, and _anchor_ok passes because the restored anchor matches the prefix, so recovery clears pending (writable path) instead of raising anchor-desync corruption; _check_anchor_locked then also passes on the consistently rolled-back prefix/anchor pair. 5) The committed NO disappears from _winners()/ledger_view() with no audit record, the item can be re-answered/re-migrated with the opposite result, and gate() passes on a decision superseding a committed human answer.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _recover_pending_locked seq-1/prev_hash branch guarded only by _anchor_ok matching the resolved prefix, combined with _append_locked writing a copyable MAC-valid .pending before commit and swallowing _clear_pending_locked OSError after the anchor commits\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 9 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (9 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1797971480585,
+    "signature": "11f48c588c8521fe09c0b64e1cd64575dc0cae7d4409ce42affba924acca59f1"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 1,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 5,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/hitl_ledger_store.py|security|Pending recovery still treats 'chain ends at pending prev_hash and anchor equals prev_hash' as a torn append, which an a",
+      "swarm/hitl_ledger_store.py|security|Pre-upgrade legacy .genesis MAC equals the seq-0 .head MAC, and the exclusive-lock path upgrades legacy genesis markers "
+    ],
+    "incumbentOnly": [
+      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|correctness|task_history forwards the route param as a separate argv token ('--task-id', task_id) instead of '--task-id='<>task_id l",
+      "swarm/hitl_ledger_store.py|correctness|_locked's new read-only shared-lock path calls _recover_pending_locked on an 'rb' handle, but the torn-append branch tru",
+      "swarm/hitl_ledger_store.py|correctness|_read_locked returns _recover_pending_locked()'s in-memory resolution without ever calling _check_anchor_locked. On the ",
+      "swarm/hitl_ledger_store.py|security|Legacy genesis laundering via upgrade-before-check: on a pre-upgrade store the legacy .genesis MAC is byte-identical to ",
+      "swarm/hitl_ledger_store.py|security|Pending-marker snapshot rollback: an attacker who snapshots .pending and the pre-append .head during the append window c",
+      "swarm/task_read.py|correctness|main() cannot honour its typed-error contract for separate-token values starting with '--': argparse treats '--5' as a n",
+      "swarm/taskstore.py|correctness|Ordering is still only 'ORDER BY dag_depth, created_at' with no unique tiebreaker, and the new LIMIT/OFFSET paging in Ta"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-209-9d13356a111a",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

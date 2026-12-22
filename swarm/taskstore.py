@@ -542,7 +542,7 @@ class TaskStore:
             args.append(state)
         if conds:
             q += " WHERE " + " AND ".join(conds)
-        q += " ORDER BY dag_depth, created_at"
+        q += " ORDER BY dag_depth, created_at, task_id"
         if limit is not None:
             q += " LIMIT ? OFFSET ?"
             args += [limit, offset]

@@ -115,6 +115,10 @@ defmodule SwarmControl.TaskReadRoutesTest do
       missing = get(authed_conn(), "/api/tasks/T-nope/history")
       assert missing.status == 400
       assert json_response(missing, 400)["error"] =~ "E-INPUT"
+
+      dash = get(authed_conn(), "/api/tasks/--store/history")
+      assert dash.status == 400
+      assert json_response(dash, 400)["error"] =~ "E-INPUT"
     after
       Application.put_env(:swarm_control, :task_store_path, nil)
       Application.put_env(:swarm_control, :swarm_root, nil)

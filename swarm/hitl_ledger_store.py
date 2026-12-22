@@ -489,28 +489,46 @@ class HitlLedgerStore:
             return self._explicit_approvers
         return frozenset(a.strip() for a in os.environ.get("SWARM_HITL_APPROVERS", "").split(",") if a.strip())
 
-    def _check_genesis_marker_locked(self) -> bool:
+    def _check_genesis_marker_locked(self) -> str | None:
+        # "new" (domain-separated), "legacy" (pre-domain-separation, accepted for
+        # .genesis on non-empty chains on every path), or None when absent.
         genesis = self._genesis_path
         if not genesis.is_file():
-            return False
+            return None
         try:
             obj = json.loads(genesis.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise HitlStoreCorruptError(f"{genesis}: unreadable genesis marker ({exc})") from exc
         mac = obj.get("mac") if isinstance(obj, dict) else None
-        expected_mac = self._genesis_mac()
         if (
             not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}
             or type(obj.get("seq")) is not int or obj.get("seq") != 0
             or obj.get("head") != _GENESIS
             or not _is_hex_digest(mac)
-            or not hmac.compare_digest(mac, expected_mac)
         ):
             raise HitlStoreCorruptError(f"{genesis}: invalid genesis marker (tampered?)")
-        return True
+        if hmac.compare_digest(mac, self._genesis_mac()):
+            return "new"
+        if hmac.compare_digest(mac, self._legacy_genesis_mac()):
+            return "legacy"
+        raise HitlStoreCorruptError(f"{genesis}: invalid genesis marker (tampered?)")
 
-    def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
-        genesis_present = self._check_genesis_marker_locked()
+    def _check_anchor_locked(self, records: list[HitlRecord], *, pending: dict[str, Any] | None = None) -> None:
+        genesis_kind = self._check_genesis_marker_locked()
+        genesis_present = genesis_kind is not None
+        if not records and genesis_kind == "legacy":
+            # Empty chain requires the domain-separated marker: a legacy seq-0 MAC
+            # doubles as a valid seq-0 head MAC, so accepting it would let a copied
+            # legacy genesis marker pass as a fresh empty store's head anchor.
+            raise HitlStoreCorruptError(f"{self.path}: empty chain but genesis marker is the "
+                "legacy pre-domain-separation marker (rollback to genesis?)")
+        if pending is not None:
+            rhead = records[-1].hash if records else _GENESIS
+            if self._anchor_matches_locked(len(records), rhead):
+                return
+            if len(records) == pending["seq"] and self._anchor_matches_locked(pending["seq"] - 1, pending["prev_hash"]):
+                return
+            raise HitlStoreCorruptError(f"{self.path}: chain desynchronised from head anchor (truncation or rewrite?)")
         anchor = self._anchor_path
         if records:
             if not anchor.is_file():
@@ -628,7 +646,7 @@ class HitlLedgerStore:
         if existed:  # fsyncing the directory for a no-op unlink can fail on read-only mounts
             self._fsync_dir_locked()
 
-    def _recover_pending_locked(self, fh: Any) -> list[HitlRecord] | None:
+    def _recover_pending_locked(self, fh: Any) -> tuple[list[HitlRecord], dict[str, Any]] | None:
         """Resolve an interrupted append left by a crash, under the exclusive lock.
 
         A MAC-valid pending marker bound to (seq, head, prev_hash, start) proves the
@@ -691,7 +709,7 @@ class HitlLedgerStore:
                 raise HitlStoreCorruptError(
                     f"{self.path}: chain desynchronised from head anchor (pending append does not explain it)")
             if not writable:
-                return records  # in-memory rollback; a pure read writes nothing
+                return records, obj  # in-memory rollback; a pure read writes nothing
             fh.truncate(obj["start"])
             fh.seek(obj["start"])
             fh.flush()
@@ -710,7 +728,7 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(
                 f"{self.path}: chain desynchronised from head anchor (pending append does not explain it)")
         if not writable:
-            return resolved  # pending explains any anchor lag; a pure read writes nothing
+            return resolved, obj  # pending explains any anchor lag; a pure read writes nothing
         rseq = len(resolved)
         rhead = resolved[-1].hash if resolved else _GENESIS
         if not self._anchor_matches_locked(rseq, rhead):
@@ -772,9 +790,10 @@ class HitlLedgerStore:
                     and not self._pending_path.is_file()
                 ):
                     self._bootstrap_locked()
-                # Upgrade a pre-domain-separation genesis marker in place (write
-                # path only); pure reads never reach here and never accept it.
-                self._write_genesis_marker_locked()
+                # No genesis mutation on lock acquisition: a legacy marker is
+                # accepted identically on read/write paths and upgraded only
+                # when an append actually writes the anchor (see
+                # _write_anchor_locked).
                 yield fh
             finally:
                 if fcntl is not None:
@@ -784,7 +803,9 @@ class HitlLedgerStore:
     def _read_locked(self, fh: Any) -> list[HitlRecord]:
         recovered = self._recover_pending_locked(fh)
         if recovered is not None:
-            return recovered
+            records, pending = recovered
+            self._check_anchor_locked(records, pending=pending)
+            return records
         fh.seek(0)
         records = _parse(fh.read(), str(self.path), self._key(), self._authorized_approvers())
         self._check_anchor_locked(records)

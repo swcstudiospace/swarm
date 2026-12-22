@@ -121,8 +121,28 @@ def test_malformed_integer_strings_are_typed_e_input(tmp_path: Path, kwargs, cap
     with pytest.raises(SwarmError) as ei:
         list_tasks(db, **kwargs)
     assert str(ei.value).startswith("E-INPUT")
+    # Real CLI forms: separate-token and '=' values starting with '--' are
+    # values, not options, and must fail typed E-INPUT (never argparse exit 2).
     assert main(["--store", str(db), "--limit", "--5"]) == 1
     assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
+    assert main(["--store", str(db), f"--limit=--5"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
+    assert main(["--store", str(db), "--task-id", "--help"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
+    assert main(["--store", str(db), "--task-id=--store"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
+
+
+def test_pagination_partitions_equal_timestamp_rows(tmp_path: Path):
+    import sqlite3
+    db = _seed(tmp_path)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE tasks SET dag_depth=0, created_at=1.0")
+    pages = [list_tasks(db, limit=2, offset=o) for o in (0, 2, 4)]
+    seen = [tid for p in pages for tid in _ids(p)]
+    assert seen == [f"T-{i}" for i in range(1, 6)]  # task_id tiebreaker, disjoint + complete
+    with TaskStore(db, read_only=True) as store:
+        assert seen == [t["task_id"] for t in store.list()]
 
 
 def test_missing_store_error_does_not_leak_path(tmp_path: Path):

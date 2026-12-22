@@ -113,16 +113,41 @@ def task_history(store_path: str | Path, task_id: Any) -> dict[str, Any]:
     return {"task_id": task_id, "history": history}
 
 
+_VALUE_OPTS = frozenset({"--store", "--correlation-id", "--state", "--limit", "--offset", "--task-id"})
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # noqa: D102 - typed E-INPUT instead of exit 2
+        raise SwarmError(ErrorCode.E_INPUT, f"invalid arguments ({message})")
+
+
+def _normalize_argv(argv: list[str]) -> list[str]:
+    # Merge separate-token values into '--opt=value' so values starting with
+    # '--' (e.g. '--limit --5', '--task-id --help') reach validation as values
+    # instead of being consumed by argparse as new options.
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in _VALUE_OPTS and i + 1 < len(argv):
+            out.append(f"{tok}={argv[i + 1]}")
+            i += 2
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="swarm.task_read")
+    parser = _Parser(prog="swarm.task_read")
     parser.add_argument("--store", required=True, help="Task Store sqlite path (opened read-only)")
     parser.add_argument("--correlation-id", default=None)
     parser.add_argument("--state", default=None)
     parser.add_argument("--limit", default=None, help="1..1000 (validated in-module for typed E-INPUT)")
     parser.add_argument("--offset", default=None, help=">= 0 (validated in-module)")
     parser.add_argument("--task-id", default=None, help="when set, return this task's history instead of a list page")
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(_normalize_argv(list(sys.argv[1:]) if argv is None else list(argv)))
         result = (task_history(args.store, args.task_id) if args.task_id is not None else
                   list_tasks(args.store, correlation_id=args.correlation_id, state=args.state,
                              limit=args.limit, offset=args.offset))
