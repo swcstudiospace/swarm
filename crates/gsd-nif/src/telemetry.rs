@@ -1,0 +1,337 @@
+//! Bounded-cardinality latency histograms for the Rustler edge (U14).
+//!
+//! Every NIF entry point in the parent module runs its body through `timed`, which
+//! times the existing `gsd_nif_core::tagged` call with [`std::time::Instant`] and
+//! records the duration into the cell for its `(operation, scheduler)` pair.
+//!
+//! Cardinality is bounded by construction: both labels come from closed enums —
+//! [`Operation`] (the 12 existing entry-point names) × [`SchedulerClass`] (the
+//! HITL-02 classification: `normal` / `dirty_cpu` / `dirty_io`) — so there are at
+//! most 36 series, and no caller-derived string ever becomes a label. Buckets are
+//! the fixed [`HISTOGRAM_BUCKETS_NS`] edges (last = +Inf overflow).
+//!
+//! This module is deliberately self-contained (std only, no crate imports) so its
+//! in-module tests also build standalone with `rustc --test`. The storage pattern
+//! mirrors `gsd-server`'s `Metrics` (Relaxed `AtomicU64` counters); there is no
+//! locking on the record path.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+/// Mean instrumentation-overhead budget per timed call, in microseconds.
+///
+/// PROPOSED-FOR-HITL (U14): no pre-existing NIF latency/overhead budget constant
+/// or doc exists in this repo (nearest thresholds: the Elixir lifecycle's 5s call
+/// timeout and the 100ms `drop_grace_ms`). Two `Instant::now()` reads plus three
+/// Relaxed atomic updates are sub-microsecond class, so 10µs leaves >10× headroom
+/// while staying far below every operational threshold; HITL may ratify/tighten.
+pub const NIF_TELEMETRY_OVERHEAD_BUDGET_US: u64 = 10;
+
+/// Fixed `le` histogram bucket edges in nanoseconds; the last edge is +Inf.
+pub const HISTOGRAM_BUCKETS_NS: [u64; 10] = [
+    1_000,      // 1µs
+    5_000,      // 5µs
+    10_000,     // 10µs
+    50_000,     // 50µs
+    100_000,    // 100µs
+    500_000,    // 500µs
+    1_000_000,  // 1ms
+    5_000_000,  // 5ms
+    10_000_000, // 10ms
+    u64::MAX,   // +Inf
+];
+
+/// Scheduler class of a NIF entry point (HITL-02 v2.6 classification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedulerClass {
+    Normal,
+    DirtyCpu,
+    DirtyIo,
+}
+
+impl SchedulerClass {
+    /// Every scheduler class, in index order.
+    pub const ALL: [SchedulerClass; 3] = [
+        SchedulerClass::Normal,
+        SchedulerClass::DirtyCpu,
+        SchedulerClass::DirtyIo,
+    ];
+
+    /// Bounded label for this class (`normal` / `dirty_cpu` / `dirty_io`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SchedulerClass::Normal => "normal",
+            SchedulerClass::DirtyCpu => "dirty_cpu",
+            SchedulerClass::DirtyIo => "dirty_io",
+        }
+    }
+}
+
+/// One NIF entry point — the complete, closed operation label set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Start,
+    Version,
+    ListProjects,
+    ProjectSummary,
+    OpenThread,
+    Submit,
+    Poll,
+    CancelThread,
+    DeleteThread,
+    CircuitStatus,
+    CircuitReset,
+    RemoveProject,
+}
+
+impl Operation {
+    /// Every operation, in index order.
+    pub const ALL: [Operation; 12] = [
+        Operation::Start,
+        Operation::Version,
+        Operation::ListProjects,
+        Operation::ProjectSummary,
+        Operation::OpenThread,
+        Operation::Submit,
+        Operation::Poll,
+        Operation::CancelThread,
+        Operation::DeleteThread,
+        Operation::CircuitStatus,
+        Operation::CircuitReset,
+        Operation::RemoveProject,
+    ];
+
+    /// Bounded label: the existing entry-point function name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Operation::Start => "start",
+            Operation::Version => "version",
+            Operation::ListProjects => "list_projects",
+            Operation::ProjectSummary => "project_summary",
+            Operation::OpenThread => "open_thread",
+            Operation::Submit => "submit",
+            Operation::Poll => "poll",
+            Operation::CancelThread => "cancel_thread",
+            Operation::DeleteThread => "delete_thread",
+            Operation::CircuitStatus => "circuit_status",
+            Operation::CircuitReset => "circuit_reset",
+            Operation::RemoveProject => "remove_project",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// One histogram cell: monotonic counters for a single `(operation, scheduler)` pair.
+struct HistogramCell {
+    count: AtomicU64,
+    sum_ns: AtomicU64,
+    max_ns: AtomicU64,
+    buckets: [AtomicU64; HISTOGRAM_BUCKETS_NS.len()],
+}
+
+impl HistogramCell {
+    fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            sum_ns: AtomicU64::new(0),
+            max_ns: AtomicU64::new(0),
+            buckets: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+        }
+    }
+}
+
+/// All cells, indexed `[operation][scheduler]`; built once on first use.
+static HISTOGRAMS: LazyLock<[[HistogramCell; 3]; 12]> = LazyLock::new(|| {
+    let mut rows: Vec<[HistogramCell; 3]> = Vec::with_capacity(Operation::ALL.len());
+    for _ in Operation::ALL {
+        rows.push([
+            HistogramCell::new(),
+            HistogramCell::new(),
+            HistogramCell::new(),
+        ]);
+    }
+    rows.try_into()
+        .unwrap_or_else(|_| panic!("histogram table must have exactly 12 rows"))
+});
+
+fn histograms() -> &'static [[HistogramCell; 3]; 12] {
+    &HISTOGRAMS
+}
+
+/// Records one timed call. Lock-free: three Relaxed updates plus one bucket increment.
+pub fn record(operation: Operation, scheduler: SchedulerClass, duration: Duration) {
+    let cell = &histograms()[operation.index()][scheduler as usize];
+    let ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+    cell.count.fetch_add(1, Ordering::Relaxed);
+    cell.sum_ns.fetch_add(ns, Ordering::Relaxed);
+    cell.max_ns.fetch_max(ns, Ordering::Relaxed);
+    let bucket = HISTOGRAM_BUCKETS_NS
+        .iter()
+        .position(|&edge| ns <= edge)
+        .unwrap_or(HISTOGRAM_BUCKETS_NS.len() - 1);
+    cell.buckets[bucket].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A point-in-time read of one bounded series.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistogramSample {
+    /// Operation label (one of [`Operation::ALL`] names).
+    pub operation: &'static str,
+    /// Scheduler-class label (`normal` / `dirty_cpu` / `dirty_io`).
+    pub scheduler: &'static str,
+    /// Total recorded calls.
+    pub count: u64,
+    /// Sum of recorded durations, in nanoseconds.
+    pub sum_ns: u64,
+    /// Maximum recorded duration, in nanoseconds.
+    pub max_ns: u64,
+    /// Per-bucket counts aligned with [`HISTOGRAM_BUCKETS_NS`] (`le`, last = +Inf).
+    pub buckets: [u64; HISTOGRAM_BUCKETS_NS.len()],
+}
+
+/// Returns every series (at most 36) with its bounded labels and counters.
+///
+/// This is the emission route: labels are already the closed enum strings, ready
+/// to map onto an external telemetry sink (e.g. Elixir `:telemetry` metadata)
+/// without any further sanitisation.
+pub fn histogram_snapshot() -> Vec<HistogramSample> {
+    let table = histograms();
+    let mut samples = Vec::with_capacity(Operation::ALL.len() * SchedulerClass::ALL.len());
+    for (op_idx, operation) in Operation::ALL.iter().enumerate() {
+        for (class_idx, scheduler) in SchedulerClass::ALL.iter().enumerate() {
+            let cell = &table[op_idx][class_idx];
+            samples.push(HistogramSample {
+                operation: operation.as_str(),
+                scheduler: scheduler.as_str(),
+                count: cell.count.load(Ordering::Relaxed),
+                sum_ns: cell.sum_ns.load(Ordering::Relaxed),
+                max_ns: cell.max_ns.load(Ordering::Relaxed),
+                buckets: std::array::from_fn(|i| cell.buckets[i].load(Ordering::Relaxed)),
+            });
+        }
+    }
+    samples
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn sample(operation: &str, scheduler: &str) -> HistogramSample {
+        histogram_snapshot()
+            .into_iter()
+            .find(|s| s.operation == operation && s.scheduler == scheduler)
+            .expect("bounded series must exist in snapshot")
+    }
+
+    #[test]
+    fn label_cardinality_is_bounded_by_closed_enums() {
+        assert_eq!(Operation::ALL.len(), 12);
+        assert_eq!(SchedulerClass::ALL.len(), 3);
+        // Bucket edges strictly increasing, last is +Inf overflow.
+        for pair in HISTOGRAM_BUCKETS_NS.windows(2) {
+            assert!(pair[0] < pair[1], "bucket edges must increase: {pair:?}");
+        }
+        assert_eq!(*HISTOGRAM_BUCKETS_NS.last().expect("non-empty"), u64::MAX);
+
+        let snapshot = histogram_snapshot();
+        assert_eq!(snapshot.len(), 36, "12 operations x 3 scheduler classes");
+        let operations: Vec<&str> = Operation::ALL.iter().map(|op| op.as_str()).collect();
+        let classes: Vec<&str> = SchedulerClass::ALL.iter().map(|c| c.as_str()).collect();
+        for entry in &snapshot {
+            assert!(
+                operations.contains(&entry.operation),
+                "free-form operation label: {}",
+                entry.operation
+            );
+            assert!(
+                classes.contains(&entry.scheduler),
+                "free-form scheduler label: {}",
+                entry.scheduler
+            );
+            assert_eq!(entry.buckets.len(), HISTOGRAM_BUCKETS_NS.len());
+            // Bucket counts always sum to the recorded count.
+            assert_eq!(entry.buckets.iter().sum::<u64>(), entry.count);
+        }
+    }
+
+    #[test]
+    fn record_and_snapshot_consistent() {
+        let before = sample("version", "normal");
+        record(
+            Operation::Version,
+            SchedulerClass::Normal,
+            Duration::from_micros(7),
+        );
+        record(
+            Operation::Version,
+            SchedulerClass::Normal,
+            Duration::from_millis(2),
+        );
+        let after = sample("version", "normal");
+        assert_eq!(after.count - before.count, 2);
+        assert_eq!(after.sum_ns - before.sum_ns, 7_000 + 2_000_000);
+        assert!(after.max_ns >= 2_000_000);
+        let bucket_delta: u64 = after
+            .buckets
+            .iter()
+            .zip(&before.buckets)
+            .map(|(a, b)| a - b)
+            .sum();
+        assert_eq!(bucket_delta, 2, "each record lands in exactly one bucket");
+    }
+
+    #[test]
+    fn measured_instrumentation_overhead_within_budget() {
+        // Repeatedly time an empty body exactly as `timed` does in the parent
+        // module (Instant around the body, then record) and assert the mean
+        // instrumentation overhead stays inside the stated budget.
+        const CALLS: u32 = 20_000;
+        for _ in 0..1_000 {
+            let started = Instant::now();
+            record(
+                Operation::Submit,
+                SchedulerClass::DirtyIo,
+                started.elapsed(),
+            );
+        }
+        let before = sample("submit", "dirty_io").count;
+        let started = Instant::now();
+        for _ in 0..CALLS {
+            let call_started = Instant::now();
+            record(
+                Operation::Submit,
+                SchedulerClass::DirtyIo,
+                call_started.elapsed(),
+            );
+        }
+        let total = started.elapsed();
+        let mean_ns = total.as_nanos() / u128::from(CALLS);
+        let budget_ns = u128::from(NIF_TELEMETRY_OVERHEAD_BUDGET_US) * 1_000;
+        assert!(
+            mean_ns <= budget_ns,
+            "mean instrumentation overhead {mean_ns}ns/call exceeds budget {budget_ns}ns/call"
+        );
+        assert_eq!(
+            sample("submit", "dirty_io").count - before,
+            u64::from(CALLS),
+            "every timed call must be recorded exactly once"
+        );
+    }
+}
