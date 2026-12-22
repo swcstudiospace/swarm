@@ -221,15 +221,15 @@ def _normalised_edges(entry: dict[str, Any]) -> list[dict[str, Any]]:
     }
     rows: list[dict[str, Any]] = []
     kind, transitions = entry.get("kind"), entry.get("transitions")
-    if kind == "state-successors":
-        raw = ({"from": f, "to": t, "event": None} for f, tos in transitions.items() for t in tos)
-    elif kind == "state-pairs":
-        raw = ({"from": a, "to": b, "event": None} for a, b in transitions)
-    elif kind == "event-transitions":
-        raw = ({"from": r["from"], "to": r["to"], "event": r.get("event")} for r in transitions)
-    else:
-        raw = ()
-    for row in raw:
+    normalised: list[dict[str, Any]] = []
+    if kind == "state-successors" and isinstance(transitions, dict):
+        normalised = [{"from": f, "to": t, "event": None}
+                      for f, tos in transitions.items() for t in tos]
+    elif kind == "state-pairs" and isinstance(transitions, list):
+        normalised = [{"from": a, "to": b, "event": None} for a, b in transitions]
+    elif kind == "event-transitions" and isinstance(transitions, list):
+        normalised = [{"from": r["from"], "to": r["to"], "event": r.get("event")} for r in transitions]
+    for row in normalised:
         row["guard"] = guards.get((row["from"], row["to"], row["event"]))
         rows.append(row)
     return sorted(rows, key=lambda r: (r["from"], r["to"], r["event"] or ""))
@@ -752,7 +752,7 @@ def resolve_guard(name: str, registry: dict[str, Any] | None = None) -> dict[str
     # custom table). ``registry`` is accepted for call compatibility
     # but never trusted for guard resolution.
     if name in GUARD_CATALOGUE:
-        return cast("dict[str, Any]", copy.deepcopy(GUARD_CATALOGUE[name]))
+        return copy.deepcopy(GUARD_CATALOGUE[name])
     raise SwarmError(ErrorCode.E_CONTRACT,
                      f"unknown guard {name!r}; known: {sorted(GUARD_CATALOGUE)}",
                      guard=name)
@@ -784,7 +784,7 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
     ``blocked``, ``terminal`` (greedy reached a terminal state), or
     ``incomplete`` (greedy stuck / ``max_steps``)."""
     if registry is not None:
-        entry = table_entry(table_id, registry)  # rejects non-TABLE_IDS
+        entry: dict[str, Any] = table_entry(table_id, registry)  # rejects non-TABLE_IDS
         fresh_entry = extract_tables().get(table_id)
         if fresh_entry is None:
             raise SwarmError(ErrorCode.E_CONTRACT,
@@ -800,11 +800,12 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
                              "refusing to simulate against an unverified registry",
                              table=table_id)
     else:
-        entry = extract_tables().get(table_id)
-        if entry is None:
+        found = extract_tables().get(table_id)
+        if found is None:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              f"unknown loop-contract table {table_id!r}; known: {sorted(TABLE_IDS)}",
                              table=table_id)
+        entry = found
     if start not in (entry.get("states") or []):
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"unknown start state {start!r} for {table_id}",
