@@ -200,11 +200,13 @@ def _validate_deadline_s(wait_kind: str, value: object) -> float:
 def _canonical_wait_kind(value: object, *, allow_state: bool = True) -> str | None:
     """Canonical plain-str wait kind for `value`, or None when unknown/exotic.
 
-    Consults the caller's equality/hash (an exotic str subclass raising
-    from them refuses, never leaks) and cross-checks both against the
-    underlying plain str value (a subclass whose `__eq__` lies cannot
-    alias another kind). The result is always a canonical `WAIT_KINDS`
-    plain str, safe to hash into the deadline tables."""
+    Cross-checks the caller's hash against the underlying plain str
+    value (an exotic str subclass raising from its hash refuses, never
+    leaks); the kind is then matched by the plain str value only -- the
+    caller's `__eq__` is never consulted, so a subclass whose `__eq__`
+    lies cannot alias another kind, whatever the check ordering (F-4).
+    The result is always a canonical `WAIT_KINDS` plain str, safe to
+    hash into the deadline tables."""
     try:
         if isinstance(value, RunState):
             return WAIT_KIND_OF_STATE.get(value) if allow_state else None
@@ -214,7 +216,7 @@ def _canonical_wait_kind(value: object, *, allow_state: bool = True) -> str | No
         if hash(value) != hash(plain):
             return None
         for cand in WAIT_KINDS:
-            if cand == value and cand == plain:
+            if cand == plain:
                 return cand
         if not allow_state:
             return None

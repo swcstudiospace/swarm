@@ -1,16 +1,16 @@
 {
-  "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+  "briefHash": "e64f475111cccd332a3f9a3574b4087fed9edb0529d4c68c939d3b8e64221af2",
   "verdict": {
-    "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+    "briefHash": "e64f475111cccd332a3f9a3574b4087fed9edb0529d4c68c939d3b8e64221af2",
     "repo": "swcstudiospace/swarm",
-    "pr": 157,
-    "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+    "pr": 192,
+    "headSha": "67fbdf94535e4b67060d2e639d994391ca539961",
     "round": 2,
     "score": {
-      "score": 1,
+      "score": 2,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
+      "openMajors": 2,
       "openMinors": 2,
       "openNits": 0,
       "minorDeduction": 1,
@@ -24,13 +24,13 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 192,
+        "headSha": "67fbdf94535e4b67060d2e639d994391ca539961",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaki",
-        "body": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaking internal detail.",
+        "title": "swarm/fsm_map.py _resolve_wait_kind: _canon(run_state, _RUN_STATE_KIND) returns the state key (e.g. 'waiting_bus'), not the kind ('bus'), because iterating _RUN_STATE_KIND yields its keys; persist_sta",
+        "body": "swarm/fsm_map.py _resolve_wait_kind: _canon(run_state, _RUN_STATE_KIND) returns the state key (e.g. 'waiting_bus'), not the kind ('bus'), because iterating _RUN_STATE_KIND yields its keys; persist_state(run_state='waiting_bus') therefore stores wait_kind='waiting_bus' instead of 'bus'.",
         "disposition": {
           "status": "open",
           "round": 2
@@ -41,13 +41,13 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 192,
+        "headSha": "67fbdf94535e4b67060d2e639d994391ca539961",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task wit",
-        "body": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task with attacker-chosen agent/capability and initial_transition=CLAIMED, bypassing scheduler claim.",
+        "title": "swarm/fsm_map.py _resolve_wait_kind: the same bug makes a matching wait_kind/run_state pair ('bus'/'waiting_bus') always raise a conflicting-kinds ValueError, and restore_state with run_state='waiting",
+        "body": "swarm/fsm_map.py _resolve_wait_kind: the same bug makes a matching wait_kind/run_state pair ('bus'/'waiting_bus') always raise a conflicting-kinds ValueError, and restore_state with run_state='waiting_bus' fails with unknown wait_kind instead of restoring waiting_bus, contradicting the new test_snapshot_restore_preserves_wait_kind expectations.",
         "disposition": {
           "status": "open",
           "round": 2
@@ -58,13 +58,17 @@
       {
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge",
-        "body": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge from transition() path.",
+        "pr": 192,
+        "headSha": "67fbdf94535e4b67060d2e639d994391ca539961",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/fsm_map.py"
+        },
+        "title": "Kind-less legacy snapshots and unauthenticated snapshot fabrication collapse a kind-scoped wait to legacy waiting, where the documented direct lifecycle contract accepts any caller-asserted matching w",
+        "body": "Kind-less legacy snapshots and unauthenticated snapshot fabrication collapse a kind-scoped wait to legacy waiting, where the documented direct lifecycle contract accepts any caller-asserted matching wait_kind to resolve it. fsm_map.restore_state explicitly accepts a two-key record without wait_kind/run_state for a waiting row and returns run=waiting, and persist_state/restore_state carry no digest or authentication (F-45 comment: any caller able to craft a record can mint a valid record). lifecycle.Transitions/can_transition/next_state/F-36 then permit waiting + resolution event -> running/queued whenever the caller supplies that event's kind, even though the same resolution from the true kind state (e.g. waiting_dependency + input_received) is refused and telemetry refuses caller-asserted kinds without a recorded kind.\n\nChain: 1) A run is correctly in waiting_dependency (or waiting_realm/foreign/bus/plane) and may only leave via its genuine resolution, cancel, deadline, or failure. 2) Attacker or stale/compromised writer supplies or rewrites the restart snapshot as a kind-less legacy record {table_version:1, task_state:BLOCKED} (or fabricates {task_state:BLOCKED, wait_kind:input} outright; no snapshot_digest binds it). 3) restore_state collapses/forges it to waiting (or an attacker-chosen waiting_<kind>) because the kind is trusted snapshot data and is not derivable from the task state (WAIT_KIND_TASK_EQUIVALENTS is empty). 4) Attacker calls the direct lifecycle contract next_state(waiting, input_received, wait_kind=input) -> RUNNING (or bus_resolved/realm_resolved/foreign_resolved/plane_resolved), bypassing deps_satisfied->QUEUED and the kind-state binding that can_transition enforces from waiting_*. 5) Impact: dependency-, realm-, foreign-, bus- or plane-blocked work executes prematurely as if its gate had been satisfied.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent in-diff signals: fsm_map legacy kind-less compatibility/F-45 no-digest restore plus lifecycle F-36 direct waiting resolutions in TRANSITIONS/can_transition/next_state\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -75,38 +79,17 @@
       {
         "id": "F-4",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 192,
+        "headSha": "67fbdf94535e4b67060d2e639d994391ca539961",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "crates/gsd-server/src/swarm_surface.rs"
+          "path": "swarm/lifecycle.py"
         },
-        "title": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capabilit",
-        "body": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capability, P0 priority, low risk, and initial_transition=CLAIMED, bypassing scheduler ownership and claim checks. Downstream Python executor trusts .swarm/tasks.db as authoritative orchestration state, so forged row executes as trusted workflow member.\n\nChain: 1. Attacker obtains/leaks single GSD_SERVER_TOKEN. 2. Enumerate GET /swarm/tasks/{id} (bearer+shape only, no ownership check) via get_task which returns correlation_id, agent_id, capability, title, acceptance. 3. POST /swarm/dispatch reusing harvested correlation_id with attacker-chosen agent/capability pair valid per agents.json, risk_class=low, priority=P0, initial_transition=CLAIMED (PLANNED->CLAIMED is legal, skipping scheduler). 4. record_dispatch INSERTs CREATED and walks CREATED->VALIDATED->PLANNED->CLAIMED committing to shared tasks.db. 5. Downstream scheduler/executor reads tasks.db and runs injected task as member of victim correlation with forged agent privileges.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs uniform check_auth on swarm_dispatch/swarm_get_task and swarm_surface.rs get_task returning full task row plus dispatch validating only shape and agents.json binding with client-supplied correlation_id/agent/capability/risk/priority/initial_transition\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/lib.rs"
-        },
-        "title": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a t",
-        "body": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a token holder can flood dispatches to exhaust the small concurrency cap (default 4, ceiling 32), causing legitimate dispatches to fail with E_CAPACITY 503.\n\nChain: 1. Attacker without token polls unauthenticated GET /health and reads swarm.dispatch=accepting plus in_flight/max_in_flight. 2. Attacker with token (or after token leak) bursts >max_in_flight POST /swarm/dispatch requests. 3. First max_in_flight occupy slots inside record_dispatch (SQLite I/O suspends admission), remainder hit E_CAPACITY and are refused. 4. Legitimate dispatcher hitting bound receives 503 E_CAPACITY and cannot dispatch until slots free; during drain health additionally reveals exact draining transition for timing.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs health handler takes only State with no check_auth and returns swarm slice, versus swarm_dispatch capacity check rejecting with E_CAPACITY when in_flight exceeds max_in_flight\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Collapsing a wait-kind state to legacy waiting also removes its per-kind deadline: wait_deadline_s refuses legacy waiting (enum and string) because it has no single deadline, while waiting_bus default",
+        "body": "Collapsing a wait-kind state to legacy waiting also removes its per-kind deadline: wait_deadline_s refuses legacy waiting (enum and string) because it has no single deadline, while waiting_bus default is 600s and other kinds have finite defaults. A restart loop that repeatedly restores kind-less snapshots therefore never re-derives the kind deadline for the restored run.\n\nChain: 1) Run enters waiting_bus with the 600s default bus deadline via await_bus. 2) On restart its snapshot is persisted/restored without wait_kind (valid legacy two-key form), so restore_state/from_task_state yield plain waiting. 3) Deadline lookup for waiting raises E_CONTRACT/no deadline instead of the bus deadline, so no deadline_exceeded -> timed_out is derived from that wait. 4) Repeating the kind-less restore on each restart keeps extending the wait indefinitely beyond the bus/dependency/realm/foreign/plane deadline, evading timeout-based containment of a stalled or attacker-held run.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent in-diff signals: fsm_map kind-less restore to waiting plus lifecycle wait_deadline_s refusal for legacy waiting and finite DEFAULT_WAIT_DEADLINES_S per kind\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -119,12 +102,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 8 files"
+        "detail": "4 parts across 12 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 3 confidence 0.8"
+        "detail": "score 2 confidence 0.95"
       },
       {
         "stage": "claude",
@@ -144,12 +127,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -253,14 +236,14 @@
         }
       ]
     },
-    "synthesisAt": 1797472395150,
-    "signature": "a171b89488ef5402f573813fa8b0affdb83427dc32756f7eb2c0004e8f76122d"
+    "synthesisAt": 1797969374287,
+    "signature": "dd9e98ad6d9b8e070e66621f34a1cdfc4b3ab8ac26ba890d3c4d09eaca7b4a21"
   },
   "panelScore": {
-    "score": 1,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
+    "openMajors": 2,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -274,10 +257,10 @@
     "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 0,
+    "openMajors": 1,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -295,26 +278,26 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (13 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-server/src/lib.rs|security|GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refus",
-      "crates/gsd-server/src/swarm_surface.rs|security|Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then d",
-      "|correctness|Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumera",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/",
-      "|correctness|record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory stat"
+      "swarm/fsm_map.py|security|Kind-less legacy snapshots and unauthenticated snapshot fabrication collapse a kind-scoped wait to legacy waiting, where",
+      "swarm/lifecycle.py|security|Collapsing a wait-kind state to legacy waiting also removes its per-kind deadline: wait_deadline_s refuses legacy waitin",
+      "|correctness|swarm/fsm_map.py _resolve_wait_kind: _canon(run_state, _RUN_STATE_KIND) returns the state key (e.g. 'waiting_bus'), not ",
+      "|correctness|swarm/fsm_map.py _resolve_wait_kind: the same bug makes a matching wait_kind/run_state pair ('bus'/'waiting_bus') always"
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/swarm_surface.rs|security|In `transition()` and `get_task()` in crates/gsd-server/src/swarm_surface.rs, sqlx error Display is formatted into Swarm",
-      "crates/gsd-server/src/swarm_surface.rs|security|Ownership-free task read plus client-authoritative dispatch fields let any holder of the single server-wide bearer token"
+      "swarm/fsm_map.py|security|Kind-less snapshot restore collapses a kind-scoped wait to legacy 'waiting', where direct lifecycle resolution accepts a",
+      "swarm/fsm_map.py|security|Legacy two-key snapshots of a waiting row restore to unsorted `waiting`, collapsing a kind-scoped wait. Combined with th",
+      "tests/test_wait_kinds.py|test-quality|Inconsistent hostile-key expectation: _HostileKey('plane') overrides __hash__ to hash('bus'), so _canonical_wait_kind co"
     ]
   },
   "perLens": [
@@ -327,7 +310,7 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 2,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -355,7 +338,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-157-7d562ce25762",
+    "runId": "ci-swcstudiospace/swarm-192-67fbdf94535e",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

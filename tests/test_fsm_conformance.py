@@ -206,11 +206,14 @@ def test_seeded_walks_are_deterministic():
 
 @pytest.mark.parametrize("task_state", sorted(FSM_TARGETS))
 def test_restart_fixture_re_derives_identical_readiness(task_state):
-    # F-4: the legacy two-key form stays valid for every row, waiting
-    # rows included (restores to plain `waiting`); pinning a kind is the
-    # additive refinement, checked below and in test_restart_snapshot_*.
+    # F-3: non-waiting rows keep the legacy two-key form; waiting rows
+    # always record wait_kind (a kind, or explicit None when unsorted)
+    # so restore never guesses unsorted-vs-kind-scoped.
     saved = fsm_map.persist_state(task_state)
-    assert saved == {"table_version": "1", "task_state": task_state}
+    expected_saved = {"table_version": "1", "task_state": task_state}
+    if fsm_map.MAPPING[task_state]["run"] == "waiting":
+        expected_saved["wait_kind"] = None
+    assert saved == expected_saved
     restored = fsm_map.restore_state(json.loads(json.dumps(saved)))
     assert restored == fsm_map.readiness(task_state) == fsm_map.MAPPING[task_state]
     if fsm_map.MAPPING[task_state]["run"] == "waiting":
@@ -337,10 +340,15 @@ def test_restart_snapshot_preserves_wait_kind():
     saved = fsm_map.persist_state("BLOCKED", wait_kind="bus")
     assert saved == {"table_version": "1", "task_state": "BLOCKED", "wait_kind": "bus"}
     assert fsm_map.restore_state(json.loads(json.dumps(saved)))["run"] == "waiting_bus"
-    # F-4: legacy two-key snapshots of a waiting row restore to plain
-    # `waiting` in both directions (pre-wait-kind on-disk compat).
-    assert fsm_map.persist_state("BLOCKED") == {"table_version": "1", "task_state": "BLOCKED"}
-    assert fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED"})["run"] == "waiting"
+    # F-3: waiting-row snapshots always record the kind (explicit None
+    # when genuinely unsorted, restoring to plain `waiting`); a legacy
+    # kind-less two-key snapshot is ambiguous and refuses.
+    assert fsm_map.persist_state("BLOCKED") == {
+        "table_version": "1", "task_state": "BLOCKED", "wait_kind": None}
+    assert fsm_map.restore_state(
+        {"table_version": "1", "task_state": "BLOCKED", "wait_kind": None})["run"] == "waiting"
+    with pytest.raises(ValueError):
+        fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED"})
     with pytest.raises(ValueError):
         fsm_map.persist_state("BLOCKED", wait_kind="napping")
     with pytest.raises(ValueError):
