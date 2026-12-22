@@ -82,8 +82,8 @@ def test_entry_requires_matching_wait_kind():
 
 
 def test_legacy_waiting_behaviour_preserved():
-    # F-47: legacy `waiting` never resolves directly (any kind) -- the
-    # matching await_* refinement into the kind state comes first.
+    # F-36: legacy `waiting` resolves directly with the matching kind;
+    # kind-less and mismatched calls refuse. Refine-first also remains legal.
     _entry = {"deps_satisfied": "await_dependency", "input_received": "await_input",
               "bus_resolved": "await_bus", "realm_resolved": "await_realm",
               "foreign_resolved": "await_foreign", "plane_resolved": "await_plane"}
@@ -93,9 +93,8 @@ def test_legacy_waiting_behaviour_preserved():
                                 ("realm_resolved", "realm", RunState.RUNNING),
                                 ("foreign_resolved", "foreign", RunState.RUNNING),
                                 ("plane_resolved", "plane", RunState.RUNNING)):
-        assert not can_transition("waiting", event, wait_kind=kind)
-        with pytest.raises(SwarmError):
-            next_state("waiting", event, wait_kind=kind)
+        assert can_transition("waiting", event, wait_kind=kind)
+        assert next_state("waiting", event, wait_kind=kind) is target
         assert next_state(next_state("waiting", _entry[event], wait_kind=kind), event, wait_kind=kind) is target
         assert not can_transition("waiting", event)
         wrong = next(k for k in WAIT_KINDS if k != kind)
@@ -292,8 +291,8 @@ def test_per_kind_entry_metrics():
 
 def test_allowed_events_include_kind_entries_only_via_waiting():
     for kind, (entry, resolved, _) in KINDS.items():
-        assert RunEvent(resolved) not in allowed_events("waiting", wait_kind=kind)  # F-51
-        assert RunEvent(resolved) not in allowed_events("waiting")
+        assert RunEvent(resolved) in allowed_events("waiting", wait_kind=kind)  # F-36 direct resolution
+        assert RunEvent(resolved) in allowed_events("waiting")
         assert RunEvent(entry) in allowed_events("waiting", wait_kind=kind)
         assert RunEvent(entry) not in allowed_events("waiting", wait_kind=next(k for k in WAIT_KINDS if k != kind))
         state = WAIT_KIND_STATES[kind]
@@ -409,7 +408,9 @@ def test_telemetry_resolves_from_kind_state_entered_via_telemetry(tmp_path):
     from swarm.telemetry import Telemetry
 
     tel = Telemetry(root=tmp_path, tee=False, live=False)
-    tel.run_queued("r1.a1", "agent", waiting_on_deps=True)
+    tel.run_queued("r1.a1", "agent")
+    tel.run_started("r1.a1")
+    tel.transition("r1.a1", "await_input", wait_kind="bus")  # WAITING, recorded bus
     assert tel.transition("r1.a1", "await_bus", wait_kind="bus") is RunState.WAITING_BUS
     with pytest.raises(SwarmError):
         tel.transition("r1.a1", "bus_resolved", wait_kind="input")
@@ -421,7 +422,7 @@ def test_telemetry_refuses_caller_kind_conflicting_with_recorded_kind(tmp_path):
     # (legacy WAITING) or the kind state's own kind must refuse — the
     # recorded kind must not silently override the caller's assertion and
     # enter/resolve that kind anyway. Refusals leave state untouched, and
-    # the uncounted refine+resolve path records no entry.
+    # direct resolution records no kind entry.
     from swarm.telemetry import Telemetry
 
     tel = Telemetry(root=tmp_path, tee=False, live=False)

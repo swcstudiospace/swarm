@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover - non-POSIX: derived writers fall back t
 from .clock import SYSTEM_CLOCK, Clock
 from .errors import ErrorCode, SwarmError
 from .lifecycle import (RunEvent, RunState, TERMINAL_STATES, WAIT_BUS, WAIT_DEPENDENCY, WAIT_FOREIGN, WAIT_INPUT,
-                        WAIT_KINDS, WAIT_PLANE, WAIT_REALM,
+                        WAIT_KIND_OF_STATE, WAIT_KINDS, WAIT_PLANE, WAIT_REALM,
                         from_task_state, is_terminal, next_state)
 from .paths import swarm_dir
 from .redact import redact_text
@@ -705,12 +705,16 @@ class Telemetry:
     def _apply(self, run: _Run, event: RunEvent | str, *, reason: str | None, wait_kind: str | None,
                wait_detail: dict[str, Any] | None = None) -> RunState:
         """Validate and apply one event; state is untouched when `next_state` raises."""
-        if wait_kind is not None and wait_kind not in WAIT_KINDS:
-            raise SwarmError(ErrorCode.E_CONTRACT, f"unknown wait_kind {wait_kind!r}; expected one of {list(WAIT_KINDS)}",
-                             wait_kind=str(wait_kind))
+        if wait_kind is not None and (type(wait_kind) is not str or wait_kind not in WAIT_KINDS):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "unknown wait_kind; expected one of " + ", ".join(WAIT_KINDS))
         before = run.state
-        current_kind = run.wait_kind if before is RunState.WAITING else None
-        after = next_state(before, event, wait_kind=current_kind)
+        state_kind = run.wait_kind if before is RunState.WAITING else WAIT_KIND_OF_STATE.get(before)
+        if wait_kind is not None and state_kind is not None and wait_kind != state_kind:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"wait_kind {wait_kind!r} conflicts with recorded wait_kind {state_kind!r}",
+                             wait_kind=wait_kind)
+        after = next_state(before, event, wait_kind=state_kind)
         ev = RunEvent(event)
         now = self.clock.monotonic()
         run.state = after

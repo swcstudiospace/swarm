@@ -369,16 +369,14 @@ def _check_wait_kind(wait_kind: object) -> str | None:
 
 def allowed_events(state: RunState | str, *, wait_kind: str | None = None) -> list[RunEvent]:
     """Events legal from `state`, in table order. For `waiting`, a known `wait_kind` filters kind-specific events; with
-    `wait_kind=None` every non-resolution `waiting` event is listed. Direct resolutions from legacy `waiting` are never
-    listed (F-47/F-51): `can_transition`/`next_state` refuse them for any kind, so the enumerator must not emit them."""
+    `wait_kind=None` every non-resolution `waiting` event is listed. Direct resolutions from legacy `waiting` are listed
+    subject to the same kind filter (F-36); telemetry additionally refuses them when no kind is recorded (F-34)."""
     st = _coerce_state(state)
     wait_kind = _check_wait_kind(wait_kind)
     out: list[RunEvent] = []
     for (src, ev) in TRANSITIONS:
         if src is not st:
             continue
-        if st is RunState.WAITING and ev in _RESOLUTION_EVENTS:
-            continue  # F-51: F-47 refuses every direct resolution from legacy waiting for any kind
         need = _WAIT_KIND_REQUIRED.get(ev) if st is RunState.WAITING else None
         if need is not None and wait_kind is not None and wait_kind != need:
             continue
@@ -409,15 +407,11 @@ def can_transition(state: RunState | str, event: RunEvent | str, *, wait_kind: s
     if not _fsm_allowed(_FSM_EVENT_TABLE, st, ev):
         return False
     if st is RunState.WAITING:
-        # F-47: a direct resolution from legacy `waiting` is refused even
-        # with the matching caller-asserted kind -- this stateless gate
-        # cannot know which kind the run actually entered waiting on
-        # (e.g. via running+await_input), so the caller must first refine
-        # via the matching `await_*` event into the kind state, which
-        # itself records the kind. (The TRANSITIONS pair rows remain for
-        # fsm pair-membership / registry parity; can_transition is the gate.)
-        if ev in _RESOLUTION_EVENTS:
-            return False
+        # Direct resolutions from legacy `waiting` are legal with the
+        # matching wait_kind (F-36 contract, TRANSITIONS rows above).
+        # Recorded-kind enforcement lives at the telemetry layer (F-34):
+        # it passes the run's recorded kind here, never a caller assertion
+        # taken alone, and refuses caller/recorded conflicts itself.
         need = _WAIT_KIND_REQUIRED.get(ev)
         if need is not None and wait_kind != need:
             return False
@@ -443,8 +437,8 @@ def next_state(state: RunState | str, event: RunEvent | str, *, wait_kind: str |
     if not can_transition(st, ev, wait_kind=wait_kind):
         allowed = [e.value for e in allowed_events(st, wait_kind=wait_kind)]
         why = ""
-        if st is RunState.WAITING and ev in _RESOLUTION_EVENTS:
-            why = " (direct resolution from legacy 'waiting' refused: refine via the matching await_* event first)"
+        if st is RunState.WAITING and ev in _RESOLUTION_EVENTS and wait_kind is None:
+            why = " (direct resolution from legacy 'waiting' requires the recorded wait_kind matched to the event)"
         elif st is RunState.WAITING and ev in _WAIT_KIND_REQUIRED and (st, ev) in TRANSITIONS:
             why = f" (event requires wait_kind={_WAIT_KIND_REQUIRED[ev]!r}, got {wait_kind!r})"
         elif WAIT_KIND_OF_STATE.get(st) is not None and ev is _KIND_EDGES[WAIT_KIND_OF_STATE[st]][1] \

@@ -355,21 +355,19 @@ def test_lifecycle_wait_kind_gate_survives_shared_guard():
     # E3: the wait_kind dimension lives outside the fsm table — the pair is listed
     # yet illegal for the wrong kind, so lifecycle keeps its own check and its
     # SwarmError/E_CONTRACT contract around the shared membership guard.
-    # F-47: `waiting` resolution pairs remain in TRANSITIONS/the derived
-    # table for pair-membership/registry parity, but can_transition/next_state
-    # refuse direct resolution from legacy waiting for every kind -- the
-    # matching await_* refinement into the kind state comes first.
+    # F-36: `waiting` resolution pairs are legal with the matching kind
+    # (direct lifecycle contract); the wrong kind and kind-less calls are
+    # illegal. Recorded-kind enforcement for runs lives in telemetry (F-34).
     assert fsm.allowed(RUN_FSM_EVENT_TABLE, RunState.WAITING, RunEvent.DEPS_SATISFIED) is True
     assert (RunState.WAITING, RunEvent.DEPS_SATISFIED) in RUN_TRANSITIONS
     assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="input") is False
-    assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="dependency") is False
-    assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is False
+    assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="dependency") is True
+    assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is True
     assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED) is False
     with pytest.raises(SwarmError) as excinfo:
         next_state(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="input")
     assert excinfo.value.code == ErrorCode.E_CONTRACT
-    with pytest.raises(SwarmError):
-        next_state(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus")
+    assert next_state(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is RunState.RUNNING
     assert next_state(next_state(RunState.WAITING, RunEvent.AWAIT_BUS, wait_kind="bus"), RunEvent.BUS_RESOLVED, wait_kind="bus") is RunState.RUNNING
     assert can_transition(RunState.WAITING, RunEvent.AWAIT_DEPENDENCY, wait_kind="dependency") is True
     # F-11: kind-state resolution likewise requires the explicit matching kind
