@@ -44,8 +44,8 @@ except ImportError:  # pragma: no cover - non-POSIX: derived writers fall back t
 from .clock import SYSTEM_CLOCK, Clock
 from .errors import ErrorCode, SwarmError
 from .lifecycle import (RunEvent, RunState, TERMINAL_STATES, WAIT_BUS, WAIT_DEPENDENCY, WAIT_FOREIGN, WAIT_INPUT,
-                        WAIT_KINDS, WAIT_PLANE, WAIT_REALM,
-                        from_task_state, is_terminal, next_state)
+                        WAIT_KIND_OF_STATE, WAIT_KINDS, WAIT_PLANE, WAIT_REALM, _KIND_EDGES,
+                        _canonical_wait_kind, from_task_state, is_terminal, next_state)
 from .paths import swarm_dir
 from .redact import redact_text
 from . import runlog
@@ -705,17 +705,64 @@ class Telemetry:
     def _apply(self, run: _Run, event: RunEvent | str, *, reason: str | None, wait_kind: str | None,
                wait_detail: dict[str, Any] | None = None) -> RunState:
         """Validate and apply one event; state is untouched when `next_state` raises."""
-        if wait_kind is not None and wait_kind not in WAIT_KINDS:
-            raise SwarmError(ErrorCode.E_CONTRACT, f"unknown wait_kind {wait_kind!r}; expected one of {list(WAIT_KINDS)}",
-                             wait_kind=str(wait_kind))
+        if wait_kind is not None:
+            canonical = _canonical_wait_kind(wait_kind, allow_state=False)
+            if canonical is None:
+                try:
+                    _wr = repr(wait_kind)
+                except Exception:  # noqa: BLE001 - exotic __repr__ must not mask the contract error
+                    _wr = f"<{type(wait_kind).__name__}>"
+                raise SwarmError(ErrorCode.E_CONTRACT, f"unknown wait_kind {_wr}; expected one of {list(WAIT_KINDS)}",
+                                 wait_kind=str(wait_kind))
+            wait_kind = canonical
         before = run.state
-        current_kind = run.wait_kind if before is RunState.WAITING else None
-        after = next_state(before, event, wait_kind=current_kind)
-        ev = RunEvent(event)
+        recorded = run.wait_kind if before is RunState.WAITING else None
+        try:
+            ev = RunEvent(event)
+        except Exception:  # noqa: BLE001 - unknown event: let next_state raise its SwarmError below
+            ev = None
+        after = None
+        if ev is not None and before is RunState.WAITING:
+            # F-16/F-34: lifecycle refuses resolutions (and caller-asserted
+            # refinement) directly from legacy `waiting`. Telemetry holds
+            # the recorded kind, so it synthesises the refinement only
+            # when the recorded kind binds this event; a kind-less
+            # WAITING run refuses caller-asserted kinds outright.
+            res_kind = next((k for k, (_e, r, _t) in _KIND_EDGES.items() if r is ev), None)
+            entry_kind = next((k for k, (e, _r, _t) in _KIND_EDGES.items() if e is ev), None)
+            if res_kind is not None:
+                if recorded != res_kind or (wait_kind is not None and wait_kind != res_kind):
+                    raise SwarmError(ErrorCode.E_CONTRACT,
+                                     f"resolution {ev.value!r} from 'waiting' requires recorded wait_kind {res_kind!r}, got recorded={recorded!r} caller={wait_kind!r}",
+                                     wait_kind=str(wait_kind))
+                refined = next_state(before, _KIND_EDGES[res_kind][0], wait_kind=res_kind, count_entry=False)
+                after = next_state(refined, ev, wait_kind=res_kind)
+            elif entry_kind is not None:
+                if recorded is None or (wait_kind is not None and wait_kind != entry_kind) \
+                        or (wait_kind is None and recorded != entry_kind):
+                    raise SwarmError(ErrorCode.E_CONTRACT,
+                                     f"refining 'waiting' via {ev.value!r} requires recorded wait_kind {entry_kind!r} (or a matching caller kind), got recorded={recorded!r} caller={wait_kind!r}",
+                                     wait_kind=str(wait_kind))
+                after = next_state(before, ev, wait_kind=entry_kind)
+        if after is None and ev is not None and before in WAIT_KIND_OF_STATE:
+            kind_of_before = WAIT_KIND_OF_STATE[before]
+            if ev is _KIND_EDGES[kind_of_before][1]:
+                if wait_kind is not None and wait_kind != kind_of_before:
+                    raise SwarmError(ErrorCode.E_CONTRACT,
+                                     f"resolution {ev.value!r} from {kind_of_before!r} state requires wait_kind {kind_of_before!r}, got {wait_kind!r}",
+                                     wait_kind=str(wait_kind))
+                after = next_state(before, ev, wait_kind=kind_of_before)
+        if after is None:
+            after = next_state(before, event, wait_kind=recorded if before is RunState.WAITING else wait_kind)
         now = self.clock.monotonic()
         run.state = after
         run.state_mono = now
-        run.wait_kind = (wait_kind or WAIT_INPUT) if after is RunState.WAITING else None
+        if after is RunState.WAITING:
+            run.wait_kind = wait_kind or recorded or WAIT_INPUT
+        elif after in WAIT_KIND_OF_STATE:
+            run.wait_kind = WAIT_KIND_OF_STATE[after]
+        else:
+            run.wait_kind = None
         run.wait_detail = dict(wait_detail) if after is RunState.WAITING and isinstance(wait_detail, dict) else None
         if after is RunState.RUNNING:
             run.activity_mono = now  # entering `running` starts a fresh activity window
@@ -1302,7 +1349,13 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
         known = met_states if deps_met else unmet_states
         state = known.get(task_state)
         if state is None:
-            state = known[task_state] = from_task_state(task_state, deps_met=deps_met)
+            try:
+                state = known[task_state] = from_task_state(task_state, deps_met=deps_met)
+            except SwarmError:
+                # F-15: kind-less waiting projections refuse; this rebuild
+                # is display-only (no deadline/resolution is derived from
+                # it), so fall back to legacy `waiting` for display.
+                state = known[task_state] = RunState.WAITING
         attempt = int(attempt_raw or 0)
         if attempt < 1:
             attempt = 1

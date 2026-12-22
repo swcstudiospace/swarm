@@ -82,8 +82,8 @@ def test_entry_requires_matching_wait_kind():
 
 
 def test_legacy_waiting_behaviour_preserved():
-    # F-36: legacy `waiting` resolves directly with the matching kind;
-    # the await_* refinement into the kind state also resolves.
+    # F-16: legacy `waiting` never resolves directly (any caller kind);
+    # refine via await_* into the kind state, then resolve there.
     _entry = {"deps_satisfied": "await_dependency", "input_received": "await_input",
               "bus_resolved": "await_bus", "realm_resolved": "await_realm",
               "foreign_resolved": "await_foreign", "plane_resolved": "await_plane"}
@@ -93,21 +93,22 @@ def test_legacy_waiting_behaviour_preserved():
                                 ("realm_resolved", "realm", RunState.RUNNING),
                                 ("foreign_resolved", "foreign", RunState.RUNNING),
                                 ("plane_resolved", "plane", RunState.RUNNING)):
-        assert can_transition("waiting", event, wait_kind=kind)
-        assert next_state("waiting", event, wait_kind=kind) is target
-        assert next_state(next_state("waiting", _entry[event], wait_kind=kind), event, wait_kind=kind) is target
+        assert not can_transition("waiting", event, wait_kind=kind)
         assert not can_transition("waiting", event)
-        wrong = next(k for k in WAIT_KINDS if k != kind)
-        assert not can_transition("waiting", event, wait_kind=wrong)
         with pytest.raises(SwarmError):
-            next_state("waiting", event, wait_kind=wrong)
+            next_state("waiting", event, wait_kind=kind)
+        assert next_state(next_state("waiting", _entry[event], wait_kind=kind), event, wait_kind=kind) is target
     assert next_state("running", "await_input") is RunState.WAITING
     refined = next_state("waiting", "await_input", wait_kind="input")
     assert refined is RunState.WAITING_INPUT
     assert next_state(refined, "input_received", wait_kind="input") is RunState.RUNNING
-    assert from_task_state("BLOCKED") is RunState.WAITING
+    # F-15: kind-less waiting projections refuse; carry the kind.
+    with pytest.raises(SwarmError):
+        from_task_state("BLOCKED")
     assert from_task_state("PLANNED", deps_met=True) is RunState.QUEUED
-    assert from_task_state("PLANNED", deps_met=False) is RunState.WAITING
+    with pytest.raises(SwarmError):
+        from_task_state("PLANNED", deps_met=False)
+    assert from_task_state("PLANNED", deps_met=False, wait_kind="dependency") is RunState.WAITING_DEPENDENCY
     assert from_task_state("IN_PROGRESS") is RunState.RUNNING
 
 
@@ -328,8 +329,8 @@ def test_per_kind_entry_metrics():
 
 def test_allowed_events_include_kind_entries_only_via_waiting():
     for kind, (entry, resolved, _) in KINDS.items():
-        assert RunEvent(resolved) in allowed_events("waiting", wait_kind=kind)  # F-36 direct contract
-        assert RunEvent(resolved) in allowed_events("waiting")
+        assert RunEvent(resolved) not in allowed_events("waiting", wait_kind=kind)  # F-16: refine first
+        assert RunEvent(resolved) not in allowed_events("waiting")
         assert RunEvent(entry) in allowed_events("waiting", wait_kind=kind)
         assert RunEvent(entry) not in allowed_events("waiting", wait_kind=next(k for k in WAIT_KINDS if k != kind))
         state = WAIT_KIND_STATES[kind]

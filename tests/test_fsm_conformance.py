@@ -321,12 +321,14 @@ def test_lifecycle_wait_kind_gate_survives_shared_guard():
     assert (RunState.WAITING, RunEvent.DEPS_SATISFIED) in RUN_TRANSITIONS
     assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="input") is False
     assert can_transition(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="dependency") is True
-    assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is True
+    # F-16: no direct resolution from legacy `waiting`, with any kind.
+    assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is False
     assert can_transition(RunState.WAITING, RunEvent.BUS_RESOLVED) is False
     with pytest.raises(SwarmError) as excinfo:
         next_state(RunState.WAITING, RunEvent.DEPS_SATISFIED, wait_kind="input")
     assert excinfo.value.code == ErrorCode.E_CONTRACT
-    assert next_state(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is RunState.RUNNING
+    with pytest.raises(SwarmError):
+        next_state(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus")
     assert next_state(next_state(RunState.WAITING, RunEvent.AWAIT_BUS, wait_kind="bus"), RunEvent.BUS_RESOLVED, wait_kind="bus") is RunState.RUNNING
     assert can_transition(RunState.WAITING, RunEvent.AWAIT_DEPENDENCY, wait_kind="dependency") is True
     # F-11: kind-state resolution likewise requires the explicit matching kind

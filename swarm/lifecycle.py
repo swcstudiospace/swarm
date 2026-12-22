@@ -391,6 +391,10 @@ def allowed_events(state: RunState | str, *, wait_kind: str | None = None) -> li
         need = _WAIT_KIND_REQUIRED.get(ev) if st is RunState.WAITING else None
         if need is not None and wait_kind is not None and wait_kind != need:
             continue
+        # F-16: resolutions are never advertised from legacy `waiting`
+        # (refine via `await_*` into the kind state first).
+        if st is RunState.WAITING and ev in _RESOLUTION_EVENTS:
+            continue
         # Kind states: only the resolution event is kind-scoped (cancel /
         # deadline / finish_error stay kind-agnostic, mirroring `waiting`).
         # A mismatched explicit wait_kind -- and omission (None), whose
@@ -418,11 +422,15 @@ def can_transition(state: RunState | str, event: RunEvent | str, *, wait_kind: s
     if not _fsm_allowed(_FSM_EVENT_TABLE, st, ev):
         return False
     if st is RunState.WAITING:
-        # F-36: a direct resolution from legacy `waiting` is legal with
-        # the matching caller-asserted kind (the documented contract
-        # direct lifecycle callers rely on; TRANSITIONS, the fsm pair
-        # table and the registry all list the same pairs). Stateful
-        # callers that know the recorded kind (telemetry) enforce it.
+        # F-16: a resolution event is never legal directly from legacy
+        # `waiting`, whatever caller-asserted kind is supplied -- the
+        # kind is not bound to the state there, so any kind's caller
+        # could resolve it. Refine first via the matching `await_*`
+        # entry into the kind state (whose own kind then binds the
+        # resolution), or let a stateful caller holding the recorded
+        # kind synthesise that refinement (telemetry does).
+        if ev in _RESOLUTION_EVENTS:
+            return False
         need = _WAIT_KIND_REQUIRED.get(ev)
         if need is not None and wait_kind != need:
             return False
@@ -448,7 +456,12 @@ def next_state(state: RunState | str, event: RunEvent | str, *, wait_kind: str |
     if not can_transition(st, ev, wait_kind=wait_kind):
         allowed = [e.value for e in allowed_events(st, wait_kind=wait_kind)]
         why = ""
-        if st is RunState.WAITING and ev in _WAIT_KIND_REQUIRED and (st, ev) in TRANSITIONS:
+        if st is RunState.WAITING and ev in _RESOLUTION_EVENTS:
+            _rk = _WAIT_KIND_REQUIRED.get(ev)
+            why = (f" (resolution from 'waiting' requires refining via "
+                   f"{_KIND_EDGES[_rk][0].value!r} with wait_kind={_rk!r} into "
+                   f"{WAIT_KIND_STATES[_rk].value!r} first)") if _rk else ""
+        elif st is RunState.WAITING and ev in _WAIT_KIND_REQUIRED and (st, ev) in TRANSITIONS:
             why = f" (event requires wait_kind={_WAIT_KIND_REQUIRED[ev]!r}, got {wait_kind!r})"
         elif WAIT_KIND_OF_STATE.get(st) is not None and ev is _KIND_EDGES[WAIT_KIND_OF_STATE[st]][1] \
                 and wait_kind != WAIT_KIND_OF_STATE[st]:
@@ -528,6 +541,18 @@ def from_task_state(task_state: str, *, deps_met: bool = True, wait_kind: str | 
                          f"wait_kind {_safe_repr(wait_kind)} refines only a 'waiting' projection; "
                          f"task_state {name!r} projects to {base.value!r}",
                          wait_kind=_safe_str(wait_kind))
+    if base is RunState.WAITING and wait_kind is None:
+        # F-15: a kind-less projection collapses a kind-scoped wait to
+        # legacy `waiting` -- no per-kind deadline can be re-derived
+        # (`wait_deadline_s(WAITING)` refuses) and the kind binding is
+        # lost. Restart/projection paths must carry the concrete kind
+        # (as `swarm.fsm_map.persist_state` already requires); purely
+        # observational callers that only display the projection catch
+        # this and fall back to `waiting` for display.
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"task_state {name!r} projects to legacy 'waiting' and requires a concrete "
+                         "wait_kind; a kind-less projection would collapse a kind-scoped wait "
+                         "(no per-kind deadline)")
     if base is RunState.WAITING and wait_kind is not None:
         return WAIT_KIND_STATES[wait_kind]
     return base
