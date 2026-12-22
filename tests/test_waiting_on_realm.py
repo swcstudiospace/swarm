@@ -129,11 +129,9 @@ def test_allowed_events_filters_by_realm_kind():
     input_events = {e.value for e in allowed_events("waiting", wait_kind=WAIT_INPUT)}
     assert realm_events == {"await_realm", "cancel", "deadline_exceeded", "finish_error"}
     assert input_events == {"await_input", "cancel", "deadline_exceeded", "finish_error"}
-    assert {e.value for e in allowed_events("waiting")} == realm_events | input_events | {
-        e.value for e in allowed_events("waiting", wait_kind="dependency")} | {
-        e.value for e in allowed_events("waiting", wait_kind="foreign")} | {
-        e.value for e in allowed_events("waiting", wait_kind="bus")} | {
-        e.value for e in allowed_events("waiting", wait_kind="plane")}
+    # F-72: with no kind, await_* entries are hidden (can_transition refuses
+    # them); each kind lists only its own entry.
+    assert {e.value for e in allowed_events("waiting")} == {"cancel", "deadline_exceeded", "finish_error"}
 
 
 # ---- lane wiring: conflicted supervisor -> WAITING(realm) -> REALM_RESOLVED -> RUNNING ------------------------------

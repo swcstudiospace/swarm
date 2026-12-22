@@ -123,12 +123,12 @@ TRANSITIONS: dict[tuple[RunState, RunEvent], RunState] = {
 # `can_transition` and the registry agree -- refine via `await_*` first.
 for _kind, (_entry, _resolved, _target) in _KIND_EDGES.items():
     _ks = WAIT_KIND_STATES[_kind]
-    # F-62: no `waiting -> waiting_*` refinement edge. Legacy unsorted
-    # `waiting` carries no recorded kind and arms no per-kind deadline, so
-    # refining it with a caller-asserted kind is exactly the bypass being
-    # closed: runs enter a kind state directly from `running` (the event
-    # names the kind and an explicit matching wait_kind is required), or
-    # are projected into one by `from_task_state` from their bound kind.
+    # F-66/F-72: legacy `waiting` refines into its kind state via the
+    # matching `await_*` entry, gated by an explicit matching wait_kind
+    # (see `_WAIT_KIND_REQUIRED`): `can_transition`/`allowed_events`
+    # refuse/hide it for omission or a mismatched kind, and the registry
+    # carries the same edges. No direct resolution edges from `waiting`.
+    TRANSITIONS[(_S.WAITING, _entry)] = _ks
     TRANSITIONS[(_S.RUNNING, _entry)] = _ks
     TRANSITIONS[(_ks, _resolved)] = _target
     TRANSITIONS[(_ks, _E.CANCEL)] = _S.CANCELLED
@@ -392,10 +392,6 @@ def allowed_events(state: RunState | str, *, wait_kind: str | None = None) -> li
     is listed only with its matching `wait_kind` (the kind must be bound explicitly, F-42)."""
     st = _coerce_state(state)
     wait_kind = _check_wait_kind(wait_kind)
-    # F-62: legacy unsorted `waiting` is not a usable source state for
-    # direct callers -- no recorded kind, no per-kind deadline.
-    if st is RunState.WAITING:
-        return []
     out: list[RunEvent] = []
     for (src, ev) in TRANSITIONS:
         if src is not st:
@@ -430,11 +426,6 @@ def can_transition(state: RunState | str, event: RunEvent | str, *, wait_kind: s
         st, ev = _coerce_state(state), _coerce_event(event)
         wait_kind = _check_wait_kind(wait_kind)
     except SwarmError:
-        return False
-    if st is RunState.WAITING:
-        # F-62: direct callers cannot drive transitions out of legacy
-        # unsorted `waiting` (no recorded kind/deadline); enter a kind
-        # state directly from `running` or via from_task_state instead.
         return False
     if not _fsm_allowed(_FSM_EVENT_TABLE, st, ev):
         return False
