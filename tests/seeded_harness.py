@@ -82,7 +82,7 @@ class SeededFailure(SeededHarnessError):
         self.minimal = minimal
         # Only claim the env base reproduces this seed when it actually
         # derives it; an explicit caller seed generally has no such base.
-        env_reproduces = base_seed is not None and seed_for(suite, base=base_seed) == seed
+        env_reproduces = base_seed is not None and _derive_seed(suite, base_seed) == seed
         if env_reproduces:
             self.replay_line = (
                 f"REPLAY {SEED_ENV}={base_seed} suite={suite} seed={seed} cases={cases} minimal={minimal!r}"
@@ -290,13 +290,13 @@ def resolved_base_seed() -> int:
     # and cache clears (refused above, attempted via direct assignment)
     # can never re-derive later suites away from the printed header seed.
     if _sealed and _pinned_base_seed is not None:
-        return _pinned_base_seed
-    if _cached_base_seed is not None:
-        if _sealed and _pinned_base_seed is not None and _cached_base_seed != _pinned_base_seed:
+        if _cached_base_seed is not None and _cached_base_seed != _pinned_base_seed:
             raise SeedError(
                 f"{SEED_ENV}={_cached_base_seed} diverges from the sealed pinned seed "
                 f"{_pinned_base_seed} (F-28 mid-session re-resolution refused)"
             )
+        return _pinned_base_seed
+    if _cached_base_seed is not None:
         return _cached_base_seed
     raw = os.environ.get(SEED_ENV)
     if raw is None:
@@ -323,11 +323,26 @@ def resolved_base_seed() -> int:
     return _cached_base_seed
 
 
-def seed_for(suite: str, base: int | None = None) -> int:
-    """The derived seed for one suite under the resolved (or given) base seed."""
-    base = resolved_base_seed() if base is None else base
+def _derive_seed(suite: str, base: int) -> int:
+    """Pure derivation (internal; public seed_for enforces the single source)."""
     digest = hashlib.sha256(f"swarm-test-seed:{base}:{suite}".encode()).digest()
     return int.from_bytes(digest[:8], "big")
+
+
+def seed_for(suite: str, base: int | None = None) -> int:
+    """The derived seed for one suite under the resolved base seed (F-50).
+
+    An explicit `base` diverging from the resolved single seed source is
+    rejected, so `replay(seed_for(suite, base=<chosen>), ...)` cannot
+    cherry-pick a benign base while the header prints the resolved one.
+    """
+    resolved = resolved_base_seed()
+    if base is not None and base != resolved:
+        raise SeedError(
+            f"{suite}: explicit base={base} diverges from the single resolved seed source "
+            f"(resolved {SEED_ENV}={resolved}); set the resolved base seed instead"
+        )
+    return _derive_seed(suite, resolved if base is None else base)
 
 
 def _budget_for(suite: str) -> Budget:
@@ -340,10 +355,10 @@ def _budget_for(suite: str) -> Budget:
 def _check_explicit_seed(suite: str, derived: int, kind: str) -> None:
     """Reject an explicit base/seed diverging from the single seed source.
 
-    Suite entry points (seeded_rng/run_seeded) must not cherry-pick a benign
-    explicit seed while the pytest header prints the resolved base: the
-    derived seed has to equal seed_for(suite) under the resolved base.
-    seed_for()/replay() stay pure derivation/replay primitives.
+    Suite entry points (seeded_rng/run_seeded/replay) must not cherry-pick a
+    benign explicit seed while the pytest header prints the resolved base:
+    the derived seed has to equal seed_for(suite) under the resolved base.
+    seed_for() likewise rejects a divergent explicit base (F-50).
     """
     expected = seed_for(suite)
     if derived != expected:
@@ -367,17 +382,22 @@ def _fold_window(suite: str) -> float:
     if start is not None:
         now = time.monotonic()
         _elapsed[suite] = _elapsed.get(suite, 0.0) + (now - start)
-        # F-35: advance the test-start backfill to this fold, so a second
-        # call in the same test is not recharged elapsed since test start
-        # (and a second suite's pre-first-call work is not charged the
-        # first suite's already-folded segment again).
+        # F-35/F-49: advance the test-start backfill and every other open
+        # suite's segment start to this fold, so overlapping suites opened
+        # in the same test are not each charged the full elapsed since
+        # test start (no double-count).
+        for other in _windows:
+            if _windows[other] < now:
+                _windows[other] = now
         if _test_start_at is not None:
             _test_start_at = now
     return _elapsed.get(suite, 0.0)
 
 
 def _check_cumulative(suite: str, ceiling: float, label: str | None = None) -> None:
-    if _elapsed.get(suite, 0.0) > ceiling:
+    # F-47: report a cumulative breach exactly once across all paths
+    # (run_seeded success/failure and check_windows share _reported_breaches).
+    if _elapsed.get(suite, 0.0) > ceiling and suite not in _reported_breaches:
         _reported_breaches[suite] = _test_index
         raise BudgetExceeded(
             f"{label or suite}: cumulative seeded time {_elapsed[suite]:.1f}s exceeds the pinned {ceiling}s budget "
@@ -544,8 +564,10 @@ def _time_limit(suite: str, seconds: float) -> Iterator[None]:
         signal.setitimer(signal.ITIMER_REAL, seconds)
 
     def _watchdog() -> None:
-        while not done.wait(max(deadline - time.monotonic(), 0.0)):
-            pass
+        # F-45: wait until the deadline (not a busy-spin on wait(0)).
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and done.wait(remaining):
+            return
         if done.is_set():
             return
         timed_out.append(True)
@@ -595,9 +617,39 @@ def _time_limit(suite: str, seconds: float) -> Iterator[None]:
         raise BudgetExceeded(f"{suite}: generation/check exceeded the {seconds}s time budget")
 
 
-def replay(seed: int, generate: Callable[[random.Random], list[T]]) -> list[T]:
-    """Regenerate the exact case sequence for `seed` (fresh RNG, same draws)."""
+def _replay_pure(seed: int, generate: Callable[[random.Random], list[T]]) -> list[T]:
     return generate(random.Random(seed))
+
+
+def replay(seed: int, generate: Callable[[random.Random], list[T]], *, suite: str, count: int | None = None) -> list[T]:
+    """Regenerate `seed`'s sequence under `suite`'s budget (F-50).
+
+    Enforces the single seed source, case budget (pinned suites), a
+    per-call time limit and cumulative window accounting, so a
+    hand-rolled replay loop cannot bypass run_seeded's enforcement.
+    Unpinned suites use the shared unpinned bucket/ceiling.
+    """
+    _check_explicit_seed(suite, seed, "seed")
+    budget = SUITE_BUDGETS.get(suite)
+    ceiling = budget.max_seconds if budget is not None else _UNPINNED_MAX_SECONDS
+    key = suite if budget is not None else _UNPINNED_KEY
+    label = suite if budget is not None else f"unpinned bucket (suite {suite})"
+    if count is not None and budget is not None:
+        _check_cases(suite, count, budget)
+    _open_window(key)
+    try:
+        with _fold_window_on_failure(key, ceiling, label):
+            cases = _run_bounded(suite, ceiling, lambda: _replay_pure(seed, generate))
+            if budget is not None:
+                _check_cases(suite, len(cases), budget)
+            if count is not None and len(cases) != count:
+                raise BudgetExceeded(f"{suite}: generate() returned {len(cases)} cases, expected count={count}")
+    except BaseException:
+        _fold_window(key)
+        raise
+    _fold_window(key)
+    _check_cumulative(key, ceiling, label)
+    return cases
 
 
 def shrink(cases: list[T], fails: Callable[[list[T]], bool], *, max_evals: int = 10_000, max_seconds: float | None = None) -> list[T]:
@@ -707,7 +759,7 @@ def _fold_window_on_failure(suite: str, ceiling: float, label: str | None = None
         yield
     except BaseException as exc:
         _fold_window(suite)
-        if _elapsed.get(suite, 0.0) > ceiling:
+        if _elapsed.get(suite, 0.0) > ceiling and suite not in _reported_breaches:
             _reported_breaches[suite] = _test_index
             raise BudgetExceeded(
                 f"{label or suite}: cumulative seeded time {_elapsed[suite]:.1f}s exceeds the pinned {ceiling}s budget "
@@ -762,7 +814,7 @@ def run_seeded(
         # Bound generation itself (not just the predicate loop): _run_bounded
         # interrupts/abandons a generate() past the limit in any thread (F-36).
         with _fold_window_on_failure(key, ceiling, label):
-            cases = replay(derived, generate)
+            cases = _replay_pure(derived, generate)
             if len(cases) != count:
                 raise BudgetExceeded(
                     f"{suite}: generate() returned {len(cases)} cases, expected the declared "
@@ -781,7 +833,7 @@ def run_seeded(
                         raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
                     minimal = shrink(cases, lambda seq: any(predicate(c) for c in seq), max_seconds=remaining)
                     resolved = resolved_base_seed()
-                    failure_base = resolved if seed_for(suite, base=resolved) == derived else None
+                    failure_base = resolved if _derive_seed(suite, resolved) == derived else None
                     raise SeededFailure(suite, derived, failure_base, minimal, len(cases))
         return cases
 

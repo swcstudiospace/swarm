@@ -37,8 +37,11 @@ def _fresh_seed():
         h._reset_seed_cache()
         h._reset_windows()
         yield
-        h._reset_seed_cache()
-        h._reset_windows()
+        # F-46: a test may have re-sealed inside the suspended region;
+        # re-suspend so teardown resets do not raise 'sealed'.
+        with h._pin_suspended():
+            h._reset_seed_cache()
+            h._reset_windows()
 
 
 def _ints(rng: h.random.Random, count: int = 200) -> list[int]:
@@ -66,7 +69,9 @@ def test_seed_resolution_default_env_random_and_invalid(monkeypatch):
 def test_seed_for_is_deterministic_suite_specific_and_base_sensitive():
     assert h.seed_for("loop_guard", base=20261222) == h.seed_for("loop_guard", base=20261222)
     assert h.seed_for("loop_guard", base=20261222) != h.seed_for("retry_limiter", base=20261222)
-    assert h.seed_for("loop_guard", base=1) != h.seed_for("loop_guard", base=2)
+    # F-50: a divergent explicit base is rejected (single seed source).
+    with pytest.raises(h.SeedError, match="diverges from the single resolved seed source"):
+        h.seed_for("loop_guard", base=h.resolved_base_seed() + 1)
 
 
 def test_exact_replay_same_seed_identical_sequence_across_fresh_rngs():
@@ -74,9 +79,10 @@ def test_exact_replay_same_seed_identical_sequence_across_fresh_rngs():
     b = h.seeded_rng("loop_guard")
     assert [a.random() for _ in range(50)] == [b.random() for _ in range(50)]
     seed = h.seed_for("loop_guard")
-    first = h.replay(seed, _ints)
-    assert h.replay(seed, _ints) == first
-    assert h.replay(seed + 1, _ints) != first
+    first = h.replay(seed, _ints, suite="loop_guard")
+    assert h.replay(seed, _ints, suite="loop_guard") == first
+    with pytest.raises(h.SeedError, match="diverges from the single resolved seed source"):
+        h.replay(seed + 1, _ints, suite="loop_guard")
 
 
 def test_planted_failure_replays_exactly_and_shrinks_to_minimal():
@@ -85,14 +91,14 @@ def test_planted_failure_replays_exactly_and_shrinks_to_minimal():
     # reduce the sequence to that single case; the printed REPLAY line must
     # carry the exact seed and minimal case.
     seed = h.seed_for("planted_failure")
-    sequence = h.replay(seed, _ints)
+    sequence = h.replay(seed, _ints, suite="planted_failure")
     target = sequence[5]
     with pytest.raises(h.SeededFailure) as caught:
         h.run_seeded("planted_failure", _ints, lambda c: c == target, count=200, seed=seed, allow_unpinned=True)
     failure = caught.value
     assert failure.seed == seed
     assert failure.minimal == [target]
-    assert h.replay(failure.seed, _ints)[5] == target
+    assert h.replay(failure.seed, _ints, suite="planted_failure")[5] == target
     assert f"SWARM_TEST_SEED={h.resolved_base_seed()}" in failure.replay_line
     assert f"seed={seed}" in failure.replay_line
     assert str([target]) in failure.replay_line
@@ -111,7 +117,8 @@ def test_explicit_seed_failure_replay_line_does_not_claim_false_base():
     failure = h.SeededFailure("planted_failure", seed, h.resolved_base_seed(), [1], 200)
     assert failure.base_seed == h.resolved_base_seed()
     assert f"SWARM_TEST_SEED={h.resolved_base_seed()}" not in failure.replay_line
-    assert h.replay(failure.seed, _ints)[5] == h.replay(seed, _ints)[5]
+    with pytest.raises(h.SeedError, match="diverges from the single resolved seed source"):
+        h.replay(failure.seed, _ints, suite="planted_failure")
 
 
 def test_run_seeded_caps_max_seconds_at_pinned_budget(monkeypatch):
@@ -278,7 +285,7 @@ def test_run_seeded_failure_folds_window_without_teardown_hook():
     # F-29: failure paths fold immediately; no open window remains for a
     # later call to attribute the inter-call gap to.
     seed = h.seed_for("planted_failure")
-    sequence = h.replay(seed, _ints)
+    sequence = h.replay(seed, _ints, suite="planted_failure")
     with pytest.raises(h.SeededFailure):
         h.run_seeded("planted_failure", _ints, lambda c: c == sequence[0], count=200, seed=seed, allow_unpinned=True)
     assert "planted_failure" not in h._windows
@@ -346,35 +353,40 @@ def test_pytest_configure_rejects_flag_defeating_the_ci_seed_pin(monkeypatch):
     from conftest import pytest_configure
     monkeypatch.delenv("SWARM_TEST_ENGINE", raising=False)
     monkeypatch.delenv("CI", raising=False)
+    # F-46: a successful configure seals the pins, so later resets in this
+    # test go through the trusted suspension instead of the sealed public reset.
+    def _reset():
+        with h._pin_suspended():
+            h._reset_seed_cache()
     monkeypatch.setenv(h.SEED_ENV, str(h.DEFAULT_SEED))
-    h.reset_seed_cache()
+    _reset()
     with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
         pytest_configure(_FakeConfig("999"))
-    h.reset_seed_cache()
-    pytest_configure(_FakeConfig(str(h.DEFAULT_SEED)))  # same seed: allowed
+    _reset()
+    pytest_configure(_FakeConfig(str(h.DEFAULT_SEED)))  # same seed: allowed; seals
     # Step-env override under CI (no flag) is also rejected.
     monkeypatch.setenv("CI", "true")
     monkeypatch.setenv(h.SEED_ENV, "999")
-    h.reset_seed_cache()
+    _reset()
     with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
         pytest_configure(_FakeConfig(None))
     # F-19: step-env override unsetting CI but keeping runner markers still pins.
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv(h.SEED_ENV, "999")
-    h.reset_seed_cache()
+    _reset()
     with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
         pytest_configure(_FakeConfig(None))
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setenv("GITHUB_RUN_ID", "12345")
-    h.reset_seed_cache()
+    _reset()
     with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
         pytest_configure(_FakeConfig(None))
     monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
     # F-26: `env -u` of the classic five markers still leaves runner markers.
     monkeypatch.setenv("GITHUB_REPOSITORY", "swcstudiospace/swarm")
     monkeypatch.setenv("RUNNER_OS", "Linux")
-    h._reset_seed_cache()
+    _reset()
     with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
         pytest_configure(_FakeConfig(None))
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
@@ -382,7 +394,7 @@ def test_pytest_configure_rejects_flag_defeating_the_ci_seed_pin(monkeypatch):
     # Local exploration without the pin/CI marker stays allowed.
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv(h.SEED_ENV, raising=False)
-    h.reset_seed_cache()
+    _reset()
     pytest_configure(_FakeConfig("999"))
     assert h.resolved_base_seed() == 999
 
@@ -463,3 +475,61 @@ def test_run_seeded_from_worker_thread_is_time_bounded():
     t.join(timeout=3)
     assert outcome == ["budget"]
     assert h.time.monotonic() - started < 2
+
+
+def test_watchdog_interrupts_hanging_threaded_block_promptly():
+    # F-45: off-main-thread _time_limit must interrupt at the deadline,
+    # not spin until the block returns.
+    outcome = []
+    def worker():
+        try:
+            with h._time_limit("loop_guard", 0.05):
+                h.time.sleep(5)
+        except h.BudgetExceeded:
+            outcome.append("budget")
+    started = h.time.monotonic()
+    t = h.threading.Thread(target=worker)
+    t.start(); t.join(timeout=3)
+    assert outcome == ["budget"] and h.time.monotonic() - started < 2
+
+
+def test_cumulative_breach_reported_exactly_once_across_run_seeded_paths(monkeypatch):
+    # F-47: first breach raises; later calls do not re-raise it.
+    monkeypatch.setitem(h.SUITE_BUDGETS, "loop_guard", h.Budget(max_cases=300, max_seconds=0.3))
+    def slow(rng):
+        h.time.sleep(0.2); return [1, 2, 3]
+    h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
+    with pytest.raises(h.BudgetExceeded, match="cumulative seeded time"):
+        h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
+    assert h.run_seeded("loop_guard", lambda rng: [1, 2, 3], lambda c: False, count=3)
+    h.check_windows()  # not re-reported at teardown
+
+
+def test_sealed_resolved_base_seed_rejects_mutated_cache(monkeypatch):
+    # F-48: direct cache mutation while sealed raises instead of silent pin.
+    monkeypatch.delenv(h.SEED_ENV, raising=False)
+    h._reset_seed_cache(); h._seal_pins()
+    try:
+        pinned = h.resolved_base_seed()
+        h._cached_base_seed = pinned + 1
+        with pytest.raises(h.SeedError, match="diverges from the sealed pinned seed"):
+            h.resolved_base_seed()
+    finally:
+        with h._pin_suspended():
+            h._reset_seed_cache()
+
+
+def test_overlapping_suites_not_double_charged_since_test_start():
+    # F-49: two suites opened in one test share one elapsed segment.
+    h.note_test_start(); h._test_start_at -= 20
+    h.seeded_rng("loop_guard"); h.seeded_rng("retry_limiter")
+    h.check_windows()
+    assert h._elapsed["loop_guard"] + h._elapsed["retry_limiter"] < 21
+
+
+def test_replay_enforces_budgets(monkeypatch):
+    # F-50: public replay checks case budget for pinned suites.
+    monkeypatch.setitem(h.SUITE_BUDGETS, "loop_guard", h.Budget(max_cases=5, max_seconds=30.0))
+    seed = h.seed_for("loop_guard")
+    with pytest.raises(h.BudgetExceeded, match="exceeds the pinned 5"):
+        h.replay(seed, lambda rng: [1] * 10, suite="loop_guard")
