@@ -1589,11 +1589,17 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         small = lead + unit * (250_000 // len(unit)) + suffix
         big = lead + unit * (1_000_000 // len(unit)) + suffix
         best(small, 1)  # warm up before measuring
-        t_small = best(small, 2)
-        t_big = best(big, 2)
+        best(big, 1)
+        # Repeat the small run until it spans >=20ms so no 1ms floor can
+        # inflate the denominator and mask a quadratic (4x->16x) blowup.
+        reps = 1
+        while best(small, 1) * reps < 0.02 and reps < 64:
+            reps *= 2
+        t_small = best(small * reps, 3) / reps
+        t_big = best(big, 3)
         out = redact_text(big)
         assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big / max(t_small, 1e-3) < 9, (lead, unit, t_small, t_big)
+        assert t_small > 0 and t_big / t_small < 6, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
@@ -1648,7 +1654,11 @@ def test_a_comment_of_repeated_assignments_scans_in_linear_time(unit):
     def comment(size: int) -> str:
         return "# " + unit * (size // len(unit)) + '"x"'
     _best_seconds(comment(250_000), 1)  # warm up before measuring
-    small = _best_seconds(comment(250_000), 3)
-    big = _best_seconds(comment(1_000_000), 2)
-    assert big / max(small, 1e-3) < 9, (unit, small, big)
+    _best_seconds(comment(1_000_000), 1)
+    reps = 1
+    while _best_seconds(comment(250_000), 1) * reps < 0.02 and reps < 64:
+        reps *= 2
+    small = _best_seconds(comment(250_000) * reps, 3) / reps
+    big = _best_seconds(comment(1_000_000), 3)
+    assert small > 0 and big / small < 6, (unit, small, big)
     assert big < 3.0, (unit, big)  # generous absolute ceiling against a blow-up

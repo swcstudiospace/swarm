@@ -97,6 +97,32 @@ def test_waived_seam_and_enforcement_agree_on_the_outcome():
     assert workbook.transition("active", "waived-by-gate", gate_ref="gate-1") == "waived-by-gate"
 
 
+def test_real_emit_and_validate_refuse_waive_without_gate_ref():
+    # F-3: enforcement on the actual FSM path, not simulation only.
+    captured: list[dict] = []
+    loop_contract.set_sink(captured.append)
+    try:
+        before = loop_contract.dropped_events()
+        assert loop_contract.emit_transition(
+            table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+            frm="active", to="waived-by-gate") is None
+        assert loop_contract.dropped_events() == before + 1
+        assert captured == []
+        ev = loop_contract.build_transition_event(
+            table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+            frm="active", to="waived-by-gate")
+        with pytest.raises(SwarmError) as excinfo:
+            loop_contract.validate_event(ev)
+        assert excinfo.value.code == ErrorCode.E_CONTRACT
+        gated = loop_contract.emit_transition(
+            table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+            frm="active", to="waived-by-gate", gate_ref="gate-1")
+        assert gated is not None and gated["gate_ref"] == "gate-1" and len(captured) == 1
+        loop_contract.validate_event(gated)
+    finally:
+        loop_contract.set_sink(None)
+
+
 # --- seam shape -----------------------------------------------------------------
 
 def test_unknown_guard_fails_closed():

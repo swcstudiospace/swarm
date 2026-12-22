@@ -460,6 +460,11 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
         raise SwarmError(ErrorCode.E_CONTRACT,
                          "registry guards drifted from the hardcoded GUARD_CATALOGUE; "
                          "regenerate with scripts/_gen_loop_contract_registry.py")
+    # Legal edges computed once per table (not per edge-guard record).
+    legal_by_table = {
+        tid: {(r["from"], r["to"], r["event"]) for r in _normalised_edges(fresh_entry)}
+        for tid, fresh_entry in fresh.items()
+    }
     for table_id, on_disk in (reg.get("tables") or {}).items():
         if table_id not in fresh:
             raise SwarmError(ErrorCode.E_CONTRACT,
@@ -467,8 +472,7 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                              "(custom caller-supplied tables have no code ground truth)",
                              table=table_id)
         if isinstance(on_disk, dict) and on_disk.get("edge_guards"):
-            legal = {(r["from"], r["to"], r["event"])
-                     for r in _normalised_edges(fresh[table_id])}
+            legal = legal_by_table[table_id]
             for eg in on_disk.get("edge_guards") or []:
                 if (not isinstance(eg, dict) or not isinstance(eg.get("guard"), str)
                         or eg["guard"] not in GUARD_CATALOGUE):
@@ -593,14 +597,17 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
                            graph_id: str | None = None, correlation_id: str | None = None,
                            guards: tuple[str, ...] | list[str] = (),
                            registry: dict[str, Any] | None = None,
-                           ledger_key: str | None = None) -> dict[str, Any]:
+                           ledger_key: str | None = None,
+                           gate_ref: str | None = None) -> dict[str, Any]:
     """Build one F1 transition event. ``frm=None`` is an entry event
     (creation, not a transition — the fsm.py convention). The event
     pins the table's ``(version, digest)`` from the registry so a
     consumer can tell exactly which table the transition was legal
-    under."""
+    under. ``gate_ref`` names the waiving gate for edges guarded by
+    ``workbook.waived-requires-gate-ref`` (enforced in
+    :func:`validate_event`); it is carried only when supplied."""
     entry = table_entry(table, registry)
-    return {
+    ev: dict[str, Any] = {
         "contract": CONTRACT_NAME,
         "contract_version": CONTRACT_VERSION,
         "kind": "transition",
@@ -616,6 +623,9 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
         "guards": list(guards),
         "seq": _next_seq(ledger_key or _ledger_key()),
     }
+    if gate_ref is not None:
+        ev["gate_ref"] = gate_ref
+    return ev
 
 
 def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
@@ -663,12 +673,31 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
             f"illegal loop transition for {ev['table']}: from={frm!r} to={to!r} event={ev.get('event')!r}",
             table=str(ev["table"]),
         )
+    # Real-path edge-guard enforcement (not simulation-only): consult the
+    # table's EDGE_GUARDS via its normalised edges. A waive edge requires
+    # a gate ref naming the waiving gate, mirroring workbook.transition.
+    edge_guard = next(
+        (r["guard"] for r in _normalised_edges(entry)
+         if r["from"] == frm and r["to"] == to
+         and (r["event"] is None or ev.get("event") is None or r["event"] == ev.get("event"))),
+        None,
+    )
+    if edge_guard == "workbook.waived-requires-gate-ref":
+        gate_ref = ev.get("gate_ref")
+        if not (isinstance(gate_ref, str) and gate_ref.strip()):
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"loop transition {frm!r} -> {to!r} in {ev['table']} requires a gate ref "
+                f"(guard {edge_guard!r})",
+                table=str(ev["table"]), guard=edge_guard,
+            )
 
 
 def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                     frm: str | None, to: str, event: str | None = None,
                     graph_id: str | None = None, correlation_id: str | None = None,
                     guards: tuple[str, ...] | list[str] = (),
+                    gate_ref: str | None = None,
                     root: str | Path | None = None, state_dir: str | Path | None = None) -> dict[str, Any] | None:
     """Build, validate and emit one F1 transition event. Fail-open: any
     failure (bad registry, broken sink) is counted and ``None`` is
@@ -684,7 +713,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
         ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
                                     frm=frm, to=to, event=event, graph_id=graph_id,
                                     correlation_id=correlation_id, guards=guards,
-                                    ledger_key=_ledger_key(root, state_dir))
+                                    ledger_key=_ledger_key(root, state_dir), gate_ref=gate_ref)
         validate_event(ev)
     except Exception:  # noqa: BLE001 - fail-open by contract
         _dropped += 1
