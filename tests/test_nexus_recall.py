@@ -8,8 +8,10 @@ provenance; the local stand-in appears only as a labelled fallback.
 
 from __future__ import annotations
 
-import io, json, os, sys
-from urllib.parse import urlparse
+import io
+import json
+import os
+import sys
 
 import pytest
 
@@ -19,7 +21,8 @@ from swarm import substrate_tee as tee_mod
 
 class _Resp:
     def __init__(self, text, status=200):
-        self._buf = io.BytesIO(text.encode("utf-8")); self.status = status
+        self._buf = io.BytesIO(text.encode("utf-8"))
+        self.status = status
     def read(self, amt=-1): return self._buf.read(amt)
     def close(self): self._buf.close()
     def __enter__(self): return self
@@ -28,9 +31,12 @@ class _Resp:
 
 class FakeSurfaces:
     def __init__(self, replies):
-        self.replies = replies; self.tools = []
+        self.replies = replies
+        self.tools = []
     def __call__(self, req, timeout=None):
-        body = json.loads(req.data); tool = body["params"]["name"]; self.tools.append(tool)
+        body = json.loads(req.data)
+        tool = body["params"]["name"]
+        self.tools.append(tool)
         rpc = {"jsonrpc": "2.0", "id": body["id"],
                "result": {"content": [{"type": "text", "text": json.dumps(self.replies.get(tool))}]}}
         return _Resp(json.dumps(rpc))
@@ -40,10 +46,16 @@ _PINNED = {k: v for k, v in sys.modules.items() if k == "swarm" or k.startswith(
 
 @pytest.fixture(autouse=True)
 def _env(tmp_path, monkeypatch):
-    for k, v in _PINNED.items(): monkeypatch.setitem(sys.modules, k, v)
-    for k in [k for k in os.environ if k.startswith(("SUBSTRATE_", "SWARM_"))]: monkeypatch.delenv(k, raising=False)
+    for k, v in _PINNED.items():
+        monkeypatch.setitem(sys.modules, k, v)
+    for k in [k for k in os.environ if k.startswith(("SUBSTRATE_", "SWARM_"))]:
+        monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("SWARM_DIR", str(tmp_path / ".swarm"))
-    substrate_client.reset(); tee_mod.reset(); yield; substrate_client.reset(); tee_mod.reset()
+    substrate_client.reset()
+    tee_mod.reset()
+    yield
+    substrate_client.reset()
+    tee_mod.reset()
 
 
 def test_recorded_pack_blends_all_sources_with_provenance():
