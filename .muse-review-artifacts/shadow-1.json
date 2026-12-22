@@ -1,19 +1,19 @@
 {
-  "briefHash": "9b50ca3fdb4c461187508ea72ef20ad10f1c1d4d1c674d86df7ae06a748b0e76",
+  "briefHash": "4ad9505992b1a548fb24c3a614001f8e20e634b902c2fb057ac592fed5c534cb",
   "verdict": {
-    "briefHash": "9b50ca3fdb4c461187508ea72ef20ad10f1c1d4d1c674d86df7ae06a748b0e76",
+    "briefHash": "4ad9505992b1a548fb24c3a614001f8e20e634b902c2fb057ac592fed5c534cb",
     "repo": "swcstudiospace/swarm",
     "pr": 194,
-    "headSha": "e6a47ebb36e94188bcd4d4a2495eacf79977333b",
+    "headSha": "0a2f8f011133aedb384bdb284c7ba3d12a38e100",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +22,34 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 194,
+        "headSha": "0a2f8f011133aedb384bdb284c7ba3d12a38e100",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/_native_loader.py"
+        },
+        "title": "The new version handshake is bypassable by downgrade: load_native() warns and accepts a legacy binary with no native_api_version attribute instead of refusing it, so freshness of the extension is not ",
+        "body": "The new version handshake is bypassable by downgrade: load_native() warns and accepts a legacy binary with no native_api_version attribute instead of refusing it, so freshness of the extension is not actually enforced for exactly the stale binaries the handshake was added to reject.\n\nChain: 1. An attacker obtains an older, publicly available/signed but vulnerable swarm._native build (pre-handshake, lacking native_api_version) and places it where the extension is loaded from, e.g. via a writable artifact/plugin directory, a restored backup, or a compromised mirror that serves authentic old releases. 2. importlib.import_module('swarm._native') succeeds, load_native() finds the attribute missing (_MISSING_ATTR), emits only a UserWarning (routinely suppressed or not promoted to an error), and returns the stale module without calling check_native_version(). 3. Engines feature-detect missing names and either fall back or keep using the old native code paths, so the downgraded binary stays in service instead of failing loudly. 4. The attacker then feeds crafted input reaching the old native functions (e.g. graph/scheduler/redact entry points exposed to task or user-controlled data) to exploit a vulnerability that was fixed in the current build. The generator-side regex check in scripts/_gen_native_stub.py (_rust_registers_native_api_version) additionally matches the registration syntax even inside a comment, so a tree that lost the real Rust registration can still reconcile as 'explained' in CI and ship without the handshake ever being present.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: swarm/_native_loader.py's warn-and-return legacy branch contradicts check_native_version()'s missing-getter refusal in the same file, and scripts/_gen_native_stub.py's source-text regex registration check can be satisfied by a commented-out line.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "7 parts across 11 files"
+        "detail": "8 parts across 13 files"
       },
       {
         "stage": "ember",
@@ -42,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +74,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (11 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (13 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +183,17 @@
         }
       ]
     },
-    "synthesisAt": 1797946953439,
-    "signature": "0fb9b37866138b9af57d86b5798c351b79f3916fd9afb4b06e3177be6b206bc7"
+    "synthesisAt": 1797954177801,
+    "signature": "becedeafdbd850be197b7fda150432ac4d9d3cfb634bbc56fcef20e6bdcb5c1f"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +203,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 2.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 1,
-    "openMinors": 4,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +227,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (11 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (13 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -215,13 +237,14 @@
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/_native_loader.py|security|The new version handshake is bypassable by downgrade: load_native() warns and accepts a legacy binary with no native_api"
+    ],
     "incumbentOnly": [
-      "scripts/_gen_native_stub.py|correctness|_rust_registers_native_api_version() is a substring search: the string 'native_api_version' appears in comments/docstrin",
-      "scripts/_gen_native_stub.py|correctness|main() in non-check mode writes the stub and then returns 1 if reconciliation finds an unexplained delta, conflating 're",
-      "scripts/_gen_native_stub.py|runtime|_load_runtime_module() loads the first sorted swarm/_native*.so even if it is stale/wrong-ABI and exec_module raises, it",
-      "swarm/_native_loader.py|correctness|check_native_version catches only Exception around getter(), so a getter raising BaseException (e.g. KeyboardInterrupt/S",
-      "swarm/_native_loader.py|runtime|load_native() now hard-fails (NativeVersionMismatchError) for any pre-existing compatible .so lacking native_api_version"
+      "scripts/_gen_native_stub.py|correctness|_rust_registers_native_api_version() still false-positives on a commented-out registration: the regex matches `m.add_fun",
+      "scripts/_gen_native_stub.py|correctness|check mode conflates template drift with runtime availability: when stub matches but probe_runtime_names() is None (no b",
+      "swarm/_native_loader.py|correctness|check_native_version converts BaseException (KeyboardInterrupt/SystemExit/MemoryError) from the getter into NativeVersio",
+      "swarm/_native_loader.py|runtime|Legacy backward-compat path uses warnings.warn(UserWarning) on every load_native() for a pre-handshake binary, so under "
     ]
   },
   "perLens": [
@@ -248,9 +271,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -262,7 +285,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-194-e6a47ebb36e9",
+    "runId": "ci-swcstudiospace/swarm-194-0a2f8f011133",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

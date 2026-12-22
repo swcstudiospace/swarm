@@ -406,13 +406,104 @@ def probe_runtime_names() -> frozenset[str] | None:
     return frozenset(name for name in dir(module) if not name.startswith("_"))
 
 
+def _strip_rust_comments_and_strings(text: str) -> str:
+    """Blank Rust comments and string/char literals (preserving newlines).
+
+    A commented-out or quoted registration must not count as a live call.
+    Handles line/block comments (nested), normal and raw strings, and
+    char literals — while leaving lifetimes (``'a``) untouched.
+    """
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+            continue
+        # Raw string: r"..." / r#"..."# / br"..." / r##"..."##
+        raw_hashes = -1
+        raw_start = i
+        probe = i
+        if text[probe] == "b":
+            probe += 1
+        if probe < n and text[probe] == "r":
+            j = probe + 1
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                raw_hashes = hashes
+                raw_start = j
+        if raw_hashes >= 0:
+            terminator = '"' + "#" * raw_hashes
+            end = text.find(terminator, raw_start + 1)
+            stop = n if end < 0 else end + len(terminator)
+            out.append("".join("\n" if c == "\n" else " " for c in text[i:stop]))
+            i = stop
+            continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == "\\" and i < n:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+                elif c == '"':
+                    break
+            continue
+        if ch == "'":
+            # Char literal `'x'` / `'\n'` vs lifetime `'a` / `'static`.
+            j = i + 1
+            if j < n and text[j] == "\\":
+                k = text.find("'", j + 2)
+                if k > 0 and k - i <= 10 and "\n" not in text[i : k + 1]:
+                    out.append("'" + " " * (k - i - 1) + "'")
+                    i = k + 1
+                    continue
+            elif j + 1 < n and text[j + 1] == "'":
+                out.append("' '")
+                i = j + 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _rust_registers_native_api_version() -> bool:
     try:
         text = NATIVE_LIB_RS.read_text(encoding="utf-8")
     except OSError:
         return False
+    stripped = _strip_rust_comments_and_strings(text)
     return re.search(
-        r"m\.add_function\s*\(\s*wrap_pyfunction!\s*\(\s*native_api_version\s*[,)]", text
+        r"m\.add_function\s*\(\s*wrap_pyfunction!\s*\(\s*native_api_version\s*[,)]", stripped
     ) is not None
 
 
@@ -432,7 +523,7 @@ def _report_reconciliation() -> list[str]:
     runtime = probe_runtime_names()
     if runtime is None:
         print("runtime probe: swarm._native not importable here; reconciliation unavailable", file=sys.stderr)
-        return ["swarm._native not importable (runtime probe unavailable)"]
+        return []
     unexplained = reconcile_runtime(runtime)
     if unexplained:
         print(f"runtime probe: UNEXPLAINED export delta vs template: {unexplained}", file=sys.stderr)
@@ -454,7 +545,11 @@ def main(argv: list[str]) -> int:
                   "run it without --check", file=sys.stderr)
             return 1
         print(f"OK: {STUB_PATH} matches the generator template")
-        return 1 if _report_reconciliation() else 0
+        # --check gates on stub drift only; runtime reconciliation is
+        # advisory (stderr) so a checkout without a built extension,
+        # or with an unexplained runtime delta, does not fail it.
+        _report_reconciliation()
+        return 0
     if current == rendered:
         print(f"unchanged: {STUB_PATH}")
     else:

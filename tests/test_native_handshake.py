@@ -96,7 +96,7 @@ def test_load_native_checks_the_handshake_after_import(monkeypatch: pytest.Monke
         loader.load_native()
 
 
-def test_handshake_wraps_getattr_and_getter_base_exceptions() -> None:
+def test_handshake_wraps_exceptions_and_propagates_base_exceptions() -> None:
     from swarm._native_loader import NativeVersionMismatchError, check_native_version
 
     class Exploding:
@@ -106,20 +106,30 @@ def test_handshake_wraps_getattr_and_getter_base_exceptions() -> None:
     with pytest.raises(NativeVersionMismatchError):
         check_native_version(Exploding())  # type: ignore[arg-type]
 
+    def raise_runtime() -> str:
+        raise RuntimeError("boom")
+
+    with pytest.raises(NativeVersionMismatchError):
+        check_native_version(SimpleNamespace(native_api_version=raise_runtime))
+
     def raise_interrupt() -> str:
         raise KeyboardInterrupt
 
-    with pytest.raises(NativeVersionMismatchError):
+    with pytest.raises(KeyboardInterrupt):
         check_native_version(SimpleNamespace(native_api_version=raise_interrupt))
 
 
-def test_load_native_legacy_missing_getter_warns_and_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_load_native_legacy_missing_getter_warns_and_returns(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
     import swarm._native_loader as loader
 
     legacy = SimpleNamespace()
     monkeypatch.setattr(loader.importlib, "import_module", lambda _name: legacy)
-    with pytest.warns(UserWarning, match="native_api_version"):
+    with caplog.at_level(logging.WARNING, logger="swarm._native_loader"):
         assert loader.load_native() is legacy
+    assert "native_api_version" in caplog.text
 
 
 def test_rust_registration_requires_add_function_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -128,15 +138,24 @@ def test_rust_registration_requires_add_function_call(tmp_path: Path, monkeypatc
     monkeypatch.setattr(gen, "NATIVE_LIB_RS", lib_rs)
     lib_rs.write_text("// native_api_version mentioned in a comment\nconst X: &str = \"native_api_version\";\n", encoding="utf-8")
     assert gen._rust_registers_native_api_version() is False
+    lib_rs.write_text("// m.add_function(wrap_pyfunction!(native_api_version, m)?)?;\n", encoding="utf-8")
+    assert gen._rust_registers_native_api_version() is False
+    lib_rs.write_text("/* m.add_function(wrap_pyfunction!(native_api_version, m)?)?; */\n", encoding="utf-8")
+    assert gen._rust_registers_native_api_version() is False
+    lib_rs.write_text('const X: &str = "m.add_function(wrap_pyfunction!(native_api_version, m)?)?;";\n', encoding="utf-8")
+    assert gen._rust_registers_native_api_version() is False
     lib_rs.write_text("m.add_function(wrap_pyfunction!(native_api_version, m)?)?;\n", encoding="utf-8")
     assert gen._rust_registers_native_api_version() is True
 
 
-def test_main_check_fails_without_runtime_but_regenerate_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_main_check_succeeds_without_runtime_but_regenerate_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
     gen = _load_generator()
     monkeypatch.setattr(gen, "probe_runtime_names", lambda: None)
     assert gen.main([]) == 0
-    assert gen.main(["--check"]) == 1
+    assert gen.main(["--check"]) == 0
+    # Unexplained runtime delta alone also does not fail --check (stub drift only).
+    monkeypatch.setattr(gen, "probe_runtime_names", lambda: frozenset({"bogus_export"}))
+    assert gen.main(["--check"]) == 0
 
 
 def test_load_runtime_module_prefers_normal_import(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

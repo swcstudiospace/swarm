@@ -8,10 +8,10 @@ oracles run without building the extension.
 from __future__ import annotations
 
 import importlib
+import logging
 import os
 import struct
 import sys
-import warnings
 from pathlib import Path
 from types import ModuleType
 
@@ -76,7 +76,7 @@ def check_native_version(module: ModuleType, expected: str = NATIVE_API_VERSION)
         actual = getter()
     except NativeVersionMismatchError:
         raise
-    except BaseException as exc:
+    except Exception as exc:
         raise NativeVersionMismatchError(expected, f"<native_api_version raised {type(exc).__name__}: {exc}>") from exc
     if actual != expected:
         raise NativeVersionMismatchError(expected, actual)
@@ -105,15 +105,15 @@ def load_native() -> ModuleType:
         raise ImportError(f"{_INSTALL_HINT} Import failed with: {exc}") from exc
     try:
         getter = getattr(module, "native_api_version", _MISSING_ATTR)
-    except BaseException:
+    except Exception:
         getter = None  # attribute lookup raised; check_native_version wraps it
     if getter is _MISSING_ATTR:
-        warnings.warn(
+        # logging, not warnings.warn: PYTHONWARNINGS=error must not turn
+        # this degrade-gracefully path into an import failure.
+        logging.getLogger(__name__).warning(
             "swarm._native has no native_api_version (legacy pre-handshake build); "
             "accepting it for backward compatibility — rebuild and reinstall the "
-            "extension (`pip install -e .` or `maturin develop`) to silence this warning.",
-            UserWarning,
-            stacklevel=2,
+            "extension (`pip install -e .` or `maturin develop`) to silence this warning."
         )
         return module
     check_native_version(module)
