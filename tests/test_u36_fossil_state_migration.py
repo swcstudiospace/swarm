@@ -147,8 +147,93 @@ def test_negative_control_non_deprecated_paths_unchanged(tmp_path: Path) -> None
     assert [w for w in caught if issubclass(w.category, DeprecationWarning)] == []
 
 
-def test_unread_trigger_record_alias_removed() -> None:
-    # Removal proof: zero callers of TriggerStore.record by grep across
-    # swarm/ scripts/ tests/ hooks/ omp/src/ (other .record( hits are
-    # unrelated objects). Code-only surface; no stored data touched.
-    assert not hasattr(TriggerStore, "record")
+def test_trigger_record_alias_deprecated_not_removed(tmp_path: Path) -> None:
+    # F-1: record was public API (seen_trigger alias delegating **kw); silent
+    # removal breaks external/script/hook callers with AttributeError. It is
+    # restored as a deprecated delegating alias instead.
+    triggers = TriggerStore(tmp_path / "trigger-tasks.db")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert triggers.record("tid-1", corr="c1") is False
+        assert triggers.record("tid-1") is True
+    warns = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert len(warns) == 2
+    assert "seen_trigger" in str(warns[0].message)
+    # Delegation shares the seen_trigger table: same id is now seen.
+    assert triggers.seen_trigger("tid-1", correlation_id="c1") is True
+
+
+def test_derive_closes_partially_constructed_taskstore(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # F-2: a TaskStore opening a connection then raising in __init__ must not leak it.
+    import sqlite3 as _sqlite3
+
+    from swarm.state_store import derive_swarm_state
+
+    conns: list = []
+
+    class _Partial:
+        def __init__(self, root=None, **_kw):
+            self.conn = _sqlite3.connect(":memory:")
+            conns.append(self.conn)
+            raise RuntimeError("boom after connect")
+
+    monkeypatch.setattr("swarm.taskstore.TaskStore", _Partial)
+    out = derive_swarm_state(tmp_path, corr=CORR)
+    assert out["swarm_state"] == "ERROR"
+    assert len(conns) == 1
+    with pytest.raises(_sqlite3.ProgrammingError):
+        conns[0].execute("SELECT 1")
+
+
+def test_derived_get_without_corr_scopes_to_fossil_corr(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # F-3: get(corr=None) in derived mode must not list ALL tasks globally.
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
+    root = _fixture_root(tmp_path)
+    ts = TaskStore(root=root)
+    try:
+        ts.create(task_id="other-done", correlation_id="other-corr", capability="code.backend")
+        ts.update("other-done", state="DONE")
+    finally:
+        ts.close()
+    build_swarm_state(corr=CORR, root=root)
+    got = SwarmStateStore(root=root).get()
+    assert got["swarm_state"] == "IN_PROGRESS"  # CORR scope, not global COMPLETED
+    assert got["correlation_id"] == CORR
+    assert got["progress"] == {"done": 1, "total": 2, "active": 1}
+
+
+def test_parity_report_incomparable_for_mismatched_corr(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # F-4: fossil is one global file; a different corr must not yield a spurious diff.
+    root = _fixture_root(tmp_path)
+    build_swarm_state(corr=CORR, root=root)
+    report = parity_report(root, corr="other-corr")
+    assert report["comparable"] is False
+    assert report["ok"] is False
+    assert report["diff"] == {}
+    assert "correlation_id" not in report["diff"]
+    # No corr: derivation scoped to the fossil's own correlation, G2 proof holds.
+    report_none = parity_report(root)
+    assert report_none["comparable"] is True
+    assert report_none["ok"] is True
+
+
+def test_derived_get_preserves_fossil_on_taskstore_outage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # F-5: derived ERROR/EMPTY must not silently drop fossil state/version.
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
+    root = _fixture_root(tmp_path)
+    store = SwarmStateStore(root=root)
+    store.update("FAILED", corr=CORR, progress={"done": 0, "total": 2, "active": 0})
+    data = json.loads(store.claude_path.read_text())
+    data["version"] = "9.9"
+    store.claude_path.write_text(json.dumps(data))
+    # Task Store outage: unreadable db -> derived ERROR with zeroed rows.
+    from swarm.paths import swarm_dir
+
+    (swarm_dir(root) / "tasks.db").write_bytes(b"not a database")
+    got = store.get(corr=CORR)
+    assert got["swarm_state"] == "FAILED"
+    assert got["progress"] == {"done": 0, "total": 2, "active": 0}
+    assert got["version"] == "9.9"
+    assert got["derived_state"] == "ERROR"
+    assert got["state_divergence"]["fossil_state"] == "FAILED"
+    assert got["state_divergence"]["derived_state"] == "ERROR"

@@ -83,7 +83,20 @@ def derive_swarm_state(root: str | Path | None = None, *, corr: str | None = Non
     try:
         from .taskstore import TaskStore
 
-        ts = TaskStore(root=root)
+        # Hold the instance before __init__ runs so a construction that opens
+        # a connection and then fails (schema/migration) can still be closed;
+        # a bare TaskStore(root=root) would leak that partial connection.
+        ts = TaskStore.__new__(TaskStore)
+        try:
+            ts.__init__(root=root)
+        except Exception:
+            conn = getattr(ts, "conn", None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup of a partial open
+                    pass
+            raise
         try:
             tasks = ts.list(correlation_id=corr) if corr else ts.list()
         finally:
@@ -118,13 +131,29 @@ def parity_report(root: str | Path | None = None, *, corr: str | None = None) ->
     """Exact legacy-vs-derived diff over the parity keys (U36 G2 proof).
 
     `ok` is True iff the fossil view and the derived view agree on every key.
+    The fossil file is a single global projection, so it is only comparable
+    for the correlation it was written under: with no `corr` the fossil's own
+    correlation scopes the derivation, and a `corr` different from the
+    fossil's makes the report incomparable (`comparable` False, empty diff)
+    instead of a spurious correlation_id/state diff against unrelated tasks.
     """
     legacy_full = SwarmStateStore(root=root)._read_fossil()
-    derived_full = derive_swarm_state(root, corr=corr)
+    fossil_corr = legacy_full.get("correlation_id")
+    effective_corr = corr if corr is not None else fossil_corr
+    derived_full = derive_swarm_state(root, corr=effective_corr)
     legacy = {k: legacy_full.get(k) for k in _PARITY_KEYS}
     derived = {k: derived_full.get(k) for k in _PARITY_KEYS}
+    if corr is not None and fossil_corr != corr:
+        return {
+            "ok": False,
+            "comparable": False,
+            "reason": "fossil correlation_id does not match corr; fossil is a single global projection",
+            "diff": {},
+            "legacy": legacy,
+            "derived": derived,
+        }
     diff = {k: {"legacy": legacy[k], "derived": derived[k]} for k in _PARITY_KEYS if legacy[k] != derived[k]}
-    return {"ok": not diff, "diff": diff, "legacy": legacy, "derived": derived}
+    return {"ok": not diff, "comparable": True, "diff": diff, "legacy": legacy, "derived": derived}
 
 
 @contextmanager
@@ -176,6 +205,24 @@ class TriggerStore:
             return False
         finally:
             conn.close()
+
+    def record(self, trigger_id: str | None = None, *, correlation_id: str | None = None, brief_hash: str | None = None, **kw: Any) -> bool:
+        """Deprecated alias for seen_trigger (kept for external/script/hook callers).
+
+        Accepts the historical keyword spellings (``corr=``, ``id=``) via
+        ``**kw`` and delegates the atomic check-set to seen_trigger.
+        """
+        warnings.warn(
+            "TriggerStore.record is deprecated; use seen_trigger instead",
+            DeprecationWarning, stacklevel=2,
+        )
+        if trigger_id is None:
+            trigger_id = kw.pop("id", None) or kw.pop("trigger_id", None)
+        if trigger_id is None:
+            raise TypeError("record() missing required argument: 'trigger_id'")
+        if correlation_id is None:
+            correlation_id = kw.pop("corr", None)
+        return self.seen_trigger(trigger_id, correlation_id=correlation_id, brief_hash=brief_hash)
 
     def forget(self, trigger_id: str) -> None:
         """Delete one firing row so an identical retry can claim it again. Used when the spawn that claimed it failed."""
@@ -275,16 +322,40 @@ class SwarmStateStore:
     def get(self, *, corr: str | None = None) -> dict[str, Any]:
         """Public read API. Legacy mode returns the fossil file exactly as
         before (rollback); derived mode overlays the TaskStore-derived view
-        (swarm_state/progress win; fossil extras and updated_at are preserved,
-        and a fossil correlation_id survives when no corr is given)."""
+        (swarm_state/progress win; fossil extras, version and updated_at are
+        preserved). With no corr the derivation is scoped to the fossil's own
+        correlation_id, never silently global over unrelated correlations.
+        When the Task Store is unreadable (derived ERROR with no rows) or
+        empty, a meaningful fossil state wins instead of being dropped, and
+        the divergence is named in ``state_divergence``/``derived_state``."""
         fossil = self._read_fossil()
         if state_source() != "derived":
             return fossil
-        merged = {**fossil, **derive_swarm_state(self.root, corr=corr)}
-        if corr is None and fossil.get("correlation_id") is not None:
-            merged["correlation_id"] = fossil["correlation_id"]
+        fossil_corr = fossil.get("correlation_id")
+        effective_corr = corr if corr is not None else fossil_corr
+        derived = derive_swarm_state(self.root, corr=effective_corr)
+        merged = {**fossil, **derived}
+        if fossil.get("version") is not None:
+            merged["version"] = fossil["version"]
+        if fossil_corr is not None:
+            merged["correlation_id"] = fossil_corr if corr is None else corr
         if fossil.get("updated_at"):
             merged["updated_at"] = fossil["updated_at"]
+        fossil_state = fossil.get("swarm_state")
+        derived_progress = derived.get("progress") or {}
+        unavailable_or_empty = derived.get("swarm_state") in ("ERROR", "EMPTY") and not derived_progress.get("total")
+        if unavailable_or_empty and fossil_state and fossil_state != derived.get("swarm_state"):
+            merged["derived_state"] = derived.get("swarm_state")
+            merged["derived_progress"] = derived.get("progress")
+            merged["state_divergence"] = {
+                "derived_state": derived.get("swarm_state"),
+                "fossil_state": fossil_state,
+                "reason": "derived view is EMPTY/ERROR (empty or unreadable Task Store); fossil state preserved",
+            }
+            if fossil_state != "INITIALIZING":
+                merged["swarm_state"] = fossil_state
+                if fossil.get("progress"):
+                    merged["progress"] = fossil["progress"]
         return merged
 
     def append_gsd_line(self, line: str, *, root: str | Path | None = None, state: str | None = None) -> None:
