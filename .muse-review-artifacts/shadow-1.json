@@ -1,75 +1,38 @@
 {
-  "briefHash": "0be4d6f4bfd9892adc14dfe7621d38dc89471cc28545efe0fd087df4825fed11",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "0be4d6f4bfd9892adc14dfe7621d38dc89471cc28545efe0fd087df4825fed11",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 194,
-    "headSha": "92134e59d37f9cf888a5461228179bfeeab8ce7b",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 3.5,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 1,
-      "openMinors": 1,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 0.5,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 194,
-        "headSha": "92134e59d37f9cf888a5461228179bfeeab8ce7b",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/_native_loader.py load_native(): a legacy binary missing native_api_version is warned about via logging and returned without check_native_version(), so the U26 handshake is bypassable by downgra",
-        "body": "swarm/_native_loader.py load_native(): a legacy binary missing native_api_version is warned about via logging and returned without check_native_version(), so the U26 handshake is bypassable by downgrade to any pre-handshake build. This contradicts check_native_version()'s missing-getter refusal in the same file and the stated contract in crates/gsd-python/src/lib.rs and swarm/_native.pyi that load_native refuses extensions whose native_api_version is not native/1; stale binaries the handshake exists to reject stay in service instead of failing loudly.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 194,
-        "headSha": "92134e59d37f9cf888a5461228179bfeeab8ce7b",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/_native_loader.py"
-        },
-        "title": "The U26 handshake is fail-open for exactly the stale binaries it was added to reject, and the generator/CI reconciliation also fails open, so a downgraded pre-handshake extension can remain in service",
-        "body": "The U26 handshake is fail-open for exactly the stale binaries it was added to reject, and the generator/CI reconciliation also fails open, so a downgraded pre-handshake extension can remain in service while every check reports success. load_native() only logs a warning and returns a module with no native_api_version attribute instead of raising NativeVersionMismatchError, reconcile_runtime() explains away a missing native_api_version when the Rust source registers it, main --check returns 0 despite an unexplained runtime delta or no importable runtime, and the reconciliation test skips when swarm._native is not importable.\n\nChain: 1. Attacker obtains an older authentic but vulnerable swarm._native build lacking native_api_version and places/serves it via a writable plugin/artifact directory, restored backup, or compromised mirror, or a deployment simply never rebuilds the extension after upgrading the Python package. 2. importlib.import_module succeeds and load_native() sees _MISSING_ATTR, emits only a logging warning, and returns the stale module without calling check_native_version(), even though check_native_version() itself refuses a missing getter. 3. CI/tooling does not stop this: scripts/_gen_native_stub.py treats missing native_api_version as explained when lib.rs registers it, --check gates only on stub drift and returns 0 on runtime-probe failure/unexplained delta, _load_runtime_module() can direct-load the .so for probing after normal import fails, and test_runtime_reconciliation_has_no_unexplained_delta skips with no importable extension. 4. Engines feature-detect absent new names and keep using old native graph/scheduler/redact paths, so the downgraded binary stays live instead of failing loudly. 5. Attacker feeds crafted task/user-controlled input reaching those old native entry points to exploit a vulnerability fixed in the current build, achieving the impact the handshake was meant to prevent.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in same diff: scripts/_gen_native_stub.py reconcile_runtime()/_report_reconciliation()/main --check fail-open handling and _load_runtime_module() direct .so probing, plus tests/test_native_handshake.py skipping reconciliation when no runtime is importable, contradict load_native()'s legacy warn-and-accept branch in swarm/_native_loader.py\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "9 parts across 14 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 4 confidence 0.9"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -79,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -89,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (14 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -198,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1797958966812,
-    "signature": "63bf9c0627b0649e81e15ac3d013944d18b36adcf62e147ad66999bd588d76bf"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 3.5,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 1,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 0.5,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 4,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -240,27 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (14 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "swarm/_native_loader.py|security|The U26 handshake is fail-open for exactly the stale binaries it was added to reject, and the generator/CI reconciliatio",
-      "|correctness|swarm/_native_loader.py load_native(): a legacy binary missing native_api_version is warned about via logging and return"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "scripts/_gen_native_stub.py|correctness|_rust_registers_native_api_version() strips comments/strings but still only regex-matches source text: dead/disabled cod",
-      "scripts/_gen_native_stub.py|security|Removal of the Rust handshake registration cannot fail CI, and the runtime loader accepts the resulting binary anyway, s",
-      "scripts/_gen_native_stub.py|security|The generator's fallback loader can execute a binary that the handshake path refuses, and `--check` invokes it while cla",
-      "scripts/_gen_native_stub.py|test-quality|check mode returns 0 on an unexplained template-vs-runtime export delta (test_main_check_succeeds_without_runtime_but_re",
-      "swarm/_native_loader.py|correctness|NativeVersionMismatchError subclassing ImportError defeats the loud-failure intent: existing callers that catch ImportEr",
-      "swarm/_native_loader.py|security|Downgrade bypass: load_native() accepts a pre-handshake binary with no native_api_version attribute (only a logging warn"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -273,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -287,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -301,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-194-92134e59d37f",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
