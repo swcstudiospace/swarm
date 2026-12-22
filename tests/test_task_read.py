@@ -54,7 +54,7 @@ def test_filters_narrow(tmp_path: Path):
 
 @pytest.mark.parametrize("kwargs", [
     {"limit": 0}, {"limit": -1}, {"limit": 1001}, {"limit": "two"}, {"limit": 2.5}, {"limit": True},
-    {"offset": -1}, {"offset": "x"},
+    {"offset": -1}, {"offset": "x"}, {"offset": 2**63}, {"offset": 10**20},
     {"state": "NOPE"}, {"state": ""}, {"state": 3},
     {"correlation_id": ""}, {"correlation_id": "   "}, {"correlation_id": 3},
 ])

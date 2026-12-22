@@ -248,7 +248,7 @@ defmodule SwarmControl.ProjectController do
           {:cont, {:ok, acc}}
 
         {:ok, value} when is_binary(value) ->
-          {:cont, {:ok, acc ++ ["--" <> String.replace(key, "_", "-"), value]}}
+          {:cont, {:ok, acc ++ ["--" <> String.replace(key, "_", "-") <> "=" <> value]}}
 
         {:ok, _other} ->
           {:halt, {:error, "E-INPUT: #{key} must be a single scalar value"}}

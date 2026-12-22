@@ -511,6 +511,72 @@ def test_anchor_failure_rolls_back_append(tmp_path: Path, monkeypatch):
         store.record_answer("HITL-01", "yes", "alice", "ka", approver_proof=_proof("alice"))
     monkeypatch.setattr(store, "_write_anchor_locked", original)
     assert path.read_bytes() == before  # failed append truncated back, store not bricked
+    assert not (tmp_path / "hitl.jsonl.pending").exists()  # anchor provably matches: no stale marker
     decision = store.record_answer("HITL-01", "yes", "alice", "ka", approver_proof=_proof("alice"))
     assert not decision.already_recorded
     assert store.get_answer("HITL-01") is not None
+
+
+def _plant_pending(store: HitlLedgerStore, tmp_path: Path, last, start: int) -> Path:
+    pending = tmp_path / "hitl.jsonl.pending"
+    pending.write_text(json.dumps({
+        "seq": last.seq, "head": last.hash, "prev_hash": last.prev_hash, "start": start,
+        "mac": store._pending_mac(last.seq, last.hash, last.prev_hash, start),
+    }, sort_keys=True) + "\n", encoding="utf-8")
+    return pending
+
+
+def test_pending_marker_cannot_roll_back_committed_record(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "no", "alice", "k-pend", approver_proof=_proof("alice"))
+    path = tmp_path / "hitl.jsonl"
+    last = store.records()[-1]
+    data = path.read_bytes()
+    start = len(data) - len(data.splitlines(keepends=True)[-1])
+    pending = _plant_pending(store, tmp_path, last, start)
+    anchor_before = (tmp_path / "hitl.jsonl.head").read_bytes()
+    path.write_bytes(data[:start])  # committed record truncated away; anchor still at it
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()  # pure read must surface desync, not roll the anchor back
+    assert path.read_bytes() == data[:start]
+    assert (tmp_path / "hitl.jsonl.head").read_bytes() == anchor_before
+    assert pending.is_file()
+
+
+def test_pure_read_with_lagging_anchor_writes_nothing(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "yes", "alice", "k-read", approver_proof=_proof("alice"))
+    path = tmp_path / "hitl.jsonl"
+    recs = store.records()
+    last, prev = recs[-1], recs[-2]
+    data = path.read_bytes()
+    start = len(data) - len(data.splitlines(keepends=True)[-1])
+    _plant_pending(store, tmp_path, last, start)
+    store._write_head_locked(prev.seq, prev.hash)  # crash between record fsync and anchor commit
+    sidecars = {n: (tmp_path / n).read_bytes()
+                for n in ("hitl.jsonl", "hitl.jsonl.head", "hitl.jsonl.genesis", "hitl.jsonl.pending")}
+    assert store.records()[-1].seq == last.seq  # landed record visible, anchor lag explained
+    assert {n: (tmp_path / n).read_bytes() for n in sidecars} == sidecars  # read mutated nothing
+
+
+def test_legacy_genesis_marker_cannot_be_copied_to_head_and_upgrades_on_write(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    genesis = tmp_path / "hitl.jsonl.genesis"
+    legacy = {"seq": 0, "head": "0" * 64, "mac": store._legacy_genesis_mac()}
+    genesis.write_text(json.dumps(legacy, sort_keys=True) + "\n", encoding="utf-8")
+    (tmp_path / "hitl.jsonl").write_bytes(b"")  # rollback to empty + genesis copied to head
+    (tmp_path / "hitl.jsonl.head").write_text(genesis.read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+    sub = tmp_path / "upgrade"
+    sub.mkdir()
+    store2 = _store(sub)
+    store2.migrate_ledger(default_ledger())
+    genesis2 = sub / "hitl.jsonl.genesis"
+    genesis2.write_text(json.dumps(legacy, sort_keys=True) + "\n", encoding="utf-8")
+    store2.record_answer("HITL-01", "yes", "alice", "k-up", approver_proof=_proof("alice"))
+    assert json.loads(genesis2.read_text(encoding="utf-8"))["mac"] == store2._genesis_mac()
+    assert store2.get_answer("HITL-01") is not None

@@ -32,6 +32,7 @@ __all__ = ["list_tasks", "task_history", "DEFAULT_LIMIT", "MAX_LIMIT"]
 
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 1000
+_INT64_MAX = 2**63 - 1
 _STATES = frozenset(s.value for s in TaskState)
 
 
@@ -62,8 +63,8 @@ def _validate(*, correlation_id: Any, state: Any, limit: Any, offset: Any) -> tu
     if not 1 <= lim <= MAX_LIMIT:
         raise SwarmError(ErrorCode.E_INPUT, f"limit must be between 1 and {MAX_LIMIT}, got {lim}")
     off = _int_param("offset", offset, default=0)
-    if off < 0:
-        raise SwarmError(ErrorCode.E_INPUT, f"offset must be >= 0, got {off}")
+    if off < 0 or off > _INT64_MAX:
+        raise SwarmError(ErrorCode.E_INPUT, f"offset must be between 0 and {_INT64_MAX}, got {off}")
     return correlation_id, state, lim, off
 
 
@@ -91,8 +92,14 @@ def list_tasks(
     correlation_id, state, lim, off = _validate(
         correlation_id=correlation_id, state=state, limit=limit, offset=offset)
     with _open(store_path) as store:
-        total = store.count(correlation_id=correlation_id, state=state)
-        rows = store.list(correlation_id=correlation_id, state=state, limit=lim, offset=off)
+        # One deferred read transaction: count and page read the same snapshot,
+        # so a concurrent write cannot make total disagree with the page.
+        store.conn.execute("BEGIN")
+        try:
+            total = store.count(correlation_id=correlation_id, state=state)
+            rows = store.list(correlation_id=correlation_id, state=state, limit=lim, offset=off)
+        finally:
+            store.conn.execute("ROLLBACK")
     return {"tasks": rows, "total": total, "limit": lim, "offset": off}
 
 
@@ -123,6 +130,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": str(exc)}))
         return 1
     except ValueError:
+        print(json.dumps({"error": "E-INPUT: invalid integer parameter"}))
+        return 1
+    except OverflowError:
         print(json.dumps({"error": "E-INPUT: invalid integer parameter"}))
         return 1
     print(json.dumps(result))

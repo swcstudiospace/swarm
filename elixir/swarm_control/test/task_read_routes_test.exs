@@ -108,6 +108,10 @@ defmodule SwarmControl.TaskReadRoutesTest do
       assert bad.status == 400
       assert json_response(bad, 400)["error"] =~ "E-INPUT"
 
+      bad_negative = get(authed_conn(), "/api/tasks?limit=-5&offset=-1")
+      assert bad_negative.status == 400
+      assert json_response(bad_negative, 400)["error"] =~ "E-INPUT"
+
       missing = get(authed_conn(), "/api/tasks/T-nope/history")
       assert missing.status == 400
       assert json_response(missing, 400)["error"] =~ "E-INPUT"
