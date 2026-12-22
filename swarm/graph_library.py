@@ -18,8 +18,10 @@ similarity shapes against the existing :class:`GraphShape`; only a
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -305,6 +307,32 @@ def _deferred_message(operation: str) -> str:
 
 _PRIOR_RECORD_KEYS = frozenset({"source", "size", "archetypes", "wave_sizes", "depth", "outcome"})
 
+# Bounds on caller limits and on untrusted transport collections: a request
+# limit may never exceed _MAX_LIMIT, and a transport response is never
+# materialised beyond the requested limit (or _MAX_TRANSPORT_ITEMS when the
+# request carries no limit), so a broken/malicious transport cannot force
+# unbounded memory/CPU with a huge or infinite iterable.
+_MAX_LIMIT = 1000
+_MAX_TRANSPORT_ITEMS = 1000
+
+# Bounds on the free-text keys of a strict record. Source and archetype keys
+# flow downstream (TemplateResult.detail["prior_source"], shape consumers),
+# so -- like outcome keys -- they get a length/charset bound instead of an
+# unbounded attacker-controlled text channel: identifier characters only,
+# no whitespace or control characters that could smuggle prompt text.
+_MAX_SOURCE_LENGTH = 128
+_MAX_ARCHETYPE_LENGTH = 128
+_SOURCE_TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+_ARCHETYPE_TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@:-]*")
+
+
+def _is_bounded_token(value: Any, max_length: int, pattern: re.Pattern[str]) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= max_length
+        and pattern.fullmatch(value) is not None
+    )
+
 # The only numeric outcome counter keys a strict prior-graph record may
 # carry. Anything else (``status``/``brief``/``notes``/... or an arbitrary
 # key) is text-bearing or unknown by definition and is refused, so an
@@ -343,18 +371,34 @@ def _finite_nonneg_number(value: Any) -> bool:
     return math.isfinite(value) and value >= 0
 
 
-def _materialize(value: Any, operation: str, what: str) -> tuple[Any, ...]:
-    """Tuple-ise an untrusted collection or raise typed E-CONTRACT."""
+def _materialize(value: Any, operation: str, what: str, max_items: int) -> tuple[Any, ...]:
+    """Tuple-ise an untrusted collection, bounded, or raise typed E-CONTRACT.
+
+    Iteration stops after ``max_items + 1`` items (never ``tuple(value)`` on
+    an unbounded iterable), so a huge or infinite transport iterable fails
+    loudly instead of consuming unbounded memory/CPU.
+    """
     if value is None or isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
         raise PriorGraphRecordError(
             f"{operation}: transport returned malformed {what}: {value!r}"
         )
     try:
-        return tuple(value)
-    except TypeError as exc:
+        items = tuple(itertools.islice(value, max_items + 1))
+    except Exception as exc:
         raise PriorGraphRecordError(
             f"{operation}: transport returned malformed {what}: {value!r}"
         ) from exc
+    if len(items) > max_items:
+        raise PriorGraphRecordError(
+            f"{operation}: transport returned more than {max_items} {what} "
+            "(exceeds the requested limit / maximum)"
+        )
+    return items
+
+
+def _effective_cap(limit: int | None) -> int:
+    """Item cap for a transport collection: the request limit, else the max."""
+    return _MAX_TRANSPORT_ITEMS if limit is None else limit
 
 
 def shape_to_record(shape: GraphShape) -> dict[str, Any]:
@@ -390,21 +434,35 @@ def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
             f"prior-graph record fields must be exactly {sorted(_PRIOR_RECORD_KEYS)}, got {sorted(keys, key=repr)}"
         )
     source = record["source"]
-    if not isinstance(source, str) or not source.strip():
-        raise PriorGraphRecordError("prior-graph record: source must be a non-empty string")
+    if not _is_bounded_token(source, _MAX_SOURCE_LENGTH, _SOURCE_TOKEN_RE):
+        raise PriorGraphRecordError(
+            f"prior-graph record: source must be a string of at most {_MAX_SOURCE_LENGTH} "
+            "identifier characters ([A-Za-z0-9._-]), got "
+            f"{source!r}" if not isinstance(source, str) or len(source) <= 64 else
+            f"prior-graph record: source must be a string of at most {_MAX_SOURCE_LENGTH} identifier characters ([A-Za-z0-9._-])"
+        )
     size = _nonneg_int(record["size"], "size")
     depth = _nonneg_int(record["depth"], "depth")
     archetypes_raw = record["archetypes"]
     if not isinstance(archetypes_raw, Mapping):
         raise PriorGraphRecordError("prior-graph record: archetypes must be a mapping")
+    if len(archetypes_raw) > _MAX_TRANSPORT_ITEMS:
+        raise PriorGraphRecordError("prior-graph record: archetypes exceeds the maximum item count")
     archetypes: dict[str, int] = {}
     for key, value in archetypes_raw.items():
-        if not isinstance(key, str) or not key.strip():
-            raise PriorGraphRecordError(f"prior-graph record: archetype key must be a non-empty string, got {key!r}")
+        if not _is_bounded_token(key, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
+            raise PriorGraphRecordError(
+                "prior-graph record: archetype key must be a string of at most "
+                f"{_MAX_ARCHETYPE_LENGTH} identifier characters ([A-Za-z0-9._@:-]), got {key!r}"
+                if not isinstance(key, str) or len(key) <= 64 else
+                f"prior-graph record: archetype key must be a string of at most {_MAX_ARCHETYPE_LENGTH} identifier characters ([A-Za-z0-9._@:-])"
+            )
         archetypes[key] = _nonneg_int(value, f"archetypes[{key!r}]")
     wave_raw = record["wave_sizes"]
     if not isinstance(wave_raw, (list, tuple)):
         raise PriorGraphRecordError("prior-graph record: wave_sizes must be a list of ints")
+    if len(wave_raw) > _MAX_TRANSPORT_ITEMS:
+        raise PriorGraphRecordError("prior-graph record: wave_sizes exceeds the maximum item count")
     wave_sizes = tuple(_nonneg_int(v, "wave_sizes[]") for v in wave_raw)
     outcome_raw = record["outcome"]
     if not isinstance(outcome_raw, Mapping) or not all(isinstance(k, str) for k in outcome_raw):
@@ -520,8 +578,8 @@ class PriorGraphSimilarityResponse:
 def _check_limit(limit: int | None, operation: str) -> None:
     if limit is None:
         return
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-        raise PriorGraphInputError(f"{operation}: limit must be a positive int or None, got {limit!r}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _MAX_LIMIT:
+        raise PriorGraphInputError(f"{operation}: limit must be a positive int at most {_MAX_LIMIT} or None, got {limit!r}")
 
 
 def _check_list_request(request: Any) -> PriorGraphListRequest:
@@ -596,7 +654,7 @@ class FixturePriorGraphTransport:
 
     def __init__(self, records: Iterable[GraphShape | Mapping[str, Any]] = ()) -> None:
         shapes: list[GraphShape] = []
-        for record in _materialize(records, "FixturePriorGraphTransport", "records"):
+        for record in _materialize(records, "FixturePriorGraphTransport", "records", _MAX_TRANSPORT_ITEMS):
             if isinstance(record, GraphShape):
                 shapes.append(_validate_shape_strict(record, "FixturePriorGraphTransport"))
             else:
@@ -639,16 +697,23 @@ class PriorGraphClient:
         self.transport = transport
 
     @staticmethod
-    def _checked_shapes(shapes: Any, operation: str) -> tuple[GraphShape, ...]:
+    def _checked_shapes(shapes: Any, operation: str, limit: int | None = None) -> tuple[GraphShape, ...]:
         return tuple(
             _validate_shape_strict(shape, operation)
-            for shape in _materialize(shapes, operation, "shapes")
+            for shape in _materialize(shapes, operation, "shapes", _effective_cap(limit))
         )
 
     @staticmethod
-    def _validated_ranked(response: Any) -> tuple[PriorGraphSimilarity, ...]:
+    def _validated_ranked(
+        response: Any,
+        archetype_mix: Any,
+        size_band: Any,
+        limit: int | None = None,
+    ) -> tuple[PriorGraphSimilarity, ...]:
+        mix = _normalize_mix(archetype_mix)
+        lo, hi = _band_range(size_band)
         ranked: list[PriorGraphSimilarity] = []
-        for hit in _materialize(getattr(response, "ranked", None), "similarity", "ranked"):
+        for hit in _materialize(getattr(response, "ranked", None), "similarity", "ranked", _effective_cap(limit)):
             if not isinstance(hit, PriorGraphSimilarity):
                 raise PriorGraphRecordError("similarity: transport returned a malformed ranked hit")
             validated_shape = _validate_shape_strict(hit.shape, "similarity")
@@ -662,16 +727,21 @@ class PriorGraphClient:
                 score = float(hit.score)
             except (OverflowError, ValueError) as exc:
                 raise PriorGraphRecordError(f"similarity: hit score must be finite, got {hit.score!r}") from exc
-            if not math.isfinite(score) or score < 0:
-                raise PriorGraphRecordError(f"similarity: hit score must be finite and non-negative, got {hit.score!r}")
-            ranked.append(PriorGraphSimilarity(shape=validated_shape, score=score))
+            if not math.isfinite(score):
+                raise PriorGraphRecordError(f"similarity: hit score must be finite, got {hit.score!r}")
+            expected = _score(mix, lo, hi, validated_shape)
+            if score != expected:
+                raise PriorGraphRecordError(
+                    f"similarity: hit score {score!r} does not match recomputed score {expected!r} for source {validated_shape.source!r}"
+                )
+            ranked.append(PriorGraphSimilarity(shape=validated_shape, score=float(expected)))
         return tuple(ranked)
 
     def list_priors(self, request: PriorGraphListRequest) -> PriorGraphListResponse:
         _check_list_request(request)
         response = self.transport.list_priors(request)
         return PriorGraphListResponse(
-            shapes=self._checked_shapes(getattr(response, "shapes", None), "list_priors")
+            shapes=self._checked_shapes(getattr(response, "shapes", None), "list_priors", request.limit)
         )
 
     def history(self, request: PriorGraphHistoryRequest) -> PriorGraphHistoryResponse:
@@ -695,7 +765,7 @@ class PriorGraphClient:
     def similarity(self, request: PriorGraphSimilarityRequest) -> PriorGraphSimilarityResponse:
         _check_similarity_request(request)
         response = self.transport.similarity(request)
-        ranked = self._validated_ranked(response)
+        ranked = self._validated_ranked(response, request.archetype_mix, request.size_band, request.limit)
         keys = [(hit.score, _shape_sort_key(hit.shape)) for hit in ranked]
         if keys != sorted(keys):
             raise PriorGraphRecordError(
@@ -715,7 +785,7 @@ class PriorGraphClient:
         """
         request = PriorGraphSimilarityRequest(archetype_mix, size_band)
         _check_similarity_request(request)
-        ranked = self._validated_ranked(self.transport.similarity(request))
+        ranked = self._validated_ranked(self.transport.similarity(request), archetype_mix, size_band)
         if not ranked:
             return TemplateResult(
                 found=False,

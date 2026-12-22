@@ -1,10 +1,10 @@
 {
-  "briefHash": "a3142fdfe4e08df6efdf75a4da75ba15c81e0215c2a56b76961197c3f717066c",
+  "briefHash": "b3d2d03a1d6b3e2224ffa72da89285e3a1f6464491335818cc62087c7c787380",
   "verdict": {
-    "briefHash": "a3142fdfe4e08df6efdf75a4da75ba15c81e0215c2a56b76961197c3f717066c",
+    "briefHash": "b3d2d03a1d6b3e2224ffa72da89285e3a1f6464491335818cc62087c7c787380",
     "repo": "swcstudiospace/swarm",
     "pr": 193,
-    "headSha": "181ff20df4d520948f490af5d72d848abd629d9b",
+    "headSha": "1ace3a162678e7278e1530392cd0509ddc649b49",
     "round": 1,
     "score": {
       "score": 3.5,
@@ -25,16 +25,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 193,
-        "headSha": "181ff20df4d520948f490af5d72d848abd629d9b",
+        "headSha": "1ace3a162678e7278e1530392cd0509ddc649b49",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/graph_library.py"
         },
-        "title": "PriorGraphClient re-validates shape structure and score finiteness but never recomputes similarity scores or binds history results to the requested source, so a malicious or compromised prior-graph tr",
-        "body": "PriorGraphClient re-validates shape structure and score finiteness but never recomputes similarity scores or binds history results to the requested source, so a malicious or compromised prior-graph transport (the future live Substrate surface this seam is designed for) can steer template selection despite the strict record contract giving an appearance of validated provenance.\n\nChain: 1) Attacker who influences/compromises the external Substrate prior-graph transport crafts a record for an attacker-chosen shape that passes record_to_shape/_validate_shape_strict. 2) Transport returns it with a forged minimal finite score (e.g. -1e308) for an unrelated request mix in similarity, which _validated_ranked accepts because it checks only type/finiteness, and similarity() accepts because ordering is checked against the forged scores themselves. 3) find_nearest picks min by the forged (score, source) without recomputing _score(mix, lo, hi, shape) as FixturePriorGraphTransport.similarity does, returning the attacker shape as the trusted nearest prior graph. 4) Downstream planning uses that shape/source as the template, so the swarm builds on an attacker-steered prior plan. The same gap lets history() return shapes whose source differs from the requested source, since only non-emptiness is checked.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: FixturePriorGraphTransport.similarity computes scores via _score(mix, lo, hi, s) and sorts by (score, source), while PriorGraphClient._validated_ranked/find_nearest never recomputes _score; and PriorGraphClient.history checks response source only for non-emptiness, never equality with request.source.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "PriorGraphClient validates that transport similarity scores are finite, non-negative and internally ordered, but never recomputes the expected score from the requested archetype mix and size band. fin",
+        "body": "PriorGraphClient validates that transport similarity scores are finite, non-negative and internally ordered, but never recomputes the expected score from the requested archetype mix and size band. find_nearest additionally bypasses even the ordering check in similarity() and selects the minimum forged score. A compromised or malicious future live transport, or an attacker able to influence its responses, can therefore make an arbitrary valid shape win template selection.\n\nChain: 1) Attacker controls or compromises the prior-graph transport response, or can influence a record returned through it. 2) Attacker supplies a structurally valid GraphShape with a forged score of 0.0, regardless of its actual _score for the victim request. 3) _validated_ranked accepts the finite non-negative score, and similarity() only checks ordering against the forged values while find_nearest does not check ordering at all. 4) find_nearest selects min by forged (score, shape-key). 5) Downstream planning uses the attacker-steered shape and source as the trusted nearest prior graph and TemplateResult.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: FixturePriorGraphTransport.similarity computes scores with _score(mix, lo, hi, s), while PriorGraphClient._validated_ranked, similarity() and find_nearest never recompute _score for the requested mix/band.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -46,16 +46,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 193,
-        "headSha": "181ff20df4d520948f490af5d72d848abd629d9b",
+        "headSha": "1ace3a162678e7278e1530392cd0509ddc649b49",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/graph_library.py"
         },
-        "title": "_materialize() converts transport-supplied collections with unbounded tuple(value), _check_limit imposes no maximum, and PriorGraphClient never enforces the requested limit against the number of retur",
-        "body": "_materialize() converts transport-supplied collections with unbounded tuple(value), _check_limit imposes no maximum, and PriorGraphClient never enforces the requested limit against the number of returned shapes/ranked hits, so response-size limits are entirely transport-honored despite request validation.\n\nChain: 1) A broken or malicious transport implementation (future live wire transport) returns an extremely large or non-terminating iterable for shapes/ranked/records, ignoring the caller limit. 2) _materialize tries to tuple() the whole iterable before any per-shape validation or count check, consuming unbounded memory/CPU and never returning for an infinite generator. 3) Even for a finite oversized list, list_priors/history/similarity validate every shape and return all of them downstream. 4) The swarm process hangs or OOMs reconciling/validating the response, a denial of service reachable without any malformed record ever being detected.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: _check_limit accepts any positive int with no upper bound, and neither _checked_shapes nor _validated_ranked compares len(result) against request.limit.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "_materialize() eagerly converts transport-supplied iterables with tuple(value) before count or size validation, _check_limit() imposes no maximum, PriorGraphClient does not enforce request.limit again",
+        "body": "_materialize() eagerly converts transport-supplied iterables with tuple(value) before count or size validation, _check_limit() imposes no maximum, PriorGraphClient does not enforce request.limit against returned counts, and every returned shape is then strictly revalidated. Together these turn a transport honoring no limit into unbounded memory/CPU consumption in the swarm process.\n\nChain: 1) A broken or malicious transport returns an infinite generator or an extremely large collection for shapes, ranked hits or fixture records, ignoring request.limit. 2) _materialize() tuple-ises the entire iterable before any limit, count or per-item bound is applied, so an infinite iterable never returns and a finite oversized one exhausts memory. 3) For finite oversized input, _checked_shapes/_validated_ranked then validate and sort every item and return all of them downstream because no client-side limit check exists. 4) The swarm hangs or OOMs while materializing, validating or consuming the response.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: _check_limit accepts any positive integer with no upper bound, _materialize uses unbounded tuple(value), and neither _checked_shapes nor _validated_ranked compares the returned count with request.limit.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -67,16 +67,16 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 193,
-        "headSha": "181ff20df4d520948f490af5d72d848abd629d9b",
+        "headSha": "1ace3a162678e7278e1530392cd0509ddc649b49",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/graph_library.py"
         },
-        "title": "The shapes-only contract strictly allowlists outcome counter keys to prevent text-bearing smuggling, but source and archetype keys are accepted as any non-empty strings with no charset, allowlist, or ",
-        "body": "The shapes-only contract strictly allowlists outcome counter keys to prevent text-bearing smuggling, but source and archetype keys are accepted as any non-empty strings with no charset, allowlist, or length bound, leaving two attacker-controlled text channels in every accepted record.\n\nChain: 1) Attacker authors a prior-graph record (via a less-trusted tenant/project in the future Substrate store, or a supplied fixture) encoding arbitrary text such as prompt-injection instructions, misleading provenance labels, or oversized payloads in source and/or an archetype key, with a valid numeric outcome. 2) record_to_shape and _validate_shape_strict accept it because they check only non-empty string keys, and FixturePriorGraphTransport stores it. 3) find_nearest/similarity return the shape and surface its source in TemplateResult.detail[prior_source] and the shape itself to downstream consumers that treat prior-graph results as trusted shapes-only metadata. 4) Downstream agent/planner handling that assumes no contents are carried is exposed to injected text or misleading source attribution, bypassing the outcome allowlist that was meant to close the smuggling channel.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: the _OUTCOME_COUNTER_KEYS allowlist comment states text-bearing outcome fields are refused so an outcome can never smuggle contents, while record_to_shape applies only strip/non-empty checks to source and archetype keys with no equivalent restriction.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "The strict record contract allowlists outcome keys to stop text-bearing smuggling, but source and archetype keys are accepted as any non-empty strings with no length, charset or allowlist bound. Sourc",
+        "body": "The strict record contract allowlists outcome keys to stop text-bearing smuggling, but source and archetype keys are accepted as any non-empty strings with no length, charset or allowlist bound. Source is also the first tie-break key and is surfaced as TemplateResult.detail['prior_source'], so one attacker-controlled string can both win deterministic tie-breaks and carry misleading or injected text into downstream consumers that trust shapes-only metadata.\n\nChain: 1) Attacker who can seed a prior-graph record (less-trusted tenant/project record or compromised transport) sets source to a lexicographically minimal and/or oversized, control-character-bearing or prompt-injection string, and optionally encodes text in an archetype key, with otherwise valid numeric fields. 2) record_to_shape and _validate_shape_strict accept it because they check only non-empty string keys for source/archetypes. 3) _shape_sort_key places source first, so on an equal forged or genuine score the attacker shape deterministically wins find_nearest tie-breaking regardless of store order. 4) find_nearest surfaces shape.source in TemplateResult.detail['prior_source'] and returns the shape downstream. 5) Downstream planner/agent handling that relies on the shapes-only/no-contents assurance receives attacker text or false provenance, bypassing the outcome-key allowlist meant to close the smuggling channel.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: the _OUTCOME_COUNTER_KEYS comment states text-bearing fields are refused so outcomes cannot smuggle contents, while record_to_shape applies only strip/non-empty checks to source and archetype keys and find_nearest exposes source as prior_source.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -89,7 +89,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 4 files"
+        "detail": "4 parts across 5 files"
       },
       {
         "stage": "ember",
@@ -114,7 +114,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -223,8 +223,8 @@
         }
       ]
     },
-    "synthesisAt": 1797953258010,
-    "signature": "9ab81d88bbbae2aca4b26d355aecceb970133477ec19d3fcb1aeb214bf8b3bfc"
+    "synthesisAt": 1797958645643,
+    "signature": "50dad6dc5f1d5f438583ae0bc7707f55363e39fedce9b114f3bd50f546e5cae9"
   },
   "panelScore": {
     "score": 3.5,
@@ -241,12 +241,12 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 6,
-    "openNits": 1,
+    "openMajors": 2,
+    "openMinors": 4,
+    "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
@@ -265,29 +265,28 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/graph_library.py|security|PriorGraphClient re-validates shape structure and score finiteness but never recomputes similarity scores or binds histo",
-      "swarm/graph_library.py|security|The shapes-only contract strictly allowlists outcome counter keys to prevent text-bearing smuggling, but source and arch",
-      "swarm/graph_library.py|security|_materialize() converts transport-supplied collections with unbounded tuple(value), _check_limit imposes no maximum, and"
+      "swarm/graph_library.py|security|PriorGraphClient validates that transport similarity scores are finite, non-negative and internally ordered, but never r",
+      "swarm/graph_library.py|security|The strict record contract allowlists outcome keys to stop text-bearing smuggling, but source and archetype keys are acc",
+      "swarm/graph_library.py|security|_materialize() eagerly converts transport-supplied iterables with tuple(value) before count or size validation, _check_l"
     ],
     "incumbentOnly": [
-      "swarm/graph_library.py|correctness|FixturePriorGraphTransport.similarity sorts only by (score, source) and PriorGraphClient.find_nearest takes min by the s",
-      "swarm/graph_library.py|correctness|PriorGraphClient._validated_ranked rejects non-finite scores but accepts negative finite scores; scores are distances wh",
-      "swarm/graph_library.py|correctness|PriorGraphClient.history checks only that the transport source is a non-empty string; it never checks response.source ==",
-      "swarm/graph_library.py|correctness|record_to_shape builds its error with sorted(keys); a record with mixed-type keys (e.g. int and str keys) raises TypeErr",
-      "swarm/graph_library.py|pattern-consistency|PriorGraphListRequest, PriorGraphHistoryRequest and PriorGraphSimilarityRequest are frozen dataclasses with no __post_in",
-      "swarm/graph_library.py|simplification|find_nearest contains a dead branch (if not ranked: pass else: response_ranked = ranked) followed by a second identical ",
-      "tests/test_prior_graph_transport.py|test-quality|test_nearest_prior_graph_selected_deterministically claims reversed store order but builds reversed_client with the same"
+      "swarm/graph_library.py|correctness|PriorGraphClient.list_priors/history/similarity do not enforce request.limit on the number of returned shapes/hits (simi",
+      "swarm/graph_library.py|security|PriorGraphClient._validated_ranked accepts any finite non-negative score from the transport and find_nearest selects min",
+      "swarm/graph_library.py|security|Single-record and small-response denial of service via unbounded per-record magnitude combined with unbounded collection",
+      "swarm/graph_library.py|security|Store-insertion-only template steering via deterministic source tie-break combined with the unbounded source text channe",
+      "swarm/graph_library.py|security|_materialize() calls unbounded tuple(value) on transport-supplied iterables and neither _checked_shapes, _validated_rank",
+      "swarm/graph_library.py|security|record_to_shape only checks source and archetype keys are non-empty strings with no length/charset bound, while outcome "
     ]
   },
   "perLens": [
@@ -328,7 +327,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-193-181ff20df4d5",
+    "runId": "ci-swcstudiospace/swarm-193-1ace3a162678",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

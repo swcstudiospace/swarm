@@ -174,3 +174,62 @@ def test_invalid_requests_are_typed_e_input():
         transport.list_priors(PriorGraphListRequest(limit=0))
     with pytest.raises(PriorGraphInputError):
         transport.similarity(PriorGraphSimilarityRequest({"req": 1}, "s", limit=-1))
+
+
+def test_forged_transport_score_refused():
+    shape = _shape("textual", ["req.spec"] + ["docs.bundle"] * 5)
+    class Forged:
+        def similarity(self, request):
+            return PriorGraphSimilarityResponse(ranked=(PriorGraphSimilarity(shape=shape, score=0.0),))
+    with pytest.raises(PriorGraphRecordError):
+        PriorGraphClient(Forged()).similarity(PriorGraphSimilarityRequest({"req": 2, "design": 1, "code": 3}, "m"))
+    with pytest.raises(PriorGraphRecordError):
+        PriorGraphClient(Forged()).find_nearest({"req": 2, "design": 1, "code": 3}, "m")
+
+
+def test_transport_limit_and_max_enforced():
+    shape = _shape("ok", ["req.spec"])
+    class OverLimit:
+        def list_priors(self, request):
+            return PriorGraphListResponse(shapes=(shape, shape))
+        def similarity(self, request):
+            return PriorGraphSimilarityResponse(ranked=(PriorGraphSimilarity(shape=shape, score=0.6),) * 2)
+    client = PriorGraphClient(OverLimit())
+    with pytest.raises(PriorGraphRecordError):
+        client.list_priors(PriorGraphListRequest(limit=1))
+    with pytest.raises(PriorGraphRecordError):
+        client.similarity(PriorGraphSimilarityRequest({"req": 1}, "s", limit=1))
+    with pytest.raises(PriorGraphInputError):
+        PriorGraphListRequest(limit=1001)
+    with pytest.raises(PriorGraphInputError):
+        PriorGraphSimilarityRequest({"req": 1}, "s", limit=10**9)
+
+
+def test_infinite_transport_iterable_refused_without_hanging():
+    import itertools
+    shape = _shape("ok", ["req.spec"])
+    class Infinite:
+        def list_priors(self, request):
+            return PriorGraphListResponse(shapes=itertools.repeat(shape))
+        def history(self, request):
+            return PriorGraphHistoryResponse(source=request.source, shapes=itertools.repeat(shape))
+    client = PriorGraphClient(Infinite())
+    with pytest.raises(PriorGraphRecordError):
+        client.list_priors(PriorGraphListRequest(limit=2))
+    with pytest.raises(PriorGraphRecordError):
+        client.history(PriorGraphHistoryRequest("ok"))
+
+
+def test_source_and_archetype_length_charset_bounded():
+    base = {"source": "ok", "size": 1, "archetypes": {"req": 1}, "wave_sizes": [1], "depth": 1, "outcome": {"status": "unknown"}}
+    for mutated in (
+        {**base, "source": "x" * 129},
+        {**base, "source": "bad source"},
+        {**base, "source": "bad\nignore-previous-instructions"},
+        {**base, "archetypes": {"bad archetype": 1}},
+        {**base, "archetypes": {"x" * 129: 1}},
+        {**base, "archetypes": {"a\nb": 1}},
+    ):
+        with pytest.raises(PriorGraphRecordError):
+            record_to_shape(mutated)
+    assert record_to_shape({**base, "source": "x" * 128}).source == "x" * 128
