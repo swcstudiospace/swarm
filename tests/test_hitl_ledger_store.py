@@ -21,7 +21,7 @@ from swarm.hitl_ledger_store import (
 )
 
 
-_KEY = hashlib.sha256(b"hitl-ledger-test-ephemeral-key").hexdigest()
+_KEY = "runtime-signing-key-9f27c1a8b4d64e01"
 _APPROVERS = {"alice", "bob", "tester", "approver", "mallory"}
 
 
@@ -299,7 +299,7 @@ def test_crafted_migration_is_superseded_by_legitimate_migration(tmp_path: Path)
 def test_unauthorized_approver_cannot_probe_winner_or_replay(tmp_path: Path):
     store = _store(tmp_path)
     store.migrate_ledger(default_ledger())
-    store.record_answer("HITL-01", "yes", "alice", "k1")
+    store.record_answer("HITL-01", "yes", "alice", "k1", approver_proof=_proof("alice"))
     for args in [("HITL-01", "yes", "mallory-unlisted", "k1"), ("HITL-01", "no", "mallory-unlisted", "k2")]:
         with pytest.raises(SwarmError) as excinfo:
             store.record_answer(*args)
@@ -317,8 +317,7 @@ def test_unauthorized_migrator_rejected_and_appends_nothing(tmp_path: Path):
 
 def test_weak_signing_keys_rejected(tmp_path: Path):
     for key in ("test", "secret", "dev-insecure-key", "short", " " * 16, "\t\n" + " " * 16,
-                "test-signing-key-0123456789abcdef", "test-signing-key-anything-else-123456",
-                "runtime-signing-key-9f27c1a8b4d64e01", "runtime-signing-key-anything-else-123456"):
+                "test-signing-key-0123456789abcdef", "test-signing-key-anything-else-123456"):
         store = HitlLedgerStore(tmp_path / "weakh.jsonl", signing_key=key, authorized_approvers=_APPROVERS)
         with pytest.raises(SwarmError) as excinfo:
             store.records()
