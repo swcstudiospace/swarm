@@ -1,0 +1,124 @@
+"""U10: graph-quality findings as phase-exit guards — sign/verify/refuse (ephemeral keys only)."""
+from __future__ import annotations
+
+import pytest
+
+from swarm.errors import ErrorCode
+from swarm.graph_finding_guard import (
+    GraphFindingGuardError,
+    anchor_signed_finding,
+    require_phase_exit,
+    sign_finding,
+    verify_finding,
+)
+from swarm.hitl_ledger_store import AnswerRequest
+
+# Ephemeral per-test keys: never production values, never the public dev key.
+_KEY = b"u10-ephemeral-key-0123456789ab"
+_OTHER_KEY = b"u10-other-ephemeral-key-9876"
+
+
+def _finding(fid: str = "GQ-1") -> dict:
+    return {"id": fid, "severity": "info", "summary": "graph is clean"}
+
+
+def test_valid_signed_finding_exits_clean():
+    signed = sign_finding(_finding(), key=_KEY)
+    assert verify_finding(signed, key=_KEY)
+    receipt = require_phase_exit([signed], key=_KEY)
+    assert receipt.verified_finding_ids == ("GQ-1",)
+    assert receipt.anchored is False
+    # Empty findings exit clean (vacuous); input was not mutated by signing.
+    assert require_phase_exit([], key=_KEY).verified_finding_ids == ()
+
+
+def test_signing_does_not_mutate_input_and_strips_old_sig():
+    finding = _finding()
+    signed = sign_finding(finding, key=_KEY)
+    assert "sig" not in finding and "key_id" not in finding
+    assert sign_finding({"sig": "stale", **_finding()}, key=_KEY)["sig"] == signed["sig"]
+
+
+def test_tampered_body_refused_typed():
+    signed = sign_finding(_finding(), key=_KEY)
+    tampered = {**signed, "summary": "graph is clean!"}
+    assert not verify_finding(tampered, key=_KEY)
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit([tampered], key=_KEY)
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    assert excinfo.value.finding_id == "GQ-1"
+    assert excinfo.value.reason == "tampered"
+
+
+def test_wrong_key_refused_typed():
+    signed = sign_finding(_finding(), key=_KEY)
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit([signed], key=_OTHER_KEY)
+    assert excinfo.value.finding_id == "GQ-1"
+    assert excinfo.value.reason == "key-mismatch"
+
+
+def test_missing_signature_refused_typed():
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit([_finding()], key=_KEY)
+    assert excinfo.value.finding_id == "GQ-1"
+    assert excinfo.value.reason == "missing-signature"
+
+
+def test_missing_id_refused_typed():
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit([{"severity": "info"}], key=_KEY)
+    assert excinfo.value.reason == "missing-id"
+
+
+def test_weak_or_missing_key_fails_closed(monkeypatch):
+    monkeypatch.delenv("SWARM_GRAPH_FINDING_KEY", raising=False)
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        sign_finding(_finding())
+    assert excinfo.value.code is ErrorCode.E_DEP
+    assert excinfo.value.reason == "missing-key"
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        sign_finding(_finding(), key=b"dev-insecure-key")
+    assert excinfo.value.reason == "weak-key"
+    with pytest.raises(GraphFindingGuardError):
+        verify_finding(sign_finding(_finding(), key=_KEY), key=b"short")
+
+
+def test_env_key_is_the_dedicated_concept(monkeypatch):
+    monkeypatch.setenv("SWARM_GRAPH_FINDING_KEY", _KEY.decode())
+    signed = sign_finding(_finding())
+    assert require_phase_exit([signed]).verified_finding_ids == ("GQ-1",)
+
+
+class _FakeHitlClient:
+    """Records AnswerRequest calls through the real HITL client seam shape."""
+
+    def __init__(self) -> None:
+        self.requests: list[AnswerRequest] = []
+
+    def record_answer(self, request: AnswerRequest) -> AnswerRequest:
+        self.requests.append(request)
+        return request
+
+
+def test_verified_findings_anchor_through_hitl_client_seam():
+    signed = sign_finding(_finding(), key=_KEY)
+    client = _FakeHitlClient()
+    receipt = require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice")
+    assert receipt.anchored is True
+    assert len(client.requests) == 1
+    request = client.requests[0]
+    assert request.item_id == "graph-finding:GQ-1"
+    assert request.answer == f"sig:{signed['sig']}"
+    assert request.approver == "alice"
+    assert request.idempotency_key.startswith("graph-finding:GQ-1:")
+
+
+def test_anchor_requires_verified_signed_finding_and_approver():
+    client = _FakeHitlClient()
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        anchor_signed_finding(_finding(), client=client, approver="alice")
+    assert excinfo.value.reason == "missing-signature"
+    signed = sign_finding(_finding(), key=_KEY)
+    with pytest.raises(GraphFindingGuardError):
+        require_phase_exit([signed], key=_KEY, hitl_client=client)

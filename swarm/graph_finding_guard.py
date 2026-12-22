@@ -1,0 +1,267 @@
+"""Graph-quality findings as phase-exit guards: sign, verify, refuse tampering (U10).
+
+Data shape: a finding is a JSON object with a required non-empty string ``id``
+(the ``{"id", "severity", "summary"}`` shape produced across ``swarm.tools`` and
+consumed by ``swarm.graph_quality``); every other key is arbitrary JSON-encodable
+data. A signed finding adds ``key_id`` (a public fingerprint, sha256(key)[:16] —
+not secret) and ``sig`` (HMAC-SHA256 hex over the canonical JSON of the finding
+without ``sig``).
+
+Signing primitive: ``swarm.envelope`` fits whole envelopes and takes its key from
+the environment only, so it cannot express caller-supplied keys or a wrong-key
+refusal for a bare finding. This module therefore follows the
+``swarm.hitl_ledger_store`` pattern instead: stdlib HMAC-SHA256 over canonical
+JSON (``sort_keys``, compact separators), key supplied by the caller.
+
+Key concept (HITL-04 binding): a *dedicated* graph-finding key — explicit ``key``
+argument, else ``SWARM_GRAPH_FINDING_KEY`` only. No fallback to the generic
+signing key or the public dev key (no cross-purpose reuse, nothing checked in;
+tests use ephemeral keys). Missing/short/known-weak keys fail closed (``E-DEP``).
+
+Legacy unsigned findings are refused by default: there is no grandfathering and
+no opt-out flag — sign at production time with the dedicated key.
+
+Phase exit: :func:`require_phase_exit` verifies every finding and raises the
+typed :class:`GraphFindingGuardError` (``E-POLICY``) naming the finding id and
+reason on unsigned / mismatched-key / tampered input. Severity judgement stays
+with the existing gates; this guard only proves findings are authentic.
+Optionally, verified findings are anchored through the existing HITL ledger
+client seam (``HitlLedgerClient.record_answer``) — no new write path, and the
+seam's constraint (the item must already exist in the store) is inherited.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from .errors import ErrorCode, SwarmError
+
+if TYPE_CHECKING:  # typing only; the seam is duck-typed at runtime
+    from .hitl_ledger_store import HitlLedgerClient
+
+__all__ = [
+    "GRAPH_FINDING_KEY_ENV",
+    "GraphFindingGuardError",
+    "PhaseExitReceipt",
+    "anchor_signed_finding",
+    "canonical_finding_bytes",
+    "finding_key_id",
+    "require_phase_exit",
+    "sign_finding",
+    "verify_finding",
+]
+
+GRAPH_FINDING_KEY_ENV = "SWARM_GRAPH_FINDING_KEY"
+_MIN_KEY_LEN = 16
+_WEAK_KEYS = frozenset({
+    b"dev-insecure-key", b"test", b"secret", b"password", b"changeme",
+    b"test-signing-key", b"insecure", b"default", b"example",
+})
+_SIG_HEX_LEN = 64
+_HEXDIGITS = frozenset("0123456789abcdef")
+
+
+class GraphFindingGuardError(SwarmError):
+    """Phase-exit refusal (or key failure) naming the finding and the reason."""
+
+    def __init__(self, code: ErrorCode, message: str, *, finding_id: str = "", reason: str = "") -> None:
+        super().__init__(code, message)
+        self.finding_id = finding_id
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class PhaseExitReceipt:
+    """Verified finding ids admitted at phase exit, and whether they were anchored."""
+
+    verified_finding_ids: tuple[str, ...]
+    anchored: bool = False
+
+
+def _resolve_key(key: str | bytes | None) -> bytes:
+    raw: bytes | None
+    if isinstance(key, str):
+        try:
+            raw = key.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise GraphFindingGuardError(
+                ErrorCode.E_DEP, "fail-closed: graph-finding key cannot be encoded as UTF-8",
+                reason="weak-key") from exc
+    elif isinstance(key, bytes):
+        raw = key
+    elif key is None:
+        env = os.environ.get(GRAPH_FINDING_KEY_ENV) or ""
+        try:
+            raw = env.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise GraphFindingGuardError(
+                ErrorCode.E_DEP, "fail-closed: graph-finding key cannot be encoded as UTF-8",
+                reason="weak-key") from exc
+    else:
+        raise GraphFindingGuardError(
+            ErrorCode.E_INPUT, "graph-finding key must be str or bytes", reason="weak-key")
+    stripped = raw.strip()
+    if not stripped:
+        raise GraphFindingGuardError(
+            ErrorCode.E_DEP,
+            f"fail-closed: graph-finding signing key missing (pass key or set {GRAPH_FINDING_KEY_ENV})",
+            reason="missing-key")
+    if len(stripped) < _MIN_KEY_LEN or stripped.lower() in _WEAK_KEYS:
+        raise GraphFindingGuardError(
+            ErrorCode.E_DEP,
+            f"fail-closed: graph-finding signing key too short (<{_MIN_KEY_LEN} bytes) "
+            "or a known weak/public value",
+            reason="weak-key")
+    return raw
+
+
+def finding_key_id(key: str | bytes | None = None) -> str:
+    """Public fingerprint of the dedicated key: sha256(key)[:16] hex. Not secret."""
+    return hashlib.sha256(_resolve_key(key)).hexdigest()[:16]
+
+
+def _finding_id_of(finding: Any) -> str:
+    if isinstance(finding, dict):
+        value = finding.get("id")
+        if isinstance(value, str):
+            return value
+    return ""
+
+
+def _require_id(finding: Any) -> str:
+    fid = _finding_id_of(finding)
+    if not isinstance(finding, dict) or not fid.strip():
+        raise GraphFindingGuardError(
+            ErrorCode.E_POLICY,
+            f"graph finding {_finding_id_of(finding) or '<missing>'!r}: 'id' must be a non-empty string",
+            finding_id=fid, reason="missing-id")
+    return fid
+
+
+def canonical_finding_bytes(finding: dict[str, Any]) -> bytes:
+    """Canonical JSON of the finding without ``sig`` (the bytes that are signed)."""
+    body = {k: v for k, v in finding.items() if k != "sig"}
+    try:
+        return json.dumps(
+            body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise GraphFindingGuardError(
+            ErrorCode.E_POLICY,
+            f"graph finding {_finding_id_of(finding) or '<missing>'!r}: not JSON-encodable ({exc})",
+            finding_id=_finding_id_of(finding), reason="unencodable") from exc
+
+
+def _signature(finding: dict[str, Any], key_bytes: bytes) -> str:
+    return hmac.new(key_bytes, canonical_finding_bytes(finding), hashlib.sha256).hexdigest()
+
+
+def sign_finding(finding: dict[str, Any], *, key: str | bytes | None = None) -> dict[str, Any]:
+    """Return a signed copy of ``finding`` (input is not mutated; any old sig is dropped)."""
+    fid = _require_id(finding)
+    key_bytes = _resolve_key(key)
+    signed = {k: v for k, v in finding.items() if k != "sig"}
+    signed["key_id"] = hashlib.sha256(key_bytes).hexdigest()[:16]
+    signed["sig"] = _signature(signed, key_bytes)
+    return signed
+
+
+def _verify_reason(finding: Any, key_bytes: bytes) -> str:
+    """Empty string when valid, else the refusal reason."""
+    _require_id(finding)
+    sig = finding.get("sig")
+    if not isinstance(sig, str) or not sig:
+        return "missing-signature"
+    if finding.get("key_id") != hashlib.sha256(key_bytes).hexdigest()[:16]:
+        return "key-mismatch"
+    if len(sig) != _SIG_HEX_LEN or any(c not in _HEXDIGITS for c in sig):
+        return "tampered"
+    try:
+        expected = _signature(finding, key_bytes)
+    except GraphFindingGuardError:
+        return "unencodable"
+    return "" if hmac.compare_digest(sig, expected) else "tampered"
+
+
+def verify_finding(finding: dict[str, Any], *, key: str | bytes | None = None) -> bool:
+    """True only when ``finding`` carries a valid signature under the dedicated key."""
+    key_bytes = _resolve_key(key)
+    try:
+        return _verify_reason(finding, key_bytes) == ""
+    except GraphFindingGuardError:
+        return False
+
+
+def anchor_signed_finding(
+    signed_finding: dict[str, Any], *, client: HitlLedgerClient, approver: str,
+) -> Any:
+    """Anchor one verified finding through the existing HITL client seam.
+
+    Reuses ``HitlLedgerClient.record_answer`` unchanged (item
+    ``graph-finding:<id>``, answer ``sig:<sig>``, idempotency key derived from
+    id+signature, so re-anchoring the same finding is a deduped no-op). The
+    item must already exist in the store (the seam's inherited constraint);
+    the store's exactly-one answer rule applies.
+    """
+    from .hitl_ledger_store import AnswerRequest
+
+    fid = _require_id(signed_finding)
+    sig = signed_finding.get("sig")
+    if not isinstance(sig, str) or not sig:
+        raise GraphFindingGuardError(
+            ErrorCode.E_POLICY, f"graph finding {fid!r}: cannot anchor an unsigned finding",
+            finding_id=fid, reason="missing-signature")
+    return client.record_answer(AnswerRequest(
+        item_id=f"graph-finding:{fid}",
+        answer=f"sig:{sig}",
+        approver=approver,
+        idempotency_key=f"graph-finding:{fid}:{sig[:16]}",
+    ))
+
+
+def require_phase_exit(
+    findings: list[dict[str, Any]], *,
+    key: str | bytes | None = None,
+    hitl_client: HitlLedgerClient | None = None,
+    approver: str | None = None,
+) -> PhaseExitReceipt:
+    """Admit phase exit only when every finding is validly signed under the dedicated key.
+
+    Refuses loudly (typed error naming finding id + reason) on unsigned legacy
+    findings, mismatched-key findings, and tampered findings. An empty list
+    exits clean. When ``hitl_client`` is given, ``approver`` is required and
+    each verified finding is anchored via :func:`anchor_signed_finding`.
+    """
+    if hitl_client is not None and not (approver and approver.strip()):
+        raise GraphFindingGuardError(
+            ErrorCode.E_INPUT,
+            "anchoring verified findings requires an authorized approver identity",
+            reason="missing-approver")
+    key_bytes = _resolve_key(key)
+    verified: list[str] = []
+    for finding in findings:
+        fid = _finding_id_of(finding)
+        try:
+            reason = _verify_reason(finding, key_bytes)
+        except GraphFindingGuardError as exc:  # missing-id, raised with context already set
+            raise GraphFindingGuardError(
+                exc.code, f"phase exit refused: {exc}",
+                finding_id=exc.finding_id, reason=exc.reason) from exc
+        if reason:
+            raise GraphFindingGuardError(
+                ErrorCode.E_POLICY,
+                f"phase exit refused: graph finding {fid!r}: {reason}",
+                finding_id=fid, reason=reason)
+        verified.append(fid)
+    anchored = False
+    if hitl_client is not None:
+        assert approver is not None  # checked above
+        for finding in findings:
+            anchor_signed_finding(finding, client=hitl_client, approver=approver)
+        anchored = True
+    return PhaseExitReceipt(verified_finding_ids=tuple(verified), anchored=anchored)
