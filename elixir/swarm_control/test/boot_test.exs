@@ -82,4 +82,87 @@ defmodule SwarmControl.BootTest do
       Application.delete_env(:swarm_control, :native_version_payload)
     end
   end
+
+  # U17: golden-vector consumer over the single canonical file
+  # tests/fixtures/swarm_contract_vectors.json (repo root = ../../.. from this test dir).
+  defp contract_vectors do
+    Path.expand(Path.join(__DIR__, "../../../tests/fixtures/swarm_contract_vectors.json"))
+    |> File.read!()
+    |> Jason.decode!()
+  end
+
+  test "golden version_payload vectors match Boot.decode_version/1" do
+    vectors = contract_vectors()
+    assert vectors["schema"] == "swarm.contract_vectors.v1"
+
+    for vc <- vectors["version_payload"]["cases"] do
+      input = vc["input"]
+
+      case vc["elixir"]["result"] do
+        "ok" ->
+          assert Boot.decode_version(input) ==
+                   {:ok, %{api: input["api"], crate: input["crate"]}},
+                 "#{vc["id"]}: #{inspect(input)}"
+
+          if vc["expect"]["result"] == "ok" do
+            assert input["api"] == vc["expect"]["api"], vc["id"]
+            assert input["crate"] == vc["expect"]["crate"], vc["id"]
+            assert input["api"] == Boot.api_version(), vc["id"]
+          end
+
+        "error" ->
+          assert Boot.decode_version(input) == {:error, :version_mismatch},
+                 "#{vc["id"]}: #{inspect(input)}"
+      end
+    end
+  end
+
+  test "golden typed error wires round-trip by CODE prefix" do
+    vectors = contract_vectors()
+    known = ["E-INTERNAL", "E-INPUT", "E-POLICY", "E-NOTFOUND"]
+
+    for vc <- vectors["typed_errors"] do
+      wire = vc["wire"]
+
+      if vc["code"] do
+        assert String.starts_with?(wire, vc["code"] <> ": "), vc["id"]
+        assert String.slice(wire, String.length(vc["code"]) + 2, String.length(vc["message"])) ==
+                 vc["message"],
+               vc["id"]
+        assert vc["code"] <> ": " <> vc["message"] == wire, vc["id"]
+      else
+        assert vc["message"] == wire, vc["id"]
+        for code <- known do
+          refute String.starts_with?(wire, code <> ": "), vc["id"]
+        end
+      end
+    end
+  end
+
+  test "golden orch_status shapes carry the U22 required fields" do
+    vectors = contract_vectors()
+    section = vectors["orch_status_invoke"]
+
+    request_required =
+      ~w(mode agent script correlation db_path swarm_dir events tasks verdicts history)
+
+    for vc <- section["requests_valid"] do
+      for key <- request_required do
+        assert Map.has_key?(vc["input"], key), "#{vc["id"]}: missing #{key}"
+      end
+
+      assert vc["input"]["mode"] == vc["expect"]["mode"], vc["id"]
+      assert vc["input"]["agent"] == vc["expect"]["agent"], vc["id"]
+      assert vc["input"]["events"] == vc["expect"]["events"], vc["id"]
+    end
+
+    for vc <- section["reply_wire_valid"] do
+      assert Enum.sort(Map.keys(vc["input"])) == ["exit_code", "stdout"], vc["id"]
+    end
+
+    for vc <- section["errors"] do
+      assert Enum.sort(Map.keys(vc["input"])) == ["code", "details", "handling", "message"], vc["id"]
+      assert String.starts_with?(vc["input"]["message"], vc["input"]["code"] <> ": "), vc["id"]
+    end
+  end
 end
