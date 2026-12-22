@@ -109,19 +109,37 @@ impl fmt::Display for NifError {
 impl std::error::Error for NifError {}
 
 /// Bounded, escaped echo of an attacker-controlled value for error messages: control
-/// characters are escaped and the value is capped at 64 characters.
+/// characters are escaped and the total output (including the truncation marker) is
+/// capped at 64 bytes of the *escaped* form, so escapes such as `\n` or `\u{...}`
+/// cannot expand past the cap.
 fn echo_for_error(value: &str) -> String {
-    const MAX_ECHO_CHARS: usize = 64;
-    let mut out = String::with_capacity(MAX_ECHO_CHARS + 16);
-    let mut count = 0usize;
+    const MAX_ECHO_BYTES: usize = 64;
+    const MARKER: &str = "...(truncated)";
+    // Collect escaped units only until the cap is exceeded (bounded work/memory):
+    // each unit is at least 1 byte, so at most MAX_ECHO_BYTES + 1 units are kept.
+    let mut units: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    let mut truncated = false;
     for c in value.chars() {
-        if count >= MAX_ECHO_CHARS {
-            out.push_str("...(truncated)");
-            return out;
+        let escaped: String = c.escape_debug().collect();
+        total += escaped.len();
+        if total > MAX_ECHO_BYTES {
+            truncated = true;
+            break;
         }
-        out.extend(c.escape_debug());
-        count += 1;
+        units.push(escaped);
     }
+    if !truncated {
+        return units.concat();
+    }
+    let mut out = String::with_capacity(MAX_ECHO_BYTES);
+    for unit in &units {
+        if out.len() + unit.len() > MAX_ECHO_BYTES - MARKER.len() {
+            break;
+        }
+        out.push_str(unit);
+    }
+    out.push_str(MARKER);
     out
 }
 
@@ -347,6 +365,21 @@ mod tests {
         assert!(!msg.contains('\n'), "{msg:?}");
         assert!(!msg.contains(&"k".repeat(65)), "{msg}");
         assert!(msg.contains("...(truncated)"), "{msg}");
+
+        // Escaped-length cap: 64 newlines escape to 128 bytes, so the echo
+        // (before the marker) must stay within the 64-byte total bound.
+        for evil in ["\n".repeat(64), "\u{1}".repeat(64)] {
+            let wire = serde_json::json!({"api": evil, "crate": "1"}).to_string();
+            let err = VersionPayload::decode(&wire).expect_err("bad api must reject");
+            let echo = err
+                .to_string()
+                .strip_prefix("E-INPUT: unexpected api version: ")
+                .expect("message prefix")
+                .to_string();
+            assert!(echo.len() <= 64, "echo must be byte-capped: {echo:?}");
+            assert!(echo.ends_with("...(truncated)"), "{echo:?}");
+            assert!(!echo.contains('\n'), "newline must be escaped: {echo:?}");
+        }
     }
 
     #[test]

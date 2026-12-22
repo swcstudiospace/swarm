@@ -90,17 +90,35 @@ defmodule SwarmControl.Boot do
         _other -> :unknown
       end)
 
-    if Enum.sort(normalized_keys) == [:api, :crate] do
-      api = Map.get(payload, "api", Map.get(payload, :api))
-      crate = Map.get(payload, "crate", Map.get(payload, :crate))
-
-      if api == @api_version and is_binary(crate) and String.trim(crate) != "" do
-        {:ok, %{api: api, crate: crate}}
+    # Exactly one `api` and one `crate` key (string or atom form for each);
+    # any unknown key (collapsing to :unknown), duplicate normalized key, or
+    # missing key changes the sorted list or its length and is rejected here,
+    # before any value lookup — so the fetch below never has to choose between
+    # a string-keyed and an atom-keyed duplicate.
+    if map_size(payload) == 2 and Enum.sort(normalized_keys) == [:api, :crate] do
+      with {:ok, api} <- fetch_single(payload, "api", :api),
+           {:ok, crate} <- fetch_single(payload, "crate", :crate) do
+        if api == @api_version and is_binary(crate) and String.trim(crate) != "" do
+          {:ok, %{api: api, crate: crate}}
+        else
+          {:error, :version_mismatch}
+        end
       else
-        {:error, :version_mismatch}
+        :error -> {:error, :version_mismatch}
       end
     else
       {:error, :version_mismatch}
+    end
+  end
+
+  # Fetches the sole string- or atom-keyed value for `name`; if both forms are
+  # present the payload is ambiguous and fails closed (defense in depth — the
+  # exact-keys check above already rejects that shape).
+  defp fetch_single(payload, string_key, atom_key) do
+    case {Map.fetch(payload, string_key), Map.fetch(payload, atom_key)} do
+      {{:ok, value}, :error} -> {:ok, value}
+      {:error, {:ok, value}} -> {:ok, value}
+      _other -> :error
     end
   end
 

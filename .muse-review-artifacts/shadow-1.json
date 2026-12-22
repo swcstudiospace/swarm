@@ -1,10 +1,10 @@
 {
-  "briefHash": "e0d929b2314fa793599c5f6a7c37cf1c32c7dfacdb43c95954cd1a2b2915f404",
+  "briefHash": "2580ea3f9274f5c3fd905f4e1f9b254f38eb26afeeda114d30737ae3b28d160b",
   "verdict": {
-    "briefHash": "e0d929b2314fa793599c5f6a7c37cf1c32c7dfacdb43c95954cd1a2b2915f404",
+    "briefHash": "2580ea3f9274f5c3fd905f4e1f9b254f38eb26afeeda114d30737ae3b28d160b",
     "repo": "swcstudiospace/swarm",
     "pr": 191,
-    "headSha": "c299ed8733ea7e9b318742c61f18748e80394969",
+    "headSha": "0a76abc739991503a9e080eae73e90b5c10482ee",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 5 files"
+        "detail": "5 parts across 7 files"
       },
       {
         "stage": "ember",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1797953798063,
-    "signature": "b46053786c9b400e9bf0ed89df1771096ef86881f193994a977ecf62f653b5c4"
+    "synthesisAt": 1797960062072,
+    "signature": "6392290646250be79a7f88cdb220eaf35367d2342551780039f6b7cbbb1db69c"
   },
   "panelScore": {
     "score": 4,
@@ -181,13 +181,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 2,
-    "openNits": 0,
-    "minorDeduction": 1,
+    "openMajors": 0,
+    "openMinors": 1,
+    "openNits": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +205,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -217,9 +217,9 @@
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-nif-core/src/typed.rs|correctness|VersionPayload::decode parses with unbounded serde_json::from_str, bypassing this crate's documented input size/depth ca",
-      "crates/gsd-nif-core/src/typed.rs|security|Validation error messages echo attacker-controlled data verbatim and unbounded: format!(\"unexpected api version: {api}\")",
-      "elixir/swarm_control/lib/swarm_control/boot.ex|correctness|decode_version/1 does not enforce the v1 schema's exactly-two-keys rule that the Rust VersionPayload::decode enforces (u"
+      "crates/gsd-nif-core/src/typed.rs|correctness|echo_for_error counts chars before escaping but escape_debug can expand a single char to 4+ bytes (e.g. \\u{...}); loop c",
+      "elixir/swarm_control/lib/swarm_control/boot.ex|simplification|decode_version maps every unknown key to :unknown, so a payload with two distinct extra keys e.g. %{\"extra\"=>1,\"other\"=>",
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts unconditionally calls passthrough(\"orch_scorecard_v2\") with no validation that passthrou"
     ]
   },
   "perLens": [
@@ -260,7 +260,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-191-c299ed8733ea",
+    "runId": "ci-swcstudiospace/swarm-191-0a76abc73999",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
