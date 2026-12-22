@@ -8,13 +8,18 @@ from swarm.graph_library import (
     MISSING_SUBSTRATE_SURFACE,
     DeferredPriorGraphTransport,
     FixturePriorGraphTransport,
+    GraphShape,
     PriorGraphClient,
     PriorGraphDeferredError,
     PriorGraphHistoryRequest,
+    PriorGraphHistoryResponse,
     PriorGraphInputError,
     PriorGraphListRequest,
     PriorGraphRecordError,
+    PriorGraphSimilarity,
     PriorGraphSimilarityRequest,
+    PriorGraphSimilarityResponse,
+    record_to_shape,
     shape_of,
     shape_to_record,
 )
@@ -42,10 +47,11 @@ def test_nearest_prior_graph_selected_deterministically():
     result = client.find_nearest({"req": 2, "design": 1, "code": 3}, "m")
     assert result.found is True
     assert result.shape is not None and result.shape.source == "structural"
-    # Order-independent: reversed store order selects the same graph.
+    # Order-independent: reversed store order ([structural, textual], the
+    # reverse of _fixture()'s [textual, structural]) selects the same graph.
     reversed_client = PriorGraphClient(
-        FixturePriorGraphTransport([shape_to_record(_shape("textual", ["req.spec"] + ["docs.bundle"] * 5)),
-                                    shape_to_record(_shape("structural", ["req.spec", "req.spec", "design.blueprint"] + ["code.backend"] * 3))])
+        FixturePriorGraphTransport([shape_to_record(_shape("structural", ["req.spec", "req.spec", "design.blueprint"] + ["code.backend"] * 3)),
+                                    shape_to_record(_shape("textual", ["req.spec"] + ["docs.bundle"] * 5))])
     )
     again = reversed_client.find_nearest({"req": 2, "design": 1, "code": 3}, "m")
     assert again.shape is not None and again.shape.source == "structural"
@@ -107,6 +113,56 @@ def test_malformed_fixture_records_refused_loudly():
         with pytest.raises(PriorGraphRecordError) as excinfo:
             FixturePriorGraphTransport([record])
         assert excinfo.value.code == ErrorCode.E_CONTRACT
+
+
+def test_equal_score_ties_are_store_order_independent():
+    # Duplicate-source tie: both score 0 for {"req": 1}/"s"; smaller size wins.
+    small = GraphShape(source="dup", size=4, archetypes=(("req", 1),), wave_sizes=(4,), depth=1)
+    large = GraphShape(source="dup", size=5, archetypes=(("req", 1),), wave_sizes=(5,), depth=1)
+    for records in ([small, large], [large, small]):
+        result = PriorGraphClient(FixturePriorGraphTransport(records)).find_nearest({"req": 1}, "s")
+        assert result.shape is not None and result.shape.size == 4
+    # Different-source tie: lexicographically smaller source wins.
+    a_src = GraphShape(source="a-src", size=4, archetypes=(("req", 1),), wave_sizes=(4,), depth=1)
+    b_src = GraphShape(source="b-src", size=4, archetypes=(("req", 1),), wave_sizes=(4,), depth=1)
+    for records in ([a_src, b_src], [b_src, a_src]):
+        result = PriorGraphClient(FixturePriorGraphTransport(records)).find_nearest({"req": 1}, "s")
+        assert result.shape is not None and result.shape.source == "a-src"
+
+
+def test_mixed_type_record_keys_refused_with_typed_error():
+    record = {1: "x", "source": "s", "size": 1, "archetypes": {}, "wave_sizes": [], "depth": 0, "outcome": {"status": "unknown"}}
+    with pytest.raises(PriorGraphRecordError) as excinfo:
+        record_to_shape(record)
+    assert excinfo.value.code == ErrorCode.E_CONTRACT
+
+
+def test_client_history_and_negative_score_refused():
+    shape = _shape("other", ["req.spec"])
+    class BadHistory:
+        def history(self, request): return PriorGraphHistoryResponse(source="other", shapes=(shape,))
+    with pytest.raises(PriorGraphRecordError):
+        PriorGraphClient(BadHistory()).history(PriorGraphHistoryRequest("wanted"))
+    class WrongShapeHistory:
+        def history(self, request): return PriorGraphHistoryResponse(source="wanted", shapes=(shape,))
+    with pytest.raises(PriorGraphRecordError):
+        PriorGraphClient(WrongShapeHistory()).history(PriorGraphHistoryRequest("wanted"))
+    class BadScore:
+        def similarity(self, request): return PriorGraphSimilarityResponse(ranked=(PriorGraphSimilarity(shape=shape, score=-1.0),))
+    with pytest.raises(PriorGraphRecordError) as excinfo:
+        PriorGraphClient(BadScore()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s"))
+    assert excinfo.value.code == ErrorCode.E_CONTRACT
+
+
+def test_request_dataclasses_validate_at_construction():
+    with pytest.raises(PriorGraphInputError):
+        PriorGraphListRequest(limit=0)
+    with pytest.raises(PriorGraphInputError):
+        PriorGraphHistoryRequest(source="")
+    with pytest.raises(PriorGraphInputError):
+        PriorGraphSimilarityRequest({"req": 1}, "s", limit=-1)
+    with pytest.raises(PriorGraphInputError):
+        PriorGraphSimilarityRequest({"req": 1}, "no-such-band")
 
 
 def test_invalid_requests_are_typed_e_input():

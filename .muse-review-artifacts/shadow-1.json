@@ -1,33 +1,95 @@
 {
-  "briefHash": "e60340cefeeed59f6ce942578406af22f5614ef812fe01dbcff793f30aaaa160",
+  "briefHash": "a3142fdfe4e08df6efdf75a4da75ba15c81e0215c2a56b76961197c3f717066c",
   "verdict": {
-    "briefHash": "e60340cefeeed59f6ce942578406af22f5614ef812fe01dbcff793f30aaaa160",
+    "briefHash": "a3142fdfe4e08df6efdf75a4da75ba15c81e0215c2a56b76961197c3f717066c",
     "repo": "swcstudiospace/swarm",
     "pr": 193,
-    "headSha": "c5f2060e42a2d009c8320cd8de475cdf1e2ff0fd",
+    "headSha": "181ff20df4d520948f490af5d72d848abd629d9b",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 3.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 3,
       "openNits": 0,
-      "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 1.5,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "181ff20df4d520948f490af5d72d848abd629d9b",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "PriorGraphClient re-validates shape structure and score finiteness but never recomputes similarity scores or binds history results to the requested source, so a malicious or compromised prior-graph tr",
+        "body": "PriorGraphClient re-validates shape structure and score finiteness but never recomputes similarity scores or binds history results to the requested source, so a malicious or compromised prior-graph transport (the future live Substrate surface this seam is designed for) can steer template selection despite the strict record contract giving an appearance of validated provenance.\n\nChain: 1) Attacker who influences/compromises the external Substrate prior-graph transport crafts a record for an attacker-chosen shape that passes record_to_shape/_validate_shape_strict. 2) Transport returns it with a forged minimal finite score (e.g. -1e308) for an unrelated request mix in similarity, which _validated_ranked accepts because it checks only type/finiteness, and similarity() accepts because ordering is checked against the forged scores themselves. 3) find_nearest picks min by the forged (score, source) without recomputing _score(mix, lo, hi, shape) as FixturePriorGraphTransport.similarity does, returning the attacker shape as the trusted nearest prior graph. 4) Downstream planning uses that shape/source as the template, so the swarm builds on an attacker-steered prior plan. The same gap lets history() return shapes whose source differs from the requested source, since only non-emptiness is checked.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: FixturePriorGraphTransport.similarity computes scores via _score(mix, lo, hi, s) and sorts by (score, source), while PriorGraphClient._validated_ranked/find_nearest never recomputes _score; and PriorGraphClient.history checks response source only for non-emptiness, never equality with request.source.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "181ff20df4d520948f490af5d72d848abd629d9b",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "_materialize() converts transport-supplied collections with unbounded tuple(value), _check_limit imposes no maximum, and PriorGraphClient never enforces the requested limit against the number of retur",
+        "body": "_materialize() converts transport-supplied collections with unbounded tuple(value), _check_limit imposes no maximum, and PriorGraphClient never enforces the requested limit against the number of returned shapes/ranked hits, so response-size limits are entirely transport-honored despite request validation.\n\nChain: 1) A broken or malicious transport implementation (future live wire transport) returns an extremely large or non-terminating iterable for shapes/ranked/records, ignoring the caller limit. 2) _materialize tries to tuple() the whole iterable before any per-shape validation or count check, consuming unbounded memory/CPU and never returning for an infinite generator. 3) Even for a finite oversized list, list_priors/history/similarity validate every shape and return all of them downstream. 4) The swarm process hangs or OOMs reconciling/validating the response, a denial of service reachable without any malformed record ever being detected.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: _check_limit accepts any positive int with no upper bound, and neither _checked_shapes nor _validated_ranked compares len(result) against request.limit.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "181ff20df4d520948f490af5d72d848abd629d9b",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "The shapes-only contract strictly allowlists outcome counter keys to prevent text-bearing smuggling, but source and archetype keys are accepted as any non-empty strings with no charset, allowlist, or ",
+        "body": "The shapes-only contract strictly allowlists outcome counter keys to prevent text-bearing smuggling, but source and archetype keys are accepted as any non-empty strings with no charset, allowlist, or length bound, leaving two attacker-controlled text channels in every accepted record.\n\nChain: 1) Attacker authors a prior-graph record (via a less-trusted tenant/project in the future Substrate store, or a supplied fixture) encoding arbitrary text such as prompt-injection instructions, misleading provenance labels, or oversized payloads in source and/or an archetype key, with a valid numeric outcome. 2) record_to_shape and _validate_shape_strict accept it because they check only non-empty string keys, and FixturePriorGraphTransport stores it. 3) find_nearest/similarity return the shape and surface its source in TemplateResult.detail[prior_source] and the shape itself to downstream consumers that treat prior-graph results as trusted shapes-only metadata. 4) Downstream agent/planner handling that assumes no contents are carried is exposed to injected text or misleading source attribution, bypassing the outcome allowlist that was meant to close the smuggling channel.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: the _OUTCOME_COUNTER_KEYS allowlist comment states text-bearing outcome fields are refused so an outcome can never smuggle contents, while record_to_shape applies only strip/non-empty checks to source and archetype keys with no equivalent restriction.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "2 parts across 2 files"
+        "detail": "3 parts across 4 files"
       },
       {
         "stage": "ember",
@@ -42,7 +104,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "3 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +114,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,33 +223,31 @@
         }
       ]
     },
-    "synthesisAt": 1797945777081,
-    "signature": "5ee284b2dd64ab4fee43631bf7357e3c565d7801c60dd6c0cc7795f773d46db3"
+    "synthesisAt": 1797953258010,
+    "signature": "9ab81d88bbbae2aca4b26d355aecceb970133477ec19d3fcb1aeb214bf8b3bfc"
   },
   "panelScore": {
-    "score": 4,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 1.5,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1.5,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 3,
-    "openNits": 0,
-    "minorDeduction": 1.5,
+    "openMajors": 0,
+    "openMinors": 6,
+    "openNits": 1,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +265,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -215,13 +275,19 @@
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/graph_library.py|security|PriorGraphClient re-validates shape structure and score finiteness but never recomputes similarity scores or binds histo",
+      "swarm/graph_library.py|security|The shapes-only contract strictly allowlists outcome counter keys to prevent text-bearing smuggling, but source and arch",
+      "swarm/graph_library.py|security|_materialize() converts transport-supplied collections with unbounded tuple(value), _check_limit imposes no maximum, and"
+    ],
     "incumbentOnly": [
-      "swarm/graph_library.py|correctness|PriorGraphListRequest / History / Similarity dataclasses are frozen but do not validate on construction; _check_limit is",
-      "swarm/graph_library.py|correctness|Validation asymmetry: record_to_shape() strictly validates records, but FixturePriorGraphTransport.__init__ accepts raw ",
-      "swarm/graph_library.py|correctness|find_nearest detail ordering is not stable for equal scores: similarity() sorts by (score, source) while find_template s",
-      "swarm/graph_library.py|correctness|outcome validation accepts mixed numeric/string dicts incorrectly via short-circuit: `set(outcome_raw)=={'status'} and o",
-      "swarm/graph_library.py|runtime|_checked_shapes does tuple(shapes) without guarding None/non-iterable or generator exhaustion issues and without checkin"
+      "swarm/graph_library.py|correctness|FixturePriorGraphTransport.similarity sorts only by (score, source) and PriorGraphClient.find_nearest takes min by the s",
+      "swarm/graph_library.py|correctness|PriorGraphClient._validated_ranked rejects non-finite scores but accepts negative finite scores; scores are distances wh",
+      "swarm/graph_library.py|correctness|PriorGraphClient.history checks only that the transport source is a non-empty string; it never checks response.source ==",
+      "swarm/graph_library.py|correctness|record_to_shape builds its error with sorted(keys); a record with mixed-type keys (e.g. int and str keys) raises TypeErr",
+      "swarm/graph_library.py|pattern-consistency|PriorGraphListRequest, PriorGraphHistoryRequest and PriorGraphSimilarityRequest are frozen dataclasses with no __post_in",
+      "swarm/graph_library.py|simplification|find_nearest contains a dead branch (if not ranked: pass else: response_ranked = ranked) followed by a second identical ",
+      "tests/test_prior_graph_transport.py|test-quality|test_nearest_prior_graph_selected_deterministically claims reversed store order but builds reversed_client with the same"
     ]
   },
   "perLens": [
@@ -248,9 +314,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 3,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -262,7 +328,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-193-c5f2060e42a2",
+    "runId": "ci-swcstudiospace/swarm-193-181ff20df4d5",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

@@ -387,7 +387,7 @@ def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
     keys = set(record.keys())
     if keys != _PRIOR_RECORD_KEYS:
         raise PriorGraphRecordError(
-            f"prior-graph record fields must be exactly {sorted(_PRIOR_RECORD_KEYS)}, got {sorted(keys)}"
+            f"prior-graph record fields must be exactly {sorted(_PRIOR_RECORD_KEYS)}, got {sorted(keys, key=repr)}"
         )
     source = record["source"]
     if not isinstance(source, str) or not source.strip():
@@ -450,14 +450,33 @@ def _validate_shape_strict(shape: Any, operation: str) -> GraphShape:
         raise PriorGraphRecordError(f"{operation}: {exc}") from exc
 
 
+def _shape_sort_key(shape: GraphShape) -> tuple[Any, ...]:
+    """Full deterministic tie-break key for a shape (source included first)."""
+    return (
+        shape.source,
+        shape.size,
+        shape.archetypes,
+        shape.wave_sizes,
+        shape.depth,
+        tuple(sorted((str(k), repr(v)) for k, v in shape.outcome.items())),
+    )
+
+
 @dataclass(frozen=True)
 class PriorGraphListRequest:
     limit: int | None = None
+
+    def __post_init__(self) -> None:
+        _check_limit(self.limit, "list_priors")
 
 
 @dataclass(frozen=True)
 class PriorGraphHistoryRequest:
     source: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise PriorGraphInputError("history: source must be a non-empty string")
 
 
 @dataclass(frozen=True)
@@ -465,6 +484,15 @@ class PriorGraphSimilarityRequest:
     archetype_mix: Any
     size_band: Any
     limit: int | None = None
+
+    def __post_init__(self) -> None:
+        _check_limit(self.limit, "similarity")
+        if not isinstance(self.archetype_mix, (Mapping, Counter, list, tuple)):
+            raise PriorGraphInputError(f"similarity: archetype_mix must be a mapping or sequence, got {type(self.archetype_mix).__name__}")
+        try:
+            _band_range(self.size_band)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise PriorGraphInputError(f"similarity: invalid size_band {self.size_band!r}: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -562,8 +590,8 @@ class FixturePriorGraphTransport:
     Records are GraphShape instances or record dicts (see shape_to_record);
     each is validated at construction and malformed records are refused
     loudly. List/history preserve insertion order; similarity ranks by
-    (score, source) using find_template's scoring, so selection is
-    deterministic regardless of store order.
+    (score, full shape tie-break) using find_template's scoring, so
+    selection is deterministic regardless of store order.
     """
 
     def __init__(self, records: Iterable[GraphShape | Mapping[str, Any]] = ()) -> None:
@@ -593,7 +621,7 @@ class FixturePriorGraphTransport:
         lo, hi = _band_range(request.size_band)
         ranked = sorted(
             (PriorGraphSimilarity(shape=s, score=_score(mix, lo, hi, s)) for s in self._shapes),
-            key=lambda hit: (hit.score, hit.shape.source),
+            key=lambda hit: (hit.score, _shape_sort_key(hit.shape)),
         )
         if request.limit is not None:
             ranked = ranked[: request.limit]
@@ -634,8 +662,8 @@ class PriorGraphClient:
                 score = float(hit.score)
             except (OverflowError, ValueError) as exc:
                 raise PriorGraphRecordError(f"similarity: hit score must be finite, got {hit.score!r}") from exc
-            if not math.isfinite(score):
-                raise PriorGraphRecordError(f"similarity: hit score must be finite, got {hit.score!r}")
+            if not math.isfinite(score) or score < 0:
+                raise PriorGraphRecordError(f"similarity: hit score must be finite and non-negative, got {hit.score!r}")
             ranked.append(PriorGraphSimilarity(shape=validated_shape, score=score))
         return tuple(ranked)
 
@@ -652,19 +680,26 @@ class PriorGraphClient:
         source = getattr(response, "source", None)
         if not isinstance(source, str) or not source.strip():
             raise PriorGraphRecordError(f"history: transport returned malformed source {source!r}")
-        return PriorGraphHistoryResponse(
-            source=source,
-            shapes=self._checked_shapes(getattr(response, "shapes", None), "history"),
-        )
+        if source != request.source:
+            raise PriorGraphRecordError(
+                f"history: transport returned source {source!r} for request source {request.source!r}"
+            )
+        shapes = self._checked_shapes(getattr(response, "shapes", None), "history")
+        for shape in shapes:
+            if shape.source != request.source:
+                raise PriorGraphRecordError(
+                    f"history: transport returned shape for source {shape.source!r} for request source {request.source!r}"
+                )
+        return PriorGraphHistoryResponse(source=source, shapes=shapes)
 
     def similarity(self, request: PriorGraphSimilarityRequest) -> PriorGraphSimilarityResponse:
         _check_similarity_request(request)
         response = self.transport.similarity(request)
         ranked = self._validated_ranked(response)
-        keys = [(hit.score, hit.shape.source) for hit in ranked]
+        keys = [(hit.score, _shape_sort_key(hit.shape)) for hit in ranked]
         if keys != sorted(keys):
             raise PriorGraphRecordError(
-                "similarity: transport returned ranked hits not ordered by (score, source)"
+                "similarity: transport returned ranked hits not ordered by (score, shape)"
             )
         return PriorGraphSimilarityResponse(ranked=ranked)
 
@@ -682,10 +717,6 @@ class PriorGraphClient:
         _check_similarity_request(request)
         ranked = self._validated_ranked(self.transport.similarity(request))
         if not ranked:
-            pass
-        else:
-            response_ranked = ranked
-        if not ranked:
             return TemplateResult(
                 found=False,
                 detail={
@@ -694,7 +725,7 @@ class PriorGraphClient:
                     "hint": "prior-graph transport holds no shapes; no Substrate list surface to fall back to",
                 },
             )
-        best = min(ranked, key=lambda hit: (hit.score, hit.shape.source))
+        best = min(ranked, key=lambda hit: (hit.score, _shape_sort_key(hit.shape)))
         lo, hi = _band_range(size_band)
         return TemplateResult(
             found=True,
