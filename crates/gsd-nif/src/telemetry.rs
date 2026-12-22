@@ -16,11 +16,13 @@
 //! cell by a seqlock (with a try-acquire write lock serialising writers on the same
 //! cell; contended writers drop the sample instead of blocking) so snapshots
 //! never observe a torn `count`/`sum_ns`/`max_ns`/`buckets`. Readers back off
-//! from spinning to yielding under sustained contention (F-2).
+//! from spinning to yielding under sustained contention (F-2); a cell that
+//! cannot be read consistently within the bounded snapshot budget is dropped
+//! from the snapshot rather than emitted torn (F-2/F-3).
 
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Mean instrumentation-overhead budget per timed call, in microseconds.
 ///
@@ -223,21 +225,18 @@ impl HistogramCell {
 
     /// Seqlock read: retries until `version` is even and unchanged across the
     /// read, so the returned counters are a consistent point-in-time sample.
-    /// Retries are bounded (`MAX_READ_ATTEMPTS`): a continuously written cell
-    /// falls back to a single best-effort unordered read instead of livelocking
-    /// the caller (e.g. a DirtyCpu snapshot holding a scheduler thread).
-    fn read_consistent(&self) -> (u64, u64, u64, [u64; HISTOGRAM_BUCKETS_NS.len()]) {
-        const MAX_READ_ATTEMPTS: u64 = 10_000;
+    /// Retries are bounded per cell (`MAX_READ_ATTEMPTS`) and by the caller's
+    /// overall `deadline` (F-3): on exhaustion this returns `None` and the
+    /// caller drops the series instead of emitting a torn sample (F-2).
+    fn read_consistent(
+        &self,
+        deadline: Instant,
+    ) -> Option<(u64, u64, u64, [u64; HISTOGRAM_BUCKETS_NS.len()])> {
+        const MAX_READ_ATTEMPTS: u64 = 128;
         let mut attempts: u64 = 0;
         loop {
-            if attempts >= MAX_READ_ATTEMPTS {
-                fence(Ordering::Acquire);
-                return (
-                    self.count.load(Ordering::Relaxed),
-                    self.sum_ns.load(Ordering::Relaxed),
-                    self.max_ns.load(Ordering::Relaxed),
-                    std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)),
-                );
+            if attempts >= MAX_READ_ATTEMPTS || Instant::now() >= deadline {
+                return None;
             }
             let version = self.version.load(Ordering::Acquire);
             if version % 2 == 1 {
@@ -251,7 +250,7 @@ impl HistogramCell {
             let buckets = std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed));
             fence(Ordering::Acquire);
             if self.version.load(Ordering::Acquire) == version {
-                return (count, sum_ns, max_ns, buckets);
+                return Some((count, sum_ns, max_ns, buckets));
             }
             Self::backoff(&mut attempts);
         }
@@ -320,13 +319,27 @@ pub struct HistogramSample {
 /// serialises this snapshot to JSON for the Elixir `:telemetry` sink. Labels
 /// are already the closed enum strings, ready to map onto an external
 /// telemetry sink without any further sanitisation.
+///
+/// The whole snapshot runs under one overall deadline
+/// (`SNAPSHOT_READ_BUDGET`, F-3) so a DirtyCpu caller is never pinned by a
+/// per-cell retry loop across all 36 cells. A cell that cannot be read
+/// consistently before the deadline / per-cell attempt bound is omitted
+/// from the result (F-2) — returned samples are always never-torn, so the
+/// result may contain fewer than 36 series under sustained contention.
 pub fn histogram_snapshot() -> Vec<HistogramSample> {
+    const SNAPSHOT_READ_BUDGET: Duration = Duration::from_millis(1);
+    let deadline = Instant::now() + SNAPSHOT_READ_BUDGET;
     let table = histograms();
     let mut samples = Vec::with_capacity(Operation::ALL.len() * SchedulerClass::ALL.len());
     for (op_idx, operation) in Operation::ALL.iter().enumerate() {
         for (class_idx, scheduler) in SchedulerClass::ALL.iter().enumerate() {
+            if Instant::now() >= deadline {
+                return samples;
+            }
             let cell = &table[op_idx][class_idx];
-            let (count, sum_ns, max_ns, buckets) = cell.read_consistent();
+            let Some((count, sum_ns, max_ns, buckets)) = cell.read_consistent(deadline) else {
+                continue;
+            };
             samples.push(HistogramSample {
                 operation: operation.as_str(),
                 scheduler: scheduler.as_str(),
@@ -362,7 +375,17 @@ mod tests {
         }
         assert_eq!(*HISTOGRAM_BUCKETS_NS.last().expect("non-empty"), u64::MAX);
 
-        let snapshot = histogram_snapshot();
+        // Series under sustained contention may be dropped from a snapshot
+        // (F-2/F-3); retry briefly so this asserts the full bounded set once
+        // concurrent writers in sibling tests have quiesced.
+        let mut snapshot = histogram_snapshot();
+        for _ in 0..2_000 {
+            if snapshot.len() == 36 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            snapshot = histogram_snapshot();
+        }
         assert_eq!(snapshot.len(), 36, "12 operations x 3 scheduler classes");
         let operations: Vec<&str> = Operation::ALL.iter().map(|op| op.as_str()).collect();
         let classes: Vec<&str> = SchedulerClass::ALL.iter().map(|c| c.as_str()).collect();
@@ -467,19 +490,23 @@ mod tests {
             })
             .collect();
         for _ in 0..1_000 {
-            let entry = sample("poll", "dirty_cpu");
-            assert_eq!(
-                entry.buckets.iter().sum::<u64>(),
-                entry.count,
-                "torn snapshot: buckets={:?} count={}",
-                entry.buckets,
-                entry.count
-            );
+            // Every returned series must be never-torn; a contended series
+            // may be omitted from a snapshot instead (F-2/F-3).
+            for entry in histogram_snapshot() {
+                assert_eq!(
+                    entry.buckets.iter().sum::<u64>(),
+                    entry.count,
+                    "torn snapshot: buckets={:?} count={}",
+                    entry.buckets,
+                    entry.count
+                );
+            }
         }
         stop.store(true, Ordering::Relaxed);
         for writer in writers {
             writer.join().expect("writer thread must not panic");
         }
+        let _ = sample("poll", "dirty_cpu");
     }
 
     #[test]
@@ -512,19 +539,33 @@ mod tests {
 
     #[test]
     fn read_consistent_bounded_under_held_write_lock() {
-        // F-1 regression: while a writer holds the cell (version odd forever),
-        // read_consistent must return a best-effort sample after its bounded
-        // attempts instead of spinning indefinitely.
+        // F-2/F-3 regression: while a writer holds the cell (version odd
+        // forever), read_consistent must promptly return None (the series
+        // is dropped) instead of spinning indefinitely or emitting a torn
+        // best-effort sample; after release it reads consistently again.
         let cell =
             &histograms()[Operation::DeleteThread.index()][SchedulerClass::DirtyIo as usize];
-        let before = cell.read_consistent();
+        let deadline = || Instant::now() + Duration::from_secs(1);
+        let before = cell
+            .read_consistent(deadline())
+            .expect("uncontended cell must read consistently");
         let guard = cell
             .try_lock_writer()
             .expect("delete_thread/dirty_io cell must be free at test start");
-        let during = cell.read_consistent();
+        let started = Instant::now();
+        let during = cell.read_consistent(deadline());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "contended read must be bounded, took {:?}",
+            started.elapsed()
+        );
         drop(guard);
-        assert_eq!(during, before, "best-effort read must return the counters");
-        assert_eq!(during.3.iter().sum::<u64>(), during.0);
+        assert_eq!(during, None, "held cell must drop the series, not emit torn");
+        let after = cell
+            .read_consistent(deadline())
+            .expect("released cell must read consistently");
+        assert_eq!(after, before, "no writer committed while the guard was held");
+        assert_eq!(after.3.iter().sum::<u64>(), after.0);
     }
 
     #[test]

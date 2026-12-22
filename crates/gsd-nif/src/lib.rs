@@ -112,6 +112,21 @@ fn caller_project_names() -> Result<Vec<String>, String> {
 /// The identity is operator configuration, never a value the NIF caller can
 /// mint for itself at this layer, so a victim project name outside the
 /// allowlist fails with E-POLICY before any project is created or opened.
+/// Authorizes access to the global (cross-project) telemetry aggregates.
+///
+/// The histograms carry no project dimension, so they cannot be filtered to
+/// the caller's projects the way `list_projects` is; exposing them to a
+/// project-scoped caller would leak every project's operation volumes and
+/// latencies. Only an explicit wildcard (`*`) caller identity may read them.
+fn authorize_global_telemetry() -> Result<(), String> {
+    let names = caller_project_names()?;
+    if names.iter().any(|name| name == "*") {
+        Ok(())
+    } else {
+        Err("E-POLICY: global telemetry snapshot requires wildcard caller identity (cross-project aggregates)".to_string())
+    }
+}
+
 fn authorize_caller(requested: &str) -> Result<(), String> {
     let requested = validate_project_name(requested)?;
     let names = caller_project_names()?;
@@ -389,6 +404,7 @@ pub fn remove_project(project_name: &str) -> Result<bool, String> {
 #[rustler::nif(schedule = "DirtyCpu")]
 pub fn telemetry_snapshot() -> Result<String, String> {
     tagged(|| {
+        authorize_global_telemetry()?;
         let samples: Vec<_> = histogram_snapshot()
             .into_iter()
             .map(|s| {

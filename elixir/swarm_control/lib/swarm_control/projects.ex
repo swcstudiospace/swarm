@@ -142,25 +142,35 @@ defmodule SwarmControl.Projects do
   @spec telemetry_snapshot() :: {:ok, list()} | {:error, error()}
   def telemetry_snapshot do
     with_native(fn ->
-      case Native.telemetry_snapshot() |> decode_json() do
-        {:ok, samples} when is_list(samples) ->
-          Enum.each(samples, fn sample ->
-            :telemetry.execute(
-              [:swarm_control, :nif, :telemetry_snapshot],
-              %{
-                count: sample["count"] || 0,
-                sum_ns: sample["sum_ns"] || 0,
-                max_ns: sample["max_ns"] || 0,
-                buckets: sample["buckets"] || []
-              },
-              %{operation: sample["operation"], scheduler: sample["scheduler"]}
-            )
-          end)
+      if wildcard_caller?() do
+        case Native.telemetry_snapshot() |> decode_json() do
+          {:ok, samples} when is_list(samples) ->
+            Enum.each(samples, fn sample ->
+              :telemetry.execute(
+                [:swarm_control, :nif, :telemetry_snapshot],
+                # :telemetry measurements must be numeric (F-4); the bucket
+                # list travels as metadata instead of a measurement.
+                %{
+                  count: numeric_measurement(sample, "count"),
+                  sum_ns: numeric_measurement(sample, "sum_ns"),
+                  max_ns: numeric_measurement(sample, "max_ns")
+                },
+                %{
+                  operation: sample["operation"],
+                  scheduler: sample["scheduler"],
+                  buckets: sample["buckets"] || []
+                }
+              )
+            end)
 
-          {:ok, samples}
+            {:ok, samples}
 
-        other ->
-          other
+          other ->
+            other
+        end
+      else
+        {:error,
+         "E-POLICY: global telemetry snapshot requires wildcard caller identity (cross-project aggregates)"}
       end
     end)
   end
@@ -199,6 +209,27 @@ defmodule SwarmControl.Projects do
   end
 
   def retry_after_ms(_message), do: 0
+
+  # Global telemetry aggregates carry no project dimension and cannot be
+  # filtered to the caller's projects, so only a wildcard (`*`) caller
+  # identity may read them (mirrors the NIF-side check, which remains
+  # authoritative).
+  defp wildcard_caller? do
+    "GSD_NIF_CALLER_PROJECTS"
+    |> System.get_env("")
+    |> String.split(",")
+    |> Enum.map(&String.trim/1)
+    |> Enum.member?("*")
+  end
+
+  defp numeric_measurement(sample, key) when is_map(sample) do
+    case sample[key] do
+      value when is_number(value) -> value
+      _other -> 0
+    end
+  end
+
+  defp numeric_measurement(_sample, _key), do: 0
 
   defp with_native(fun) do
     case NativeLifecycle.status() do
