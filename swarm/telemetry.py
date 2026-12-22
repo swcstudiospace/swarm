@@ -691,7 +691,9 @@ class Telemetry:
             now = self.clock.monotonic()
             tid = task_id or (run_id.rsplit(".a", 1)[0] if ".a" in run_id else run_id)
             dep_list = [str(d) for d in deps]
-            run = _Run(run_id, tid, agent, attempt, RunState.WAITING if waiting_on_deps else RunState.QUEUED,
+            # F-62: park directly in the kind state (recorded kind +
+            # per-kind deadline), never in legacy unsorted WAITING.
+            run = _Run(run_id, tid, agent, attempt, RunState.WAITING_DEPENDENCY if waiting_on_deps else RunState.QUEUED,
                        WAIT_DEPENDENCY if waiting_on_deps else None, now, priority, dep_list)
             run.parent = parent
             self._runs[run_id] = run
@@ -1359,10 +1361,10 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
                 state = from_task_state(task_state, deps_met=deps_met)
                 state = known[task_state] = state
             except SwarmError:
-                # F-59: an unknown/future task state displays as WAITING
-                # (as tests/telemetry_refresh_oracle.py maps it), never as
-                # the terminal FAILED a legacy-WAITING projection became.
-                state = known[task_state] = RunState.WAITING
+                # F-59/F-62: an unknown/future task state displays as the
+                # dependency kind state (finite deadline, recorded kind),
+                # never legacy unsorted WAITING.
+                state = known[task_state] = RunState.WAITING_DEPENDENCY
         attempt = int(attempt_raw or 0)
         if attempt < 1:
             attempt = 1

@@ -1,0 +1,311 @@
+{
+  "briefHash": "b087036794d3b9592461dda4daac4bdec4c262572dfe4620dcb5c7096f31d82f",
+  "verdict": {
+    "briefHash": "b087036794d3b9592461dda4daac4bdec4c262572dfe4620dcb5c7096f31d82f",
+    "repo": "swcstudiospace/swarm",
+    "pr": 192,
+    "headSha": "a9f3d6ed4c295983312181ea26a1f5aa1fdfb626",
+    "round": 11,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 192,
+        "headSha": "a9f3d6ed4c295983312181ea26a1f5aa1fdfb626",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/fsm_map.py"
+        },
+        "title": "restore_state accepts a snapshot with no snapshot_digest at all (legacy missing-digest path only refuses an explicit wait_kind=None), and when a digest is present it is an unkeyed public sha256 over a",
+        "body": "restore_state accepts a snapshot with no snapshot_digest at all (legacy missing-digest path only refuses an explicit wait_kind=None), and when a digest is present it is an unkeyed public sha256 over attacker-chosen (table_version, task_state, wait_kind, task_id, run_id) with identity binding optional and defaulting to empty. The derivable-kind binding in _require_waiting_row/readiness only checks the record's internal consistency, never the victim task's true stored row, so a writer-supplied record can switch task_state outright, not merely relabel wait_kind.\n\nChain: 1) Victim run is correctly waiting_dependency on a BLOCKED row (deps unmet); only deps_satisfied(wait_kind=dependency)->QUEUED is legal from that kind state. 2) Attacker who can write/supply the restart snapshot fabricates {table_version:1, task_state:IN_PROGRESS} with no digest (accepted by the legacy missing-digest branch), or computes the public digest sha256('1\\0IN_PROGRESS\\0\\0\\0') for a well-formed record; no task_id/run_id is bound unless the caller opts in. 3) restore_state yields readiness run='running' for the relabelled record. 4) Executor/telemetry treats RUNNING as gate-satisfied (telemetry kind-state resolution likewise trusts the restored state), so dependency/realm/foreign/bus/plane-blocked work executes prematurely without deps_satisfied or any recorded-kind check.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent in-diff signals: fsm_map.py restore_state legacy missing-digest acceptance plus _snapshot_digest docstring admitting integrity-not-authentication with no secret and optional identity, and readiness/_require_waiting_row binding only the record-internal task_state\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 192,
+        "headSha": "a9f3d6ed4c295983312181ea26a1f5aa1fdfb626",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/telemetry.py"
+        },
+        "title": "Unknown/future task states fail closed in from_task_state but telemetry.derive_snapshot (and the refresh oracle) catch that refusal and display the run as legacy RunState.WAITING. Legacy waiting has n",
+        "body": "Unknown/future task states fail closed in from_task_state but telemetry.derive_snapshot (and the refresh oracle) catch that refusal and display the run as legacy RunState.WAITING. Legacy waiting has no per-kind deadline (wait_deadline_s refuses it) and no recorded kind, yet the direct lifecycle contract still allows refinement from waiting via any caller-asserted await_* kind, bypassing telemetry's recorded-kind refusal which does not apply because no kind was ever recorded.\n\nChain: 1) Attacker-influenced/unknown task_state in the store makes from_task_state raise, and derive_snapshot falls back to displaying state='waiting' with no wait_kind recorded. 2) wait_deadline_s(WAITING) raises E_CONTRACT instead of returning the true per-kind deadline (e.g. bus 600s, dependency 3600s), so no deadline is armed and no deadline_exceeded->timed_out is derived; repeating the kind-less entry on restart holds the run indefinitely. 3) Holder uses the direct lifecycle path: next_state(waiting, await_bus, wait_kind=bus)->waiting_bus (gated only by the asserted kind), then bus_resolved(wait_kind=bus)->RUNNING regardless of the true dependency/realm/foreign/plane gate. 4) Impact: indefinite timeout-containment evasion for the held run followed by premature execution of gate-blocked work under an attacker-chosen kind label.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent in-diff signals: telemetry.py derive_snapshot WAITING display fallback after the from_task_state refusal plus lifecycle.py wait_deadline_s refusal for legacy waiting with finite DEFAULT_WAIT_DEADLINES_S, and TRANSITIONS waiting->waiting_* entry gated only on caller-supplied wait_kind\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 12 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1797971788353,
+    "signature": "9c9cb1bc3fdfbcf3feffac0438a69877ea3fa413b2d9556c2a184e1ad70c41dc"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 3,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 5,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (27 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/fsm_map.py|security|restore_state accepts a snapshot with no snapshot_digest at all (legacy missing-digest path only refuses an explicit wai",
+      "swarm/telemetry.py|security|Unknown/future task states fail closed in from_task_state but telemetry.derive_snapshot (and the refresh oracle) catch t"
+    ],
+    "incumbentOnly": [
+      "swarm/fsm_map.py|correctness|Breaking persistence contract: persist_state now always adds snapshot_digest (and wait_kind/task_id/run_id when applicab",
+      "swarm/fsm_map.py|security|The F-25/F-54 snapshot_digest is a public unkeyed sha256 over (TABLE_VERSION, task_state, wait_kind, task_id, run_id) wi",
+      "swarm/fsm_map.py|security|Unauthenticated snapshot forgery still relabels the wait gate: _snapshot_digest is a public unkeyed sha256 over (TABLE_V",
+      "swarm/lifecycle.py|security|Legacy unsorted WAITING remains directly reachable with no recorded kind and no deadline: direct lifecycle callers can p",
+      "swarm/lifecycle.py|security|fsm_map persistence now binds waiting rows to derivable kinds, but lifecycle.from_task_state still accepts any caller-su"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-192-a9f3d6ed4c29",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
