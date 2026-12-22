@@ -23,7 +23,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-import warnings
 from typing import Any
 
 from .control_mutation_guard import ControlMutationGuardError, require_signed_control_mutation
@@ -267,23 +266,17 @@ class PhoenixClient:
         ``replayed`` before any HTTP. The client set is per-instance /
         in-memory only; the server's file-backed store is authoritative
         (a fresh client or direct POST is still single-use server-side).
-        The deprecated unsigned shim (``allow_unsigned`` or env
-        ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1``) applies ONLY to
-        legacy ``circuit-reset``: for ``pause``/``stop`` unsigned mutations
-        are always refused. The shim warns and sends NO request body,
-        preserving the pre-signing wire shape ONLY for not-yet-upgraded
-        servers; against a verifying server it fails closed (403
-        E_POLICY) -- it does not keep legacy callers working there.
+        Unsigned mutations are always refused, for every action
+        including ``circuit-reset``: ``allow_unsigned`` and env
+        ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED`` are retained only so
+        old call sites fail closed (``missing-signature`` before any
+        HTTP) instead of silently resetting a circuit on the bearer
+        token alone -- there is no unsigned path at any layer, upgraded
+        or not.
         """
+        _ = allow_unsigned  # compatibility no-op: never honored, see above
         validated_project = _validate_project(project)
         self._prune_consumed_mutation_sigs()
-        if mutation is None and action == "circuit-reset" and (
-                allow_unsigned or os.environ.get("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED") == "1"):
-            warnings.warn(
-                "unsigned circuit-reset accepted via deprecated allow_unsigned shim; "
-                "migrate to make_signed_control_mutation",
-                DeprecationWarning, stacklevel=3)
-            return None
         verified = require_signed_control_mutation(
             mutation, key=key, expected_action=action, expected_target=validated_project)
         sig = verified.get("sig")
@@ -354,12 +347,10 @@ class PhoenixClient:
 
         Legacy ``reset_circuit(project)`` callers migrate by passing
         ``mutation=make_signed_control_mutation("circuit-reset", project, ...)``
-        (with ``SWARM_CONTROL_MUTATION_KEY`` set); passing
-        ``allow_unsigned=True`` (or env ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1``)
-        preserves only the old no-body wire shape for not-yet-upgraded
-        servers (with a DeprecationWarning); against a verifying server
-        the unsigned call fails closed (403). It does not keep legacy
-        callers working against an upgraded server.
+        (with ``SWARM_CONTROL_MUTATION_KEY`` set). Unsigned resets are
+        always refused before any HTTP at every layer: ``allow_unsigned``
+        (and env ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED``) no longer
+        permit a bodyless reset on the bearer token alone.
         """
         signed = self._require_mutation("circuit-reset", project, mutation, key, allow_unsigned=allow_unsigned)
         status, body = self._request("POST", f"{self._project_path(project)}/circuit/reset", signed)

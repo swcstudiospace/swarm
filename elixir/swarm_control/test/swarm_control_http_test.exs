@@ -252,4 +252,42 @@ defmodule SwarmControl.HttpTest do
     conn = post_json(authed_conn(), "/api/projects/#{project}/circuit/reset", body)
     assert json_response(conn, 200) == %{"reset" => true}
   end
+
+  test "circuit reset canonicalises only White_Space trim and Jason unicode escapes" do
+    project = "circuit_edge_project"
+    assert json_response(open_thread(project, "t1"), 201) == %{"id" => "t1"}
+
+    # U+001C/U+001F are not White_Space (preserved by String.trim);
+    # U+0008/U+000C canonicalise as \u0008/\u000c, never \b/\f.
+    approver = "\x1Cop\b\f\x1F"
+
+    base = %{
+      "action" => "circuit-reset",
+      "target" => project,
+      "approver" => approver,
+      "issued_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+    }
+
+    key_id =
+      :crypto.hash(:sha256, mutation_key())
+      |> Base.encode16(case: :lower)
+      |> String.slice(0, 16)
+
+    approver_json = "\"" <> "\\u001c" <> "op" <> "\\u0008" <> "\\u000c" <> "\\u001f" <> "\""
+
+    canonical =
+      "{\"action\":" <> Jason.encode!(base["action"]) <>
+        ",\"approver\":" <> approver_json <>
+        ",\"issued_at\":" <> Jason.encode!(base["issued_at"]) <>
+        ",\"key_id\":" <> Jason.encode!(key_id) <>
+        ",\"target\":" <> Jason.encode!(project) <> "}"
+
+    sig =
+      :crypto.mac(:hmac, :sha256, mutation_key(), canonical)
+      |> Base.encode16(case: :lower)
+
+    body = Map.merge(base, %{"key_id" => key_id, "sig" => sig})
+    conn = post_json(authed_conn(), "/api/projects/#{project}/circuit/reset", body)
+    assert json_response(conn, 200) == %{"reset" => true}
+  end
 end

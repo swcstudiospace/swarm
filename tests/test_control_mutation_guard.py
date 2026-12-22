@@ -295,3 +295,28 @@ def test_canonical_bytes_mirror_jason_html_safe_escaping():
     assert b"op\\u003c1\\u003e\\u0026" in raw
     assert "\u00e9".encode("utf-8") in raw
     assert verify_control_mutation(signed, key=_KEY)
+
+
+def test_canonical_trim_and_escapes_mirror_elixir_white_space_and_jason():
+    # U+001C-U+001F are NOT Unicode White_Space: preserved by both
+    # String.trim (Elixir) and the guard's explicit trim set, unlike
+    # argument-less str.strip(). U+0008/U+000C encode as \/ 
+    # on both sides (Jason), never \b/\f.
+    signed = sign_control_mutation(
+        {**_entry(), "approver": "\x1cop\x08\x0c\x1f"}, key=_KEY)
+    assert signed["approver"] == "\x1cop\x08\x0c\x1f"
+    raw = canonical_control_mutation_bytes(signed)
+    assert b"\\u001cop\\u0008\\u000c\\u001f" in raw
+    assert verify_control_mutation(signed, key=_KEY)
+    # True White_Space edges (NEL/NBSP) are trimmed on both sides.
+    padded = sign_control_mutation(
+        {**_entry(), "approver": "\x85\xa0op\xa0\x85"}, key=_KEY)
+    assert padded["approver"] == "op"
+    assert verify_control_mutation(padded, key=_KEY)
+    # A literal backslash+b in the value is an escaped backslash in JSON,
+    # never rewritten to \u000b-style escapes.
+    literal = sign_control_mutation({**_entry(), "approver": "a\\b"}, key=_KEY)
+    raw_literal = canonical_control_mutation_bytes(literal)
+    assert b"a\\\\b" in raw_literal
+    assert b"\\u0008" not in raw_literal
+    assert verify_control_mutation(literal, key=_KEY)

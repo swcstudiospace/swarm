@@ -82,6 +82,50 @@ _ENVELOPE_FIELDS = frozenset({"key_id", "sig"})
 #: this (or issued more than the clock skew in the future) are refused.
 CONTROL_MUTATION_MAX_AGE_SECONDS = 300.0
 _CLOCK_SKEW_SECONDS = 60.0
+#: Unicode White_Space only -- exactly Elixir String.trim's set. Python's
+#: argument-less str.strip() additionally removes U+001C-U+001F, which
+#: String.trim preserves; trimming with this explicit set keeps both
+#: sides byte-identical for edge characters in signed fields.
+_WHITE_SPACE_CHARS = (
+    "\t\n\x0b\x0c\r \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _trim(value: str) -> str:
+    return value.strip(_WHITE_SPACE_CHARS)
+
+
+def _mirror_jason_escapes(text: str) -> str:
+    """Rewrite Python json escapes to Jason's: \\b/\\f become \\u0008/\\u000c.
+
+    Escape-aware scan (an escaped backslash is passed through untouched,
+    so a literal backslash+b in a value is never rewritten) and \\u hex
+    is lowercased, matching Jason.encode!/1 output byte-for-byte.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            if nxt == "b":
+                out.append("\\u0008")
+                i += 2
+            elif nxt == "f":
+                out.append("\\u000c")
+                i += 2
+            elif nxt == "u" and i + 5 < len(text):
+                out.append("\\u" + text[i + 2:i + 6].lower())
+                i += 6
+            else:
+                out.append(text[i:i + 2])
+                i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 class ControlMutationGuardError(SwarmError):
@@ -99,10 +143,15 @@ class ControlMutationGuardError(SwarmError):
 
 def _resolve_key(key: str | bytes | None) -> bytes:
     raw: bytes | None
-    if isinstance(key, (str, bytes)):
-        raw = key.encode("utf-8") if isinstance(key, str) else key
+    if isinstance(key, str):
+        raw = _trim(key).encode("utf-8")
+    elif isinstance(key, bytes):
+        try:
+            raw = _trim(key.decode("utf-8")).encode("utf-8")
+        except UnicodeDecodeError:
+            raw = key.strip()
     elif key is None:
-        raw = (os.environ.get(CONTROL_MUTATION_KEY_ENV) or "").encode("utf-8")
+        raw = _trim(os.environ.get(CONTROL_MUTATION_KEY_ENV) or "").encode("utf-8")
     else:
         raise ControlMutationGuardError(
             ErrorCode.E_INPUT, "control-mutation key must be str or bytes", reason="weak-key")
@@ -142,7 +191,7 @@ def _canonical_str(mutation: Any, name: str) -> str:
     if isinstance(mutation, dict):
         value = mutation.get(name)
         if isinstance(value, str):
-            return value.strip()
+            return _trim(value)
     return ""
 
 
@@ -183,7 +232,7 @@ def _canonical_entry(mutation: dict[str, Any]) -> dict[str, Any]:
     for k in (*_SIGNED_FIELDS, "key_id", "sig"):
         if k in mutation:
             value = mutation[k]
-            out[k] = value.strip() if isinstance(value, str) else value
+            out[k] = _trim(value) if isinstance(value, str) else value
     return out
 
 
@@ -200,7 +249,7 @@ def _parse_issued_at(value: str) -> datetime | None:
     # are required. Naive, date-only, basic-format, space-separated and
     # lowercase-z forms are refused here too, so a Python-minted entry
     # cannot be one the server rejects.
-    text = value.strip()
+    text = _trim(value)
     if not text or not _EXTENDED_ISO8601_RE.match(text):
         return None
     if text.endswith("Z"):
@@ -233,21 +282,23 @@ def _freshness_reason(mutation: Any, *, now: datetime | None, max_age_seconds: f
 
 def canonical_control_mutation_bytes(mutation: dict[str, Any]) -> bytes:
     """Canonical JSON of the signed fields (plus ``key_id``), without ``sig``."""
-    body = {k: (mutation[k].strip() if isinstance(mutation[k], str) else mutation[k])
+    body = {k: (_trim(mutation[k]) if isinstance(mutation[k], str) else mutation[k])
             for k in _SIGNED_FIELDS if k in mutation}
     if "key_id" in mutation:
-        body["key_id"] = mutation["key_id"].strip() if isinstance(mutation["key_id"], str) else mutation["key_id"]
+        body["key_id"] = _trim(mutation["key_id"]) if isinstance(mutation["key_id"], str) else mutation["key_id"]
     try:
-        # Mirror Elixir Jason.encode!/1 (default html_safe escaping) exactly:
-        # non-ASCII stays raw UTF-8 (ensure_ascii=False), but &, < and >
-        # are escaped as &, <, >. Those three chars occur only
-        # inside string literals in this flat object, so a textual replace
-        # of the encoded form is safe and keeps both sides byte-identical.
+        # Mirror Elixir Jason.encode!/1 exactly: non-ASCII stays raw
+        # UTF-8 (ensure_ascii=False), &, < and > are escaped, and
+        # control escapes are Jason-style \\u00XX (json.dumps emits
+        # \b/\f for U+0008/U+000C, which _mirror_jason_escapes rewrites).
+        # &, < and > occur only inside string literals in this flat
+        # object, so a textual replace of the encoded form is safe.
         text = json.dumps(
             body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
         )
         return (
-            text.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+            _mirror_jason_escapes(text)
+            .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
             .encode("utf-8")
         )
     except (TypeError, ValueError, UnicodeEncodeError) as exc:
@@ -276,7 +327,7 @@ def sign_control_mutation(mutation: dict[str, Any], *, key: str | bytes | None =
     # Allowlist only, canonical (stripped-string) values: extra input fields
     # never enter (or leak from) a signed entry, and what is signed is exactly
     # what verification canonicalises and compares.
-    signed = {k: mutation[k].strip() for k in _SIGNED_FIELDS if k in mutation}
+    signed = {k: _trim(mutation[k]) for k in _SIGNED_FIELDS if k in mutation}
     signed["key_id"] = hashlib.sha256(key_bytes).hexdigest()[:16]
     signed["sig"] = _signature(signed, key_bytes)
     return signed
@@ -306,8 +357,8 @@ def _verify_reason(
     # the signed fields are, mirroring the Elixir server's String.trim
     # comparisons: a whitespace-padded key_id/expected value signs and
     # verifies consistently instead of failing fail-closed here only.
-    exp_action = expected_action.strip() if isinstance(expected_action, str) else expected_action
-    exp_target = expected_target.strip() if isinstance(expected_target, str) else expected_target
+    exp_action = _trim(expected_action) if isinstance(expected_action, str) else expected_action
+    exp_target = _trim(expected_target) if isinstance(expected_target, str) else expected_target
     if exp_action is not None and action != exp_action:
         return "action-mismatch"
     if exp_target is not None and target != exp_target:
@@ -316,7 +367,7 @@ def _verify_reason(
     if not isinstance(sig, str) or not sig:
         return "missing-signature"
     raw_key_id = mutation.get("key_id") if isinstance(mutation, dict) else None
-    if not isinstance(raw_key_id, str) or raw_key_id.strip() != hashlib.sha256(key_bytes).hexdigest()[:16]:
+    if not isinstance(raw_key_id, str) or _trim(raw_key_id) != hashlib.sha256(key_bytes).hexdigest()[:16]:
         return "key-mismatch"
     if len(sig) != _SIG_HEX_LEN or any(c not in _HEXDIGITS for c in sig):
         return "tampered"
@@ -458,7 +509,7 @@ def anchor_signed_control_mutation(
 
     verified = require_signed_control_mutation(signed_mutation, key=key, consumed_sigs=consumed_sigs)
     bound_approver = _canonical_str(verified, "approver")
-    if approver is not None and approver.strip() != bound_approver:
+    if approver is not None and _trim(approver) != bound_approver:
         raise ControlMutationGuardError(
             ErrorCode.E_POLICY,
             "anchoring a signed control mutation as a different approver than "

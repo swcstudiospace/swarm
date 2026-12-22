@@ -6,7 +6,8 @@ defmodule SwarmControl.ControlMutationSeen do
   each consume so the map stays bounded by the freshness window. Each
   consume re-reads/merges the file (path from config
   `:control_mutation_seen_path` or env `SWARM_CONTROL_MUTATION_SEEN_PATH`,
-  defaulting to a tmpdir file) under an exclusive lock directory beside
+  defaulting to a service-owned dir under XDG state/HOME (0700, never the
+  shared tmpdir)) under an exclusive lock directory beside
   it, then rewrites the file with only the live entries (temp file +
   atomic rename) instead of appending, so the check-and-record step is
   atomic across processes/replicas sharing the path and the file never
@@ -37,7 +38,7 @@ defmodule SwarmControl.ControlMutationSeen do
       lock_path = path <> ".lock"
 
       case acquire_lock(lock_path, 100) do
-        :ok ->
+        {:ok, lock_token} ->
           try do
             now = System.os_time(:microsecond)
             merged = Map.merge(prune(seen, now), load(path, now))
@@ -56,7 +57,7 @@ defmodule SwarmControl.ControlMutationSeen do
               end
             end
           after
-            release_lock(lock_path)
+            release_lock(lock_path, lock_token)
           end
 
         :error ->
@@ -71,22 +72,36 @@ defmodule SwarmControl.ControlMutationSeen do
   # pass the seen check for the same signature. A lock left behind by a
   # crashed holder is stolen once it is stale.
   defp acquire_lock(lock_path, attempts_left) do
-    with :ok <- File.mkdir_p(Path.dirname(lock_path)) else
-      _other -> :error
-    end
-    |> case do
-      :error ->
-        :error
+    token = unique_token()
+    content = Integer.to_string(System.os_time(:second)) <> "\t" <> token <> "\n"
 
-      _ready ->
+    with :ok <- ensure_dir(Path.dirname(lock_path)) do
       case File.mkdir(lock_path) do
         :ok ->
-          :ok
+          owner = Path.join(lock_path, "owner")
+
+          with :ok <- File.write(owner, content),
+               :ok <- File.chmod(owner, 0o600) do
+            {:ok, token}
+          else
+            _other ->
+              File.rm_rf(lock_path)
+              :error
+          end
 
         {:error, :eexist} when attempts_left > 0 ->
           if stale_lock?(lock_path) do
-            File.rm_rf(lock_path)
-            acquire_lock(lock_path, attempts_left)
+            stolen = lock_path <> ".stolen." <> unique_token()
+
+            case File.rename(lock_path, stolen) do
+              :ok ->
+                File.rm_rf(stolen)
+                acquire_lock(lock_path, attempts_left)
+
+              _other ->
+                Process.sleep(10)
+                acquire_lock(lock_path, attempts_left - 1)
+            end
           else
             Process.sleep(10)
             acquire_lock(lock_path, attempts_left - 1)
@@ -95,23 +110,119 @@ defmodule SwarmControl.ControlMutationSeen do
         _other ->
           :error
       end
+    else
+      _other -> :error
     end
   end
 
-  defp release_lock(lock_path), do: File.rm_rf(lock_path)
+  # Ownership-safe release: only the holder whose token is still in the
+  # owner file may remove the lock, and removal is via an atomic rename
+  # to a unique trash path, so a successor holder's lock (created after a
+  # steal) is never deleted by the previous holder.
+  defp release_lock(lock_path, token) do
+    case lock_owner(lock_path) do
+      {_ts, ^token} ->
+        trash = lock_path <> ".release." <> unique_token()
 
-  defp stale_lock?(lock_path) do
-    case File.stat(lock_path) do
-      {:ok, %File.Stat{mtime: mtime}} ->
-        modified = :calendar.datetime_to_gregorian_seconds(mtime)
-
-        now =
-          :calendar.universal_time() |> :calendar.datetime_to_gregorian_seconds()
-
-        now - modified > 5
+        case File.rename(lock_path, trash) do
+          :ok -> File.rm_rf(trash)
+          _other -> :ok
+        end
 
       _other ->
-        false
+        :ok
+    end
+  end
+
+  defp lock_owner(lock_path) do
+    case File.read(Path.join(lock_path, "owner")) do
+      {:ok, data} ->
+        case String.split(String.trim(data), "\t") do
+          [ts, tok] ->
+            case Integer.parse(ts) do
+              {n, ""} -> {n, tok}
+              _other -> nil
+            end
+
+          _other ->
+            nil
+        end
+
+      _other ->
+        nil
+    end
+  end
+
+  defp unique_token do
+    Integer.to_string(System.unique_integer([:positive, :monotonic])) <>
+      "-" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+  end
+
+  # Staleness uses the holder-written POSIX timestamp (System.os_time),
+  # never local-time mtime vs universal_time (which skewed by the local
+  # UTC offset). The mtime fallback converts local time to UTC first.
+  defp stale_lock?(lock_path) do
+    now = System.os_time(:second)
+
+    case lock_owner(lock_path) do
+      {ts, _tok} ->
+        now - ts > 5
+
+      nil ->
+        case File.stat(lock_path) do
+          {:ok, %File.Stat{mtime: mtime}} ->
+            case mtime_posix(mtime) do
+              nil -> false
+              posix -> now - posix > 5
+            end
+
+          _other ->
+            false
+        end
+    end
+  end
+
+  defp mtime_posix(mtime) do
+    to_posix = fn dt -> :calendar.datetime_to_gregorian_seconds(dt) - 62167219200 end
+
+    case :calendar.local_time_to_universal_time(mtime) do
+      {:ambiguous, utc1, _utc2} -> to_posix.(utc1)
+      utc -> to_posix.(utc)
+    end
+  rescue
+    _ -> nil
+  end
+
+  # Create/verify a real (non-symlink) directory; absolute dirs are
+  # tightened to 0700 so other local users cannot plant/read/replace
+  # entries in the default service-owned store.
+  defp ensure_dir(dir) do
+    case File.lstat(dir) do
+      {:ok, %File.Stat{type: :directory}} ->
+        if Path.type(dir) == :absolute, do: File.chmod(dir, 0o700), else: :ok
+        :ok
+
+      {:ok, _stat} ->
+        :error
+
+      {:error, :enoent} ->
+        case File.mkdir_p(dir) do
+          :ok ->
+            case File.lstat(dir) do
+              {:ok, %File.Stat{type: :directory}} ->
+                if Path.type(dir) == :absolute, do: File.chmod(dir, 0o700), else: :ok
+                :ok
+
+              _other ->
+                :error
+            end
+
+          _other ->
+            :error
+        end
+
+      _other ->
+        :error
     end
   end
 
@@ -146,21 +257,68 @@ defmodule SwarmControl.ControlMutationSeen do
   # rename in the same directory, so expired lines are dropped from the
   # file as well as the map and the file stays bounded.
   defp persist(path, entries) do
-    tmp = path <> ".tmp." <> Integer.to_string(System.unique_integer([:positive, :monotonic]))
+    dir = Path.dirname(path)
+    tmp = path <> ".tmp." <> unique_token()
 
     data =
       Enum.map_join(entries, "", fn {sig, expires_at} ->
         sig <> "\t" <> Integer.to_string(expires_at) <> "\n"
       end)
 
-    with :ok <- File.mkdir_p(Path.dirname(path)),
-         :ok <- File.write(tmp, data),
-         :ok <- File.rename(tmp, path) do
+    with :ok <- ensure_dir(dir),
+         :ok <- write_tmp(tmp, data),
+         :ok <- File.rename(tmp, path),
+         :ok <- sync_dir(dir) do
       :ok
     else
       _other ->
         File.rm(tmp)
         {:error, :persist}
+    end
+  end
+
+  # O_EXCL creation (never follows a pre-planted symlink at the tmp
+  # path), 0600, fsync before close/rename; the rename then atomically
+  # replaces any pre-planted symlink target path itself.
+  defp write_tmp(tmp, data) do
+    case :file.open(tmp, [:write, :exclusive]) do
+      {:ok, fd} ->
+        result =
+          with :ok <- :file.chmod(tmp, 0o600),
+               :ok <- :file.write(fd, data),
+               :ok <- :file.sync(fd),
+               do: :ok
+
+        _ = :file.close(fd)
+
+        case result do
+          :ok -> :ok
+          _other -> File.rm(tmp); :error
+        end
+
+      _other ->
+        :error
+    end
+  end
+
+  # fsync the containing directory so the rename itself is durable.
+  defp sync_dir(dir) do
+    case :file.open(dir, [:read, :raw]) do
+      {:ok, fd} ->
+        result = :file.sync(fd)
+        _ = :file.close(fd)
+        result
+
+      _other ->
+        case :file.open(dir, [:read]) do
+          {:ok, fd} ->
+            result = :file.sync(fd)
+            _ = :file.close(fd)
+            result
+
+          _other2 ->
+            :error
+        end
     end
   end
 
@@ -171,7 +329,34 @@ defmodule SwarmControl.ControlMutationSeen do
 
     case configured do
       path when is_binary(path) and path != "" -> path
-      _other -> Path.join(System.tmp_dir!(), "swarm_control_mutation_seen.tsv")
+      _other -> default_seen_path()
+    end
+  end
+
+  # Default: service-owned state dir ($XDG_STATE_HOME or
+  # ~/.local/state), created 0700 by ensure_dir -- never the shared
+  # tmpdir, whose predictable path any local user could plant/symlink.
+  defp default_seen_path do
+    xdg = System.get_env("XDG_STATE_HOME")
+
+    base =
+      cond do
+        is_binary(xdg) and xdg != "" and Path.type(xdg) == :absolute ->
+          xdg
+
+        is_binary(System.get_env("HOME")) and System.get_env("HOME") != "" ->
+          Path.join(System.get_env("HOME"), ".local/state")
+
+        true ->
+          nil
+      end
+
+    case base do
+      path when is_binary(path) ->
+        Path.join([path, "swarm_control", "swarm_control_mutation_seen.tsv"])
+
+      _other ->
+        Path.join(Application.app_dir(:swarm_control, "priv"), "swarm_control_mutation_seen.tsv")
     end
   end
 end
@@ -359,16 +544,44 @@ defmodule SwarmControl.ControlMutation do
   # html_safe escaping (<, >, & as <, >, &) plus raw UTF-8 for
   # non-ASCII is the shared wire spec; the Python guard mirrors it
   # byte-for-byte, so both sides agree for unicode/special approvers.
+  # Trimming is Unicode White_Space only (String.trim; U+001C-U+001F are
+  # preserved) and control escapes are normalised to \u00XX lowercase
+  # (\b/\f included), matching the Python guard's explicit trim set and
+  # escape mirroring exactly.
   defp canonical_bytes(body) do
     fields = ["action", "approver", "issued_at", "key_id", "target"]
 
     inner =
       Enum.map_join(fields, ",", fn field ->
-        Jason.encode!(field) <> ":" <> Jason.encode!(String.trim(body[field]))
+        Jason.encode!(field) <> ":" <> canonical_string(body[field])
       end)
 
     "{" <> inner <> "}"
   end
+
+  defp canonical_string(value) do
+    value |> String.trim() |> Jason.encode!() |> normalize_jason_escapes()
+  end
+
+  defp normalize_jason_escapes(<<>>), do: ""
+
+  defp normalize_jason_escapes(<<?\\, ?b, rest::binary>>),
+    do: "\\u0008" <> normalize_jason_escapes(rest)
+
+  defp normalize_jason_escapes(<<?\\, ?f, rest::binary>>),
+    do: "\\u000c" <> normalize_jason_escapes(rest)
+
+  defp normalize_jason_escapes(<<?\\, ?u, hex::binary-size(4), rest::binary>>),
+    do: "\\u" <> String.downcase(hex) <> normalize_jason_escapes(rest)
+
+  defp normalize_jason_escapes(<<?\\, char, rest::binary>>),
+    do: "\\" <> <<char>> <> normalize_jason_escapes(rest)
+
+  defp normalize_jason_escapes(<<char::utf8, rest::binary>>),
+    do: <<char::utf8>> <> normalize_jason_escapes(rest)
+
+  defp normalize_jason_escapes(<<byte, rest::binary>>),
+    do: <<byte>> <> normalize_jason_escapes(rest)
 
   defp verify_freshness(body) do
     case DateTime.from_iso8601(String.trim(body["issued_at"])) do

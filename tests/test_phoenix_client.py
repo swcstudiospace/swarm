@@ -225,20 +225,24 @@ def test_tampered_and_replayed_mutations_refused_before_http(client, action, cal
     assert len(Stub.seen) == seen_before
 
 
-def test_legacy_unsigned_reset_circuit_shim_warns_and_sends_no_body(client):
-    with pytest.warns(DeprecationWarning):
-        with pytest.raises(SwarmError) as err:
-            client.reset_circuit("p1", allow_unsigned=True)
-    # no JSON {} body is sent (pre-signing wire shape); the verifying
-    # server-side stub refuses the unsigned entry with 403/E_POLICY
-    assert err.value.code is ErrorCode.E_POLICY
-    assert Stub.seen[-1][3] is None
+def test_legacy_unsigned_reset_circuit_shim_removed(client, monkeypatch):
+    # allow_unsigned / env no longer permit a bodyless unsigned reset:
+    # refused as missing-signature before any HTTP, at this layer too.
+    monkeypatch.setenv("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED", "1")
+    for kwargs in ({"allow_unsigned": True}, {}):
+        seen_before = len(Stub.seen)
+        with pytest.raises(ControlMutationGuardError) as excinfo:
+            client.reset_circuit("p1", key=_MUTATION_KEY, **kwargs)
+        assert excinfo.value.reason == "missing-signature"
+        assert len(Stub.seen) == seen_before
 
 
 def test_unsigned_shim_never_applies_to_pause_or_stop(client, monkeypatch):
     monkeypatch.setenv("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED", "1")
     for call in (lambda: client.pause_project("p1", key=_MUTATION_KEY),
                  lambda: client.stop_project("p1", key=_MUTATION_KEY),
+                 lambda: client.reset_circuit("p1", key=_MUTATION_KEY),
+                 lambda: client.reset_circuit("p1", key=_MUTATION_KEY, allow_unsigned=True),
                  lambda: client.pause_project("p1", key=_MUTATION_KEY, allow_unsigned=True),
                  lambda: client.stop_project("p1", key=_MUTATION_KEY, allow_unsigned=True)):
         seen_before = len(Stub.seen)
