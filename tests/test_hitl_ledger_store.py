@@ -61,7 +61,7 @@ def test_record_answer_exactly_one_under_thread_hammer(tmp_path: Path):
     def worker(i: int) -> None:
         try:
             results.append(
-                HitlLedgerStore(path).record_answer("HITL-01", f"answer-{i}", f"approver-{i}", "shared-key")
+                HitlLedgerStore(path).record_answer("HITL-01", "answer", "approver", "shared-key")
             )
         except BaseException as exc:  # noqa: BLE001 - collected and asserted below
             errors.append(exc)
@@ -158,3 +158,62 @@ def test_real_repo_ledger_migrates_with_parity(tmp_path: Path):
     store = _store(tmp_path)
     store.migrate_from_json(json_path)
     assert parity_report(ledger, store).equal
+
+
+def test_answer_before_item_arrives_survives_migration(tmp_path: Path):
+    store = _store(tmp_path)
+    store.record_answer("HITL-01", "pre-migration answer", "alice", "early-key")
+    store.migrate_ledger(default_ledger())
+    view = {i.id: i for i in store.ledger_view().items}
+    assert view["HITL-01"].status == "ANSWERED"
+    assert view["HITL-01"].answer == "pre-migration answer"
+    assert view["HITL-01"].blocking and view["HITL-01"].phase == "PH-7"
+    assert open_blocking_ids(store.ledger_view(), "PH-7") == ["HITL-02"]
+    assert store.get_answer("HITL-01") is not None
+
+
+def test_answer_with_migration_key_is_rejected(tmp_path: Path):
+    store = _store(tmp_path)
+    for key in ("migrate:item:HITL-01", "migrate:phase_blockers"):
+        with pytest.raises(SwarmError) as excinfo:
+            store.record_answer("HITL-01", "yes", "alice", key)
+        assert excinfo.value.code is ErrorCode.E_INPUT
+    ledger = default_ledger()
+    assert store.migrate_ledger(ledger) == len(ledger.items) + 1
+    for key in ("migrate:item:HITL-01", "migrate:phase_blockers"):
+        with pytest.raises(SwarmError) as excinfo:
+            store.record_answer("HITL-01", "yes", "alice", key)
+        assert excinfo.value.code is ErrorCode.E_INPUT
+    assert not [r for r in store.records() if r.kind == "answer"]
+    assert parity_report(ledger, store).equal
+
+
+def test_same_key_different_item_or_payload_is_rejected(tmp_path: Path):
+    store = _store(tmp_path)
+    first = store.record_answer("HITL-01", "yes", "alice", "k1")
+    for args in [
+        ("HITL-02", "yes", "alice", "k1"),
+        ("HITL-01", "no", "alice", "k1"),
+        ("HITL-01", "yes", "bob", "k1"),
+    ]:
+        with pytest.raises(SwarmError) as excinfo:
+            store.record_answer(*args)
+        assert excinfo.value.code is ErrorCode.E_INPUT
+    assert store.get_answer("HITL-02") is None
+    assert len(store.records()) == 1
+    again = store.record_answer("HITL-01", "yes", "alice", "k1")
+    assert again.already_recorded and again.seq == first.seq
+
+
+def test_clean_tail_truncation_yields_valid_prefix_limitation(tmp_path: Path):
+    # No external head/length anchor: a clean tail deletion is a valid shorter
+    # chain (documented limitation); only a partial final line is rejected.
+    store = _store(tmp_path)
+    store.record_answer("HITL-01", "yes", "alice", "k1")
+    store.record_answer("HITL-02", "go", "bob", "k2")
+    path = tmp_path / "hitl.jsonl"
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    path.write_text("".join(lines[:-1]), encoding="utf-8")
+    records = store.records()
+    assert len(records) == 1 and records[0].item_id == "HITL-01"
+    assert store.get_answer("HITL-02") is None

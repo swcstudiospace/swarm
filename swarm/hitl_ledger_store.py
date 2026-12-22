@@ -4,8 +4,11 @@ The file ledger in :mod:`swarm.hitl_ledger` stays the human/machine view; this s
 append-only record of record. Records are never mutated or deleted — the only write is an
 append under an exclusive ``flock`` (the ``swarm.join_ledger`` pattern), guarded by a thread
 lock. Each record carries ``seq`` + ``prev_hash`` chaining to the previous record's ``hash``
-(sha256 of the canonical record without ``hash``; genesis prev is 64 zeroes), so any tampering
-or truncation fails verification on read with ``E-CONTRACT``.
+(sha256 of the canonical record without ``hash``; genesis prev is 64 zeroes), so tampering
+with a record fails verification on read with ``E-CONTRACT``, as does an unterminated final
+line. Clean truncation of whole trailing records is NOT detectable from the file alone (any
+newline-terminated prefix is a valid chain): detecting it requires an external head/length
+anchor, which this store does not maintain.
 
 Exactly-one semantics: :meth:`HitlLedgerStore.record_answer` returns the already-recorded
 winner — and writes nothing — when the idempotency key was seen before or the item already has
@@ -62,7 +65,7 @@ class HitlStoreError(SwarmError):
 
 
 class HitlStoreCorruptError(HitlStoreError):
-    """The JSONL chain is broken: bad JSON, seq/hash mismatch, duplicate key, truncation."""
+    """The JSONL chain is broken: bad JSON, seq/hash mismatch, duplicate key, unterminated final line."""
 
     def __init__(self, message: str) -> None:
         super().__init__(ErrorCode.E_CONTRACT, message)
@@ -286,13 +289,14 @@ class HitlLedgerStore:
         return True
 
     def ledger_view(self) -> HitlLedger:
-        """Fold records into a HitlLedger: migrated items/gates, then answers applied in order."""
+        """Fold records into a HitlLedger in record order; the first recorded answer wins."""
         items: dict[str, HitlItem] = {}
         gates: dict[str, list[str]] = {}
+        answers: dict[str, str | None] = {}
         for record in self.records():
             if record.kind == "item" and record.item is not None:
                 raw = record.item
-                items[record.item_id or ""] = HitlItem(
+                item = HitlItem(
                     id=str(raw.get("id", "")),
                     phase=str(raw.get("phase", "")),
                     header=str(raw.get("header", "")),
@@ -308,17 +312,25 @@ class HitlLedgerStore:
                     status=str(raw.get("status", "OPEN")),
                     answer=str(raw["answer"]) if raw.get("answer") is not None else None,
                 )
+                if item.id in answers:  # an earlier answer record already won for this item
+                    item.status = "ANSWERED"
+                    item.answer = answers[item.id]
+                elif item.status == "ANSWERED":
+                    answers[item.id] = item.answer
+                items[record.item_id or ""] = item
             elif record.kind == "gates" and record.phase_blockers is not None:
                 gates = {k: list(v) for k, v in record.phase_blockers.items()}
             elif record.kind == "answer" and record.item_id is not None:
+                answers.setdefault(record.item_id, record.answer)
                 item = items.get(record.item_id)
                 if item is None:  # answer-only store (no migration): stub until items arrive
                     item = items[record.item_id] = HitlItem(
                         id=record.item_id, phase="", header="", question="", why="",
                         options=[], default="", blocking=False,
                     )
-                item.status = "ANSWERED"
-                item.answer = record.answer
+                if item.status != "ANSWERED":
+                    item.status = "ANSWERED"
+                    item.answer = record.answer
         return HitlLedger(items=list(items.values()), phase_blockers=gates)
 
     def get_answer(self, item_id: str) -> HitlDecision | None:
@@ -349,9 +361,18 @@ class HitlLedgerStore:
             raise _input("idempotency_key must not be empty")
         with self._locked(exclusive=True) as fh:
             records = self._read_locked(fh)
+            if idempotency_key == "migrate:phase_blockers" or idempotency_key.startswith("migrate:item:"):
+                raise _input(f"idempotency key {idempotency_key!r} is reserved for migration records")
             for record in records:
-                if record.idempotency_key == idempotency_key and record.kind == "answer":
-                    return _decision_from_record(record, already=True)
+                if record.idempotency_key != idempotency_key:
+                    continue
+                if record.kind != "answer":
+                    raise _input(
+                        f"idempotency key {idempotency_key!r} already used by a {record.kind} record"
+                    )
+                if record.item_id != item_id or record.answer != answer or record.approver != approver:
+                    raise _input(f"idempotency key {idempotency_key!r} already used for a different answer")
+                return _decision_from_record(record, already=True)
             winner = self._winner_locked(records, item_id)
             if winner is not None:
                 return winner
