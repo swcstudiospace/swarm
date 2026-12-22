@@ -42,6 +42,8 @@ __all__ = [
     "SeededFailure",
     "SeededHarnessError",
     "check_windows",
+    "is_ci_pinned",
+    "note_test_start",
     "replay",
     "reset_seed_cache",
     "reset_windows",
@@ -128,6 +130,34 @@ _drawn_random_seed: int | None = None
 # gap between tests (before the next seeded_rng call) is not attributed.
 _windows: dict[str, float] = {}
 _elapsed: dict[str, float] = {}
+# Monotonic start of the current test (set by conftest pytest_runtest_setup),
+# so work done before the first seeded_rng/run_seeded call in a test is still
+# attributed to that suite's cumulative budget instead of escaping the window.
+_test_start_at: float | None = None
+
+# CI markers that survive a step env overriding SWARM_TEST_SEED and unsetting
+# CI: hosted runners set GITHUB_ACTIONS=true and a per-run GITHUB_RUN_ID /
+# GITHUB_WORKFLOW even when a workflow step clears CI / re-pins the seed.
+_CI_PRESENT_MARKERS = ("GITHUB_RUN_ID", "GITHUB_WORKFLOW", "GITHUB_RUN_NUMBER")
+
+
+def is_ci_pinned() -> bool:
+    """True when this process runs under CI / a runner that pins the seed.
+
+    Computed from the environment as found (callers snapshot it BEFORE copying
+    a --swarm-test-seed flag into SWARM_TEST_SEED), and from more than the
+    mutable CI variable alone: a step that replaces SWARM_TEST_SEED with a
+    non-default value and unsets CI still carries the runner's GITHUB_* markers.
+    """
+    if os.environ.get("CI") in ("true", "1") or os.environ.get("GITHUB_ACTIONS") in ("true", "1"):
+        return True
+    return any(os.environ.get(name) for name in _CI_PRESENT_MARKERS)
+
+
+def note_test_start() -> None:
+    """Record the current test's start so pre-first-seeded-call work counts."""
+    global _test_start_at
+    _test_start_at = time.monotonic()
 
 
 def reset_seed_cache() -> None:
@@ -144,8 +174,10 @@ def reset_seed_cache() -> None:
 
 def reset_windows() -> None:
     """Clear all window/elapsed accounting (session finish, test isolation)."""
+    global _test_start_at
     _windows.clear()
     _elapsed.clear()
+    _test_start_at = None
 
 
 def resolved_base_seed() -> int:
@@ -190,6 +222,45 @@ def _budget_for(suite: str) -> Budget:
         raise SeededHarnessError(f"no pinned budget for suite {suite!r}; refusing an unbounded budget") from None
 
 
+def _check_explicit_seed(suite: str, derived: int, kind: str) -> None:
+    """Reject an explicit base/seed diverging from the single seed source.
+
+    Suite entry points (seeded_rng/run_seeded) must not cherry-pick a benign
+    explicit seed while the pytest header prints the resolved base: the
+    derived seed has to equal seed_for(suite) under the resolved base.
+    seed_for()/replay() stay pure derivation/replay primitives.
+    """
+    expected = seed_for(suite)
+    if derived != expected:
+        raise SeedError(
+            f"{suite}: explicit {kind}={derived} diverges from the single resolved seed source "
+            f"(seed_for={expected} under {SEED_ENV}={resolved_base_seed()}); "
+            "set the resolved base seed instead of passing a divergent explicit seed/base"
+        )
+
+
+def _open_window(suite: str) -> None:
+    # Backfill to the current test's start so generation done before the
+    # first seeded call in the test is attributed to this suite.
+    if suite not in _windows:
+        _windows[suite] = _test_start_at if _test_start_at is not None else time.monotonic()
+
+
+def _fold_window(suite: str) -> float:
+    start = _windows.pop(suite, None)
+    if start is not None:
+        _elapsed[suite] = _elapsed.get(suite, 0.0) + (time.monotonic() - start)
+    return _elapsed.get(suite, 0.0)
+
+
+def _check_cumulative(suite: str, ceiling: float) -> None:
+    if _elapsed.get(suite, 0.0) > ceiling:
+        raise BudgetExceeded(
+            f"{suite}: cumulative seeded time {_elapsed[suite]:.1f}s exceeds the pinned {ceiling}s budget "
+            f"(seeded_rng/run_seeded windows accumulate across calls and tests)"
+        )
+
+
 def _check_cases(suite: str, cases: int, budget: Budget) -> None:
     if cases > budget.max_cases:
         raise BudgetExceeded(
@@ -209,8 +280,11 @@ def seeded_rng(suite: str, cases: int | None = None, *, base: int | None = None)
     budget = _budget_for(suite)
     if cases is not None:
         _check_cases(suite, cases, budget)
-    _windows.setdefault(suite, time.monotonic())
-    return random.Random(seed_for(suite, base=base))
+    derived = seed_for(suite, base=base)
+    if base is not None:
+        _check_explicit_seed(suite, derived, "base")
+    _open_window(suite)
+    return random.Random(derived)
 
 
 def check_windows() -> None:
@@ -218,10 +292,10 @@ def check_windows() -> None:
 
     Raises `BudgetExceeded` if a suite's cumulative elapsed exceeds its pinned
     budget. Cumulative (not per-test) so a suite spread over multiple tests
-    cannot reset its budget at each teardown; closing the segment also pauses
-    attribution until the next `seeded_rng` call, so inter-test gaps and
-    pre-first-call work are not counted. Use `reset_windows()` at session
-    finish to clear the accumulated totals.
+    cannot reset its budget at each teardown; segments opened by `seeded_rng`
+    or `run_seeded` are backfilled to the current test's start, so work done
+    before the first seeded call in a test is attributed too. Use
+    `reset_windows()` at session finish to clear the accumulated totals.
 
     A reported breach is retained in `_elapsed`, not deleted: the next
     segment for the same suite keeps accumulating onto the reported total
@@ -229,11 +303,11 @@ def check_windows() -> None:
     can raise, so a later check with no new segment (e.g. the next test's
     teardown) does not re-raise the same total.
     """
-    now = time.monotonic()
+    global _test_start_at
     folded = set(_windows)
-    for suite, start in _windows.items():
-        _elapsed[suite] = _elapsed.get(suite, 0.0) + (now - start)
-    _windows.clear()
+    for suite in folded:
+        _fold_window(suite)
+    _test_start_at = None
     over_suites = [
         suite
         for suite in folded
@@ -377,6 +451,10 @@ def run_seeded(
             f"(pin SUITE_BUDGETS or pass allow_unpinned=True explicitly)"
         )
     derived = seed_for(suite) if seed is None else seed
+    if seed is not None:
+        _check_explicit_seed(suite, derived, "seed")
+    ceiling = budget.max_seconds if budget is not None else _UNPINNED_MAX_SECONDS
+    _open_window(suite)
     start = time.monotonic()
     # Bound generation itself (not just the predicate loop): _time_limit
     # interrupts a generate() that runs past the limit on the main thread.
@@ -402,4 +480,9 @@ def run_seeded(
                 resolved = resolved_base_seed()
                 failure_base = resolved if seed_for(suite, base=resolved) == derived else None
                 raise SeededFailure(suite, derived, failure_base, minimal, len(cases))
+    # Success path: fold this call into the cumulative total and enforce it,
+    # so many under-limit calls cannot accumulate past the pinned budget.
+    # Failure paths leave the window open for teardown's check_windows fold.
+    _fold_window(suite)
+    _check_cumulative(suite, ceiling)
     return cases

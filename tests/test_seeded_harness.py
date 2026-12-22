@@ -96,20 +96,19 @@ def test_planted_failure_replays_exactly_and_shrinks_to_minimal():
 
 
 def test_explicit_seed_failure_replay_line_does_not_claim_false_base():
-    # An explicit seed unrelated to seed_for(suite, resolved) must not be
-    # recorded with a SWARM_TEST_SEED claim that fails to reproduce it.
+    # F-20: a divergent explicit seed/base is rejected at the suite entry
+    # points, so the printed resolved base can never diverge from the run.
     seed = h.seed_for("planted_failure") + 1
     assert seed != h.seed_for("planted_failure")
-    sequence = h.replay(seed, _ints)
-    target = sequence[5]
-    with pytest.raises(h.SeededFailure) as caught:
-        h.run_seeded("planted_failure", _ints, lambda c: c == target, count=200, seed=seed, allow_unpinned=True)
-    failure = caught.value
-    assert failure.seed == seed
-    assert failure.base_seed is None
+    with pytest.raises(h.SeedError, match="diverges from the single resolved seed source"):
+        h.run_seeded("planted_failure", _ints, lambda c: False, count=200, seed=seed, allow_unpinned=True)
+    with pytest.raises(h.SeedError, match="diverges from the single resolved seed source"):
+        h.seeded_rng("loop_guard", base=h.resolved_base_seed() + 1)
+    # Directly constructed failures still never claim a false reproducing base.
+    failure = h.SeededFailure("planted_failure", seed, h.resolved_base_seed(), [1], 200)
+    assert failure.base_seed == h.resolved_base_seed()
     assert f"SWARM_TEST_SEED={h.resolved_base_seed()}" not in failure.replay_line
-    assert f"seed={seed}" in failure.replay_line
-    assert h.replay(failure.seed, _ints)[5] == target
+    assert h.replay(failure.seed, _ints)[5] == h.replay(seed, _ints)[5]
 
 
 def test_run_seeded_caps_max_seconds_at_pinned_budget(monkeypatch):
@@ -221,6 +220,27 @@ def test_run_seeded_bounds_generation_time():
         h.shrink(list(range(50)), lambda seq: h.time.sleep(0.05) or bool(seq), max_seconds=0.01)
 
 
+def test_run_seeded_cumulative_time_accumulates_across_calls(monkeypatch):
+    # F-21: many run_seeded calls each under the per-call limit must still
+    # breach the pinned cumulative budget.
+    monkeypatch.setitem(h.SUITE_BUDGETS, "loop_guard", h.Budget(max_cases=300, max_seconds=0.3))
+    def slow(rng):
+        h.time.sleep(0.2)
+        return [1, 2, 3]
+    h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
+    with pytest.raises(h.BudgetExceeded, match="cumulative seeded time"):
+        h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.25)
+
+
+def test_work_before_first_seeded_call_is_attributed():
+    # F-21: generation before the first seeded_rng call counts via test start.
+    h.note_test_start()
+    h._test_start_at -= 20
+    h.seeded_rng("loop_guard")
+    with pytest.raises(h.BudgetExceeded):
+        h.check_windows()
+
+
 def test_budgets_are_pinned_to_the_surveyed_suite_sizes():
     assert {name: (b.max_cases, b.max_seconds) for name, b in h.SUITE_BUDGETS.items()} == PINNED_BUDGETS
     # Every budget is bounded: no suite may declare an unbounded (None/inf) budget.
@@ -263,6 +283,19 @@ def test_pytest_configure_rejects_flag_defeating_the_ci_seed_pin(monkeypatch):
     h.reset_seed_cache()
     with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
         pytest_configure(_FakeConfig(None))
+    # F-19: step-env override unsetting CI but keeping runner markers still pins.
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv(h.SEED_ENV, "999")
+    h.reset_seed_cache()
+    with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
+        pytest_configure(_FakeConfig(None))
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("GITHUB_RUN_ID", "12345")
+    h.reset_seed_cache()
+    with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
+        pytest_configure(_FakeConfig(None))
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
     # Local exploration without the pin/CI marker stays allowed.
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv(h.SEED_ENV, raising=False)

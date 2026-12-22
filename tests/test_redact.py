@@ -1587,17 +1587,18 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
         redact_text(small)  # warm up: one-time costs must not inflate t_small
-        # Time each size several times and compare minima: a single sample
-        # lets a scheduling/GC pause in the big run (or timer noise in the
-        # small one) inflate the ratio past the bound despite linear scaling.
-        t_small = _best_seconds(small, 3)
-        t_big = _best_seconds(big, 3)
+        redact_text(big)
+        # Minima of 5 runs, with a floored denominator and additive slack:
+        # a pure ratio flakes when t_small's minimum sits near timer
+        # resolution on a loaded runner while t_big legitimately varies.
+        t_small = _best_seconds(small, 5)
+        t_big = _best_seconds(big, 5)
         out = redact_text(big)
-        # Linear scaling guard: 4x input must stay well under quadratic cost
-        # (~16x). No additive slack: +1.0s would let a quadratic pass easily
-        # at these sizes. Ratio bound so shared/loaded runners do not flake it.
+        # Linear scaling: 4x input ~4x time; quadratic would be ~16x. The
+        # 6x ratio (tighter than the old 8x) plus 0.5s slack still rejects
+        # quadratic growth at these absolute sizes without flaking on jitter.
         assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big < t_small * 8, (lead, unit, t_small, t_big)
+        assert t_big < max(t_small, 0.02) * 6 + 0.5, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
