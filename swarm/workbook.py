@@ -119,6 +119,19 @@ def parse_workbook_ref(value: Any) -> WorkbookRef:
     raise SwarmError(ErrorCode.E_INPUT, f"invalid workbook ref {value!r}: expected 'digest:handle'")
 
 
+def _object_pairs_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _loads_strict(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_object_pairs_no_duplicates)
+
+
 def _workbook_bytes(raw: Any) -> bytes:
     if isinstance(raw, bytes):
         return raw
@@ -248,17 +261,19 @@ def _json_scan_value(text: str, i: int) -> int:
     if text[i] == '"':
         return _json_scan_string(text, i)
     if text[i] in "{[":
-        depth = 0
+        stack: list[str] = []
         j = i
         while j < len(text):
             if text[j] == '"':
                 j = _json_scan_string(text, j)
                 continue
             if text[j] in "{[":
-                depth += 1
+                stack.append("}" if text[j] == "{" else "]")
             elif text[j] in "}]":
-                depth -= 1
-                if depth == 0:
+                if not stack or stack[-1] != text[j]:
+                    raise ValueError("mismatched container closer")
+                stack.pop()
+                if not stack:
                     return j + 1
             j += 1
         raise ValueError("unterminated container")
@@ -395,10 +410,10 @@ def backfill_depends_on_file(path: Any) -> bool:
                 f"cannot backfill workbook {target}: changed while reading",
             )
         raw_text = raw.decode("utf-8")
-        doc = json.loads(raw_text)
+        doc = _loads_strict(raw_text)
     except SwarmError:
         raise
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, RecursionError, ValueError) as exc:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
         ) from exc
@@ -428,7 +443,7 @@ def backfill_depends_on_file(path: Any) -> bool:
         doc_start = _json_skip_ws(raw_text, 0)
         if isinstance(doc, dict):
             entries, _ = _json_object_entries(raw_text, doc_start)
-            steps_start = next(vs for k, vs, _ve in reversed(entries) if k == "steps")
+            steps_start = next(vs for k, vs, _ve in entries if k == "steps")
         else:
             steps_start = doc_start
         spans = _json_array_element_spans(raw_text, steps_start)
@@ -563,14 +578,17 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
             )
             fd = os.open(source, flags)
             try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _WORKBOOK_BACKFILL_MAX_BYTES:
                     continue
                 with os.fdopen(fd, "rb") as handle:
                     fd = -1
-                    raw = handle.read()
+                    raw = handle.read(_WORKBOOK_BACKFILL_MAX_BYTES + 1)
             finally:
                 if fd != -1:
                     os.close(fd)
+            if len(raw) > _WORKBOOK_BACKFILL_MAX_BYTES:
+                continue
             text = raw.decode("utf-8")
         except (OSError, UnicodeDecodeError):
             continue
@@ -622,7 +640,10 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
     digest = hashlib.sha256(body).hexdigest()
     if digest != ref.digest:
         raise SwarmError(ErrorCode.E_CONTRACT, f"workbook digest mismatch: {ref.digest}")
-    doc = json.loads(body.decode("utf-8"))
+    try:
+        doc = _loads_strict(body.decode("utf-8"))
+    except (RecursionError, UnicodeDecodeError, ValueError) as exc:
+        raise SwarmError(ErrorCode.E_INPUT, f"invalid workbook JSON: {exc}") from exc
     steps_raw = doc.get("steps", []) if isinstance(doc, dict) else doc
     if not isinstance(steps_raw, list):
         raise SwarmError(ErrorCode.E_INPUT, "workbook steps must be a list")
@@ -647,7 +668,7 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
         return tuple(result)
 
     def coerced_str_list(step: Any, field_name: str) -> tuple[str, ...]:
-        # Legacy fields (tools/skills/checks/guards) predate strict typing:
+        # Legacy fields (tools/skills/checks) predate strict typing:
         # earlier producers coerced entries via str(...), so keep loading
         # them (e.g. tools [123] -> ("123",)) instead of failing existing
         # workbooks. depends_on stays strict via str_list above.
@@ -679,7 +700,7 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 skills=coerced_str_list(s, "skills"),
                 checks=coerced_str_list(s, "checks"),
                 acceptance=acceptance,
-                guards=coerced_str_list(s, "guards"),
+                guards=str_list(s, "guards"),
                 depends_on=str_list(s, "depends_on"),
             )
         )

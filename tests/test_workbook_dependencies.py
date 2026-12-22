@@ -151,12 +151,12 @@ def test_malformed_depends_on_types_refused_not_coerced(bad):
         _load([{"id": "a"}, {"id": "b", "depends_on": bad}])
 
 
-def test_legacy_guards_string_and_numeric_entries_coerced_not_input_rejected():
-    wb = _load([{"id": "a", "guards": "workbook.evidence-required"}])
+def test_guards_scalar_and_non_string_entries_refused_not_coerced():
+    wb = _load([{"id": "a", "guards": ["workbook.evidence-required"]}])
     assert wb.steps[0].guards == ("workbook.evidence-required",)
-    with pytest.raises(SwarmError) as ei:
-        _load([{"id": "a", "guards": [123]}])
-    assert "unknown guard" in str(ei.value) and "123" in str(ei.value)
+    for bad in ["workbook.evidence-required", 123, {"a": 1}, [123], [None]]:
+        with pytest.raises(SwarmError):
+            _load([{"id": "a", "guards": bad}])
 
 
 def test_backfill_preserves_formatting_and_fails_loud_on_non_object(tmp_path):
@@ -289,10 +289,49 @@ def test_backfill_refuses_oversized_file(tmp_path, monkeypatch):
     assert path.read_bytes() == original
 
 
-def test_backfill_uses_last_duplicate_steps_key(tmp_path):
+def test_backfill_refuses_duplicate_steps_key(tmp_path):
     path = tmp_path / "wb.json"
-    path.write_text('{"steps": [{"id": "x"}], "steps": [{"id": "a"}]}')
-    assert backfill_depends_on_file(path) is True
-    text = path.read_text()
-    assert json.loads(text)["steps"] == [{"id": "a", "depends_on": []}]
-    assert '{"id": "x"}' in text
+    original = '{"steps": [{"id": "x"}], "steps": [{"id": "a"}]}'
+    path.write_text(original)
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(path)
+    assert path.read_text() == original
+
+
+def test_verify_refuses_duplicate_keys_and_deep_nesting_as_swarm_error():
+    for body in [
+        b'{"steps": [{"id": "x"}], "steps": [{"id": "a"}]}',
+        b'{"steps": [{"id": "a", "id": "b"}]}',
+        b'{"steps": [{"id": "a", "depends_on": [], "depends_on": []}]}',
+    ]:
+        ref = {"digest": hashlib.sha256(body).hexdigest(), "handle": "wb"}
+        with pytest.raises(SwarmError):
+            verify_workbook(ref, fetch=lambda r, b=body: b)
+    deep = ("[" * 10000 + "]" * 10000).encode()
+    ref = {"digest": hashlib.sha256(deep).hexdigest(), "handle": "wb"}
+    with pytest.raises(SwarmError):
+        verify_workbook(ref, fetch=lambda r: deep)
+
+
+def test_backfill_refuses_deep_nesting_and_scan_rejects_mismatched(tmp_path):
+    from swarm.workbook import _json_scan_value
+
+    path = tmp_path / "wb.json"
+    original = "[" * 10000 + "]" * 10000
+    path.write_text(original)
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(path)
+    assert path.read_text() == original
+    with pytest.raises(ValueError):
+        _json_scan_value("[}]", 0)
+    with pytest.raises(ValueError):
+        _json_scan_value("{]", 0)
+
+
+def test_prose_scan_skips_oversized_explicit_file(tmp_path, monkeypatch):
+    from swarm import workbook as workbook_module
+
+    monkeypatch.setattr(workbook_module, "_WORKBOOK_BACKFILL_MAX_BYTES", 8)
+    path = tmp_path / "big.md"
+    path.write_text("x depends on y\n")
+    assert find_dependency_prose_candidates([path]) == []
