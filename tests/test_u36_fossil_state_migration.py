@@ -218,7 +218,9 @@ def test_parity_report_incomparable_for_mismatched_corr(monkeypatch: pytest.Monk
 
 
 def test_derived_get_preserves_fossil_on_taskstore_outage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    # F-5: derived ERROR/EMPTY must not silently drop fossil state/version.
+    # Derived ERROR must win over a stale fossil (callers gating on
+    # swarm_state must see ERROR, not fossil FAILED); fossil version and the
+    # divergence naming are preserved as side fields.
     monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
     root = _fixture_root(tmp_path)
     store = SwarmStateStore(root=root)
@@ -231,8 +233,8 @@ def test_derived_get_preserves_fossil_on_taskstore_outage(monkeypatch: pytest.Mo
 
     (swarm_dir(root) / "tasks.db").write_bytes(b"not a database")
     got = store.get(corr=CORR)
-    assert got["swarm_state"] == "FAILED"
-    assert got["progress"] == {"done": 0, "total": 2, "active": 0}
+    assert got["swarm_state"] == "ERROR"
+    assert got["progress"] == {"done": 0, "total": 0, "active": 0}
     assert got["version"] == "9.9"
     assert got["derived_state"] == "ERROR"
     assert got["state_divergence"]["fossil_state"] == "FAILED"
@@ -251,8 +253,9 @@ def test_get_mismatched_corr_never_leaks_fossil(monkeypatch: pytest.MonkeyPatch,
         assert got["progress"]["total"] == 0
         assert "updated_at" not in got
     monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
-    assert SwarmStateStore(root=root).get(corr="")["swarm_state"] == "EMPTY"
-    assert SwarmStateStore(root=root).get(corr="")["progress"]["total"] == 0
+    # corr='' is unscoped/global (legacy falsy semantics), not an empty scope.
+    assert SwarmStateStore(root=root).get(corr="")["swarm_state"] == "IN_PROGRESS"
+    assert SwarmStateStore(root=root).get(corr="")["progress"] == {"done": 1, "total": 2, "active": 1}
 
 
 def test_record_unknown_kwarg_raises_and_does_not_record(tmp_path: Path) -> None:
@@ -283,12 +286,46 @@ def test_derive_close_failure_preserves_successful_read(monkeypatch: pytest.Monk
     assert out["progress"] == {"done": 1, "total": 1, "active": 0}
 
 
-def test_derived_update_warnings_as_errors_is_isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_derived_update_warnings_as_errors_still_writes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
     store = SwarmStateStore(root=tmp_path)
     before = fossil_write_deprecations()
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
         out = store.update("IN_PROGRESS", corr=CORR)
-    assert out["error"] == "update_isolated"
-    assert fossil_write_deprecations() == before
+    assert out.get("error") is None
+    assert out["swarm_state"] == "IN_PROGRESS"
+    assert fossil_write_deprecations() == before + 1
+    assert json.loads(store.swarm_path.read_text())["swarm_state"] == "IN_PROGRESS"
+
+
+def test_record_validation_precedes_warn_under_warnings_as_errors(tmp_path: Path) -> None:
+    triggers = TriggerStore(tmp_path / "trigger-tasks.db")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        with pytest.raises(TypeError):
+            triggers.record()
+        with pytest.raises(TypeError):
+            triggers.record("tid-y", corelation_id="c1")
+    assert triggers.seen_trigger("tid-y") is False
+
+
+def test_empty_corr_is_global_not_empty(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from swarm.state_store import derive_swarm_state
+
+    root = _fixture_root(tmp_path)
+    out = derive_swarm_state(root, corr="")
+    assert out["swarm_state"] == "IN_PROGRESS"
+    assert out["progress"] == {"done": 1, "total": 2, "active": 1}
+    assert build_swarm_state(corr="", root=root)["progress"]["total"] == 2
+
+
+def test_derived_empty_does_not_mask_as_completed_fossil(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
+    store = SwarmStateStore(root=tmp_path)
+    store.update("COMPLETED", corr=CORR, progress={"done": 5, "total": 5, "active": 0})
+    got = store.get(corr=CORR)  # no tasks seeded -> derived EMPTY
+    assert got["swarm_state"] == "EMPTY"
+    assert got["progress"]["total"] == 0
+    assert got["derived_state"] == "EMPTY"
+    assert got["state_divergence"]["fossil_state"] == "COMPLETED"

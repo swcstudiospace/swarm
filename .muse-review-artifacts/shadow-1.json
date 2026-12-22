@@ -1,10 +1,10 @@
 {
-  "briefHash": "3a472f802c4f6c4c894b16de7767c2a2b6ed40fc3ce8ed82e22c59e883f2d8a7",
+  "briefHash": "5b25665dfaad942396a2b0072781a8db82c6e532eea100a75c5bb24fd437eb91",
   "verdict": {
-    "briefHash": "3a472f802c4f6c4c894b16de7767c2a2b6ed40fc3ce8ed82e22c59e883f2d8a7",
+    "briefHash": "5b25665dfaad942396a2b0072781a8db82c6e532eea100a75c5bb24fd437eb91",
     "repo": "swcstudiospace/swarm",
     "pr": 199,
-    "headSha": "b3fb113ad13b59551f7ad1a60d8b89f2c4d1f456",
+    "headSha": "9cd62c2cd6817f4432622032148e1c10bc61f99a",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,16 +27,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 199,
-        "headSha": "b3fb113ad13b59551f7ad1a60d8b89f2c4d1f456",
+        "headSha": "9cd62c2cd6817f4432622032148e1c10bc61f99a",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/state_store.py"
         },
-        "title": "Derived-mode SwarmStateStore.get(corr=B) can present another correlation's fossil state/progress as B's state when B derives EMPTY or ERROR (e.g. B has no TaskStore rows). The merged result keeps the ",
-        "body": "Derived-mode SwarmStateStore.get(corr=B) can present another correlation's fossil state/progress as B's state when B derives EMPTY or ERROR (e.g. B has no TaskStore rows). The merged result keeps the fossil swarm_state/progress but overwrites correlation_id with the requested corr, so downstream completion/failure gates trusting get(corr=B) can act on A's COMPLETED/FAILED instead of B's actual (empty/unavailable) state. parity_report in the same diff explicitly treats a mismatched-corr fossil as incomparable/inapplicable, but get() has no equivalent guard on the fossil-preservation path.\n\nChain: 1. Attacker creates/completes work under correlation A (or otherwise gets a fossil swarm-state.json written for A, e.g. COMPLETED with A progress). 2. Victim/service later calls SwarmStateStore.get(corr=B) in SWARM_STATE_SOURCE=derived mode for a different correlation B that has no TaskStore rows (derived EMPTY) or an unreadable TaskStore (derived ERROR). 3. get() uses effective_corr=B for derivation but, on the empty/unavailable fallback, restores fossil_state and fossil progress from A while setting merged correlation_id=B. 4. A consumer gating on swarm_state/progress for B sees A's COMPLETED/FAILED and progress as if they were B's, potentially bypassing B's completion checks or forcing a spurious failure path.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: parity_report explicitly returns comparable=False when fossil correlation_id != requested corr because the fossil is a single global projection, while SwarmStateStore.get() preserves that same mismatched fossil on the derived EMPTY/ERROR path.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Derived-mode SwarmStateStore.get() falls back to the fossil swarm_state/progress when derivation is EMPTY/ERROR with zero rows, and SwarmStateStore.update() (still functional in derived mode, only emi",
+        "body": "Derived-mode SwarmStateStore.get() falls back to the fossil swarm_state/progress when derivation is EMPTY/ERROR with zero rows, and SwarmStateStore.update() (still functional in derived mode, only emitting a deprecation warning) lets any caller write that fossil directly. An attacker who corrupts/unlinks the TaskStore (or deletes a correlation's rows) while a COMPLETED fossil exists, or who writes a forged COMPLETED fossil and then makes derivation EMPTY/ERROR, causes get(corr=matching) to return the fossil COMPLETED/progress (with only state_divergence/derived_state naming the divergence) instead of EMPTY/ERROR. Downstream gates that check swarm_state/progress rather than state_divergence can be bypassed into treating unfinished/unavailable work as completed. The mismatched-corr early return does not close this same-corr stale/forged-fossil path, and no deterministic finding corroborates it, so it lands at minor.\n\nChain: 1. Attacker obtains a COMPLETED fossil for correlation B (prior legitimate build_swarm_state/update write, or a direct SwarmStateStore.update('COMPLETED', corr=B) write, which still functions in derived mode). 2. Attacker corrupts/unlinks tasks.db or deletes B's TaskStore rows so derive_swarm_state(root, corr=B) yields ERROR/EMPTY with progress.total=0. 3. Victim calls SwarmStateStore.get(corr=B) under SWARM_STATE_SOURCE=derived; fossil_corr==B passes the guard, unavailable_or_empty is true, and get() restores fossil swarm_state/progress into merged result. 4. Consumer gating on swarm_state==COMPLETED/progress for B proceeds as if B succeeded despite EMPTY/ERROR derivation.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: get() explicitly preserves fossil_state/progress on derived EMPTY/ERROR (unavailable_or_empty branch) while update() remains a functioning fossil writer in derived mode with only a DeprecationWarning; the new test_derived_get_preserves_fossil_on_taskstore_outage demonstrates the fallback returning fossil FAILED/progress/version when tasks.db is overwritten with non-database bytes.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -49,7 +49,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 5 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
@@ -74,7 +74,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -183,8 +183,8 @@
         }
       ]
     },
-    "synthesisAt": 1797953443736,
-    "signature": "19eec7a6426c1078eef8bac4ea521635d098737b8ad8b6109bf5816c3f103537"
+    "synthesisAt": 1797959789050,
+    "signature": "229d5577c93f17fab01231907ae80581378fecbacec27a46a1d78e9fbcfcf688"
   },
   "panelScore": {
     "score": 4,
@@ -203,10 +203,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
+    "openMajors": 2,
     "openMinors": 4,
     "openNits": 0,
     "minorDeduction": 2,
@@ -227,25 +227,26 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/state_store.py|security|Derived-mode SwarmStateStore.get(corr=B) can present another correlation's fossil state/progress as B's state when B der"
+      "swarm/state_store.py|security|Derived-mode SwarmStateStore.get() falls back to the fossil swarm_state/progress when derivation is EMPTY/ERROR with zer"
     ],
     "incumbentOnly": [
-      "swarm/state_store.py|correctness|SwarmStateStore.get(corr=...) does not enforce the correlation scope it advertises: parity_report treats a corr differen",
-      "swarm/state_store.py|correctness|TriggerStore.record captures **kw but only pops id/trigger_id/corr and silently discards everything else before delegati",
-      "swarm/state_store.py|runtime|In derive_swarm_state, ts.close() runs in a finally around ts.list(), so if close() raises after a successful list() the",
-      "swarm/state_store.py|runtime|_note_fossil_write_deprecation() is called before SwarmStateStore.update()'s try block, and it calls warnings.warn(). Un",
-      "swarm/state_store.py|security|Derived-mode get() trusts the fossil file whenever derivation is ERROR/EMPTY: an attacker who can corrupt/unlink tasks.d"
+      "swarm/state_store.py|correctness|TriggerStore.record() warns before argument validation and delegates unknown **kw to seen_trigger; under warnings-as-err",
+      "swarm/state_store.py|correctness|derive_swarm_state changes empty-string corr semantics inherited from observability.build_swarm_state: previously corr='",
+      "swarm/state_store.py|runtime|_note_fossil_write_deprecation() is called inside update() before the write and warnings.warn() raises under warnings-as",
+      "swarm/state_store.py|security|Derived mode re-trusts the fossil swarm-state.json on EMPTY/ERROR: when the TaskStore derivation for the requested corre",
+      "swarm/state_store.py|security|Derived-mode get() masks an unreadable/empty Task Store when corr matches the fossil: on derived ERROR/EMPTY it overwrit",
+      "swarm/state_store.py|security|TriggerStore.record() now warns before delegating to seen_trigger(), so under warnings-as-errors configuration the dedup"
     ]
   },
   "perLens": [
@@ -286,7 +287,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-199-b3fb113ad13b",
+    "runId": "ci-swcstudiospace/swarm-199-9cd62c2cd681",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

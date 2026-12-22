@@ -65,9 +65,11 @@ def _note_fossil_write_deprecation() -> None:
            "the Task Store under SWARM_STATE_SOURCE=derived; the write still "
            "functions for legacy readers")
     _LOG.warning(msg)
-    warnings.warn(msg, DeprecationWarning, stacklevel=3)
+    # Increment before warn(): a warnings-as-errors filter turns warn() into
+    # an exception, and the signal must still be counted.
     with _FOSSIL_WRITE_LOCK:
         _FOSSIL_WRITE_DEPRECATIONS += 1
+    warnings.warn(msg, DeprecationWarning, stacklevel=3)
 
 
 def derive_swarm_state(root: str | Path | None = None, *, corr: str | None = None) -> dict[str, Any]:
@@ -98,7 +100,7 @@ def derive_swarm_state(root: str | Path | None = None, *, corr: str | None = Non
                     pass
             raise
         try:
-            if corr is not None:
+            if corr:
                 tasks = ts.list(correlation_id=corr)
                 # TaskStore.list treats '' as no filter; enforce the empty scope here.
                 tasks = [t for t in tasks if t.get("correlation_id") == corr]
@@ -220,17 +222,25 @@ class TriggerStore:
         Accepts the historical keyword spellings (``corr=``, ``id=``) via
         ``**kw`` and delegates the atomic check-set to seen_trigger.
         """
+        # Validate before warn(): under warnings-as-errors the
+        # DeprecationWarning would otherwise mask the intended TypeError,
+        # and unknown kwargs must be rejected here, not delegated.
+        id_kw = kw.pop("id", None)
+        tid_kw = kw.pop("trigger_id", None)
+        corr_kw = kw.pop("corr", None)
+        if trigger_id is None:
+            trigger_id = id_kw or tid_kw
+        if trigger_id is None:
+            raise TypeError("record() missing required argument: 'trigger_id'")
+        if kw:
+            raise TypeError(f"record() got an unexpected keyword argument '{next(iter(kw))}'")
+        if correlation_id is None:
+            correlation_id = corr_kw
         warnings.warn(
             "TriggerStore.record is deprecated; use seen_trigger instead",
             DeprecationWarning, stacklevel=2,
         )
-        if trigger_id is None:
-            trigger_id = kw.pop("id", None) or kw.pop("trigger_id", None)
-        if trigger_id is None:
-            raise TypeError("record() missing required argument: 'trigger_id'")
-        if correlation_id is None:
-            correlation_id = kw.pop("corr", None)
-        return self.seen_trigger(trigger_id, correlation_id=correlation_id, brief_hash=brief_hash, **kw)
+        return self.seen_trigger(trigger_id, correlation_id=correlation_id, brief_hash=brief_hash)
 
     def forget(self, trigger_id: str) -> None:
         """Delete one firing row so an identical retry can claim it again. Used when the spawn that claimed it failed."""
@@ -277,7 +287,12 @@ class SwarmStateStore:
         """
         try:
             if state_source() == "derived":
-                _note_fossil_write_deprecation()
+                # A warnings-as-errors filter must not abort the still-supported
+                # fossil write; the deprecation is signalled/counted either way.
+                try:
+                    _note_fossil_write_deprecation()
+                except DeprecationWarning:
+                    pass
             if gsd_state:
                 state = gsd_state
             if state not in self.STATES:
@@ -334,8 +349,9 @@ class SwarmStateStore:
         preserved). With no corr the derivation is scoped to the fossil's own
         correlation_id, never silently global over unrelated correlations.
         When the Task Store is unreadable (derived ERROR with no rows) or
-        empty, a meaningful fossil state wins instead of being dropped, and
-        the divergence is named in ``state_divergence``/``derived_state``."""
+        empty, the derived ERROR/EMPTY wins (never masked by a stale fossil
+        state); the fossil divergence is named in
+        ``state_divergence``/``derived_state``."""
         fossil = self._read_fossil()
         fossil_corr = fossil.get("correlation_id")
         if corr is not None and fossil_corr != corr:
@@ -362,12 +378,8 @@ class SwarmStateStore:
             merged["state_divergence"] = {
                 "derived_state": derived.get("swarm_state"),
                 "fossil_state": fossil_state,
-                "reason": "derived view is EMPTY/ERROR (empty or unreadable Task Store); fossil state preserved",
+                "reason": "derived view is EMPTY/ERROR (empty or unreadable Task Store); derived state preserved",
             }
-            if fossil_state != "INITIALIZING":
-                merged["swarm_state"] = fossil_state
-                if fossil.get("progress"):
-                    merged["progress"] = fossil["progress"]
         return merged
 
     def append_gsd_line(self, line: str, *, root: str | Path | None = None, state: str | None = None) -> None:
