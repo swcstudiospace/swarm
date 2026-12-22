@@ -1,19 +1,19 @@
 {
-  "briefHash": "90b72d6b62deb75524be9e3290ce91d027914f00267ce03a7c14c3fac1bf5054",
+  "briefHash": "40521cb9d8daf8e118bb186d384232e3d89e4b348a7ac51f0d09af8808d01d14",
   "verdict": {
-    "briefHash": "90b72d6b62deb75524be9e3290ce91d027914f00267ce03a7c14c3fac1bf5054",
+    "briefHash": "40521cb9d8daf8e118bb186d384232e3d89e4b348a7ac51f0d09af8808d01d14",
     "repo": "swcstudiospace/swarm",
     "pr": 188,
-    "headSha": "72e47b08fa89acc86ae5c885586543c6865e8959",
+    "headSha": "695f643673bcf4d9558ac147b42e138a4f9b83fe",
     "round": 1,
     "score": {
-      "score": 2,
+      "score": 2.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 2,
-      "openMinors": 2,
+      "openMajors": 1,
+      "openMinors": 3,
       "openNits": 0,
-      "minorDeduction": 1,
+      "minorDeduction": 1.5,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 188,
-        "headSha": "72e47b08fa89acc86ae5c885586543c6865e8959",
+        "headSha": "695f643673bcf4d9558ac147b42e138a4f9b83fe",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/workbook.py backfill_depends_on_file uses Path.read_text() with universal-newline translation and writes the result back encoded as-is, so backfilling a CRLF or CR workbook rewrites every line e",
-        "body": "swarm/workbook.py backfill_depends_on_file uses Path.read_text() with universal-newline translation and writes the result back encoded as-is, so backfilling a CRLF or CR workbook rewrites every line ending to LF, contradicting the documented whitespace/formatting preservation and changing bytes beyond the inserted depends_on keys.",
+        "title": "swarm/workbook.py backfill_depends_on_file reads via target.read_bytes() with no regular-file, symlink, or size check, then resolves the path and os.replace()es onto the resolved target: a FIFO/device",
+        "body": "swarm/workbook.py backfill_depends_on_file reads via target.read_bytes() with no regular-file, symlink, or size check, then resolves the path and os.replace()es onto the resolved target: a FIFO/device workbook can block or be read unboundedly, and a symlink or retargeting between the read and resolve/replace can redirect the write to an out-of-tree JSON file, unlike find_dependency_prose_candidates in the same diff which gates on is_symlink/S_ISREG with O_NOFOLLOW/O_NONBLOCK and an fstat recheck.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +42,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 188,
-        "headSha": "72e47b08fa89acc86ae5c885586543c6865e8959",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/workbook.py backfill_depends_on_file derives steps from json.loads, where the last duplicate 'steps' key wins, but locates the array with next() over scanned entries, where the first duplicate w",
-        "body": "swarm/workbook.py backfill_depends_on_file derives steps from json.loads, where the last duplicate 'steps' key wins, but locates the array with next() over scanned entries, where the first duplicate wins; with equal-length duplicate steps arrays it inserts depends_on into the unparsed first array, returns True, and leaves the effective parsed steps unbackfilled.",
+        "headSha": "695f643673bcf4d9558ac147b42e138a4f9b83fe",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "Duplicate JSON keys let a reviewer-visible workbook graph differ from the graph backfill migrates and verify_workbook executes: json.loads keeps the last duplicate top-level steps value and the last d",
+        "body": "Duplicate JSON keys let a reviewer-visible workbook graph differ from the graph backfill migrates and verify_workbook executes: json.loads keeps the last duplicate top-level steps value and the last duplicate step fields, while the first duplicate occurrences remain in the file as a decoy after migration.\n\nChain: 1. Attacker authors a workbook with two equal-length top-level steps arrays (or duplicate depends_on/guards/tools keys inside a step): the first occurrences look benign and reviewed (prerequisites present, evidence guard present, narrow tools), the last occurrences remove guards/prerequisites or broaden tools while remaining acyclic and otherwise valid. 2. json.loads in backfill_depends_on_file and verify_workbook selects the last duplicates, so missing-dependency calculation, validate_step_dependencies and render_brief all operate on the executed last graph and pass. 3. Backfill inserts depends_on only into the last steps array (reversed entries) and returns True, leaving the first array in the written file unchanged by design. 4. Review, grep or any first-occurrence consumer inspects the decoy first graph and concludes dependencies/guards were reviewed and migrated. 5. The agent runtime executes the last graph, smuggling unreviewed steps, stripped guards or missing prerequisites past migration/review into execution.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: test_backfill_uses_last_duplicate_steps_key codifies that backfill returns True while the dead first steps array remains verbatim in the output file, and verify_workbook parses with json.loads last-duplicate-wins semantics.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,16 +63,16 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 188,
-        "headSha": "72e47b08fa89acc86ae5c885586543c6865e8959",
+        "headSha": "695f643673bcf4d9558ac147b42e138a4f9b83fe",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/workbook.py"
         },
-        "title": "backfill_depends_on_file and verify_workbook parse the same workbook with different duplicate-key semantics: json.loads keeps the last duplicate \"steps\"/step keys, while the backfill text scanner uses",
-        "body": "backfill_depends_on_file and verify_workbook parse the same workbook with different duplicate-key semantics: json.loads keeps the last duplicate \"steps\"/step keys, while the backfill text scanner uses next() on _json_object_entries and therefore edits the first \"steps\" array. A crafted workbook can therefore pass migration while the runtime executes a different array.\n\nChain: 1. Attacker authors a workbook JSON with two top-level \"steps\" arrays of equal length: the first, reviewer-visible array carries depends_on entries, the second carries different steps/tools/guards or no depends_on. 2. json.loads in backfill_depends_on_file and verify_workbook both select the last array, so missing/index calculations are based on the executed array. 3. _json_object_entries plus next() selects the first \"steps\" value, so insertions are written into the dead first array and backfill returns True. 4. A second structural check, grep, or human review of the first array sees normalized dependencies, while verify_workbook/render_brief execute the last array without the reviewed prerequisites. 5. The attacker thereby smuggles an unreviewed step graph past the migration/review stage into agent execution.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in the same diff: verify_workbook uses json.loads last-duplicate-wins semantics while backfill_depends_on_file uses _json_object_entries/next() first-duplicate semantics\" is not driver-verifiable and does not lift the ceiling",
+        "title": "backfill_depends_on_file is unsafe on an untrusted checkout despite the sibling prose scanner in the same module being hardened against symlinks, FIFOs and devices: it performs an unbounded read throu",
+        "body": "backfill_depends_on_file is unsafe on an untrusted checkout despite the sibling prose scanner in the same module being hardened against symlinks, FIFOs and devices: it performs an unbounded read through a possible symlink and then deliberately resolves symlinks before an atomic replace that preserves the target mode.\n\nChain: 1. Attacker commits workbook.json as a symlink to a FIFO/device such as /dev/zero or to a workbook-shaped JSON file outside the checkout, or swaps the path after inspection. 2. find_dependency_prose_candidates refuses symlinks and non-regular files with lstat, O_NOFOLLOW, O_NONBLOCK and fstat rechecks, creating an appearance that the new utilities are safe to run on untrusted roots. 3. backfill_depends_on_file instead calls Path.read_bytes() with no regular-file, symlink or size gate, so a FIFO blocks indefinitely and a device or huge target exhausts memory/CPU before any validation. 4. If the target is a regular outside JSON file, write_target = target.resolve() redirects the tempfile plus os.replace() to that outside file and chmods it to the outside file's preserved mode. 5. A swap between the read/parse phase and the later resolve/replace widens the window, so even an initially regular in-tree path can be redirected outside. 6. A privileged or CI backfill run therefore hangs/OOMs or overwrites an out-of-tree file outside the intended tree.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: find_dependency_prose_candidates adds is_symlink/S_ISREG/O_NOFOLLOW/O_NONBLOCK/fstat protections, while backfill_depends_on_file uses unguarded read_bytes(), resolve() and os.replace() on the resolved path.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -80,16 +84,16 @@
         "id": "F-4",
         "repo": "swcstudiospace/swarm",
         "pr": 188,
-        "headSha": "72e47b08fa89acc86ae5c885586543c6865e8959",
+        "headSha": "695f643673bcf4d9558ac147b42e138a4f9b83fe",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/workbook.py"
         },
-        "title": "backfill_depends_on_file lacks the regular-file, symlink, and bounded-read protections added to find_dependency_prose_candidates in the same module: it calls Path.read_text() directly, then Path.resol",
-        "body": "backfill_depends_on_file lacks the regular-file, symlink, and bounded-read protections added to find_dependency_prose_candidates in the same module: it calls Path.read_text() directly, then Path.resolve() and os.replace() onto the resolved path. On an untrusted checkout this permits blocking/unbounded reads and replacement of a file outside the intended tree.\n\nChain: 1. Attacker commits workbook.json as a symlink to a FIFO or character device such as /dev/zero, or to a JSON file outside the repository, or plants a directory-entry swap that occurs after initial inspection. 2. find_dependency_prose_candidates safely skips symlinks and non-regular files, creating an appearance that these new workbook utilities are hardened for untrusted roots. 3. backfill_depends_on_file instead follows the link with read_text(), which can block forever on a FIFO or consume unbounded memory/CPU on a device or very large target. 4. For a regular JSON target, write_target = target.resolve() deliberately redirects the atomic os.replace() to the linked file and preserves its mode, so a privileged or CI backfill run overwrites the out-of-tree JSON target rather than the path inside the checkout. 5. A race swap between the read/parse phase and resolve/replace widens the window for redirecting that replace to a victim JSON file.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in the same diff: find_dependency_prose_candidates adds lstat/S_ISREG, O_NOFOLLOW, O_NONBLOCK, and fstat rechecks, while backfill_depends_on_file uses unguarded read_text(), resolve(), and os.replace()\" is not driver-verifiable and does not lift the ceiling",
+        "title": "The new dependency validation is explicitly hardened against recursion exhaustion, but both entry points that parse attacker workbooks call json.loads without converting RecursionError to the expected",
+        "body": "The new dependency validation is explicitly hardened against recursion exhaustion, but both entry points that parse attacker workbooks call json.loads without converting RecursionError to the expected SwarmError refusal, so a deeply nested workbook crashes the caller instead of failing closed as an input error.\n\nChain: 1. validate_step_dependencies uses an explicit iterative DFS and a 5000-step test proves long dependency chains do not hit the recursion limit, signalling recursion robustness was part of the threat model. 2. verify_workbook calls json.loads(body.decode('utf-8')) with no RecursionError handling, and backfill_depends_on_file catches only OSError, UnicodeDecodeError and JSONDecodeError around its json.loads. 3. Attacker supplies a workbook with deeply nested arrays/objects inside steps or a step field. 4. The recursive JSON decoder raises RecursionError before the iterative validator or the iterative _json_scan_value scanner is ever reached. 5. Callers expecting SwarmError/E-INPUT handling instead crash with an uncaught exception; on every retry in CI or the agent loader this becomes a persistent denial of workbook loading/migration from an untrusted workbook.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: validate_step_dependencies comments and test_long_dependency_chain_does_not_hit_recursion_limit explicitly protect the DFS from RecursionError, while the json.loads call sites in verify_workbook and backfill_depends_on_file have no corresponding RecursionError conversion.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -107,7 +111,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 3 confidence 0.85"
+        "detail": "score 4 confidence 0.75"
       },
       {
         "stage": "claude",
@@ -117,7 +121,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "3 trio findings"
       },
       {
         "stage": "sca",
@@ -132,7 +136,7 @@
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -236,17 +240,17 @@
         }
       ]
     },
-    "synthesisAt": 1797941017973,
-    "signature": "2f075add5090718af5b5b087a95d86453542c1358c2836a6b4f5f6f4b1cd3944"
+    "synthesisAt": 1797942045922,
+    "signature": "31228bf69cb3b389e3d90731ca57aac50a46091af2e2c1b9e77b531dbb657af2"
   },
   "panelScore": {
-    "score": 2,
+    "score": 2.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 2,
+    "openMajors": 1,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -254,10 +258,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1.5,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
+    "openMajors": 0,
     "openMinors": 3,
     "openNits": 0,
     "minorDeduction": 1.5,
@@ -289,17 +293,15 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/workbook.py|security|backfill_depends_on_file and verify_workbook parse the same workbook with different duplicate-key semantics: json.loads ",
-      "swarm/workbook.py|security|backfill_depends_on_file lacks the regular-file, symlink, and bounded-read protections added to find_dependency_prose_ca",
-      "|correctness|swarm/workbook.py backfill_depends_on_file derives steps from json.loads, where the last duplicate 'steps' key wins, but",
-      "|correctness|swarm/workbook.py backfill_depends_on_file uses Path.read_text() with universal-newline translation and writes the resul"
+      "swarm/workbook.py|security|Duplicate JSON keys let a reviewer-visible workbook graph differ from the graph backfill migrates and verify_workbook ex",
+      "swarm/workbook.py|security|The new dependency validation is explicitly hardened against recursion exhaustion, but both entry points that parse atta",
+      "swarm/workbook.py|security|backfill_depends_on_file is unsafe on an untrusted checkout despite the sibling prose scanner in the same module being h",
+      "|correctness|swarm/workbook.py backfill_depends_on_file reads via target.read_bytes() with no regular-file, symlink, or size check, t"
     ],
     "incumbentOnly": [
-      "swarm/workbook.py|correctness|backfill_depends_on_file locates the steps array via next() (first duplicate \"steps\" key) while the preceding json.loads",
-      "swarm/workbook.py|correctness|backfill_depends_on_file reads with Path.read_text() (universal newlines), so CRLF/CR workbooks are rewritten with LF th",
-      "swarm/workbook.py|correctness|verify_workbook strictness for guards is a regression for legacy workbooks: guards entries are now parsed via str_list (",
-      "swarm/workbook.py|security|backfill_depends_on_file locates the top-level steps array with next() over raw object entries (first duplicate \"steps\" ",
-      "swarm/workbook.py|security|find_dependency_prose_candidates explicitly refuses symlinks/non-regular files before reading (is_symlink, S_ISREG/lstat"
+      "swarm/workbook.py|security|Step-level duplicate depends_on keys are collapsed by json.loads (last wins) in verify_workbook, while backfill_depends_",
+      "swarm/workbook.py|security|backfill_depends_on_file calls target.read_bytes() with no regular-file check and later os.replace() onto target.resolve",
+      "swarm/workbook.py|security|backfill_depends_on_file reads the target with an unbounded Path.read_bytes() and later resolves symlinks before an atom"
     ]
   },
   "perLens": [
@@ -312,7 +314,7 @@
     },
     {
       "lens": "ember",
-      "raised": 2,
+      "raised": 1,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -326,7 +328,7 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 3,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -340,7 +342,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-188-72e47b08fa89",
+    "runId": "ci-swcstudiospace/swarm-188-695f643673bc",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

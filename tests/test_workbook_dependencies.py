@@ -241,6 +241,54 @@ def test_backfill_preserves_crlf_newlines(tmp_path):
     assert json.loads(data)["steps"][0]["depends_on"] == []
 
 
+def test_backfill_refuses_fifo_and_symlink_to_fifo_without_blocking(tmp_path):
+    fifo = tmp_path / "pipe.json"
+    try:
+        os.mkfifo(fifo)
+    except (OSError, AttributeError, NotImplementedError):
+        pytest.skip("mkfifo unavailable")
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(fifo)
+    link = tmp_path / "link.json"
+    try:
+        link.symlink_to(fifo)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(link)
+
+
+def test_backfill_refuses_symlink_escaping_parent_and_preserves_outside_file(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "wb.json"
+    original = _wb_bytes([{"id": "a"}])
+    secret.write_bytes(original)
+    root = tmp_path / "root"
+    root.mkdir()
+    link = root / "wb.json"
+    try:
+        link.symlink_to(secret)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(link)
+    assert secret.read_bytes() == original
+    assert link.is_symlink()
+
+
+def test_backfill_refuses_oversized_file(tmp_path, monkeypatch):
+    from swarm import workbook as workbook_module
+
+    monkeypatch.setattr(workbook_module, "_WORKBOOK_BACKFILL_MAX_BYTES", 8)
+    path = tmp_path / "wb.json"
+    original = _wb_bytes([{"id": "a"}])
+    path.write_bytes(original)
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(path)
+    assert path.read_bytes() == original
+
+
 def test_backfill_uses_last_duplicate_steps_key(tmp_path):
     path = tmp_path / "wb.json"
     path.write_text('{"steps": [{"id": "x"}], "steps": [{"id": "a"}]}')

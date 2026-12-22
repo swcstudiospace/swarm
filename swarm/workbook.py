@@ -317,13 +317,20 @@ def _json_array_element_spans(text: str, start: int) -> list[tuple[int, int]]:
         raise ValueError("expected ',' or ']' in array")
 
 
+_WORKBOOK_BACKFILL_MAX_BYTES = 16 * 1024 * 1024
+
+
 def backfill_depends_on_file(path: Any) -> bool:
     """Add ``"depends_on": []`` to every step lacking the key; return True if changed.
 
     A file whose steps all carry the key is left untouched and returns False,
     so a second run is a byte-identical no-op. Handles a ``{"steps": [...]}``
     document and a bare step list. Unreadable or non-JSON input, a missing
-    steps list, or a non-object step entry fails loud (E-INPUT).
+    steps list, or a non-object step entry fails loud (E-INPUT). The resolved
+    target must be a regular file inside the directory containing ``path`` at
+    most ``_WORKBOOK_BACKFILL_MAX_BYTES`` bytes; a FIFO/device, an oversized
+    file, or a symlink escaping that directory is refused (E-INPUT) before
+    anything is read or replaced.
 
     Only the missing key is inserted into the existing text, so key order,
     whitespace/pretty-printing, non-ASCII characters and any trailing
@@ -332,13 +339,77 @@ def backfill_depends_on_file(path: Any) -> bool:
     target, so a crash mid-write cannot corrupt the workbook.
     """
     target = Path(path)
+    # Resolve once, up front: the atomic replace below writes through a
+    # symlink to its real target, so that target must stay inside the tree
+    # the caller named (the directory containing ``path``) and be a regular
+    # file, checked again immediately before the replace.
     try:
-        raw_text = target.read_bytes().decode("utf-8")
+        write_target = target.resolve()
+        allowed_root = target.absolute().parent.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise SwarmError(
+            ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
+        ) from exc
+    if write_target != allowed_root and allowed_root not in write_target.parents:
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            f"cannot backfill workbook {target}: resolved path {write_target} "
+            f"is outside {allowed_root}",
+        )
+    try:
+        if not stat.S_ISREG(write_target.lstat().st_mode):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"cannot backfill workbook {target}: not a regular file",
+            )
+    except OSError as exc:
+        raise SwarmError(
+            ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
+        ) from exc
+    fd = -1
+    try:
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(write_target, flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"cannot backfill workbook {target}: not a regular file",
+            )
+        if info.st_size > _WORKBOOK_BACKFILL_MAX_BYTES:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"cannot backfill workbook {target}: exceeds "
+                f"{_WORKBOOK_BACKFILL_MAX_BYTES} bytes",
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(min(info.st_size + 1, _WORKBOOK_BACKFILL_MAX_BYTES + 1))
+        if len(raw) != info.st_size:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"cannot backfill workbook {target}: changed while reading",
+            )
+        raw_text = raw.decode("utf-8")
         doc = json.loads(raw_text)
+    except SwarmError:
+        raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
         ) from exc
+    finally:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    mode = stat.S_IMODE(info.st_mode)
+    identity = (info.st_dev, info.st_ino)
     steps = doc.get("steps") if isinstance(doc, dict) else doc
     if not isinstance(steps, list):
         raise SwarmError(
@@ -383,13 +454,29 @@ def backfill_depends_on_file(path: Any) -> bool:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
         ) from exc
-    # Resolve a symlink so the atomic replace writes through to the real
-    # workbook instead of replacing the link itself with a regular file.
-    write_target = target.resolve()
+    # Re-resolve and re-check immediately before replacing: a retargeted
+    # path must still resolve to the same regular file that was read, so
+    # the atomic replace cannot be redirected out of the named tree.
     try:
-        mode = stat.S_IMODE(write_target.stat().st_mode)
-    except OSError:
-        mode = None
+        if target.resolve() != write_target:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"cannot backfill workbook {target}: changed before replace",
+            )
+        current = write_target.lstat()
+        if (
+            not stat.S_ISREG(current.st_mode)
+            or (current.st_dev, current.st_ino) != identity
+            or (write_target != allowed_root and allowed_root not in write_target.parents)
+        ):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"cannot backfill workbook {target}: changed before replace",
+            )
+    except OSError as exc:
+        raise SwarmError(
+            ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
+        ) from exc
     tmp_name: str | None = None
     try:
         fd, tmp_name = tempfile.mkstemp(
