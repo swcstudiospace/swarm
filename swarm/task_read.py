@@ -87,8 +87,9 @@ def list_tasks(
     correlation_id, state, lim, off = _validate(
         correlation_id=correlation_id, state=state, limit=limit, offset=offset)
     with _open(store_path) as store:
-        rows = store.list(correlation_id=correlation_id, state=state)
-    return {"tasks": rows[off:off + lim], "total": len(rows), "limit": lim, "offset": off}
+        total = store.count(correlation_id=correlation_id, state=state)
+        rows = store.list(correlation_id=correlation_id, state=state, limit=lim, offset=off)
+    return {"tasks": rows, "total": total, "limit": lim, "offset": off}
 
 
 def task_history(store_path: str | Path, task_id: Any) -> dict[str, Any]:

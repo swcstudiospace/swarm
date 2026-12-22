@@ -524,7 +524,8 @@ class TaskStore:
             raise SwarmError(ErrorCode.E_INPUT, f"unknown task {task_id}")
         return self._row(row)
 
-    def list(self, *, correlation_id: str | None = None, state: str | None = None) -> builtins.list[TaskRow]:
+    def list(self, *, correlation_id: str | None = None, state: str | None = None,
+             limit: int | None = None, offset: int = 0) -> builtins.list[TaskRow]:
         q, args = "SELECT * FROM tasks", []
         conds = []
         if correlation_id:
@@ -536,7 +537,26 @@ class TaskStore:
         if conds:
             q += " WHERE " + " AND ".join(conds)
         q += " ORDER BY dag_depth, created_at"
+        if limit is not None:
+            q += " LIMIT ? OFFSET ?"
+            args += [limit, offset]
+        elif offset:
+            q += " LIMIT -1 OFFSET ?"
+            args.append(offset)
         return [self._row(r) for r in self.conn.execute(q, args)]
+
+    def count(self, *, correlation_id: str | None = None, state: str | None = None) -> int:
+        q, args = "SELECT COUNT(*) FROM tasks", []
+        conds = []
+        if correlation_id:
+            conds.append("correlation_id=?")
+            args.append(correlation_id)
+        if state:
+            conds.append("state=?")
+            args.append(state)
+        if conds:
+            q += " WHERE " + " AND ".join(conds)
+        return int(self.conn.execute(q, args).fetchone()[0])
 
     # ---- workpools (SWU-1) ------------------------------------------------
     def create_workpool(self, pool_id: str, correlation_id: str, *, graph_id: str | None = None,

@@ -209,11 +209,14 @@ defmodule SwarmControl.ProjectController do
   def list_tasks(conn, params) do
     case {task_store_path(), swarm_root()} do
       {store, root} when is_binary(store) and is_binary(root) ->
-        args =
-          ["-m", "swarm.task_read", "--store", store] ++
-            query_args(params, ["correlation_id", "state", "limit", "offset"])
+        case query_args(params, ["correlation_id", "state", "limit", "offset"]) do
+          {:ok, extra} ->
+            args = ["-m", "swarm.task_read", "--store", store] ++ extra
+            run_task_read(conn, root, args, ["tasks", "total", "limit", "offset"])
 
-        run_task_read(conn, root, args, ["tasks", "total", "limit", "offset"])
+          {:error, message} ->
+            error(conn, message)
+        end
 
       _other ->
         error(conn, "E-DEP: Task Store reads are not configured (no task store path or swarm root)")
@@ -239,22 +242,25 @@ defmodule SwarmControl.ProjectController do
   end
 
   defp query_args(params, keys) do
-    Enum.flat_map(keys, fn key ->
+    Enum.reduce_while(keys, {:ok, []}, fn key, {:ok, acc} ->
       case Map.fetch(params, key) do
-        {:ok, value} when is_binary(value) -> ["--" <> String.replace(key, "_", "-"), value]
-        _other -> []
+        :error ->
+          {:cont, {:ok, acc}}
+
+        {:ok, value} when is_binary(value) ->
+          {:cont, {:ok, acc ++ ["--" <> String.replace(key, "_", "-"), value]}}
+
+        {:ok, _other} ->
+          {:halt, {:error, "E-INPUT: #{key} must be a single scalar value"}}
       end
     end)
   end
 
   defp run_task_read(conn, root, args, required_keys) do
-    case System.cmd("python3", args, cd: root, stderr_to_stdout: false) do
-      {output, _exit_status} ->
+    case run_task_read_helper(root, args) do
+      {:ok, output, 0} ->
         case Jason.decode(String.trim(output)) do
-          {:ok, %{"error" => message}} when is_binary(message) ->
-            error(conn, message)
-
-          {:ok, payload} when is_map(payload) ->
+          {:ok, payload} when is_map(payload) and not Map.has_key?(payload, "error") ->
             if Enum.all?(required_keys, &Map.has_key?(payload, &1)) do
               json(conn, payload)
             else
@@ -264,11 +270,58 @@ defmodule SwarmControl.ProjectController do
           _other ->
             error(conn, "E-DEP: malformed Task Store read response")
         end
+
+      {:ok, output, 1} ->
+        case Jason.decode(String.trim(output)) do
+          {:ok, %{"error" => message}} when is_binary(message) -> error(conn, message)
+          _other -> error(conn, "E-DEP: Task Store read helper failed")
+        end
+
+      {:ok, _output, status} ->
+        error(conn, "E-DEP: Task Store read helper exited with status #{status}")
+
+      {:error, :timeout} ->
+        error(conn, "E-DEP: Task Store read helper timed out")
+
+      {:error, reason} ->
+        error(conn, "E-DEP: Task Store read helper unavailable: #{inspect(reason)}")
     end
   rescue
     exc -> error(conn, "E-DEP: Task Store read helper unavailable: #{Exception.message(exc)}")
   catch
     kind, reason -> error(conn, "E-DEP: Task Store read helper unavailable: #{kind}: #{inspect(reason)}")
+  end
+
+  defp run_task_read_helper(root, args) do
+    task = Task.async(fn -> System.cmd("python3", args, cd: root, stderr_to_stdout: false) end)
+
+    case Task.yield(task, task_read_timeout_ms()) do
+      {:ok, {output, status}} -> {:ok, output, status}
+      {:exit, reason} -> {:error, reason}
+      nil ->
+        Task.shutdown(task, :brutal_kill)
+        {:error, :timeout}
+    end
+  end
+
+  defp task_read_timeout_ms do
+    configured =
+      Application.get_env(:swarm_control, :task_read_timeout_ms) ||
+        System.get_env("SWARM_TASK_READ_TIMEOUT_MS")
+
+    case configured do
+      ms when is_integer(ms) and ms > 0 ->
+        ms
+
+      value when is_binary(value) ->
+        case Integer.parse(value) do
+          {ms, ""} when ms > 0 -> ms
+          _other -> 10_000
+        end
+
+      _other ->
+        10_000
+    end
   end
 
   defp run_hitl_answer(conn, root, args) do
