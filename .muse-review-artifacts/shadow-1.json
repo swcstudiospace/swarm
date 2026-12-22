@@ -1,16 +1,16 @@
 {
-  "briefHash": "4942fa6b74169c4667a1e1d901a1abace66114934b7aa66263cf788f2e63b6d5",
+  "briefHash": "c33bd5802373249f6f5542dedeec5ffb302a274aa1d7723650c0f975ebef8140",
   "verdict": {
-    "briefHash": "4942fa6b74169c4667a1e1d901a1abace66114934b7aa66263cf788f2e63b6d5",
+    "briefHash": "c33bd5802373249f6f5542dedeec5ffb302a274aa1d7723650c0f975ebef8140",
     "repo": "swcstudiospace/swarm",
     "pr": 189,
-    "headSha": "f8dcd3e9bfd552c962d4b596f2352a33ca27dd1d",
+    "headSha": "b380af653d846a0aedfffefe40672a1a8a32360c",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 3.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 4,
+      "openMajors": 0,
       "openMinors": 3,
       "openNits": 0,
       "minorDeduction": 1.5,
@@ -25,12 +25,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "f8dcd3e9bfd552c962d4b596f2352a33ca27dd1d",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py migrate_ledger has no approver or role authorization, and _winners/ledger_view treat the latest ANSWERED item snapshot as the winning decision (approver='migration') while t",
-        "body": "swarm/hitl_ledger_store.py migrate_ledger has no approver or role authorization, and _winners/ledger_view treat the latest ANSWERED item snapshot as the winning decision (approver='migration') while the latest gates record wins; any store-API caller can therefore append a forged ANSWERED snapshot and/or a gates record with phase_blockers={} (a single dummy item satisfies the non-empty check) after the legitimate migration, unblocking gate() without a human answer and bypassing record_answer's allowlist check entirely.",
+        "headSha": "b380af653d846a0aedfffefe40672a1a8a32360c",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "record_answer and migrate_ledger authenticate approver/migrator only by membership of a caller-supplied string in authorized_approvers/SWARM_HITL_APPROVERS, with no credential binding, while the store",
+        "body": "record_answer and migrate_ledger authenticate approver/migrator only by membership of a caller-supplied string in authorized_approvers/SWARM_HITL_APPROVERS, with no credential binding, while the store itself loads the signing key from the environment and signs appended records. Item/gates records carry no migrator identity at all, and _winners/ledger_view treat the latest ANSWERED snapshot and latest gates record as authoritative, so any local caller who knows or guesses an allowlisted name (e.g. alice) can forge a human HITL decision and unblock gate().\n\nChain: 1) Attacker obtains only local store-API access (the store loads SWARM_HITL_LEDGER_KEY internally, so the attacker never learns the key). 2) Attacker calls migrate_ledger(forged_ledger, migrator='alice') with the blocking item status ANSWERED/answer yes and phase_blockers={} for its phase; the bare string membership check passes. 3) _append_locked signs the item+gates records with the env key and writes a valid MAC anchor; _validate_record records no migrator field, so the forged records are indistinguishable from a legitimate migration. 4) ledger_view folds the latest gates map and _winners returns the latest ANSWERED snapshot (approver='migration'), so gate()/open_blocking_ids sees the phase unblocked with no human answer. 5) If a legitimate migration later appends OPEN snapshots, the attacker re-calls migrate_ledger last; latest-wins folding restores the forged state.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: item/gates records omit any migrator identity and _winners/ledger_view apply latest-snapshot/latest-gates wins\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +46,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "f8dcd3e9bfd552c962d4b596f2352a33ca27dd1d",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py record_answer authorizes only that the caller-supplied approver string appears in authorized_approvers/SWARM_HITL_APPROVERS, with no credential binding that name to the call",
-        "body": "swarm/hitl_ledger_store.py record_answer authorizes only that the caller-supplied approver string appears in authorized_approvers/SWARM_HITL_APPROVERS, with no credential binding that name to the caller; the same store-API caller can self-approve a blocking item by passing any configured allowlisted name.",
+        "headSha": "b380af653d846a0aedfffefe40672a1a8a32360c",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "The MACed head anchor is only verified when the chain is non-empty: _check_anchor_locked's empty-records branch merely rejects a truthy seq and never checks the MAC, and a missing anchor also passes. ",
+        "body": "The MACed head anchor is only verified when the chain is non-empty: _check_anchor_locked's empty-records branch merely rejects a truthy seq and never checks the MAC, and a missing anchor also passes. An attacker with file-write access but not the signing key can therefore roll back to genesis, and the next store-mediated migration (by the attacker via self-asserted migrator, or by an operator migrating an attacker-planted JSON companion) signs a fresh, fully valid chain, erasing prior decisions including legitimate NO answers.\n\nChain: 1) Legitimate answers (including a NO) are recorded and the MAC anchor is valid. 2) Attacker truncates the JSONL file to zero bytes and deletes <file>.head (or writes {seq: 0}); _parse returns [] and the empty branch of _check_anchor_locked passes with no MAC check, defeating the anchor that protects every non-empty prefix. 3) Attacker plants a forged HITL_DECISIONS.json (blocking item ANSWERED yes, empty phase_blockers) or calls the API directly with a spoofed migrator name. 4) migrate_from_json/migrate_ledger reads the empty chain as a fresh genesis store, appends the forged records signed with the env key, and overwrites the anchor with a valid MAC. 5) verify()/ledger_view now pass on the forged history; the legitimate decision is gone and the gate is unblocked, with audit history silently replaced rather than flagged corrupt.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: store-mediated signing via env-loaded key in _append_locked/_key\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,92 +67,16 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "f8dcd3e9bfd552c962d4b596f2352a33ca27dd1d",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py _write_anchor_locked writes the <file>.head anchor as unsigned plain JSON (seq+head) in the same directory and _check_anchor_locked only compares those public values, so a f",
-        "body": "swarm/hitl_ledger_store.py _write_anchor_locked writes the <file>.head anchor as unsigned plain JSON (seq+head) in the same directory and _check_anchor_locked only compares those public values, so a file writer without the signing key can truncate trailing records (or truncate to empty and write seq 0) and rewrite .head to the new tail's seq/head, after which _parse/verify pass on the rolled-back prefix, e.g. deleting a legitimate superseding OPEN/gates tail record and resurrecting an earlier forged state.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "f8dcd3e9bfd552c962d4b596f2352a33ca27dd1d",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py _parse passes obj['hash'] to hmac.compare_digest after only an isinstance(str) check; a record whose hash string contains non-ASCII characters raises TypeError instead of Hi",
-        "body": "swarm/hitl_ledger_store.py _parse passes obj['hash'] to hmac.compare_digest after only an isinstance(str) check; a record whose hash string contains non-ASCII characters raises TypeError instead of HitlStoreCorruptError/E_CONTRACT, escaping callers that handle SwarmError.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "f8dcd3e9bfd552c962d4b596f2352a33ca27dd1d",
+        "headSha": "b380af653d846a0aedfffefe40672a1a8a32360c",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/hitl_ledger_store.py"
         },
-        "title": "migrate_ledger performs no approver, role, or provenance check, while _winners and ledger_view treat the latest ANSWERED item snapshot as a recorded human decision with approver migration, and treat t",
-        "body": "migrate_ledger performs no approver, role, or provenance check, while _winners and ledger_view treat the latest ANSWERED item snapshot as a recorded human decision with approver migration, and treat the latest gates record as authoritative. The authorized-approver allowlist is enforced only in record_answer, so migration is an alternate approval path.\n\nChain: 1) Attacker able to call the local store API constructs a HitlLedger with the target blocking item status ANSWERED and answer yes, and phase_blockers empty for its phase. 2) Attacker calls migrate_ledger; this appends content-derived item and gates records because no identity or role is checked and a different digest is not a duplicate. 3) _winners selects the latest ANSWERED snapshot when no answer record exists, and ledger_view applies that winner and the latest empty gates map. 4) gate or open_blocking_ids therefore sees the blocking item answered and unblocked without any allowlisted approver action. 5) If legitimate migration later appends OPEN snapshots and real gates, attacker can call migrate_ledger again afterward; latest-wins folding makes the forged records authoritative again, so supersession only helps if the legitimate migration is the last writer.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Two independent in-diff signals: migrate_ledger has no approver or role check, and _winners accepts an ANSWERED snapshot as a winner with approver migration while ledger_view lets the latest gates record replace all phase blockers.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "f8dcd3e9bfd552c962d4b596f2352a33ca27dd1d",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/hitl_ledger_store.py"
-        },
-        "title": "The head anchor is an unsigned JSON sidecar stored beside the data file and containing only seq and head values already public in the ledger. _parse accepts any valid newline-terminated prefix, and _c",
-        "body": "The head anchor is an unsigned JSON sidecar stored beside the data file and containing only seq and head values already public in the ledger. _parse accepts any valid newline-terminated prefix, and _check_anchor_locked only compares the supplied chain with that attacker-editable sidecar. Rolling back to a prefix and rewriting the sidecar therefore passes verify unless an external party retained the old head.\n\nChain: 1) A legitimate approver records no, or another answer that becomes the exactly-one winner. 2) Attacker with write access to the ledger directory truncates whole trailing records to the seq before that answer. 3) Attacker rewrites the unsigned .head sidecar to the truncated length and the last remaining record hash, both copied from the retained prefix. 4) _parse and _check_anchor_locked accept the shorter chain, so the legitimate winner is gone from ledger_view and get_answer. 5) Attacker calls record_answer through the legitimate API using a known allowlisted approver name, which is only an unauthenticated string. 6) The store signs the attacker answer with its configured HMAC key and appends it as the first winner; exactly-one semantics now protect the forged yes instead of the legitimate decision.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Two independent in-diff signals: _check_anchor_locked trusts an unsigned co-located seq and head sidecar, and record_answer authenticates an approver only by membership of a caller-supplied string in an allowlist.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "f8dcd3e9bfd552c962d4b596f2352a33ca27dd1d",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/hitl_ledger_store.py"
-        },
-        "title": "Known-item, allowlist, reserved-key, and exactly-one checks are enforced in record_answer, but _parse and _validate_record enforce only JSON shape, types, hash, sequence, previous-hash continuity, and",
-        "body": "Known-item, allowlist, reserved-key, and exactly-one checks are enforced in record_answer, but _parse and _validate_record enforce only JSON shape, types, hash, sequence, previous-hash continuity, and duplicate idempotency keys. Ledger_view then creates ANSWERED stubs for answer-only records and _winners makes the first answer record prevail over later OPEN item snapshots.\n\nChain: 1) Local code able to read the shared SWARM_HITL_LEDGER_KEY or SWARM_SIGNING_KEY environment value recomputes a record HMAC using the public canonical-JSON algorithm. 2) It appends a correctly chained answer record for a future or unknown item id, with an approver absent from the configured allowlist. 3) _validate_record accepts the record because approver is merely a string, and _parse accepts it because the HMAC, seq, and prev_hash are correct. 4) ledger_view creates an ANSWERED stub for the unknown item and get_answer returns it. 5) When the legitimate item is later migrated as OPEN, _winners still prefers the pre-existing answer record over the later snapshot. 6) The blocking gate can therefore be satisfied by a pre-approval that record_answer would have rejected as unknown-item and unauthorized-approver.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Two independent in-diff signals: policy checks live only in record_answer, while _validate_record accepts any string approver and ledger_view plus _winners materialize and preserve answer-only records.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "_key() rejects only exact denylist values (after strip/lower), so the publicly shipped test key test-signing-key-0123456789abcdef from tests/test_hitl_ledger_store.py is accepted as strong. Anyone who",
+        "body": "_key() rejects only exact denylist values (after strip/lower), so the publicly shipped test key test-signing-key-0123456789abcdef from tests/test_hitl_ledger_store.py is accepted as strong. Anyone who can append to the ledger file can then compute record HMACs and anchor MACs offline with the known key, and _validate_record accepts the forged answer because approver is still just an allowlisted string; first-answer-wins then locks in the forgery.\n\nChain: 1) A deployment copied the test signing key (accepted because the denylist contains only the exact b'test-signing-key'). 2) Attacker with ledger-file append access crafts an answer record for a known blocking item with approver set to a known allowlisted name, computes its HMAC-SHA256 with the public test key over the canonical JSON, chains seq/prev_hash correctly, and rewrites <file>.head with a MAC computed with the same known key. 3) _parse and _check_anchor_locked both verify. 4) _winners/_parse exactly-one semantics make this first answer record the permanent winner, so the legitimate approver's later different answer is returned as already_recorded or conflicts. 5) ledger_view shows the item ANSWERED with the attacker's answer and gate() passes on a decision no authorized human made.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: exact-match _WEAK_KEYS denylist combined with the known test key literal in tests/test_hitl_ledger_store.py\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -161,8 +93,8 @@
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 2 confidence 0.7"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -291,14 +223,14 @@
         }
       ]
     },
-    "synthesisAt": 1797941180504,
-    "signature": "b03164759d9724b975471ec9cf520a310be8b9d4d7a6604cc8301003365767d0"
+    "synthesisAt": 1797942714688,
+    "signature": "572fdf4be331f62f75bc0e8d54378f6c2c6cb6c3514b93eb986fec5718e20998"
   },
   "panelScore": {
-    "score": 0,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
+    "openMajors": 0,
     "openMinors": 3,
     "openNits": 0,
     "minorDeduction": 1.5,
@@ -309,11 +241,11 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
-    "openMinors": 8,
+    "openMajors": 2,
+    "openMinors": 6,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -338,33 +270,25 @@
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/hitl_ledger_store.py|security|Known-item, allowlist, reserved-key, and exactly-one checks are enforced in record_answer, but _parse and _validate_reco",
-      "swarm/hitl_ledger_store.py|security|The head anchor is an unsigned JSON sidecar stored beside the data file and containing only seq and head values already ",
-      "swarm/hitl_ledger_store.py|security|migrate_ledger performs no approver, role, or provenance check, while _winners and ledger_view treat the latest ANSWERED",
-      "|correctness|swarm/hitl_ledger_store.py _parse passes obj['hash'] to hmac.compare_digest after only an isinstance(str) check; a recor",
-      "|correctness|swarm/hitl_ledger_store.py _write_anchor_locked writes the <file>.head anchor as unsigned plain JSON (seq+head) in the s",
-      "|correctness|swarm/hitl_ledger_store.py migrate_ledger has no approver or role authorization, and _winners/ledger_view treat the late",
-      "|correctness|swarm/hitl_ledger_store.py record_answer authorizes only that the caller-supplied approver string appears in authorized_"
+      "swarm/hitl_ledger_store.py|security|The MACed head anchor is only verified when the chain is non-empty: _check_anchor_locked's empty-records branch merely r",
+      "swarm/hitl_ledger_store.py|security|_key() rejects only exact denylist values (after strip/lower), so the publicly shipped test key test-signing-key-0123456",
+      "swarm/hitl_ledger_store.py|security|record_answer and migrate_ledger authenticate approver/migrator only by membership of a caller-supplied string in author"
     ],
     "incumbentOnly": [
-      "swarm/hitl_ledger_store.py|correctness|_append_locked computes created = fh.tell()==0 and seq==1 after _read_locked which seeks back to 0 and reads, leaving fi",
-      "swarm/hitl_ledger_store.py|correctness|_parse/_validate_record accepts answer records with any non-empty item_id/answer/approver strings, including approvers n",
-      "swarm/hitl_ledger_store.py|correctness|_validate_record for item kind validates only field names and item_id==item.id, not types/values of item fields (status,",
-      "swarm/hitl_ledger_store.py|correctness|ledger_view is inconsistent with _winners for answer records vs later item snapshots in metadata: winners check uses lat",
-      "swarm/hitl_ledger_store.py|correctness|parity_report item_tuples compares lists in order as stored (source order vs view insertion order). ledger_view insertio",
-      "swarm/hitl_ledger_store.py|correctness|record_answer checks reserved migrate: prefix only inside lock after _read_locked, but after idempotency-key replay scan",
-      "swarm/hitl_ledger_store.py|security|Authorized approver check only runs after _winner_locked returns None. If an item already has a winner, record_answer re",
-      "swarm/hitl_ledger_store.py|security|Head anchor is a sidecar file in same directory with no MAC/signature. An attacker with file write access can truncate/r",
-      "swarm/hitl_ledger_store.py|security|HitlLedgerStore._key() rejects only b'dev-insecure-key' exact value. Any other public/weak key (e.g. 'test', 'secret', e",
-      "swarm/hitl_ledger_store.py|security|The head anchor that is supposed to detect tail truncation is unsigned plain JSON (seq+head) in a sidecar file in the sa",
-      "swarm/hitl_ledger_store.py|security|migrate_ledger allows any caller with store access to append arbitrary item snapshots and gates records, including forge",
-      "swarm/hitl_ledger_store.py|security|migrate_ledger has no authorization or provenance check (unlike record_answer, which checks the authorized-approver allo"
+      "swarm/hitl_ledger_store.py|correctness|migrate_ledger appends item snapshots one at a time without pre-validating the whole ledger. If a later item (or the gat",
+      "swarm/hitl_ledger_store.py|runtime|_parse can raise UnicodeEncodeError instead of HitlStoreCorruptError: a JSON string containing a lone-surrogate escape p",
+      "swarm/hitl_ledger_store.py|security|A file-writer without the signing key can roll the ledger back to genesis: _check_anchor_locked imposes no MAC/existence",
+      "swarm/hitl_ledger_store.py|security|Even without file access, a spoofed first answer irreversibly hijacks the decision: record_answer authenticates only the",
+      "swarm/hitl_ledger_store.py|security|Read-time validation cannot distinguish API-authorised migration from offline forgery by a signing-key holder: item/gate",
+      "swarm/hitl_ledger_store.py|security|_check_anchor_locked's empty-chain branch only raises when an existing .head anchor has a truthy seq; it never verifies ",
+      "swarm/hitl_ledger_store.py|security|_key measures length before stripping and only rejects stripped values present in _WEAK_KEYS, so a signing key of 16 or ",
+      "swarm/hitl_ledger_store.py|security|migrate_ledger authorisation is only possession of a store handle and/or knowledge of an allowlisted name string: effect"
     ]
   },
   "perLens": [
@@ -377,9 +301,9 @@
     },
     {
       "lens": "ember",
-      "raised": 4,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -405,7 +329,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-189-f8dcd3e9bfd5",
+    "runId": "ci-swcstudiospace/swarm-189-b380af653d84",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

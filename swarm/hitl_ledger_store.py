@@ -122,6 +122,13 @@ def _input(message: str) -> HitlStoreError:
     return HitlStoreError(ErrorCode.E_INPUT, message)
 
 
+def _require_encodable(value: str, name: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _input(f"{name} contains characters that cannot be encoded as UTF-8") from exc
+
+
 @dataclass(frozen=True)
 class HitlRecord:
     """One verified append-only record, in chain order."""
@@ -205,9 +212,18 @@ def _parse(
         if not isinstance(obj, dict):
             raise HitlStoreCorruptError(f"{at}: record must be a JSON object")
         payload = {k: v for k, v in obj.items() if k != "hash"}
-        if not _is_hex_digest(obj.get("hash")) or not hmac.compare_digest(obj["hash"], _record_hash(payload, key)):
+        try:
+            expected_hash = _record_hash(payload, key)
+        except UnicodeEncodeError as exc:
+            raise HitlStoreCorruptError(
+                f"{at}: record contains characters that cannot be encoded as UTF-8") from exc
+        if not _is_hex_digest(obj.get("hash")) or not hmac.compare_digest(obj["hash"], expected_hash):
             raise HitlStoreCorruptError(f"{at}: hash mismatch (record was tampered with)")
-        record = _validate_record(obj, at, authorized_approvers)
+        try:
+            record = _validate_record(obj, at, authorized_approvers)
+        except UnicodeEncodeError as exc:
+            raise HitlStoreCorruptError(
+                f"{at}: record contains characters that cannot be encoded as UTF-8") from exc
         # Read-time write invariants (F3/F7/F10): a MAC-valid record must still obey policy.
         if record.kind == "item":
             known_items.add(record.item_id or "")
@@ -334,7 +350,13 @@ class HitlLedgerStore:
     ) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
-        self._explicit_key = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
+        if isinstance(signing_key, str):
+            try:
+                self._explicit_key = signing_key.encode("utf-8")
+            except UnicodeEncodeError:
+                self._explicit_key = b""  # unencodable key fails closed as E-DEP in _key()
+        else:
+            self._explicit_key = signing_key
         self._explicit_approvers = (
             frozenset(a.strip() for a in authorized_approvers if a.strip())
             if authorized_approvers is not None else None
@@ -345,12 +367,22 @@ class HitlLedgerStore:
     def _anchor_path(self) -> Path:
         return self.path.with_name(self.path.name + ".head")
 
+    @property
+    def _genesis_path(self) -> Path:
+        return self.path.with_name(self.path.name + ".genesis")
+
     def _key(self) -> bytes:
         raw = self._explicit_key
         if raw is None:
             env = os.environ.get("SWARM_HITL_LEDGER_KEY") or os.environ.get("SWARM_SIGNING_KEY") or ""
-            raw = env.encode("utf-8")
-        if not raw or len(raw) < _MIN_KEY_LEN or raw.strip().lower() in _WEAK_KEYS:
+            try:
+                raw = env.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: HITL ledger signing key cannot "
+                    "be encoded as UTF-8 (pass signing_key or set "
+                    "SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY to a strong secret)") from exc
+        stripped = raw.strip()
+        if not stripped or len(stripped) < _MIN_KEY_LEN or stripped.lower() in _WEAK_KEYS:
             raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: HITL ledger signing key missing, too "
                 f"short (<{_MIN_KEY_LEN} bytes), or a known weak/public value "
                 "(pass signing_key or set SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY to a strong secret)")
@@ -383,24 +415,45 @@ class HitlLedgerStore:
                 obj = json.loads(anchor.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise HitlStoreCorruptError(f"{anchor}: unreadable head anchor ({exc})") from exc
-            if isinstance(obj, dict) and obj.get("seq"):
-                raise HitlStoreCorruptError(f"{self.path}: empty chain but head anchor records seq {obj.get('seq')!r}")
+            mac = obj.get("mac") if isinstance(obj, dict) else None
+            expected_mac = _record_hash({"seq": 0, "head": _GENESIS}, self._key())
+            if (
+                not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}
+                or type(obj.get("seq")) is not int or obj.get("seq") != 0
+                or obj.get("head") != _GENESIS
+                or not _is_hex_digest(mac) or not hmac.compare_digest(mac, expected_mac)
+            ):
+                raise HitlStoreCorruptError(f"{self.path}: empty chain but head anchor is not a "
+                    "valid MACed genesis anchor (rollback to genesis?)")
+        elif self._genesis_path.is_file():
+            raise HitlStoreCorruptError(f"{self.path}: empty chain but genesis marker present and "
+                "head anchor missing (rollback to genesis?)")
 
-    def _write_anchor_locked(self, record: HitlRecord) -> None:
-        anchor = self._anchor_path
-        tmp = anchor.with_name(f".{anchor.name}.tmp.{os.getpid()}")
-        mac = _record_hash({"seq": record.seq, "head": record.hash}, self._key())
-        data = json.dumps({"seq": record.seq, "head": record.hash, "mac": mac}, sort_keys=True) + "\n"
+    def _atomic_write_json_locked(self, target: Path, payload: dict[str, Any]) -> None:
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+        data = json.dumps(payload, sort_keys=True) + "\n"
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, anchor)
+        os.replace(tmp, target)
         dir_fd = os.open(str(self.path.parent), os.O_RDONLY)
         try:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
+
+    def _write_genesis_marker_locked(self) -> None:
+        if self._genesis_path.is_file():
+            return
+        mac = _record_hash({"seq": 0, "head": _GENESIS}, self._key())
+        self._atomic_write_json_locked(self._genesis_path, {"seq": 0, "head": _GENESIS, "mac": mac})
+
+    def _write_anchor_locked(self, record: HitlRecord) -> None:
+        self._write_genesis_marker_locked()
+        mac = _record_hash({"seq": record.seq, "head": record.hash}, self._key())
+        self._atomic_write_json_locked(
+            self._anchor_path, {"seq": record.seq, "head": record.hash, "mac": mac})
 
     # -- locking / IO primitives (join_ledger pattern: flock the data file itself) --
     @contextmanager
@@ -427,9 +480,13 @@ class HitlLedgerStore:
         seq = len(records) + 1
         prev_hash = records[-1].hash if records else _GENESIS
         body = {"seq": seq, "prev_hash": prev_hash, **payload}
-        obj = {**body, "hash": _record_hash(body, self._key())}
-        # Validate before any byte is written: a rejected payload must leave no trace.
-        record = _validate_record(obj, f"{self.path}:{seq}", self._authorized_approvers())
+        try:
+            obj = {**body, "hash": _record_hash(body, self._key())}
+            # Validate before any byte is written: a rejected payload must leave no trace.
+            record = _validate_record(obj, f"{self.path}:{seq}", self._authorized_approvers())
+        except UnicodeEncodeError as exc:
+            raise HitlStoreCorruptError(f"{self.path}:{seq}: record contains characters that "
+                "cannot be encoded as UTF-8") from exc
         created = seq == 1
         fh.seek(0, 2)
         fh.write((json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
@@ -526,6 +583,10 @@ class HitlLedgerStore:
             raise _input("approver must not be empty")
         if not idempotency_key:
             raise _input("idempotency_key must not be empty")
+        _require_encodable(item_id, "item_id")
+        _require_encodable(answer, "answer")
+        _require_encodable(approver, "approver")
+        _require_encodable(idempotency_key, "idempotency_key")
         # Authorization/reservation first: no replay or winner return may leak a decision
         # to an unauthorized approver (F1/F10).
         if idempotency_key.startswith("migrate:"):
@@ -590,34 +651,60 @@ class HitlLedgerStore:
         if not effective or effective not in self._authorized_approvers():
             raise HitlStoreError(ErrorCode.E_POLICY,
                 f"migrate_ledger requires an authorized migrator identity (got {effective!r})")
-        ids = [item.id for item in ledger.items]
+        try:
+            ids = [item.id for item in ledger.items]
+            invalid_ids = any(not i for i in ids) or len(set(ids)) != len(ids)
+        except (AttributeError, TypeError) as exc:
+            raise _input(f"ledger items must be HitlItem records ({exc})") from exc
         if not ids:
             raise _input("refusing to migrate an empty ledger (no items to record)")
-        if any(not i for i in ids) or len(set(ids)) != len(ids):
+        if invalid_ids:
             raise _input("ledger items must have unique, non-empty ids")
         with self._locked(exclusive=True) as fh:
             records = self._read_locked(fh)
             seen = {r.idempotency_key for r in records}
-            written = 0
-            for item in ledger.items:
-                snapshot = _as_dict(item)
-                key = f"migrate:item:{item.id}:{_content_digest(snapshot)}"
-                if key in seen:
-                    continue
-                self._append_locked(fh, records, {
-                    "kind": "item", "idempotency_key": key, "item_id": item.id,
-                    "item": snapshot,
-                })
-                seen.add(key)
-                written += 1
-            gates = {p: list(v) for p, v in ledger.phase_blockers.items()}
-            gates_key = f"migrate:phase_blockers:{_content_digest(gates)}"
-            if gates_key not in seen:
-                self._append_locked(fh, records, {
-                    "kind": "gates", "idempotency_key": gates_key, "phase_blockers": gates,
-                })
-                written += 1
-            return written
+            # Pre-validate every payload before appending any: an invalid ledger is a
+            # rejected no-op (E-INPUT), never a partially persisted migration.
+            pending: list[dict[str, Any]] = []
+            try:
+                for item in ledger.items:
+                    snapshot = _as_dict(item)
+                    key = f"migrate:item:{item.id}:{_content_digest(snapshot)}"
+                    if key in seen:
+                        continue
+                    payload: dict[str, Any] = {
+                        "kind": "item", "idempotency_key": key, "item_id": item.id,
+                        "item": snapshot,
+                    }
+                    at = f"{self.path}:{len(records) + len(pending) + 1}"
+                    _validate_record({"seq": len(records) + len(pending) + 1,
+                                      "prev_hash": _GENESIS, "hash": "0" * 64, **payload},
+                                     at, self._authorized_approvers())
+                    pending.append(payload)
+                    seen.add(key)
+                if not isinstance(ledger.phase_blockers, dict) or not all(
+                    isinstance(v, (list, tuple)) for v in ledger.phase_blockers.values()
+                ):
+                    raise _input("ledger phase_blockers must map each phase to a list of item ids")
+                gates = {p: list(v) for p, v in ledger.phase_blockers.items()}
+                gates_key = f"migrate:phase_blockers:{_content_digest(gates)}"
+                if gates_key not in seen:
+                    gates_payload: dict[str, Any] = {
+                        "kind": "gates", "idempotency_key": gates_key, "phase_blockers": gates,
+                    }
+                    at = f"{self.path}:{len(records) + len(pending) + 1}"
+                    _validate_record({"seq": len(records) + len(pending) + 1,
+                                      "prev_hash": _GENESIS, "hash": "0" * 64, **gates_payload},
+                                     at, self._authorized_approvers())
+                    pending.append(gates_payload)
+                    seen.add(gates_key)
+            except HitlStoreCorruptError as exc:
+                raise _input(f"invalid ledger for migration, nothing appended: {exc}") from exc
+            except (AttributeError, TypeError, UnicodeEncodeError) as exc:
+                raise _input(f"invalid ledger for migration, nothing appended: {exc}") from exc
+            for payload in pending:
+                self._append_locked(fh, records, payload)
+            return len(pending)
 
     def migrate_from_json(
         self, json_path: str | Path, migrator: str | None = None, *, approver: str | None = None,

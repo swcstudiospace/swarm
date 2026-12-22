@@ -305,7 +305,7 @@ def test_unauthorized_migrator_rejected_and_appends_nothing(tmp_path: Path):
 
 
 def test_weak_signing_keys_rejected(tmp_path: Path):
-    for key in ("test", "secret", "dev-insecure-key", "short"):
+    for key in ("test", "secret", "dev-insecure-key", "short", " " * 16, "\t\n" + " " * 16):
         store = HitlLedgerStore(tmp_path / "weakh.jsonl", signing_key=key, authorized_approvers=_APPROVERS)
         with pytest.raises(SwarmError) as excinfo:
             store.records()
@@ -389,3 +389,60 @@ def test_validate_before_write_leaves_no_trace(tmp_path: Path):
             store._append_locked(fh, records, {"kind": "answer", "idempotency_key": "bad-1",
                                                "item_id": "HITL-01", "answer": "", "approver": "alice"})
     assert path.read_bytes() == before
+
+
+def test_rollback_to_genesis_is_detected(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    path = tmp_path / "hitl.jsonl"
+    anchor = tmp_path / "hitl.jsonl.head"
+    path.write_bytes(b"")
+    anchor.unlink()
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+    anchor.write_text(json.dumps({"seq": 0, "head": "0" * 64, "mac": "0" * 64}) + "\n", encoding="utf-8")
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+
+
+def test_migrate_invalid_ledger_is_noop_e_input(tmp_path: Path):
+    store = _store(tmp_path)
+    good = HitlItem(id="HITL-01", phase="PH-7", header="h", question="q", why="w", options=[],
+                    default="", blocking=True, status="OPEN", answer=None)
+    bad = HitlItem(id="HITL-02", phase="PH-7", header="h", question="q", why="w", options=[],
+                   default="", blocking=True, status="ANSWERED", answer=None)
+    with pytest.raises(SwarmError) as excinfo:
+        store.migrate_ledger(HitlLedger(items=[good, bad], phase_blockers={"PH-7": ["HITL-01"]}))
+    assert excinfo.value.code is ErrorCode.E_INPUT
+    assert store.records() == ()
+    assert (tmp_path / "hitl.jsonl").read_bytes() == b""
+    sub = tmp_path / "gates"
+    sub.mkdir()
+    fresh = _store(sub)
+    with pytest.raises(SwarmError) as excinfo:
+        fresh.migrate_ledger(HitlLedger(items=[good], phase_blockers={"PH-7": [123]}))  # type: ignore[list-item]
+    assert excinfo.value.code is ErrorCode.E_INPUT
+    assert fresh.records() == ()
+
+
+def test_lone_surrogates_are_typed_errors(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    with pytest.raises(SwarmError) as excinfo:
+        store.record_answer("HITL-01", "bad\ud800answer", "alice", "k-surrogate")
+    assert excinfo.value.code is ErrorCode.E_INPUT
+    assert not [r for r in store.records() if r.kind == "answer"]
+    sub = tmp_path / "migratecase"
+    sub.mkdir()
+    fresh = _store(sub)
+    item = HitlItem(id="HITL-01", phase="PH-7", header="h", question="bad\ud800question", why="w",
+                    options=[], default="", blocking=True, status="OPEN", answer=None)
+    with pytest.raises(SwarmError) as excinfo:
+        fresh.migrate_ledger(HitlLedger(items=[item], phase_blockers={}))
+    assert excinfo.value.code is ErrorCode.E_INPUT
+    assert fresh.records() == ()
+    obj = {"seq": 1, "prev_hash": "0" * 64, "hash": "0" * 64, "kind": "answer",
+           "idempotency_key": "x", "item_id": "HITL-01", "answer": "bad\ud800", "approver": "alice"}
+    (tmp_path / "hitl.jsonl").write_text(json.dumps(obj, ensure_ascii=True) + "\n", encoding="utf-8")
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
