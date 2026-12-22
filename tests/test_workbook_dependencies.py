@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 
 import pytest
 
@@ -190,3 +191,39 @@ def test_prose_scan_skips_symlinks_and_binary(tmp_path):
         pytest.skip("symlinks unavailable")
     candidates = find_dependency_prose_candidates([root, root / "link.md"])
     assert [c["path"] for c in candidates] == [str(root / "real.md")]
+
+
+def test_backfill_through_symlink_preserves_link_and_updates_target(tmp_path):
+    real = tmp_path / "real.json"
+    real.write_bytes(_wb_bytes([{"id": "a"}]))
+    link = tmp_path / "link.json"
+    try:
+        link.symlink_to(real)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    assert backfill_depends_on_file(link) is True
+    assert link.is_symlink()
+    assert json.loads(real.read_bytes())["steps"][0]["depends_on"] == []
+    assert json.loads(link.read_bytes())["steps"][0]["depends_on"] == []
+
+
+def test_prose_scan_skips_explicit_fifo_without_blocking(tmp_path):
+    fifo = tmp_path / "pipe.md"
+    try:
+        os.mkfifo(fifo)
+    except (OSError, AttributeError, NotImplementedError):
+        pytest.skip("mkfifo unavailable")
+    assert find_dependency_prose_candidates([fifo]) == []
+
+
+def test_legacy_numeric_fields_coerced_not_rejected():
+    wb = _load([
+        {"id": 123, "tools": [123], "skills": [42], "checks": [7], "acceptance": 42},
+        {"id": "b", "depends_on": ["123"]},
+    ])
+    assert wb.steps[0].id == "123"
+    assert wb.steps[0].tools == ("123",)
+    assert wb.steps[0].skills == ("42",)
+    assert wb.steps[0].checks == ("7",)
+    assert wb.steps[0].acceptance == "42"
+    assert wb.steps[1].depends_on == ("123",)

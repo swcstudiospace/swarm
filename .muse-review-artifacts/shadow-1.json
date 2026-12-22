@@ -1,22 +1,20 @@
 {
-  "briefHash": "020b1269cf7bc28f96bae0e669491b20d5058c3d85a9d73077d162d4caa21d80",
+  "briefHash": "fbe0d9a752d4b23fb5ee8213a3fb0e9d3513320946b5f235a331248aa8cfd2a8",
   "verdict": {
-    "briefHash": "020b1269cf7bc28f96bae0e669491b20d5058c3d85a9d73077d162d4caa21d80",
+    "briefHash": "fbe0d9a752d4b23fb5ee8213a3fb0e9d3513320946b5f235a331248aa8cfd2a8",
     "repo": "swcstudiospace/swarm",
     "pr": 188,
-    "headSha": "d4135f5ca7aa9d683fa203dbe6e6b724c69fa1a6",
+    "headSha": "7ab57677ef5ca35ac99486ff570f6c9b5ee898bd",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 2,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
-      "openMinors": 1,
+      "openMajors": 3,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 0.5,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 0,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
@@ -27,18 +25,46 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 188,
-        "headSha": "d4135f5ca7aa9d683fa203dbe6e6b724c69fa1a6",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/workbook.py",
-          "lineStart": 129,
-          "side": "RIGHT"
+        "headSha": "7ab57677ef5ca35ac99486ff570f6c9b5ee898bd",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/workbook.py backfill_depends_on_file uses Path.read_text() with universal-newline translation, so a CRLF (or CR) workbook is rewritten with LF endings throughout; that contradicts the documented",
+        "body": "swarm/workbook.py backfill_depends_on_file uses Path.read_text() with universal-newline translation, so a CRLF (or CR) workbook is rewritten with LF endings throughout; that contradicts the documented whitespace/formatting preservation and changes bytes beyond the inserted depends_on keys.",
+        "disposition": {
+          "status": "open",
+          "round": 1
         },
-        "title": "validate_step_dependencies does not reject duplicate step ids: the id set collapses duplicates and by_id keeps only the last step for an id, so cycle/self checks run against the shadowing step rather ",
-        "body": "validate_step_dependencies does not reject duplicate step ids: the id set collapses duplicates and by_id keeps only the last step for an id, so cycle/self checks run against the shadowing step rather than every declared step.\n\nChain: 1. Attacker-controlled workbook declares two steps with the same id, e.g. a(depends_on=[b]) followed by a(depends_on=[]) and b(depends_on=[a]). 2. verify_workbook accepts because ids is a set {a,b} with no duplicate check. 3. by_id[a] resolves to the second (empty-dependency) a, so DFS never traverses a->b and the real a<->b cycle is not detected. 4. The cyclic workbook passes verification and reaches scheduling/rendering (depends_on now emitted in render_brief), causing a dependency deadlock / bypass of the new U29 cycle guarantee instead of the promised E-CONTRACT refusal.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code inspection of validate_step_dependencies in the diff — ids={step.id for step in steps} and by_id={step.id: step for step in steps} with no duplicate-id rejection before either is built\" is not driver-verifiable and does not lift the ceiling",
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "7ab57677ef5ca35ac99486ff570f6c9b5ee898bd",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/workbook.py find_dependency_prose_candidates checks S_ISREG only for files found by walking directories; an explicitly passed non-regular path such as a FIFO or device is appended and read_text(",
+        "body": "swarm/workbook.py find_dependency_prose_candidates checks S_ISREG only for files found by walking directories; an explicitly passed non-regular path such as a FIFO or device is appended and read_text() is called on it, contrary to the documented only-regular-files guarantee and capable of blocking or consuming an unbounded stream.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "7ab57677ef5ca35ac99486ff570f6c9b5ee898bd",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/workbook.py backfill_depends_on_file locates the top-level steps array with next() (first duplicate steps key) while the preceding json.loads keeps the last duplicate key; for equal-length dupli",
+        "body": "swarm/workbook.py backfill_depends_on_file locates the top-level steps array with next() (first duplicate steps key) while the preceding json.loads keeps the last duplicate key; for equal-length duplicate steps arrays it inserts depends_on into the unparsed first array, returns True, and leaves the effective parsed steps unbackfilled.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -51,12 +77,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "2 parts across 2 files"
+        "detail": "3 parts across 3 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 4 confidence 0.8"
       },
       {
         "stage": "claude",
@@ -66,7 +92,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -76,12 +102,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -185,30 +211,28 @@
         }
       ]
     },
-    "synthesisAt": 1797939997471,
-    "signature": "51e7d857f2d2e1c61053eccbde2ebb79d76fb8bf838d9842ed2d804fc404c8e5"
+    "synthesisAt": 1797940273327,
+    "signature": "89c5b0f0b9a640d8f87ba67a61c69bfe32382cd7ae96767f9088e28db976e524"
   },
   "panelScore": {
-    "score": 4,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 1,
+    "openMajors": 3,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 0.5,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 0,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2.5,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
+    "openMajors": 0,
     "openMinors": 3,
     "openNits": 0,
     "minorDeduction": 1.5,
@@ -229,7 +253,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -240,13 +264,14 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/workbook.py|security|validate_step_dependencies does not reject duplicate step ids: the id set collapses duplicates and by_id keeps only the "
+      "|correctness|swarm/workbook.py backfill_depends_on_file locates the top-level steps array with next() (first duplicate steps key) whi",
+      "|correctness|swarm/workbook.py backfill_depends_on_file uses Path.read_text() with universal-newline translation, so a CRLF (or CR) w",
+      "|correctness|swarm/workbook.py find_dependency_prose_candidates checks S_ISREG only for files found by walking directories; an explic"
     ],
     "incumbentOnly": [
-      "swarm/workbook.py|correctness|backfill_depends_on_file rewrites the whole document with json.dumps(sort_keys=True, separators=(',',':')) even when onl",
-      "swarm/workbook.py|correctness|validate_step_dependencies uses recursive DFS via nested visit(). For a long dependency chain (e.g. hundreds/thousands o",
-      "swarm/workbook.py|correctness|verify_workbook parses depends_on via s.get(...) or [] with str() coercion, so a malformed non-list value such as a stri",
-      "swarm/workbook.py|security|find_dependency_prose_candidates follows symlinks via Path.rglob and reads arbitrary files passed in paths without restr"
+      "swarm/workbook.py|correctness|backfill_depends_on_file always replaces the target path with os.replace(tmp_name, target), which replaces a symlink its",
+      "swarm/workbook.py|correctness|verify_workbook now rejects non-list/non-string field types and non-string step ids (e.g. numeric id 123, tools [123], a",
+      "swarm/workbook.py|security|find_dependency_prose_candidates appends explicitly-passed non-directory paths without the regular-file check applied to"
     ]
   },
   "perLens": [
@@ -259,9 +284,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 3,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -273,9 +298,9 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -287,7 +312,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-188-d4135f5ca7aa",
+    "runId": "ci-swcstudiospace/swarm-188-7ab57677ef5c",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

@@ -383,14 +383,17 @@ def backfill_depends_on_file(path: Any) -> bool:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
         ) from exc
+    # Resolve a symlink so the atomic replace writes through to the real
+    # workbook instead of replacing the link itself with a regular file.
+    write_target = target.resolve()
     try:
-        mode = stat.S_IMODE(target.stat().st_mode)
+        mode = stat.S_IMODE(write_target.stat().st_mode)
     except OSError:
         mode = None
     tmp_name: str | None = None
     try:
         fd, tmp_name = tempfile.mkstemp(
-            dir=str(target.parent), prefix=target.name + ".", suffix=".tmp"
+            dir=str(write_target.parent), prefix=write_target.name + ".", suffix=".tmp"
         )
         with os.fdopen(fd, "wb") as handle:
             handle.write(new_text.encode("utf-8"))
@@ -398,7 +401,7 @@ def backfill_depends_on_file(path: Any) -> bool:
             os.fsync(handle.fileno())
         if mode is not None:
             os.chmod(tmp_name, mode)
-        os.replace(tmp_name, target)
+        os.replace(tmp_name, write_target)
         tmp_name = None
     except OSError as exc:
         raise SwarmError(
@@ -457,8 +460,31 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
             files.append(candidate)
     candidates: list[dict[str, Any]] = []
     for source in files:
+        # Re-check immediately before reading: an explicitly passed path gets
+        # the same symlink/regular-file gate as a walked file, and O_NOFOLLOW
+        # plus the fstat check close the swap-after-check window so a FIFO,
+        # device, or swapped-in symlink is skipped instead of blocking.
         try:
-            text = source.read_text(encoding="utf-8")
+            if source.is_symlink():
+                continue
+            if not stat.S_ISREG(source.lstat().st_mode):
+                continue
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            fd = os.open(source, flags)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                with os.fdopen(fd, "rb") as handle:
+                    fd = -1
+                    raw = handle.read()
+            finally:
+                if fd != -1:
+                    os.close(fd)
+            text = raw.decode("utf-8")
         except (OSError, UnicodeDecodeError):
             continue
         for lineno, line in enumerate(text.splitlines(), start=1):
@@ -533,26 +559,38 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
             result.append(item)
         return tuple(result)
 
+    def coerced_str_list(step: Any, field_name: str) -> tuple[str, ...]:
+        # Legacy fields (tools/skills/checks) predate strict typing: earlier
+        # producers coerced entries via str(...), so keep loading them (e.g.
+        # tools [123] -> ("123",)) instead of failing existing workbooks.
+        # guards/depends_on stay strict via str_list above.
+        value = step.get(field_name, [])
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            return (value,)
+        if isinstance(value, (list, tuple)):
+            return tuple(str(item) for item in value)
+        return (str(value),)
+
     parsed_steps: list[WorkbookStep] = []
     for s in steps_raw:
-        if not isinstance(s, dict) or not isinstance(s.get("id"), str) or not s.get("id"):
+        if not isinstance(s, dict):
             raise SwarmError(
                 ErrorCode.E_INPUT, "workbook step needs a non-empty string id"
             )
-        acceptance = s.get("acceptance", "")
-        if acceptance is None:
-            acceptance = ""
-        if not isinstance(acceptance, str):
+        step_id = str(s.get("id") or "")
+        if not step_id:
             raise SwarmError(
-                ErrorCode.E_INPUT,
-                f"workbook step {s['id']!r} acceptance must be a string",
+                ErrorCode.E_INPUT, "workbook step needs a non-empty string id"
             )
+        acceptance = str(s.get("acceptance") or "")
         parsed_steps.append(
             WorkbookStep(
-                id=s["id"],
-                tools=str_list(s, "tools"),
-                skills=str_list(s, "skills"),
-                checks=str_list(s, "checks"),
+                id=step_id,
+                tools=coerced_str_list(s, "tools"),
+                skills=coerced_str_list(s, "skills"),
+                checks=coerced_str_list(s, "checks"),
                 acceptance=acceptance,
                 guards=str_list(s, "guards"),
                 depends_on=str_list(s, "depends_on"),
