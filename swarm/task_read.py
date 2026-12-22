@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -41,7 +42,9 @@ def _int_param(name: str, value: Any, *, default: int) -> int:
         raise SwarmError(ErrorCode.E_INPUT, f"{name} must be an integer, got {value!r}")
     if isinstance(value, str):
         text = value.strip()
-        if not text.lstrip("-").isdigit():
+        # ASCII-only: str.isdigit() accepts '--5' prefixes after lstrip('-') and
+        # Unicode digits (e.g. superscript two) that int() then rejects.
+        if not re.fullmatch(r"-?[0-9]+", text) or len(text.lstrip("-")) > 18:
             raise SwarmError(ErrorCode.E_INPUT, f"{name} must be an integer, got {value!r}")
         return int(text)
     return value
@@ -68,7 +71,8 @@ def _open(store_path: str | Path) -> TaskStore:
     try:
         return TaskStore(store_path, read_only=True)
     except sqlite3.Error as exc:  # absent / not-a-database file: connect_readonly raises sqlite3.Error
-        raise SwarmError(ErrorCode.E_DEP, f"task store unavailable at {store_path}: {exc}") from exc
+        # Generic message: the path/sqlite detail must not reach API clients.
+        raise SwarmError(ErrorCode.E_DEP, "task store unavailable") from exc
 
 
 def list_tasks(
@@ -117,6 +121,9 @@ def main(argv: list[str] | None = None) -> int:
                              limit=args.limit, offset=args.offset))
     except SwarmError as exc:
         print(json.dumps({"error": str(exc)}))
+        return 1
+    except ValueError:
+        print(json.dumps({"error": "E-INPUT: invalid integer parameter"}))
         return 1
     print(json.dumps(result))
     return 0

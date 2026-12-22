@@ -526,6 +526,12 @@ class TaskStore:
 
     def list(self, *, correlation_id: str | None = None, state: str | None = None,
              limit: int | None = None, offset: int = 0) -> builtins.list[TaskRow]:
+        # SQLite treats LIMIT 0 as empty and negative LIMIT as unlimited; guard the
+        # public contract instead of silently accepting either.
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+            raise SwarmError(ErrorCode.E_INPUT, f"limit must be a positive integer or None, got {limit!r}")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise SwarmError(ErrorCode.E_INPUT, f"offset must be a non-negative integer, got {offset!r}")
         q, args = "SELECT * FROM tasks", []
         conds = []
         if correlation_id:

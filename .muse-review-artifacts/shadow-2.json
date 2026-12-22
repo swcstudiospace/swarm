@@ -1,16 +1,16 @@
 {
-  "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+  "briefHash": "33459d77c5f750f0e15646440f2e607408f36e0adf2c95147962fae4e662c07e",
   "verdict": {
-    "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+    "briefHash": "33459d77c5f750f0e15646440f2e607408f36e0adf2c95147962fae4e662c07e",
     "repo": "swcstudiospace/swarm",
-    "pr": 157,
-    "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+    "pr": 209,
+    "headSha": "b4e4c57a4b8b578b7ac9f59afd9871c37c1411d5",
     "round": 2,
     "score": {
-      "score": 1,
+      "score": 0,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
+      "openMajors": 5,
       "openMinors": 2,
       "openNits": 0,
       "minorDeduction": 1,
@@ -24,13 +24,13 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 209,
+        "headSha": "b4e4c57a4b8b578b7ac9f59afd9871c37c1411d5",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaki",
-        "body": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaking internal detail.",
+        "title": "swarm/task_read.py _int_param(): text.lstrip('-').isdigit() accepts '--5' and non-decimal Unicode digit strings such as superscript-two, after which int(text) raises ValueError (as do >4300-digit stri",
+        "body": "swarm/task_read.py _int_param(): text.lstrip('-').isdigit() accepts '--5' and non-decimal Unicode digit strings such as superscript-two, after which int(text) raises ValueError (as do >4300-digit strings); main() catches only SwarmError, so these become a traceback/non-JSON exit mapped by Elixir to 503 E-DEP instead of typed 400 E-INPUT, and dash-prefixed values also fail at argparse when forwarded as separate argv tokens",
         "disposition": {
           "status": "open",
           "round": 2
@@ -41,13 +41,13 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 209,
+        "headSha": "b4e4c57a4b8b578b7ac9f59afd9871c37c1411d5",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task wit",
-        "body": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task with attacker-chosen agent/capability and initial_transition=CLAIMED, bypassing scheduler claim.",
+        "title": "swarm/task_read.py _validate()/list_tasks(): offset has no upper bound; an offset beyond int64 parses successfully but sqlite3 binding in TaskStore.list raises OverflowError, uncaught by main()'s Swar",
+        "body": "swarm/task_read.py _validate()/list_tasks(): offset has no upper bound; an offset beyond int64 parses successfully but sqlite3 binding in TaskStore.list raises OverflowError, uncaught by main()'s SwarmError handler, again yielding traceback/503 instead of E-INPUT",
         "disposition": {
           "status": "open",
           "round": 2
@@ -58,13 +58,13 @@
       {
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 209,
+        "headSha": "b4e4c57a4b8b578b7ac9f59afd9871c37c1411d5",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge",
-        "body": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge from transition() path.",
+        "title": "swarm/hitl_ledger_store.py _proof_matches(): provided.strip().encode('utf-8') raises UnicodeEncodeError for lone-surrogate strings, but only TypeError is caught, so a malformed proof raises instead of",
+        "body": "swarm/hitl_ledger_store.py _proof_matches(): provided.strip().encode('utf-8') raises UnicodeEncodeError for lone-surrogate strings, but only TypeError is caught, so a malformed proof raises instead of failing closed with False",
         "disposition": {
           "status": "open",
           "round": 2
@@ -75,17 +75,13 @@
       {
         "id": "F-4",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/swarm_surface.rs"
-        },
-        "title": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capabilit",
-        "body": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capability, P0 priority, low risk, and initial_transition=CLAIMED, bypassing scheduler ownership and claim checks. Downstream Python executor trusts .swarm/tasks.db as authoritative orchestration state, so forged row executes as trusted workflow member.\n\nChain: 1. Attacker obtains/leaks single GSD_SERVER_TOKEN. 2. Enumerate GET /swarm/tasks/{id} (bearer+shape only, no ownership check) via get_task which returns correlation_id, agent_id, capability, title, acceptance. 3. POST /swarm/dispatch reusing harvested correlation_id with attacker-chosen agent/capability pair valid per agents.json, risk_class=low, priority=P0, initial_transition=CLAIMED (PLANNED->CLAIMED is legal, skipping scheduler). 4. record_dispatch INSERTs CREATED and walks CREATED->VALIDATED->PLANNED->CLAIMED committing to shared tasks.db. 5. Downstream scheduler/executor reads tasks.db and runs injected task as member of victim correlation with forged agent privileges.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs uniform check_auth on swarm_dispatch/swarm_get_task and swarm_surface.rs get_task returning full task row plus dispatch validating only shape and agents.json binding with client-supplied correlation_id/agent/capability/risk/priority/initial_transition\" is not driver-verifiable and does not lift the ceiling",
+        "pr": 209,
+        "headSha": "b4e4c57a4b8b578b7ac9f59afd9871c37c1411d5",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/task_read.py _open() embeds the absolute store path and sqlite error in the E-DEP message, and the Elixir controller forwards helper error messages verbatim to the client, leaking server filesys",
+        "body": "swarm/task_read.py _open() embeds the absolute store path and sqlite error in the E-DEP message, and the Elixir controller forwards helper error messages verbatim to the client, leaking server filesystem details to authenticated callers",
         "disposition": {
           "status": "open",
           "round": 2
@@ -96,17 +92,55 @@
       {
         "id": "F-5",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 209,
+        "headSha": "b4e4c57a4b8b578b7ac9f59afd9871c37c1411d5",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _recover_pending_locked(): when a valid pending marker exists but the chain parses to seq-1, recovery rewrites .head from seq to seq-1 and clears the marker without checking",
+        "body": "swarm/hitl_ledger_store.py _recover_pending_locked(): when a valid pending marker exists but the chain parses to seq-1, recovery rewrites .head from seq to seq-1 and clears the marker without checking whether the pre-recovery anchor had already committed seq; copying a pending marker during an append and later truncating the last record (file write, no signing key) therefore legitimizes rollback of a committed record, and the read-only shared-lock path returns the truncated records without _check_anchor_locked",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "b4e4c57a4b8b578b7ac9f59afd9871c37c1411d5",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "crates/gsd-server/src/lib.rs"
+          "path": "swarm/hitl_ledger_store.py"
         },
-        "title": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a t",
-        "body": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a token holder can flood dispatches to exhaust the small concurrency cap (default 4, ceiling 32), causing legitimate dispatches to fail with E_CAPACITY 503.\n\nChain: 1. Attacker without token polls unauthenticated GET /health and reads swarm.dispatch=accepting plus in_flight/max_in_flight. 2. Attacker with token (or after token leak) bursts >max_in_flight POST /swarm/dispatch requests. 3. First max_in_flight occupy slots inside record_dispatch (SQLite I/O suspends admission), remainder hit E_CAPACITY and are refused. 4. Legitimate dispatcher hitting bound receives 503 E_CAPACITY and cannot dispatch until slots free; during drain health additionally reveals exact draining transition for timing.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs health handler takes only State with no check_auth and returns swarm slice, versus swarm_dispatch capacity check rejecting with E_CAPACITY when in_flight exceeds max_in_flight\" is not driver-verifiable and does not lift the ceiling",
+        "title": "The new .pending recovery legitimizes rolling back an already-committed HITL record. _append_locked writes the pending marker, appends and fsyncs the record, rewrites .head, and only then clears .pend",
+        "body": "The new .pending recovery legitimizes rolling back an already-committed HITL record. _append_locked writes the pending marker, appends and fsyncs the record, rewrites .head, and only then clears .pending, swallowing a clear failure; _recover_pending_locked treats a chain ending at the pending prev_hash as a torn append, rewrites .head to that earlier head, clears the marker, and _read_locked returns the truncated view without the normal anchor check. A pending file copied during the append window (or left by a crash/clear failure between anchor commit and clear) therefore converts a committed answer into a recoverable 'torn' append.\n\nChain: 1) A legitimate blocking answer (e.g. NO) is appended: .pending(seq=N, head=H, prev_hash=P, start=S, MAC) is written, the record is appended, .head is advanced to N/H, and pending clearance fails or the attacker copies .pending during the window. 2) After commit, an attacker with ledger-directory file-write access (no signing key needed) truncates the JSONL to S, removing the committed record, and restores the copied/leftover MAC-valid .pending. 3) The next locked read calls _recover_pending_locked: _parse accepts the prefix ending at P, the seq-1/prev_hash branch matches, so recovery rewrites .head to (N-1,P) and clears pending instead of raising anchor-desync corruption; on shared-lock read-only handles it returns the rolled-back prefix in memory without _check_anchor_locked at all. 4) The erased decision is no longer seen by _winners()/ledger_view(), so the item can be answered or migrated again with a different result and gate() can pass on a decision that supersedes a committed human NO, with no record of the rollback.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _recover_pending_locked prev_hash rollback branch combined with _append_locked swallowing _clear_pending_locked OSError after _write_anchor_locked commits the record\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-7",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "b4e4c57a4b8b578b7ac9f59afd9871c37c1411d5",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Accepting the legacy genesis MAC re-enables copying .genesis into .head on pre-upgrade stores, defeating the new domain separation. _legacy_genesis_mac hashes {seq:0, head:_GENESIS}, which is byte-ide",
+        "body": "Accepting the legacy genesis MAC re-enables copying .genesis into .head on pre-upgrade stores, defeating the new domain separation. _legacy_genesis_mac hashes {seq:0, head:_GENESIS}, which is byte-identical to _head_mac(0,_GENESIS), _check_anchor_locked accepts that MAC for a seq-0 .head on an empty chain, and _write_genesis_marker_locked never rewrites an existing marker, so legacy stores keep a genesis file that is simultaneously a valid head anchor indefinitely.\n\nChain: 1) A store created before this diff retains a legacy .genesis file whose mac equals _head_mac(0,_GENESIS); the upgrade does not rewrite it. 2) An attacker with ledger-file write access truncates the JSONL to empty (erasing all answers, including NO/blocking decisions) and copies .genesis verbatim to .head. 3) _check_anchor_locked verifies the seq-0 head MAC successfully and the genesis check accepts the legacy MAC, so the truncated store verifies as a fresh empty chain rather than rollback-to-genesis corruption. 4) The attacker then re-migrates forged ANSWERED snapshots with phase_blockers={} through the store API using a self-asserted allowlisted migrator name; the store signs them with its env key, _winners()/ledger_view() honour the latest snapshot, and gate() passes while the legitimate history is gone with no distinguishing record.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _legacy_genesis_mac payload identical to _head_mac(0,_GENESIS) combined with _write_genesis_marker_locked returning early when a marker already exists\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -119,12 +153,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 8 files"
+        "detail": "4 parts across 9 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 3 confidence 0.8"
+        "detail": "score 2 confidence 0.8"
       },
       {
         "stage": "claude",
@@ -144,12 +178,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (9 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -253,14 +287,14 @@
         }
       ]
     },
-    "synthesisAt": 1797472395150,
-    "signature": "a171b89488ef5402f573813fa8b0affdb83427dc32756f7eb2c0004e8f76122d"
+    "synthesisAt": 1797970847952,
+    "signature": "2970c13b87820e6a0b5a87a5aea11fb58c5b239ea8b96496e41bad259b515292"
   },
   "panelScore": {
-    "score": 1,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
+    "openMajors": 5,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -271,13 +305,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 0,
+    "openMajors": 5,
+    "openMinors": 5,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -295,26 +329,36 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (11 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-server/src/lib.rs|security|GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refus",
-      "crates/gsd-server/src/swarm_surface.rs|security|Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then d",
-      "|correctness|Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumera",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/",
-      "|correctness|record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory stat"
+      "swarm/hitl_ledger_store.py|security|Accepting the legacy genesis MAC re-enables copying .genesis into .head on pre-upgrade stores, defeating the new domain ",
+      "swarm/hitl_ledger_store.py|security|The new .pending recovery legitimizes rolling back an already-committed HITL record. _append_locked writes the pending m",
+      "|correctness|swarm/hitl_ledger_store.py _proof_matches(): provided.strip().encode('utf-8') raises UnicodeEncodeError for lone-surroga",
+      "|correctness|swarm/hitl_ledger_store.py _recover_pending_locked(): when a valid pending marker exists but the chain parses to seq-1, ",
+      "|correctness|swarm/task_read.py _int_param(): text.lstrip('-').isdigit() accepts '--5' and non-decimal Unicode digit strings such as ",
+      "|correctness|swarm/task_read.py _open() embeds the absolute store path and sqlite error in the E-DEP message, and the Elixir controll",
+      "|correctness|swarm/task_read.py _validate()/list_tasks(): offset has no upper bound; an offset beyond int64 parses successfully but s"
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/swarm_surface.rs|security|In `transition()` and `get_task()` in crates/gsd-server/src/swarm_surface.rs, sqlx error Display is formatted into Swarm",
-      "crates/gsd-server/src/swarm_surface.rs|security|Ownership-free task read plus client-authoritative dispatch fields let any holder of the single server-wide bearer token"
+      "swarm/hitl_ledger_store.py|security|New pending-marker recovery in swarm/hitl_ledger_store.py can be turned into an authorized rollback of an already-commit",
+      "swarm/task_read.py|security|Authenticated task-read error path chains a Python validation crash into a misleading Elixir 503 and, combined with the ",
+      "|correctness|elixir project_controller.ex run_task_read/4: success requires status 0 and no 'error' key, but helper error path requir",
+      "|correctness|swarm/hitl_ledger_store.py _append_locked exception handler: after restoring anchor it only clears pending if truncated ",
+      "|correctness|swarm/hitl_ledger_store.py _proof_matches: provided.strip().encode('utf-8') raises UnicodeEncodeError for lone-surrogate",
+      "|correctness|swarm/hitl_ledger_store.py _recover_pending_locked/_locked: reads now take exclusive lock when file missing or mutate/tr",
+      "|correctness|swarm/task_read.py _int_param: text.lstrip('-').isdigit() accepts inputs such as '--5' and Unicode digit strings like su",
+      "|correctness|swarm/taskstore.py list(limit,offset): when limit is None and offset truthy it uses LIMIT -1 OFFSET ?, but when limit=0 ",
+      "|security|swarm/task_read.py _open embeds the absolute store path and sqlite error in the E-DEP message, and the Elixir controller",
+      "|test-quality|tests/test_redact.py timing test change: ratio assertion t_big < t_small*8+1.0 is flaky when t_small near zero (noise) a"
     ]
   },
   "perLens": [
@@ -327,7 +371,7 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 5,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -355,7 +399,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-157-7d562ce25762",
+    "runId": "ci-swcstudiospace/swarm-209-b4e4c57a4b8b",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

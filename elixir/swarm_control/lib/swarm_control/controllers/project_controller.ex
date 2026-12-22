@@ -258,38 +258,47 @@ defmodule SwarmControl.ProjectController do
 
   defp run_task_read(conn, root, args, required_keys) do
     case run_task_read_helper(root, args) do
-      {:ok, output, 0} ->
-        case Jason.decode(String.trim(output)) do
-          {:ok, payload} when is_map(payload) and not Map.has_key?(payload, "error") ->
-            if Enum.all?(required_keys, &Map.has_key?(payload, &1)) do
-              json(conn, payload)
-            else
-              error(conn, "E-DEP: malformed Task Store read response")
-            end
+      {:ok, output, status} ->
+        payload =
+          case Jason.decode(String.trim(output)) do
+            {:ok, %{} = decoded} -> decoded
+            _other -> nil
+          end
 
-          _other ->
-            error(conn, "E-DEP: malformed Task Store read response")
+        cond do
+          # A typed helper error wins whatever the exit status (0/1/other), so
+          # E-INPUT validation failures are not masked as generic 503s.
+          is_map(payload) and is_binary(payload["error"]) ->
+            error(conn, helper_error_message(payload["error"]))
+
+          status == 0 and is_map(payload) and
+              Enum.all?(required_keys, &Map.has_key?(payload, &1)) ->
+            json(conn, payload)
+
+          true ->
+            error(conn, "E-DEP: Task Store read helper failed")
         end
-
-      {:ok, output, 1} ->
-        case Jason.decode(String.trim(output)) do
-          {:ok, %{"error" => message}} when is_binary(message) -> error(conn, message)
-          _other -> error(conn, "E-DEP: Task Store read helper failed")
-        end
-
-      {:ok, _output, status} ->
-        error(conn, "E-DEP: Task Store read helper exited with status #{status}")
 
       {:error, :timeout} ->
         error(conn, "E-DEP: Task Store read helper timed out")
 
-      {:error, reason} ->
-        error(conn, "E-DEP: Task Store read helper unavailable: #{inspect(reason)}")
+      {:error, _reason} ->
+        error(conn, "E-DEP: Task Store read helper unavailable")
     end
   rescue
-    exc -> error(conn, "E-DEP: Task Store read helper unavailable: #{Exception.message(exc)}")
+    _exc -> error(conn, "E-DEP: Task Store read helper unavailable")
   catch
-    kind, reason -> error(conn, "E-DEP: Task Store read helper unavailable: #{kind}: #{inspect(reason)}")
+    _kind, _reason -> error(conn, "E-DEP: Task Store read helper unavailable")
+  end
+
+  # Forward caller-input refusals verbatim; collapse every other helper code
+  # (notably E-DEP) to a generic message so server paths/details never leak.
+  defp helper_error_message(message) do
+    if String.starts_with?(message, "E-INPUT") do
+      message
+    else
+      "E-DEP: Task Store read helper failed"
+    end
   end
 
   defp run_task_read_helper(root, args) do
@@ -299,7 +308,9 @@ defmodule SwarmControl.ProjectController do
       {:ok, {output, status}} -> {:ok, output, status}
       {:exit, reason} -> {:error, reason}
       nil ->
-        Task.shutdown(task, :brutal_kill)
+        # Brutal-kill waits for the task (System.cmd port owner) to die, which
+        # closes its port and terminates the python3 child instead of orphaning it.
+        _ = Task.shutdown(task, :brutal_kill)
         {:error, :timeout}
     end
   end

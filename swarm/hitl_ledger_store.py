@@ -220,7 +220,7 @@ def _proof_matches(provided: str | None, expected: str) -> bool:
         return False
     try:
         return hmac.compare_digest(provided.strip().encode("utf-8"), expected.encode("utf-8"))
-    except TypeError:
+    except (TypeError, UnicodeEncodeError):
         return False
 
 
@@ -601,12 +601,14 @@ class HitlLedgerStore:
         )
 
     def _clear_pending_locked(self) -> None:
+        existed = self._pending_path.is_file()
         try:
             self._pending_path.unlink(missing_ok=True)
         except TypeError:  # pragma: no cover - very old Python without missing_ok
             if self._pending_path.is_file():
                 self._pending_path.unlink()
-        self._fsync_dir_locked()
+        if existed:  # fsyncing the directory for a no-op unlink can fail on read-only mounts
+            self._fsync_dir_locked()
 
     def _recover_pending_locked(self, fh: Any) -> list[HitlRecord] | None:
         """Resolve an interrupted append left by a crash, under the exclusive lock.
@@ -635,6 +637,10 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(f"{pending}: invalid pending marker (tampered?)")
         _mode = getattr(fh, "mode", "")
         writable = "+" in _mode or "w" in _mode or "a" in _mode
+        def _anchor_explained(recs: list[HitlRecord]) -> bool:
+            rhead = recs[-1].hash if recs else _GENESIS
+            return (self._anchor_matches_locked(len(recs), rhead)
+                    or self._anchor_matches_locked(obj["seq"], obj["head"]))
         fh.seek(0)
         data = fh.read()
         try:
@@ -657,6 +663,9 @@ class HitlLedgerStore:
                 raise HitlStoreCorruptError(
                     f"{self.path}: chain desynchronised from pending append (tampered?)")
             if not writable:
+                if not _anchor_explained(records):
+                    raise HitlStoreCorruptError(
+                        f"{self.path}: chain desynchronised from head anchor (pending append does not explain it)")
                 return records  # in-memory rollback; a pure read writes nothing
             fh.truncate(obj["start"])
             fh.seek(obj["start"])
@@ -673,6 +682,9 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(
                 f"{self.path}: chain desynchronised from pending append (tampered?)")
         if not writable:
+            if not _anchor_explained(resolved):
+                raise HitlStoreCorruptError(
+                    f"{self.path}: chain desynchronised from head anchor (pending append does not explain it)")
             return resolved  # pending explains any anchor lag; a pure read writes nothing
         rseq = len(resolved)
         rhead = resolved[-1].hash if resolved else _GENESIS
@@ -713,6 +725,10 @@ class HitlLedgerStore:
                         fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
                     fh.close()
                 return
+            if not exclusive:
+                # Pure read of a missing store: fail closed without mkdir/create/
+                # bootstrap, so reads work (as a typed refusal) on read-only mounts.
+                raise HitlStoreCorruptError(f"{self.path}: ledger file missing")
             self.path.parent.mkdir(parents=True, exist_ok=True)
             existed = self.path.exists()
             fh = open(self.path, "a+b")  # noqa: SIM115 - flock needs a real fd, held for the block
@@ -794,17 +810,19 @@ class HitlLedgerStore:
                 pass
             if appended and records and records[-1] is record:
                 records.pop()
+            restore_ok = False
             try:
                 if records:
                     self._write_anchor_locked(records[-1])
                 else:
                     self._write_head_locked(0, _GENESIS)
+                restore_ok = True
             except Exception:
-                pass
+                pass  # pending stays below: it is the only recovery evidence
             # Only clear pending once the anchor provably matches the truncated
             # chain; otherwise pending is the only recovery evidence and must stay
             # for _recover_pending_locked on the next read.
-            if truncated:
+            if truncated and restore_ok:
                 rseq = len(records)
                 rhead = records[-1].hash if records else _GENESIS
                 if self._anchor_matches_locked(rseq, rhead):

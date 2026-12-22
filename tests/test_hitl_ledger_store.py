@@ -29,6 +29,20 @@ def _proof(name: str) -> str:
     return approval_token(_KEY, name)
 
 
+def test_proof_matches_lone_surrogate_fails_closed():
+    from swarm.hitl_ledger_store import _proof_matches
+    assert _proof_matches("\ud800", _proof("alice")) is False
+    assert _proof_matches(_proof("alice"), _proof("alice")) is True
+
+
+def test_pure_read_of_missing_store_creates_nothing(tmp_path: Path):
+    path = tmp_path / "missing" / "hitl.jsonl"
+    store = HitlLedgerStore(path, signing_key=_KEY, authorized_approvers=_APPROVERS)
+    with pytest.raises(SwarmError):
+        store.records()
+    assert not path.exists() and not (tmp_path / "missing").exists()
+
+
 def _store(tmp_path: Path) -> HitlLedgerStore:
     return HitlLedgerStore(
         tmp_path / "hitl.jsonl", signing_key=_KEY,

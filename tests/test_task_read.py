@@ -110,3 +110,32 @@ def test_cli_list_history_and_typed_error(tmp_path: Path, capsys):
 
     assert main(["--store", str(db), "--limit", "0"]) == 1
     assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"limit": "--5"}, {"limit": "²"}, {"limit": "9" * 5000}, {"offset": "--1"},
+    {"offset": "²"}, {"offset": "9" * 5000},
+])
+def test_malformed_integer_strings_are_typed_e_input(tmp_path: Path, kwargs, capsys):
+    db = _seed(tmp_path)
+    with pytest.raises(SwarmError) as ei:
+        list_tasks(db, **kwargs)
+    assert str(ei.value).startswith("E-INPUT")
+    assert main(["--store", str(db), "--limit", "--5"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"].startswith("E-INPUT")
+
+
+def test_missing_store_error_does_not_leak_path(tmp_path: Path):
+    with pytest.raises(SwarmError) as ei:
+        list_tasks(tmp_path / "absent.db")
+    assert str(ei.value).startswith("E-DEP")
+    assert str(tmp_path) not in str(ei.value)
+
+
+@pytest.mark.parametrize("kwargs", [{"limit": 0}, {"limit": -5}, {"offset": -1}])
+def test_store_list_rejects_bad_limit_offset(tmp_path: Path, kwargs):
+    db = _seed(tmp_path)
+    with TaskStore(db, read_only=True) as store:
+        with pytest.raises(SwarmError) as ei:
+            store.list(**kwargs)
+    assert str(ei.value).startswith("E-INPUT")
