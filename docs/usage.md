@@ -1,5 +1,7 @@
 # Agent Swarm Usage (n7 Wave 4 SOTA Integration)
 
+> **Superseded (U23):** the legacy `python/orchestrator` pool/decomposer and the standalone `rust/` (`gsd_orchestrator`) crate described below were deleted (HITL-02; history in version control). Decomposition/frontier now live in `swarm/graph_planner.py` (`plan_graph`/`frontier`/`graph_health`), error classification in `swarm/errors.py`, and concurrency in `crates/concurrency` via `swarm._native`. Body kept as a historical record.
+
 This documents the integrated Python orchestration layers + Rust concurrency primitives (via PyO3 binding) for concurrent sub-task execution.
 
 Refs: ultrathink n7, plan/execution-waves.md, crates/concurrency, python/orchestrator/{pool,decomposer}.py, pyo3/bindings.
