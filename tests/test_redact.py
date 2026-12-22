@@ -1570,6 +1570,16 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
     assert a == [b[1], b[0]]
 
 
+def _best_seconds(text: str, runs: int) -> float:
+    import time
+    best = float("inf")
+    for _ in range(runs):
+        started = time.perf_counter()
+        redact_text(text)
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
@@ -1624,16 +1634,6 @@ _COMMENT_PARITY = [
 @pytest.mark.parametrize(("text", "expected"), _COMMENT_PARITY)
 def test_the_comment_scan_output_is_unchanged_by_its_linear_cursor(text, expected):
     assert redact_text(text) == expected
-
-
-def _best_seconds(text: str, runs: int) -> float:
-    import time
-    best = float("inf")
-    for _ in range(runs):
-        started = time.perf_counter()
-        redact_text(text)
-        best = min(best, time.perf_counter() - started)
-    return best
 
 
 @pytest.mark.parametrize("unit", ["PASSWORD=", "x=y ", 'PASSWORD="ab cd" '])

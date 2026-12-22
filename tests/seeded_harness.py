@@ -115,6 +115,10 @@ SUITE_BUDGETS: dict[str, Budget] = {
     "orch_status_write_selector": Budget(max_cases=4000, max_seconds=60.0),
 }
 
+# Hard ceiling for an allow_unpinned ad-hoc suite: a caller-supplied
+# max_seconds above this is capped, mirroring the pinned-budget cap.
+_UNPINNED_MAX_SECONDS = 30.0
+
 _cached_base_seed: int | None = None
 _drawn_random_seed: int | None = None
 # Open seeded-work windows (suite -> monotonic start of the current segment)
@@ -218,25 +222,30 @@ def check_windows() -> None:
     attribution until the next `seeded_rng` call, so inter-test gaps and
     pre-first-call work are not counted. Use `reset_windows()` at session
     finish to clear the accumulated totals.
+
+    A reported breach is retained in `_elapsed`, not deleted: the next
+    segment for the same suite keeps accumulating onto the reported total
+    and is reported again. Only suites with a segment folded by this call
+    can raise, so a later check with no new segment (e.g. the next test's
+    teardown) does not re-raise the same total.
     """
     now = time.monotonic()
+    folded = set(_windows)
     for suite, start in _windows.items():
         _elapsed[suite] = _elapsed.get(suite, 0.0) + (now - start)
     _windows.clear()
     over_suites = [
         suite
-        for suite, elapsed in _elapsed.items()
-        if suite in SUITE_BUDGETS and elapsed > SUITE_BUDGETS[suite].max_seconds
+        for suite in folded
+        if suite in _elapsed
+        and suite in SUITE_BUDGETS
+        and _elapsed[suite] > SUITE_BUDGETS[suite].max_seconds
     ]
     if over_suites:
         over = [
             f"{suite}: {_elapsed[suite]:.1f}s exceeds the pinned {SUITE_BUDGETS[suite].max_seconds}s budget"
             for suite in over_suites
         ]
-        # Clear the reported breach so a later check_windows() (e.g. the
-        # next test's teardown) does not re-raise the same total.
-        for suite in over_suites:
-            del _elapsed[suite]
         raise BudgetExceeded("; ".join(over))
 
 
@@ -265,6 +274,11 @@ def _time_limit(suite: str, seconds: float) -> Iterator[None]:
         raise BudgetExceeded(f"{suite}: generation/check exceeded the {seconds}s time budget")
     old_handler = signal.signal(signal.SIGALRM, _handler)
     old_timer = signal.getitimer(signal.ITIMER_REAL)
+    # Anchor the pre-existing timer's remaining time to when it was read,
+    # not to `start` (when this limit was entered): the two differ by the
+    # handler-setup gap, and anchoring to `start` shifts the restored
+    # outer deadline by that gap.
+    old_captured_at = time.monotonic()
     signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
         yield
@@ -272,7 +286,7 @@ def _time_limit(suite: str, seconds: float) -> Iterator[None]:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old_handler)
         if old_timer[0] > 0:
-            remaining = old_timer[0] - (time.monotonic() - start)
+            remaining = old_timer[0] - (time.monotonic() - old_captured_at)
             signal.setitimer(signal.ITIMER_REAL, max(remaining, 1e-6), old_timer[1])
 
 
@@ -356,7 +370,7 @@ def run_seeded(
         # Explicit ad-hoc allowance (e.g. a planted negative control): the
         # caller's count and time limit are the bound; migrated suites must
         # pin a budget instead of relying on this fallback.
-        limit = 30.0 if max_seconds is None else max_seconds
+        limit = _UNPINNED_MAX_SECONDS if max_seconds is None else min(max_seconds, _UNPINNED_MAX_SECONDS)
     else:
         raise SeededHarnessError(
             f"no pinned budget for suite {suite!r}; refusing an unbounded budget "

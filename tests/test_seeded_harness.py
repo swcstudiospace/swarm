@@ -121,6 +121,43 @@ def test_run_seeded_caps_max_seconds_at_pinned_budget(monkeypatch):
         h.run_seeded("loop_guard", slow_generate, lambda c: False, count=3, max_seconds=3600)
 
 
+def test_run_seeded_caps_unpinned_max_seconds_at_ceiling(monkeypatch):
+    import contextlib
+    captured = []
+    orig = h._time_limit
+    @contextlib.contextmanager
+    def spy(suite, seconds):
+        captured.append(seconds)
+        with orig(suite, seconds):
+            yield
+    monkeypatch.setattr(h, "_time_limit", spy)
+    h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=10, max_seconds=3600, allow_unpinned=True)
+    h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=10, max_seconds=5.0, allow_unpinned=True)
+    h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=10, allow_unpinned=True)
+    assert captured == [30.0, 5.0, 30.0]
+
+
+def test_time_limit_restores_preexisting_timer_after_its_own_alarm():
+    if not hasattr(h.signal, "setitimer") or h.threading.current_thread() is not h.threading.main_thread():
+        pytest.skip("SIGALRM unavailable")
+    fired = []
+    def outer_handler(signum, frame):
+        fired.append(signum)
+    prev_handler = h.signal.signal(h.signal.SIGALRM, outer_handler)
+    h.signal.setitimer(h.signal.ITIMER_REAL, 5.0)
+    try:
+        with pytest.raises(h.BudgetExceeded):
+            with h._time_limit("loop_guard", 0.05):
+                h.time.sleep(1)
+        assert h.signal.getsignal(h.signal.SIGALRM) is outer_handler
+        remaining = h.signal.getitimer(h.signal.ITIMER_REAL)[0]
+        assert 4.0 < remaining <= 5.0  # outer deadline restored (~5s minus inner elapsed), not inner/cleared
+        assert not fired
+    finally:
+        h.signal.setitimer(h.signal.ITIMER_REAL, 0)
+        h.signal.signal(h.signal.SIGALRM, prev_handler)
+
+
 def test_shrinker_keeps_every_needed_case_and_rejects_non_failing_input():
     noisy = [9, 3, 1, 5, 9, 3, 0, 5, 9]
     minimal = h.shrink(noisy, lambda seq: 3 in seq and 5 in seq)
@@ -159,7 +196,13 @@ def test_windows_accumulate_across_checks():
     h._windows["loop_guard"] = h.time.monotonic() - 20
     with pytest.raises(h.BudgetExceeded):
         h.check_windows()  # cumulative 40s > 30s pinned budget
-    h.check_windows()  # idempotent: the reported breach is cleared, not re-raised
+    # Breach total is retained, not discarded: a check with no new segment
+    # does not re-raise it, but the next segment reports the new cumulative.
+    assert h._elapsed["loop_guard"] >= 40
+    h.check_windows()
+    h._windows["loop_guard"] = h.time.monotonic() - 20
+    with pytest.raises(h.BudgetExceeded, match=r"60\.\ds"):
+        h.check_windows()  # cumulative 60s, reported again (not reset to 20s)
 
 
 def test_run_seeded_refuses_unpinned_without_explicit_allowance():
