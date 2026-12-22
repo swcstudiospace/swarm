@@ -37,6 +37,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import itertools
+import logging
 import re
 import threading
 import json
@@ -51,9 +52,12 @@ __all__ = [
     "TABLE_VERSIONS", "GUARD_CATALOGUE", "GUARD_PREDICATES", "EDGE_GUARDS",
     "extract_tables", "build_registry", "load_registry", "table_entry",
     "build_transition_event", "validate_event", "emit_transition", "evaluate_guard",
+    "resolve_replay_table", "resolve_replay_for_record",
     "resolve_guard", "evaluate_edge_guard", "simulate_walk",
     "set_sink", "recent_events", "dropped_events",
 ]
+
+_LOG = logging.getLogger(__name__)
 
 CONTRACT_NAME = "loop-contract"
 CONTRACT_VERSION = "1"
@@ -675,6 +679,53 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
     except Exception:  # noqa: BLE001 - fail-open by contract
         _dropped += 1
     return ev
+
+
+def resolve_replay_table(table: str, table_version: str | None = None,
+                         registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve ``(table, table_version)`` to the registry table entry
+    a replay must walk (U3): the persisted stamp names the table the
+    transition was legal under, so replay resolves by that pair, never
+    by today's code alone.
+
+    - Stamped and equal to the registry entry's version → that entry,
+      ``inferred=False``.
+    - Unstamped (``table_version is None`` — a legacy row read before
+      the U3 backfill) → the current entry with ``inferred=True`` and a
+      WARNING log: the inference is recorded, never silent.
+    - Any other version → SwarmError(E_CONTRACT) naming the unknown
+      version and the known one. Unknown versions are refused loudly,
+      never guessed at.
+    """
+    entry = table_entry(table, registry)
+    if table_version is None:
+        _LOG.warning("replay of unstamped %s transition: inferring current table_version %r",
+                     table, entry["version"])
+        return {"table": table, "version": entry["version"], "entry": entry, "inferred": True}
+    if table_version != entry["version"]:
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"unknown table_version {table_version!r} for {table!r}; known: {entry['version']!r}",
+            table=table,
+        )
+    return {"table": table, "version": entry["version"], "entry": entry, "inferred": False}
+
+
+def resolve_replay_for_record(table: str, record: Any,
+                              registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Replay resolution for one persisted transition record (U3): a
+    TaskStore audit row (``to_state``/``table_version``) or an F1
+    envelope (``to``/``table_version``). Returns
+    :func:`resolve_replay_table`'s dict plus ``state`` — the state half
+    of the persisted ``(state, table_version)`` pair. A record without
+    a stamp resolves as unstamped (current-table fallback, logged)."""
+    if not isinstance(record, dict):
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"transition record for {table!r} is not a mapping: {record!r}",
+                         table=table)
+    resolved = resolve_replay_table(table, record.get("table_version"), registry)
+    resolved["state"] = record.get("to_state", record.get("to"))
+    return resolved
 
 
 # ---------------------------------------------------------------------------
