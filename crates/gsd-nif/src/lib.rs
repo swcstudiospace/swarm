@@ -49,17 +49,23 @@ static REGISTRY: OnceLock<Arc<ProjectRegistry>> = OnceLock::new();
 
 /// Runs `body` inside the existing [`tagged`] panic guard, timing it with
 /// [`Instant`] and recording the duration under its bounded
-/// `(operation, scheduler)` labels. Return values and error strings pass
+/// `(operation, scheduler)` labels. Recording happens inside the same guard
+/// (F-4) so a panic there (e.g. `LazyLock` initialisation on first use)
+/// becomes `E-INTERNAL` instead of unwinding across the FFI boundary;
+/// `record` itself never blocks (try-lock/drop, F-3), so this stays bounded
+/// on the normal scheduler too. Return values and error strings pass
 /// through unchanged; see [`telemetry`] for the budget and label sets.
 fn timed<T>(
     operation: Operation,
     scheduler: SchedulerClass,
     body: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let started = Instant::now();
-    let result = tagged(body);
-    telemetry::record(operation, scheduler, started.elapsed());
-    result
+    tagged(|| {
+        let started = Instant::now();
+        let result = body();
+        telemetry::record(operation, scheduler, started.elapsed());
+        result
+    })
 }
 
 /// Returns the started registry, or a wire-coded error when [`start`] has not run yet.
@@ -370,6 +376,33 @@ pub fn remove_project(project_name: &str) -> Result<bool, String> {
         let name = validate_project_name(project_name)?;
         authorize_caller(&name)?;
         Ok(registry()?.remove(&name))
+    })
+}
+
+/// Returns the bounded-cardinality NIF latency histograms as a JSON array
+/// (`operation`, `scheduler`, `count`, `sum_ns`, `max_ns`, `buckets` per
+/// series). This is the production emission route for [`histogram_snapshot`]:
+/// the Elixir side (`SwarmControl.Projects.telemetry_snapshot/0`) decodes it
+/// and emits each series to `:telemetry`. Runs on a dirty scheduler because
+/// snapshot reads may retry under concurrent writes; it is not itself timed
+/// (there is no `Operation` label for the emitter, keeping cardinality at 12).
+#[rustler::nif(schedule = "DirtyCpu")]
+pub fn telemetry_snapshot() -> Result<String, String> {
+    tagged(|| {
+        let samples: Vec<_> = histogram_snapshot()
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "operation": s.operation,
+                    "scheduler": s.scheduler,
+                    "count": s.count,
+                    "sum_ns": s.sum_ns,
+                    "max_ns": s.max_ns,
+                    "buckets": s.buckets,
+                })
+            })
+            .collect();
+        serde_json::to_string(&samples).map_err(|e| format!("E-INTERNAL: {e}"))
     })
 }
 

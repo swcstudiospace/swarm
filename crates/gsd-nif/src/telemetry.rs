@@ -13,8 +13,10 @@
 //! This module is deliberately self-contained (std only, no crate imports) so its
 //! in-module tests also build standalone with `rustc --test`. The storage pattern
 //! mirrors `gsd-server`'s `Metrics` (Relaxed `AtomicU64` counters), guarded per
-//! cell by a seqlock (with a brief write spinlock serialising writers on the same
-//! cell) so snapshots never observe a torn `count`/`sum_ns`/`max_ns`/`buckets`.
+//! cell by a seqlock (with a try-acquire write lock serialising writers on the same
+//! cell; contended writers drop the sample instead of blocking) so snapshots
+//! never observe a torn `count`/`sum_ns`/`max_ns`/`buckets`. Readers back off
+//! from spinning to yielding under sustained contention (F-2).
 
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use std::sync::LazyLock;
@@ -174,17 +176,29 @@ impl HistogramCell {
         }
     }
 
-    /// Acquires the write spinlock and marks `version` odd (write in progress).
-    fn lock_writer(&self) -> WriteGuard<'_> {
-        while self
-            .write_lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+    /// Attempts to acquire the write lock without blocking and, on success,
+    /// marks `version` odd (write in progress). Returns `None` under
+    /// contention so callers drop the sample instead of spinning: recording
+    /// must stay bounded on every scheduler class, including `Normal`, where
+    /// an unbounded spin would block a BEAM scheduler thread (F-3).
+    fn try_lock_writer(&self) -> Option<WriteGuard<'_>> {
+        self.write_lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        self.version.fetch_add(1, Ordering::AcqRel);
+        Some(WriteGuard(self))
+    }
+
+    /// Reader backoff: spin briefly, then yield the thread so a continuously
+    /// written cell cannot livelock a busy-spinning snapshot (F-2).
+    fn backoff(attempts: &mut u64) {
+        const SPIN_BUDGET: u64 = 64;
+        *attempts = attempts.wrapping_add(1);
+        if *attempts % SPIN_BUDGET == 0 {
+            std::thread::yield_now();
+        } else {
             std::hint::spin_loop();
         }
-        self.version.fetch_add(1, Ordering::AcqRel);
-        WriteGuard(self)
     }
 
     /// Saturating `sum_ns += ns`: clamps at `u64::MAX` instead of wrapping.
@@ -210,10 +224,11 @@ impl HistogramCell {
     /// Seqlock read: retries until `version` is even and unchanged across the
     /// read, so the returned counters are a consistent point-in-time sample.
     fn read_consistent(&self) -> (u64, u64, u64, [u64; HISTOGRAM_BUCKETS_NS.len()]) {
+        let mut attempts: u64 = 0;
         loop {
             let version = self.version.load(Ordering::Acquire);
             if version % 2 == 1 {
-                std::hint::spin_loop();
+                Self::backoff(&mut attempts);
                 continue;
             }
             fence(Ordering::Acquire);
@@ -225,6 +240,7 @@ impl HistogramCell {
             if self.version.load(Ordering::Acquire) == version {
                 return (count, sum_ns, max_ns, buckets);
             }
+            Self::backoff(&mut attempts);
         }
     }
 }
@@ -249,7 +265,9 @@ fn histograms() -> &'static [[HistogramCell; 3]; 12] {
 
 /// Records one timed call: four Relaxed updates (`count`, saturating `sum_ns`,
 /// `max_ns`, one bucket) bracketed by the cell seqlock so concurrent snapshots
-/// observe either all or none of them.
+/// observe either all or none of them. Never blocks: if another writer holds
+/// the cell the sample is dropped, keeping recording bounded on every
+/// scheduler class including `Normal` (F-3).
 pub fn record(operation: Operation, scheduler: SchedulerClass, duration: Duration) {
     let cell = &histograms()[operation.index()][scheduler as usize];
     let ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
@@ -257,7 +275,9 @@ pub fn record(operation: Operation, scheduler: SchedulerClass, duration: Duratio
         .iter()
         .position(|&edge| ns <= edge)
         .unwrap_or(HISTOGRAM_BUCKETS_NS.len() - 1);
-    let _guard = cell.lock_writer();
+    let Some(_guard) = cell.try_lock_writer() else {
+        return;
+    };
     cell.count.fetch_add(1, Ordering::Relaxed);
     cell.add_sum_saturating(ns);
     cell.max_ns.fetch_max(ns, Ordering::Relaxed);
@@ -283,9 +303,10 @@ pub struct HistogramSample {
 
 /// Returns every series (at most 36) with its bounded labels and counters.
 ///
-/// This is the emission route: labels are already the closed enum strings, ready
-/// to map onto an external telemetry sink (e.g. Elixir `:telemetry` metadata)
-/// without any further sanitisation.
+/// Production caller: the `telemetry_snapshot` NIF in the parent module
+/// serialises this snapshot to JSON for the Elixir `:telemetry` sink. Labels
+/// are already the closed enum strings, ready to map onto an external
+/// telemetry sink without any further sanitisation.
 pub fn histogram_snapshot() -> Vec<HistogramSample> {
     let table = histograms();
     let mut samples = Vec::with_capacity(Operation::ALL.len() * SchedulerClass::ALL.len());
@@ -446,6 +467,34 @@ mod tests {
         for writer in writers {
             writer.join().expect("writer thread must not panic");
         }
+    }
+
+    #[test]
+    fn record_drops_instead_of_blocking_under_contention() {
+        // F-3 regression: while a writer holds the cell, record() must drop
+        // the sample and return immediately, never spin on the lock.
+        let cell = &histograms()[Operation::Poll.index()][SchedulerClass::DirtyIo as usize];
+        let before = sample("poll", "dirty_io").count;
+        let guard = cell
+            .try_lock_writer()
+            .expect("poll/dirty_io cell must be free at test start");
+        record(
+            Operation::Poll,
+            SchedulerClass::DirtyIo,
+            Duration::from_micros(1),
+        );
+        drop(guard);
+        assert_eq!(
+            sample("poll", "dirty_io").count,
+            before,
+            "contended record must drop the sample, not block or record it"
+        );
+        record(
+            Operation::Poll,
+            SchedulerClass::DirtyIo,
+            Duration::from_micros(1),
+        );
+        assert_eq!(sample("poll", "dirty_io").count, before + 1);
     }
 
     #[test]

@@ -1,10 +1,10 @@
 {
-  "briefHash": "3b0d9a2d664c95dd79167f284c61ae871c41ffce1a92dc6fb043a11ff845b1f5",
+  "briefHash": "50d5927b92cec9e74ac7ad6e9064282fe69234867c61f467961efc2af1ec63c5",
   "verdict": {
-    "briefHash": "3b0d9a2d664c95dd79167f284c61ae871c41ffce1a92dc6fb043a11ff845b1f5",
+    "briefHash": "50d5927b92cec9e74ac7ad6e9064282fe69234867c61f467961efc2af1ec63c5",
     "repo": "swcstudiospace/swarm",
     "pr": 197,
-    "headSha": "5bf9a959c75bfc1cb018b81d94aa2f1f0b90e188",
+    "headSha": "4c400e800e259692a2baf5325357d09fddbfa263",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "1 parts across 2 files"
+        "detail": "3 parts across 4 files"
       },
       {
         "stage": "ember",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1797946920946,
-    "signature": "6ddfdf81884321e62eb3ef7fd41666150e90935f95f06b9c7ce26b3f08671656"
+    "synthesisAt": 1797953017177,
+    "signature": "1095552a6ef3644243e9e4a681186997f3ac18a7cd072ab4cde0518829c431f3"
   },
   "panelScore": {
     "score": 4,
@@ -181,13 +181,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4,
+    "score": 2.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 2,
+    "openMajors": 1,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +205,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -217,8 +217,10 @@
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-nif/src/telemetry.rs|correctness|histogram_snapshot() reads count/sum/max/buckets with separate Relaxed loads (telemetry.rs snapshot loop) while record()",
-      "crates/gsd-nif/src/telemetry.rs|correctness|sum_ns uses fetch_add without overflow handling (record(), telemetry.rs). With bucket edge u64::MAX and ns saturated to "
+      "crates/gsd-nif/src/lib.rs|correctness|histogram_snapshot() has no production caller: lib.rs only re-exports it, so recorded histograms are never emitted to an",
+      "crates/gsd-nif/src/lib.rs|correctness|record() is invoked outside the tagged() catch_unwind guard, so any panic in record() (e.g. LazyLock initialisation on f",
+      "crates/gsd-nif/src/telemetry.rs|runtime|read_consistent() busy-spins on the seqlock with no backoff or yield; under a continuously written cell (e.g. poll) a sn",
+      "crates/gsd-nif/src/telemetry.rs|runtime|version is documented as pure/bounded/lock-free because it runs on a normal BEAM scheduler, but timed() now routes it th"
     ]
   },
   "perLens": [
@@ -259,7 +261,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-197-5bf9a959c75b",
+    "runId": "ci-swcstudiospace/swarm-197-4c400e800e25",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

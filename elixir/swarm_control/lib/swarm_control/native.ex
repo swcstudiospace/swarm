@@ -56,4 +56,7 @@ defmodule SwarmControl.Native do
 
   @spec remove_project(String.t()) :: {:ok, boolean()} | {:error, String.t()}
   def remove_project(_project), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec telemetry_snapshot() :: {:ok, String.t()} | {:error, String.t()}
+  def telemetry_snapshot, do: :erlang.nif_error(:nif_not_loaded)
 end

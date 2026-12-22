@@ -135,6 +135,35 @@ defmodule SwarmControl.Projects do
     with_native(fn -> Native.remove_project(project) end)
   end
 
+  @doc """
+  Returns the native latency histograms (decoded JSON list) and emits each
+  series to `:telemetry` as `[:swarm_control, :nif, :telemetry_snapshot]`.
+  """
+  @spec telemetry_snapshot() :: {:ok, list()} | {:error, error()}
+  def telemetry_snapshot do
+    with_native(fn ->
+      case Native.telemetry_snapshot() |> decode_json() do
+        {:ok, samples} when is_list(samples) ->
+          Enum.each(samples, fn sample ->
+            :telemetry.execute(
+              [:swarm_control, :nif, :telemetry_snapshot],
+              %{
+                count: sample["count"] || 0,
+                sum_ns: sample["sum_ns"] || 0,
+                max_ns: sample["max_ns"] || 0
+              },
+              %{operation: sample["operation"], scheduler: sample["scheduler"]}
+            )
+          end)
+
+          {:ok, samples}
+
+        other ->
+          other
+      end
+    end)
+  end
+
   @doc "Maps a wire-coded native error message to an HTTP status code."
   @spec status_for(String.t()) :: pos_integer()
   def status_for(message) when is_binary(message) do
