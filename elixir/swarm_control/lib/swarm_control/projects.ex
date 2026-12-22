@@ -150,7 +150,8 @@ defmodule SwarmControl.Projects do
               %{
                 count: sample["count"] || 0,
                 sum_ns: sample["sum_ns"] || 0,
-                max_ns: sample["max_ns"] || 0
+                max_ns: sample["max_ns"] || 0,
+                buckets: sample["buckets"] || []
               },
               %{operation: sample["operation"], scheduler: sample["scheduler"]}
             )

@@ -223,9 +223,22 @@ impl HistogramCell {
 
     /// Seqlock read: retries until `version` is even and unchanged across the
     /// read, so the returned counters are a consistent point-in-time sample.
+    /// Retries are bounded (`MAX_READ_ATTEMPTS`): a continuously written cell
+    /// falls back to a single best-effort unordered read instead of livelocking
+    /// the caller (e.g. a DirtyCpu snapshot holding a scheduler thread).
     fn read_consistent(&self) -> (u64, u64, u64, [u64; HISTOGRAM_BUCKETS_NS.len()]) {
+        const MAX_READ_ATTEMPTS: u64 = 10_000;
         let mut attempts: u64 = 0;
         loop {
+            if attempts >= MAX_READ_ATTEMPTS {
+                fence(Ordering::Acquire);
+                return (
+                    self.count.load(Ordering::Relaxed),
+                    self.sum_ns.load(Ordering::Relaxed),
+                    self.max_ns.load(Ordering::Relaxed),
+                    std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)),
+                );
+            }
             let version = self.version.load(Ordering::Acquire);
             if version % 2 == 1 {
                 Self::backoff(&mut attempts);
@@ -495,6 +508,23 @@ mod tests {
             Duration::from_micros(1),
         );
         assert_eq!(sample("poll", "dirty_io").count, before + 1);
+    }
+
+    #[test]
+    fn read_consistent_bounded_under_held_write_lock() {
+        // F-1 regression: while a writer holds the cell (version odd forever),
+        // read_consistent must return a best-effort sample after its bounded
+        // attempts instead of spinning indefinitely.
+        let cell =
+            &histograms()[Operation::DeleteThread.index()][SchedulerClass::DirtyIo as usize];
+        let before = cell.read_consistent();
+        let guard = cell
+            .try_lock_writer()
+            .expect("delete_thread/dirty_io cell must be free at test start");
+        let during = cell.read_consistent();
+        drop(guard);
+        assert_eq!(during, before, "best-effort read must return the counters");
+        assert_eq!(during.3.iter().sum::<u64>(), during.0);
     }
 
     #[test]

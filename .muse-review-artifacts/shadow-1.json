@@ -1,19 +1,19 @@
 {
-  "briefHash": "50d5927b92cec9e74ac7ad6e9064282fe69234867c61f467961efc2af1ec63c5",
+  "briefHash": "acd788cb78c356aed150c8b068853d653296626e22448982fdbec3cf1827427d",
   "verdict": {
-    "briefHash": "50d5927b92cec9e74ac7ad6e9064282fe69234867c61f467961efc2af1ec63c5",
+    "briefHash": "acd788cb78c356aed150c8b068853d653296626e22448982fdbec3cf1827427d",
     "repo": "swcstudiospace/swarm",
     "pr": 197,
-    "headSha": "4c400e800e259692a2baf5325357d09fddbfa263",
+    "headSha": "34cdebd6a243eadd5a532fe0d0ea12c4e303b1ed",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +22,34 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 197,
+        "headSha": "34cdebd6a243eadd5a532fe0d0ea12c4e303b1ed",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "crates/gsd-nif/src/lib.rs"
+        },
+        "title": "New telemetry_snapshot NIF (crates/gsd-nif/src/lib.rs) returns all 36 histogram series with no caller_project/authorize_caller check, unlike list_projects/remove_project which gate on caller identity,",
+        "body": "New telemetry_snapshot NIF (crates/gsd-nif/src/lib.rs) returns all 36 histogram series with no caller_project/authorize_caller check, unlike list_projects/remove_project which gate on caller identity, and Projects.telemetry_snapshot/0 exposes it to any BEAM caller. Combined with unbounded seqlock readers in telemetry.rs read_consistent() it gives a low-privilege caller both cross-tenant timing/count disclosure and a dirty-scheduler starvation primitive.\n\nChain: 1) Attacker with a low-privilege caller identity (limited to own project for list_projects/project_summary/poll/etc.) calls SwarmControl.Projects.telemetry_snapshot/0 -> Native.telemetry_snapshot, which unlike sibling NIFs performs no authorize_caller/caller_project_names check and returns histogram_snapshot() for all operations/schedulers/projects. 2) Attacker floods poll/submit (DirtyIo, each record() toggles the target cell version odd->even under write_lock) to keep cells continuously dirty. 3) Attacker repeatedly invokes telemetry_snapshot on DirtyCpu; histogram_snapshot() calls read_consistent() per cell, which loops unbounded (spin_loop, yield only every 64 attempts) whenever version is odd or changes mid-read, so under the poll flood readers retry indefinitely and pin dirty-scheduler threads. 4) Legitimate DirtyCpu NIFs (list_projects, project_summary, circuit_status/reset, remove_project) and the snapshot emission itself starve, while the returned count/sum_ns/max_ns also leak other tenants' operation volumes and latencies.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: sibling NIFs list_projects/remove_project call caller_project_names/authorize_caller{\"*\"} gating while new telemetry_snapshot in lib.rs calls only tagged(histogram_snapshot) with no authorization, and telemetry.rs read_consistent() is an unbounded retry loop with only periodic yield_now() backoff\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 4 files"
+        "detail": "5 parts across 7 files"
       },
       {
         "stage": "ember",
@@ -42,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +74,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +183,17 @@
         }
       ]
     },
-    "synthesisAt": 1797953017177,
-    "signature": "1095552a6ef3644243e9e4a681186997f3ac18a7cd072ab4cde0518829c431f3"
+    "synthesisAt": 1797958861258,
+    "signature": "8f8990493e040752c1c164905d239b58647428f8bc64e50853154560f24f3f83"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +203,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2.5,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +227,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -215,12 +237,12 @@
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "crates/gsd-nif/src/lib.rs|security|New telemetry_snapshot NIF (crates/gsd-nif/src/lib.rs) returns all 36 histogram series with no caller_project/authorize_"
+    ],
     "incumbentOnly": [
-      "crates/gsd-nif/src/lib.rs|correctness|histogram_snapshot() has no production caller: lib.rs only re-exports it, so recorded histograms are never emitted to an",
-      "crates/gsd-nif/src/lib.rs|correctness|record() is invoked outside the tagged() catch_unwind guard, so any panic in record() (e.g. LazyLock initialisation on f",
-      "crates/gsd-nif/src/telemetry.rs|runtime|read_consistent() busy-spins on the seqlock with no backoff or yield; under a continuously written cell (e.g. poll) a sn",
-      "crates/gsd-nif/src/telemetry.rs|runtime|version is documented as pure/bounded/lock-free because it runs on a normal BEAM scheduler, but timed() now routes it th"
+      "crates/gsd-nif/src/telemetry.rs|runtime|read_consistent() retries forever with only spin/yield backoff and no attempt bound or escape. telemetry_snapshot() call",
+      "elixir/swarm_control/lib/swarm_control/projects.ex|correctness|Projects.telemetry_snapshot/0 emits each series to :telemetry with only count/sum_ns/max_ns measurements, dropping the b"
     ]
   },
   "perLens": [
@@ -247,9 +269,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -261,7 +283,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-197-4c400e800e25",
+    "runId": "ci-swcstudiospace/swarm-197-34cdebd6a243",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
