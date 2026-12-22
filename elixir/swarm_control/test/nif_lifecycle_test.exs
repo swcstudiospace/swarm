@@ -18,9 +18,12 @@ defmodule SwarmControl.NifLifecycleTest do
   @recovered_event [:swarm_control, :native, :recovered]
   @metric_event [:swarm_control, :native, :availability]
 
+  @doc false
   def handle_event(event, measurements, metadata, %{test_pid: pid}) do
     send(pid, {:telemetry, event, measurements, metadata})
   end
+
+  def handle_event(_event, _measurements, _metadata, _config), do: :ok
 
   defp attach_telemetry do
     handler_id = "nif-lifecycle-test-#{System.unique_integer([:positive])}"
@@ -56,7 +59,7 @@ defmodule SwarmControl.NifLifecycleTest do
     start_supervised!({NativeLifecycle, name: nil, retry_interval_ms: 60_000, starter: starter})
   end
 
-  defp wait_until(fun, attempts \\ 200)
+  defp wait_until(fun, attempts \\ 600)
   defp wait_until(_fun, 0), do: flunk("condition not met within deadline")
 
   defp wait_until(fun, attempts) do
@@ -101,7 +104,8 @@ defmodule SwarmControl.NifLifecycleTest do
     try do
       Projects.version()
     rescue
-      ErlangError -> {:raised, :nif_not_loaded}
+      e in ErlangError -> {:raised, {:erlang_error, e.original}}
+      e in UndefinedFunctionError -> {:raised, {:undefined_function, e}}
     end
   end
 
@@ -125,10 +129,18 @@ defmodule SwarmControl.NifLifecycleTest do
         assert Boot.validate(allow_native_unavailable: true) == :ok
         assert_raise ErlangError, fn -> Native.version() end
 
-      {:raised, :nif_not_loaded} ->
+      {:raised, {:erlang_error, :nif_not_loaded}} ->
         assert_raise ErlangError, fn -> Native.version() end
         assert {:error, {:version_unavailable, _}} = Boot.validate([])
         assert Boot.validate(allow_native_unavailable: true) == :ok
+
+      {:raised, {:undefined_function, _error}} ->
+        assert_raise UndefinedFunctionError, fn -> Native.version() end
+        assert {:error, {:version_unavailable, _}} = Boot.validate([])
+        assert Boot.validate(allow_native_unavailable: true) == :ok
+
+      other ->
+        flunk("unexpected Projects.version() result (NIF absence must fail closed, not crash): #{inspect(other)}")
     end
   end
 

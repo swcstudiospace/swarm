@@ -1,16 +1,16 @@
 {
-  "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+  "briefHash": "dbfe9db5c74ee3cc800147f16158be744776909a6dce4c0a85ba3bdf26513480",
   "verdict": {
-    "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+    "briefHash": "dbfe9db5c74ee3cc800147f16158be744776909a6dce4c0a85ba3bdf26513480",
     "repo": "swcstudiospace/swarm",
-    "pr": 157,
-    "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+    "pr": 220,
+    "headSha": "b31a8f45d9eb7bc3fc329360bef0a9641f201ba6",
     "round": 2,
     "score": {
-      "score": 1,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
+      "openMajors": 0,
       "openMinors": 2,
       "openNits": 0,
       "minorDeduction": 1,
@@ -24,13 +24,17 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaki",
-        "body": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaking internal detail.",
+        "pr": 220,
+        "headSha": "b31a8f45d9eb7bc3fc329360bef0a9641f201ba6",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "tests/test_phoenix_route_diff.py rust_routes() only scans crates/gsd-server/src/lib.rs, bans .nest/.route_service/.fallback* but not .merge(...) (or .layer / Router::new().merge(other)) and never read",
+        "body": "tests/test_phoenix_route_diff.py rust_routes() only scans crates/gsd-server/src/lib.rs, bans .nest/.route_service/.fallback* but not .merge(...) (or .layer / Router::new().merge(other)) and never reads other modules/files. A contributor can define .route(...) registrations in a separate Rust module/file and merge them in lib.rs; the inventory counts (23 Phoenix / 18 Rust, SHARED/allowlist exact-match assertions) still pass while the production axum router serves the unlisted, unallowlisted routes. Chain: 1) add e.g. crates/gsd-server/src/extra.rs with Router::new().route(\"/admin\", post(handler)) (no Phoenix mirror, no allowlist entry needed because file is never parsed); 2) in lib.rs add .merge(extra::routes()) - not in banned macro list and contains no .route( literal beyond existing scanned ones; 3) test_route_inventories_enumerated / shared / delta tests pass unchanged; 4) deployed Rust server exposes the hidden route, bypassing the route-diff security/review gate this PR introduces and potentially exposing a sensitive endpoint never classified as shared/allowlisted.\n\nChain: New module file with axum .route registrations -> .merge(other_router) in crates/gsd-server/src/lib.rs (merge not banned/parsed, other files not read by rust_routes()) -> test_phoenix_route_diff inventory sizes and allowlists still pass -> production server serves hidden unreviewed route defeating the PR's enumerated route-diff gate",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: rust_routes() banned-macro tuple is (nest, route_service, fallback_service, fallback) with no merge, and RUST_LIB is the single lib.rs path; pinned counts 23/18 in test_route_inventories_enumerated would not change for merged external routes\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -41,72 +45,17 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task wit",
-        "body": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task with attacker-chosen agent/capability and initial_transition=CLAIMED, bypassing scheduler claim.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge",
-        "body": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge from transition() path.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 220,
+        "headSha": "b31a8f45d9eb7bc3fc329360bef0a9641f201ba6",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "crates/gsd-server/src/swarm_surface.rs"
+          "path": "tests/test_phoenix_route_diff.py"
         },
-        "title": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capabilit",
-        "body": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capability, P0 priority, low risk, and initial_transition=CLAIMED, bypassing scheduler ownership and claim checks. Downstream Python executor trusts .swarm/tasks.db as authoritative orchestration state, so forged row executes as trusted workflow member.\n\nChain: 1. Attacker obtains/leaks single GSD_SERVER_TOKEN. 2. Enumerate GET /swarm/tasks/{id} (bearer+shape only, no ownership check) via get_task which returns correlation_id, agent_id, capability, title, acceptance. 3. POST /swarm/dispatch reusing harvested correlation_id with attacker-chosen agent/capability pair valid per agents.json, risk_class=low, priority=P0, initial_transition=CLAIMED (PLANNED->CLAIMED is legal, skipping scheduler). 4. record_dispatch INSERTs CREATED and walks CREATED->VALIDATED->PLANNED->CLAIMED committing to shared tasks.db. 5. Downstream scheduler/executor reads tasks.db and runs injected task as member of victim correlation with forged agent privileges.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs uniform check_auth on swarm_dispatch/swarm_get_task and swarm_surface.rs get_task returning full task row plus dispatch validating only shape and agents.json binding with client-supplied correlation_id/agent/capability/risk/priority/initial_transition\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/lib.rs"
-        },
-        "title": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a t",
-        "body": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a token holder can flood dispatches to exhaust the small concurrency cap (default 4, ceiling 32), causing legitimate dispatches to fail with E_CAPACITY 503.\n\nChain: 1. Attacker without token polls unauthenticated GET /health and reads swarm.dispatch=accepting plus in_flight/max_in_flight. 2. Attacker with token (or after token leak) bursts >max_in_flight POST /swarm/dispatch requests. 3. First max_in_flight occupy slots inside record_dispatch (SQLite I/O suspends admission), remainder hit E_CAPACITY and are refused. 4. Legitimate dispatcher hitting bound receives 503 E_CAPACITY and cannot dispatch until slots free; during drain health additionally reveals exact draining transition for timing.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs health handler takes only State with no check_auth and returns swarm slice, versus swarm_dispatch capacity check rejecting with E_CAPACITY when in_flight exceeds max_in_flight\" is not driver-verifiable and does not lift the ceiling",
+        "title": "phoenix_routes() only registers a route when re.search(rf\"^\\s*{_ROUTE_MACROS}\\s+\\\"...\\\"\", candidate) matches at line start, and only raises for unparsed macros when rf\"\\s*{_ROUTE_MACROS}\\b\" matches at",
+        "body": "phoenix_routes() only registers a route when re.search(rf\"^\\s*{_ROUTE_MACROS}\\s+\\\"...\\\"\", candidate) matches at line start, and only raises for unparsed macros when rf\"\\s*{_ROUTE_MACROS}\\b\" matches at line start. A Phoenix route placed mid-line - e.g. after ';', on the same line as scope/do, or inside a one-line block (scope \"/api\" do get \"/evil\", ... end) - matches neither anchored regex, raises nothing, and does not change the pinned 23-route count. Chain: 1) attacker/contributor adds a mid-line Phoenix get/post route (reachable via the Phoenix endpoint/router, unlike the line-anchored forms the parser expects); 2) _code_only depth counting nets do/end on that line to zero and scope handling does not crash; 3) phoenix_routes() returns the original 23 routes, SHARED/allowlist delta tests pass; 4) production Phoenix router serves the hidden route that was never classified, bypassing the route-diff gate this PR adds.\n\nChain: Mid-line Phoenix route macro (after ';' or on scope...do line, evading ^\\s* verb regex and ^\\s* unparsed-macro check) -> phoenix_routes() undercounts, pinned inventory unchanged -> allowlist/SHARED tests pass -> deployed Phoenix endpoint serves unclassified route bypassing route-diff gate",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: verb detection is rf\"^\\s*{_ROUTE_MACROS}\\s+\\\"([^\\\"]+)\\\"\" and unparsed-macro check is re.match(rf\"\\s*{_ROUTE_MACROS}\\b\", raw), both line-start anchored, while scope detection uses unanchored re.search on the same raw line - showing mid-line constructs are handled for scopes but not for route registration\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -119,12 +68,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 8 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 3 confidence 0.8"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -144,12 +93,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -253,14 +202,14 @@
         }
       ]
     },
-    "synthesisAt": 1797472395150,
-    "signature": "a171b89488ef5402f573813fa8b0affdb83427dc32756f7eb2c0004e8f76122d"
+    "synthesisAt": 1797972600631,
+    "signature": "9348e336181a70944dbfa2f578518381a3d811df3fd0ac721dc20c3cb7a3e09a"
   },
   "panelScore": {
-    "score": 1,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
+    "openMajors": 0,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -271,13 +220,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 0,
-    "openNits": 0,
-    "minorDeduction": 0,
+    "openMajors": 7,
+    "openMinors": 5,
+    "openNits": 2,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -295,26 +244,35 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-server/src/lib.rs|security|GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refus",
-      "crates/gsd-server/src/swarm_surface.rs|security|Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then d",
-      "|correctness|Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumera",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/",
-      "|correctness|record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory stat"
+      "tests/test_phoenix_route_diff.py|security|phoenix_routes() only registers a route when re.search(rf\"^\\s*{_ROUTE_MACROS}\\s+\\\"...\\\"\", candidate) matches at line sta",
+      "tests/test_phoenix_route_diff.py|security|tests/test_phoenix_route_diff.py rust_routes() only scans crates/gsd-server/src/lib.rs, bans .nest/.route_service/.fallb"
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/swarm_surface.rs|security|In `transition()` and `get_task()` in crates/gsd-server/src/swarm_surface.rs, sqlx error Display is formatted into Swarm",
-      "crates/gsd-server/src/swarm_surface.rs|security|Ownership-free task read plus client-authoritative dispatch fields let any holder of the single server-wide bearer token"
+      "elixir/swarm_control/test/nif_lifecycle_test.exs|test-quality|Crash test: `Supervisor.start_link([spec], strategy: :one_for_one, max_restarts: 3, max_seconds: 5)` with on_exit stoppi",
+      "elixir/swarm_control/test/nif_lifecycle_test.exs|test-quality|handle_event/4 is defined as a public function on the test module and used as telemetry handler via &__MODULE__.handle_e",
+      "elixir/swarm_control/test/nif_lifecycle_test.exs|test-quality|safe_projects_version rescues ErlangError from Projects.version/0 but the case in the test has no fallback clause: if Pr",
+      "scripts/ts/orch_scorecard_v2.ts|runtime|orch_scorecard_v2.ts: `process.exit(passthrough(...))` inside try - process.exit() never returns, but if passthrough ret",
+      "tests/test_nexus_recall.py|correctness|tests/test_nexus_recall.py formatting change removes `from urllib.parse import urlparse` - verify urlparse was truly unu",
+      "tests/test_phoenix_route_diff.py|correctness|In rust_routes(), `(?:\\.|::)route\\s*\\(` on masked text will also match `Router::route(` associated-function style and `.",
+      "tests/test_phoenix_route_diff.py|correctness|Scope detection only matches `scope \"...\"` on a single raw line together with `\\bdo\\b` in masked code on that same line.",
+      "tests/test_phoenix_route_diff.py|correctness|_RUST_RAW_STRING `(?:br|r)(#+)\"|r\"` does not match `br\"...\"` (raw byte string without hashes) as a single token; masking",
+      "tests/test_phoenix_route_diff.py|correctness|_balanced_args is called with open_paren = m.end()-1 on masked indices applied to prod text (same length, ok), but insid",
+      "tests/test_phoenix_route_diff.py|correctness|_code_only's char-literal guard treats ? only as char literal when previous char is not alnum/_/@ and next char is not w",
+      "tests/test_phoenix_route_diff.py|correctness|depth accounting counts every `do`/`end` word in masked code, including `do` in `defmodule`, `end` in anonymous `fn -> .",
+      "tests/test_phoenix_route_diff.py|correctness|phoenix_routes() extracts routes from `raw`/`candidate` (unmasked source) via regex `^\\s*(get|...)\\s+\"([^\"]+)\"`, while d",
+      "tests/test_phoenix_route_diff.py|correctness|rust_routes() splits production source at the first literal `#[cfg(test)]` anywhere in file text, including inside a str",
+      "tests/test_redact.py|test-quality|Timing guard can pass a quadratic scan: best-of-N with t_small = best(small) but the ratio t_big < t_small*8+0.25 uses b"
     ]
   },
   "perLens": [
@@ -327,9 +285,9 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -355,7 +313,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-157-7d562ce25762",
+    "runId": "ci-swcstudiospace/swarm-220-b31a8f45d9eb",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

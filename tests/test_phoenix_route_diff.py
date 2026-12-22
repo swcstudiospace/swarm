@@ -96,13 +96,14 @@ def _code_only(line: str, state: dict | None = None) -> str:
         ):
             # Char literal (?#, ?", ?a, ?\n): its character opens nothing.
             i += 1
-            if line[i] == "\\":
+            if i < n and line[i] == "\\":
                 i += 1
                 if i < n and line[i] == "u" and i + 1 < n and line[i + 1] == "{":
                     while i < n and line[i] != "}":
                         i += 1
-                i += 1
-            else:
+                if i < n:
+                    i += 1
+            elif i < n:
                 i += 1
             out.append(" ")
             continue
@@ -138,47 +139,103 @@ def _code_only(line: str, state: dict | None = None) -> str:
     return "".join(out)
 
 
+def _extract_quoted(raw: str, start: int = 0) -> str:
+    m = re.search(r'"((?:\\.|[^"\\])*)"', raw[start:])
+    if not m:
+        raise AssertionError(f"unparsed quoted path (expected a plain string literal): {raw.strip()}")
+    path = m.group(1)
+    if "#{" in path or "\\" in path:
+        raise AssertionError(f"unparsed Phoenix route path with interpolation/escapes cannot be inventoried literally: {raw.strip()}")
+    return path
+
+
 def phoenix_routes() -> set[tuple[str, str]]:
     routes: set[tuple[str, str]] = set()
     scopes: list[tuple[str, int]] = []  # (prefix, block depth before its `do`)
     depth = 0
     pending: str | None = None  # a verb whose quoted path is on a later line
+    pending_scope: tuple[str, int] | None = None  # scope prefix awaiting its `do` (multi-line scope)
     literal_state: dict = {}  # Elixir literal spanning lines (e.g. heredoc)
     for raw in ROUTER.read_text().splitlines():
+        # All detection runs on the masked line: a verb/scope/do/end inside
+        # a string, heredoc, sigil, charlist, char literal or comment must
+        # never register. The quoted path itself is read back from `raw`
+        # only at the offset the masked verb/scope was found at.
         code = _code_only(raw, literal_state)
-        candidate = raw if pending is None else pending + " " + raw.strip()
-        verb = re.search(rf"^\s*{_ROUTE_MACROS}\s+\"([^\"]+)\"", candidate)
-        if verb:
-            prefix = "".join(p.rstrip("/") for p, _ in scopes)
+        tokens = [
+            t.group(1)
+            for t in re.finditer(r"\b(do|end|fn)\b", code)
+            if not (t.group(1) == "do" and code[t.end() : t.end() + 1] == ":")
+        ]
+        scope_prefix: str | None = None
+        scope_base = depth
+        if re.match(r'\s*scope\s+""', code):
+            if re.search(r"\bdo\s*:", code):
+                raise AssertionError(f"unparsed Phoenix scope with keyword `do:` cannot be inventoried: {raw.strip()}")
+            scope_prefix = _extract_quoted(raw)
+            scope_base = depth
+        elif re.match(r"\s*scope\b", code):
+            raise AssertionError(f"unparsed Phoenix scope without a quoted prefix: {raw.strip()}")
+        for tok in tokens:
+            if tok == "do":
+                if scope_prefix is not None:
+                    scopes.append((scope_prefix, depth))
+                    scope_prefix = None
+                elif pending_scope is not None:
+                    scopes.append(pending_scope)
+                    pending_scope = None
+                depth += 1
+            elif tok == "fn":
+                depth += 1
+            else:
+                depth -= 1
+                while scopes and depth <= scopes[-1][1]:
+                    scopes.pop()
+                if depth < 0:
+                    raise AssertionError(f"unbalanced `end` in router.ex at: {raw.strip()}")
+        if scope_prefix is not None:
+            if pending_scope is not None:
+                raise AssertionError(f"unparsed multi-line Phoenix scope (previous scope never got its `do`): {raw.strip()}")
+            pending_scope = (scope_prefix, scope_base)
+        if pending is not None:
+            if code.strip().startswith('""'):
+                prefix = "".join(p.rstrip("/") for p, _ in scopes)
+                routes.add((pending, _canon(prefix + _extract_quoted(raw))))
+                pending = None
+            elif code.strip() == "":
+                pass
+            else:
+                raise AssertionError(f"unparsed Phoenix route macro (expected a quoted path on the next line): {raw.strip()}")
+        elif (verb := re.match(rf"\s*({_ROUTE_MACROS})\b", code)):
+            rest = code[verb.end() :].lstrip()
+            if rest.startswith("("):
+                rest = rest[1:].lstrip()
             method = "GET" if verb.group(1) == "live" else verb.group(1).upper()
-            routes.add((method, _canon(prefix + verb.group(2))))
-            pending = None
-        elif pending is not None:
-            pending = candidate
-        elif re.match(rf"\s*{_ROUTE_MACROS}\s*$", raw.strip()):
-            pending = raw.strip()
-        elif re.match(rf"\s*{_ROUTE_MACROS}\b", raw):
-            raise AssertionError(f"unparsed Phoenix route macro (expected a quoted path): {raw.strip()}")
-        elif (unparsed := re.match(rf"\s*({'|'.join(_UNPARSED_ROUTE_MACROS)})\b", raw)):
+            if rest.startswith('""'):
+                prefix = "".join(p.rstrip("/") for p, _ in scopes)
+                routes.add((method, _canon(prefix + _extract_quoted(raw, verb.end()))))
+            elif rest == "":
+                pending = method
+            else:
+                raise AssertionError(f"unparsed Phoenix route macro (expected a quoted path): {raw.strip()}")
+        elif (unparsed := re.match(rf"\s*({'|'.join(_UNPARSED_ROUTE_MACROS)})\b", code)):
             raise AssertionError(f"unparsed Phoenix route macro {unparsed.group(1)!r} expands to many routes: {raw.strip()}")
-        if (scope := re.search(r'scope\s+"([^"]*)"', raw)) and re.search(r"\bdo\b", code):
-            scopes.append((scope.group(1), depth))
-        depth += len(re.findall(r"\bdo\b", code)) - len(re.findall(r"\bend\b", code))
-        while scopes and depth <= scopes[-1][1]:
-            scopes.pop()
-        if depth < 0:
-            raise AssertionError(f"unbalanced `end` in router.ex at: {raw.strip()}")
     if pending is not None:
         raise AssertionError(f"Phoenix route verb without a quoted path: {pending}")
+    if pending_scope is not None:
+        raise AssertionError(f"unparsed Phoenix scope without a `do` block: {pending_scope[0]!r}")
     if scopes or depth != 0:
         raise AssertionError(f"unbalanced scope/do/end blocks in router.ex (depth={depth}, open scopes={scopes})")
-    for sock in re.finditer(r'socket\s+"([^"]+)"', ENDPOINT.read_text()):
-        routes.add(("WS", _canon(sock.group(1))))
+    endpoint_state: dict = {}
+    for raw in ENDPOINT.read_text().splitlines():
+        code = _code_only(raw, endpoint_state)
+        if re.search(r'\bsocket\s+""', code):
+            routes.add(("WS", _canon(_extract_quoted(raw))))
     return routes
 
 
 _RUST_CHAR = re.compile(r"'(?:\\(?:[nrt\\'\"0]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\})|[^'\\\r\n])'")
-_RUST_RAW_STRING = re.compile(r'(?:br|r)(#+)"|r"')
+_RUST_RAW_STRING = re.compile(r'(?:br|cr|r)(#+)"|(?:br|cr|r)"')
 
 
 def _rust_token_end(text: str, i: int) -> int | None:
@@ -262,22 +319,33 @@ def _balanced_args(text: str, open_paren: int) -> str:
 
 
 def rust_routes() -> set[tuple[str, str]]:
-    # Production registrations only: stop at the first #[cfg(test)] module.
-    prod = RUST_LIB.read_text().split("#[cfg(test)]", 1)[0]
-    # Search a masked copy (same indices) so a .nest(/route/get( inside a
-    # string, raw string, char literal, or comment cannot register.
-    masked = _rust_masked(prod)
-    for macro in ("nest", "route_service", "fallback_service", "fallback"):
+    # Production registrations only: stop at the first test-only boundary
+    # found in the *masked* text, so a `#[cfg(test)]` mentioned inside a
+    # string/comment cannot truncate the inventory, and cfg spellings with
+    # spaces / `mod tests {` are still recognised as test code.
+    full = RUST_LIB.read_text()
+    full_masked = _rust_masked(full)
+    starts = [
+        m.start()
+        for m in re.finditer(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b|any\s*\([^)]*\btest\b)", full_masked)
+    ]
+    starts += [m.start() for m in re.finditer(r"\bmod\s+tests\s*\{", full_masked)]
+    prod_end = min(starts) if starts else len(full)
+    prod = full[:prod_end]
+    masked = full_masked[:prod_end]
+    if re.search(r"::route\s*\(", masked):
+        raise AssertionError("unparsed axum Router::route(...) registration hides routes from this inventory; use .route(...)")
+    for macro in ("nest", "nest_service", "route_service", "fallback_service", "fallback", "merge", "routes"):
         if re.search(rf"\.{macro}\s*\(", masked):
             raise AssertionError(f"unparsed axum .{macro}(...) registration hides routes from this inventory")
     routes: set[tuple[str, str]] = set()
-    for m in re.finditer(r"(?:\.|::)route\s*\(", masked):
+    for m in re.finditer(r"\.route\s*\(", masked):
         args = _balanced_args(prod, m.end() - 1)
         masked_args = masked[m.end() - 1 + 1 : m.end() - 1 + 1 + len(args)]
-        path = re.match(r'\s*(?:"((?:\\.|[^"\\])*)"|r(#+)"(.*?)\"\2)\s*,', args, re.S)
+        path = re.match(r'\s*(?:[bc]?"((?:\\.|[^"\\])*)"|(?:br|cr|r)(#+)"(.*?)\"\2|(?:br|cr|r)"([^"]*)")\s*,', args, re.S)
         if not path:
             raise AssertionError(f"Rust route without a literal path (cannot inventory): .route({args[:80]}...)")
-        route_path = path.group(1) if path.group(1) is not None else path.group(3)
+        route_path = next(g for g in (path.group(1), path.group(3), path.group(4)) if g is not None)
         # Every verb call in the handler argument counts: direct get(h),
         # post(handler), and chaining such as get(h).post(h2) each register.
         verbs = re.findall(rf"\b{_VERBS}\s*\(", masked_args[path.end() :])
