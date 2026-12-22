@@ -79,7 +79,7 @@ def check_native_version(module: ModuleType, expected: str = NATIVE_API_VERSION)
         raise NativeVersionMismatchError(expected, f"<native_api_version raised {type(exc).__name__}: {exc}>") from exc
     if actual != expected:
         raise NativeVersionMismatchError(expected, actual)
-    return actual
+    return str(actual)
 
 
 def load_native() -> ModuleType:
