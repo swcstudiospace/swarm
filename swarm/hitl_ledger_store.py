@@ -104,6 +104,8 @@ _WEAK_KEYS = frozenset({
     # Formerly shipped public test keys: never deployment signing keys.
     b"test-signing-key-0123456789abcdef",
     b"runtime-signing-key-9f27c1a8b4d64e01",
+    b"u40-ephemeral-key-0123456789ab",
+    b"test-control-mutation-key-0123456789",
 })
 _WEAK_KEY_PREFIXES = (b"test-signing-key", b"dev-insecure-key", b"runtime-signing-key")
 _HEXDIGITS = frozenset("0123456789abcdefABCDEF")

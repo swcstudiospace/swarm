@@ -1,6 +1,7 @@
 """PhoenixClient against an in-process stub that speaks the control-plane route contract."""
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from datetime import datetime, timedelta, timezone
@@ -18,7 +19,7 @@ from swarm.errors import ErrorCode, SwarmError
 from swarm.phoenix_client import DEFAULT_URL, PhoenixClient
 
 TOKEN = "s3cret"
-_MUTATION_KEY = b"u40-ephemeral-key-0123456789ab"
+_MUTATION_KEY = hashlib.sha256(b"u40-ephemeral-seed-phoenix-test").hexdigest().encode()
 
 
 def _ts(offset_seconds: float = 0) -> str:

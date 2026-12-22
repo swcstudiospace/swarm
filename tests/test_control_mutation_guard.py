@@ -1,6 +1,7 @@
 """U40: signed pause/stop/circuit-reset entries — sign/verify/refuse (ephemeral keys only)."""
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -17,10 +18,13 @@ from swarm.control_mutation_guard import (
     verify_control_mutation,
 )
 from swarm.errors import ErrorCode
+from swarm.hitl_ledger_store import approval_token
 
-# Ephemeral per-test keys: never production values.
-_KEY = b"u40-ephemeral-key-0123456789ab"
-_OTHER_KEY = b"u40-other-ephemeral-key-98765"
+# Ephemeral per-test keys derived from seeds (the literals themselves are
+# not signing keys): never production values.
+_KEY = hashlib.sha256(b"u40-ephemeral-seed-control-mutation").hexdigest().encode()
+_OTHER_KEY = hashlib.sha256(b"u40-ephemeral-seed-other").hexdigest().encode()
+_LEDGER_KEY = hashlib.sha256(b"u40-ephemeral-seed-ledger").hexdigest().encode()
 
 
 def _now() -> datetime:
@@ -119,6 +123,10 @@ def test_weak_or_missing_key_fails_closed(monkeypatch):
     with pytest.raises(ControlMutationGuardError) as excinfo:
         sign_control_mutation(_entry(), key=b"short")
     assert excinfo.value.reason == "weak-key"
+    for public_key in (b"u40-ephemeral-key-0123456789ab", b"test-control-mutation-key-0123456789"):
+        with pytest.raises(ControlMutationGuardError) as excinfo:
+            sign_control_mutation(_entry(), key=public_key)
+        assert excinfo.value.reason == "weak-key"
     signed = sign_control_mutation(_entry(), key=_KEY)
     # verify_* is a pure predicate: weak/missing keys return False, not raise.
     assert verify_control_mutation(signed, key=b"short") is False
@@ -147,12 +155,23 @@ class _FakeHitlClient:
 def test_verified_mutation_anchors_through_hitl_client_seam():
     client = _FakeHitlClient()
     signed = make_signed_control_mutation("stop", "p1", "operator-1", _iso(_now()), key=_KEY)
-    anchor_signed_control_mutation(signed, client=client, key=_KEY)
+    anchor_signed_control_mutation(signed, client=client, key=_KEY, ledger_key=_LEDGER_KEY)
     (request,) = client.requests
     assert request.item_id == "control-mutation:stop:p1"
     assert request.approver == "operator-1"
+    assert request.approver_proof == approval_token(_LEDGER_KEY, "operator-1")
+    assert request.approver_proof != approval_token(_KEY, "operator-1")
     assert request.answer == f"sig:{signed['sig']}"
     assert request.idempotency_key.startswith("control-mutation:stop:p1:")
+
+
+def test_anchor_without_ledger_key_fails_closed_before_write():
+    client = _FakeHitlClient()
+    signed = make_signed_control_mutation("stop", "p1", "operator-1", _iso(_now()), key=_KEY)
+    with pytest.raises(ControlMutationGuardError) as excinfo:
+        anchor_signed_control_mutation(signed, client=client, key=_KEY)
+    assert excinfo.value.reason == "missing-ledger-key"
+    assert client.requests == []
 
 
 def test_anchor_refuses_unsigned_before_any_write():
@@ -191,10 +210,15 @@ def test_stale_future_and_unparseable_issued_at_refused():
     assert excinfo.value.reason == "expired"
     future = sign_control_mutation({**_entry(), "issued_at": _iso(now + timedelta(hours=1))}, key=_KEY)
     assert not verify_control_mutation(future, key=_KEY, now=now)
-    garbled = sign_control_mutation({**_entry(), "issued_at": "not-a-time"}, key=_KEY)
-    with pytest.raises(ControlMutationGuardError) as excinfo:
-        require_signed_control_mutation(garbled, key=_KEY, now=now)
-    assert excinfo.value.reason == "invalid-issued-at"
+    for bad_issued_at in (
+        "not-a-time",
+        _now().replace(tzinfo=None).isoformat(),
+        _now().date().isoformat(),
+        _iso(now)[:-1] + "z",
+    ):
+        with pytest.raises(ControlMutationGuardError) as excinfo:
+            sign_control_mutation({**_entry(), "issued_at": bad_issued_at}, key=_KEY)
+        assert excinfo.value.reason == "invalid-issued-at"
     fresh = sign_control_mutation(_entry(), key=_KEY)
     assert verify_control_mutation(fresh, key=_KEY, now=_now())
 
@@ -203,11 +227,13 @@ def test_anchor_refuses_caller_supplied_different_approver():
     client = _FakeHitlClient()
     signed = make_signed_control_mutation("stop", "p1", "operator-1", _iso(_now()), key=_KEY)
     with pytest.raises(ControlMutationGuardError) as excinfo:
-        anchor_signed_control_mutation(signed, client=client, key=_KEY, approver="victim-operator")
+        anchor_signed_control_mutation(
+            signed, client=client, key=_KEY, ledger_key=_LEDGER_KEY, approver="victim-operator")
     assert excinfo.value.reason == "approver-mismatch"
     assert client.requests == []
     # naming the bound approver explicitly is accepted
-    anchor_signed_control_mutation(signed, client=client, key=_KEY, approver="operator-1")
+    anchor_signed_control_mutation(
+        signed, client=client, key=_KEY, ledger_key=_LEDGER_KEY, approver="operator-1")
     assert client.requests[0].approver == "operator-1"
 
 

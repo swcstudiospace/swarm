@@ -17,7 +17,7 @@ defmodule SwarmControl.ProjectLifecycleTest do
     |> post(path, Jason.encode!(body))
   end
 
-  @mutation_key "test-control-mutation-key-0123456789"
+  @mutation_key Base.encode16(:crypto.hash(:sha256, "swarm-control-test-mutation-seed"), case: :lower)
 
   defp signed_body(action, project) do
     base = %{

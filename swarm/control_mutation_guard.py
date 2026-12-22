@@ -48,6 +48,9 @@ _MIN_KEY_LEN = 16
 _WEAK_KEYS = frozenset({
     b"dev-insecure-key", b"test", b"secret", b"password", b"changeme",
     b"test-signing-key", b"insecure", b"default", b"example",
+    # Formerly shipped public test keys: never deployment signing keys.
+    b"u40-ephemeral-key-0123456789ab",
+    b"test-control-mutation-key-0123456789",
 })
 _SIG_HEX_LEN = 64
 _HEXDIGITS = frozenset("0123456789abcdef")
@@ -166,24 +169,30 @@ def _canonical_entry(mutation: dict[str, Any]) -> dict[str, Any]:
 
 
 def _parse_issued_at(value: str) -> datetime | None:
+    # Strictly mirror the Elixir server (DateTime.from_iso8601): an explicit
+    # offset (Z or ±HH:MM) and a 'T' time separator are required. Naive,
+    # date-only, space-separated and lowercase-z forms are refused here too,
+    # so a Python-minted entry cannot be one the server rejects.
     text = value.strip()
-    if text.endswith(("Z", "z")):
+    if not text or text.endswith("z") or "T" not in text:
+        return None
+    if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        return None
     return parsed.astimezone(timezone.utc)
 
 
 def _freshness_reason(mutation: Any, *, now: datetime | None, max_age_seconds: float | None) -> str:
-    if max_age_seconds is None:
-        return ""
     issued = _parse_issued_at(_field(mutation, "issued_at"))
     if issued is None:
         return "invalid-issued-at"
+    if max_age_seconds is None:
+        return ""
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
@@ -220,7 +229,13 @@ def _signature(mutation: dict[str, Any], key_bytes: bytes) -> str:
 
 def sign_control_mutation(mutation: dict[str, Any], *, key: str | bytes | None = None) -> dict[str, Any]:
     """Return a signed copy of ``mutation`` (input is not mutated; any old sig is dropped)."""
-    _validate_fields(mutation)
+    action, target = _validate_fields(mutation)
+    if _parse_issued_at(_canonical_str(mutation, "issued_at")) is None:
+        raise ControlMutationGuardError(
+            ErrorCode.E_POLICY,
+            f"control mutation {action!r}->{target!r}: 'issued_at' must be an ISO8601 "
+            "timestamp with an explicit offset (e.g. 2026-01-01T00:00:00Z)",
+            action=action, target=target, reason="invalid-issued-at")
     key_bytes = _resolve_key(key)
     # Allowlist only, canonical (stripped-string) values: extra input fields
     # never enter (or leak from) a signed entry, and what is signed is exactly
@@ -355,9 +370,29 @@ def verify_control_mutation(
         return False
 
 
+def _ledger_key_bytes(
+    client: Any, *, ledger_key: str | bytes | None, signing_key: str | bytes | None,
+) -> bytes:
+    raw = ledger_key if ledger_key is not None else signing_key
+    if isinstance(raw, (str, bytes)):
+        stripped = raw.strip() if isinstance(raw, str) else raw.strip()
+        if stripped:
+            return stripped  # type: ignore[return-value]
+    store_key = getattr(getattr(client, "store", None), "_key", None)
+    if callable(store_key):
+        return store_key()
+    raise ControlMutationGuardError(
+        ErrorCode.E_DEP,
+        "fail-closed: anchoring requires the HITL ledger key (pass ledger_key "
+        "or use a client backed by a HitlLedgerStore); the control-mutation "
+        "key is never substituted for it",
+        reason="missing-ledger-key")
+
+
 def anchor_signed_control_mutation(
     signed_mutation: dict[str, Any], *, client: HitlLedgerClient,
     approver: str | None = None, key: str | bytes | None = None,
+    ledger_key: str | bytes | None = None, signing_key: str | bytes | None = None,
 ) -> Any:
     """Verify, then anchor through the existing HITL client seam (U10 pattern).
 
@@ -366,7 +401,11 @@ def anchor_signed_control_mutation(
     idempotency key derived from action+target+signature, so
     re-anchoring the same entry is a deduped no-op). ``approver`` defaults
     to the entry's bound approver. The item must already exist in the
-    store (the seam's inherited constraint).
+    store (the seam's inherited constraint). The approver proof is minted
+    with the HITL ledger key (``ledger_key``, its alias ``signing_key``, or
+    the client store's own key) — never the control-mutation key, so the
+    two dedicated keys stay separate; with none available this fails
+    closed (``missing-ledger-key``) before any write.
     """
     from .hitl_ledger_store import AnswerRequest, approval_token
 
@@ -392,6 +431,7 @@ def anchor_signed_control_mutation(
         item_id=f"control-mutation:{action}:{target}",
         answer=f"sig:{sig}",
         approver=who,
-        approver_proof=approval_token(_resolve_key(key), who),
+        approver_proof=approval_token(
+            _ledger_key_bytes(client, ledger_key=ledger_key, signing_key=signing_key), who),
         idempotency_key=f"control-mutation:{action}:{target}:{sig[:16]}",
     ))

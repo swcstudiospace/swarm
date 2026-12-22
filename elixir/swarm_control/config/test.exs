@@ -7,4 +7,5 @@ config :swarm_control, SwarmControl.Endpoint,
   secret_key_base: String.duplicate("swarm-control-test-only-", 3)
 
 config :swarm_control, :api_token, "test-token"
-config :swarm_control, :control_mutation_key, "test-control-mutation-key-0123456789"
+config :swarm_control, :control_mutation_key,
+  Base.encode16(:crypto.hash(:sha256, "swarm-control-test-mutation-seed"), case: :lower)

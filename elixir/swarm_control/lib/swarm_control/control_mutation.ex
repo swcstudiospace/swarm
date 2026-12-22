@@ -14,17 +14,20 @@ defmodule SwarmControl.ControlMutationSeen do
     %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}}
   end
 
-  @spec consume(String.t(), non_neg_integer()) :: :ok | {:error, String.t()}
-  def consume(sig, ttl_seconds) do
+  # ``expires_at`` is absolute unix seconds derived from the entry's
+  # issued_at (issued + max_age), not now + ttl: a future-dated entry
+  # (within clock skew) would otherwise be pruned while still fresh.
+  @spec consume(String.t(), integer()) :: :ok | {:error, String.t()}
+  def consume(sig, expires_at) do
     now = System.os_time(:second)
 
     Agent.get_and_update(__MODULE__, fn seen ->
-      pruned = Map.reject(seen, fn {_sig, expires} -> expires <= now end)
+      pruned = Map.reject(seen, fn {_sig, expires} -> expires < now end)
 
       if Map.has_key?(pruned, sig) do
         {{:error, "replayed"}, pruned}
       else
-        {:ok, Map.put(pruned, sig, now + ttl_seconds)}
+        {:ok, Map.put(pruned, sig, expires_at)}
       end
     end)
   end
@@ -54,7 +57,9 @@ defmodule SwarmControl.ControlMutation do
   @signed_fields ["action", "target", "approver", "issued_at"]
   @allowed_fields @signed_fields ++ ["key_id", "sig"]
   @weak_keys ["dev-insecure-key", "test", "secret", "password", "changeme",
-              "test-signing-key", "insecure", "default", "example"]
+              "test-signing-key", "insecure", "default", "example",
+              "u40-ephemeral-key-0123456789ab",
+              "test-control-mutation-key-0123456789"]
 
   @impl true
   def init(opts), do: opts
@@ -83,8 +88,8 @@ defmodule SwarmControl.ControlMutation do
          {:ok, body} <- body_params(conn),
          :ok <- validate_fields(body, project, expected_action),
          :ok <- verify_signature(body, key),
-         :ok <- verify_freshness(body),
-         :ok <- consume(body["sig"]) do
+         {:ok, issued_at} <- verify_freshness(body),
+         :ok <- consume(body["sig"], issued_at) do
       conn
     else
       {:error, reason} -> refuse(conn, reason)
@@ -209,7 +214,7 @@ defmodule SwarmControl.ControlMutation do
         cond do
           age < -@clock_skew_seconds -> {:error, "not-yet-valid"}
           age > @max_age_seconds -> {:error, "expired"}
-          true -> :ok
+          true -> {:ok, DateTime.to_unix(issued)}
         end
 
       _other ->
@@ -217,8 +222,8 @@ defmodule SwarmControl.ControlMutation do
     end
   end
 
-  defp consume(sig) do
-    case SwarmControl.ControlMutationSeen.consume(sig, @max_age_seconds) do
+  defp consume(sig, issued_at) do
+    case SwarmControl.ControlMutationSeen.consume(sig, issued_at + @max_age_seconds) do
       :ok -> :ok
       {:error, reason} -> {:error, reason}
     end
