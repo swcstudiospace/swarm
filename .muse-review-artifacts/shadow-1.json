@@ -1,206 +1,38 @@
 {
-  "briefHash": "fbd9deb1bc1e66bb4968a4a363771837caf3d19f41c9bd1d207c4b23cfdf5d97",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "fbd9deb1bc1e66bb4968a4a363771837caf3d19f41c9bd1d207c4b23cfdf5d97",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 202,
-    "headSha": "ce0f42d8f3cb52517555ef64145c15168932d3b9",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 5,
-      "openMinors": 4,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 2,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 202,
-        "headSha": "ce0f42d8f3cb52517555ef64145c15168932d3b9",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/graph_finding_guard.py _anchor_verified_finding generates approver_proof via approval_token(key_bytes) using the graph-finding key, but swarm/hitl_ledger_store.py HitlLedgerStore.record_answer v",
-        "body": "swarm/graph_finding_guard.py _anchor_verified_finding generates approver_proof via approval_token(key_bytes) using the graph-finding key, but swarm/hitl_ledger_store.py HitlLedgerStore.record_answer verifies approval_token under the separate ledger signing key (SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY/explicit store key). With distinct keys as documented, anchoring through the real HitlLedgerClientalways fails; with the same key reused, a graph-finding signer can mint HITL approver proofs for any allowlisted approver. Tests use a fake client that returns the request, so the real store path is never exercised.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 202,
-        "headSha": "ce0f42d8f3cb52517555ef64145c15168932d3b9",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/graph_finding_guard.py require_phase_exit does not raise when _record_anchors_finding returns False; it returns PhaseExitReceipt(anchored=False) as success. When the real store silently returns ",
-        "body": "swarm/graph_finding_guard.py require_phase_exit does not raise when _record_anchors_finding returns False; it returns PhaseExitReceipt(anchored=False) as success. When the real store silently returns the previous winner for graph-finding:<id> with a different sig, or a seam dedupes/refuses without raising, phase exit is admitted by exception-based callers despite the finding not being anchored. Exported anchor_signed_finding likewise returns the seam outcome unchecked.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 202,
-        "headSha": "ce0f42d8f3cb52517555ef64145c15168932d3b9",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/graph_finding_guard.py canonical_finding_bytes and require_phase_exit bind only each presented finding, with no phase, repository, expiry, nonce, expected-id set, count, or list-hash binding. An",
-        "body": "swarm/graph_finding_guard.py canonical_finding_bytes and require_phase_exit bind only each presented finding, with no phase, repository, expiry, nonce, expected-id set, count, or list-hash binding. An empty list exits clean and a subset retry after a mid-batch anchor-failed exits clean, so dropping a critical finding, replaying an old clean signed finding, or re-presenting only the anchored prefix bypasses the phase-exit guard.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 202,
-        "headSha": "ce0f42d8f3cb52517555ef64145c15168932d3b9",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/graph_finding_guard.py _WEAK_KEYS omits known public keys blocked in swarm/hitl_ledger_store.py, including test-signing-key-0123456789abcdef, runtime-signing-key-9f27c1a8b4d64e01, and prefixed t",
-        "body": "swarm/graph_finding_guard.py _WEAK_KEYS omits known public keys blocked in swarm/hitl_ledger_store.py, including test-signing-key-0123456789abcdef, runtime-signing-key-9f27c1a8b4d64e01, and prefixed test-signing-key/dev-insecure-key variants. Those values are at least 16 bytes and pass sign/verify in the graph guard, contrary to the fail-closed known-weak key claim.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 202,
-        "headSha": "ce0f42d8f3cb52517555ef64145c15168932d3b9",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/graph_finding_guard.py _record_anchors_finding accepts a bare True outcome and bare status strings containing markers such as success or recorded as proof of anchoring, with no fid, sig, answer,",
-        "body": "swarm/graph_finding_guard.py _record_anchors_finding accepts a bare True outcome and bare status strings containing markers such as success or recorded as proof of anchoring, with no fid, sig, answer, or idempotency-key binding. A generic success return from a buggy or stub seam is reported as anchored.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 202,
-        "headSha": "ce0f42d8f3cb52517555ef64145c15168932d3b9",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/graph_finding_guard.py"
-        },
-        "title": "require_phase_exit verifies each presented finding independently with no phase, repository, freshness, expected-id, count, or set-hash binding, and a replayed signed finding can permanently win the HI",
-        "body": "require_phase_exit verifies each presented finding independently with no phase, repository, freshness, expected-id, count, or set-hash binding, and a replayed signed finding can permanently win the HITL ledger item for a later legitimate finding with the same id. When the legitimate finding then collides with the store's exactly-one rule, require_phase_exit returns a receipt with anchored=False instead of raising, so a caller treating no-exception as phase exit advances while the ledger records only the attacker's replayed signature.\n\nChain: 1) Attacker captures an old valid signed clean finding for id GQ-1; canonical_finding_bytes covers only that finding minus sig, with no phase, repository, expiry, nonce, or expected-set binding, so it verifies in any later context. 2) Attacker anchors the replay first, directly via anchor_signed_finding or via an earlier require_phase_exit, occupying ledger item graph-finding:GQ-1 with answer sig:<old-sig>. 3) The legitimate critical GQ-1 has a different sig and idempotency key but the same item_id; HitlLedgerStore.record_answer returns the existing winner without raising under its exactly-one rule. 4) _record_anchors_finding correctly finds the returned answer does not match sig:<critical-sig> and leaves the finding unanchored, but require_phase_exit merely sets anchored=False and still returns PhaseExitReceipt with verified_finding_ids containing GQ-1. 5) Phase advances on the absence of an exception, the critical finding is suppressed/displaced, and downstream audit sees graph-finding:GQ-1 as ANSWERED by the replayed clean signature. Presenting only the replayed clean finding instead yields anchored=True and a fully clean exit with the critical finding never admitted.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: HitlLedgerStore.record_answer returns _decision_from_record(answer_winner, already=True) without raising on an exactly-one conflict, while require_phase_exit raises anchor-failed only on an exception from _anchor_verified_finding and otherwise only sets anchored=False.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 202,
-        "headSha": "ce0f42d8f3cb52517555ef64145c15168932d3b9",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/graph_finding_guard.py"
-        },
-        "title": "Anchoring is explicitly sequential and non-atomic across a batch, earlier findings remain anchored after a mid-batch failure, and require_phase_exit accepts any presented subset on retry with no expec",
-        "body": "Anchoring is explicitly sequential and non-atomic across a batch, earlier findings remain anchored after a mid-batch failure, and require_phase_exit accepts any presented subset on retry with no expected-set binding. A partial anchored prefix can therefore be re-presented alone as a complete, anchored batch, permanently excluding the finding whose anchoring failed.\n\nChain: 1) A batch contains signed GQ-1 (info) and signed GQ-2 (critical); all signatures verify. 2) GQ-1 anchors successfully, then anchoring GQ-2 fails transiently, is disrupted by the attacker, or conflicts in the ledger; require_phase_exit raises anchor-failed with anchored_finding_ids=(GQ-1,) and GQ-1 stays anchored. 3) Attacker or rushed operator retries require_phase_exit with only [GQ-1]. 4) GQ-1 verifies again and dedupes at the seam with matching answer and full-signature idempotency key, so _record_anchors_finding counts it and the receipt returns anchored=True with verified_finding_ids=(GQ-1,). 5) Phase exits even though GQ-2 was never anchored or admitted, because nothing binds the retry to the original expected set, count, or list hash.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: the module documents that anchoring is not atomic across a batch and re-running is safe, and test_partial_anchoring_failure_names_anchored_ids asserts a second-anchor failure leaves the first id anchored, while require_phase_exit has no expected-ids or completeness parameter.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-8",
-        "repo": "swcstudiospace/swarm",
-        "pr": 202,
-        "headSha": "ce0f42d8f3cb52517555ef64145c15168932d3b9",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/graph_finding_guard.py"
-        },
-        "title": "_anchor_verified_finding automatically generates the HITL approver proof for any caller-supplied approver name using the graph-finding key. For that proof to be accepted by the real HitlLedgerStore, w",
-        "body": "_anchor_verified_finding automatically generates the HITL approver proof for any caller-supplied approver name using the graph-finding key. For that proof to be accepted by the real HitlLedgerStore, whose record_answer and attestation derive the same approval token from the store signing key, the graph-finding key must equal the ledger signing key in any functional deployment, collapsing the stated dedicated-key separation between finding-signing automation and authorized HITL approvers.\n\nChain: 1) Attacker obtains the graph-finding signing key, a secret necessarily held by finding producers/verifiers but who is not an authorized HITL approver and holds no approver credential. 2) Attacker signs an arbitrary finding GQ-x with that key. 3) Attacker calls anchor_signed_finding(finding, client=real_hitl_client, approver='alice') with approver_proof=None; _anchor_verified_finding computes expected_proof = approval_token(graph_key_bytes, 'alice') itself and forwards it as alice's proof. 4) HitlLedgerClient delegates to HitlLedgerStore.record_answer, which checks alice against the allowlist and the proof against approval_token(store_key, 'alice'); in deployments where real anchoring works these keys coincide, so the guard-minted proof passes and the content-bound attestation is produced under alice's identity. 5) The attacker's finding is recorded as alice's approved answer, occupying the exactly-one ledger item and displacing or suppressing the legitimate approver's decision, with audit attributing the anchor to alice.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: hitl_ledger_store.approval_token and _attestation derive approver credentials from the store signing key under purpose 'hitl-approval-token', HitlLedgerStore.record_answer verifies approver_proof against that key, and graph_finding_guard imports approval_token and invokes it with the graph-finding key_bytes, generating the proof itself when the caller supplies none.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-9",
-        "repo": "swcstudiospace/swarm",
-        "pr": 202,
-        "headSha": "ce0f42d8f3cb52517555ef64145c15168932d3b9",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/hitl_ledger_store.py"
-        },
-        "title": "HitlLedgerStore treats a ledger with the JSONL file and all sidecars missing as a genuinely new store and bootstraps a fresh genesis anchor, and no external monotonic anchor is consulted. An attacker ",
-        "body": "HitlLedgerStore treats a ledger with the JSONL file and all sidecars missing as a genuinely new store and bootstraps a fresh genesis anchor, and no external monotonic anchor is consulted. An attacker with file access but without the signing key can therefore wipe the entire ledger history undetectably by deleting every sidecar, after which the empty store verifies cleanly and ledger-based gates see no blockers or recorded critical anchors.\n\nChain: 1) A critical finding is anchored and ledger_view shows the item ANSWERED/blocking a phase. 2) Attacker with workspace file access, but not the signing key, deletes the store JSONL plus its .head, .genesis, and .pending sidecars. 3) The next HitlLedgerStore access enters _locked, finds the file did not exist, is empty, and has no sidecars, so it runs _bootstrap_locked and writes a valid MACed seq-0 genesis head and genesis marker. 4) _read_locked then parses an empty chain whose seq-0anchor validates, so records()/verify() succeed on the wiped store. 5) ledger_view folds to no items and no phase blockers, so a gate consulting the ledger passes the phase and all prior anchored evidence is gone, indistinguishable from a fresh installation.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: the module docstring admits no external monotonic anchor is consulted for the key holder/file trust root, and _check_anchor_locked only detects rollback when some sidecar survives, while the _locked bootstrap branch initializes all-missing sidecars as a new genesis store.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 7 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 2 confidence 0.82"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -210,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "4 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -220,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -329,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1797967227374,
-    "signature": "3e7f77e61747347959783562af7c2463278ee6ec8b62d309b3b6414997433d97"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 0,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 5,
-    "openMinors": 4,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 2,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 5,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -371,35 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "swarm/graph_finding_guard.py|security|Anchoring is explicitly sequential and non-atomic across a batch, earlier findings remain anchored after a mid-batch fai",
-      "swarm/graph_finding_guard.py|security|_anchor_verified_finding automatically generates the HITL approver proof for any caller-supplied approver name using the",
-      "swarm/graph_finding_guard.py|security|require_phase_exit verifies each presented finding independently with no phase, repository, freshness, expected-id, coun",
-      "swarm/hitl_ledger_store.py|security|HitlLedgerStore treats a ledger with the JSONL file and all sidecars missing as a genuinely new store and bootstraps a f",
-      "|correctness|swarm/graph_finding_guard.py _WEAK_KEYS omits known public keys blocked in swarm/hitl_ledger_store.py, including test-si",
-      "|correctness|swarm/graph_finding_guard.py _anchor_verified_finding generates approver_proof via approval_token(key_bytes) using the g",
-      "|correctness|swarm/graph_finding_guard.py _record_anchors_finding accepts a bare True outcome and bare status strings containing mark",
-      "|correctness|swarm/graph_finding_guard.py canonical_finding_bytes and require_phase_exit bind only each presented finding, with no ph",
-      "|correctness|swarm/graph_finding_guard.py require_phase_exit does not raise when _record_anchors_finding returns False; it returns Ph"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "swarm/graph_finding_guard.py|correctness|Duplicate finding ids in one batch are not rejected. Two validly signed findings with the same id but different content/",
-      "swarm/graph_finding_guard.py|correctness|_record_anchors_finding accepts a bare True or a status string containing anchor/record/accept/recorded etc. as proof (m",
-      "swarm/graph_finding_guard.py|security|Completeness is still unbound: canonical bytes and require_phase_exit bind no phase/repository/expected ids/count/freshn",
-      "swarm/graph_finding_guard.py|security|Phase-exit anchoring is resumable after a partial failure, but there is no expected ids/count/list-hash binding on retry",
-      "swarm/graph_finding_guard.py|security|The graph-finding key is reused as the HITL approver credential. _anchor_verified_finding mints approval_token(graph_key",
-      "swarm/graph_finding_guard.py|security|require_phase_exit returns a receipt instead of raising when anchoring is unproven for a presented finding. Combined wit",
-      "swarm/graph_finding_guard.py|security|require_phase_exit returns a successful PhaseExitReceipt when anchoring was requested but _record_anchors_finding does n"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -412,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 5,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -426,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 4,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -440,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-202-ce0f42d8f3cb",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
