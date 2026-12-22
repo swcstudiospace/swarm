@@ -12,10 +12,11 @@
 //!
 //! This module is deliberately self-contained (std only, no crate imports) so its
 //! in-module tests also build standalone with `rustc --test`. The storage pattern
-//! mirrors `gsd-server`'s `Metrics` (Relaxed `AtomicU64` counters); there is no
-//! locking on the record path.
+//! mirrors `gsd-server`'s `Metrics` (Relaxed `AtomicU64` counters), guarded per
+//! cell by a seqlock (with a brief write spinlock serialising writers on the same
+//! cell) so snapshots never observe a torn `count`/`sum_ns`/`max_ns`/`buckets`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -23,9 +24,10 @@ use std::time::Duration;
 ///
 /// PROPOSED-FOR-HITL (U14): no pre-existing NIF latency/overhead budget constant
 /// or doc exists in this repo (nearest thresholds: the Elixir lifecycle's 5s call
-/// timeout and the 100ms `drop_grace_ms`). Two `Instant::now()` reads plus three
-/// Relaxed atomic updates are sub-microsecond class, so 10µs leaves >10× headroom
-/// while staying far below every operational threshold; HITL may ratify/tighten.
+/// timeout and the 100ms `drop_grace_ms`). Two `Instant::now()` reads plus four
+/// Relaxed atomic updates under a per-cell seqlock are sub-microsecond class, so
+/// 10µs leaves >10× headroom while staying far below every operational
+/// threshold; HITL may ratify/tighten.
 pub const NIF_TELEMETRY_OVERHEAD_BUDGET_US: u64 = 10;
 
 /// Fixed `le` histogram bucket edges in nanoseconds; the last edge is +Inf.
@@ -127,15 +129,33 @@ impl Operation {
 
 /// One histogram cell: monotonic counters for a single `(operation, scheduler)` pair.
 struct HistogramCell {
+    /// Seqlock version: even = stable, odd = a writer is mid-update.
+    version: AtomicU64,
+    /// Serialises writers on this cell so the seqlock's odd/even bracketing
+    /// cannot interleave between two concurrent `record` calls.
+    write_lock: AtomicBool,
     count: AtomicU64,
     sum_ns: AtomicU64,
     max_ns: AtomicU64,
     buckets: [AtomicU64; HISTOGRAM_BUCKETS_NS.len()],
 }
 
+/// Held for the duration of one `record` update; on drop (including unwind)
+/// it bumps `version` back to even and releases the write spinlock.
+struct WriteGuard<'a>(&'a HistogramCell);
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        self.0.version.fetch_add(1, Ordering::AcqRel);
+        self.0.write_lock.store(false, Ordering::Release);
+    }
+}
+
 impl HistogramCell {
     fn new() -> Self {
         Self {
+            version: AtomicU64::new(0),
+            write_lock: AtomicBool::new(false),
             count: AtomicU64::new(0),
             sum_ns: AtomicU64::new(0),
             max_ns: AtomicU64::new(0),
@@ -151,6 +171,60 @@ impl HistogramCell {
                 AtomicU64::new(0),
                 AtomicU64::new(0),
             ],
+        }
+    }
+
+    /// Acquires the write spinlock and marks `version` odd (write in progress).
+    fn lock_writer(&self) -> WriteGuard<'_> {
+        while self
+            .write_lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        self.version.fetch_add(1, Ordering::AcqRel);
+        WriteGuard(self)
+    }
+
+    /// Saturating `sum_ns += ns`: clamps at `u64::MAX` instead of wrapping.
+    fn add_sum_saturating(&self, ns: u64) {
+        let mut current = self.sum_ns.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(ns);
+            if next == current {
+                return;
+            }
+            match self.sum_ns.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Seqlock read: retries until `version` is even and unchanged across the
+    /// read, so the returned counters are a consistent point-in-time sample.
+    fn read_consistent(&self) -> (u64, u64, u64, [u64; HISTOGRAM_BUCKETS_NS.len()]) {
+        loop {
+            let version = self.version.load(Ordering::Acquire);
+            if version % 2 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            fence(Ordering::Acquire);
+            let count = self.count.load(Ordering::Relaxed);
+            let sum_ns = self.sum_ns.load(Ordering::Relaxed);
+            let max_ns = self.max_ns.load(Ordering::Relaxed);
+            let buckets = std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed));
+            fence(Ordering::Acquire);
+            if self.version.load(Ordering::Acquire) == version {
+                return (count, sum_ns, max_ns, buckets);
+            }
         }
     }
 }
@@ -173,17 +247,20 @@ fn histograms() -> &'static [[HistogramCell; 3]; 12] {
     &HISTOGRAMS
 }
 
-/// Records one timed call. Lock-free: three Relaxed updates plus one bucket increment.
+/// Records one timed call: four Relaxed updates (`count`, saturating `sum_ns`,
+/// `max_ns`, one bucket) bracketed by the cell seqlock so concurrent snapshots
+/// observe either all or none of them.
 pub fn record(operation: Operation, scheduler: SchedulerClass, duration: Duration) {
     let cell = &histograms()[operation.index()][scheduler as usize];
     let ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-    cell.count.fetch_add(1, Ordering::Relaxed);
-    cell.sum_ns.fetch_add(ns, Ordering::Relaxed);
-    cell.max_ns.fetch_max(ns, Ordering::Relaxed);
     let bucket = HISTOGRAM_BUCKETS_NS
         .iter()
         .position(|&edge| ns <= edge)
         .unwrap_or(HISTOGRAM_BUCKETS_NS.len() - 1);
+    let _guard = cell.lock_writer();
+    cell.count.fetch_add(1, Ordering::Relaxed);
+    cell.add_sum_saturating(ns);
+    cell.max_ns.fetch_max(ns, Ordering::Relaxed);
     cell.buckets[bucket].fetch_add(1, Ordering::Relaxed);
 }
 
@@ -196,7 +273,7 @@ pub struct HistogramSample {
     pub scheduler: &'static str,
     /// Total recorded calls.
     pub count: u64,
-    /// Sum of recorded durations, in nanoseconds.
+    /// Sum of recorded durations, in nanoseconds; saturates at `u64::MAX`.
     pub sum_ns: u64,
     /// Maximum recorded duration, in nanoseconds.
     pub max_ns: u64,
@@ -215,13 +292,14 @@ pub fn histogram_snapshot() -> Vec<HistogramSample> {
     for (op_idx, operation) in Operation::ALL.iter().enumerate() {
         for (class_idx, scheduler) in SchedulerClass::ALL.iter().enumerate() {
             let cell = &table[op_idx][class_idx];
+            let (count, sum_ns, max_ns, buckets) = cell.read_consistent();
             samples.push(HistogramSample {
                 operation: operation.as_str(),
                 scheduler: scheduler.as_str(),
-                count: cell.count.load(Ordering::Relaxed),
-                sum_ns: cell.sum_ns.load(Ordering::Relaxed),
-                max_ns: cell.max_ns.load(Ordering::Relaxed),
-                buckets: std::array::from_fn(|i| cell.buckets[i].load(Ordering::Relaxed)),
+                count,
+                sum_ns,
+                max_ns,
+                buckets,
             });
         }
     }
@@ -333,5 +411,53 @@ mod tests {
             u64::from(CALLS),
             "every timed call must be recorded exactly once"
         );
+    }
+
+    #[test]
+    fn concurrent_snapshot_never_torn() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        record(
+                            Operation::Poll,
+                            SchedulerClass::DirtyCpu,
+                            Duration::from_micros(1),
+                        );
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..1_000 {
+            let entry = sample("poll", "dirty_cpu");
+            assert_eq!(
+                entry.buckets.iter().sum::<u64>(),
+                entry.count,
+                "torn snapshot: buckets={:?} count={}",
+                entry.buckets,
+                entry.count
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        for writer in writers {
+            writer.join().expect("writer thread must not panic");
+        }
+    }
+
+    #[test]
+    fn sum_saturates_instead_of_wrapping() {
+        let cell =
+            &histograms()[Operation::CancelThread.index()][SchedulerClass::Normal as usize];
+        cell.sum_ns.store(u64::MAX, Ordering::Relaxed);
+        record(
+            Operation::CancelThread,
+            SchedulerClass::Normal,
+            Duration::from_secs(1),
+        );
+        assert_eq!(sample("cancel_thread", "normal").sum_ns, u64::MAX);
     }
 }
