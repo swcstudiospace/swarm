@@ -1583,9 +1583,14 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         out = redact_text(big)
         t_big = time.perf_counter() - started
         # Linear scaling guard: 4x input must stay well under quadratic cost.
-        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
+        # Pure ratio bound, no additive slack: any fixed slack defeats the
+        # check on fast runners (at t_small=0.1s a quadratic 16x run = 1.6s
+        # would pass t_small*8+1.0=1.8s). 8x sits between linear (4x) and
+        # quadratic (16x) with 2x headroom over linear for runner noise --
+        # the inputs are large (250K/1M chars), so fixed per-call overhead
+        # is negligible next to the measured scan time.
         assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
+        assert t_big < t_small * 8, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

@@ -301,8 +301,15 @@ def forward_transition_stamps(conn: sqlite3.Connection, table: str = "transition
         except sqlite3.OperationalError as e:  # concurrent opener added it first
             if "duplicate column" not in str(e):
                 raise
-    cur = conn.execute(f"UPDATE {table} SET table_version=? WHERE table_version IS NULL", (version,))
-    return {"table": table, "added_column": added, "stamped_rows": cur.rowcount, "table_version": version}
+    # Only write when there is work: a just-added column leaves every row
+    # NULL, otherwise a cheap existence probe decides. Skipping the UPDATE
+    # on a fully stamped table avoids taking a write lock on every open
+    # (read-heavy/concurrent opens of an existing store need none).
+    stamped_rows = 0
+    if added or conn.execute(f"SELECT 1 FROM {table} WHERE table_version IS NULL LIMIT 1").fetchone():
+        cur = conn.execute(f"UPDATE {table} SET table_version=? WHERE table_version IS NULL", (version,))
+        stamped_rows = cur.rowcount
+    return {"table": table, "added_column": added, "stamped_rows": stamped_rows, "table_version": version}
 
 
 def rollback_transition_stamps(conn: sqlite3.Connection, table: str = "transitions") -> dict[str, Any]:

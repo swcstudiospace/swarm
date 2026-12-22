@@ -70,6 +70,22 @@ def test_forward_is_additive_idempotent_and_parity_is_stamp_only(tmp_path):
     conn.close()
 
 
+def test_forward_on_fully_stamped_table_issues_no_update(tmp_path):
+    """Re-opening an already-migrated store must not take a write lock:
+    the second forward run probes for NULL rows and skips the UPDATE."""
+    conn = _legacy_conn(tmp_path / "legacy.db")
+    forward_transition_stamps(conn)
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        again = forward_transition_stamps(conn)
+    finally:
+        conn.set_trace_callback(None)
+    assert again["added_column"] is False and again["stamped_rows"] == 0
+    assert not any(s.lstrip().upper().startswith("UPDATE") for s in statements)
+    conn.close()
+
+
 def test_rollback_restores_pre_migration_rows_byte_identical(tmp_path):
     conn = _legacy_conn(tmp_path / "legacy.db")
     before = snapshot_transitions(conn)
