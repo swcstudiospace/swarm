@@ -193,6 +193,7 @@ def record_anchor_intent(
     approver: str,
     approval_item_id: str = APPROVAL_ITEM_ID,
     dry_run: bool = False,
+    approver_proof: str | None = None,
 ) -> dict[str, Any]:
     """Record anchor publish intent through the U34 ledger client (U28).
 
@@ -262,6 +263,7 @@ def record_anchor_intent(
             f"correlation_id={correlation_id}"
         ),
         approver=approver,
+        approver_proof=approver_proof,
         idempotency_key=f"anchor-intent:{item_id}:{approver}:{root}",
     ))
     return {
