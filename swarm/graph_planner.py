@@ -14,10 +14,15 @@ Semantics
   (``crates/gsd-sched-core/src/graph/simple.rs``, U6/U24): this module
   delegates the order to it, verifies it structurally, and only layers
   the verified order into waves. There is no Python ordering compute.
-* The frontier (:func:`frontier`/:func:`graph_health`) is computed the
-  same way (U25): the non-terminal subgraph rides that native order and
-  wave 0 is the ready set; Python only verifies the classification
-  structurally. There is no Python frontier compute either.
+* The frontier (:func:`frontier`/:func:`graph_health`) only validates
+  via ``_normalise`` and classifies directly: a non-terminal node is
+  ready iff every dependency is terminal, otherwise blocked. A cycle
+  among non-terminal nodes therefore classifies as blocked (never
+  refused), as before the native ordering seam.
+* When the native extension is unavailable (pure-Python deployments),
+  ordering falls back to a deterministic Python Kahn order with the
+  same wave/cycle semantics; an empty graph short-circuits to no waves
+  without consulting the native binding.
 * Within a wave nodes are ordered by descending ``priority`` then ascending
   ``id``. This canonical order is independent of input ordering.
 * A node's duration is its explicit ``duration`` when given, otherwise its
@@ -39,7 +44,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
 __all__ = [
@@ -304,28 +309,63 @@ def _native_module() -> Any | None:
     """
     try:
         from . import _native
-    except ImportError:
+    except Exception:
         return None
     return _native if callable(getattr(_native, "graph_schedule", None)) else None
 
 
-def _native_order(nodes: list[TaskNode]) -> list[str]:
-    """The single ordering compute: delegate to native ``graph_schedule``.
+def _python_order(nodes: list[TaskNode]) -> list[str]:
+    """Deterministic Kahn order for pure-Python deployments (no native).
 
-    Python's role afterwards is verification only — ``graph_mirror``
+    Only consulted when ``swarm._native`` is unavailable/broken, so
+    ``SWARM_PURE_PYTHON`` environments can still plan. Raises
+    :class:`CycleError` (with the ``_find_cycle`` detail) on a cycle,
+    exactly like the native ``E-CONTRACT`` path.
+    """
+    by_id = {n.id: n for n in nodes}
+    pending: dict[str, set[str]] = {
+        n.id: {d for d in n.dependencies if d in by_id} for n in nodes
+    }
+    dependents: dict[str, list[str]] = {n.id: [] for n in nodes}
+    for node in nodes:
+        for dep in pending[node.id]:
+            dependents[dep].append(node.id)
+    ready = sorted((n for n in nodes if not pending[n.id]), key=_sort_key)
+    order: list[str] = []
+    while ready:
+        node = ready.pop(0)
+        order.append(node.id)
+        for dependent_id in dependents[node.id]:
+            pending[dependent_id].discard(node.id)
+            if not pending[dependent_id]:
+                ready.append(by_id[dependent_id])
+        ready.sort(key=_sort_key)
+    if len(order) < len(nodes):
+        remaining = {i: by_id[i] for i in by_id if i not in set(order)}
+        cycle = _find_cycle(remaining)
+        detail = " -> ".join(cycle) if cycle else ", ".join(sorted(remaining))
+        raise CycleError(f"dependency cycle detected: {detail}")
+    return order
+
+
+def _native_order(nodes: list[TaskNode]) -> list[str]:
+    """Ordering compute: delegate to native ``graph_schedule`` when present.
+
+    Empty input short-circuits to ``[]`` without consulting the binding
+    (which may refuse an empty id list). When the extension is absent
+    or unimportable, falls back to :func:`_python_order`. Otherwise
+    Python's role is verification only — ``graph_mirror``
     ``check_order`` proves the result is a permutation of the input ids
     with every dependency before its dependent. Duplicate/unknown
     refusals already happened in ``_normalise`` (typed, unchanged);
     native ``E-CONTRACT`` maps to :class:`CycleError` and ``E-INPUT`` to
     :class:`GraphError`, per the U6 binding taxonomy.
     """
+    if not nodes:
+        return []
     module = _native_module()
     if module is None:
-        raise GraphError(
-            "swarm._native graph_schedule unavailable: the native graph authority "
-            "is required to plan; build the extension (SWARM_PURE_PYTHON=1 does "
-            "not substitute a Python ordering)"
-        )
+        return _python_order(nodes)
     # Native ids are CheckedId (no spaces/forbidden characters); planner ids
     # are any non-empty string. Native orders opaque tokens, so map ids to
     # index tokens and translate the result back — acceptance is unchanged.
@@ -567,20 +607,17 @@ def frontier(
 ) -> Frontier:
     """Classify every node exactly once as ready, blocked or terminal.
 
-    The classification is computed natively (U25, following the U24 seam):
-    the non-terminal subgraph — terminal nodes and edges into them dropped
-    — is ordered by the single native compute site (:func:`_waves` over
-    :func:`_native_order`), and its wave 0 is the ready set. Python then
-    verifies the result structurally (:func:`_verify_frontier`); there is
-    no Python frontier algorithm. With no native authority available this
-    refuses with :class:`GraphError` rather than computing in Python,
-    exactly as :func:`plan_graph` does.
+    Classification only — it never consults cycles (restoring the
+    pre-native-seam contract): a non-terminal node whose dependencies
+    are all terminal (or absent) is ready; one with any non-terminal
+    direct dependency is blocked, listing those dependencies as
+    blockers. A cycle among non-terminal nodes therefore classifies
+    as blocked (each cyclic node has a non-terminal dependency), and
+    :func:`graph_health` can still report it — never :class:`CycleError`.
+    This also works with no native extension (pure-Python).
 
     Validates via :func:`_normalise` (duplicates and unknown dependencies
-    refuse exactly as elsewhere); file conflicts are not consulted. A
-    cycle among non-terminal nodes is refused as :class:`CycleError` by
-    the native authority (as in :func:`plan_graph`); a cycle through a
-    terminal node classifies normally, since terminal edges are dropped.
+    refuse exactly as elsewhere); file conflicts are not consulted.
     ``states`` maps node id to its current state string; a missing node
     defaults to ``'queued'``. Ordering is deterministic: ready by
     ``_sort_key`` (priority descending, then id), blocked and terminal by
@@ -591,31 +628,25 @@ def frontier(
     terminal_ids = {
         node.id for node in coerced if state_by_id[node.id] in TERMINAL_NODE_STATES
     }
-    open_nodes = [
-        replace(
-            node,
-            dependencies=tuple(
-                dep for dep in node.dependencies if dep not in terminal_ids
-            ),
+
+    def _blockers(node: TaskNode) -> tuple[Blocker, ...]:
+        return tuple(
+            Blocker(node_id=dep, state=state_by_id[dep])
+            for dep in node.dependencies
+            if state_by_id[dep] not in TERMINAL_NODE_STATES
         )
-        for node in coerced
-        if node.id not in terminal_ids
-    ]
-    waves = _waves(open_nodes)
-    by_id = {node.id: node for node in coerced}
+
+    open_nodes = [n for n in coerced if n.id not in terminal_ids]
+    ready = tuple(
+        n.id for n in sorted((n for n in open_nodes if not _blockers(n)), key=_sort_key)
+    )
     blocked = tuple(
-        BlockedNode(
-            node_id=node_id,
-            blockers=tuple(
-                Blocker(node_id=dep, state=state_by_id[dep])
-                for dep in by_id[node_id].dependencies
-                if state_by_id[dep] not in TERMINAL_NODE_STATES
-            ),
-        )
-        for node_id in sorted(node.id for wave in waves[1:] for node in wave)
+        BlockedNode(node_id=n.id, blockers=_blockers(n))
+        for n in sorted(open_nodes, key=lambda node: node.id)
+        if _blockers(n)
     )
     result = Frontier(
-        ready=tuple(node.id for node in waves[0]) if waves else (),
+        ready=ready,
         blocked=blocked,
         terminal=tuple(sorted(terminal_ids)),
     )
