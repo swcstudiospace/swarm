@@ -25,6 +25,7 @@ import urllib.request
 import uuid
 from typing import Any
 
+from .control_mutation_guard import require_signed_control_mutation
 from .errors import ErrorCode, SwarmError
 
 __all__ = ["PhoenixClient", "DEFAULT_URL"]
@@ -248,9 +249,40 @@ class PhoenixClient:
             self._raise_for(status, body, f"circuit {project}")
         return self._dict_body(body, f"phoenix circuit {project}")
 
-    def reset_circuit(self, project: str) -> bool:
-        """Reset a project's circuit breaker (`POST /api/projects/:project/circuit/reset`)."""
-        status, body = self._request("POST", f"{self._project_path(project)}/circuit/reset")
+    def _require_mutation(
+        self, action: str, project: str, mutation: Any, key: str | bytes | None,
+    ) -> dict[str, Any]:
+        """Verify the signed entry BEFORE any HTTP; refuse unsigned/tampered/replayed."""
+        _validate_project(project)
+        return require_signed_control_mutation(
+            mutation, key=key, expected_action=action, expected_target=project)
+
+    def pause_project(
+        self, project: str, *, mutation: Any = None, key: str | bytes | None = None,
+    ) -> dict[str, Any]:
+        """Pause a project (`POST /api/projects/:project/pause`); signed entry required."""
+        signed = self._require_mutation("pause", project, mutation, key)
+        status, body = self._request("POST", f"{self._project_path(project)}/pause", signed)
+        if status != 200:
+            self._raise_for(status, body, f"pause project {project}")
+        return self._dict_body(body, f"phoenix pause_project {project}")
+
+    def stop_project(
+        self, project: str, *, mutation: Any = None, key: str | bytes | None = None,
+    ) -> dict[str, Any]:
+        """Stop a project (`POST /api/projects/:project/stop`); signed entry required."""
+        signed = self._require_mutation("stop", project, mutation, key)
+        status, body = self._request("POST", f"{self._project_path(project)}/stop", signed)
+        if status != 200:
+            self._raise_for(status, body, f"stop project {project}")
+        return self._dict_body(body, f"phoenix stop_project {project}")
+
+    def reset_circuit(
+        self, project: str, *, mutation: Any = None, key: str | bytes | None = None,
+    ) -> bool:
+        """Reset a project's circuit breaker (`POST .../circuit/reset`); signed entry required."""
+        signed = self._require_mutation("circuit-reset", project, mutation, key)
+        status, body = self._request("POST", f"{self._project_path(project)}/circuit/reset", signed)
         if status != 200:
             self._raise_for(status, body, f"reset circuit {project}")
         payload = self._dict_body(body, f"phoenix reset_circuit {project}")
