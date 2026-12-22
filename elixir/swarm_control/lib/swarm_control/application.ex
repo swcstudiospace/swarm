@@ -10,11 +10,15 @@ defmodule SwarmControl.Application do
   instead of crashing application boot; the API answers `503 E-DEP` until the
   owner recovers.
 
-  Supervision (U18): `:one_for_one` with bounded intensity
-  (`max_restarts: 3` per `max_seconds: 5`, matching `ProjectSupervisor`), so a
-  crashing worker restarts alone and a restart storm terminates this
-  supervisor — failing the whole tree closed instead of leaving it half-alive.
-  The pinned GenServers (lifecycle owner, polling counter, transition tailer)
+  Supervision (U18): `:one_for_one`, so a crashing worker restarts alone
+  without disturbing its siblings. No narrowed restart intensity is set on
+  this top-level supervisor: intensity counts restarts cumulatively across
+  all children, so a tight bound here would let a few unrelated one-off
+  crashes (e.g. each pinned worker restarting once on a shared fault such
+  as a transient I/O error) terminate the entire tree — Endpoint and
+  PubSub included — with no upper supervisor to restart it. OTP's default
+  intensity applies instead. The pinned GenServers (lifecycle owner,
+  polling counter, transition tailer)
   carry explicit `restart: :permanent` child specs below; on restart each
   re-derives its state (`NativeLifecycle` re-probes the native handshake, the
   tailer re-derives the events-file EOF offset; the counter is in-memory and
@@ -39,8 +43,6 @@ defmodule SwarmControl.Application do
 
     Supervisor.start_link(children,
       strategy: :one_for_one,
-      max_restarts: 3,
-      max_seconds: 5,
       name: SwarmControl.Supervisor
     )
   end

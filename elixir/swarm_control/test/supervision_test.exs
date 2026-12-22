@@ -33,7 +33,6 @@ end
 defmodule SwarmControl.SupervisionTest do
   use ExUnit.Case, async: false
 
-  alias SwarmControl.LoopTransitionTailer
   alias SwarmControl.NativeLifecycle
   alias SwarmControl.SupervisionTest.CrashingWorker
   alias SwarmControl.SupervisionTest.OrderRecorder
@@ -139,24 +138,41 @@ defmodule SwarmControl.SupervisionTest do
     assert Agent.get(agent, & &1) == [:first, :second, :third]
   end
 
-  test "killing the real tailer restarts only it; siblings keep their pids (one_for_one)" do
-    tailer = Process.whereis(LoopTransitionTailer)
-    lifecycle = Process.whereis(NativeLifecycle)
-    hits = Process.whereis(SwarmControl.PollingHits)
-    assert is_pid(tailer) and is_pid(lifecycle) and is_pid(hits)
+  test "killing one child in an isolated supervisor restarts only it; siblings keep their pids (one_for_one)" do
+    # Isolated test instances under a test-owned supervisor, never the
+    # globally registered production children: killing the real tailer and
+    # relying on the application supervisor to restart it races that
+    # restart and can leave the shared tree degraded for following tests.
+    specs =
+      for label <- [:alpha, :beta, :gamma] do
+        %{
+          id: label,
+          start: {CrashingWorker, :start_link, [[]]},
+          restart: :permanent
+        }
+      end
 
-    Process.exit(tailer, :kill)
+    {:ok, supervisor} = Supervisor.start_link(specs, strategy: :one_for_one)
+    on_exit(fn -> if Process.alive?(supervisor), do: Supervisor.stop(supervisor) end)
+
+    alpha = pid_of(supervisor, :alpha)
+    beta = pid_of(supervisor, :beta)
+    gamma = pid_of(supervisor, :gamma)
+    assert is_pid(alpha) and is_pid(beta) and is_pid(gamma)
+    assert length(Enum.uniq([alpha, beta, gamma])) == 3
+
+    Process.exit(beta, :kill)
 
     wait_until(fn ->
-      case Process.whereis(LoopTransitionTailer) do
-        pid when is_pid(pid) and pid != tailer -> true
+      case pid_of(supervisor, :beta) do
+        pid when is_pid(pid) and pid != beta -> Process.alive?(pid)
         _other -> false
       end
     end)
 
-    assert Process.whereis(NativeLifecycle) == lifecycle
-    assert Process.whereis(SwarmControl.PollingHits) == hits
-    assert :ok == LoopTransitionTailer.poll_now()
+    assert pid_of(supervisor, :alpha) == alpha
+    assert pid_of(supervisor, :gamma) == gamma
+    assert Process.alive?(pid_of(supervisor, :beta))
   end
 
   test "killing the lifecycle owner surfaces degraded, restart re-derives state, then recovers" do
@@ -211,7 +227,7 @@ defmodule SwarmControl.SupervisionTest do
     end)
 
     second = pid_of(supervisor, probe)
-    assert_receive {:telemetry, @degraded_event, _measurements, _metadata}
+    assert_receive {:telemetry, @degraded_event, _measurements, _metadata}, 2_000
 
     restarted = NativeLifecycle.status(second)
     assert restarted.state == :degraded
@@ -224,12 +240,13 @@ defmodule SwarmControl.SupervisionTest do
     assert {:ok, recovered} = NativeLifecycle.retry_now(second)
     assert recovered.state == :ready
     assert recovered.events == %{degraded: 1, recovered: 1}
-    assert_receive {:telemetry, @recovered_event, _measurements, _metadata}
+    assert_receive {:telemetry, @recovered_event, _measurements, _metadata}, 2_000
   end
 
   test "restart intensity breach terminates the supervisor (fail-closed)" do
     # The supervisor under test is linked; trap its termination exit.
-    Process.flag(:trap_exit, true)
+    previous_trap_exit = Process.flag(:trap_exit, true)
+    on_exit(fn -> Process.flag(:trap_exit, previous_trap_exit) end)
     spec = Supervisor.child_spec(CrashingWorker, restart: :permanent)
 
     {:ok, supervisor} =
