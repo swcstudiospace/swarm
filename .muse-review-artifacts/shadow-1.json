@@ -1,19 +1,19 @@
 {
-  "briefHash": "5e30e83f6f4bc5ea6a3b8094c878455e988450013338f9cc775cd27d2a6b6c3f",
+  "briefHash": "8481ed677a873717a96ec91412bbd15f2f193a9994ee7fe381728c7846e11799",
   "verdict": {
-    "briefHash": "5e30e83f6f4bc5ea6a3b8094c878455e988450013338f9cc775cd27d2a6b6c3f",
+    "briefHash": "8481ed677a873717a96ec91412bbd15f2f193a9994ee7fe381728c7846e11799",
     "repo": "swcstudiospace/swarm",
     "pr": 215,
-    "headSha": "fed5848fe60432bc1a3175522d6a3183d1d5669a",
+    "headSha": "c98cda690b835e3cf8a0673ab54c733e2b5934c4",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +22,34 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 215,
+        "headSha": "c98cda690b835e3cf8a0673ab54c733e2b5934c4",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "New pending-append recovery in swarm/hitl_ledger_store.py converts a fail-closed anchor desync into a store-signed rollback: _recover_pending_locked() treats a MAC-valid <ledger>.pending marker (a pre",
+        "body": "New pending-append recovery in swarm/hitl_ledger_store.py converts a fail-closed anchor desync into a store-signed rollback: _recover_pending_locked() treats a MAC-valid <ledger>.pending marker (a predictable, plaintext sidecar containing start/prev_hash/head) left by a crash, OSError, or a still-running append as authority to truncate the JSONL to the pending start offset and itself rewrites the .head anchor with the store's key via _write_anchor_locked()/_write_head_locked(). An attacker with only direct file write (no signing key, flock bypassed by writing the file directly) who truncates or corrupts the last record while .pending exists therefore gets the store to silently erase the last legitimate record and re-sign the shortened chain, instead of the previous E-CONTRACT rejection.\n\nChain: 1) A legitimate append (e.g. a NO answer) is in flight or was interrupted after _append_locked wrote .pending but before _clear_pending_locked, a window the code explicitly tolerates by catching OSError and deferring to next-read recovery; the .pending sidecar names the exact byte offset 'start' in plaintext. 2) Attacker with direct file-write access watches the ledger directory for <file>.pending, then truncates the JSONL to that start offset (or flips a byte after it to force the torn-write branch, which truncates to start on the attacker's behalf) while leaving .pending intact. 3) The next locked read calls _recover_pending_locked(): the prefix parses with len == seq-1 and records[-1].hash == prev_hash (or the empty-chain genesis case), so recovery calls _write_anchor_locked()/_write_head_locked(0, _GENESIS), signing the rolled-back head with the env-loaded key, and clears .pending. 4) _check_anchor_locked() now passes on the shortened chain; the legitimate NO is gone with a fully MAC-valid chain and no trace of the erased record, leaving the item in its prior OPEN state. 5) Combining with the unchanged string-only approver check (allowlisted names are readable in plaintext from prior records), the attacker spoofs record_answer()/migrate_ledger() with a yes answer / empty phase_blockers, the store signs it, and gate() passes on a human decision that was never made.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _recover_pending_locked's len==seq-1 and torn-write branches self-sign the rolled-back anchor (_write_anchor_locked/_write_head_locked) based solely on the plaintext .pending start/prev_hash left in the crash/OSError window, combined with unchanged string-only approver authorization\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "2 parts across 3 files"
+        "detail": "5 parts across 7 files"
       },
       {
         "stage": "ember",
@@ -42,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +74,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +183,17 @@
         }
       ]
     },
-    "synthesisAt": 1797951496613,
-    "signature": "e26c052dd742e347bcb836defa0dbad2d1e768895534f6f72ebbd60181b99f5c"
+    "synthesisAt": 1797964574457,
+    "signature": "ce6a7381ccd19c3dd4b6cbc9fd631b48395fdd91fa21b689e92baee7acddc352"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +203,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 2.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 2,
-    "openMinors": 2,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,22 +227,23 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/hitl_ledger_store.py|security|New pending-append recovery in swarm/hitl_ledger_store.py converts a fail-closed anchor desync into a store-signed rollb"
+    ],
     "incumbentOnly": [
-      "elixir/swarm_control/lib/swarm_control/application.ex|runtime|Setting max_restarts: 3 / max_seconds: 5 on the top-level one_for_one supervisor counts restarts across all children cum",
-      "elixir/swarm_control/test/supervision_test.exs|test-quality|Process.flag(:trap_exit, true) is set and never restored. ExUnit test pid is reused? Trap-exit leakage can swallow exit ",
-      "elixir/swarm_control/test/supervision_test.exs|test-quality|Tests that kill the globally-registered real LoopTransitionTailer (Process.exit(tailer, :kill)) and rely on the real app",
-      "elixir/swarm_control/test/supervision_test.exs|test-quality|assert_receive for telemetry has no explicit timeout and the degraded event is emitted in the restarted child's init, po"
+      "elixir/kinetic/lib/kinetic/sandbox.ex|correctness|El mensaje pool-timeout de Elixir/Phoenix dice que configuro `pool_size`, pero `swarm_replica_pool_opts/0` nunca lee `SW",
+      "swarm/hitl_ledger_store.py|security|Post-change pending-marker recovery lets a store-API attacker who can interrupt an append (e.g. signal/kill the appendin",
+      "swarm/query_repl.py|correctness|El branch genérico de `show_tables` filtra columnas con `table.column_name` en vez de `column_name`, así que STARLINKS a"
     ]
   },
   "perLens": [
@@ -247,9 +270,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -261,7 +284,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-215-fed5848fe604",
+    "runId": "ci-swcstudiospace/swarm-215-c98cda690b83",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
