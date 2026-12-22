@@ -12,8 +12,9 @@ use gsd_codes::ErrorCode;
 
 use crate::{
     check_safe_id, count_state, empty_status, finish, history_fields, jstr, obj_get, parse_json,
-    presence_for, push_latest, satisfied_ids, status_list, status_row, to_python_json, Fields,
-    Json, LatestRow, Reply, SeamError, StatusRow, Task,
+    presence_for, push_indent, push_latest, py_float, satisfied_ids, status_list, status_row,
+    to_python_json, write_str, write_value, Fields, Json, LatestRow, Reply, SeamError, StatusRow,
+    Task, MAX_JSON_DEPTH,
 };
 
 /// Verdict rows of the request, keyed by task id.
@@ -52,9 +53,13 @@ fn object_of<'a>(value: &'a Json, name: &str) -> Result<&'a [(String, Json)], Se
 }
 
 fn str_of<'a>(fields: &'a [(String, Json)], key: &str) -> Result<&'a str, SeamError> {
+    str_of_named(fields, key, key)
+}
+
+fn str_of_named<'a>(fields: &'a [(String, Json)], key: &str, name: &str) -> Result<&'a str, SeamError> {
     match obj_get(fields, key) {
         Some(Json::Str(text)) => Ok(text.as_str()),
-        _ => Err(bad_field(key)),
+        _ => Err(bad_field(name)),
     }
 }
 
@@ -66,20 +71,41 @@ fn int_of(fields: &[(String, Json)], key: &str) -> Result<i64, SeamError> {
 }
 
 fn list_of<'a>(fields: &'a [(String, Json)], key: &str) -> Result<&'a [Json], SeamError> {
+    list_of_named(fields, key, key)
+}
+
+fn list_of_named<'a>(
+    fields: &'a [(String, Json)],
+    key: &str,
+    name: &str,
+) -> Result<&'a [Json], SeamError> {
     match obj_get(fields, key) {
         Some(Json::Arr(items)) => Ok(items.as_slice()),
-        _ => Err(bad_field(key)),
+        _ => Err(bad_field(name)),
+    }
+}
+
+/// A wall-clock number as `(value, was_int)`: the int spelling must survive a
+/// decode/encode round-trip, since Python's `json.dumps` renders `5` and `5.0`
+/// differently (the host may send either).
+fn wall_number(value: &Json) -> Option<(f64, bool)> {
+    match value {
+        Json::Int(number) => Some((*number as f64, true)),
+        Json::Float(number) => Some((*number, false)),
+        _ => None,
     }
 }
 
 /// The `now_wall` request field: the host's system time in epoch seconds. Absent or
 /// null means no signals were harvested, so the lanes read as unknown whatever it is.
 fn now_wall_of(fields: &[(String, Json)]) -> Result<f64, SeamError> {
+    Ok(now_wall_value(fields)?.0)
+}
+
+fn now_wall_value(fields: &[(String, Json)]) -> Result<(f64, bool), SeamError> {
     match obj_get(fields, "now_wall") {
-        None | Some(Json::Null) => Ok(0.0),
-        Some(Json::Int(number)) => Ok(*number as f64),
-        Some(Json::Float(number)) => Ok(*number),
-        _ => Err(bad_field("now_wall")),
+        None | Some(Json::Null) => Ok((0.0, false)),
+        Some(value) => wall_number(value).ok_or_else(|| bad_field("now_wall")),
     }
 }
 
@@ -87,27 +113,37 @@ fn now_wall_of(fields: &[(String, Json)]) -> Result<f64, SeamError> {
 /// the host from the run log. Absent or null is no signals; a present field must be
 /// an object of task id to wall lists, like the Python lane map.
 fn event_walls_of(fields: &[(String, Json)]) -> Result<Vec<(String, Vec<f64>)>, SeamError> {
+    Ok(event_walls_value(fields)?.0)
+}
+
+/// Like [`event_walls_of`] plus, per wall, whether the host sent it as a JSON int.
+fn event_walls_value(
+    fields: &[(String, Json)],
+) -> Result<(Vec<(String, Vec<f64>)>, Vec<(String, Vec<bool>)>), SeamError> {
     let entries = match obj_get(fields, "event_walls") {
-        None | Some(Json::Null) => return Ok(Vec::new()),
+        None | Some(Json::Null) => return Ok((Vec::new(), Vec::new())),
         Some(Json::Obj(entries)) => entries,
         _ => return Err(bad_field("event_walls")),
     };
     let mut walls = Vec::with_capacity(entries.len());
+    let mut was_int = Vec::with_capacity(entries.len());
     for (lane, values) in entries {
         let Json::Arr(values) = values else {
             return Err(bad_field("event_walls"));
         };
         let mut lane_walls = Vec::with_capacity(values.len());
+        let mut lane_ints = Vec::with_capacity(values.len());
         for value in values {
-            match value {
-                Json::Int(number) => lane_walls.push(*number as f64),
-                Json::Float(number) => lane_walls.push(*number),
-                _ => return Err(bad_field("event_walls")),
-            }
+            let Some((wall, is_int)) = wall_number(value) else {
+                return Err(bad_field("event_walls"));
+            };
+            lane_walls.push(wall);
+            lane_ints.push(is_int);
         }
         walls.push((lane.clone(), lane_walls));
+        was_int.push((lane.clone(), lane_ints));
     }
-    Ok(walls)
+    Ok((walls, was_int))
 }
 
 fn row_fields(row: &Json, name: &str) -> Result<Fields, SeamError> {
@@ -240,7 +276,7 @@ fn history_reply(
         Some(Json::Obj(history)) => history.as_slice(),
         _ => return Err(bad_field("history")),
     };
-    let task_id = str_of(history, "task_id")?;
+    let task_id = str_of_named(history, "task_id", "history.task_id")?;
     check_safe_id(task_id, "task id")?;
     let task_row = match obj_get(history, "task") {
         Some(Json::Null) => None,
@@ -251,7 +287,7 @@ fn history_reply(
         .ok_or_else(|| SeamError::new(ErrorCode::Input, "unknown task for history.task_id"))?;
     let task = Task::from_row(row)?;
     let mut transitions: Vec<Json> = Vec::new();
-    for row in list_of(history, "transitions")? {
+    for row in list_of_named(history, "transitions", "history.transitions")? {
         transitions.push(Json::Obj(row_fields(row, "history.transitions")?));
     }
     let latest = latest_for(verdicts, task_id)?;
@@ -360,7 +396,12 @@ pub struct OrchStatusRequest<'a> {
     /// The history object (history mode only; `None` in list mode, where it is ignored).
     pub history: Option<HistoryRequest<'a>>,
     pub now_wall: f64,
+    /// Whether `now_wall` arrived as a JSON int (renders `5`, not `5.0`).
+    pub now_wall_is_int: bool,
     pub event_walls: Vec<(String, Vec<f64>)>,
+    /// Per-wall int flags parallel to `event_walls` (same shape; a missing or
+    /// mismatched entry renders as a float).
+    pub event_walls_is_int: Vec<(String, Vec<bool>)>,
 }
 
 /// Decodes a request object into [`OrchStatusRequest`], with the same helpers, validation
@@ -382,8 +423,8 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
     let db_path = str_of(fields, "db_path")?;
     let swarm_dir = str_of(fields, "swarm_dir")?;
     let events = int_of(fields, "events")?;
-    let now_wall = now_wall_of(fields)?;
-    let event_walls = event_walls_of(fields)?;
+    let (now_wall, now_wall_is_int) = now_wall_value(fields)?;
+    let (event_walls, event_walls_is_int) = event_walls_value(fields)?;
     let mut verdicts: Vec<VerdictEntry<'_>> = Vec::new();
     for entry in list_of(fields, "verdicts")? {
         let entry_fields = object_of(entry, "verdicts")?;
@@ -402,6 +443,12 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
     }
     let (mode, tasks, history) = match mode {
         "list" => {
+            // The opposite-mode field carries no data in a canonical request;
+            // anything but absent/null here would be silently lost on encode.
+            match obj_get(fields, "history") {
+                None | Some(Json::Null) => {}
+                Some(_) => return Err(bad_field("history")),
+            }
             let tasks = list_of(fields, "tasks")?;
             for row in tasks {
                 object_of(row, "tasks")?;
@@ -409,17 +456,22 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
             (OrchStatusMode::List, tasks, None)
         }
         "history" => {
+            match obj_get(fields, "tasks") {
+                None => {}
+                Some(Json::Arr(items)) if items.is_empty() => {}
+                Some(_) => return Err(bad_field("tasks")),
+            }
             let history = match obj_get(fields, "history") {
                 Some(Json::Obj(history)) => history.as_slice(),
                 _ => return Err(bad_field("history")),
             };
-            let task_id = str_of(history, "task_id")?;
+            let task_id = str_of_named(history, "task_id", "history.task_id")?;
             let task = match obj_get(history, "task") {
                 Some(Json::Null) => None,
                 Some(Json::Obj(row)) => Some(row.as_slice()),
                 _ => return Err(bad_field("history.task")),
             };
-            let transitions = list_of(history, "transitions")?;
+            let transitions = list_of_named(history, "transitions", "history.transitions")?;
             for row in transitions {
                 object_of(row, "history.transitions")?;
             }
@@ -452,23 +504,99 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
         verdicts,
         history,
         now_wall,
+        now_wall_is_int,
         event_walls,
+        event_walls_is_int,
     })
 }
 
 /// Every float in `value` must be finite: NaN/Infinity render as the non-JSON tokens
 /// `NaN`/`Infinity`, which [`parse_json`] (and Python's strict decoder) reject, so a
 /// typed request carrying one cannot be put on the wire.
-fn ensure_finite(value: &Json) -> Result<(), SeamError> {
-    match value {
-        Json::Float(number) if !number.is_finite() => Err(SeamError::new(
-            ErrorCode::Input,
-            "request contains a non-finite number",
-        )),
-        Json::Arr(items) => items.iter().try_for_each(ensure_finite),
-        Json::Obj(fields) => fields.iter().try_for_each(|(_, item)| ensure_finite(item)),
-        _ => Ok(()),
+fn nonfinite_error() -> SeamError {
+    SeamError::new(ErrorCode::Input, "request contains a non-finite number")
+}
+
+/// Iterative finite check bounded by the parser's depth guarantee, so a
+/// programmatically built deeply nested row fails with `E-INPUT` instead of
+/// overflowing the stack.
+fn ensure_finite_at(root: &Json, depth: usize) -> Result<(), SeamError> {
+    let mut stack: Vec<(&Json, usize)> = vec![(root, depth)];
+    while let Some((value, depth)) = stack.pop() {
+        if depth > MAX_JSON_DEPTH {
+            return Err(nonfinite_error());
+        }
+        match value {
+            Json::Float(number) if !number.is_finite() => return Err(nonfinite_error()),
+            Json::Arr(items) => stack.extend(items.iter().map(|item| (item, depth + 1))),
+            Json::Obj(fields) => {
+                stack.extend(fields.iter().map(|(_, item)| (item, depth + 1)))
+            }
+            _ => {}
+        }
     }
+    Ok(())
+}
+
+fn ensure_finite(value: &Json) -> Result<(), SeamError> {
+    ensure_finite_at(value, 0)
+}
+
+fn wall_text(wall: f64, was_int: bool) -> String {
+    if was_int && wall.fract() == 0.0 && wall >= i64::MIN as f64 && wall < 9223372036854775808.0 {
+        (wall as i64).to_string()
+    } else {
+        py_float(wall)
+    }
+}
+
+fn field_sep(out: &mut String, first: &mut bool, level: usize) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    out.push('\n');
+    push_indent(out, level);
+}
+
+fn write_array(values: &[Json], level: usize, out: &mut String) {
+    if values.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push('[');
+    for (index, item) in values.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push('\n');
+        push_indent(out, level + 1);
+        write_value(item, level + 1, out);
+    }
+    out.push('\n');
+    push_indent(out, level);
+    out.push(']');
+}
+
+fn write_fields_obj(fields: &[(String, Json)], level: usize, out: &mut String) {
+    if fields.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    out.push('{');
+    for (index, (key, item)) in fields.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push('\n');
+        push_indent(out, level + 1);
+        write_str(key, out);
+        out.push_str(": ");
+        write_value(item, level + 1, out);
+    }
+    out.push('\n');
+    push_indent(out, level);
+    out.push('}');
 }
 
 /// Renders a typed request in the host builder's key order (`strangler_seam::request_json`),
@@ -478,69 +606,166 @@ fn ensure_finite(value: &Json) -> Result<(), SeamError> {
 /// normalizes to). Fails with `E-INPUT` when `now_wall`, an `event_walls` entry, or any
 /// row float is non-finite, since that would render non-JSON `NaN`/`Infinity` tokens.
 pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamError> {
-    let history = match &request.history {
-        None => Json::Null,
-        Some(history) => Json::Obj(vec![
-            ("task_id".to_string(), jstr(history.task_id)),
-            (
-                "task".to_string(),
-                history
-                    .task
-                    .map_or(Json::Null, |row| Json::Obj(row.to_vec())),
-            ),
-            (
-                "transitions".to_string(),
-                Json::Arr(history.transitions.to_vec()),
-            ),
-        ]),
-    };
-    let value = Json::Obj(vec![
-        ("mode".to_string(), jstr(request.mode.as_str())),
-        ("agent".to_string(), jstr(request.agent)),
-        ("script".to_string(), jstr(request.script)),
-        (
-            "correlation".to_string(),
-            request.correlation.map_or(Json::Null, jstr),
-        ),
-        ("db_path".to_string(), jstr(request.db_path)),
-        ("swarm_dir".to_string(), jstr(request.swarm_dir)),
-        ("events".to_string(), Json::Int(request.events)),
-        ("tasks".to_string(), Json::Arr(request.tasks.to_vec())),
-        (
-            "verdicts".to_string(),
-            Json::Arr(
-                request
-                    .verdicts
-                    .iter()
-                    .map(|entry| {
-                        Json::Obj(vec![
-                            ("task_id".to_string(), jstr(entry.task_id)),
-                            ("rows".to_string(), Json::Arr(entry.rows.to_vec())),
-                        ])
-                    })
-                    .collect(),
-            ),
-        ),
-        ("history".to_string(), history),
-        ("now_wall".to_string(), Json::Float(request.now_wall)),
-        (
-            "event_walls".to_string(),
-            Json::Obj(
-                request
-                    .event_walls
-                    .iter()
-                    .map(|(lane, walls)| {
-                        (
-                            lane.clone(),
-                            Json::Arr(walls.iter().map(|wall| Json::Float(*wall)).collect()),
-                        )
-                    })
-                    .collect(),
-            ),
-        ),
-    ]);
-    ensure_finite(&value)?;
-    Ok(to_python_json(&value))
+    if !request.now_wall.is_finite() {
+        return Err(nonfinite_error());
+    }
+    for (_, walls) in &request.event_walls {
+        if walls.iter().any(|wall| !wall.is_finite()) {
+            return Err(nonfinite_error());
+        }
+    }
+    for row in request.tasks {
+        ensure_finite_at(row, 2)?;
+    }
+    for entry in &request.verdicts {
+        for row in entry.rows {
+            ensure_finite_at(row, 4)?;
+        }
+    }
+    if let Some(history) = &request.history {
+        if let Some(task) = history.task {
+            for (_, value) in task {
+                ensure_finite_at(value, 3)?;
+            }
+        }
+        for row in history.transitions {
+            ensure_finite_at(row, 3)?;
+        }
+    }
+    let mut out = String::from("{");
+    let mut first = true;
+    field_sep(&mut out, &mut first, 1);
+    out.push_str("\"mode\": ");
+    write_str(request.mode.as_str(), &mut out);
+    field_sep(&mut out, &mut first, 1);
+    out.push_str("\"agent\": ");
+    write_str(request.agent, &mut out);
+    field_sep(&mut out, &mut first, 1);
+    out.push_str("\"script\": ");
+    write_str(request.script, &mut out);
+    field_sep(&mut out, &mut first, 1);
+    out.push_str("\"correlation\": ");
+    match request.correlation {
+        Some(text) => write_str(text, &mut out),
+        None => out.push_str("null"),
+    }
+    field_sep(&mut out, &mut first, 1);
+    out.push_str("\"db_path\": ");
+    write_str(request.db_path, &mut out);
+    field_sep(&mut out, &mut first, 1);
+    out.push_str("\"swarm_dir\": ");
+    write_str(request.swarm_dir, &mut out);
+    field_sep(&mut out, &mut first, 1);
+    out.push_str("\"events\": ");
+    out.push_str(&request.events.to_string());
+    field_sep(&mut out, &mut first, 1);
+    out.push_str("\"tasks\": ");
+    write_array(request.tasks, 1, &mut out);
+    field_sep(&mut out, &mut first, 1);
+    out.push_str("\"verdicts\": ");
+    if request.verdicts.is_empty() {
+        out.push_str("[]");
+    } else {
+        out.push('[');
+        for (index, entry) in request.verdicts.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push('\n');
+            push_indent(&mut out, 2);
+            out.push('{');
+            out.push('\n');
+            push_indent(&mut out, 3);
+            out.push_str("\"task_id\": ");
+            write_str(entry.task_id, &mut out);
+            out.push(',');
+            out.push('\n');
+            push_indent(&mut out, 3);
+            out.push_str("\"rows\": ");
+            write_array(entry.rows, 3, &mut out);
+            out.push('\n');
+            push_indent(&mut out, 2);
+            out.push('}');
+        }
+        out.push('\n');
+        push_indent(&mut out, 1);
+        out.push(']');
+    }
+    field_sep(&mut out, &mut first, 1);
+    out.push_str("\"history\": ");
+    match &request.history {
+        None => out.push_str("null"),
+        Some(history) => {
+            out.push('{');
+            out.push('\n');
+            push_indent(&mut out, 2);
+            out.push_str("\"task_id\": ");
+            write_str(history.task_id, &mut out);
+            out.push(',');
+            out.push('\n');
+            push_indent(&mut out, 2);
+            out.push_str("\"task\": ");
+            match history.task {
+                Some(task) => write_fields_obj(task, 2, &mut out),
+                None => out.push_str("null"),
+            }
+            out.push(',');
+            out.push('\n');
+            push_indent(&mut out, 2);
+            out.push_str("\"transitions\": ");
+            write_array(history.transitions, 2, &mut out);
+            out.push('\n');
+            push_indent(&mut out, 1);
+            out.push('}');
+        }
+    }
+    field_sep(&mut out, &mut first, 1);
+    out.push_str("\"now_wall\": ");
+    out.push_str(&wall_text(request.now_wall, request.now_wall_is_int));
+    field_sep(&mut out, &mut first, 1);
+    out.push_str("\"event_walls\": ");
+    if request.event_walls.is_empty() {
+        out.push_str("{}");
+    } else {
+        out.push('{');
+        for (index, (lane, walls)) in request.event_walls.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push('\n');
+            push_indent(&mut out, 2);
+            write_str(lane, &mut out);
+            out.push_str(": ");
+            if walls.is_empty() {
+                out.push_str("[]");
+            } else {
+                out.push('[');
+                for (j, wall) in walls.iter().enumerate() {
+                    if j > 0 {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                    push_indent(&mut out, 3);
+                    let was_int = request
+                        .event_walls_is_int
+                        .get(index)
+                        .filter(|(seen, _)| seen == lane)
+                        .and_then(|(_, flags)| flags.get(j))
+                        .copied()
+                        .unwrap_or(false);
+                    out.push_str(&wall_text(*wall, was_int));
+                }
+                out.push('\n');
+                push_indent(&mut out, 2);
+                out.push(']');
+            }
+        }
+        out.push('\n');
+        push_indent(&mut out, 1);
+        out.push('}');
+    }
+    out.push_str("\n}");
+    Ok(out)
 }
 
 /// Encodes a reply as the wire bytes [`decode_reply_wire`] reads back — the same bytes
@@ -979,6 +1204,90 @@ mod tests {
         typed.now_wall = 0.0;
         typed.event_walls.push(("T-A".to_string(), vec![f64::NAN]));
         assert!(encode_request(&typed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn typed_int_walls_history_names_opposite_and_depth() -> TestResult {
+        let Json::Obj(mut fields) = request(
+            "list",
+            vec![task_json("T-A", "PLANNED", "[]")],
+            vec![verdict_entry("T-A")],
+            Json::Null,
+        ) else {
+            return Err("request is not an object".to_string());
+        };
+        fields.push(("now_wall".to_string(), Json::Int(5)));
+        fields.push((
+            "event_walls".to_string(),
+            Json::Obj(vec![(
+                "T-A".to_string(),
+                Json::Arr(vec![Json::Int(7), Json::Float(2.5)]),
+            )]),
+        ));
+        let req = Json::Obj(fields);
+        let typed = decode_request(&req).map_err(message)?;
+        assert!(typed.now_wall_is_int);
+        assert_eq!(encode_request(&typed).map_err(message)?, to_python_json(&req));
+        let bad_history = Json::Obj(cols(&[
+            ("task", Json::Null),
+            ("transitions", Json::Arr(Vec::new())),
+        ]));
+        let req2 = request("history", Vec::new(), Vec::new(), bad_history);
+        assert_eq!(
+            message(decode_request(&req2).err().ok_or("expected an error")?),
+            "E-INPUT: request field history.task_id is missing or has the wrong type"
+        );
+        assert_eq!(
+            message(orch_status_reply(&req2).err().ok_or("expected an error")?),
+            "E-INPUT: request field history.task_id is missing or has the wrong type"
+        );
+        let bad_transitions = Json::Obj(cols(&[
+            ("task_id", jstr("T-A")),
+            ("task", Json::Null),
+            ("transitions", jstr("x")),
+        ]));
+        let req3 = request("history", Vec::new(), Vec::new(), bad_transitions);
+        assert_eq!(
+            message(decode_request(&req3).err().ok_or("expected an error")?),
+            "E-INPUT: request field history.transitions is missing or has the wrong type"
+        );
+        let good_history = Json::Obj(cols(&[
+            ("task_id", jstr("T-A")),
+            ("task", Json::Null),
+            ("transitions", Json::Arr(Vec::new())),
+        ]));
+        let listed = request(
+            "list",
+            vec![task_json("T-A", "PLANNED", "[]")],
+            Vec::new(),
+            good_history.clone(),
+        );
+        assert_eq!(
+            message(decode_request(&listed).err().ok_or("expected an error")?),
+            "E-INPUT: request field history is missing or has the wrong type"
+        );
+        let histored = request(
+            "history",
+            vec![task_json("T-A", "PLANNED", "[]")],
+            Vec::new(),
+            good_history,
+        );
+        assert_eq!(
+            message(decode_request(&histored).err().ok_or("expected an error")?),
+            "E-INPUT: request field tasks is missing or has the wrong type"
+        );
+        let mut deep = Json::Int(1);
+        for _ in 0..1000 {
+            deep = Json::Arr(vec![deep]);
+        }
+        let row = Json::Obj(cols(&[("n", deep)]));
+        let req4 = request("list", vec![row], Vec::new(), Json::Null);
+        let typed4 = decode_request(&req4).map_err(message)?;
+        assert_eq!(
+            encode_request(&typed4).err().map(|e| e.code()),
+            Some(ErrorCode::Input)
+        );
         Ok(())
     }
 

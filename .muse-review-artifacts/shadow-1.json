@@ -1,19 +1,19 @@
 {
-  "briefHash": "d02f0787ebf055ce92a61b93281b8083cb55563d27c483b5954aa23a90009228",
+  "briefHash": "e10b105a6611f1a0ec0d642d771c83b3f366d2b347281ff2000550e80ddf4c3a",
   "verdict": {
-    "briefHash": "d02f0787ebf055ce92a61b93281b8083cb55563d27c483b5954aa23a90009228",
+    "briefHash": "e10b105a6611f1a0ec0d642d771c83b3f366d2b347281ff2000550e80ddf4c3a",
     "repo": "swcstudiospace/swarm",
     "pr": 190,
-    "headSha": "15ef14ee35ff05d3f436e30cc7fdbf7c34393389",
+    "headSha": "76b81962d72a941dededc87cfce2a01bdfbad171",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +22,34 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 190,
+        "headSha": "76b81962d72a941dededc87cfce2a01bdfbad171",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/orch_status_codec.py"
+        },
+        "title": "Parser-differential smuggling via duplicate JSON keys: the new Python codec and the Rust guest can read different values for the same raw request bytes, so a request validated/normalized by one side c",
+        "body": "Parser-differential smuggling via duplicate JSON keys: the new Python codec and the Rust guest can read different values for the same raw request bytes, so a request validated/normalized by one side can carry a different db_path/mode/agent to the other.\n\nChain: 1) Attacker supplies raw JSON text with duplicate keys, e.g. two \"db_path\" (or \"mode\"/\"agent\"/\"correlation\") entries with different values, plus otherwise-valid list fields. 2) swarm/orch_status_codec.py:_loads uses json.loads, which keeps the LAST duplicate key, and decode_request validates/acts on that last value (and _check_i64 only range/recursion-checks). 3) The same raw bytes are forwarded to the Rust guest (orch_status_invoke/decode_request over parsed Json), whose object_of/obj_get over Vec<(String,Json)> returns the FIRST matching key (typical linear search), so the engine reads the first, attacker-chosen value. 4) Any deployment that uses the Python codec as a validation/pre-filter (or logs/audits the Python-decoded db_path/swarm_dir/agent) while the Rust engine executes the raw bytes therefore validates one db_path/mode/correlation and executes another, bypassing check_safe_id/correlation and path expectations applied to the validated value. Fix: reject duplicate keys on decode in both codecs (object_pairs_hook in Python; duplicate detection in the Rust parser/obj_get) or forward only canonical re-encoded bytes (encode_request of the decoded typed value), never the raw attacker text.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code-level manual review of the new Python _loads/json.loads (last-duplicate-wins) vs Rust fields-as-Vec<(String,Json)> with obj_get/get-first lookup in orch_status_wire.rs, introduced/expanded by this PR's public decode_request/encode_request surface; no deterministic finding corroborates it, so capped at minor\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 5 files"
+        "detail": "5 parts across 6 files"
       },
       {
         "stage": "ember",
@@ -42,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +74,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +183,17 @@
         }
       ]
     },
-    "synthesisAt": 1797940005160,
-    "signature": "fe8f936587e9ee411045f5eed4fecab8152c02f05042437f70fb648d4f81724d"
+    "synthesisAt": 1797940838199,
+    "signature": "68ac404f9688fee93597537496e93e6d06a1674b83fe22b6f5115357e3a35577"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,12 +203,12 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
+    "openMajors": 3,
     "openMinors": 4,
-    "openNits": 0,
+    "openNits": 1,
     "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
@@ -205,7 +227,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -215,14 +237,18 @@
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/orch_status_codec.py|security|Parser-differential smuggling via duplicate JSON keys: the new Python codec and the Rust guest can read different values"
+    ],
     "incumbentOnly": [
-      "crates/gsd-route/src/orch_status_wire.rs|correctness|decode_request validates verdicts rows items? It calls list_of(entry_fields,\"rows\") but does not object_of each row item",
-      "crates/gsd-route/src/orch_status_wire.rs|correctness|encode_request in Rust clones rows via to_vec() and events etc but now_wall is Json::Float(request.now_wall). If now_wal",
-      "schemas/orch_status_invoke.v1.json|correctness|Schema declares request required includes tasks and history unconditionally, then allOf if/then does not relax them for ",
-      "swarm/orch_status_codec.py|correctness|Python _check_i64 raises OverflowError for any int outside i64 anywhere, including inside task/verdict row values. Rust ",
-      "swarm/orch_status_codec.py|correctness|Python _check_i64 recurses over the entire parsed value and _loads catches RecursionError as invalid JSON, but decode_re",
-      "swarm/orch_status_codec.py|correctness|Python decode_request for list mode sets history=None without validating history field at all, and history mode sets tas"
+      "crates/gsd-route/src/orch_status_wire.rs|correctness|decode_request validates history fields via str_of/list_of with field names 'task_id', 'task', 'transitions' (bad_field ",
+      "crates/gsd-route/src/orch_status_wire.rs|correctness|encode_request writes now_wall/event_walls as Json::Float, but ensure_finite is the only guard and it runs before to_pyt",
+      "crates/gsd-route/src/orch_status_wire.rs|optimisation|encode_request (Rust) clones the entire request into owned Json (tasks.to_vec(), rows.to_vec(), history row to_vec(), tr",
+      "crates/gsd-route/src/orch_status_wire.rs|runtime|ensure_finite recurses over Arr/Obj values with no depth limit. A programmatically constructed OrchStatusRequest with de",
+      "schemas/orch_status_invoke.v1.json|correctness|Schema 'request' requires only mode/agent/script/correlation/db_path/swarm_dir/events/verdicts unconditionally and relie",
+      "swarm/orch_status_codec.py|correctness|In history mode decode_request sets tasks=() and in list mode history=None without validating the opposite-mode field at",
+      "swarm/orch_status_codec.py|correctness|Python _check_i64 converts every Mapping to a plain dict and every list/tuple to new containers on the Mapping decode pa",
+      "swarm/orch_status_codec.py|correctness|_request_value coerces now_wall and every event_walls entry with float(), and _now_wall_of/_event_walls_of do the same o"
     ]
   },
   "perLens": [
@@ -249,9 +275,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -263,7 +289,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-190-15ef14ee35ff",
+    "runId": "ci-swcstudiospace/swarm-190-76b81962d72a",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

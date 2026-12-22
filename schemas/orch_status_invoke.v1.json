@@ -48,11 +48,11 @@
       "description": "Top-level keys may arrive in any order and unknown keys are ignored. Field validation order (first fault wins): request object, mode (string), agent, script, correlation, db_path, swarm_dir, events, now_wall, event_walls, verdicts (incl. duplicate task_id), then the mode value itself, then per-mode fields (tasks items in list; history/task/transitions in history).",
       "allOf": [
         {
-          "if": {"properties": {"mode": {"const": "history"}}},
+          "if": {"properties": {"mode": {"const": "history"}}, "required": ["mode"]},
           "then": {"properties": {"history": {"$ref": "#/$defs/historyRequest"}}, "required": ["history"]}
         },
         {
-          "if": {"properties": {"mode": {"const": "list"}}},
+          "if": {"properties": {"mode": {"const": "list"}}, "required": ["mode"]},
           "then": {"properties": {"tasks": {"type": "array", "items": {"$ref": "#/$defs/row"}}}, "required": ["tasks"]}
         }
       ]
@@ -79,10 +79,6 @@
       "description": "SeamError::to_json() shape. At the bytes boundary the guest returns Err; the host sees code + message."
     }
   },
-  "type": "object",
-  "anyOf": [
-    {"$ref": "#/$defs/request"},
-    {"$ref": "#/$defs/replyWire"}
-  ],
-  "description": "A boundary payload is either a request (in) or a reply wire object (out). The '$defs' above are the normative per-shape contracts."
+  "$ref": "#/$defs/request",
+  "description": "Top-level schema is the request (in) direction only, so a reply-shaped object cannot validate as a request. The reply wire contract is '$defs/replyWire'; the '$defs' above are the normative per-shape contracts."
 }

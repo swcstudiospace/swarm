@@ -94,8 +94,8 @@ class OrchStatusRequest:
     tasks: tuple[dict[str, Any], ...]
     verdicts: tuple[VerdictEntry, ...]
     history: HistoryRequest | None
-    now_wall: float = 0.0
-    event_walls: tuple[tuple[str, tuple[float, ...]], ...] = ()
+    now_wall: float | int = 0.0
+    event_walls: tuple[tuple[str, tuple[int | float, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -112,18 +112,33 @@ def _is_number(value: Any) -> bool:
     return _is_int(value) or isinstance(value, float)
 
 
+class _TooDeep(Exception):
+    """Container nesting beyond the guest parser's depth bound."""
+
+
+_MAX_DEPTH = 128
+
+
 def _check_i64(value: Any) -> Any:
-    """Reject integers the guest parser cannot hold (its ``IntegerOutOfRange`` fault)."""
-    if _is_int(value) and not (_I64_MIN <= value <= _I64_MAX):
-        raise OverflowError(value)
-    if isinstance(value, list):
-        return [_check_i64(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_check_i64(item) for item in value)
-    if isinstance(value, Mapping):
-        return {key: _check_i64(item) for key, item in value.items()}
-    if isinstance(value, dict):
-        return {key: _check_i64(item) for key, item in value.items()}
+    """Reject out-of-i64 integers (the guest parser's ``IntegerOutOfRange`` fault).
+
+    Iterative and bounded like the Rust parser, and validation only: the value
+    is returned unchanged, preserving mapping subtypes and container identity.
+    """
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if _is_int(item):
+            if not (_I64_MIN <= item <= _I64_MAX):
+                raise OverflowError(item)
+        elif isinstance(item, Mapping):
+            if depth > _MAX_DEPTH:
+                raise _TooDeep()
+            stack.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, (list, tuple)):
+            if depth > _MAX_DEPTH:
+                raise _TooDeep()
+            stack.extend((child, depth + 1) for child in item)
     return value
 
 
@@ -142,14 +157,14 @@ def _loads(data: bytes | str, *, code: str, utf8_message: str, json_message: str
     try:
         value = json.loads(text, parse_constant=_reject_constant)
         return _check_i64(value)
-    except (ValueError, OverflowError, RecursionError):
+    except (ValueError, OverflowError, RecursionError, _TooDeep):
         raise OrchStatusCodecError(code, json_message) from None
 
 
-def _str_of(fields: Mapping[str, Any], key: str) -> str:
+def _str_of(fields: Mapping[str, Any], key: str, name: str | None = None) -> str:
     value = fields.get(key)
     if not isinstance(value, str):
-        raise _bad_field(key)
+        raise _bad_field(name or key)
     return value
 
 
@@ -160,10 +175,10 @@ def _int_of(fields: Mapping[str, Any], key: str) -> int:
     return value
 
 
-def _list_of(fields: Mapping[str, Any], key: str) -> list[Any]:
+def _list_of(fields: Mapping[str, Any], key: str, name: str | None = None) -> list[Any]:
     value = fields.get(key)
     if not isinstance(value, list):
-        raise _bad_field(key)
+        raise _bad_field(name or key)
     return value
 
 
@@ -174,26 +189,28 @@ def _rows_of(items: list[Any], name: str) -> tuple[dict[str, Any], ...]:
     return tuple(items)
 
 
-def _now_wall_of(fields: Mapping[str, Any]) -> float:
+def _now_wall_of(fields: Mapping[str, Any]) -> float | int:
     value = fields.get("now_wall")
     if value is None:
         return 0.0
     if _is_number(value):
-        return float(value)
+        return value
     raise _bad_field("now_wall")
 
 
-def _event_walls_of(fields: Mapping[str, Any]) -> tuple[tuple[str, tuple[float, ...]], ...]:
+def _event_walls_of(
+    fields: Mapping[str, Any],
+) -> tuple[tuple[str, tuple[int | float, ...]], ...]:
     value = fields.get("event_walls", None)
     if value is None:
         return ()
     if not isinstance(value, dict):
         raise _bad_field("event_walls")
-    walls: list[tuple[str, tuple[float, ...]]] = []
+    walls: list[tuple[str, tuple[int | float, ...]]] = []
     for lane, entries in value.items():
         if not isinstance(entries, list) or not all(_is_number(item) for item in entries):
             raise _bad_field("event_walls")
-        walls.append((lane, tuple(float(item) for item in entries)))
+        walls.append((lane, tuple(entries)))
     return tuple(walls)
 
 
@@ -206,7 +223,7 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
     if isinstance(data, Mapping):
         try:
             fields = _check_i64(data)
-        except (OverflowError, RecursionError):
+        except (OverflowError, RecursionError, _TooDeep):
             raise OrchStatusCodecError("E-INPUT", "invalid JSON") from None
     elif isinstance(data, (bytes, bytearray, str)):
         value = _loads(
@@ -251,15 +268,20 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
 
     if mode_text == "list":
         mode: OrchStatusMode = "list"
+        if fields.get("history") is not None:
+            raise _bad_field("history")
         tasks = _rows_of(_list_of(fields, "tasks"), "tasks")
         history: HistoryRequest | None = None
     elif mode_text == "history":
         mode = "history"
+        tasks_value = fields.get("tasks", [])
+        if not isinstance(tasks_value, list) or tasks_value:
+            raise _bad_field("tasks")
         tasks = ()
         history_value = fields.get("history")
         if not isinstance(history_value, dict):
             raise _bad_field("history")
-        task_id = _str_of(history_value, "task_id")
+        task_id = _str_of(history_value, "task_id", "history.task_id")
         task_value = history_value.get("task")
         if task_value is None:
             task: dict[str, Any] | None = None
@@ -267,7 +289,10 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
             task = task_value
         else:
             raise _bad_field("history.task")
-        transitions = _rows_of(_list_of(history_value, "transitions"), "history.transitions")
+        transitions = _rows_of(
+            _list_of(history_value, "transitions", "history.transitions"),
+            "history.transitions",
+        )
         history = HistoryRequest(task_id=task_id, task=task, transitions=transitions)
     else:
         raise _input('request field mode must be "list" or "history"')
@@ -289,13 +314,18 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
 
 
 def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
+    if not _is_number(request.now_wall):
+        raise ValueError("now_wall must be a number")
+    for _lane, walls in request.event_walls:
+        if not all(_is_number(wall) for wall in walls):
+            raise ValueError("event_walls entries must be numbers")
     if request.history is None:
         history_value: Any = None
     else:
         history_value = {
             "task_id": request.history.task_id,
             "task": request.history.task,
-            "transitions": [dict(row) for row in request.history.transitions],
+            "transitions": request.history.transitions,
         }
     return {
         "mode": request.mode,
@@ -305,14 +335,13 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         "db_path": request.db_path,
         "swarm_dir": request.swarm_dir,
         "events": request.events,
-        "tasks": [dict(row) for row in request.tasks],
+        "tasks": request.tasks,
         "verdicts": [
-            {"task_id": entry.task_id, "rows": [dict(row) for row in entry.rows]}
-            for entry in request.verdicts
+            {"task_id": entry.task_id, "rows": entry.rows} for entry in request.verdicts
         ],
         "history": history_value,
-        "now_wall": float(request.now_wall),
-        "event_walls": {lane: [float(wall) for wall in walls] for lane, walls in request.event_walls},
+        "now_wall": request.now_wall,
+        "event_walls": {lane: list(walls) for lane, walls in request.event_walls},
     }
 
 

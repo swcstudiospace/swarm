@@ -138,13 +138,13 @@ def test_oversize_int_anywhere_is_invalid_json_on_every_path():
             assert str(excinfo.value) == "E-INPUT: invalid JSON"
 
 
-def test_noncanonical_ignored_field_normalizes_to_host_form():
-    listed = decode_request({**LIST_REQUEST, "history": HISTORY_REQUEST["history"]})
-    assert listed.history is None
-    assert json.loads(encode_request(listed))["history"] is None
-    histored = decode_request({**HISTORY_REQUEST, "tasks": LIST_REQUEST["tasks"]})
-    assert histored.tasks == ()
-    assert json.loads(encode_request(histored))["tasks"] == []
+def test_opposite_mode_field_with_data_is_rejected():
+    with pytest.raises(OrchStatusCodecError) as listed:
+        decode_request({**LIST_REQUEST, "history": HISTORY_REQUEST["history"]})
+    assert str(listed.value) == "E-INPUT: request field history is missing or has the wrong type"
+    with pytest.raises(OrchStatusCodecError) as histored:
+        decode_request({**HISTORY_REQUEST, "tasks": LIST_REQUEST["tasks"]})
+    assert str(histored.value) == "E-INPUT: request field tasks is missing or has the wrong type"
     missing = {k: v for k, v in HISTORY_REQUEST.items() if k != "tasks"}
     assert decode_request(missing).tasks == ()
     decode_request({k: v for k, v in LIST_REQUEST.items() if k != "history"})
@@ -170,6 +170,10 @@ def test_schema_requires_mode_field_only_conditionally():
         for clause in request["allOf"]
     }
     assert required_by_mode == {"history": ["history"], "list": ["tasks"]}
+    for clause in request["allOf"]:
+        assert clause["if"]["required"] == ["mode"]
+    assert schema["$ref"] == "#/$defs/request"
+    assert "anyOf" not in schema
 
 
 def test_absent_optionals_normalize_like_the_guest():
@@ -177,6 +181,48 @@ def test_absent_optionals_normalize_like_the_guest():
     request = decode_request(payload)
     assert request.now_wall == 0.0
     assert request.event_walls == ()
+
+
+def test_integral_walls_round_trip_byte_identical():
+    payload = {**LIST_REQUEST, "now_wall": 5, "event_walls": {"T-A": [7, 2.5]}}
+    raw = _wire(payload)
+    request = decode_request(raw)
+    assert type(request.now_wall) is int
+    assert request.event_walls == (("T-A", (7, 2.5)),)
+    assert type(request.event_walls[0][1][0]) is int
+    assert encode_request(request) == raw
+    assert type(decode_request(payload).now_wall) is int
+
+
+@pytest.mark.parametrize(
+    ("history", "message"),
+    [
+        (
+            {"task": None, "transitions": []},
+            "E-INPUT: request field history.task_id is missing or has the wrong type",
+        ),
+        (
+            {"task_id": "T-A", "task": None, "transitions": "x"},
+            "E-INPUT: request field history.transitions is missing or has the wrong type",
+        ),
+    ],
+)
+def test_history_field_names_match_guest(history, message):
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        decode_request({**HISTORY_REQUEST, "history": history})
+    assert str(excinfo.value) == message
+
+
+def test_deep_mapping_is_bounded_and_identity_preserved():
+    deep: object = 1
+    for _ in range(300):
+        deep = [deep]
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        decode_request({**LIST_REQUEST, "unknown": deep})
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"
+    row = {"task_id": "T-A", "nested": {"y": 1}}
+    request = decode_request({**LIST_REQUEST, "tasks": [row]})
+    assert request.tasks[0] is row
 
 
 def test_encode_from_dataclass_matches_host_bytes():
