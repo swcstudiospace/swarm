@@ -150,6 +150,55 @@ def test_opposite_mode_field_with_data_is_rejected():
     decode_request({k: v for k, v in LIST_REQUEST.items() if k != "history"})
 
 
+def test_nonfinite_and_overflow_are_invalid_json_on_every_path():
+    inf = float("inf")
+    for payload in (
+        {**LIST_REQUEST, "now_wall": inf},
+        {**LIST_REQUEST, "now_wall": -inf},
+        {**LIST_REQUEST, "event_walls": {"T-A": [inf]}},
+        {**LIST_REQUEST, "tasks": [{**LIST_REQUEST["tasks"][0], "n": inf}]},
+        {**LIST_REQUEST, "verdicts": [{"task_id": "T-A", "rows": [{"ts": inf}]}]},
+        {**LIST_REQUEST, "unknown": inf},
+        {**HISTORY_REQUEST, "history": {**HISTORY_REQUEST["history"], "task": {"n": inf}}},
+    ):
+        with pytest.raises(OrchStatusCodecError) as excinfo:
+            decode_request(payload)
+        assert str(excinfo.value) == "E-INPUT: invalid JSON"
+    for raw in (
+        _wire(LIST_REQUEST).replace(b'"now_wall": 0.0', b'"now_wall": 1e999'),
+        _wire(LIST_REQUEST).replace(b'"now_wall": 0.0', b'"now_wall": -1e999'),
+        _wire({**LIST_REQUEST, "event_walls": {"T-A": [1]}}).replace(b"[1]", b"[1e999]"),
+    ):
+        with pytest.raises(OrchStatusCodecError) as excinfo:
+            decode_request(raw)
+        assert str(excinfo.value) == "E-INPUT: invalid JSON"
+
+
+def test_encode_rejects_duplicate_event_wall_lanes():
+    base = decode_request(LIST_REQUEST)
+    bad = OrchStatusRequest(
+        **{**base.__dict__, "event_walls": (("T-A", (1.0,)), ("T-A", (2.0,)))}
+    )
+    with pytest.raises(ValueError):
+        encode_request(bad)
+
+
+def test_schema_rejects_nonempty_opposite_mode_field():
+    from pathlib import Path
+
+    schema = json.loads(
+        (Path(__file__).parent.parent / "schemas" / "orch_status_invoke.v1.json").read_text()
+    )
+    clauses = {
+        c["if"]["properties"]["mode"]["const"]: c["then"]["properties"]
+        for c in schema["$defs"]["request"]["allOf"]
+    }
+    assert clauses["list"]["history"] == {"type": "null"}
+    assert clauses["history"]["tasks"] == {"type": "array", "maxItems": 0}
+    assert "ignored in list mode" not in schema["$defs"]["historyRequest"]["description"]
+    assert "ignored entirely" not in schema["$defs"]["request"]["properties"]["tasks"]["description"]
+
+
 def test_encode_rejects_non_finite_now_wall():
     request = decode_request(LIST_REQUEST)
     bad = OrchStatusRequest(**{**request.__dict__, "now_wall": float("inf")})

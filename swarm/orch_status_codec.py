@@ -12,18 +12,22 @@ Rust guest, so the first fault reported here is the fault the guest would report
 Encode always emits the full canonical field set (the host form), so a host-built request
 round-trips byte-identically. Decoding a minimal request (absent ``now_wall`` /
 ``event_walls``) normalizes those to ``0.0`` / ``{}`` exactly as the guest does; re-encoding
-that is a semantic, not byte, identity. The opposite-mode field is likewise ignored on
-decode (as the guest ignores it) and re-encoded in canonical host form (``tasks: []`` in
-history mode, ``history: null`` in list mode), so a non-empty ignored field is normalized
-away rather than round-tripping byte-identically; byte identity holds for canonical host
-requests. Oversize integers are checked over the whole value on every input path (bytes,
-text or mapping), matching the guest parser, which rejects an out-of-i64 integer anywhere
--- including inside row or unknown values -- as invalid JSON.
+that is a semantic, not byte, identity. The typed decoders reject a non-empty
+opposite-mode field (a ``history`` object in list mode, non-empty ``tasks`` in history
+mode) with the corresponding bad-field error, rather than ignoring it; absent/null
+``history`` in list mode and absent/empty ``tasks`` in history mode are accepted and
+re-encoded in canonical host form (``tasks: []`` / ``history: null``), so byte identity
+holds for canonical host requests. Oversize integers and non-finite floats (including
+overflow literals such as ``1e999``, which ``json.loads`` parses to ``inf``) are checked
+over the whole value on every input path (bytes, text or mapping), matching the guest,
+which rejects an out-of-i64 integer or a non-finite float anywhere -- including inside
+row or unknown values -- as invalid JSON.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping, TypeGuard
 
@@ -120,16 +124,22 @@ _MAX_DEPTH = 128
 
 
 def _check_i64(value: Any) -> Any:
-    """Reject out-of-i64 integers (the guest parser's ``IntegerOutOfRange`` fault).
+    """Reject out-of-i64 integers and non-finite floats.
 
     Iterative and bounded like the Rust parser, and validation only: the value
     is returned unchanged, preserving mapping subtypes and container identity.
+    A float such as ``1e999`` parses to ``inf`` in both parsers; the guest
+    encode path refuses non-finite floats with ``E-INPUT``, so decode refuses
+    them here as invalid JSON too.
     """
     stack: list[tuple[Any, int]] = [(value, 0)]
     while stack:
         item, depth = stack.pop()
         if _is_int(item):
             if not (_I64_MIN <= item <= _I64_MAX):
+                raise OverflowError(item)
+        elif isinstance(item, float):
+            if not math.isfinite(item):
                 raise OverflowError(item)
         elif isinstance(item, Mapping):
             if depth > _MAX_DEPTH:
@@ -330,7 +340,11 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
 def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
     if not _is_number(request.now_wall):
         raise ValueError("now_wall must be a number")
-    for _lane, walls in request.event_walls:
+    seen_lanes: set[str] = set()
+    for lane, walls in request.event_walls:
+        if lane in seen_lanes:
+            raise _input("invalid JSON")
+        seen_lanes.add(lane)
         if not all(_is_number(wall) for wall in walls):
             raise ValueError("event_walls entries must be numbers")
     if request.history is None:

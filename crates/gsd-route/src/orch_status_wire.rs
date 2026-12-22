@@ -431,10 +431,10 @@ pub struct OrchStatusRequest<'a> {
     pub db_path: &'a str,
     pub swarm_dir: &'a str,
     pub events: i64,
-    /// Task rows (list mode only; empty in history mode, where the field is ignored).
+    /// Task rows (list mode only; empty in history mode, where decode requires it empty).
     pub tasks: &'a [Json],
     pub verdicts: Vec<VerdictEntry<'a>>,
-    /// The history object (history mode only; `None` in list mode, where it is ignored).
+    /// The history object (history mode only; `None` in list mode, where decode requires it `None`).
     pub history: Option<HistoryRequest<'a>>,
     pub now_wall: f64,
     /// Whether `now_wall` arrived as a JSON int (renders `5`, not `5.0`).
@@ -657,9 +657,9 @@ fn write_fields_obj(fields: &[(String, Json)], level: usize, out: &mut String) {
 
 /// Renders a typed request in the host builder's key order (`strangler_seam::request_json`),
 /// byte for byte what [`decode_request`] reads back. Absent list-mode `history` renders as
-/// `null` and history-mode `tasks` as `[]`, as the host sends them (the opposite-mode field
-/// is ignored on decode, so this canonical form is what a non-canonical ignored field
-/// normalizes to). Fails with `E-INPUT` when `now_wall`, an `event_walls` entry, or any
+/// `null` and history-mode `tasks` as `[]`, as the host sends them (decode rejects a
+/// non-empty opposite-mode field, so this canonical form is the only one it accepts).
+/// Fails with `E-INPUT` when `now_wall`, an `event_walls` entry, or any
 /// row float is non-finite, since that would render non-JSON `NaN`/`Infinity` tokens.
 pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamError> {
     for row in request.tasks {
@@ -672,12 +672,26 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
     }
     if let Some(history) = &request.history {
         if let Some(task) = history.task {
+            let mut seen = std::collections::HashSet::new();
+            for (key, _) in task {
+                if !seen.insert(key.as_str()) {
+                    return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
+                }
+            }
             for (_, value) in task {
                 reject_duplicate_keys(value)?;
             }
         }
         for row in history.transitions {
             reject_duplicate_keys(row)?;
+        }
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for (lane, _) in &request.event_walls {
+            if !seen.insert(lane.as_str()) {
+                return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
+            }
         }
     }
     if !request.now_wall.is_finite() {
@@ -1372,6 +1386,53 @@ mod tests {
         assert_eq!(
             encode_request(&typed4).err().map(|e| e.code()),
             Some(ErrorCode::Input)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn encode_rejects_duplicate_history_task_keys_and_event_wall_lanes() -> TestResult {
+        let dup_task: Fields = vec![
+            ("task_id".to_string(), jstr("T-A")),
+            ("state".to_string(), jstr("DONE")),
+            ("state".to_string(), jstr("PLANNED")),
+        ];
+        let history = HistoryRequest {
+            task_id: "T-A",
+            task: Some(dup_task.as_slice()),
+            transitions: &[],
+        };
+        let typed = OrchStatusRequest {
+            mode: OrchStatusMode::History,
+            agent: "A01",
+            script: "orch_status",
+            correlation: None,
+            db_path: "/x/tasks.db",
+            swarm_dir: "/x",
+            events: 0,
+            tasks: &[],
+            verdicts: Vec::new(),
+            history: Some(history),
+            now_wall: 0.0,
+            now_wall_is_int: false,
+            now_wall_int: None,
+            event_walls: Vec::new(),
+            event_walls_is_int: Vec::new(),
+            event_walls_int: Vec::new(),
+        };
+        assert_eq!(
+            message(encode_request(&typed).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
+        );
+        let mut dup_lanes = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
+            .map_err(message)?;
+        dup_lanes.event_walls = vec![
+            ("T-A".to_string(), vec![1.0]),
+            ("T-A".to_string(), vec![2.0]),
+        ];
+        assert_eq!(
+            message(encode_request(&dup_lanes).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
         );
         Ok(())
     }
