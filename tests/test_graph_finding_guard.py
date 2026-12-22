@@ -186,11 +186,98 @@ def test_empty_batch_is_never_anchored():
     assert client.requests == []
 
 
-def test_unproven_anchor_outcomes_leave_anchored_false():
+def test_unproven_anchor_outcomes_refuse_phase_exit():
+    # F-1: anchoring requested but outcome proves nothing -> typed refusal,
+    # never a successful receipt with anchored=False.
     signed = sign_finding(_finding(), key=_KEY)
     for client in (_NoRecordClient(), _StaleRecordClient()):
-        receipt = require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice")
-        assert receipt.anchored is False
+        with pytest.raises(GraphFindingGuardError) as excinfo:
+            require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice")
+        assert excinfo.value.reason == "anchor-failed"
+        assert excinfo.value.finding_id == "GQ-1"
+        assert excinfo.value.anchored_finding_ids == ()
+
+
+class _BareTrueClient(_FakeHitlClient):
+    def record_answer(self, request):  # type: ignore[override]
+        self.requests.append(request)
+        return True
+
+
+class _StatusStringClient(_FakeHitlClient):
+    def record_answer(self, request):  # type: ignore[override]
+        self.requests.append(request)
+        return "answered"
+
+
+class _FlagOnlyClient(_FakeHitlClient):
+    def record_answer(self, request):  # type: ignore[override]
+        self.requests.append(request)
+        return {"item_id": request.item_id, "approver": request.approver,
+                "anchored": True, "status": "recorded"}
+
+
+def test_unbound_anchor_outcomes_are_not_proof():
+    # F-2: bare True / status string / flag-only outcomes carry no fid+sig
+    # binding, so they must not count as anchored for this finding.
+    signed = sign_finding(_finding(), key=_KEY)
+    for client in (_BareTrueClient(), _StatusStringClient(), _FlagOnlyClient()):
+        with pytest.raises(GraphFindingGuardError) as excinfo:
+            require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice")
+        assert excinfo.value.reason == "anchor-failed"
+        assert excinfo.value.anchored_finding_ids == ()
+
+
+def test_duplicate_finding_ids_refused_before_anchoring():
+    # F-3: same id, different content/sig — both verify, batch is ambiguous.
+    first = sign_finding(_finding("GQ-1"), key=_KEY)
+    second = sign_finding({"id": "GQ-1", "severity": "critical", "summary": "changed"}, key=_KEY)
+    assert verify_finding(first, key=_KEY) and verify_finding(second, key=_KEY)
+    client = _FakeHitlClient()
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit([first, second], key=_KEY, hitl_client=client, approver="alice")
+    assert excinfo.value.reason == "duplicate-finding-id"
+    assert excinfo.value.finding_id == "GQ-1"
+    assert client.requests == []
+
+
+def test_expected_ids_bind_completeness():
+    # F-4: empty/subset batches refuse when a complete expected set is bound;
+    # a retry of only the already-anchored prefix must not exit clean.
+    findings = [sign_finding(_finding("GQ-1"), key=_KEY), sign_finding(_finding("GQ-2"), key=_KEY)]
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit([], key=_KEY, expected_finding_ids=("GQ-1", "GQ-2"))
+    assert excinfo.value.reason == "incomplete-findings"
+    client = _FakeHitlClient()
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit(findings[:1], key=_KEY, hitl_client=client, approver="alice",
+                           expected_finding_ids=("GQ-1", "GQ-2"))
+    assert excinfo.value.reason == "incomplete-findings"
+    assert client.requests == []
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit(findings, key=_KEY, expected_finding_ids=("GQ-1",))
+    assert excinfo.value.reason == "incomplete-findings"
+    receipt = require_phase_exit(findings, key=_KEY, expected_finding_ids=("GQ-2", "GQ-1"))
+    assert receipt.verified_finding_ids == ("GQ-1", "GQ-2")
+
+
+def test_phase_and_repository_binding():
+    # F-4: findings from another phase/repository (or missing the binding
+    # fields) refuse when the caller binds phase/repository.
+    body = {"id": "GQ-1", "severity": "info", "summary": "s", "phase": "build", "repository": "swarm"}
+    signed = sign_finding(body, key=_KEY)
+    receipt = require_phase_exit([signed], key=_KEY, phase="build", repository="swarm")
+    assert receipt.verified_finding_ids == ("GQ-1",)
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit([signed], key=_KEY, phase="release")
+    assert excinfo.value.reason == "phase-mismatch"
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit([signed], key=_KEY, repository="other")
+    assert excinfo.value.reason == "repository-mismatch"
+    unbound = sign_finding(_finding(), key=_KEY)
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit([unbound], key=_KEY, phase="build")
+    assert excinfo.value.reason == "phase-mismatch"
 
 
 def test_anchor_signed_finding_validates_approver_and_generates_proof():

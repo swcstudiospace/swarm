@@ -35,6 +35,20 @@ part-way through :func:`require_phase_exit`, earlier findings stay anchored
 and the raised error names the failing finding (``anchor-failed``) plus the
 ids already anchored (``anchored_finding_ids``). Re-running is safe —
 already-anchored findings dedupe at the seam — and resumes the remainder.
+When anchoring was requested, an outcome that does not prove *this* finding
+anchored (see :func:`_record_anchors_finding`) also raises ``anchor-failed``
+rather than returning a receipt — a receipt is never issued for a finding
+that was not proven anchored.
+
+Completeness binding: :func:`require_phase_exit` optionally takes
+``expected_finding_ids`` (the complete id set for the phase, hence also the
+expected count) and ``phase``/``repository``. When given, the presented ids
+must match the expected set exactly (an empty or subset batch — e.g. a retry
+of only an already-anchored prefix after a mid-batch failure — is refused),
+duplicate ids are always refused, and every finding must carry the expected
+``phase``/``repository`` values (fields already covered by the signature).
+Callers anchoring a phase exit should pass these so a dropped finding or a
+finding from another phase/repository cannot exit clean.
 """
 
 from __future__ import annotations
@@ -229,50 +243,47 @@ def _record_anchors_finding(
     Fail-closed over the seam's return shapes (record/response object, dict,
     status string, bool): the outcome must not contradict this finding
     (different answer/item/idempotency key, refused status, unapproved
-    approver) and must positively match it. ``None`` and unrecognizable
-    outcomes are not proof — a deduped/refused re-anchor that returns the
-    *previous* record (or nothing) must not read as anchored.
+    approver) and must positively bind to *this* finding via a
+    signature-bound field — ``answer == "sig:<sig>"`` or
+    ``idempotency_key == graph-finding:<id>:<sig>``. A bare ``True``, a
+    status string ("answered"/"recorded"/...), a lone ``anchored=True``
+    flag, a dedupe flag, or a bare ``item_id`` match is not proof: none of
+    them distinguishes this finding from a previous record for the same
+    item. ``None`` and unrecognizable outcomes are likewise not proof — a
+    deduped/refused re-anchor that returns the *previous* record (or
+    nothing) must not read as anchored.
     """
-    if outcome is None:
+    if outcome is None or isinstance(outcome, bool):
         return False
-    if isinstance(outcome, bool):
-        return outcome
     is_text = isinstance(outcome, str)
 
     def field(name: str) -> Any:
         return _MISSING if is_text else _outcome_field(outcome, name)
 
-    matched = False
+    # Any present binding field that contradicts this finding vetoes proof,
+    # even if another field matches (e.g. a previous record carrying this
+    # request's idempotency key but a different answer).
+    bound = False
     answer = field("answer")
     if answer is not _MISSING:
         if answer != f"sig:{sig}":
             return False
-        matched = True
+        bound = True
     item_id = field("item_id")
     if item_id is _MISSING and answer is not _MISSING:
         item_id = field("id")
-    if item_id is not _MISSING:
-        if item_id != f"graph-finding:{fid}":
-            return False
-        matched = True
+    if item_id is not _MISSING and item_id != f"graph-finding:{fid}":
+        return False
     idem = field("idempotency_key")
     if idem is not _MISSING:
         if idem != idempotency_key:
             return False
-        matched = True
+        bound = True
     recorded_approver = field("approver")
     if recorded_approver is not _MISSING and str(recorded_approver).strip() != approver.strip():
         return False
     for name in ("anchored", "recorded", "stored", "accepted", "verified_persisted"):
-        value = field(name)
-        if isinstance(value, bool):
-            if not value:
-                return False
-            matched = True
-    for name in ("deduped", "deduplicated", "duplicate", "already_anchored", "already_recorded", "replayed"):
-        # A dedupe is proof only when it matched this anchor above (same
-        # answer/idempotency key); deduped alone may be the previous record.
-        if field(name) is True and not matched:
+        if field(name) is False:
             return False
     status: str | None = outcome if is_text else None
     if status is None:
@@ -288,12 +299,9 @@ def _record_anchors_finding(
             "quarantin", "unavailab", "stale", "superseded", "skipped", "ignored",
         )):
             return False
-        if any(marker in lowered for marker in (
-            "anchor", "accept", "stored", "record", "answered", "dedup", "replay",
-            "persist", "success", "complete",
-        )):
-            matched = True
-    return matched
+    # Positive status/bool/dedupe flags never substitute for the
+    # signature-bound proof required above.
+    return bound
 
 
 def _anchor_verified_finding(
@@ -379,24 +387,66 @@ def require_phase_exit(
     key: str | bytes | None = None,
     hitl_client: HitlLedgerClient | None = None,
     approver: str | None = None,
+    expected_finding_ids: Any = None,
+    phase: str | None = None,
+    repository: str | None = None,
 ) -> PhaseExitReceipt:
     """Admit phase exit only when every finding is validly signed under the dedicated key.
 
     Refuses loudly (typed error naming finding id + reason) on unsigned legacy
     findings, mismatched-key findings, and tampered findings. An empty list
-    exits clean. When ``hitl_client`` is given, ``approver`` is required and
-    each verified finding is anchored in order. Anchoring is per-finding
-    idempotent but not atomic: a mid-batch anchor failure raises
-    ``anchor-failed`` naming the failing finding and the ids already anchored
-    (``anchored_finding_ids``); re-running dedupes those and resumes.
+    exits clean unless ``expected_finding_ids`` says otherwise. Duplicate
+    finding ids in one batch are refused (``duplicate-finding-id``): two
+    findings for the same ``graph-finding:<id>`` item are ambiguous even if
+    both signatures verify. When ``expected_finding_ids`` is given (the
+    complete expected set/count for the phase), the presented ids must match
+    it exactly — an empty/subset batch (e.g. retrying only an
+    already-anchored prefix) or an unexpected extra id is refused as
+    ``incomplete-findings``. When ``phase``/``repository`` are given, every
+    finding must carry that exact ``phase``/``repository`` value (signature-
+    covered fields); a missing or different value is refused.
+
+    When ``hitl_client`` is given, ``approver`` is required and each verified
+    finding is anchored in order. Anchoring is per-finding idempotent but not
+    atomic: a mid-batch anchor failure raises ``anchor-failed`` naming the
+    failing finding and the ids already anchored (``anchored_finding_ids``);
+    re-running dedupes those and resumes. An anchor outcome that does not
+    prove *this* finding anchored (see :func:`_record_anchors_finding`) is
+    likewise ``anchor-failed`` — no receipt is returned.
     """
     if hitl_client is not None and not (approver and approver.strip()):
         raise GraphFindingGuardError(
             ErrorCode.E_INPUT,
             "anchoring verified findings requires an authorized approver identity",
             reason="missing-approver")
+    if phase is not None and not (isinstance(phase, str) and phase.strip()):
+        raise GraphFindingGuardError(
+            ErrorCode.E_INPUT, "phase binding must be a non-empty string", reason="bad-phase")
+    if repository is not None and not (isinstance(repository, str) and repository.strip()):
+        raise GraphFindingGuardError(
+            ErrorCode.E_INPUT, "repository binding must be a non-empty string",
+            reason="bad-repository")
+    expected: tuple[str, ...] | None = None
+    if expected_finding_ids is not None:
+        if isinstance(expected_finding_ids, (str, bytes)):
+            raise GraphFindingGuardError(
+                ErrorCode.E_INPUT,
+                "expected_finding_ids must be a collection of finding ids, not a string",
+                reason="bad-expected-ids")
+        expected = tuple(expected_finding_ids)
+        if any(not isinstance(x, str) or not x.strip() for x in expected):
+            raise GraphFindingGuardError(
+                ErrorCode.E_POLICY,
+                "phase exit refused: expected finding ids must be non-empty strings",
+                reason="incomplete-findings")
+        if len(set(expected)) != len(expected):
+            raise GraphFindingGuardError(
+                ErrorCode.E_POLICY,
+                "phase exit refused: expected finding ids contain duplicates",
+                reason="incomplete-findings")
     key_bytes = _resolve_key(key)
     verified: list[str] = []
+    seen: set[str] = set()
     for finding in findings:
         fid = _finding_id_of(finding)
         try:
@@ -410,7 +460,36 @@ def require_phase_exit(
                 ErrorCode.E_POLICY,
                 f"phase exit refused: graph finding {fid!r}: {reason}",
                 finding_id=fid, reason=reason)
+        if fid in seen:
+            raise GraphFindingGuardError(
+                ErrorCode.E_POLICY,
+                f"phase exit refused: graph finding {fid!r}: duplicate-finding-id "
+                "(ambiguous batch: same id presented more than once)",
+                finding_id=fid, reason="duplicate-finding-id")
+        seen.add(fid)
+        if phase is not None and finding.get("phase") != phase:
+            raise GraphFindingGuardError(
+                ErrorCode.E_POLICY,
+                f"phase exit refused: graph finding {fid!r}: phase-mismatch "
+                f"(expected phase {phase!r}, finding carries {finding.get('phase')!r})",
+                finding_id=fid, reason="phase-mismatch")
+        if repository is not None and finding.get("repository") != repository:
+            raise GraphFindingGuardError(
+                ErrorCode.E_POLICY,
+                f"phase exit refused: graph finding {fid!r}: repository-mismatch "
+                f"(expected repository {repository!r}, finding carries "
+                f"{finding.get('repository')!r})",
+                finding_id=fid, reason="repository-mismatch")
         verified.append(fid)
+    if expected is not None and set(verified) != set(expected):
+        missing = tuple(x for x in expected if x not in seen)
+        extra = tuple(x for x in verified if x not in set(expected))
+        raise GraphFindingGuardError(
+            ErrorCode.E_POLICY,
+            f"phase exit refused: incomplete-findings (expected {expected!r}, "
+            f"presented {tuple(verified)!r}; missing {missing!r}, unexpected {extra!r})",
+            finding_id=missing[0] if missing else (extra[0] if extra else ""),
+            reason="incomplete-findings")
     anchored = False
     if hitl_client is not None:
         assert approver is not None  # checked above
@@ -432,10 +511,18 @@ def require_phase_exit(
                     anchored_finding_ids=tuple(anchored_ids)) from exc
             # Only outcomes proving *this* finding anchored count: a seam
             # that dedupes/refuses a re-anchor without raising (previous
-            # record or no record returned) leaves anchored False.
-            if _record_anchors_finding(
+            # record or no record returned) must refuse the exit, not issue
+            # a receipt with anchored=False.
+            if not _record_anchors_finding(
                     outcome, fid=fid, sig=sig, approver=approver,
                     idempotency_key=idem_key):
-                anchored_ids.append(fid)
+                raise GraphFindingGuardError(
+                    ErrorCode.E_DEP,
+                    f"phase exit refused: anchoring graph finding {fid!r} failed "
+                    "(anchor outcome did not prove this finding anchored); "
+                    f"already anchored: {tuple(anchored_ids)!r}; re-running is safe (idempotent)",
+                    finding_id=fid, reason="anchor-failed",
+                    anchored_finding_ids=tuple(anchored_ids))
+            anchored_ids.append(fid)
         anchored = bool(findings) and len(anchored_ids) == len(findings)
     return PhaseExitReceipt(verified_finding_ids=tuple(verified), anchored=anchored)
