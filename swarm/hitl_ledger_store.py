@@ -101,10 +101,11 @@ _MIN_KEY_LEN = 16
 _WEAK_KEYS = frozenset({
     b"dev-insecure-key", b"test", b"secret", b"password", b"changeme",
     b"test-signing-key", b"insecure", b"default", b"example",
-    # The formerly shipped public test key: never a deployment signing key.
+    # Formerly shipped public test keys: never deployment signing keys.
     b"test-signing-key-0123456789abcdef",
+    b"runtime-signing-key-9f27c1a8b4d64e01",
 })
-_WEAK_KEY_PREFIXES = (b"test-signing-key", b"dev-insecure-key")
+_WEAK_KEY_PREFIXES = (b"test-signing-key", b"dev-insecure-key", b"runtime-signing-key")
 _HEXDIGITS = frozenset("0123456789abcdefABCDEF")
 
 
@@ -443,6 +444,19 @@ class HitlLedgerStore:
     def _genesis_path(self) -> Path:
         return self.path.with_name(self.path.name + ".genesis")
 
+    @property
+    def _pending_path(self) -> Path:
+        return self.path.with_name(self.path.name + ".pending")
+
+    def _genesis_mac(self) -> str:
+        # Domain-separated from the seq-0 head anchor MAC (same fields, different
+        # purpose) so the .genesis contents cannot be copied into .head to make a
+        # truncated-to-empty chain verify as a fresh store.
+        return _record_hash({"purpose": "genesis", "seq": 0, "head": _GENESIS}, self._key())
+
+    def _head_mac(self, seq: int, head: str) -> str:
+        return _record_hash({"seq": seq, "head": head}, self._key())
+
     def _key(self) -> bytes:
         raw = self._explicit_key
         if raw is None:
@@ -476,7 +490,7 @@ class HitlLedgerStore:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise HitlStoreCorruptError(f"{genesis}: unreadable genesis marker ({exc})") from exc
         mac = obj.get("mac") if isinstance(obj, dict) else None
-        expected_mac = _record_hash({"seq": 0, "head": _GENESIS}, self._key())
+        expected_mac = self._genesis_mac()
         if (
             not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}
             or type(obj.get("seq")) is not int or obj.get("seq") != 0
@@ -497,7 +511,7 @@ class HitlLedgerStore:
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise HitlStoreCorruptError(f"{anchor}: unreadable head anchor ({exc})") from exc
             mac = obj.get("mac") if isinstance(obj, dict) else None
-            expected_mac = _record_hash({"seq": len(records), "head": records[-1].hash}, self._key())
+            expected_mac = self._head_mac(len(records), records[-1].hash)
             if (
                 not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}
                 or obj.get("seq") != len(records) or obj.get("head") != records[-1].hash
@@ -510,7 +524,7 @@ class HitlLedgerStore:
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise HitlStoreCorruptError(f"{anchor}: unreadable head anchor ({exc})") from exc
             mac = obj.get("mac") if isinstance(obj, dict) else None
-            expected_mac = _record_hash({"seq": 0, "head": _GENESIS}, self._key())
+            expected_mac = self._head_mac(0, _GENESIS)
             if (
                 not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}
                 or type(obj.get("seq")) is not int or obj.get("seq") != 0
@@ -528,6 +542,13 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(f"{self.path}: empty chain but head anchor and genesis "
                 "marker both missing (rollback to genesis?)")
 
+    def _fsync_dir_locked(self) -> None:
+        dir_fd = os.open(str(self.path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
     def _atomic_write_json_locked(self, target: Path, payload: dict[str, Any]) -> None:
         tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
         data = json.dumps(payload, sort_keys=True) + "\n"
@@ -536,43 +557,127 @@ class HitlLedgerStore:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, target)
-        dir_fd = os.open(str(self.path.parent), os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        self._fsync_dir_locked()
 
     def _write_genesis_marker_locked(self) -> None:
         if self._genesis_path.is_file():
             return
-        mac = _record_hash({"seq": 0, "head": _GENESIS}, self._key())
-        self._atomic_write_json_locked(self._genesis_path, {"seq": 0, "head": _GENESIS, "mac": mac})
+        self._atomic_write_json_locked(
+            self._genesis_path, {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
+
+    def _write_head_locked(self, seq: int, head: str) -> None:
+        self._atomic_write_json_locked(
+            self._anchor_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
 
     def _write_anchor_locked(self, record: HitlRecord) -> None:
         self._write_genesis_marker_locked()
-        mac = _record_hash({"seq": record.seq, "head": record.hash}, self._key())
-        self._atomic_write_json_locked(
-            self._anchor_path, {"seq": record.seq, "head": record.hash, "mac": mac})
+        self._write_head_locked(record.seq, record.hash)
+
+    def _pending_mac(self, seq: int, head: str, prev_hash: str, start: int) -> str:
+        return _record_hash(
+            {"purpose": "hitl-pending", "seq": seq, "head": head,
+             "prev_hash": prev_hash, "start": start}, self._key())
+
+    def _clear_pending_locked(self) -> None:
+        try:
+            self._pending_path.unlink(missing_ok=True)
+        except TypeError:  # pragma: no cover - very old Python without missing_ok
+            if self._pending_path.is_file():
+                self._pending_path.unlink()
+        self._fsync_dir_locked()
+
+    def _recover_pending_locked(self, fh: Any) -> None:
+        """Resolve an interrupted append left by a crash, under the exclusive lock.
+
+        A MAC-valid pending marker bound to (seq, head, prev_hash, start) proves the
+        append was in flight: if the record landed, advance the anchor to it; if it
+        did not (or is torn), roll the anchor back to the chain head. No marker means
+        any anchor desync is genuine truncation/rewrite and stays E-CONTRACT.
+        """
+        pending = self._pending_path
+        if not pending.is_file():
+            return
+        try:
+            obj = json.loads(pending.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HitlStoreCorruptError(f"{pending}: unreadable pending marker ({exc})") from exc
+        mac = obj.get("mac") if isinstance(obj, dict) else None
+        valid_shape = (
+            isinstance(obj, dict) and set(obj) == {"seq", "head", "prev_hash", "start", "mac"}
+            and type(obj.get("seq")) is int and obj["seq"] >= 1
+            and _is_hex_digest(obj.get("head")) and _is_hex_digest(obj.get("prev_hash"))
+            and type(obj.get("start")) is int and obj["start"] >= 0
+        )
+        if not valid_shape or not _is_hex_digest(mac) or not hmac.compare_digest(
+                mac, self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"])):
+            raise HitlStoreCorruptError(f"{pending}: invalid pending marker (tampered?)")
+        fh.seek(0)
+        data = fh.read()
+        try:
+            records = _parse(data, str(self.path), self._key(), self._authorized_approvers())
+        except HitlStoreCorruptError:
+            # Torn record write: only the pending append's own bytes may be dropped,
+            # and only when the prefix before it verifies as a whole chain.
+            if len(data) <= obj["start"]:
+                raise
+            try:
+                records = _parse(data[:obj["start"]], str(self.path), self._key(),
+                                 self._authorized_approvers())
+            except HitlStoreCorruptError:
+                raise
+            fh.truncate(obj["start"])
+            fh.seek(obj["start"])
+            fh.flush()
+            os.fsync(fh.fileno())
+        if len(records) == obj["seq"] and records[-1].hash == obj["head"] \
+                and records[-1].prev_hash == obj["prev_hash"]:
+            self._write_anchor_locked(records[-1])
+        elif len(records) == obj["seq"] - 1 and (
+                (records and records[-1].hash == obj["prev_hash"])
+                or (not records and obj["prev_hash"] == _GENESIS)):
+            if records:
+                self._write_anchor_locked(records[-1])
+            else:
+                self._write_head_locked(0, _GENESIS)
+        else:
+            raise HitlStoreCorruptError(
+                f"{self.path}: chain desynchronised from pending append (tampered?)")
+        try:
+            self._clear_pending_locked()
+        except OSError:
+            pass  # idempotent: the next locked read re-resolves the same marker
 
     # -- locking / IO primitives (join_ledger pattern: flock the data file itself) --
     def _bootstrap_locked(self) -> None:
-        mac = _record_hash({"seq": 0, "head": _GENESIS}, self._key())
-        payload = {"seq": 0, "head": _GENESIS, "mac": mac}
-        self._atomic_write_json_locked(self._genesis_path, payload)
-        self._atomic_write_json_locked(self._anchor_path, payload)
+        # Head first: a crash after it still verifies as an empty chain (the genesis
+        # marker is re-planted by the first append), while genesis-only is reserved
+        # for rollback detection.
+        self._write_head_locked(0, _GENESIS)
+        self._write_genesis_marker_locked()
 
     @contextmanager
     def _locked(self, *, exclusive: bool) -> Iterator[Any]:
+        # Always exclusive: reads may need to bootstrap or resolve a pending append,
+        # and a shared lock would let two instances race that state. `exclusive` is
+        # retained for call-site compatibility.
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             existed = self.path.exists()
             fh = open(self.path, "a+b")  # noqa: SIM115 - flock needs a real fd, held for the block
             try:
                 if fcntl is not None:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-                if not existed:
-                    # Brand-new ledger: plant MACed genesis marker + seq-0 head anchor up
-                    # front, so a later empty chain missing both reads as rollback, not fresh.
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                # Recheck under the flock: `existed` predates the lock and another
+                # instance may have bootstrapped (and appended) while we waited.
+                # Bootstrap only a genuinely new, still-empty ledger with no sidecars;
+                # a missing JSONL with surviving sidecars is a rollback, not fresh.
+                fh.seek(0, 2)
+                if (
+                    not existed and fh.tell() == 0
+                    and not self._anchor_path.is_file()
+                    and not self._genesis_path.is_file()
+                    and not self._pending_path.is_file()
+                ):
                     self._bootstrap_locked()
                 yield fh
             finally:
@@ -581,6 +686,7 @@ class HitlLedgerStore:
                 fh.close()
 
     def _read_locked(self, fh: Any) -> list[HitlRecord]:
+        self._recover_pending_locked(fh)
         fh.seek(0)
         records = _parse(fh.read(), str(self.path), self._key(), self._authorized_approvers())
         self._check_anchor_locked(records)
@@ -602,21 +708,27 @@ class HitlLedgerStore:
         start = fh.tell()
         appended = False
         try:
+            # Intent marker first: a crash after this point is recoverable by
+            # _recover_pending_locked instead of bricking the store on desync.
+            self._atomic_write_json_locked(self._pending_path, {
+                "seq": seq, "head": record.hash, "prev_hash": prev_hash, "start": start,
+                "mac": self._pending_mac(seq, record.hash, prev_hash, start)})
             fh.write((json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
             fh.flush()
             os.fsync(fh.fileno())
             if created:
-                dir_fd = os.open(str(self.path.parent), os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
+                self._fsync_dir_locked()
             records.append(record)
             appended = True
             self._write_anchor_locked(record)
+            try:
+                self._clear_pending_locked()
+            except OSError:
+                pass  # anchor already committed; next locked read clears the marker
         except BaseException:
-            # Anchor (or record) write failed after durable append: truncate the failed
-            # append back under the same lock instead of bricking the store on desync.
+            # Truncate the failed append and restore the previous anchor (the anchor
+            # replace may already have landed before a dir-fsync failure). Best
+            # effort: any leftover is resolved by pending recovery on the next read.
             try:
                 fh.truncate(start)
                 fh.seek(start)
@@ -626,6 +738,17 @@ class HitlLedgerStore:
                 pass
             if appended and records and records[-1] is record:
                 records.pop()
+            try:
+                if records:
+                    self._write_anchor_locked(records[-1])
+                else:
+                    self._write_head_locked(0, _GENESIS)
+            except Exception:
+                pass
+            try:
+                self._clear_pending_locked()
+            except Exception:
+                pass
             raise
         return record
 

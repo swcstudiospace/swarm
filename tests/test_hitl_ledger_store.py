@@ -21,7 +21,7 @@ from swarm.hitl_ledger_store import (
 )
 
 
-_KEY = "runtime-signing-key-9f27c1a8b4d64e01"
+_KEY = hashlib.sha256(b"hitl-ledger-test-ephemeral-key").hexdigest()
 _APPROVERS = {"alice", "bob", "tester", "approver", "mallory"}
 
 
@@ -317,7 +317,8 @@ def test_unauthorized_migrator_rejected_and_appends_nothing(tmp_path: Path):
 
 def test_weak_signing_keys_rejected(tmp_path: Path):
     for key in ("test", "secret", "dev-insecure-key", "short", " " * 16, "\t\n" + " " * 16,
-                "test-signing-key-0123456789abcdef", "test-signing-key-anything-else-123456"):
+                "test-signing-key-0123456789abcdef", "test-signing-key-anything-else-123456",
+                "runtime-signing-key-9f27c1a8b4d64e01", "runtime-signing-key-anything-else-123456"):
         store = HitlLedgerStore(tmp_path / "weakh.jsonl", signing_key=key, authorized_approvers=_APPROVERS)
         with pytest.raises(SwarmError) as excinfo:
             store.records()
