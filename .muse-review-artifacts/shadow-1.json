@@ -1,38 +1,79 @@
 {
-  "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+  "briefHash": "5a15d8b5fc478312ecf6e50bfff728410225d4c0f8ebe248bf1623255c0569ba",
   "verdict": {
-    "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+    "briefHash": "5a15d8b5fc478312ecf6e50bfff728410225d4c0f8ebe248bf1623255c0569ba",
     "repo": "swcstudiospace/swarm",
-    "pr": 164,
-    "headSha": "70a16dc710786eccc7ddb8b862a8f13a4fca11bb",
+    "pr": 208,
+    "headSha": "706ab7f4101249952c1f061ac044c2b73f437432",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 2,
       "openNits": 0,
-      "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 1,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 208,
+        "headSha": "706ab7f4101249952c1f061ac044c2b73f437432",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/phase_state_store.py"
+        },
+        "title": "Single-writer fence is bypassable in-process and by fresh-row seeding: put_phase_state accepts caller-supplied _verdict_owner=True to skip the verdict-change refusal, and skips LEGAL_TRANSITIONS/hold-",
+        "body": "Single-writer fence is bypassable in-process and by fresh-row seeding: put_phase_state accepts caller-supplied _verdict_owner=True to skip the verdict-change refusal, and skips LEGAL_TRANSITIONS/hold-ruling checks present in apply_verdict/transition_phase; a fresh row can also be seeded with any verdict directly. Any caller able to reach put_phase_state (rather than only apply_verdict) can therefore force e.g. executing/blocked_hold -> passed without legal transition, ruling_ref, or the routed emit path.\n\nChain: 1) Attacker-controlled or compromised component gets a put_phase_state call (shared store API surface) with an existing phase at executing or blocked_hold. 2) Call put_phase_state(state with verdict='passed' and fabricated evidence verifier_digest, _verdict_owner=True) – the fence `if not _verdict_owner` is skipped, _check_guards only checks digest presence/format, no LEGAL_TRANSITIONS or ruling_ref check in put_phase_state. 3) Row now reads stage/verdict=passed, downstream consumers trusting phase_state treat unverified/blocked work as passed. Variant without flag: delete/never-create row then seed fresh passed row via raw put, also bypassing transition legality.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Code inspection of diff: _verdict_owner is a public keyword-only bool on put_phase_state with no caller-authentication/token check, and apply_verdict's LEGAL_TRANSITIONS/hold-exit checks are not duplicated in put_phase_state\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 208,
+        "headSha": "706ab7f4101249952c1f061ac044c2b73f437432",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/phase_state_store.py"
+        },
+        "title": "apply_verdict idempotence short-circuit returns current row without re-enforcing guards or verifying caller-supplied evidence_digest/ruling_ref/correlation_id match the original application: `if exist",
+        "body": "apply_verdict idempotence short-circuit returns current row without re-enforcing guards or verifying caller-supplied evidence_digest/ruling_ref/correlation_id match the original application: `if exists and stage==target and verdict==value: return current` before guard checks and before put_phase_state/_check_guards.\n\nChain: 1) Phase legitimately or illegitimately reaches passed (possibly via fresh seeding described above) with a weak/stale digest. 2) Attacker re-calls apply_verdict(phase,'passed',correlation_id=attacker-controlled) with no or bogus evidence_digest – function returns existing row as success (winner-return) with no guard re-check, no emit, and caller cannot distinguish re-verification from original. 3) Audit/consumer sees success return and passed state; provenance (correlation/digest) from the re-delivery is silently discarded, masking which evidence actually justified the verdict.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Code inspection: early return precedes _check_guards via put_phase_state and precedes evidence_digest handling; test test_duplicate_application_is_noop_winner_return explicitly asserts redelivery under new correlation no-ops with guards skipped per docstring\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "12 parts across 59 files"
+        "detail": "2 parts across 3 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 5 confidence 0.9"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -42,7 +83,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "2 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +93,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,33 +202,31 @@
         }
       ]
     },
-    "synthesisAt": 1797582242153,
-    "signature": "a002e0865cedb6003e8cb0f91e94b08b92a0463e9d737ab213d34a0bd33be9c1"
+    "synthesisAt": 1797953116566,
+    "signature": "f00e23107eb574985f4cf0ebcd7cb6e907d86d3cb71f462f8f40447502903367"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 1,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 2,
+    "openMajors": 4,
+    "openMinors": 6,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,22 +244,31 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement"
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/phase_state_store.py|security|Single-writer fence is bypassable in-process and by fresh-row seeding: put_phase_state accepts caller-supplied _verdict_",
+      "swarm/phase_state_store.py|security|apply_verdict idempotence short-circuit returns current row without re-enforcing guards or verifying caller-supplied evi"
+    ],
     "incumbentOnly": [
-      "crates/gsd-nif-core/src/lib.rs|correctness|json_depth (and json_depth_bytes) returns as soon as depth exceeds MAX_INPUT_DEPTH, reporting 9 for any deeper value (e.",
-      "swarm/circuit_breaker.py|runtime|release_trial silently returns when _native is not None, leaving a half-open trial outstanding with no release. A caller",
-      "swarm/tool_audit.py|correctness|AuditLog.record validates duration_ms only with >=0, so float('inf') passes and is serialized by json.dumps as Infinity ",
-      "swarm/tool_audit.py|security|redact_payload scrubs values but never scrubs mapping keys for secret substrings. If a caller puts a secret string as a "
+      "swarm/phase_state_store.py|correctness|**fields are applied via nxt.update(fields) before forcing phase_id/correlation_id/stage/verdict, but fields can still o",
+      "swarm/phase_state_store.py|correctness|Race/non-atomic check-then-write: _has_row/get_phase_state/put_phase_state open separate connections and the single-writ",
+      "swarm/phase_state_store.py|correctness|Routing in transition_phase checks `to_stage in {v.value for v in PhaseVerdict}`, but several verdict values coincide wi",
+      "swarm/phase_state_store.py|correctness|apply_verdict emits the loop_contract transition after put_phase_state succeeds, outside any transaction. If emit_transi",
+      "swarm/phase_state_store.py|correctness|apply_verdict's idempotence check (exists and stage==target and verdict==value) returns current before enforcing _check_",
+      "swarm/phase_state_store.py|correctness|put_phase_state's fence only compares state.get('verdict','not_run') against the stored verdict. A raw put on an existin",
+      "swarm/phase_state_store.py|security|The single-writer fence in put_phase_state is bypassable by any caller who can include the keyword-only _verdict_owner=T",
+      "swarm/phase_state_store.py|security|_verdict_owner is a plain keyword-only bool any caller can pass (put_phase_state(..., _verdict_owner=True)) to bypass th",
+      "swarm/phase_state_store.py|security|apply_verdict and the put_phase_state fence both do non-atomic check-then-write across separate connections: apply_verdi",
+      "swarm/phase_state_store.py|security|apply_verdict's idempotent winner-return returns the current row unchanged when stage and verdict already match the targ"
     ]
   },
   "perLens": [
@@ -247,9 +295,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 2,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -261,7 +309,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-70a16dc71078",
+    "runId": "ci-swcstudiospace/swarm-208-706ab7f41012",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
