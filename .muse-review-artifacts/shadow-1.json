@@ -1,10 +1,10 @@
 {
-  "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+  "briefHash": "ad83033b228a3a2704839f8a754ff726bc0ba52267a4d2fda507f4d16dc61f91",
   "verdict": {
-    "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+    "briefHash": "ad83033b228a3a2704839f8a754ff726bc0ba52267a4d2fda507f4d16dc61f91",
     "repo": "swcstudiospace/swarm",
-    "pr": 164,
-    "headSha": "70a16dc710786eccc7ddb8b862a8f13a4fca11bb",
+    "pr": 222,
+    "headSha": "5222f6d692647b6a1cd0356f39e81ab4015a4ada",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,12 +27,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "12 parts across 59 files"
+        "detail": "10 parts across 20 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 5 confidence 0.9"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -52,12 +52,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1797582242153,
-    "signature": "a002e0865cedb6003e8cb0f91e94b08b92a0463e9d737ab213d34a0bd33be9c1"
+    "synthesisAt": 1797958387497,
+    "signature": "632ec2dbf0dbc169d2065f183c3646ff75b58a4cda89e965bdb7f4cafed68c0e"
   },
   "panelScore": {
     "score": 4,
@@ -181,10 +181,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
+    "openMajors": 1,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -205,22 +205,21 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-nif-core/src/lib.rs|correctness|json_depth (and json_depth_bytes) returns as soon as depth exceeds MAX_INPUT_DEPTH, reporting 9 for any deeper value (e.",
-      "swarm/circuit_breaker.py|runtime|release_trial silently returns when _native is not None, leaving a half-open trial outstanding with no release. A caller",
-      "swarm/tool_audit.py|correctness|AuditLog.record validates duration_ms only with >=0, so float('inf') passes and is serialized by json.dumps as Infinity ",
-      "swarm/tool_audit.py|security|redact_payload scrubs values but never scrubs mapping keys for secret substrings. If a caller puts a secret string as a "
+      ".gitignore|correctness|Removal of /rust/Cargo.lock from .gitignore while deleting rust/Cargo.toml leaves Cargo.lock no longer ignored at repo r",
+      "python/orchestrator/pool.py|correctness|Deleting python/orchestrator/* and the standalone rust/ crate (gsd_orchestrator) removes public modules without updating",
+      "scripts/ts/orch_scorecard_v2.ts|test-quality|New scripts/ts/orch_scorecard_v2.ts unconditionally calls passthrough('orch_scorecard_v2') and process.exit with its res"
     ]
   },
   "perLens": [
@@ -261,7 +260,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-70a16dc71078",
+    "runId": "ci-swcstudiospace/swarm-222-5222f6d69264",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

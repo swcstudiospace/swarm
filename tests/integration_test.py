@@ -83,6 +83,18 @@ def test_error_classification_taxonomy():
     assert err.to_dict()["code"] == "E-CAPACITY"
 
 
+def test_usage_note_does_not_claim_graph_planner_replaces_pool():
+    """U23 deleted the pool with no drop-in replacement; docs must say so."""
+    import swarm.graph_planner as gp
+
+    assert not hasattr(gp, "OrchestrationPool")
+    assert not hasattr(gp, "TaskDecomposer")
+    banner = (ROOT / "docs" / "usage.md").read_text(encoding="utf-8").splitlines()[2]
+    assert "no drop-in replacement" in banner
+    assert "OrchestrationPool" in banner and "classify_error" in banner
+    assert "swarm.errors.classify" in banner
+
+
 if __name__ == "__main__":
     import pytest as _p
 

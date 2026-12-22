@@ -1,6 +1,6 @@
 # Inventory — agent-swarm (Wave1 n1)
 
-> **Superseded in part (U23):** the `rust/` standalone crate and `python/orchestrator/` rows below described the then-live layout; both trees were deleted in U23 (HITL-02). Replacement surface: `crates/` + `swarm/graph_planner.py` + `swarm/errors.py`. Snapshot rows kept as the dated record.
+> **Superseded in part (U23):** the `rust/` standalone crate and `python/orchestrator/` rows below described the then-live layout; both trees were deleted in U23 (HITL-02) with no drop-in pool replacement (`swarm/graph_planner.py` is planning/frontier only; `classify_error` survives as `swarm.errors.classify`; concurrency survives in `crates/`). Snapshot rows kept as the dated record.
 
 Source: read-only inventory of repo `agent-swarm`, branch `swarm/T74c2-be`
 (source: `git branch --show-current`). Every fact cites its source path;
@@ -16,14 +16,14 @@ assignment); see §7 for the cheap checks that were run.
 | `crates/` | 25 crate dirs: `concurrency`, `gsd-adapter`, `gsd-cli` (excluded), `gsd-codes`, `gsd-envelope`, `gsd-failure`, `gsd-governor`, `gsd-guest`, `gsd-ipc` (excluded), `gsd-nexus`, `gsd-observability`, `gsd-pool`, `gsd-proto`, `gsd-python`, `gsd-redact`, `gsd-route`, `gsd-runtime`, `gsd-sandbox`, `gsd-sched-core`, `gsd-scheduler`, `gsd-sdk`, `gsd-security`, `gsd-serde`, `gsd-state`, `gsd-taskwriter` | `ls crates/` |
 | `Cargo.toml` workspace | `members` = 22 `gsd-*` crates; `exclude = ["crates/gsd-ipc", "crates/gsd-cli"]` with comment "ipc is used by no member and has an incomplete module tree … cli has an invalid manifest" | `Cargo.toml` |
 | `crates/concurrency/` | `Cargo.toml` + `src/execution.rs`, NOT in workspace `members` | `Cargo.toml`, `ls crates/concurrency/` |
-| `rust/` | Separate standalone crate `gsd_orchestrator` (own `[workspace]`, comment: "Standalone so the workflow verification can build it independently"), `src/` (8 files incl. `decomposition.rs`, `pool.rs`, `pyo3_bindings.rs`), `tests/concurrency_tests.rs`, `Cargo.toml`, `Cargo.lock` | `rust/Cargo.toml`, `ls -R rust/` |
+| `rust/` | DELETED in U23 (was: separate standalone crate `gsd_orchestrator` — `SubagentPool`/`decompose_task`/`execute_parallel` no longer importable; do not import) | `rust/Cargo.toml` (history), `ls -R rust/` (at inventory time) |
 | `swarm/` | Python runtime package: 46 `.py` files, incl. `taskstore.py`, `graph_quality.py`, `handover.py`, `telemetry.py`, `redact.py`, `_native.pyi`, `_native_loader.py`, `rust_scheduler.py`, `graph_planner.py`, `signal_detector.py`; plus `tools/` (39 files), `schemas/`, `substrate_mcp.json`, `_native.abi3.so` (1.2 MB, prebuilt) | `ls swarm/`, `ls swarm/tools/` |
 | `swarm/tools/` | 39 files: `a01_tools.py`–`a30_tools.py`, `batch_01_05.py`, `batch_06_10.py`, `batch_11_15.py`, `orch_registry_ping.py`, `shared_handover.py`, `shared_pool.py`, `shared_runtime.py`, `support.py` | `ls swarm/tools/` |
 | `scripts/` | 54 `.py` files incl. `swarm_run.py` (150 KB), `build_agents.py` (75 KB), `orch_plan.py`, `orch_status.py`, `arch_adr.py`, `arch_contract_check.py`; 45 TS twins in `scripts/ts/` (same stems); shell gates `ci_build_wheel.sh`, `ci_cargo_deny.sh`, `ci_host_facts.sh`, `ci_parity_rust.sh`, `ci_rust_toolchain.sh`, `ci_scheduler_rust.sh` | `ls scripts/`, `ls scripts/ts/` |
 | `omp/` | TypeScript host extension: `package.json` (`"omp": { "extensions": ["./src/index.ts"] }`), `src/` (14 files incl. `index.ts`, `hooks.ts`, `tools.ts`, `bridge.ts`), `test/` (22 test files + `fixtures/`), `agents/` (30 files), `skills/` (407 dirs) | `omp/package.json`, `ls omp/src omp/test`, `ls omp/agents \| wc -l`, `ls omp/skills \| wc -l` |
 | `agents/` | 30 agent specs `A01-orchestrator.md` … `A30-custody-compliance.md` | `ls agents/` |
 | `agents.json` | Manifest, 2.5 MB; top-level keys `schema` (`swarm.manifest.v1`), `version` `1.0.0`, `defaults`, `tool_contract`, `capability_policy`, `shared_baseline`, `shared_tools`, `agents` (array of 30) | `jq` on `agents.json` |
-| `python/` | `gsd_orchestrator/`, `orchestrator/` (`pool.py`, `decomposer.py`), `tests/` | `ls -R python/` |
+| `python/` | `gsd_orchestrator/`, `tests/`; `orchestrator/` (`pool.py` `OrchestrationPool`/`classify_error`, `decomposer.py` `TaskDecomposer`) DELETED in U23 — no longer importable, no drop-in replacement in `swarm/graph_planner.py` (planning/frontier only) | `ls -R python/` (at inventory time) |
 | `python_tools/` | `decomposition.py`, `orchestration.py`, `validation.py`, `states.py`, `gsd_integration.py` | `ls python_tools/` |
 | `hooks/` | `autonomous_run.py`, `user_prompt_submit.py`, `on_a01_complete.py` | `ls hooks/` |
 | `tests/` | 225 `test_*.py` at top level (`find tests -name 'test_*.py'` = 246 incl. subdirs), `ts/` (3 files), `parity/`, `typecheck/`, `perf/`, `fixtures/` (incl. `classifier_prompts.json`, `omp_plugin_harness.py`) | `ls tests/`, `find tests` |
@@ -145,7 +145,9 @@ Discovered symbols (all observed via `grep` on the named files):
   `SubagentPool` (47), `rust_dispatch(subtask, rust_pool, rust_mod)` (177),
   `gsd_submit_task` (204), `gsd_collect_results` (218);
   `python/orchestrator/pool.py` ("Port of swarm classifier for pool
-  errors", line 343); `python/orchestrator/decomposer.py`.
+  errors", line 343); `python/orchestrator/decomposer.py` — both
+  DELETED in U23, not importable; `classify_error` survives only as
+  `swarm.errors.classify`, and `graph_planner` has no pool semantics.
 - **Concurrency (Rust)**: `crates/concurrency/src/execution.rs` `ThreadPool`,
   `ConcurrencyConfig`, `SubTask`, `SubTicket<T>`, `CancelToken` (lines
   205–416); `crates/gsd-scheduler/src/` `scheduler.rs`, `dag.rs`,
