@@ -50,6 +50,18 @@ defmodule SwarmControl.BootTest do
     end
   end
 
+  test "decode_version/1 returns the typed handshake schema" do
+    assert Boot.decode_version(@valid_version) == {:ok, %{api: "swarm.nif.v1", crate: "0.1.0"}}
+    assert Boot.decode_version(%{api: "swarm.nif.v1", crate: "9.9.9"}) == {:ok, %{api: "swarm.nif.v1", crate: "9.9.9"}}
+
+    for bad <- [nil, %{}, %{"api" => "v0", "crate" => "1"}, %{"api" => "swarm.nif.v1", "crate" => "  "}, "not a map"] do
+      assert Boot.decode_version(bad) == {:error, :version_mismatch}
+      assert Boot.validate_version(bad) == {:error, :version_mismatch}
+    end
+
+    assert Boot.validate_version(@valid_version) == :ok
+  end
+
   test "token requirement fails closed when enabled and token is empty" do
     assert Boot.validate(require_token: true, token: "", version_payload: @valid_version) ==
              {:error, :token_required}
