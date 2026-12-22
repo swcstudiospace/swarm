@@ -25,6 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from .control_mutation_guard import ControlMutationGuardError, require_signed_control_mutation
@@ -298,8 +299,24 @@ class PhoenixClient:
                         ErrorCode.E_POLICY,
                         f"control mutation refused: {action!r}->{validated_project!r}: replayed",
                         action=action, target=validated_project, reason="replayed")
-                self._consumed_mutation_sigs[sig] = time.time() + 360.0
+                self._consumed_mutation_sigs[sig] = self._mutation_expiry(verified)
         return verified
+
+    @staticmethod
+    def _mutation_expiry(signed: dict[str, Any]) -> float:
+        # Expiry is issued_at + freshness(300s) + skew(60s) — the same
+        # instant the server prunes — not consumption time + 360s, which
+        # would drop the client-side recall up to 60s early for a
+        # future-dated (within-skew) entry.
+        raw = signed.get("issued_at") if isinstance(signed, dict) else None
+        if isinstance(raw, str):
+            try:
+                issued = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                if issued.tzinfo is not None:
+                    return issued.astimezone(timezone.utc).timestamp() + 360.0
+            except ValueError:
+                pass
+        return time.time() + 360.0
 
     def _prune_consumed_mutation_sigs(self) -> None:
         """Drop consumed sigs past their freshness expiry (bounded growth).
@@ -308,11 +325,13 @@ class PhoenixClient:
         window plus clock skew); a legacy plain set is treated as empty.
         """
         # Caller must hold _consumed_mutation_lock. A legacy plain set
-        # (assigned externally) is migrated, preserving its entries,
-        # instead of silently discarding them.
+        # (assigned externally) carries no issued_at, so no correct
+        # expiry can be derived for its entries: they are treated as
+        # empty rather than granted a fresh 360s on every migration.
+        # The server store remains authoritative for those entries.
         current = self._consumed_mutation_sigs
         if isinstance(current, (set, frozenset)):
-            current = {s: time.time() + 360.0 for s in current}
+            current = {}
             self._consumed_mutation_sigs = current
         if isinstance(current, dict):
             cutoff = time.time()
@@ -329,11 +348,9 @@ class PhoenixClient:
                     self._prune_consumed_mutation_sigs()
                     current = self._consumed_mutation_sigs
                     if not isinstance(current, dict):
-                        current = {s: time.time() + 360.0 for s in current} if isinstance(current, (set, frozenset)) else {}
+                        current = {}
                         self._consumed_mutation_sigs = current
-                    # Retain through the freshness window (300s) plus the 60s
-                    # future clock skew; after that the entry is expired anyway.
-                    current[sig] = time.time() + 360.0
+                    current[sig] = self._mutation_expiry(signed)
 
     def pause_project(
         self, project: str, *, mutation: Any = None, key: str | bytes | None = None,

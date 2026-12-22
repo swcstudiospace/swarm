@@ -163,14 +163,35 @@ def test_verified_mutation_anchors_through_hitl_client_seam(monkeypatch):
     (request,) = client.requests
     assert request.item_id == "control-mutation:stop:p1"
     assert request.approver == "operator-1"
-    # Proof binds the whole signed entry under the approver's own key,
-    # never the ledger/control keys alone.
-    assert request.approver_proof != approval_token(_LEDGER_KEY, "operator-1")
+    # Proof is exactly what the real store verifies:
+    # approval_token(ledger_key, approver) (F-80/F-81).
+    assert request.approver_proof == approval_token(_LEDGER_KEY, "operator-1")
     assert request.approver_proof != approval_token(_KEY, "operator-1")
     assert len(request.approver_proof) == 64
     assert request.answer == f"sigfp:{hashlib.sha256(signed['sig'].encode()).hexdigest()}"
     assert signed["sig"] not in request.answer
     assert request.idempotency_key.startswith("control-mutation:stop:p1:")
+
+
+def test_anchor_succeeds_against_real_hitl_store(tmp_path, monkeypatch):
+    # F-80: the minted proof must satisfy the real HitlLedgerStore.
+    monkeypatch.setenv("SWARM_CONTROL_MUTATION_APPROVER_KEY_IDS", f"operator-1:{hashlib.sha256(_APPROVER_KEY).hexdigest()[:16]}")
+    from swarm.hitl_ledger import HitlItem, HitlLedger
+    from swarm.hitl_ledger_store import HitlLedgerClient, HitlLedgerStore
+
+    store = HitlLedgerStore(
+        tmp_path / "hitl.jsonl", signing_key=_LEDGER_KEY,
+        authorized_approvers={"operator-1"}, migrator="operator-1",
+        migrator_proof=approval_token(_LEDGER_KEY, "operator-1"))
+    store.migrate_ledger(HitlLedger(items=[HitlItem(
+        id="control-mutation:stop:p1", phase="p", header="h", question="q",
+        why="w", options=[], default="", blocking=False)]))
+    signed = make_signed_control_mutation("stop", "p1", "operator-1", _iso(_now()), key=_KEY)
+    decision = anchor_signed_control_mutation(
+        signed, client=HitlLedgerClient(store), key=_KEY, ledger_key=_LEDGER_KEY,
+        approver_key=_APPROVER_KEY)
+    assert decision.approver == "operator-1"
+    assert decision.already_recorded is False
 
 
 def test_anchor_without_ledger_key_fails_closed_before_write():

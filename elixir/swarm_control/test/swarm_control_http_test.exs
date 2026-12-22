@@ -45,7 +45,11 @@ defmodule SwarmControl.HttpTest do
       :crypto.mac(:hmac, :sha256, mutation_key(), canonical)
       |> Base.encode16(case: :lower)
 
-    Map.merge(base, %{"key_id" => key_id, "sig" => sig})
+    approver_proof =
+      :crypto.mac(:hmac, :sha256, "test-approver-key-0123456789abcdef", canonical)
+      |> Base.encode16(case: :lower)
+
+    Map.merge(base, %{"key_id" => key_id, "sig" => sig, "approver_proof" => approver_proof})
   end
 
   defp signed_post(conn, path, action, project),
@@ -256,7 +260,11 @@ defmodule SwarmControl.HttpTest do
       :crypto.mac(:hmac, :sha256, mutation_key(), canonical)
       |> Base.encode16(case: :lower)
 
-    body = Map.merge(base, %{"key_id" => key_id, "sig" => sig})
+    approver_proof =
+      :crypto.mac(:hmac, :sha256, "test-approver-key-0123456789abcdef", canonical)
+      |> Base.encode16(case: :lower)
+
+    body = Map.merge(base, %{"key_id" => key_id, "sig" => sig, "approver_proof" => approver_proof})
     conn = post_json(authed_conn(), "/api/projects/#{project}/circuit/reset", body)
     assert json_response(conn, 200) == %{"reset" => true}
   end
@@ -294,8 +302,30 @@ defmodule SwarmControl.HttpTest do
       :crypto.mac(:hmac, :sha256, mutation_key(), canonical)
       |> Base.encode16(case: :lower)
 
-    body = Map.merge(base, %{"key_id" => key_id, "sig" => sig})
+    approver_proof =
+      :crypto.mac(:hmac, :sha256, "test-approver-key-0123456789abcdef", canonical)
+      |> Base.encode16(case: :lower)
+
+    body = Map.merge(base, %{"key_id" => key_id, "sig" => sig, "approver_proof" => approver_proof})
     conn = post_json(authed_conn(), "/api/projects/#{project}/circuit/reset", body)
     assert json_response(conn, 200) == %{"reset" => true}
+  end
+
+  test "control-key holder naming an approver without its proof is refused (F-82)" do
+    project = "forged_approver_project"
+    body = signed_body("pause", project)
+    forged = Map.put(body, "approver_proof", String.duplicate("0", 64))
+    conn = post_json(authed_conn(), "/api/projects/#{project}/pause", forged)
+
+    assert json_response(conn, 403) == %{
+             "error" => "control mutation refused: bad-approver-proof"
+           }
+
+    conn =
+      post_json(authed_conn(), "/api/projects/#{project}/pause", Map.delete(body, "approver_proof"))
+
+    assert json_response(conn, 403) == %{
+             "error" => "control mutation refused: missing-approver_proof"
+           }
   end
 end

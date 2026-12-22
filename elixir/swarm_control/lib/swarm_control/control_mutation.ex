@@ -17,8 +17,9 @@ defmodule SwarmControl.ControlMutationSeen do
   path (shared filesystem) likewise share consumed signatures; replicas
   pointed at disjoint paths lose cross-replica recall, so deployments
   must share the path. A failed persist (or a contended lock) fails
-  closed (`replay-store-unavailable`) without consuming. The default
-  per-host XDG path is single-replica only: multi-replica deployments
+  closed (`replay-store-unavailable`) without consuming. With no
+  configured path the per-host XDG default (`default_seen_path/0`) is
+  used. That default is single-replica only: multi-replica deployments
   MUST configure a shared `SWARM_CONTROL_MUTATION_SEEN_PATH`, or a
   captured signed POST replayed to a disjoint replica will not be
   recognised there within its freshness window. On load the file is
@@ -445,9 +446,9 @@ defmodule SwarmControl.ControlMutationSeen do
     end
   end
 
-  # F-72: fail closed without an explicitly configured (shared) store.
-  # No per-host default: a captured signed dict replayed to a replica
-  # with a disjoint default store would not be recognised there.
+  # Configured (shared) path if set, else the per-host XDG default.
+  # Multi-replica deployments must configure a shared path explicitly;
+  # the per-host default cannot recall signatures consumed elsewhere.
   defp seen_path do
     configured =
       Application.get_env(:swarm_control, :control_mutation_seen_path) ||
@@ -455,7 +456,7 @@ defmodule SwarmControl.ControlMutationSeen do
 
     case configured do
       path when is_binary(path) and path != "" -> path
-      _other -> nil
+      _other -> default_seen_path()
     end
   end
 
@@ -512,7 +513,7 @@ defmodule SwarmControl.ControlMutation do
   @max_age_seconds 300
   @clock_skew_seconds 60
   @signed_fields ["action", "target", "approver", "issued_at"]
-  @allowed_fields @signed_fields ++ ["key_id", "sig"]
+  @allowed_fields @signed_fields ++ ["key_id", "sig", "approver_proof"]
   @weak_keys ["dev-insecure-key", "test", "secret", "password", "changeme",
               "test-signing-key", "insecure", "default", "example",
               "u40-ephemeral-key-0123456789ab",
@@ -556,6 +557,7 @@ defmodule SwarmControl.ControlMutation do
          {:ok, body} <- body_params(conn),
          :ok <- validate_fields(body, project, expected_action),
          :ok <- verify_signature(body, key),
+         :ok <- check_approver(body),
          {:ok, issued_at} <- verify_freshness(body),
          :ok <- consume(body["sig"], issued_at) do
       assign(conn, :control_mutation_sig, body["sig"])
@@ -657,6 +659,72 @@ defmodule SwarmControl.ControlMutation do
       true ->
         {:error, "tampered"}
     end
+  end
+
+  # The approver name inside the shared-key HMAC is self-asserted, so
+  # execution additionally requires approver_proof: HMAC of the same
+  # canonical entry under the approver's own key, verified against the
+  # server-registered key for that approver (`:control_mutation_approver_keys`
+  # config map, or env SWARM_CONTROL_MUTATION_APPROVER_KEYS="name:key,...").
+  # A holder of only SWARM_CONTROL_MUTATION_KEY cannot mint it for a victim.
+  defp check_approver(body) do
+    approver = if is_binary(body["approver"]), do: String.trim(body["approver"]), else: ""
+    proof = if is_binary(body["approver_proof"]), do: String.trim(body["approver_proof"]), else: ""
+
+    case approver_key(approver) do
+      nil ->
+        {:error, "missing-approver-key"}
+
+      key ->
+        expected =
+          :crypto.mac(:hmac, :sha256, key, canonical_bytes(body))
+          |> Base.encode16(case: :lower)
+
+        if Regex.match?(~r/\A[0-9a-f]{64}\z/, proof) and
+             Plug.Crypto.secure_compare(proof, expected),
+           do: :ok,
+           else: {:error, "bad-approver-proof"}
+    end
+  end
+
+  defp approver_key(approver) do
+    configured = Application.get_env(:swarm_control, :control_mutation_approver_keys)
+
+    from_map =
+      case configured do
+        %{} = map -> map[approver]
+        _other -> nil
+      end
+
+    key =
+      from_map ||
+        parse_approver_keys_env(System.get_env("SWARM_CONTROL_MUTATION_APPROVER_KEYS"))[approver]
+
+    case key do
+      key when is_binary(key) ->
+        trimmed = String.trim(key)
+        if trimmed != "", do: trimmed, else: nil
+
+      _other ->
+        nil
+    end
+  end
+
+  defp parse_approver_keys_env(nil), do: %{}
+
+  defp parse_approver_keys_env(raw) do
+    raw
+    |> String.split(",")
+    |> Enum.reduce(%{}, fn entry, acc ->
+      case String.split(entry, ":", parts: 2) do
+        [name, key] ->
+          name = String.trim(name)
+          if name != "", do: Map.put(acc, name, String.trim(key)), else: acc
+
+        _other ->
+          acc
+      end
+    end)
   end
 
   defp expected_sig(body, key) do

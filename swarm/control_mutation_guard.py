@@ -81,7 +81,7 @@ _HEXDIGITS = frozenset("0123456789abcdef")
 #: control-mutation entry: stripped at signing, refused at verification.
 _SIGNED_FIELDS = ("action", "target", "approver", "issued_at")
 _SIGNED_FIELD_SET = frozenset(_SIGNED_FIELDS)
-_ENVELOPE_FIELDS = frozenset({"key_id", "sig"})
+_ENVELOPE_FIELDS = frozenset({"key_id", "sig", "approver_proof"})
 #: Default freshness window for ``issued_at`` (seconds); entries older than
 #: this (or issued more than the clock skew in the future) are refused.
 CONTROL_MUTATION_MAX_AGE_SECONDS = 300.0
@@ -250,7 +250,7 @@ def _validate_fields(mutation: Any) -> tuple[str, str]:
 def _canonical_entry(mutation: dict[str, Any]) -> dict[str, Any]:
     """Signed/envelope fields with string values stripped (the signed form)."""
     out: dict[str, Any] = {}
-    for k in (*_SIGNED_FIELDS, "key_id", "sig"):
+    for k in (*_SIGNED_FIELDS, "key_id", "sig", "approver_proof"):
         if k in mutation:
             value = mutation[k]
             out[k] = _trim(value) if isinstance(value, str) else value
@@ -341,7 +341,18 @@ def _signature(mutation: dict[str, Any], key_bytes: bytes) -> str:
     return hmac.new(key_bytes, canonical_control_mutation_bytes(mutation), hashlib.sha256).hexdigest()
 
 
-def sign_control_mutation(mutation: dict[str, Any], *, key: str | bytes | None = None) -> dict[str, Any]:
+def _approver_key_bytes(approver_key: str | bytes) -> bytes:
+    return (
+        _trim(approver_key).encode("utf-8") if isinstance(approver_key, str)
+        else _trim(approver_key.decode("utf-8", "surrogateescape")).encode(
+            "utf-8", "surrogateescape").strip() if isinstance(approver_key, bytes)
+        else b"")
+
+
+def sign_control_mutation(
+    mutation: dict[str, Any], *, key: str | bytes | None = None,
+    approver_key: str | bytes | None = None,
+) -> dict[str, Any]:
     """Return a signed copy of ``mutation`` (input is not mutated; any old sig is dropped)."""
     action, target = _validate_fields(mutation)
     if _parse_issued_at(_canonical_str(mutation, "issued_at")) is None:
@@ -357,17 +368,30 @@ def sign_control_mutation(mutation: dict[str, Any], *, key: str | bytes | None =
     signed = {k: _trim(mutation[k]) for k in _SIGNED_FIELDS if k in mutation}
     signed["key_id"] = hashlib.sha256(key_bytes).hexdigest()[:16]
     signed["sig"] = _signature(signed, key_bytes)
+    if approver_key is not None:
+        approver_bytes = _approver_key_bytes(approver_key)
+        if not approver_bytes:
+            raise ControlMutationGuardError(
+                ErrorCode.E_DEP,
+                "fail-closed: a non-empty approver key is required to mint approver_proof",
+                action=action, target=target, reason="missing-approver-key")
+        # Envelope (not part of the control-key signature): HMAC of the
+        # canonical entry under the approver's own key. The Elixir plug
+        # verifies it against the server-registered approver key, so a
+        # holder of only the shared control key cannot frame an approver.
+        signed["approver_proof"] = hmac.new(
+            approver_bytes, canonical_control_mutation_bytes(signed), hashlib.sha256).hexdigest()
     return signed
 
 
 def make_signed_control_mutation(
     action: str, target: str, approver: str, issued_at: str, *,
-    key: str | bytes | None = None,
+    key: str | bytes | None = None, approver_key: str | bytes | None = None,
 ) -> dict[str, Any]:
     """Build and sign a well-formed control-mutation entry."""
     return sign_control_mutation(
         {"action": action, "target": target, "approver": approver, "issued_at": issued_at},
-        key=key)
+        key=key, approver_key=approver_key)
 
 
 def _verify_reason(
@@ -528,13 +552,17 @@ def anchor_signed_control_mutation(
     idempotency key derived from action+target+signature, so
     re-anchoring the same entry is a deduped no-op). ``approver`` defaults
     to the entry's bound approver. The item must already exist in the
-    store (the seam's inherited constraint). The approver proof is minted
-    with the HITL ledger key (``ledger_key``, alias ``signing_key``) —
-    never the control-mutation key and never extracted from the client,
-    so the two dedicated keys stay separate; without it this fails
-    closed (``missing-ledger-key``) before any write.
+    store (the seam's inherited constraint). The approver proof recorded
+    is ``approval_token(ledger_key, approver)`` — the exact credential
+    ``HitlLedgerStore.record_answer`` verifies — minted with the HITL
+    ledger key (``ledger_key``, alias ``signing_key``), never extracted
+    from the client; without it this fails closed
+    (``missing-ledger-key``) before any write. The approver's own key is
+    separately verified against the trusted fingerprint registry below
+    before any proof is minted, so this helper cannot be used by a
+    control/ledger-key holder alone to anchor as another approver.
     """
-    from .hitl_ledger_store import AnswerRequest
+    from .hitl_ledger_store import AnswerRequest, approval_token
 
     verified = require_signed_control_mutation(signed_mutation, key=key, consumed_sigs=consumed_sigs)
     bound_approver = _canonical_str(verified, "approver")
@@ -572,11 +600,7 @@ def anchor_signed_control_mutation(
             "(pass approver_key explicitly); the control-mutation and "
             "ledger keys are never substituted for it",
             action=action, target=target, reason="missing-approver-key")
-    approver_bytes = (
-        _trim(approver_key).encode("utf-8") if isinstance(approver_key, str)
-        else _trim(approver_key.decode("utf-8", "surrogateescape")).encode(
-            "utf-8", "surrogateescape").strip() if isinstance(approver_key, bytes)
-        else b"")
+    approver_bytes = _approver_key_bytes(approver_key)
     if not approver_bytes:
         raise ControlMutationGuardError(
             ErrorCode.E_DEP,
@@ -610,8 +634,11 @@ def anchor_signed_control_mutation(
             ErrorCode.E_POLICY,
             "approver key does not match the registered fingerprint for the bound approver",
             action=action, target=target, reason="approver-key-mismatch")
-    proof = hmac.new(
-        approver_bytes, canonical_control_mutation_bytes(verified), hashlib.sha256).hexdigest()
+    # The real store verifies approver_proof as
+    # approval_token(ledger_key, approver); mint exactly that (the
+    # approver-key fingerprint check above gates this helper, and the
+    # ledger key is therefore used for the proof, not merely checked).
+    proof = approval_token(ledger_bytes, who)
     # F-72: full-length (non-credential) fingerprint of the sig, never the
     # reusable sig itself and never a truncated prefix.
     sig_fp = hashlib.sha256(sig.encode("utf-8")).hexdigest()

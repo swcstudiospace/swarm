@@ -1,6 +1,8 @@
 """PhoenixClient against an in-process stub that speaks the control-plane route contract."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import secrets
 import threading
@@ -12,6 +14,7 @@ import pytest
 
 from swarm.control_mutation_guard import (
     ControlMutationGuardError,
+    canonical_control_mutation_bytes,
     make_signed_control_mutation,
     require_signed_control_mutation,
 )
@@ -20,6 +23,7 @@ from swarm.phoenix_client import DEFAULT_URL, PhoenixClient
 
 TOKEN = "s3cret"
 _MUTATION_KEY = secrets.token_hex(32).encode()
+_APPROVER_KEY = secrets.token_hex(32).encode()
 
 
 def _ts(offset_seconds: float = 0) -> str:
@@ -94,6 +98,14 @@ class Stub(BaseHTTPRequestHandler):
             except ControlMutationGuardError as exc:
                 self._send(403, {"error": f"control mutation refused: {exc.reason}"})
                 return
+            # Mirror the Elixir plug: when an approver_proof is carried it
+            # must verify under the approver's own key (F-82).
+            if isinstance(body, dict) and body.get("approver_proof") is not None:
+                expected = hmac.new(
+                    _APPROVER_KEY, canonical_control_mutation_bytes(body), hashlib.sha256).hexdigest()
+                if not hmac.compare_digest(str(body["approver_proof"]), expected):
+                    self._send(403, {"error": "control mutation refused: bad-approver-proof"})
+                    return
         if self.path.endswith("/circuit/reset"):
             self._send(200, {"reset": True})
         elif self.path.endswith("/pause"):
@@ -181,10 +193,11 @@ def test_delete_project_circuit_and_reset(client):
 
 def test_pause_and_stop_accept_signed_entries(client):
     pause = make_signed_control_mutation(
-        "pause", "p1", "operator-1", _ts(), key=_MUTATION_KEY)
+        "pause", "p1", "operator-1", _ts(), key=_MUTATION_KEY, approver_key=_APPROVER_KEY)
     assert client.pause_project("p1", mutation=pause, key=_MUTATION_KEY)["state"] == "paused"
     assert Stub.seen[-1][3]["sig"] == pause["sig"]
-    assert set(Stub.seen[-1][3]) == {"action", "target", "approver", "issued_at", "key_id", "sig"}
+    assert Stub.seen[-1][3]["approver_proof"] == pause["approver_proof"]
+    assert set(Stub.seen[-1][3]) == {"action", "target", "approver", "issued_at", "key_id", "sig", "approver_proof"}
     stop = make_signed_control_mutation(
         "stop", "p1", "operator-1", _ts(60), key=_MUTATION_KEY)
     assert client.stop_project("p1", mutation=stop, key=_MUTATION_KEY)["state"] == "stopped"
@@ -312,6 +325,28 @@ def test_inflight_reservation_refuses_concurrent_replay_before_http(client):
     assert excinfo.value.reason == "replayed"
     assert len(Stub.seen) == seen_before
     assert signed["sig"] in client._consumed_mutation_sigs  # never released (F-70)
+
+
+def test_forged_approver_proof_refused_by_server(client):
+    # F-82: control-key signature alone, naming the approver, is not
+    # enough server-side when the approver proof is forged.
+    forged = make_signed_control_mutation(
+        "pause", "p1", "operator-1", _ts(), key=_MUTATION_KEY, approver_key=b"wrong-approver-key-0123456789")
+    with pytest.raises(SwarmError) as excinfo:
+        client.pause_project("p1", mutation=forged, key=_MUTATION_KEY)
+    assert excinfo.value.code is ErrorCode.E_POLICY
+
+
+def test_consumed_expiry_derives_from_issued_at_not_consumption(client):
+    # F-84: a +60s (within-skew) entry retires at issued+360, not now+360.
+    signed = make_signed_control_mutation("pause", "p1", "operator-1", _ts(60), key=_MUTATION_KEY)
+    issued = datetime.fromisoformat(signed["issued_at"].replace("Z", "+00:00")).timestamp()
+    assert client.pause_project("p1", mutation=signed, key=_MUTATION_KEY)["state"] == "paused"
+    assert client._consumed_mutation_sigs[signed["sig"]] == issued + 360.0
+    # Legacy plain-set entries get no fresh 360s migration (treated empty).
+    client._consumed_mutation_sigs = {"legacy-sig"}
+    client._prune_consumed_mutation_sigs()
+    assert client._consumed_mutation_sigs == {}
 
 
 def test_trigger_tolerates_existing_thread_and_returns_identity(client):
