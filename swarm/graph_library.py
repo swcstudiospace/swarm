@@ -164,11 +164,65 @@ def read_archive(root: str | Path) -> list[GraphShape]:
 
 
 def _normalize_mix(archetype_mix: Mapping[str, int] | Counter[str] | list[str] | tuple[str, ...]) -> Counter[str]:
-    if isinstance(archetype_mix, Counter):
-        return Counter({k: int(v) for k, v in archetype_mix.items()})
+    # Bounded and validated: an attacker-controlled mix is never iterated
+    # beyond _MAX_TRANSPORT_ITEMS items (len() is not trusted -- islice is
+    # authoritative), tokens are bounded archetype strings, and mapping
+    # counts are finite non-negative integers at most _MAX_COUNT. Raises
+    # PriorGraphInputError (resolved at call time; defined below).
     if isinstance(archetype_mix, Mapping):
-        return Counter({str(k): int(v) for k, v in archetype_mix.items()})
-    return Counter(archetype_mix)
+        try:
+            items = tuple(itertools.islice(archetype_mix.items(), _MAX_TRANSPORT_ITEMS + 1))
+        except Exception as exc:
+            raise PriorGraphInputError(
+                f"similarity: archetype_mix must be a mapping of archetype counts: {type(exc).__name__}"
+            ) from exc
+        if len(items) > _MAX_TRANSPORT_ITEMS:
+            raise PriorGraphInputError(
+                f"similarity: archetype_mix exceeds the maximum item count ({_MAX_TRANSPORT_ITEMS})"
+            )
+        mix: Counter[str] = Counter()
+        for item in items:
+            try:
+                key, value = item
+            except (TypeError, ValueError) as exc:
+                raise PriorGraphInputError("similarity: archetype_mix must be a mapping of archetype counts") from exc
+            if not _is_bounded_token(key, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
+                raise PriorGraphInputError(
+                    f"similarity: archetype_mix key must be a string of at most {_MAX_ARCHETYPE_LENGTH} "
+                    f"identifier characters ([A-Za-z0-9._@:-]), got {_safe_repr(key)}"
+                )
+            if not _finite_nonneg_number(value) or (isinstance(value, float) and not value.is_integer()):
+                raise PriorGraphInputError(
+                    f"similarity: archetype_mix count for {_safe_repr(key)} must be a finite non-negative "
+                    f"integer at most {_MAX_COUNT}, got {_safe_repr(value)}"
+                )
+            mix[key] += int(value)
+            if mix[key] > _MAX_COUNT:
+                raise PriorGraphInputError(
+                    f"similarity: archetype_mix count for {_safe_repr(key)} must be at most {_MAX_COUNT}"
+                )
+        return mix
+    if isinstance(archetype_mix, (str, bytes)) or not isinstance(archetype_mix, Iterable):
+        raise PriorGraphInputError(
+            f"similarity: archetype_mix must be a mapping or sequence, got {type(archetype_mix).__name__}"
+        )
+    try:
+        tokens = tuple(itertools.islice(archetype_mix, _MAX_TRANSPORT_ITEMS + 1))
+    except Exception as exc:
+        raise PriorGraphInputError(
+            f"similarity: archetype_mix must be a sequence of archetype tokens: {type(exc).__name__}"
+        ) from exc
+    if len(tokens) > _MAX_TRANSPORT_ITEMS:
+        raise PriorGraphInputError(
+            f"similarity: archetype_mix exceeds the maximum item count ({_MAX_TRANSPORT_ITEMS})"
+        )
+    for token in tokens:
+        if not _is_bounded_token(token, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
+            raise PriorGraphInputError(
+                f"similarity: archetype_mix token must be a string of at most {_MAX_ARCHETYPE_LENGTH} "
+                f"identifier characters ([A-Za-z0-9._@:-]), got {_safe_repr(token)}"
+            )
+    return Counter(tokens)
 
 
 @dataclass(frozen=True)
@@ -419,17 +473,31 @@ def _materialize(value: Any, operation: str, what: str, max_items: int) -> tuple
     an unbounded iterable), so a huge or infinite transport iterable fails
     loudly instead of consuming unbounded memory/CPU.
     """
-    if value is None or isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+    if value is None or isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Iterable):
         raise PriorGraphRecordError(
             f"{operation}: transport returned malformed {what}: {_safe_repr(value)}"
         )
     try:
-        items = tuple(itertools.islice(value, max_items + 1))
+        iterator = iter(value)
+    except Exception as exc:
+        raise PriorGraphRecordError(
+            f"{operation}: transport returned malformed {what}: {_safe_repr(value)}"
+        ) from exc
+    try:
+        items = tuple(itertools.islice(iterator, max_items + 1))
     except Exception as exc:
         raise PriorGraphRecordError(
             f"{operation}: transport returned malformed {what}: {_safe_repr(value)}"
         ) from exc
     if len(items) > max_items:
+        # Close an early-stopped generator promptly so its finally blocks
+        # run now instead of at GC; a no-op for list/tuple iterators.
+        close = getattr(iterator, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
         raise PriorGraphRecordError(
             f"{operation}: transport returned more than {max_items} {what} "
             "(exceeds the requested limit / maximum)"
@@ -471,7 +539,12 @@ def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
     """
     if not isinstance(record, Mapping):
         raise PriorGraphRecordError(f"prior-graph record must be a mapping, got {type(record).__name__}")
-    keys = set(record.keys())
+    try:
+        keys = set(itertools.islice(record.keys(), len(_PRIOR_RECORD_KEYS) + 1))
+    except Exception as exc:
+        raise PriorGraphRecordError(
+            f"prior-graph record fields must be exactly {sorted(_PRIOR_RECORD_KEYS)}"
+        ) from exc
     if keys != _PRIOR_RECORD_KEYS:
         raise PriorGraphRecordError(
             f"prior-graph record fields must be exactly {sorted(_PRIOR_RECORD_KEYS)}, got {sorted(keys, key=_safe_repr)}"
@@ -489,10 +562,21 @@ def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
     archetypes_raw = record["archetypes"]
     if not isinstance(archetypes_raw, Mapping):
         raise PriorGraphRecordError("prior-graph record: archetypes must be a mapping")
-    if len(archetypes_raw) > _MAX_TRANSPORT_ITEMS:
+    try:
+        archetypes_len = len(archetypes_raw)
+    except Exception as exc:
+        raise PriorGraphRecordError("prior-graph record: archetypes must be a mapping") from exc
+    if archetypes_len > _MAX_TRANSPORT_ITEMS:
+        raise PriorGraphRecordError("prior-graph record: archetypes exceeds the maximum item count")
+    # islice is authoritative: a Mapping subclass can lie about __len__.
+    try:
+        archetype_items = tuple(itertools.islice(archetypes_raw.items(), _MAX_TRANSPORT_ITEMS + 1))
+    except Exception as exc:
+        raise PriorGraphRecordError("prior-graph record: archetypes must be a mapping") from exc
+    if len(archetype_items) > _MAX_TRANSPORT_ITEMS:
         raise PriorGraphRecordError("prior-graph record: archetypes exceeds the maximum item count")
     archetypes: dict[str, int] = {}
-    for key, value in archetypes_raw.items():
+    for key, value in archetype_items:
         if not _is_bounded_token(key, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
             raise PriorGraphRecordError(
                 "prior-graph record: archetype key must be a string of at most "
@@ -504,24 +588,45 @@ def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
     wave_raw = record["wave_sizes"]
     if not isinstance(wave_raw, (list, tuple)):
         raise PriorGraphRecordError("prior-graph record: wave_sizes must be a list of ints")
-    if len(wave_raw) > _MAX_TRANSPORT_ITEMS:
+    try:
+        wave_len = len(wave_raw)
+    except Exception as exc:
+        raise PriorGraphRecordError("prior-graph record: wave_sizes must be a list of ints") from exc
+    if wave_len > _MAX_TRANSPORT_ITEMS:
         raise PriorGraphRecordError("prior-graph record: wave_sizes exceeds the maximum item count")
-    wave_sizes = tuple(_nonneg_int(v, "wave_sizes[]") for v in wave_raw)
+    try:
+        wave_items = tuple(itertools.islice(wave_raw, _MAX_TRANSPORT_ITEMS + 1))
+    except Exception as exc:
+        raise PriorGraphRecordError("prior-graph record: wave_sizes must be a list of ints") from exc
+    if len(wave_items) > _MAX_TRANSPORT_ITEMS:
+        raise PriorGraphRecordError("prior-graph record: wave_sizes exceeds the maximum item count")
+    wave_sizes = tuple(_nonneg_int(v, "wave_sizes[]") for v in wave_items)
     outcome_raw = record["outcome"]
     if not isinstance(outcome_raw, Mapping):
         raise PriorGraphRecordError("prior-graph record: outcome must be a mapping with string keys")
-    if len(outcome_raw) > _MAX_TRANSPORT_ITEMS:
+    try:
+        outcome_len = len(outcome_raw)
+    except Exception as exc:
+        raise PriorGraphRecordError("prior-graph record: outcome must be a mapping with string keys") from exc
+    if outcome_len > _MAX_TRANSPORT_ITEMS:
         raise PriorGraphRecordError("prior-graph record: outcome exceeds the maximum item count")
-    if not all(isinstance(k, str) for k in outcome_raw):
+    try:
+        outcome_items = tuple(itertools.islice(outcome_raw.items(), _MAX_TRANSPORT_ITEMS + 1))
+    except Exception as exc:
+        raise PriorGraphRecordError("prior-graph record: outcome must be a mapping with string keys") from exc
+    if len(outcome_items) > _MAX_TRANSPORT_ITEMS:
+        raise PriorGraphRecordError("prior-graph record: outcome exceeds the maximum item count")
+    outcome_dict = dict(outcome_items)
+    if not all(isinstance(k, str) for k in outcome_dict):
         raise PriorGraphRecordError("prior-graph record: outcome must be a mapping with string keys")
-    if set(outcome_raw) == {"status"} and outcome_raw["status"] == "unknown":
+    if set(outcome_dict) == {"status"} and outcome_dict["status"] == "unknown":
         outcome: dict[str, Any] = {"status": "unknown"}
     elif (
-        bool(outcome_raw)
-        and set(outcome_raw) <= _OUTCOME_COUNTER_KEYS
-        and all(_finite_nonneg_number(v) for v in outcome_raw.values())
+        bool(outcome_dict)
+        and set(outcome_dict) <= _OUTCOME_COUNTER_KEYS
+        and all(_finite_nonneg_number(v) for v in outcome_dict.values())
     ):
-        outcome = dict(outcome_raw)
+        outcome = dict(outcome_dict)
     else:
         raise PriorGraphRecordError(
             'prior-graph record: outcome must be {"status": "unknown"} or a non-empty mapping '
@@ -562,8 +667,40 @@ def _validate_shape_strict(shape: Any, operation: str) -> GraphShape:
                 f"{operation}: transport returned malformed GraphShape: "
                 f"{field_name} exceeds the maximum item count"
             )
+    # Bounded materialisation before shape_to_record copies: len() above is
+    # only a fast path -- a subclass can lie about __len__ while iterating
+    # millions, so islice caps are authoritative here too.
     try:
-        record = shape_to_record(shape)
+        archetypes_bounded = tuple(itertools.islice(shape.archetypes, _MAX_TRANSPORT_ITEMS + 1))
+        wave_bounded = tuple(itertools.islice(shape.wave_sizes, _MAX_TRANSPORT_ITEMS + 1))
+        if isinstance(shape.outcome, Mapping):
+            outcome_bounded = tuple(itertools.islice(shape.outcome.items(), _MAX_TRANSPORT_ITEMS + 1))
+        else:
+            outcome_bounded = tuple(itertools.islice(shape.outcome, _MAX_TRANSPORT_ITEMS + 1))
+    except Exception as exc:
+        raise PriorGraphRecordError(
+            f"{operation}: transport returned malformed GraphShape: {type(exc).__name__}"
+        ) from exc
+    if (
+        len(archetypes_bounded) > _MAX_TRANSPORT_ITEMS
+        or len(wave_bounded) > _MAX_TRANSPORT_ITEMS
+        or len(outcome_bounded) > _MAX_TRANSPORT_ITEMS
+    ):
+        raise PriorGraphRecordError(
+            f"{operation}: transport returned malformed GraphShape: "
+            "a field exceeds the maximum item count"
+        )
+    try:
+        outcome_dict = dict(outcome_bounded)
+        sanitized = GraphShape(
+            source=shape.source,
+            size=shape.size,
+            archetypes=archetypes_bounded,
+            wave_sizes=wave_bounded,
+            depth=shape.depth,
+            outcome=outcome_dict,
+        )
+        record = shape_to_record(sanitized)
     except (TypeError, ValueError, AttributeError) as exc:
         raise PriorGraphRecordError(
             f"{operation}: transport returned malformed GraphShape: {exc}"
@@ -613,6 +750,7 @@ class PriorGraphSimilarityRequest:
         _check_limit(self.limit, "similarity")
         if not isinstance(self.archetype_mix, (Mapping, Counter, list, tuple)):
             raise PriorGraphInputError(f"similarity: archetype_mix must be a mapping or sequence, got {type(self.archetype_mix).__name__}")
+        _normalize_mix(self.archetype_mix)
         try:
             _band_range(self.size_band)
         except (ValueError, TypeError, KeyError) as exc:
@@ -669,6 +807,7 @@ def _check_similarity_request(request: Any) -> PriorGraphSimilarityRequest:
     _check_limit(request.limit, "similarity")
     if not isinstance(request.archetype_mix, (Mapping, Counter, list, tuple)):
         raise PriorGraphInputError(f"similarity: archetype_mix must be a mapping or sequence, got {type(request.archetype_mix).__name__}")
+    _normalize_mix(request.archetype_mix)
     try:
         _band_range(request.size_band)
     except (ValueError, TypeError, KeyError) as exc:
@@ -789,6 +928,8 @@ class PriorGraphClient:
                 or (isinstance(hit.score, float) and not math.isfinite(hit.score))
             ):
                 raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(hit.score)}")
+            if hit.score < 0:
+                raise PriorGraphRecordError(f"similarity: hit score must be non-negative, got {_safe_repr(hit.score)}")
             try:
                 score = float(hit.score)
             except (OverflowError, ValueError) as exc:

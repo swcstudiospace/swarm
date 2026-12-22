@@ -1,22 +1,20 @@
 {
-  "briefHash": "511e608f23dede320a801a58119b5733552cbda2f6bd4a661ed8f0d94e016735",
+  "briefHash": "ab788511e468e95ef8a96999a2ca3415b76fa0ffec715cb4db32091cadf44319",
   "verdict": {
-    "briefHash": "511e608f23dede320a801a58119b5733552cbda2f6bd4a661ed8f0d94e016735",
+    "briefHash": "ab788511e468e95ef8a96999a2ca3415b76fa0ffec715cb4db32091cadf44319",
     "repo": "swcstudiospace/swarm",
     "pr": 193,
-    "headSha": "96f5db0c04a6d60ae19305522559f157b58c5533",
+    "headSha": "4af747a2574f1187dfe90709d23ab72f1c79c7e3",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 3.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 1,
+      "openMinors": 3,
       "openNits": 0,
-      "minorDeduction": 0.5,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 1.5,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
@@ -27,16 +25,58 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 193,
-        "headSha": "96f5db0c04a6d60ae19305522559f157b58c5533",
+        "headSha": "4af747a2574f1187dfe90709d23ab72f1c79c7e3",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/graph_library.py"
         },
-        "title": "Per-record numeric magnitude is unbounded despite the new count caps: _nonneg_int and _finite_nonneg_number (int branch) accept arbitrarily large ints for size/depth/archetypes/wave_sizes/outcome, and",
-        "body": "Per-record numeric magnitude is unbounded despite the new count caps: _nonneg_int and _finite_nonneg_number (int branch) accept arbitrarily large ints for size/depth/archetypes/wave_sizes/outcome, and _shape_sort_key repr()s outcome values and _score does arithmetic on them. A single well-formed shape therefore bypasses _MAX_LIMIT/_MAX_TRANSPORT_ITEMS and causes CPU/memory exhaustion during validation, scoring or sorting.\n\nChain: 1) Attacker controls/compromises the prior-graph transport or seeds one record (future live wire, less-trusted tenant record). 2) Attacker returns exactly one GraphShape/record, well within the 1000-item/limit cap, but with huge-magnitude ints, e.g. size/depth/archetype/wave values of 10**100000+ or outcome={'passed': 10**100000+} (wire JSON numbers parse to Python big ints). 3) _materialize's islice cap and request.limit checks pass because the count is 1. 4) record_to_shape/_nonneg_int/_finite_nonneg_number accept them (only >=0 checked, no upper bound), _validated_ranked recomputes _score with big-int arithmetic, and similarity/find_nearest build _shape_sort_key including repr(huge_int) for outcome. 5) The swarm process burns CPU/memory converting, multiplying and sorting million-digit ints and hangs/OOMs — the count-bounded DoS mitigation is defeated by magnitude, which no single count/limit finding shows.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: _check_limit/_materialize bound collection cardinality to 1000 while _nonneg_int and the int branch of _finite_nonneg_number impose no maximum magnitude on any numeric field\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Length-before-copy caps in _validate_shape_strict/record_to_shape trust attacker-controlled __len__: a custom Mapping/sequence field reporting len<=1000 while iterating millions of items passes the ch",
+        "body": "Length-before-copy caps in _validate_shape_strict/record_to_shape trust attacker-controlled __len__: a custom Mapping/sequence field reporting len<=1000 while iterating millions of items passes the checks, then dict()/list() in shape_to_record and the archetypes/outcome loops in record_to_shape copy/iterate unboundedly (top-level record keys are also materialised via set(record.keys()) with no prior bound at all). The ExplodingOutcome test shows custom Mappings are in the threat model, but only honest __len__ is tested.\n\nChain: 1) Attacker controls a PriorGraphTransport response or fixture record producer (the boundary PriorGraphClient re-validation exists for) and returns a GraphShape whose archetypes/outcome is a Mapping subclass with __len__ returning 1 but __iter__/items yielding millions of entries, or a record Mapping with a huge key set. 2) _validate_shape_strict's len() checks pass (claimed O(1) refusal before copying) and _materialize's islice count cap passes because there is only 1 shape. 3) shape_to_record dict(shape.archetypes)/dict(shape.outcome) (or record_to_shape set(record.keys()) and the archetypes loop, whose bound is the same lying len check) unboundedly iterates and allocates the millions of entries before any effective cap runs. 4) CPU/memory exhaustion in the swarm process despite _MAX_TRANSPORT_ITEMS, defeating the len-before-copy mitigation no single count-cap finding shows.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: _validate_shape_strict comment claims oversized collections are refused after O(1) len() calls instead of unbounded dict()/list() copying, while tests/test_prior_graph_transport.py test_oversized_shape_collections_refused_before_copying uses a custom ExplodingOutcome Mapping, proving custom __len__/__iter__ objects are in scope yet only the honest-len case is covered\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "4af747a2574f1187dfe90709d23ab72f1c79c7e3",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "Deterministic source-first tie-breaking lets a planted equal-score record predictably win find_nearest/find_template selection: _shape_sort_key orders by source before size/archetypes/wave_sizes/depth",
+        "body": "Deterministic source-first tie-breaking lets a planted equal-score record predictably win find_nearest/find_template selection: _shape_sort_key orders by source before size/archetypes/wave_sizes/depth/outcome, and find_template now prefers the lexicographically smaller source on equal score. An attacker who can seed one well-formed record into the prior-graph store/transport only needs to tie the best score and choose source '0' (allowed by _SOURCE_TOKEN_RE) to be selected over every legitimate equal-score shape, steering the chosen template's size/depth/archetypes/waves. Score recomputation passes because the planted shape genuinely ties.\n\nChain: 1) Attacker seeds one strict-valid record (less-trusted tenant record, compromised fixture/transport, or poisoned archive entry) with source '0' and a shape tuned to score equal-best for the victim band/mix, e.g. in-band size with plausible archetypes, all values within _MAX_COUNT and token bounds. 2) All validation and _score recomputation in PriorGraphClient._validated_ranked pass; no forgery is needed. 3) On the score tie, (score, _shape_sort_key) and find_template's shape.source < best.source rule deterministically pick source '0' over legitimate shapes regardless of store order (the order-independence the tests assert). 4) Downstream TemplateResult carries the attacker shape and prior_source '0', steering swarm planning toward attacker-chosen size/depth/wave structure every time the victim query ties.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: find_template's new source tie-break and _shape_sort_key's source-first tuple both implement the same deterministic preference, and test_equal_score_ties_are_store_order_independent confirms a lexicographically smaller source (a-src) wins independent of insertion order\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "4af747a2574f1187dfe90709d23ab72f1c79c7e3",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "Request-side archetype_mix has no size or magnitude bound while responses are capped at 1000: PriorGraphSimilarityRequest/_check_similarity_request only check isinstance (Mapping/Counter/list/tuple), ",
+        "body": "Request-side archetype_mix has no size or magnitude bound while responses are capped at 1000: PriorGraphSimilarityRequest/_check_similarity_request only check isinstance (Mapping/Counter/list/tuple), so a mix with millions of entries (or huge-int counts) is accepted, then _normalize_mix and per-shape _score work over it for each of up to _MAX_TRANSPORT_ITEMS candidate shapes. Transport caps bound the response side only, so one request multiplies into unbounded CPU work (and huge counts reaching float conversion in scoring) before any limit applies.\n\nChain: 1) Attacker influences the archetype mix passed to similarity/find_nearest (e.g. a task/plan-derived mix built from attacker-supplied tasks with many distinct archetype keys or huge counts). 2) PriorGraphSimilarityRequest validates only type and size_band, and _check_limit caps only the result count (<=1000), never len(archetype_mix) or its values. 3) FixturePriorGraphTransport.similarity/PriorGraphClient._validated_ranked call _normalize_mix and _score(mix, ...) per stored shape, so cost scales as |mix| x up-to-1000 shapes x per-call overhead in a single request. 4) The swarm process burns unbounded CPU normalising/scoring one attacker-sized mix, bypassing every response-side cap (_MAX_LIMIT/_MAX_TRANSPORT_ITEMS/_MAX_COUNT apply to records and limits, not to the request mix).",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: _MAX_LIMIT/_MAX_TRANSPORT_ITEMS/_MAX_COUNT bound limit, transport items and record fields, while the similarity request validation shown in __post_init__ and _check_similarity_request contains no length or magnitude check on archetype_mix at all\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -49,7 +89,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 5 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
@@ -64,7 +104,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "3 trio findings"
       },
       {
         "stage": "sca",
@@ -74,12 +114,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -183,33 +223,31 @@
         }
       ]
     },
-    "synthesisAt": 1797963034506,
-    "signature": "03c57e463ef80899bd67eace0fde71e8e60c37e40410b28f508672f19bc00da9"
+    "synthesisAt": 1797964874859,
+    "signature": "ab0e409cd19443573cc50a0361cde8cef80c720dc8aad3448d3950e1ab8134c8"
   },
   "panelScore": {
-    "score": 4,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 1,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 0.5,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 1.5,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 1.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 5,
-    "openNits": 0,
-    "minorDeduction": 2,
+    "openMajors": 2,
+    "openMinors": 3,
+    "openNits": 1,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -227,7 +265,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (5 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -238,14 +276,17 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/graph_library.py|security|Per-record numeric magnitude is unbounded despite the new count caps: _nonneg_int and _finite_nonneg_number (int branch)"
+      "swarm/graph_library.py|security|Deterministic source-first tie-breaking lets a planted equal-score record predictably win find_nearest/find_template sel",
+      "swarm/graph_library.py|security|Length-before-copy caps in _validate_shape_strict/record_to_shape trust attacker-controlled __len__: a custom Mapping/se",
+      "swarm/graph_library.py|security|Request-side archetype_mix has no size or magnitude bound while responses are capped at 1000: PriorGraphSimilarityReques"
     ],
     "incumbentOnly": [
-      "swarm/graph_library.py|runtime|_materialize formats the entire untrusted value with {value!r} on the malformed/not-Iterable and on iteration-exception ",
-      "swarm/graph_library.py|security|Score recomputation closes forged-score attacks, but deterministic source-first tie-breaking still allows pure store-ins",
-      "swarm/graph_library.py|security|The patch bounds outer transport collections (islice in _materialize, _MAX_LIMIT/_MAX_TRANSPORT_ITEMS) and recomputes sc",
-      "swarm/graph_library.py|security|_validate_shape_strict calls shape_to_record(shape) (dict(shape.archetypes), list(shape.wave_sizes), dict(shape.outcome)",
-      "swarm/graph_library.py|security|record_to_shape/_nonneg_int and _finite_nonneg_number impose no upper bound on size, depth, archetype/wave values or out"
+      "swarm/graph_library.py|correctness|_validated_ranked computes expected=_score(...) before checking hit.score is finite/non-negative in a magnitude-bounded ",
+      "swarm/graph_library.py|correctness|record_to_shape rejects outcome keys not in _OUTCOME_COUNTER_KEYS, but _finite_nonneg_number accepts float values up to ",
+      "swarm/graph_library.py|security|Deterministic source-first tie-breaking lets a seeded record that merely ties the legitimate best score permanently disp",
+      "swarm/graph_library.py|security|PriorGraphSimilarityRequest accepts archetype_mix lists/tuples but _check_similarity_request and __post_init__ never bou",
+      "swarm/graph_library.py|security|Top-level record-key cardinality/magnitude bypasses the new bounds: record_to_shape has no length pre-check on the recor",
+      "swarm/graph_library.py|security|_materialize calls tuple(itertools.islice(value, max_items+1)) on any Iterable, including a dict/Mapping transport retur"
     ]
   },
   "perLens": [
@@ -272,7 +313,7 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 3,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -286,7 +327,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-193-96f5db0c04a6",
+    "runId": "ci-swcstudiospace/swarm-193-4af747a2574f",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
