@@ -20,6 +20,12 @@ X7Anchor wave scope; ``verify_inclusion`` is X7Prove):
 - :func:`verify_inclusion` -- extend an X6 chain proof to anchor inclusion
   (events -> hour root -> devnet memo); ``verified`` when landed,
   ``pending`` (re-runnable) otherwise.
+- :func:`anchor_position` / :func:`record_anchor_intent` (U28 dry-run
+  slice) -- the landed local computation (deterministic ``dry-run-anchor:``
+  digest over the handover/anchor shapes) and its dry-run-only intent
+  recording through the U34 ledger client; live publish stays typed-refused
+  (``E-POLICY`` without a recorded named-approver authorization, ``E-DEP``
+  deferred transport with one) and makes no live call.
 
 7.3 law: this module holds no key material and makes no chain writes. It only
 probes a read/query surface (``substrate_client.mcp_call_outcome`` with
@@ -29,8 +35,12 @@ operations, no credential handling, no chain submissions -- a test pins that.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Any, Mapping
+
+from .errors import ErrorCode, SwarmError
 
 ANCHOR_TOOL = "anchor_position"
 ANCHOR_DEPENDENCY = (
@@ -43,6 +53,15 @@ ANCHOR_FUNCTION = "anchor"
 
 PENDING = "pending"
 ANCHORED = "anchored"
+
+#: U28 dry-run slice constants. The fixture approver is honoured ONLY by the
+#: dry-run intent path below, and only where the ledger allowlist contains it.
+FIXTURE_APPROVER = "fixture-approver"
+#: HITL item whose recorded answer is the named-approver authorization a live
+#: publish must find in the U34 ledger first (HITL-05).
+APPROVAL_ITEM_ID = "HITL-05"
+DRY_RUN_MODE = "dry-run"
+DRY_RUN_ROOT_PREFIX = "dry-run-anchor:"
 
 
 def _hour_bucket(hour: str | None) -> str:
@@ -97,6 +116,168 @@ def _anchored(
         "root": root,
         "event_count": event_count,
         "verify_entrypoint": ANCHOR_TOOL,
+    }
+
+
+def anchor_position(
+    correlation_id: str,
+    *,
+    hour: str | None = None,
+    events: list[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute this hour's anchor root locally (U28 dry-run slice).
+
+    Pure and deterministic over the X7 shapes: the payload
+    ``{correlation_id, hour, event_count, events}`` is canonicalised exactly
+    like the U34 ledger (``sort_keys``, compact separators, UTF-8,
+    ``default=str``), and the root is ``dry-run-anchor:`` + its SHA-256 hex
+    digest. Same inputs -> same root (event key order irrelevant; event
+    order and content significant, so a tampered event changes the root).
+
+    Returns the :func:`request_anchor` anchored record shape plus the
+    honesty fields ``mode: dry-run`` and ``root_source:
+    anchor_position-computation``. The ``dry-run-anchor:`` prefix marks the
+    root as a local computation, never a live devnet/Substrate root.
+    ``hour`` follows the :func:`request_anchor` rule (caller hour, else the
+    current UTC bucket). Malformed input raises ``ValueError`` (this
+    module's convention) and computes nothing.
+    """
+    if not isinstance(correlation_id, str) or not correlation_id.strip():
+        raise ValueError("anchor_position needs a non-empty correlation_id")
+    if hour is not None and (not isinstance(hour, str) or not hour.strip()):
+        raise ValueError("anchor_position needs a non-empty hour when given")
+    if events is None:
+        event_list: list[Mapping[str, Any]] = []
+    else:
+        event_list = list(events)
+    for event in event_list:
+        if not isinstance(event, Mapping):
+            raise ValueError("anchor_position events must be mappings")
+    bucket = _hour_bucket(hour)
+    payload = {
+        "correlation_id": correlation_id,
+        "hour": bucket,
+        "event_count": len(event_list),
+        "events": [dict(event) for event in event_list],
+    }
+    try:
+        canonical = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, default=str,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"anchor_position: inputs are not canonically encodable ({exc})"
+        ) from exc
+    root = DRY_RUN_ROOT_PREFIX + hashlib.sha256(canonical).hexdigest()
+    record = _anchored(correlation_id, bucket, len(event_list), root)
+    record["mode"] = DRY_RUN_MODE
+    record["root_source"] = "anchor_position-computation"
+    return record
+
+
+def _recorded_decision(client: Any, item_id: str) -> Any | None:
+    """The recorded winning decision for ``item_id`` via the client/store, or None."""
+    get_answer = getattr(client, "get_answer", None)
+    if get_answer is None:
+        get_answer = getattr(getattr(client, "store", None), "get_answer", None)
+    if get_answer is None:
+        return None
+    return get_answer(item_id)
+
+
+def record_anchor_intent(
+    position: Mapping[str, Any],
+    *,
+    client: Any,
+    approver: str,
+    approval_item_id: str = APPROVAL_ITEM_ID,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Record anchor publish intent through the U34 ledger client (U28).
+
+    ``position`` is an :func:`anchor_position` record. Dry-run is the only
+    path that writes in this slice: with ``dry_run=True`` it appends the
+    intent (approver, root, hour, correlation) as the answer to
+    ``approval_item_id`` through ``client.record_answer`` — the store's
+    exactly-one rule makes a duplicate call return the recorded winner and
+    append nothing. The fixture approver (:data:`FIXTURE_APPROVER`) is
+    honoured only here, and only where the store allowlist contains it.
+
+    Live mode (``dry_run=False``, the default) never writes and never calls
+    the client: without a recorded named-approver authorization for
+    ``approval_item_id`` by ``approver`` in the ledger it refuses with a
+    typed ``E-POLICY`` (HITL-05); with one, the live transport is deferred
+    (DECISION-D10) and it refuses with a typed ``E-DEP``. Both refusals
+    append nothing and attempt no live call.
+    """
+    root = position.get("root") if isinstance(position, Mapping) else None
+    hour = position.get("hour") if isinstance(position, Mapping) else None
+    correlation_id = position.get("correlation_id") if isinstance(position, Mapping) else None
+    if (
+        not isinstance(position, Mapping)
+        or position.get("status") != ANCHORED
+        or not isinstance(root, str) or not root
+        or not isinstance(hour, str) or not hour
+        or not isinstance(correlation_id, str) or not correlation_id
+    ):
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            "record_anchor_intent needs an anchored anchor_position record "
+            "(status/root/hour/correlation_id)",
+        )
+    approver = approver.strip() if isinstance(approver, str) else ""
+    if not approver:
+        raise SwarmError(ErrorCode.E_INPUT, "record_anchor_intent needs a named approver")
+    item_id = approval_item_id.strip() if isinstance(approval_item_id, str) else ""
+    if not item_id:
+        raise SwarmError(ErrorCode.E_INPUT, "record_anchor_intent needs an approval item id")
+    if not dry_run:
+        recorded = _recorded_decision(client, item_id)
+        if recorded is None or getattr(recorded, "approver", None) != approver:
+            raise SwarmError(
+                ErrorCode.E_POLICY,
+                f"live anchor publish refused: no recorded named-approver "
+                f"authorization for {item_id!r} by {approver!r} in the U34 "
+                f"ledger (HITL-05); record the named approver's decision "
+                f"first, or use dry_run=True to record intent only",
+            )
+        raise SwarmError(
+            ErrorCode.E_DEP,
+            "live anchor publish is deferred (DECISION-D10): no live anchor "
+            "surface is wired in this slice; use dry_run=True to record intent",
+        )
+    record_answer = getattr(client, "record_answer", None)
+    if record_answer is None:
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            "record_anchor_intent dry-run needs a ledger client with record_answer",
+        )
+    from .hitl_ledger_store import AnswerRequest
+
+    decision = record_answer(AnswerRequest(
+        item_id=item_id,
+        answer=(
+            f"anchor_position dry-run intent root={root} hour={hour} "
+            f"correlation_id={correlation_id}"
+        ),
+        approver=approver,
+        idempotency_key=f"anchor-intent:{item_id}:{approver}:{root}",
+    ))
+    return {
+        **dict(position),
+        "mode": DRY_RUN_MODE,
+        "recorded": not decision.already_recorded,
+        "approval": {
+            "item_id": decision.item_id,
+            "answer": decision.answer,
+            "approver": decision.approver,
+            "idempotency_key": decision.idempotency_key,
+            "seq": decision.seq,
+            "prev_hash": decision.prev_hash,
+            "hash": decision.hash,
+            "already_recorded": decision.already_recorded,
+        },
     }
 
 

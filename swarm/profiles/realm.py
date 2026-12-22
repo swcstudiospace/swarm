@@ -14,9 +14,11 @@ not capacity), so the provider is a named seam, and its absence fails closed.
 
 Honest limits: a live end-to-end proof needs a Realm daemon plus podman /
 OpenShell on the UAT host. The contract is proven with injectable doubles;
-the live proof is UAT, not a claim. The anchor surface
-(`anchor_position`) has not landed: by default :meth:`RealmProfile.close`
-carries a `pending` anchor, never a fabricated root.
+the live proof is UAT, not a claim. The local `anchor_position`
+computation has landed as a dry-run slice (U28): by default
+:meth:`RealmProfile.close` still probes `request_anchor` and carries a
+`pending` anchor while the live surface is unlanded, never a fabricated
+root; the computed dry-run root is available via an injected `anchor_fn`.
 """
 from __future__ import annotations
 
@@ -33,7 +35,7 @@ LANE_VIEWING = "LANE_VIEWING"
 CHECKPOINT_PAIRED = "CHECKPOINT_PAIRED"
 ROLLBACK_EXECUTED = "ROLLBACK_EXECUTED"
 PROOF_ANCHORED = "PROOF_ANCHORED"
-#: Honest non-state for a close whose anchor surface has not landed yet.
+#: Honest non-state for a close whose live anchor surface has not landed yet.
 PROOF_PENDING = "PROOF_PENDING"
 
 #: Schedulable node types in the child graph. Desktop and Machine lanes are
