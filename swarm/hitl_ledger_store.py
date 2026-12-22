@@ -1,0 +1,473 @@
+"""Append-only HITL ledger store: hash-chained JSONL records + typed client facade (U34).
+
+The file ledger in :mod:`swarm.hitl_ledger` stays the human/machine view; this store is the
+append-only record of record. Records are never mutated or deleted — the only write is an
+append under an exclusive ``flock`` (the ``swarm.join_ledger`` pattern), guarded by a thread
+lock. Each record carries ``seq`` + ``prev_hash`` chaining to the previous record's ``hash``
+(sha256 of the canonical record without ``hash``; genesis prev is 64 zeroes), so any tampering
+or truncation fails verification on read with ``E-CONTRACT``.
+
+Exactly-one semantics: :meth:`HitlLedgerStore.record_answer` returns the already-recorded
+winner — and writes nothing — when the idempotency key was seen before or the item already has
+a decision (an earlier answer record, or a migrated ANSWERED snapshot). Concurrent retries
+therefore converge on a single appended record and a single decision.
+
+Substrate transport (DECISION-D10) is deliberately only the :class:`SubstrateHitlTransport`
+protocol plus :class:`DeferredSubstrateTransport`, which raises ``E-DEP`` and writes nothing.
+No live external calls are made from this module.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+try:  # POSIX flock probe, as in swarm.telemetry: None is the non-POSIX fallback.
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
+
+from .errors import ErrorCode, SwarmError
+from .hitl_ledger import HitlItem, HitlLedger, HitlOption, _as_dict, load_ledger, open_blocking_ids
+
+__all__ = [
+    "AnswerRequest",
+    "DeferredSubstrateTransport",
+    "HitlDecision",
+    "HitlLedgerClient",
+    "HitlLedgerStore",
+    "HitlRecord",
+    "HitlStoreCorruptError",
+    "HitlStoreDeferredError",
+    "HitlStoreError",
+    "ParityReport",
+    "SubstrateHitlTransport",
+    "parity_report",
+]
+
+_GENESIS = "0" * 64
+_ITEM_KEYS = frozenset(_as_dict(HitlItem("", "", "", "", "", [], "", False)).keys())
+_COMMON_KEYS = frozenset({"seq", "prev_hash", "hash", "kind", "idempotency_key"})
+
+
+class HitlStoreError(SwarmError):
+    """Base for typed HITL-store errors (always carries a swarm taxonomy code)."""
+
+
+class HitlStoreCorruptError(HitlStoreError):
+    """The JSONL chain is broken: bad JSON, seq/hash mismatch, duplicate key, truncation."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.E_CONTRACT, message)
+
+
+class HitlStoreDeferredError(HitlStoreError):
+    """The Substrate transport is deferred (DECISION-D10); no live call was attempted."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.E_DEP, message)
+
+
+def _input(message: str) -> HitlStoreError:
+    return HitlStoreError(ErrorCode.E_INPUT, message)
+
+
+@dataclass(frozen=True)
+class HitlRecord:
+    """One verified append-only record, in chain order."""
+
+    seq: int
+    prev_hash: str
+    hash: str
+    kind: str
+    idempotency_key: str
+    item_id: str | None = None
+    item: dict[str, Any] | None = None
+    phase_blockers: dict[str, list[str]] | None = None
+    answer: str | None = None
+    approver: str | None = None
+
+
+@dataclass(frozen=True)
+class HitlDecision:
+    """The winning decision for an item; ``already_recorded`` marks a deduped retry."""
+
+    item_id: str
+    answer: str
+    approver: str
+    idempotency_key: str
+    seq: int
+    prev_hash: str
+    hash: str
+    already_recorded: bool = False
+
+
+@dataclass(frozen=True)
+class AnswerRequest:
+    """Typed input to a HITL answer recording (local store or Substrate transport)."""
+
+    item_id: str
+    answer: str
+    approver: str
+    idempotency_key: str
+
+
+@dataclass(frozen=True)
+class ParityReport:
+    """Gate-view parity between a file ledger and the store's folded view."""
+
+    equal: bool
+    differing_phases: tuple[str, ...]
+    items_equal: bool
+
+
+def _record_hash(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _parse(data: bytes, where: str) -> list[HitlRecord]:
+    if not data:
+        return []
+    if not data.endswith(b"\n"):
+        raise HitlStoreCorruptError(f"{where}: final line is not newline-terminated (truncated append?)")
+    records: list[HitlRecord] = []
+    seen_keys: set[str] = set()
+    prev_hash = _GENESIS
+    for lineno, raw in enumerate(data.split(b"\n")[:-1], start=1):
+        at = f"{where}:{lineno}"
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HitlStoreCorruptError(f"{at}: not valid UTF-8 JSON ({exc})") from exc
+        if not isinstance(obj, dict):
+            raise HitlStoreCorruptError(f"{at}: record must be a JSON object")
+        payload = {k: v for k, v in obj.items() if k != "hash"}
+        if obj.get("hash") != _record_hash(payload):
+            raise HitlStoreCorruptError(f"{at}: hash mismatch (record was tampered with)")
+        record = _validate_record(obj, at)
+        if record.seq != len(records) + 1:
+            raise HitlStoreCorruptError(f"{at}: seq {record.seq} breaks the chain (expected {len(records) + 1})")
+        if record.prev_hash != prev_hash:
+            raise HitlStoreCorruptError(f"{at}: prev_hash does not chain to the previous record")
+        if record.idempotency_key in seen_keys:
+            raise HitlStoreCorruptError(f"{at}: duplicate idempotency key {record.idempotency_key!r}")
+        seen_keys.add(record.idempotency_key)
+        prev_hash = record.hash
+        records.append(record)
+    return records
+
+
+def _validate_record(obj: dict[str, Any], at: str) -> HitlRecord:
+    kind = obj.get("kind")
+    extra = {
+        "item": {"item_id", "item"},
+        "gates": {"phase_blockers"},
+        "answer": {"item_id", "answer", "approver"},
+    }.get(kind) if isinstance(kind, str) else None
+    if extra is None:
+        raise HitlStoreCorruptError(f"{at}: unknown record kind {kind!r}")
+    if set(obj) != set(_COMMON_KEYS) | extra:
+        raise HitlStoreCorruptError(f"{at}: {kind} record has wrong fields {sorted(obj)}")
+    seq = obj["seq"]
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+        raise HitlStoreCorruptError(f"{at}: seq must be a positive int")
+    for name in ("prev_hash", "hash", "idempotency_key"):
+        if not isinstance(obj[name], str) or not obj[name]:
+            raise HitlStoreCorruptError(f"{at}: {name} must be a non-empty string")
+    base: dict[str, Any] = {
+        "seq": seq,
+        "prev_hash": obj["prev_hash"],
+        "hash": obj["hash"],
+        "kind": kind,
+        "idempotency_key": obj["idempotency_key"],
+    }
+    if kind == "item":
+        item = obj["item"]
+        if not isinstance(item, dict) or set(item) != set(_ITEM_KEYS):
+            raise HitlStoreCorruptError(f"{at}: item snapshot has wrong fields")
+        if not isinstance(obj["item_id"], str) or obj["item_id"] != item.get("id"):
+            raise HitlStoreCorruptError(f"{at}: item_id does not match the item snapshot id")
+        return HitlRecord(**base, item_id=obj["item_id"], item=item)
+    if kind == "gates":
+        gates = obj["phase_blockers"]
+        if not isinstance(gates, dict) or not all(
+            isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v)
+            for k, v in gates.items()
+        ):
+            raise HitlStoreCorruptError(f"{at}: phase_blockers must map phase -> list of item ids")
+        return HitlRecord(**base, phase_blockers={k: list(v) for k, v in gates.items()})
+    if not isinstance(obj["item_id"], str) or not obj["item_id"]:
+        raise HitlStoreCorruptError(f"{at}: item_id must be a non-empty string")
+    if not isinstance(obj["answer"], str) or not isinstance(obj["approver"], str):
+        raise HitlStoreCorruptError(f"{at}: answer and approver must be strings")
+    return HitlRecord(
+        **base, item_id=obj["item_id"], answer=obj["answer"], approver=obj["approver"],
+    )
+
+
+def _decision_from_record(record: HitlRecord, *, already: bool) -> HitlDecision:
+    if record.kind == "answer":
+        assert record.item_id is not None and record.answer is not None and record.approver is not None
+        return HitlDecision(
+            record.item_id, record.answer, record.approver, record.idempotency_key,
+            record.seq, record.prev_hash, record.hash, already,
+        )
+    # Migrated ANSWERED snapshot: the item record itself is the recorded winner.
+    assert record.item is not None and record.item_id is not None
+    return HitlDecision(
+        record.item_id, str(record.item.get("answer") or ""), "migration",
+        record.idempotency_key, record.seq, record.prev_hash, record.hash, already,
+    )
+
+
+class HitlLedgerStore:
+    """Append-only JSONL store for HITL items, gates and answers. Append is the only write."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.RLock()
+
+    # -- locking / IO primitives (join_ledger pattern: flock the data file itself) --
+    @contextmanager
+    def _locked(self, *, exclusive: bool) -> Iterator[Any]:
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(self.path, "a+b")  # noqa: SIM115 - flock needs a real fd, held for the block
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                yield fh
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                fh.close()
+
+    def _read_locked(self, fh: Any) -> list[HitlRecord]:
+        fh.seek(0)
+        return _parse(fh.read(), str(self.path))
+
+    def _append_locked(self, fh: Any, records: list[HitlRecord], payload: dict[str, Any]) -> HitlRecord:
+        seq = len(records) + 1
+        prev_hash = records[-1].hash if records else _GENESIS
+        body = {"seq": seq, "prev_hash": prev_hash, **payload}
+        obj = {**body, "hash": _record_hash(body)}
+        created = fh.tell() == 0 and seq == 1
+        fh.seek(0, 2)
+        fh.write((json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
+        if created:
+            dir_fd = os.open(str(self.path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        record = _validate_record(obj, f"{self.path}:{seq}")
+        records.append(record)
+        return record
+
+    # -- reads --
+    def records(self) -> tuple[HitlRecord, ...]:
+        """All records in chain order; raises :class:`HitlStoreCorruptError` on any break."""
+        with self._locked(exclusive=False) as fh:
+            return tuple(self._read_locked(fh))
+
+    def verify(self) -> bool:
+        """True when the whole chain verifies (reads raise on corruption)."""
+        self.records()
+        return True
+
+    def ledger_view(self) -> HitlLedger:
+        """Fold records into a HitlLedger: migrated items/gates, then answers applied in order."""
+        items: dict[str, HitlItem] = {}
+        gates: dict[str, list[str]] = {}
+        for record in self.records():
+            if record.kind == "item" and record.item is not None:
+                raw = record.item
+                items[record.item_id or ""] = HitlItem(
+                    id=str(raw.get("id", "")),
+                    phase=str(raw.get("phase", "")),
+                    header=str(raw.get("header", "")),
+                    question=str(raw.get("question", "")),
+                    why=str(raw.get("why", "")),
+                    options=[
+                        HitlOption(str(o.get("label", "")), str(o.get("description", "")))
+                        for o in raw.get("options", [])
+                        if isinstance(o, dict)
+                    ],
+                    default=str(raw.get("default", "")),
+                    blocking=bool(raw.get("blocking", False)),
+                    status=str(raw.get("status", "OPEN")),
+                    answer=str(raw["answer"]) if raw.get("answer") is not None else None,
+                )
+            elif record.kind == "gates" and record.phase_blockers is not None:
+                gates = {k: list(v) for k, v in record.phase_blockers.items()}
+            elif record.kind == "answer" and record.item_id is not None:
+                item = items.get(record.item_id)
+                if item is None:  # answer-only store (no migration): stub until items arrive
+                    item = items[record.item_id] = HitlItem(
+                        id=record.item_id, phase="", header="", question="", why="",
+                        options=[], default="", blocking=False,
+                    )
+                item.status = "ANSWERED"
+                item.answer = record.answer
+        return HitlLedger(items=list(items.values()), phase_blockers=gates)
+
+    def get_answer(self, item_id: str) -> HitlDecision | None:
+        """The recorded winning decision for ``item_id`` (answer record or ANSWERED snapshot)."""
+        for record in self.records():
+            if record.item_id == item_id and (
+                record.kind == "answer"
+                or (record.kind == "item" and record.item is not None and record.item.get("status") == "ANSWERED")
+            ):
+                return _decision_from_record(record, already=True)
+        return None
+
+    # -- writes (append-only; no update/delete API) --
+    def record_answer(
+        self, item_id: str, answer: str, approver: str, idempotency_key: str,
+    ) -> HitlDecision:
+        """Append an answer unless one is already recorded; losers get the winner back."""
+        item_id, answer, approver, idempotency_key = (
+            item_id.strip(), answer.strip(), approver.strip(), idempotency_key.strip(),
+        )
+        if not item_id:
+            raise _input("item_id must not be empty")
+        if not answer:
+            raise _input("answer must not be empty")
+        if not approver:
+            raise _input("approver must not be empty")
+        if not idempotency_key:
+            raise _input("idempotency_key must not be empty")
+        with self._locked(exclusive=True) as fh:
+            records = self._read_locked(fh)
+            for record in records:
+                if record.idempotency_key == idempotency_key and record.kind == "answer":
+                    return _decision_from_record(record, already=True)
+            winner = self._winner_locked(records, item_id)
+            if winner is not None:
+                return winner
+            known_items = {r.item_id for r in records if r.kind == "item"}
+            if known_items and item_id not in known_items:
+                raise _input(f"unknown HITL item {item_id!r}")
+            record = self._append_locked(fh, records, {
+                "kind": "answer",
+                "idempotency_key": idempotency_key,
+                "item_id": item_id,
+                "answer": answer,
+                "approver": approver,
+            })
+            return _decision_from_record(record, already=False)
+
+    @staticmethod
+    def _winner_locked(records: list[HitlRecord], item_id: str) -> HitlDecision | None:
+        for record in records:
+            if record.item_id != item_id:
+                continue
+            if record.kind == "answer":
+                return _decision_from_record(record, already=True)
+            if record.kind == "item" and record.item is not None and record.item.get("status") == "ANSWERED":
+                return _decision_from_record(record, already=True)
+        return None
+
+    def migrate_ledger(self, ledger: HitlLedger) -> int:
+        """Append item snapshots + the gate map from ``ledger``; idempotent, first snapshot wins.
+
+        Answer records already in the store are untouched (items answer via snapshots here,
+        but ``record_answer`` against an ANSWERED snapshot returns that snapshot as winner).
+        Returns the number of records appended (0 when already migrated).
+        """
+        ids = [item.id for item in ledger.items]
+        if any(not i for i in ids) or len(set(ids)) != len(ids):
+            raise _input("ledger items must have unique, non-empty ids")
+        with self._locked(exclusive=True) as fh:
+            records = self._read_locked(fh)
+            seen = {r.idempotency_key for r in records}
+            written = 0
+            for item in ledger.items:
+                key = f"migrate:item:{item.id}"
+                if key in seen:
+                    continue
+                self._append_locked(fh, records, {
+                    "kind": "item", "idempotency_key": key, "item_id": item.id,
+                    "item": _as_dict(item),
+                })
+                seen.add(key)
+                written += 1
+            if "migrate:phase_blockers" not in seen:
+                self._append_locked(fh, records, {
+                    "kind": "gates",
+                    "idempotency_key": "migrate:phase_blockers",
+                    "phase_blockers": {p: list(v) for p, v in ledger.phase_blockers.items()},
+                })
+                written += 1
+            return written
+
+    def migrate_from_json(self, json_path: str | Path) -> int:
+        """Import the JSON companion ledger at ``json_path`` (e.g. HITL_DECISIONS.json)."""
+        path = Path(json_path)
+        if not path.is_file():
+            raise _input(f"HITL ledger JSON not found: {path}")
+        return self.migrate_ledger(load_ledger(path, path))
+
+
+def parity_report(source: HitlLedger, store: HitlLedgerStore) -> ParityReport:
+    """Compare gate views: per-phase open blocking ids + item tuples, file ledger vs store."""
+    view = store.ledger_view()
+    phases = sorted(set(source.phase_blockers) | set(view.phase_blockers))
+    differing = tuple(
+        phase for phase in phases
+        if (phase in source.phase_blockers) != (phase in view.phase_blockers)
+        or open_blocking_ids(source, phase) != open_blocking_ids(view, phase)
+    )
+    def item_tuples(ledger: HitlLedger) -> list[tuple[str, str, bool, str, str | None]]:
+        return [(i.id, i.phase, i.blocking, i.status, i.answer) for i in ledger.items]
+
+    items_equal = item_tuples(source) == item_tuples(view)
+    return ParityReport(equal=not differing and items_equal, differing_phases=differing, items_equal=items_equal)
+
+
+class SubstrateHitlTransport(Protocol):
+    """Interface stub for the future Substrate-backed HITL transport (DECISION-D10).
+
+    Implementations must honour the same idempotency-key contract as the local store.
+    No implementation in this repo performs a live external call.
+    """
+
+    def record_answer(self, request: AnswerRequest) -> HitlDecision:
+        ...
+
+
+class DeferredSubstrateTransport:
+    """SubstrateHitlTransport placeholder: deferred per DECISION-D10, writes nothing."""
+
+    def record_answer(self, request: AnswerRequest) -> HitlDecision:
+        raise HitlStoreDeferredError(
+            "Substrate HITL transport is deferred (DECISION-D10): "
+            "record answers through the local HitlLedgerStore until the transport is wired"
+        )
+
+
+class HitlLedgerClient:
+    """Typed facade: local store by default, or a (stub) Substrate transport when given."""
+
+    def __init__(
+        self, store: HitlLedgerStore, transport: SubstrateHitlTransport | None = None,
+    ) -> None:
+        self.store = store
+        self.transport = transport
+
+    def record_answer(self, request: AnswerRequest) -> HitlDecision:
+        if self.transport is not None:
+            return self.transport.record_answer(request)
+        return self.store.record_answer(
+            request.item_id, request.answer, request.approver, request.idempotency_key,
+        )
