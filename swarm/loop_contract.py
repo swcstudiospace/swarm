@@ -210,11 +210,14 @@ EDGE_GUARDS: dict[str, tuple[dict[str, Any], ...]] = {
 
 def _normalised_edges(entry: dict[str, Any]) -> list[dict[str, Any]]:
     """Every kind's transitions as ``{"from", "to", "event", "guard"}``
-    rows (sorted). ``guard`` comes from the entry's ``edge_guards``
-    records, or a transition row's own ``guard`` (hand-built tables)."""
+    rows (sorted). ``guard`` comes *only* from the entry's
+    ``edge_guards`` records: a transition row's own ``guard`` key is
+    ignored, so a caller-supplied row cannot add, remove, or swap a
+    guard without going through the drift-checked ``edge_guards``."""
     guards = {
         (eg.get("from"), eg.get("to"), eg.get("event")): eg.get("guard")
         for eg in entry.get("edge_guards") or []
+        if isinstance(eg, dict)
     }
     rows: list[dict[str, Any]] = []
     kind, transitions = entry.get("kind"), entry.get("transitions")
@@ -223,35 +226,31 @@ def _normalised_edges(entry: dict[str, Any]) -> list[dict[str, Any]]:
     elif kind == "state-pairs":
         raw = ({"from": a, "to": b, "event": None} for a, b in transitions)
     elif kind == "event-transitions":
-        raw = ({"from": r["from"], "to": r["to"], "event": r.get("event"),
-                "guard": r.get("guard")} for r in transitions)
+        raw = ({"from": r["from"], "to": r["to"], "event": r.get("event")} for r in transitions)
     else:
         raw = ()
     for row in raw:
-        row.setdefault("guard", guards.get((row["from"], row["to"], row["event"])))
-        if row["guard"] is None:
-            row["guard"] = guards.get((row["from"], row["to"], row["event"]))
+        row["guard"] = guards.get((row["from"], row["to"], row["event"]))
         rows.append(row)
     return sorted(rows, key=lambda r: (r["from"], r["to"], r["event"] or ""))
 
 
 def _edge_guard_records(entry: dict[str, Any]) -> list[Any]:
-    """Normalised ``edge_guards`` records for exact comparison (``event``
-    omitted when unset, sorted); malformed records are kept verbatim so
-    they mismatch rather than being silently dropped."""
+    """Records for exact comparison (sorted): every key is kept, so a
+    record carrying extra attacker-controlled keys mismatches the code
+    record instead of comparing equal after normalisation. The one
+    normalisation retained is ``event=None`` == absent (both mean an
+    eventless edge); malformed records are kept verbatim."""
     records: list[Any] = []
     for eg in entry.get("edge_guards") or []:
         if isinstance(eg, dict):
-            rec: dict[str, Any] = {"from": eg.get("from"), "to": eg.get("to"),
-                                   "guard": eg.get("guard")}
-            if eg.get("event") is not None:
-                rec["event"] = eg["event"]
+            rec: dict[str, Any] = copy.deepcopy(eg)
+            if rec.get("event") is None:
+                rec.pop("event", None)
             records.append(rec)
         else:
             records.append(eg)
-    return sorted(records, key=lambda r: (str(r.get("from") or ""), str(r.get("to") or ""),
-                                          str(r.get("event") or ""), str(r.get("guard") or ""))
-                  if isinstance(r, dict) else ("", "", "", ""))
+    return sorted(records, key=lambda r: _canon(r))
 
 
 def _canon(obj: Any) -> bytes:
@@ -414,6 +413,13 @@ def load_registry() -> dict[str, Any]:
 
 
 def table_entry(table_id: str, registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    # The table set is closed (TABLE_IDS, hardcoded in extract_tables):
+    # a caller-supplied registry cannot introduce a custom table with
+    # no code ground truth to drift-check against.
+    if table_id not in TABLE_IDS:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"unknown loop-contract table {table_id!r}; known: {sorted(TABLE_IDS)}",
+                         table=table_id)
     reg = registry if registry is not None else load_registry()
     entry = (reg.get("tables") or {}).get(table_id)
     if not isinstance(entry, dict):
@@ -432,6 +438,11 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                          "registry guards drifted from the hardcoded GUARD_CATALOGUE; "
                          "regenerate with scripts/_gen_loop_contract_registry.py")
     for table_id, on_disk in (reg.get("tables") or {}).items():
+        if table_id not in fresh:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"registry names unknown table {table_id!r}; known: {sorted(fresh)} "
+                             "(custom caller-supplied tables have no code ground truth)",
+                             table=table_id)
         for eg in (on_disk.get("edge_guards") or []) if isinstance(on_disk, dict) else []:
             if (not isinstance(eg, dict) or not isinstance(eg.get("guard"), str)
                     or eg["guard"] not in GUARD_CATALOGUE):
@@ -459,7 +470,11 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
         on_disk = (reg.get("tables") or {}).get(table_id)
         if on_disk is None:
             raise SwarmError(ErrorCode.E_CONTRACT, f"registry is missing table {table_id}", table=table_id)
-        if on_disk.get("digest") != entry["digest"] or on_disk.get("version") != entry["version"]:
+        # Exact entry equality, not just the digest/version *fields*:
+        # a tampered entry can carry the correct digest string while
+        # its transitions/states/terminal/edge_guards differ (e.g. a
+        # row-level ``guard`` key), so the body itself must match code.
+        if on_disk != entry:
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"registry table {table_id} drifted from code: registry (version={on_disk.get('version')}, "
@@ -731,17 +746,15 @@ def resolve_guard(name: str, registry: dict[str, Any] | None = None) -> dict[str
     Unknown names fail loud (SwarmError E_CONTRACT) — guards are cited
     by name as data, so a dangling name is a contract error, never a
     silent pass."""
-    # GUARD_CATALOGUE is the hardcoded definition: a caller-supplied
-    # registry can never redefine a known guard's spec. Registry-only
-    # names (custom tables) still resolve from the registry.
+    # GUARD_CATALOGUE is the only definition: a caller-supplied registry
+    # can neither redefine a known guard's spec nor introduce a
+    # registry-only guard (e.g. a trivially-passing eval spec on a
+    # custom table). ``registry`` is accepted for call compatibility
+    # but never trusted for guard resolution.
     if name in GUARD_CATALOGUE:
         return cast("dict[str, Any]", copy.deepcopy(GUARD_CATALOGUE[name]))
-    guards = registry.get("guards") if isinstance(registry, dict) else None
-    if isinstance(guards, dict) and name in guards:
-        return cast("dict[str, Any]", guards[name])
-    known = sorted(GUARD_CATALOGUE) + (sorted(guards) if isinstance(guards, dict) else [])
     raise SwarmError(ErrorCode.E_CONTRACT,
-                     f"unknown guard {name!r}; known: {sorted(set(known))}",
+                     f"unknown guard {name!r}; known: {sorted(GUARD_CATALOGUE)}",
                      guard=name)
 
 
@@ -771,14 +784,19 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
     ``blocked``, ``terminal`` (greedy reached a terminal state), or
     ``incomplete`` (greedy stuck / ``max_steps``)."""
     if registry is not None:
-        entry = table_entry(table_id, registry)
+        entry = table_entry(table_id, registry)  # rejects non-TABLE_IDS
         fresh_entry = extract_tables().get(table_id)
-        if fresh_entry is not None and (
-                entry.get("digest") != fresh_entry.get("digest")
-                or entry.get("version") != fresh_entry.get("version")
-                or _edge_guard_records(entry) != _edge_guard_records(fresh_entry)):
+        if fresh_entry is None:
             raise SwarmError(ErrorCode.E_CONTRACT,
-                             f"registry table {table_id} drifted from code (digest/version/edge_guards); "
+                             f"unknown loop-contract table {table_id!r}; known: {sorted(TABLE_IDS)}",
+                             table=table_id)
+        # Exact drift check: the whole entry body (transitions incl. any
+        # row-level ``guard`` keys, states, terminal, edge_guards with
+        # all keys) and the normalised edges must match code — keeping
+        # the correct digest/version strings alone is not sufficient.
+        if entry != fresh_entry or _normalised_edges(entry) != _normalised_edges(fresh_entry):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"registry table {table_id} drifted from code (entry/edge_guards/transitions); "
                              "refusing to simulate against an unverified registry",
                              table=table_id)
     else:
@@ -798,6 +816,7 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
     for rows in edges.values():
         rows.sort(key=lambda r: (r["to"], r["event"] or ""))
     path, guard_log = [start], []
+    used_edges: set[tuple[Any, Any, Any]] = set()
 
     def take(edge: dict[str, Any]) -> dict[str, Any] | None:
         """Evaluate one edge; append + advance, or return blocked_at."""
@@ -816,6 +835,7 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
         guard_log.append({"from": edge["from"], "to": edge["to"], "event": edge["event"],
                           "guard": name, "verdict": verdict["verdict"],
                           "reason": verdict["reason"]})
+        used_edges.add((edge["from"], edge["to"], edge["event"]))
         path.append(edge["to"])
         return None
 
@@ -828,7 +848,13 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
         for step in steps:
             to, event = (step.get("to"), step.get("event")) if isinstance(step, dict) else (step, None)
             to_edges = [e for e in edges.get(current, []) if e["to"] == to]
-            if event is None and any(e["event"] is not None for e in to_edges):
+            # Fail loud whenever the step omits the event on an
+            # event-bearing edge — including a mixed table where an
+            # eventless edge to the same target exists. Never default
+            # silently to the event=None edge.
+            if event is None and to_edges and (
+                    entry.get("kind") == "event-transitions"
+                    or any(e["event"] is not None for e in to_edges)):
                 raise SwarmError(ErrorCode.E_CONTRACT,
                                  f"underspecified simulated step {current!r} -> {to!r} in {table_id}: "
                                  f"ambiguous event-transition (events={[e['event'] for e in to_edges]!r}); "
@@ -857,7 +883,20 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
         current = path[-1]
         if current in terminal:
             return result("terminal")
-        candidates = [e for e in edges.get(current, []) if e["to"] not in path]
+        # Revisits/self-transitions are legitimate: forbid re-taking an
+        # *edge* already in this walk, not a state already in the path.
+        # Candidates are grouped by destination: only the first edge
+        # (sorted by (to, event)) per destination is considered this
+        # step, so a guard-blocked event cannot be silently replaced
+        # by a different event to the same destination.
+        candidates = []
+        seen_to: set[Any] = set()
+        for e in edges.get(current, []):
+            key = (e["from"], e["to"], e["event"])
+            if key in used_edges or e["to"] in seen_to:
+                continue
+            seen_to.add(e["to"])
+            candidates.append(e)
         if not candidates:
             return result("incomplete")
         first_blocked = None

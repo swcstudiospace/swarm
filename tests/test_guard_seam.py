@@ -213,3 +213,45 @@ def test_greedy_walk_guard_log_records_only_taken_edges():
     assert result["status"] == "blocked"
     assert len(result["guards"]) == len(result["path"]) - 1
     assert all(g["verdict"] == "pass" for g in result["guards"])
+
+
+def test_custom_table_and_registry_only_guard_are_rejected():
+    import copy
+    crafted = copy.deepcopy(loop_contract.load_registry())
+    crafted["guards"]["evil.trivial"] = {"description": "x", "eval": {"rule": "evidence-required", "states": []}}
+    crafted["tables"]["evil.custom"] = {
+        "version": "1", "kind": "state-successors", "states": ["a", "b"],
+        "transitions": {"a": ["b"]}, "terminal": ["b"], "digest": "0" * 64,
+        "edge_guards": [{"from": "a", "to": "b", "guard": "evil.trivial"}],
+    }
+    with pytest.raises(SwarmError):
+        loop_contract.resolve_guard("evil.trivial", crafted)
+    with pytest.raises(SwarmError):
+        loop_contract.evaluate_guard("evil.trivial", {"state": "b"}, crafted)
+    with pytest.raises(SwarmError):
+        loop_contract.simulate_walk("evil.custom", "a", {}, registry=crafted)
+    with pytest.raises(SwarmError):
+        loop_contract.validate_registry(crafted)
+
+
+def test_row_level_guard_and_extra_edge_guard_keys_are_drift():
+    import copy
+    row_tampered = copy.deepcopy(loop_contract.load_registry())
+    for row in row_tampered["tables"]["swarm.lifecycle"]["transitions"]:
+        if row["from"] == "waiting" and row["event"] == "deps_satisfied":
+            row["guard"] = "evil.trivial"  # digest/version strings untouched
+    with pytest.raises(SwarmError):
+        loop_contract.simulate_walk("swarm.lifecycle", "waiting", {}, registry=row_tampered)
+    with pytest.raises(SwarmError):
+        loop_contract.validate_registry(row_tampered)
+    extra_key = copy.deepcopy(loop_contract.load_registry())
+    extra_key["tables"]["swarm.workbook"]["edge_guards"][0]["evil"] = 1
+    with pytest.raises(SwarmError):
+        loop_contract.validate_registry(extra_key)
+
+
+def test_greedy_walk_allows_revisiting_states():
+    result = loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": "x"})
+    assert result["status"] == "terminal"
+    assert result["path"].count("active") >= 2
+    assert len(result["guards"]) == len(result["path"]) - 1

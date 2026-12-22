@@ -1,10 +1,10 @@
 {
-  "briefHash": "efbb8b045fae8598bfe6f80b1d0c93ca21527de8395de8ca853c3fe007610c5f",
+  "briefHash": "cd0a01b490b354267433800f0d943833178d70f168887a7758a73d4c5799d823",
   "verdict": {
-    "briefHash": "efbb8b045fae8598bfe6f80b1d0c93ca21527de8395de8ca853c3fe007610c5f",
+    "briefHash": "cd0a01b490b354267433800f0d943833178d70f168887a7758a73d4c5799d823",
     "repo": "swcstudiospace/swarm",
     "pr": 187,
-    "headSha": "5f62e530abcb84af4f9afb059cad06b50576e023",
+    "headSha": "1cccc5b36e471f6163b763bb3a74c2cde2325a79",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,18 +27,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 187,
-        "headSha": "5f62e530abcb84af4f9afb059cad06b50576e023",
+        "headSha": "1cccc5b36e471f6163b763bb3a74c2cde2325a79",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/loop_contract.py",
-          "lineStart": 698,
-          "side": "RIGHT"
+          "path": "swarm/loop_contract.py"
         },
-        "title": "simulate_walk/evaluate_edge_guard trust a caller-supplied registry for both the guard definitions (resolve_guard uses registry['guards'] when non-empty instead of hardcoded GUARD_CATALOGUE) and the pe",
-        "body": "simulate_walk/evaluate_edge_guard trust a caller-supplied registry for both the guard definitions (resolve_guard uses registry['guards'] when non-empty instead of hardcoded GUARD_CATALOGUE) and the per-edge guard assignment (entry['edge_guards'] via table_entry/_normalised_edges), while validate_registry only rejects edge_guards that are present but unknown or name a non-existent edge and does not require the on-disk set to be complete against the hardcoded EDGE_GUARDS. A registry that omits edge_guards, or redefines a guard to a trivially-passing spec, therefore yields guard=None (synthesized pass verdict in take()) or a vacuous guard for edges that should require workbook.evidence-required or workbook.waived-requires-gate-ref, so simulate_walk reports completed/pass and a caller using it as a pre-check executes the forbidden real transition. validate_registry does not stop this because a subset (including empty) of edge_guards passes its checks, and simulate_walk never calls validate_registry or verifies digests.\n\nChain: 1) Attacker supplies/modifies a loop-contract registry (or passes a registry dict) that omits edge_guards for swarm.workbook edges to check-passed/evidence-attached/waived-by-gate, or redefines workbook.evidence-required/workbook.waived-requires-gate-ref in guards to a weak/no-op eval spec. 2) validate_registry (if called) accepts it: its new check only rejects unknown guards or guards naming non-listed edges, and an omitted/weakened entry presents nothing illegal to reject; completeness against hardcoded EDGE_GUARDS is never required. 3) Victim calls simulate_walk(table, start, ctx, registry=attacker_reg) or evaluate_edge_guard(name, ctx, registry=attacker_reg) with no digest/validate step inside simulate_walk. 4) resolve_guard trusts attacker registry['guards'], and _normalised_edges reads attacker entry['edge_guards'], yielding guard=None or a vacuous guard; take() synthesizes verdict=pass/'no guard on edge'. 5) Walk completes to check-passed, evidence-attached, or waived-by-gate without evidence or gate-ref. 6) Caller trusting the completed walk performs the real state transition, bypassing the evidence-required and waived-requires-gate-ref controls.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: validate_registry's new subset-only edge_guards check in the same diff (rejects present-but-unknown/illegal guards, never requires completeness vs hardcoded EDGE_GUARDS) combined with resolve_guard registry-trust and simulate_walk's registry-supplied table_entry with guard=None pass synthesis; no deterministic D-ref this round so capped at minor\" is not driver-verifiable and does not lift the ceiling",
+        "title": "simulate_walk's new registry verification is fail-open for table_ids absent from extract_tables(): the digest/version/edge_guards equality check only runs when fresh_entry is not None, while resolve_g",
+        "body": "simulate_walk's new registry verification is fail-open for table_ids absent from extract_tables(): the digest/version/edge_guards equality check only runs when fresh_entry is not None, while resolve_guard trusts registry['guards'] for any non-GUARD_CATALOGUE name and take() synthesizes a pass verdict when edge guard is None. A forged custom table mirroring swarm.workbook transitions therefore completes without the hardcoded evidence-required or waived-requires-gate-ref guards ever being applied.\n\nChain: 1) Attacker supplies a registry defining a custom table_id not present in extract_tables() (fresh_entry is None) whose transitions mirror swarm.workbook edges active/started->check-passed, ->evidence-attached, or ->waived-by-gate, with edge_guards omitted or naming a registry-only guard. 2) Victim calls simulate_walk(custom_table, start, ctx, registry=attacker_reg); the digest/version/edge_guards drift check is skipped because it requires fresh_entry is not None, and the start-state check passes against the attacker table. 3) _normalised_edges yields guard=None (synthesized pass verdict 'no guard on edge' in take()) or the custom guard name. 4) For a custom guard, resolve_guard falls back to attacker registry['guards'] (only GUARD_CATALOGUE names are pinned), and a trivial spec such as state-in[field] on the destination passes because take() injects state/to equal to the edge target into the evaluation context. 5) simulate_walk returns status=completed at check-passed/evidence-attached/waived-by-gate with no evidence or gate-ref in the original context. 6) A caller iterating attacker registry tables or mapping the completed final state onto the real workbook transition performs the forbidden transition, bypassing workbook.evidence-required and workbook.waived-requires-gate-ref.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in same diff: simulate_walk skips digest/version/edge_guards verification when extract_tables().get(table_id) is None, combined with resolve_guard's registry fallback for non-catalogue names and take()'s guard=None pass synthesis; no deterministic D-ref or kb-pack this round, so capped at minor\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -51,7 +49,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "2 parts across 3 files"
+        "detail": "3 parts across 4 files"
       },
       {
         "stage": "ember",
@@ -76,7 +74,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -185,8 +183,8 @@
         }
       ]
     },
-    "synthesisAt": 1797941265771,
-    "signature": "c2a2e3a31cdeb8437e8f1e69f33336a98569db173322264db4a268b74a35161b"
+    "synthesisAt": 1797941867705,
+    "signature": "cd1f1f160a1b56fc6174abf5dc3a03eecbce3e1af2b926748311d91e342cbc17"
   },
   "panelScore": {
     "score": 4,
@@ -205,13 +203,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0.5,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 7,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -229,26 +227,27 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/loop_contract.py|security|simulate_walk/evaluate_edge_guard trust a caller-supplied registry for both the guard definitions (resolve_guard uses re"
+      "swarm/loop_contract.py|security|simulate_walk's new registry verification is fail-open for table_ids absent from extract_tables(): the digest/version/ed"
     ],
     "incumbentOnly": [
-      "swarm/loop_contract.py|correctness|Greedy take() appends every attempted candidate to guard_log via guard_log.append before checking verdict, and on blocke",
-      "swarm/loop_contract.py|correctness|In steps mode, a plain string step or dict without 'event' sets event=None and candidates filter `(event is None or e['e",
-      "swarm/loop_contract.py|correctness|validate_registry checks each on-disk edge_guard name against known_guards derived from reg itself (reg.get('guards') or",
-      "swarm/loop_contract.py|security|Attacker-controlled registry weakens both halves of edge-guard enforcement in the new simulate_walk/evaluate_edge_guard ",
-      "swarm/loop_contract.py|security|evaluate_guard now resolves via resolve_guard(name, registry), so a supplied registry can redefine eval specs for known ",
-      "swarm/loop_contract.py|security|resolve_guard trusts a caller-supplied registry's guards dict over the hardcoded GUARD_CATALOGUE, and simulate_walk/eval"
+      "swarm/loop_contract.py|correctness|Greedy mode remains incorrect for event-transitions and for visited-state handling: candidates are filtered only by e['t",
+      "swarm/loop_contract.py|correctness|Steps-mode underspecification check is incomplete: it raises only when event is None and any matching edge has a non-Non",
+      "swarm/loop_contract.py|correctness|_normalised_edges lets a transition row's own 'guard' key in a caller-supplied entry take precedence implicitly: for eve",
+      "swarm/loop_contract.py|correctness|validate_registry completeness check compares _edge_guard_records(on_disk) to fresh, but on_disk edge_guards records are",
+      "swarm/loop_contract.py|security|When a caller-supplied registry names a table_id that extract_tables() does not know, fresh_entry is None and simulate_w",
+      "swarm/loop_contract.py|security|simulate_walk still trusts a caller-supplied registry for custom (non-hardcoded) tables: when table_id is not in extract",
+      "swarm/loop_contract.py|security|simulate_walk's caller-supplied-registry drift check compares only the digest string, version, and edge_guards records a"
     ]
   },
   "perLens": [
@@ -289,7 +288,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-187-5f62e530abcb",
+    "runId": "ci-swcstudiospace/swarm-187-1cccc5b36e47",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
