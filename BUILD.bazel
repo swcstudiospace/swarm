@@ -1,0 +1,62 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+
+exports_files([
+    "bazel/python_smoke_test.py",
+    "bazel/smoke_test.sh",
+    "Cargo.toml",
+    "Cargo.lock",
+])
+
+# Bazel smoke tests for the baseline. Real targets live next to their sources.
+sh_test(
+    name = "bazel_smoke",
+    srcs = ["bazel/smoke_test.sh"],
+    size = "small",
+)
+
+py_test(
+    name = "python_smoke",
+    srcs = ["bazel/python_smoke_test.py"],
+    main = "bazel/python_smoke_test.py",
+    python_version = "3.13",
+)
+
+# The Python package sources as a Bazel target. The package imports the
+# maturin-built native extension (swarm._native, from crates/gsd-python) at
+# runtime, so this is a source target only: the pytest suite keeps running
+# under the existing maturin-based tooling (see docs/bazel.md).
+py_library(
+    name = "swarm_py",
+    srcs = glob(["swarm/**/*.py"]),
+    imports = ["."],
+    visibility = ["//visibility:public"],
+)
+
+# Cross-tree files that Rust parity tests read at runtime through
+# CARGO_MANIFEST_DIR-relative paths (see crates/*/BUILD.bazel).
+exports_files(["swarm/errors.py"])
+
+filegroup(
+    name = "omp_src_tree",
+    srcs = glob(["omp/src/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "ws_tests_fixtures",
+    srcs = glob(["tests/fixtures/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "ws_tests_parity",
+    srcs = glob(["tests/parity/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "ws_tests_omp_contract",
+    srcs = glob(["tests/omp_contract/**"]),
+    visibility = ["//visibility:public"],
+)

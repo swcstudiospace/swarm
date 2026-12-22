@@ -1,0 +1,122 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+
+
+
+rust_library(
+    name = "gsd-pool",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-pool",
+        "CARGO_PKG_NAME": "gsd-pool",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-runtime:gsd-runtime",
+        "@crates//:anyhow",
+        "@crates//:dashmap",
+        "@crates//:parking_lot",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tracing",
+        "@crates//:uuid",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-pool_test",
+    crate = ":gsd-pool",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-pool",
+        "CARGO_PKG_NAME": "gsd-pool",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-runtime:gsd-runtime",
+        "@crates//:anyhow",
+        "@crates//:dashmap",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tracing",
+        "@crates//:uuid",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-pool_itest_failure_injection",
+    srcs = ["tests/failure_injection.rs"],
+    crate_root = "tests/failure_injection.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-pool",
+        "CARGO_PKG_NAME": "gsd-pool",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-runtime:gsd-runtime",
+        ":gsd-pool",
+        "@crates//:anyhow",
+        "@crates//:dashmap",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tracing",
+        "@crates//:uuid",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-pool_itest_pool_lifecycle",
+    srcs = ["tests/pool_lifecycle.rs"],
+    crate_root = "tests/pool_lifecycle.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-pool",
+        "CARGO_PKG_NAME": "gsd-pool",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-runtime:gsd-runtime",
+        ":gsd-pool",
+        "@crates//:anyhow",
+        "@crates//:dashmap",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tracing",
+        "@crates//:uuid",
+    ],
+    visibility = ["//visibility:private"],
+)

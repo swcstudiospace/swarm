@@ -1,0 +1,3 @@
+# concurrency: no Bazel targets at introduction.
+#
+# Not a member of the cargo workspace (stray crate directory); not built by cargo either.

@@ -1,0 +1,86 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+
+
+exports_files(glob(["tests/vectors/*.json"]))
+
+
+rust_library(
+    name = "gsd-route",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    crate_features = ["host-routes", "write-routes", "write-routes-2"],
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-route",
+        "CARGO_PKG_NAME": "gsd-route",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-route_test",
+    crate = ":gsd-route",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-route",
+        "CARGO_PKG_NAME": "gsd-route",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-route_itest_core_invoke",
+    srcs = ["tests/core_invoke.rs"],
+    crate_root = "tests/core_invoke.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-route",
+        "CARGO_PKG_NAME": "gsd-route",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        ":gsd-route",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-route_itest_transition_wire",
+    srcs = ["tests/transition_wire.rs"],
+    crate_root = "tests/transition_wire.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-route",
+        "CARGO_PKG_NAME": "gsd-route",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        ":gsd-route",
+    ],
+    visibility = ["//visibility:private"],
+)

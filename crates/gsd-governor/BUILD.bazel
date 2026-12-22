@@ -1,0 +1,221 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+
+
+
+rust_library(
+    name = "gsd-governor",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-governor",
+        "CARGO_PKG_NAME": "gsd-governor",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-observability:gsd-observability",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-runtime:gsd-runtime",
+        "//crates/gsd-security:gsd-security",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:prost-types",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-governor_test",
+    crate = ":gsd-governor",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-governor",
+        "CARGO_PKG_NAME": "gsd-governor",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-observability:gsd-observability",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-runtime:gsd-runtime",
+        "//crates/gsd-security:gsd-security",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:prost-types",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-governor_itest_budget_boundary",
+    srcs = ["tests/budget_boundary.rs"],
+    crate_root = "tests/budget_boundary.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-governor",
+        "CARGO_PKG_NAME": "gsd-governor",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-observability:gsd-observability",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-runtime:gsd-runtime",
+        "//crates/gsd-security:gsd-security",
+        ":gsd-governor",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:prost-types",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-governor_itest_checked_reservation",
+    srcs = ["tests/checked_reservation.rs"],
+    crate_root = "tests/checked_reservation.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-governor",
+        "CARGO_PKG_NAME": "gsd-governor",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-observability:gsd-observability",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-runtime:gsd-runtime",
+        "//crates/gsd-security:gsd-security",
+        ":gsd-governor",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:prost-types",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-governor_itest_release_accounting",
+    srcs = ["tests/release_accounting.rs"],
+    crate_root = "tests/release_accounting.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-governor",
+        "CARGO_PKG_NAME": "gsd-governor",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-observability:gsd-observability",
+        "//crates/gsd-proto:gsd-proto",
+        "//crates/gsd-runtime:gsd-runtime",
+        "//crates/gsd-security:gsd-security",
+        ":gsd-governor",
+        "@crates//:anyhow",
+        "@crates//:bytes",
+        "@crates//:crossbeam",
+        "@crates//:dashmap",
+        "@crates//:futures",
+        "@crates//:parking_lot",
+        "@crates//:proptest",
+        "@crates//:prost-types",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:serde_with",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+        "@crates//:tokio",
+        "@crates//:tokio-test",
+        "@crates//:tracing",
+        "@crates//:ulid",
+        "@crates//:uuid",
+    ],
+    proc_macro_deps = [
+        "@crates//:async-trait",
+    ],
+    visibility = ["//visibility:private"],
+)

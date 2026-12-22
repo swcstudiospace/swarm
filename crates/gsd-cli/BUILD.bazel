@@ -1,0 +1,3 @@
+# gsd-cli: no Bazel targets.
+#
+# Excluded upstream in the cargo workspace itself (invalid manifest).

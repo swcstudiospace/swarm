@@ -1,0 +1,148 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+
+
+
+rust_library(
+    name = "gsd-security",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-security",
+        "CARGO_PKG_NAME": "gsd-security",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "@crates//:anyhow",
+        "@crates//:dashmap",
+        "@crates//:jsonwebtoken",
+        "@crates//:parking_lot",
+        "@crates//:regex",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:thiserror",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-security_test",
+    crate = ":gsd-security",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-security",
+        "CARGO_PKG_NAME": "gsd-security",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        "@crates//:anyhow",
+        "@crates//:dashmap",
+        "@crates//:jsonwebtoken",
+        "@crates//:parking_lot",
+        "@crates//:regex",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-security_itest_audit_every_deny",
+    srcs = ["tests/audit_every_deny.rs"],
+    crate_root = "tests/audit_every_deny.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-security",
+        "CARGO_PKG_NAME": "gsd-security",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        ":gsd-security",
+        "@crates//:anyhow",
+        "@crates//:dashmap",
+        "@crates//:jsonwebtoken",
+        "@crates//:parking_lot",
+        "@crates//:regex",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-security_itest_redactor_refusal",
+    srcs = ["tests/redactor_refusal.rs"],
+    crate_root = "tests/redactor_refusal.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-security",
+        "CARGO_PKG_NAME": "gsd-security",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        ":gsd-security",
+        "@crates//:anyhow",
+        "@crates//:dashmap",
+        "@crates//:jsonwebtoken",
+        "@crates//:parking_lot",
+        "@crates//:regex",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-security_itest_tool_registry",
+    srcs = ["tests/tool_registry.rs"],
+    crate_root = "tests/tool_registry.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-security",
+        "CARGO_PKG_NAME": "gsd-security",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-failure:gsd-failure",
+        ":gsd-security",
+        "@crates//:anyhow",
+        "@crates//:dashmap",
+        "@crates//:jsonwebtoken",
+        "@crates//:parking_lot",
+        "@crates//:regex",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:tempfile",
+        "@crates//:thiserror",
+    ],
+    visibility = ["//visibility:private"],
+)

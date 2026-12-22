@@ -1,0 +1,79 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+
+
+
+rust_library(
+    name = "gsd-serde",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-serde",
+        "CARGO_PKG_NAME": "gsd-serde",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "@crates//:bincode",
+        "@crates//:dashmap",
+        "@crates//:prost",
+        "@crates//:prost-reflect",
+        "@crates//:prost-types",
+        "@crates//:thiserror",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-serde_test",
+    crate = ":gsd-serde",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-serde",
+        "CARGO_PKG_NAME": "gsd-serde",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-proto:gsd-proto",
+        "@crates//:bincode",
+        "@crates//:dashmap",
+        "@crates//:prost",
+        "@crates//:prost-reflect",
+        "@crates//:prost-types",
+        "@crates//:thiserror",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-serde_itest_roundtrip",
+    srcs = ["tests/roundtrip.rs"],
+    crate_root = "tests/roundtrip.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-serde",
+        "CARGO_PKG_NAME": "gsd-serde",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        "//crates/gsd-proto:gsd-proto",
+        ":gsd-serde",
+        "@crates//:bincode",
+        "@crates//:dashmap",
+        "@crates//:prost",
+        "@crates//:prost-reflect",
+        "@crates//:prost-types",
+        "@crates//:thiserror",
+    ],
+    visibility = ["//visibility:private"],
+)

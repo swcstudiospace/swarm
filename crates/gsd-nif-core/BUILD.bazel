@@ -1,0 +1,63 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+
+
+
+rust_library(
+    name = "gsd-nif-core",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    crate_name = "gsd_nif_core",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-nif-core",
+        "CARGO_PKG_NAME": "gsd-nif-core",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "@crates//:serde_json",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-nif-core_test",
+    crate = ":gsd-nif-core",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-nif-core",
+        "CARGO_PKG_NAME": "gsd-nif-core",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "@crates//:serde_json",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-nif-core_itest_primitives",
+    srcs = ["tests/primitives.rs"],
+    crate_root = "tests/primitives.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-nif-core",
+        "CARGO_PKG_NAME": "gsd-nif-core",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    edition = "2021",
+    deps = [
+        ":gsd-nif-core",
+        "@crates//:serde_json",
+    ],
+    visibility = ["//visibility:private"],
+)

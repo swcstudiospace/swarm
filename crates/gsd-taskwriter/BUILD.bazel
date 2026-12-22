@@ -1,0 +1,380 @@
+# Generated in the estate Bazel pattern (see docs/bazel.md). Workspace
+# deps map to //crates/<dir> targets; third-party deps to @crates//: targets
+# resolved by crate_universe from the committed Cargo.lock.
+
+
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_shared_library", "rust_test")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+
+
+
+rust_library(
+    name = "gsd-taskwriter",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    edition = "2021",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-taskwriter",
+        "CARGO_PKG_NAME": "gsd-taskwriter",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-envelope:gsd-envelope",
+        "//crates/gsd-route:gsd-route",
+        "@crates//:sqlx",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "gsd-taskwriter_test",
+    crate = ":gsd-taskwriter",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]),
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-taskwriter",
+        "CARGO_PKG_NAME": "gsd-taskwriter",
+        "CARGO_PKG_VERSION": "0.1.0",
+    },
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-envelope:gsd-envelope",
+        "//crates/gsd-route:gsd-route",
+        "@crates//:sqlx",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-taskwriter_itest_apply_invariants",
+    srcs = ["tests/apply_invariants.rs"],
+    crate_root = "tests/apply_invariants.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//crates/gsd-route:tests/vectors/transition.json",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-taskwriter",
+        "CARGO_PKG_NAME": "gsd-taskwriter",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    # Manual: this suite drives the Python implementation in a
+    # writable checkout (python3 against swarm/*.py, writes task
+    # files; SWARM_REPO_ROOT is its own escape hatch). Not
+    # sandbox-shaped; cargo keeps covering it.
+    tags = ["manual"],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-envelope:gsd-envelope",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-taskwriter",
+        "@crates//:sqlx",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-taskwriter_itest_approval",
+    srcs = ["tests/approval.rs"],
+    crate_root = "tests/approval.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//crates/gsd-route:tests/vectors/transition.json",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-taskwriter",
+        "CARGO_PKG_NAME": "gsd-taskwriter",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    # Manual: this suite drives the Python implementation in a
+    # writable checkout (python3 against swarm/*.py, writes task
+    # files; SWARM_REPO_ROOT is its own escape hatch). Not
+    # sandbox-shaped; cargo keeps covering it.
+    tags = ["manual"],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-envelope:gsd-envelope",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-taskwriter",
+        "@crates//:sqlx",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-taskwriter_itest_create_plan",
+    srcs = ["tests/create_plan.rs"],
+    crate_root = "tests/create_plan.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//crates/gsd-route:tests/vectors/transition.json",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-taskwriter",
+        "CARGO_PKG_NAME": "gsd-taskwriter",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    # Manual: this suite drives the Python implementation in a
+    # writable checkout (python3 against swarm/*.py, writes task
+    # files; SWARM_REPO_ROOT is its own escape hatch). Not
+    # sandbox-shaped; cargo keeps covering it.
+    tags = ["manual"],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-envelope:gsd-envelope",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-taskwriter",
+        "@crates//:sqlx",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-taskwriter_itest_faults",
+    srcs = ["tests/faults.rs"],
+    crate_root = "tests/faults.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//crates/gsd-route:tests/vectors/transition.json",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-taskwriter",
+        "CARGO_PKG_NAME": "gsd-taskwriter",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    # Manual: this suite drives the Python implementation in a
+    # writable checkout (python3 against swarm/*.py, writes task
+    # files; SWARM_REPO_ROOT is its own escape hatch). Not
+    # sandbox-shaped; cargo keeps covering it.
+    tags = ["manual"],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-envelope:gsd-envelope",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-taskwriter",
+        "@crates//:sqlx",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-taskwriter_itest_gate_issue",
+    srcs = ["tests/gate_issue.rs"],
+    crate_root = "tests/gate_issue.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//crates/gsd-route:tests/vectors/transition.json",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-taskwriter",
+        "CARGO_PKG_NAME": "gsd-taskwriter",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    # Manual: this suite drives the Python implementation in a
+    # writable checkout (python3 against swarm/*.py, writes task
+    # files; SWARM_REPO_ROOT is its own escape hatch). Not
+    # sandbox-shaped; cargo keeps covering it.
+    tags = ["manual"],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-envelope:gsd-envelope",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-taskwriter",
+        "@crates//:sqlx",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-taskwriter_itest_gate_signing_canary",
+    srcs = ["tests/gate_signing_canary.rs"],
+    crate_root = "tests/gate_signing_canary.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//crates/gsd-route:tests/vectors/transition.json",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-taskwriter",
+        "CARGO_PKG_NAME": "gsd-taskwriter",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    # Manual: this suite drives the Python implementation in a
+    # writable checkout (python3 against swarm/*.py, writes task
+    # files; SWARM_REPO_ROOT is its own escape hatch). Not
+    # sandbox-shaped; cargo keeps covering it.
+    tags = ["manual"],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-envelope:gsd-envelope",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-taskwriter",
+        "@crates//:sqlx",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-taskwriter_itest_ingest",
+    srcs = ["tests/ingest.rs"],
+    crate_root = "tests/ingest.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//crates/gsd-route:tests/vectors/transition.json",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-taskwriter",
+        "CARGO_PKG_NAME": "gsd-taskwriter",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    # Manual: this suite drives the Python implementation in a
+    # writable checkout (python3 against swarm/*.py, writes task
+    # files; SWARM_REPO_ROOT is its own escape hatch). Not
+    # sandbox-shaped; cargo keeps covering it.
+    tags = ["manual"],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-envelope:gsd-envelope",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-taskwriter",
+        "@crates//:sqlx",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-taskwriter_itest_ingest_faults",
+    srcs = ["tests/ingest_faults.rs"],
+    crate_root = "tests/ingest_faults.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//crates/gsd-route:tests/vectors/transition.json",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-taskwriter",
+        "CARGO_PKG_NAME": "gsd-taskwriter",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    # Manual: this suite drives the Python implementation in a
+    # writable checkout (python3 against swarm/*.py, writes task
+    # files; SWARM_REPO_ROOT is its own escape hatch). Not
+    # sandbox-shaped; cargo keeps covering it.
+    tags = ["manual"],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-envelope:gsd-envelope",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-taskwriter",
+        "@crates//:sqlx",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-taskwriter_itest_ops",
+    srcs = ["tests/ops.rs"],
+    crate_root = "tests/ops.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//crates/gsd-route:tests/vectors/transition.json",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-taskwriter",
+        "CARGO_PKG_NAME": "gsd-taskwriter",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    # Manual: this suite drives the Python implementation in a
+    # writable checkout (python3 against swarm/*.py, writes task
+    # files; SWARM_REPO_ROOT is its own escape hatch). Not
+    # sandbox-shaped; cargo keeps covering it.
+    tags = ["manual"],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-envelope:gsd-envelope",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-taskwriter",
+        "@crates//:sqlx",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+rust_test(
+    name = "gsd-taskwriter_itest_store_invariants",
+    srcs = ["tests/store_invariants.rs"],
+    crate_root = "tests/store_invariants.rs",
+    compile_data = glob(["**"], exclude = ["**/*.rs", "BUILD.bazel"]) + [
+        "//crates/gsd-route:tests/vectors/transition.json",
+    ],
+    # rustc_env as for the library, plus CARGO_TARGET_TMPDIR
+    # (compile-time for env!() readers; /tmp is the scratch base).
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/gsd-taskwriter",
+        "CARGO_PKG_NAME": "gsd-taskwriter",
+        "CARGO_PKG_VERSION": "0.1.0",
+        "CARGO_TARGET_TMPDIR": "/tmp",
+    },
+    # Manual: this suite drives the Python implementation in a
+    # writable checkout (python3 against swarm/*.py, writes task
+    # files; SWARM_REPO_ROOT is its own escape hatch). Not
+    # sandbox-shaped; cargo keeps covering it.
+    tags = ["manual"],
+    edition = "2021",
+    deps = [
+        "//crates/gsd-codes:gsd-codes",
+        "//crates/gsd-envelope:gsd-envelope",
+        "//crates/gsd-route:gsd-route",
+        ":gsd-taskwriter",
+        "@crates//:sqlx",
+        "@crates//:tempfile",
+        "@crates//:tokio",
+    ],
+    visibility = ["//visibility:private"],
+)
