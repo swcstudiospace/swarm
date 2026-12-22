@@ -308,6 +308,224 @@ pub fn decode_reply_wire(bytes: &[u8]) -> Result<Reply, SeamError> {
     Ok(Reply { exit_code, stdout })
 }
 
+/// The mode of an [`OrchStatusRequest`]: the two modes this boundary serves. Write modes
+/// dispatched by `invoke::core_invoke` are not modes here and decode as an input error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrchStatusMode {
+    List,
+    History,
+}
+
+impl OrchStatusMode {
+    /// The wire spelling of the mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::History => "history",
+        }
+    }
+}
+
+/// One `verdicts` entry: the verdict rows of one task, in the order the host sent them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerdictEntry<'a> {
+    pub task_id: &'a str,
+    pub rows: &'a [Json],
+}
+
+/// The `history` object of a history-mode request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryRequest<'a> {
+    pub task_id: &'a str,
+    /// The task row fields, or `None` when the host sent `task: null`.
+    pub task: Option<&'a [(String, Json)]>,
+    pub transitions: &'a [Json],
+}
+
+/// The typed request of [`orch_status_reply`]: the fields every mode reads, plus the
+/// mode's own (`tasks` in list mode, `history` in history mode; the other is empty/`None`).
+/// Schema: `schemas/orch_status_invoke.v1.json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrchStatusRequest<'a> {
+    pub mode: OrchStatusMode,
+    pub agent: &'a str,
+    pub script: &'a str,
+    pub correlation: Option<&'a str>,
+    pub db_path: &'a str,
+    pub swarm_dir: &'a str,
+    pub events: i64,
+    /// Task rows (list mode only; empty in history mode, where the field is ignored).
+    pub tasks: &'a [Json],
+    pub verdicts: Vec<VerdictEntry<'a>>,
+    /// The history object (history mode only; `None` in list mode, where it is ignored).
+    pub history: Option<HistoryRequest<'a>>,
+    pub now_wall: f64,
+    pub event_walls: Vec<(String, Vec<f64>)>,
+}
+
+/// Decodes a request object into [`OrchStatusRequest`], with the same helpers, validation
+/// order and error messages as [`orch_status_reply`]: header fields, then `verdicts`
+/// (a duplicate task entry fails there), then the mode value, then the mode's own fields
+/// (`tasks` items in list mode; `history`, its `task_id`, `task` and `transitions` items
+/// in history mode). Semantic checks (safe ids, row columns, unknown task) stay with the
+/// engine; this is the structural typed form of the schema.
+pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError> {
+    let fields = object_of(request, "request")?;
+    let mode = str_of(fields, "mode")?;
+    let agent = str_of(fields, "agent")?;
+    let script = str_of(fields, "script")?;
+    let correlation = match obj_get(fields, "correlation") {
+        Some(Json::Str(text)) => Some(text.as_str()),
+        Some(Json::Null) => None,
+        _ => return Err(bad_field("correlation")),
+    };
+    let db_path = str_of(fields, "db_path")?;
+    let swarm_dir = str_of(fields, "swarm_dir")?;
+    let events = int_of(fields, "events")?;
+    let now_wall = now_wall_of(fields)?;
+    let event_walls = event_walls_of(fields)?;
+    let mut verdicts: Vec<VerdictEntry<'_>> = Vec::new();
+    for entry in list_of(fields, "verdicts")? {
+        let entry_fields = object_of(entry, "verdicts")?;
+        let task_id = str_of(entry_fields, "task_id")?;
+        let rows = list_of(entry_fields, "rows")?;
+        if verdicts.iter().any(|seen: &VerdictEntry<'_>| seen.task_id == task_id) {
+            return Err(SeamError::new(
+                ErrorCode::Input,
+                "request field verdicts has a duplicate task entry",
+            ));
+        }
+        verdicts.push(VerdictEntry { task_id, rows });
+    }
+    let (mode, tasks, history) = match mode {
+        "list" => {
+            let tasks = list_of(fields, "tasks")?;
+            for row in tasks {
+                object_of(row, "tasks")?;
+            }
+            (OrchStatusMode::List, tasks, None)
+        }
+        "history" => {
+            let history = match obj_get(fields, "history") {
+                Some(Json::Obj(history)) => history.as_slice(),
+                _ => return Err(bad_field("history")),
+            };
+            let task_id = str_of(history, "task_id")?;
+            let task = match obj_get(history, "task") {
+                Some(Json::Null) => None,
+                Some(Json::Obj(row)) => Some(row.as_slice()),
+                _ => return Err(bad_field("history.task")),
+            };
+            let transitions = list_of(history, "transitions")?;
+            for row in transitions {
+                object_of(row, "history.transitions")?;
+            }
+            (
+                OrchStatusMode::History,
+                &[],
+                Some(HistoryRequest {
+                    task_id,
+                    task,
+                    transitions,
+                }),
+            )
+        }
+        _ => {
+            return Err(SeamError::new(
+                ErrorCode::Input,
+                "request field mode must be \"list\" or \"history\"",
+            ));
+        }
+    };
+    Ok(OrchStatusRequest {
+        mode,
+        agent,
+        script,
+        correlation,
+        db_path,
+        swarm_dir,
+        events,
+        tasks,
+        verdicts,
+        history,
+        now_wall,
+        event_walls,
+    })
+}
+
+/// Renders a typed request in the host builder's key order (`strangler_seam::request_json`),
+/// byte for byte what [`decode_request`] reads back. Absent list-mode `history` renders as
+/// `null` and history-mode `tasks` as `[]`, as the host sends them.
+pub fn encode_request(request: &OrchStatusRequest<'_>) -> String {
+    let history = match &request.history {
+        None => Json::Null,
+        Some(history) => Json::Obj(vec![
+            ("task_id".to_string(), jstr(history.task_id)),
+            (
+                "task".to_string(),
+                history
+                    .task
+                    .map_or(Json::Null, |row| Json::Obj(row.to_vec())),
+            ),
+            (
+                "transitions".to_string(),
+                Json::Arr(history.transitions.to_vec()),
+            ),
+        ]),
+    };
+    to_python_json(&Json::Obj(vec![
+        ("mode".to_string(), jstr(request.mode.as_str())),
+        ("agent".to_string(), jstr(request.agent)),
+        ("script".to_string(), jstr(request.script)),
+        (
+            "correlation".to_string(),
+            request.correlation.map_or(Json::Null, jstr),
+        ),
+        ("db_path".to_string(), jstr(request.db_path)),
+        ("swarm_dir".to_string(), jstr(request.swarm_dir)),
+        ("events".to_string(), Json::Int(request.events)),
+        ("tasks".to_string(), Json::Arr(request.tasks.to_vec())),
+        (
+            "verdicts".to_string(),
+            Json::Arr(
+                request
+                    .verdicts
+                    .iter()
+                    .map(|entry| {
+                        Json::Obj(vec![
+                            ("task_id".to_string(), jstr(entry.task_id)),
+                            ("rows".to_string(), Json::Arr(entry.rows.to_vec())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("history".to_string(), history),
+        ("now_wall".to_string(), Json::Float(request.now_wall)),
+        (
+            "event_walls".to_string(),
+            Json::Obj(
+                request
+                    .event_walls
+                    .iter()
+                    .map(|(lane, walls)| {
+                        (
+                            lane.clone(),
+                            Json::Arr(walls.iter().map(|wall| Json::Float(*wall)).collect()),
+                        )
+                    })
+                    .collect(),
+            ),
+        ),
+    ]))
+}
+
+/// Encodes a reply as the wire bytes [`decode_reply_wire`] reads back — the same bytes
+/// [`orch_status_invoke`] returns for the reply that produced it.
+pub fn encode_reply_wire(reply: &Reply) -> Vec<u8> {
+    encode_reply(reply).into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,6 +839,100 @@ mod tests {
             .err()
             .map(|e| e.code());
         assert_eq!(text, Some(ErrorCode::Contract));
+        Ok(())
+    }
+
+    #[test]
+    fn typed_decode_reads_list_and_history_requests() -> TestResult {
+        let list = request(
+            "list",
+            vec![task_json("T-A", "PLANNED", "[]")],
+            vec![verdict_entry("T-A")],
+            Json::Null,
+        );
+        let typed = decode_request(&list).map_err(message)?;
+        assert_eq!(typed.mode, OrchStatusMode::List);
+        assert_eq!(typed.agent, "A01");
+        assert_eq!(typed.correlation, Some("C1"));
+        assert_eq!(typed.events, 3);
+        assert_eq!(typed.tasks.len(), 1);
+        assert_eq!(typed.verdicts.len(), 1);
+        assert_eq!(typed.verdicts[0].task_id, "T-A");
+        assert_eq!(typed.verdicts[0].rows.len(), 1);
+        assert!(typed.history.is_none());
+        let history = Json::Obj(cols(&[
+            ("task_id", jstr("T-A")),
+            ("task", Json::Null),
+            ("transitions", Json::Arr(Vec::new())),
+        ]));
+        let req = request("history", Vec::new(), vec![verdict_entry("T-A")], history);
+        let typed = decode_request(&req).map_err(message)?;
+        assert_eq!(typed.mode, OrchStatusMode::History);
+        assert!(typed.tasks.is_empty());
+        let history = typed.history.ok_or("missing history")?;
+        assert_eq!(history.task_id, "T-A");
+        assert!(history.task.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn typed_encode_round_trips_through_decode() -> TestResult {
+        let list = request(
+            "list",
+            vec![task_json("T-A", "PLANNED", "[]")],
+            vec![verdict_entry("T-A")],
+            Json::Null,
+        );
+        let typed = decode_request(&list).map_err(message)?;
+        let wire = encode_request(&typed);
+        let reparsed = parse_json(&wire).map_err(message)?;
+        assert_eq!(decode_request(&reparsed).map_err(message)?, typed);
+        let history = Json::Obj(cols(&[
+            ("task_id", jstr("T-A")),
+            ("task", task_json("T-A", "DONE", "[]")),
+            (
+                "transitions",
+                Json::Arr(vec![Json::Obj(cols(&[("to_state", jstr("CREATED"))]))]),
+            ),
+        ]));
+        let req = request("history", Vec::new(), vec![verdict_entry("T-A")], history);
+        let typed = decode_request(&req).map_err(message)?;
+        let reparsed = parse_json(&encode_request(&typed)).map_err(message)?;
+        assert_eq!(decode_request(&reparsed).map_err(message)?, typed);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_decode_errors_match_the_engine_messages() -> TestResult {
+        let no_agent = Json::Obj(cols(&[("mode", jstr("list")), ("script", jstr("s"))]));
+        assert_eq!(
+            message(decode_request(&no_agent).err().ok_or("expected an error")?),
+            "E-INPUT: request field agent is missing or has the wrong type"
+        );
+        let bogus = request("bogus", Vec::new(), Vec::new(), Json::Null);
+        assert_eq!(
+            message(decode_request(&bogus).err().ok_or("expected an error")?),
+            "E-INPUT: request field mode must be \"list\" or \"history\""
+        );
+        let duplicate = request(
+            "list",
+            Vec::new(),
+            vec![verdict_entry("T-A"), verdict_entry("T-A")],
+            Json::Null,
+        );
+        assert_eq!(
+            message(decode_request(&duplicate).err().ok_or("expected an error")?),
+            "E-INPUT: request field verdicts has a duplicate task entry"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn typed_reply_wire_matches_invoke_bytes() -> TestResult {
+        let bytes = to_python_json(&request("list", Vec::new(), Vec::new(), Json::Null));
+        let out = orch_status_invoke(bytes.as_bytes()).map_err(message)?;
+        let reply = decode_reply_wire(&out).map_err(message)?;
+        assert_eq!(encode_reply_wire(&reply), out);
         Ok(())
     }
 }

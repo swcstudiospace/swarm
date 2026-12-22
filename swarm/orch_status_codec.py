@@ -1,0 +1,338 @@
+"""Typed codec for the ``orch_status_invoke`` bytes boundary (schema v1).
+
+Mirrors ``schemas/orch_status_invoke.v1.json`` and the hand-written Rust codec in
+``crates/gsd-route/src/orch_status_wire.rs`` (``decode_request`` / ``encode_request`` /
+``encode_reply_wire`` / ``decode_reply_wire``). Stdlib only.
+
+The wire is the one the host in ``crates/gsd-adapter/src/strangler_seam.rs`` builds today:
+one JSON object, ``json.dumps(..., indent=2)`` rendering, keys in the canonical host order
+on encode. Decode validates fields in the same order and with the same messages as the
+Rust guest, so the first fault reported here is the fault the guest would report.
+
+Encode always emits the full canonical field set (the host form), so a host-built request
+round-trips byte-identically. Decoding a minimal request (absent ``now_wall`` /
+``event_walls``) normalizes those to ``0.0`` / ``{}`` exactly as the guest does; re-encoding
+that is a semantic, not byte, identity.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any, Literal, Mapping
+
+__all__ = [
+    "HistoryRequest",
+    "OrchStatusCodecError",
+    "OrchStatusMode",
+    "OrchStatusRequest",
+    "ReplyWire",
+    "VerdictEntry",
+    "decode_reply_wire",
+    "decode_request",
+    "encode_reply_wire",
+    "encode_request",
+]
+
+OrchStatusMode = Literal["list", "history"]
+
+_I64_MIN = -(2**63)
+_I64_MAX = 2**63 - 1
+_I32_MIN = -(2**31)
+_I32_MAX = 2**31 - 1
+
+
+class OrchStatusCodecError(ValueError):
+    """A boundary fault with the taxonomy code and the guest's exact message text."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = f"{code}: {message}"
+
+
+def _input(message: str) -> OrchStatusCodecError:
+    return OrchStatusCodecError("E-INPUT", message)
+
+
+def _contract(message: str) -> OrchStatusCodecError:
+    return OrchStatusCodecError("E-CONTRACT", message)
+
+
+def _bad_field(name: str) -> OrchStatusCodecError:
+    return _input(f"request field {name} is missing or has the wrong type")
+
+
+@dataclass(frozen=True)
+class VerdictEntry:
+    task_id: str
+    rows: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class HistoryRequest:
+    task_id: str
+    task: dict[str, Any] | None
+    transitions: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class OrchStatusRequest:
+    mode: OrchStatusMode
+    agent: str
+    script: str
+    correlation: str | None
+    db_path: str
+    swarm_dir: str
+    events: int
+    tasks: tuple[dict[str, Any], ...]
+    verdicts: tuple[VerdictEntry, ...]
+    history: HistoryRequest | None
+    now_wall: float = 0.0
+    event_walls: tuple[tuple[str, tuple[float, ...]], ...] = ()
+
+
+@dataclass(frozen=True)
+class ReplyWire:
+    exit_code: int
+    stdout: str
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value: Any) -> bool:
+    return _is_int(value) or isinstance(value, float)
+
+
+def _check_i64(value: Any) -> Any:
+    """Reject integers the guest parser cannot hold (its ``IntegerOutOfRange`` fault)."""
+    if _is_int(value) and not (_I64_MIN <= value <= _I64_MAX):
+        raise OverflowError(value)
+    if isinstance(value, list):
+        return [_check_i64(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _check_i64(item) for key, item in value.items()}
+    return value
+
+
+def _loads(data: bytes | str, *, code: str, utf8_message: str, json_message: str) -> Any:
+    if isinstance(data, (bytes, bytearray)):
+        try:
+            text = bytes(data).decode("utf-8")
+        except UnicodeDecodeError:
+            raise OrchStatusCodecError(code, utf8_message) from None
+    else:
+        text = data
+
+    def _reject_constant(name: str) -> Any:
+        raise ValueError(name)
+
+    try:
+        value = json.loads(text, parse_constant=_reject_constant)
+        return _check_i64(value)
+    except (ValueError, OverflowError, RecursionError):
+        raise OrchStatusCodecError(code, json_message) from None
+
+
+def _str_of(fields: Mapping[str, Any], key: str) -> str:
+    value = fields.get(key)
+    if not isinstance(value, str):
+        raise _bad_field(key)
+    return value
+
+
+def _int_of(fields: Mapping[str, Any], key: str) -> int:
+    value = fields.get(key)
+    if not _is_int(value):
+        raise _bad_field(key)
+    return value
+
+
+def _list_of(fields: Mapping[str, Any], key: str) -> list[Any]:
+    value = fields.get(key)
+    if not isinstance(value, list):
+        raise _bad_field(key)
+    return value
+
+
+def _rows_of(items: list[Any], name: str) -> tuple[dict[str, Any], ...]:
+    for item in items:
+        if not isinstance(item, dict):
+            raise _bad_field(name)
+    return tuple(items)
+
+
+def _now_wall_of(fields: Mapping[str, Any]) -> float:
+    value = fields.get("now_wall")
+    if value is None:
+        return 0.0
+    if _is_number(value):
+        return float(value)
+    raise _bad_field("now_wall")
+
+
+def _event_walls_of(fields: Mapping[str, Any]) -> tuple[tuple[str, tuple[float, ...]], ...]:
+    value = fields.get("event_walls", None)
+    if value is None:
+        return ()
+    if not isinstance(value, dict):
+        raise _bad_field("event_walls")
+    walls: list[tuple[str, tuple[float, ...]]] = []
+    for lane, entries in value.items():
+        if not isinstance(entries, list) or not all(_is_number(item) for item in entries):
+            raise _bad_field("event_walls")
+        walls.append((lane, tuple(float(item) for item in entries)))
+    return tuple(walls)
+
+
+def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
+    """Decode one request (bytes, text or an already-parsed mapping) into typed fields.
+
+    Raises :class:`OrchStatusCodecError` with the guest's code and message on the first
+    fault, in the guest's validation order.
+    """
+    if isinstance(data, Mapping):
+        fields: Mapping[str, Any] = data
+    elif isinstance(data, (bytes, bytearray, str)):
+        value = _loads(
+            data,
+            code="E-INPUT",
+            utf8_message="request is not valid UTF-8",
+            json_message="invalid JSON",
+        )
+        if not isinstance(value, dict):
+            raise _bad_field("request")
+        fields = value
+    else:
+        raise _bad_field("request")
+
+    mode_text = _str_of(fields, "mode")
+    agent = _str_of(fields, "agent")
+    script = _str_of(fields, "script")
+    correlation_value = fields.get("correlation")
+    if correlation_value is None:
+        correlation: str | None = None
+    elif isinstance(correlation_value, str):
+        correlation = correlation_value
+    else:
+        raise _bad_field("correlation")
+    db_path = _str_of(fields, "db_path")
+    swarm_dir = _str_of(fields, "swarm_dir")
+    events = _int_of(fields, "events")
+    now_wall = _now_wall_of(fields)
+    event_walls = _event_walls_of(fields)
+
+    verdicts: list[VerdictEntry] = []
+    seen: set[str] = set()
+    for entry in _list_of(fields, "verdicts"):
+        if not isinstance(entry, dict):
+            raise _bad_field("verdicts")
+        task_id = _str_of(entry, "task_id")
+        rows = _rows_of(_list_of(entry, "rows"), "verdicts rows")
+        if task_id in seen:
+            raise _input("request field verdicts has a duplicate task entry")
+        seen.add(task_id)
+        verdicts.append(VerdictEntry(task_id=task_id, rows=rows))
+
+    if mode_text == "list":
+        mode: OrchStatusMode = "list"
+        tasks = _rows_of(_list_of(fields, "tasks"), "tasks")
+        history: HistoryRequest | None = None
+    elif mode_text == "history":
+        mode = "history"
+        tasks = ()
+        history_value = fields.get("history")
+        if not isinstance(history_value, dict):
+            raise _bad_field("history")
+        task_id = _str_of(history_value, "task_id")
+        task_value = history_value.get("task")
+        if task_value is None:
+            task: dict[str, Any] | None = None
+        elif isinstance(task_value, dict):
+            task = task_value
+        else:
+            raise _bad_field("history.task")
+        transitions = _rows_of(_list_of(history_value, "transitions"), "history.transitions")
+        history = HistoryRequest(task_id=task_id, task=task, transitions=transitions)
+    else:
+        raise _input('request field mode must be "list" or "history"')
+
+    return OrchStatusRequest(
+        mode=mode,
+        agent=agent,
+        script=script,
+        correlation=correlation,
+        db_path=db_path,
+        swarm_dir=swarm_dir,
+        events=events,
+        tasks=tuple(tasks),
+        verdicts=tuple(verdicts),
+        history=history,
+        now_wall=now_wall,
+        event_walls=event_walls,
+    )
+
+
+def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
+    if request.history is None:
+        history_value: Any = None
+    else:
+        history_value = {
+            "task_id": request.history.task_id,
+            "task": request.history.task,
+            "transitions": [dict(row) for row in request.history.transitions],
+        }
+    return {
+        "mode": request.mode,
+        "agent": request.agent,
+        "script": request.script,
+        "correlation": request.correlation,
+        "db_path": request.db_path,
+        "swarm_dir": request.swarm_dir,
+        "events": request.events,
+        "tasks": [dict(row) for row in request.tasks],
+        "verdicts": [
+            {"task_id": entry.task_id, "rows": [dict(row) for row in entry.rows]}
+            for entry in request.verdicts
+        ],
+        "history": history_value,
+        "now_wall": float(request.now_wall),
+        "event_walls": {lane: [float(wall) for wall in walls] for lane, walls in request.event_walls},
+    }
+
+
+def encode_request(request: OrchStatusRequest) -> bytes:
+    """Render a typed request exactly as the host builder does (canonical key order)."""
+    return json.dumps(_request_value(request), indent=2, ensure_ascii=True).encode("utf-8")
+
+
+def encode_reply_wire(reply: ReplyWire) -> bytes:
+    """Render the reply wire object ``{"exit_code": n, "stdout": "..."}`` (no trailing newline)."""
+    return json.dumps(
+        {"exit_code": reply.exit_code, "stdout": reply.stdout}, indent=2, ensure_ascii=True
+    ).encode("utf-8")
+
+
+def decode_reply_wire(data: bytes | str) -> ReplyWire:
+    """Decode the reply wire object; anything but exactly the two fields is ``E-CONTRACT``."""
+    value = _loads(
+        data,
+        code="E-CONTRACT",
+        utf8_message="reply is not valid UTF-8",
+        json_message="reply is not valid JSON",
+    )
+    if not isinstance(value, dict):
+        raise _contract("reply must be a JSON object")
+    if len(value) != 2:
+        raise _contract("reply must hold exactly exit_code and stdout")
+    exit_code = value.get("exit_code")
+    if not _is_int(exit_code):
+        raise _contract("reply exit_code must be an integer")
+    if not (_I32_MIN <= exit_code <= _I32_MAX):
+        raise _contract("reply exit_code is out of range")
+    stdout = value.get("stdout")
+    if not isinstance(stdout, str):
+        raise _contract("reply stdout must be a string")
+    return ReplyWire(exit_code=exit_code, stdout=stdout)
