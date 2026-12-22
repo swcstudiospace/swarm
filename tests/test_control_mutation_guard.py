@@ -26,6 +26,7 @@ from swarm.hitl_ledger_store import approval_token
 _KEY = secrets.token_hex(32).encode()
 _OTHER_KEY = secrets.token_hex(32).encode()
 _LEDGER_KEY = secrets.token_hex(32).encode()
+_APPROVER_KEY = secrets.token_hex(32).encode()
 
 
 def _now() -> datetime:
@@ -125,7 +126,7 @@ def test_weak_or_missing_key_fails_closed(monkeypatch):
         sign_control_mutation(_entry(), key=b"short")
     assert excinfo.value.reason == "weak-key"
     former_derived = hashlib.sha256(b"u40-ephemeral-seed-control-mutation").hexdigest().encode()
-    for public_key in (b"u40-ephemeral-key-0123456789ab", b"test-control-mutation-key-0123456789", former_derived):
+    for public_key in (b"u40-ephemeral-key-0123456789ab", b"test-control-mutation-key-0123456789", former_derived, b"runtime-signing-key-9f27c1a8b4d64e01", b"test-signing-key-0123456789abcdef"):
         with pytest.raises(ControlMutationGuardError) as excinfo:
             sign_control_mutation(_entry(), key=public_key)
         assert excinfo.value.reason == "weak-key"
@@ -157,12 +158,15 @@ class _FakeHitlClient:
 def test_verified_mutation_anchors_through_hitl_client_seam():
     client = _FakeHitlClient()
     signed = make_signed_control_mutation("stop", "p1", "operator-1", _iso(_now()), key=_KEY)
-    anchor_signed_control_mutation(signed, client=client, key=_KEY, ledger_key=_LEDGER_KEY)
+    anchor_signed_control_mutation(signed, client=client, key=_KEY, ledger_key=_LEDGER_KEY, approver_key=_APPROVER_KEY)
     (request,) = client.requests
     assert request.item_id == "control-mutation:stop:p1"
     assert request.approver == "operator-1"
-    assert request.approver_proof == approval_token(_LEDGER_KEY, "operator-1")
+    # Proof binds the whole signed entry under the approver's own key,
+    # never the ledger/control keys alone.
+    assert request.approver_proof != approval_token(_LEDGER_KEY, "operator-1")
     assert request.approver_proof != approval_token(_KEY, "operator-1")
+    assert len(request.approver_proof) == 64
     assert request.answer == f"sig:{signed['sig'][:16]}"
     assert signed["sig"] not in request.answer
     assert request.idempotency_key.startswith("control-mutation:stop:p1:")
@@ -238,7 +242,7 @@ def test_anchor_refuses_caller_supplied_different_approver():
     assert client.requests == []
     # naming the bound approver explicitly is accepted
     anchor_signed_control_mutation(
-        signed, client=client, key=_KEY, ledger_key=_LEDGER_KEY, approver="operator-1")
+        signed, client=client, key=_KEY, ledger_key=_LEDGER_KEY, approver="operator-1", approver_key=_APPROVER_KEY)
     assert client.requests[0].approver == "operator-1"
 
 
@@ -320,3 +324,12 @@ def test_canonical_trim_and_escapes_mirror_elixir_white_space_and_jason():
     assert b"a\\\\b" in raw_literal
     assert b"\\u0008" not in raw_literal
     assert verify_control_mutation(literal, key=_KEY)
+    # DEL escapes as \u007f on both sides; lone surrogates are refused
+    # at signing instead of diverging between Python and Jason.
+    dele = sign_control_mutation({**_entry(), "approver": "op\x7f<>&"}, key=_KEY)
+    raw_dele = canonical_control_mutation_bytes(dele)
+    assert b"op\\u007f\\u003c\\u003e\\u0026" in raw_dele
+    assert verify_control_mutation(dele, key=_KEY)
+    with pytest.raises(ControlMutationGuardError) as excinfo:
+        sign_control_mutation({**_entry(), "approver": "op\ud800x"}, key=_KEY)
+    assert excinfo.value.reason == "unencodable"

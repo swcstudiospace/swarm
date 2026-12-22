@@ -226,19 +226,30 @@ def test_tampered_and_replayed_mutations_refused_before_http(client, action, cal
 
 
 def test_legacy_unsigned_reset_circuit_shim_removed(client, monkeypatch):
-    # allow_unsigned / env no longer permit a bodyless unsigned reset:
-    # refused as missing-signature before any HTTP, at this layer too.
-    monkeypatch.setenv("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED", "1")
+    # allow_unsigned alone (or env alone) never permits a bodyless
+    # unsigned reset: refused as missing-signature before any HTTP.
+    monkeypatch.delenv("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED", raising=False)
     for kwargs in ({"allow_unsigned": True}, {}):
         seen_before = len(Stub.seen)
         with pytest.raises(ControlMutationGuardError) as excinfo:
             client.reset_circuit("p1", key=_MUTATION_KEY, **kwargs)
         assert excinfo.value.reason == "missing-signature"
         assert len(Stub.seen) == seen_before
+    monkeypatch.setenv("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED", "1")
+    # Double opt-in (parameter AND env) is the deprecated legacy path:
+    # it reaches the server (which refuses unsigned here) instead of
+    # breaking at the client against servers that still accept it.
+    seen_before = len(Stub.seen)
+    with pytest.raises(SwarmError):
+        client.reset_circuit("p1", key=_MUTATION_KEY, allow_unsigned=True)
+    assert len(Stub.seen) == seen_before + 1
 
 
 def test_unsigned_shim_never_applies_to_pause_or_stop(client, monkeypatch):
+    # Env alone never suffices; allow_unsigned without env is refused too
+    # (the double-opt-in legacy path is covered by the shim test above).
     monkeypatch.setenv("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED", "1")
+    monkeypatch.delenv("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED", raising=False)
     for call in (lambda: client.pause_project("p1", key=_MUTATION_KEY),
                  lambda: client.stop_project("p1", key=_MUTATION_KEY),
                  lambda: client.reset_circuit("p1", key=_MUTATION_KEY),
@@ -286,6 +297,18 @@ def test_transient_failure_does_not_burn_signature_and_retry_succeeds(client, mo
     assert signed["sig"] not in client._consumed_mutation_sigs
     assert client.pause_project("p1", mutation=signed, key=_MUTATION_KEY)["state"] == "paused"
     assert signed["sig"] in client._consumed_mutation_sigs
+
+
+def test_inflight_reservation_refuses_concurrent_replay_before_http(client):
+    signed = make_signed_control_mutation("pause", "p1", "operator-1", _ts(), key=_MUTATION_KEY)
+    client._require_mutation("pause", "p1", signed, _MUTATION_KEY)
+    seen_before = len(Stub.seen)
+    with pytest.raises(ControlMutationGuardError) as excinfo:
+        client._require_mutation("pause", "p1", signed, _MUTATION_KEY)
+    assert excinfo.value.reason == "replayed"
+    assert len(Stub.seen) == seen_before
+    client._release_mutation(signed)
+    assert client._require_mutation("pause", "p1", signed, _MUTATION_KEY)["sig"] == signed["sig"]
 
 
 def test_trigger_tolerates_existing_thread_and_returns_identity(client):

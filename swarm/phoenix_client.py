@@ -19,10 +19,13 @@ import json
 import math
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import warnings
 from typing import Any
 
 from .control_mutation_guard import ControlMutationGuardError, require_signed_control_mutation
@@ -87,7 +90,8 @@ class PhoenixClient:
         self._base = base_url.rstrip("/")
         self._token = token or ""
         self._timeout = timeout
-        self._consumed_mutation_sigs: set[str] = set()
+        self._consumed_mutation_sigs: dict[str, float] = {}
+        self._consumed_mutation_lock = threading.Lock()
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
     @classmethod
@@ -274,17 +278,44 @@ class PhoenixClient:
         token alone -- there is no unsigned path at any layer, upgraded
         or not.
         """
-        _ = allow_unsigned  # compatibility no-op: never honored, see above
         validated_project = _validate_project(project)
-        self._prune_consumed_mutation_sigs()
+        if mutation is None and allow_unsigned:
+            # Deprecation path for legacy unsigned callers: honored only
+            # as a double opt-in (parameter AND env), never silently.
+            # Upgraded servers still refuse server-side; old servers
+            # that accept unsigned keep working during migration.
+            import os as _os
+            if _os.environ.get("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED", "").strip() == "1":
+                warnings.warn(
+                    "unsigned control mutation via allow_unsigned is deprecated; "
+                    "pass mutation=make_signed_control_mutation(...) with "
+                    "SWARM_CONTROL_MUTATION_KEY set",
+                    DeprecationWarning, stacklevel=3)
+                return None
+            warnings.warn(
+                "allow_unsigned control mutation refused (missing-signature); "
+                "pass mutation=make_signed_control_mutation(...) with "
+                "SWARM_CONTROL_MUTATION_KEY set, or set both allow_unsigned "
+                "and SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 for the legacy path",
+                DeprecationWarning, stacklevel=3)
         verified = require_signed_control_mutation(
             mutation, key=key, expected_action=action, expected_target=validated_project)
         sig = verified.get("sig")
-        if isinstance(sig, str) and sig in self._consumed_mutation_sigs:
-            raise ControlMutationGuardError(
-                ErrorCode.E_POLICY,
-                f"control mutation refused: {action!r}->{validated_project!r}: replayed",
-                action=action, target=validated_project, reason="replayed")
+        if isinstance(sig, str):
+            # Atomic check-and-reserve under lock: a concurrent call
+            # with the same sig through this client is refused as
+            # replayed before any HTTP, closing the check-then-add gap.
+            # The reservation is released on HTTP failure/non-200 (see
+            # _release_mutation) so legitimate retry stays possible;
+            # _consume_mutation refreshes its expiry on success.
+            with self._consumed_mutation_lock:
+                self._prune_consumed_mutation_sigs()
+                if sig in self._consumed_mutation_sigs:
+                    raise ControlMutationGuardError(
+                        ErrorCode.E_POLICY,
+                        f"control mutation refused: {action!r}->{validated_project!r}: replayed",
+                        action=action, target=validated_project, reason="replayed")
+                self._consumed_mutation_sigs[sig] = time.time() + 360.0
         return verified
 
     def _prune_consumed_mutation_sigs(self) -> None:
@@ -293,27 +324,48 @@ class PhoenixClient:
         Entries are stored as ``sig -> expiry`` (unix seconds, issued_at
         window plus clock skew); a legacy plain set is treated as empty.
         """
-        import time as _time
-
-        if isinstance(self._consumed_mutation_sigs, dict):
-            cutoff = _time.time()
+        # Caller must hold _consumed_mutation_lock. A legacy plain set
+        # (assigned externally) is migrated, preserving its entries,
+        # instead of silently discarding them.
+        current = self._consumed_mutation_sigs
+        if isinstance(current, (set, frozenset)):
+            current = {s: time.time() + 360.0 for s in current}
+            self._consumed_mutation_sigs = current
+        if isinstance(current, dict):
+            cutoff = time.time()
             self._consumed_mutation_sigs = {
-                s: e for s, e in self._consumed_mutation_sigs.items() if e >= cutoff
+                s: e for s, e in current.items() if isinstance(e, (int, float)) and e >= cutoff
             }
+
+    def _release_mutation(self, signed: dict[str, Any] | None) -> None:
+        """Drop an in-flight reservation after transport failure or non-200.
+
+        The server may still have consumed the signature if it accepted
+        the request before the failure surfaced; releasing locally only
+        restores this client's retryability for failures that never
+        reached a consuming server (unreachable/flaky transport, or a
+        server that released on controller failure).
+        """
+        if isinstance(signed, dict):
+            sig = signed.get("sig")
+            if isinstance(sig, str):
+                with self._consumed_mutation_lock:
+                    self._consumed_mutation_sigs.pop(sig, None)
 
     def _consume_mutation(self, signed: dict[str, Any] | None) -> None:
         """Mark a signature consumed only after the server accepted it (HTTP 200)."""
         if isinstance(signed, dict):
             sig = signed.get("sig")
             if isinstance(sig, str):
-                import time as _time
-
-                self._prune_consumed_mutation_sigs()
-                current = self._consumed_mutation_sigs if isinstance(self._consumed_mutation_sigs, dict) else {}
-                # Retain through the freshness window (300s) plus the 60s
-                # future clock skew; after that the entry is expired anyway.
-                current[sig] = _time.time() + 360.0
-                self._consumed_mutation_sigs = current  # type: ignore[assignment]
+                with self._consumed_mutation_lock:
+                    self._prune_consumed_mutation_sigs()
+                    current = self._consumed_mutation_sigs
+                    if not isinstance(current, dict):
+                        current = {s: time.time() + 360.0 for s in current} if isinstance(current, (set, frozenset)) else {}
+                        self._consumed_mutation_sigs = current
+                    # Retain through the freshness window (300s) plus the 60s
+                    # future clock skew; after that the entry is expired anyway.
+                    current[sig] = time.time() + 360.0
 
     def pause_project(
         self, project: str, *, mutation: Any = None, key: str | bytes | None = None,
@@ -321,8 +373,13 @@ class PhoenixClient:
     ) -> dict[str, Any]:
         """Pause a project (`POST /api/projects/:project/pause`); signed entry required."""
         signed = self._require_mutation("pause", project, mutation, key, allow_unsigned=allow_unsigned)
-        status, body = self._request("POST", f"{self._project_path(project)}/pause", signed)
+        try:
+            status, body = self._request("POST", f"{self._project_path(project)}/pause", signed)
+        except BaseException:
+            self._release_mutation(signed)
+            raise
         if status != 200:
+            self._release_mutation(signed)
             self._raise_for(status, body, f"pause project {project}")
         self._consume_mutation(signed)
         return self._dict_body(body, f"phoenix pause_project {project}")
@@ -333,8 +390,13 @@ class PhoenixClient:
     ) -> dict[str, Any]:
         """Stop a project (`POST /api/projects/:project/stop`); signed entry required."""
         signed = self._require_mutation("stop", project, mutation, key, allow_unsigned=allow_unsigned)
-        status, body = self._request("POST", f"{self._project_path(project)}/stop", signed)
+        try:
+            status, body = self._request("POST", f"{self._project_path(project)}/stop", signed)
+        except BaseException:
+            self._release_mutation(signed)
+            raise
         if status != 200:
+            self._release_mutation(signed)
             self._raise_for(status, body, f"stop project {project}")
         self._consume_mutation(signed)
         return self._dict_body(body, f"phoenix stop_project {project}")
@@ -353,8 +415,13 @@ class PhoenixClient:
         permit a bodyless reset on the bearer token alone.
         """
         signed = self._require_mutation("circuit-reset", project, mutation, key, allow_unsigned=allow_unsigned)
-        status, body = self._request("POST", f"{self._project_path(project)}/circuit/reset", signed)
+        try:
+            status, body = self._request("POST", f"{self._project_path(project)}/circuit/reset", signed)
+        except BaseException:
+            self._release_mutation(signed)
+            raise
         if status != 200:
+            self._release_mutation(signed)
             self._raise_for(status, body, f"reset circuit {project}")
         self._consume_mutation(signed)
         payload = self._dict_body(body, f"phoenix reset_circuit {project}")

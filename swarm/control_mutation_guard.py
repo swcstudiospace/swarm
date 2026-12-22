@@ -60,6 +60,9 @@ _WEAK_KEYS = frozenset({
     # Formerly shipped public test keys: never deployment signing keys.
     b"u40-ephemeral-key-0123456789ab",
     b"test-control-mutation-key-0123456789",
+    # Formerly shipped public keys from the HITL/phoenix test fixtures.
+    b"runtime-signing-key-9f27c1a8b4d64e01",
+    b"test-signing-key-0123456789abcdef",
 })
 #: Formerly shipped deterministic test keys: hex SHA-256 of these public
 #: seed strings. Anyone can compute them, so they are never accepted as
@@ -223,6 +226,12 @@ def _validate_fields(mutation: Any) -> tuple[str, str]:
         raise refuse("missing-approver", "'approver' must be a non-empty string")
     if not _canonical_str(mutation, "issued_at"):
         raise refuse("missing-issued-at", "'issued_at' must be a non-empty string")
+    # Lone surrogates have no UTF-8 encoding and no Jason counterpart:
+    # refuse them identically here instead of diverging at encode time.
+    for _name in _SIGNED_FIELDS:
+        _v = _canonical_str(mutation, _name)
+        if any(0xD800 <= ord(c) <= 0xDFFF for c in _v):
+            raise refuse("unencodable", f"'{_name}' contains a lone surrogate")
     return action, target
 
 
@@ -296,8 +305,14 @@ def canonical_control_mutation_bytes(mutation: dict[str, Any]) -> bytes:
         text = json.dumps(
             body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
         )
+        # DEL (U+007F) is raw in Python's output but escaped by Jason;
+        # escape it explicitly so both sides agree byte-for-byte. The
+        # &<> replaces are safe textually: those characters occur only
+        # inside string literals of this flat object (never structural,
+        # and never inside a \uXXXX escape this pass just produced).
         return (
             _mirror_jason_escapes(text)
+            .replace("\x7f", "\\u007f")
             .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
             .encode("utf-8")
         )
@@ -489,6 +504,7 @@ def anchor_signed_control_mutation(
     signed_mutation: dict[str, Any], *, client: HitlLedgerClient,
     approver: str | None = None, key: str | bytes | None = None,
     ledger_key: str | bytes | None = None, signing_key: str | bytes | None = None,
+    approver_key: str | bytes | None = None,
     consumed_sigs: set[str] | None = None,
 ) -> Any:
     """Verify, then anchor through the existing HITL client seam (U10 pattern).
@@ -505,7 +521,7 @@ def anchor_signed_control_mutation(
     so the two dedicated keys stay separate; without it this fails
     closed (``missing-ledger-key``) before any write.
     """
-    from .hitl_ledger_store import AnswerRequest, approval_token
+    from .hitl_ledger_store import AnswerRequest
 
     verified = require_signed_control_mutation(signed_mutation, key=key, consumed_sigs=consumed_sigs)
     bound_approver = _canonical_str(verified, "approver")
@@ -525,11 +541,45 @@ def anchor_signed_control_mutation(
             reason="missing-approver")
     action, target = verified["action"], verified["target"]
     sig = verified["sig"]
+    ledger_bytes = _ledger_key_bytes(ledger_key=ledger_key, signing_key=signing_key)
+    ledger_bytes = ledger_bytes.encode("utf-8") if isinstance(ledger_bytes, str) else ledger_bytes
+    # Non-repudiation seam: the bound approver name inside the symmetric
+    # control-key HMAC is self-asserted, so anchoring additionally
+    # requires the approver's own key (explicit, distinct from both the
+    # control-mutation and ledger keys). The proof binds the whole
+    # canonical signed entry (action/target/approver/issued_at/key_id),
+    # so a worker holding only the control+ledger keys cannot mint a
+    # genuine proof framing another approver. Still symmetric: it does
+    # not give third-party non-repudiation against the approver-key
+    # holder itself.
+    if approver_key is None:
+        raise ControlMutationGuardError(
+            ErrorCode.E_DEP,
+            "fail-closed: anchoring requires the approver's own key "
+            "(pass approver_key explicitly); the control-mutation and "
+            "ledger keys are never substituted for it",
+            action=action, target=target, reason="missing-approver-key")
+    approver_bytes = (
+        _trim(approver_key).encode("utf-8") if isinstance(approver_key, str)
+        else _trim(approver_key.decode("utf-8", "surrogateescape")).encode(
+            "utf-8", "surrogateescape").strip() if isinstance(approver_key, bytes)
+        else b"")
+    if not approver_bytes:
+        raise ControlMutationGuardError(
+            ErrorCode.E_DEP,
+            "fail-closed: anchoring requires a non-empty approver key",
+            action=action, target=target, reason="missing-approver-key")
+    if approver_bytes in (ledger_bytes, _resolve_key(key)):
+        raise ControlMutationGuardError(
+            ErrorCode.E_POLICY,
+            "approver key must be distinct from the control-mutation and ledger keys",
+            action=action, target=target, reason="approver-key-not-distinct")
+    proof = hmac.new(
+        approver_bytes, canonical_control_mutation_bytes(verified), hashlib.sha256).hexdigest()
     return client.record_answer(AnswerRequest(
         item_id=f"control-mutation:{action}:{target}",
         answer=f"sig:{sig[:16]}",
         approver=who,
-        approver_proof=approval_token(
-            _ledger_key_bytes(ledger_key=ledger_key, signing_key=signing_key), who),
+        approver_proof=proof,
         idempotency_key=f"control-mutation:{action}:{target}:{sig[:16]}",
     ))

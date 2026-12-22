@@ -17,7 +17,15 @@ defmodule SwarmControl.ControlMutationSeen do
   path (shared filesystem) likewise share consumed signatures; replicas
   pointed at disjoint paths lose cross-replica recall, so deployments
   must share the path. A failed persist (or a contended lock) fails
-  closed (`replay-store-unavailable`) without consuming.
+  closed (`replay-store-unavailable`) without consuming. The default
+  per-host XDG path is single-replica only: multi-replica deployments
+  MUST configure a shared `SWARM_CONTROL_MUTATION_SEEN_PATH`, or a
+  captured signed POST replayed to a disjoint replica will not be
+  recognised there within its freshness window. On load the file is
+  trusted only when it is a regular (non-symlink) service-owned file
+  with no group/other permission bits, every sig is 64 lowercase hex,
+  and every expiry is within the freshness window; anything else
+  fails closed instead of silently truncating or bricking entries.
   """
 
   def start_link(_opts) do
@@ -41,20 +49,27 @@ defmodule SwarmControl.ControlMutationSeen do
         {:ok, lock_token} ->
           try do
             now = System.os_time(:microsecond)
-            merged = Map.merge(prune(seen, now), load(path, now))
 
-            if Map.has_key?(merged, sig) do
-              # Best-effort: drop expired lines from the file too, so a
-              # replay attempt cannot leave the file unbounded.
-              _ = persist(path, merged)
-              {{:error, "replayed"}, {merged, path}}
-            else
-              entries = Map.put(merged, sig, expires_at)
+            case load_checked(path, now) do
+              {:ok, on_disk} ->
+                merged = Map.merge(prune(seen, now), on_disk)
 
-              case persist(path, entries) do
-                :ok -> {:ok, {entries, path}}
-                {:error, _reason} -> {{:error, "replay-store-unavailable"}, {seen, path}}
-              end
+                if Map.has_key?(merged, sig) do
+                  # Best-effort: drop expired lines from the file too, so a
+                  # replay attempt cannot leave the file unbounded.
+                  _ = persist(path, merged)
+                  {{:error, "replayed"}, {merged, path}}
+                else
+                  entries = Map.put(merged, sig, expires_at)
+
+                  case persist(path, entries) do
+                    :ok -> {:ok, {entries, path}}
+                    {:error, _reason} -> {{:error, "replay-store-unavailable"}, {seen, path}}
+                  end
+                end
+
+              :error ->
+                {{:error, "replay-store-unavailable"}, {seen, path}}
             end
           after
             release_lock(lock_path, lock_token)
@@ -64,6 +79,46 @@ defmodule SwarmControl.ControlMutationSeen do
           {{:error, "replay-store-unavailable"}, {seen, path}}
       end
     end)
+  end
+
+  # Release a previously consumed signature (controller/NativeGuard
+  # failure after the plug consumed it): remove it under the same lock
+  # so a legitimate retry with the same signed entry can proceed. A
+  # no-op when the entry is absent; persist failures fail closed by
+  # leaving the entry consumed.
+  @spec release(String.t()) :: :ok
+  def release(sig) do
+    Agent.update(__MODULE__, fn {seen, path} ->
+      lock_path = path <> ".lock"
+
+      case acquire_lock(lock_path, 100) do
+        {:ok, lock_token} ->
+          try do
+            now = System.os_time(:microsecond)
+
+            case load_checked(path, now) do
+              {:ok, on_disk} ->
+                merged = Map.merge(prune(seen, now), on_disk)
+                entries = Map.delete(merged, sig)
+
+                case persist(path, entries) do
+                  :ok -> {entries, path}
+                  {:error, _reason} -> {seen, path}
+                end
+
+              :error ->
+                {seen, path}
+            end
+          after
+            release_lock(lock_path, lock_token)
+          end
+
+        :error ->
+          {seen, path}
+      end
+    end)
+
+    :ok
   end
 
   # Cross-process mutual exclusion via an atomic mkdir lock directory
@@ -91,12 +146,30 @@ defmodule SwarmControl.ControlMutationSeen do
 
         {:error, :eexist} when attempts_left > 0 ->
           if stale_lock?(lock_path) do
+            # Re-verify after the rename: a holder that finished and a
+            # successor that acquired between the stale check and the
+            # rename must not have their fresh lock stolen. Only
+            # proceed when the moved lock is exactly the stale lock
+            # observed; otherwise restore it (when the path is free)
+            # and retry without entering the critical section.
+            observed = lock_owner(lock_path)
             stolen = lock_path <> ".stolen." <> unique_token()
 
             case File.rename(lock_path, stolen) do
               :ok ->
-                File.rm_rf(stolen)
-                acquire_lock(lock_path, attempts_left)
+                if lock_owner(stolen) == observed and observed != nil and
+                     stale_lock?(stolen) do
+                  File.rm_rf(stolen)
+                  acquire_lock(lock_path, attempts_left)
+                else
+                  case File.rename(stolen, lock_path) do
+                    :ok -> :ok
+                    _other -> File.rm_rf(stolen)
+                  end
+
+                  Process.sleep(10)
+                  acquire_lock(lock_path, attempts_left - 1)
+                end
 
               _other ->
                 Process.sleep(10)
@@ -228,29 +301,70 @@ defmodule SwarmControl.ControlMutationSeen do
 
   defp prune(seen, now), do: Map.reject(seen, fn {_sig, expires} -> expires < now end)
 
-  defp load(path), do: load(path, System.os_time(:microsecond))
+  defp load(path) do
+    case load_checked(path, System.os_time(:microsecond)) do
+      {:ok, seen} -> seen
+      :error -> %{}
+    end
+  end
 
-  defp load(path, now) do
-    case File.read(path) do
-      {:ok, data} ->
-        data
-        |> String.split("\n", trim: true)
-        |> Enum.reduce(%{}, fn line, acc ->
-          case String.split(line, "\t") do
-            [sig, expires] when sig != "" ->
-              case Integer.parse(expires) do
-                {value, ""} when value >= now -> Map.put(acc, sig, value)
-                _other -> acc
-              end
+  # A missing file is an empty store; a present-but-untrusted file is
+  # not. Verify regular-file type (lstat: symlink is not :regular),
+  # owner == euid, no group/other bits, bounded size, 64-hex sigs and
+  # expiries within [now, now + freshness+skew]. Malformed lines are
+  # dropped only when the file itself is trusted; an untrusted file
+  # fails closed so planted bogus far-future entries cannot brick the
+  # store and a truncated file cannot silently enable replay.
+  @max_seen_bytes 1_000_000
+  @max_expiry_ahead_us 360_000_000
 
-            _other ->
-              acc
+  defp load_checked(path, now) do
+    case File.lstat(path) do
+      {:error, :enoent} ->
+        {:ok, %{}}
+
+      {:ok, %File.Stat{type: :regular, size: size, mode: mode, uid: uid}} ->
+        if size > @max_seen_bytes or (mode &&& 0o077) != 0 or
+             (not is_nil(uid) and not is_nil(uid_of()) and uid != uid_of()) do
+          :error
+        else
+          case File.read(path) do
+            {:ok, data} -> {:ok, parse_seen(data, now)}
+            _other -> :error
           end
-        end)
+        end
 
       _other ->
-        %{}
+        :error
     end
+  end
+
+  defp uid_of do
+    try do
+      :os.getuid()
+    rescue
+      _ -> nil
+    end
+  end
+
+  defp parse_seen(data, now) do
+    data
+    |> String.split("\n", trim: true)
+    |> Enum.reduce(%{}, fn line, acc ->
+      case String.split(line, "\t") do
+        [sig, expires] ->
+          with true <- Regex.match?(~r/\A[0-9a-f]{64}\z/, sig),
+               {value, ""} <- Integer.parse(expires),
+               true <- value >= now and value <= now + @max_expiry_ahead_us do
+            Map.put(acc, sig, value)
+          else
+            _other -> acc
+          end
+
+        _other ->
+          acc
+      end
+    end)
   end
 
   # Rewrite (never append) the live entries via a temp file + atomic
@@ -390,7 +504,9 @@ defmodule SwarmControl.ControlMutation do
   @weak_keys ["dev-insecure-key", "test", "secret", "password", "changeme",
               "test-signing-key", "insecure", "default", "example",
               "u40-ephemeral-key-0123456789ab",
-              "test-control-mutation-key-0123456789"]
+              "test-control-mutation-key-0123456789",
+              "runtime-signing-key-9f27c1a8b4d64e01",
+              "test-signing-key-0123456789abcdef"]
 
   # Formerly shipped deterministic test keys (hex SHA-256 of public seeds):
   # computable by anyone, so never accepted as deployment keys.
@@ -407,6 +523,22 @@ defmodule SwarmControl.ControlMutation do
       nil -> conn
       {project, expected_action} -> verify(conn, project, expected_action)
     end
+  end
+
+  # Called by mutation controllers on any non-2xx outcome (and by
+  # NativeGuard ordering, which now runs before this plug): the plug
+  # consumed the signature atomically before the controller, so a
+  # transient 404/409/500 must release it or legitimate retry with
+  # the same signed entry is impossible. Release is a no-op for
+  # non-mutation conns.
+  @spec release_consumed(Plug.Conn.t()) :: Plug.Conn.t()
+  def release_consumed(conn) do
+    case conn.assigns[:control_mutation_sig] do
+      sig when is_binary(sig) -> SwarmControl.ControlMutationSeen.release(sig)
+      _other -> :ok
+    end
+
+    conn
   end
 
   defp mutation_route(%{method: "POST", request_path: path}) do
@@ -427,7 +559,7 @@ defmodule SwarmControl.ControlMutation do
          :ok <- verify_signature(body, key),
          {:ok, issued_at} <- verify_freshness(body),
          :ok <- consume(body["sig"], issued_at) do
-      conn
+      assign(conn, :control_mutation_sig, body["sig"])
     else
       {:error, reason} -> refuse(conn, reason)
     end
@@ -573,6 +705,9 @@ defmodule SwarmControl.ControlMutation do
 
   defp normalize_jason_escapes(<<?\\, ?u, hex::binary-size(4), rest::binary>>),
     do: "\\u" <> String.downcase(hex) <> normalize_jason_escapes(rest)
+
+  defp normalize_jason_escapes(<<0x7F, rest::binary>>),
+    do: "\\u007f" <> normalize_jason_escapes(rest)
 
   defp normalize_jason_escapes(<<?\\, char, rest::binary>>),
     do: "\\" <> <<char>> <> normalize_jason_escapes(rest)
