@@ -70,7 +70,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .errors import ErrorCode, SwarmError
 from .graph_intake import schedule_waves, validate_graph
@@ -183,8 +183,8 @@ def _digest(
                 "depends_on": sorted(t["depends_on"]),
                 "kind": kinds.get(t["id"]),
                 "phase_kind": (
-                    NODE_KIND_TO_PHASE_KIND[kinds[t["id"]]]
-                    if kinds.get(t["id"])
+                    NODE_KIND_TO_PHASE_KIND[kind]
+                    if (kind := kinds.get(t["id"]))
                     else _KINDLESS_PHASE_KIND
                 ),
             }
@@ -424,7 +424,7 @@ def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
     else:
         if not isinstance(source, (list, tuple)):
             raise _bad_shape(f"graph tasks must be a list, got {type(source).__name__}")
-        tasks = source
+        tasks = cast("list[dict[str, Any]]", list(source))
         if not all(isinstance(task, dict) for task in tasks):
             raise _bad_shape("graph tasks must be mappings")
     validate_graph(tasks)
