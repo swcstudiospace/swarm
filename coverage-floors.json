@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "ratchet": "Floors only move up. Arming a null floor or lowering/clearing a non-null floor requires an approved coverage-floor-decision/v1 record matching surface+from/to (HITL-03; arm-now sign-off DECISION-D11 2026-12-22). Floors are set rounded down from measured coverage only, never invented. Enforcement is the interim-proxy CI job step per CONFLICT-04, never 'armed required'.",
   "surfaces": {
     "python": {
       "baseline": null,

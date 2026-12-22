@@ -123,11 +123,12 @@ def test_no_surfaces_baselined_is_not_fail(tmp_path):
 
 def test_shipped_config_has_no_invented_numbers():
     config = json.loads((ROOT / "coverage-floors.json").read_text(encoding="utf-8"))
-    assert config == {"version": 1, "surfaces": {
-        "python": {"baseline": None, "floor": None, "report": "coverage.json"},
-        "rust": {"baseline": None, "floor": None, "report": "lcov.info"},
-        "ts": {"baseline": None, "floor": None, "report": "coverage/lcov.info"},
-    }}
+    assert set(config["surfaces"]) == {"python", "rust", "ts"}
+    assert all(s["floor"] is None and s["baseline"] is None for s in config["surfaces"].values())
+    assert config["surfaces"]["python"]["report"] == "coverage.json"
+    assert config["surfaces"]["rust"]["report"] == "lcov.info"
+    assert config["surfaces"]["ts"]["report"] == "coverage/lcov.info"
+    assert "coverage-floor-decision/v1" in config["ratchet"]
     assert Path(SCRIPTS / "ts" / "coverage_floors.ts").exists()
 
 
