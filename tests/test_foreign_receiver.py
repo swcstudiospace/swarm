@@ -362,3 +362,168 @@ def test_timeout_sets_cancellation_and_blocks_racing_dispatch():
         recv.receive(_envelope(deadline=time.time() + 0.05))
     assert started.wait(1.0)
     assert stopped.wait(1.0)
+
+
+# ---- Round-3 findings (F-1..F-6) -------------------------------------------
+
+def test_uncooperative_timeout_blocks_next_then_recovers_after_grace():
+    release = threading.Event()
+    entered = threading.Event()
+    calls = {"n": 0}
+    lock = threading.Lock()
+
+    def stubborn(op, payload, cancel):  # ignores cancel entirely
+        with lock:
+            calls["n"] += 1
+            first = calls["n"] == 1
+        if first:
+            entered.set()
+            release.wait(5.0)
+        return {"ok": True}
+
+    recv = _make(stubborn, allowed={"realm-host": {"lane.attach"}}, clock=time.time,
+                 timeout_grace_s=0.3)
+    try:
+        with pytest.raises(fd.ForeignTimeoutError):
+            recv.receive(_envelope(deadline=time.time() + 0.05))
+        assert entered.wait(1.0)
+        # Still within grace: next dispatch refused E-CAPACITY, not raced.
+        with pytest.raises(SwarmError) as ei:
+            recv.receive(_envelope(deadline=time.time() + 5.0))
+        _assert_code(ei, ErrorCode.E_CAPACITY)
+        # After grace the zombie is abandoned and the receiver recovers,
+        # even though the timed-out worker is still alive.
+        time.sleep(0.45)
+        assert recv.receive(_envelope(deadline=time.time() + 5.0))["status"] == "completed"
+    finally:
+        release.set()
+
+
+def test_concurrent_receive_only_one_dispatches():
+    barrier = threading.Barrier(3)
+    release = threading.Event()
+    state = {"inside": 0, "max_inside": 0}
+    lock = threading.Lock()
+
+    def cap(op, payload):
+        with lock:
+            state["inside"] += 1
+            state["max_inside"] = max(state["max_inside"], state["inside"])
+        release.wait(5.0)
+        with lock:
+            state["inside"] -= 1
+        return {"ok": True}
+
+    recv = _make(cap, allowed={"realm-host": {"lane.attach"}}, clock=time.time)
+    outcomes: list = []
+
+    def call():
+        barrier.wait()
+        try:
+            outcomes.append(("ok", recv.receive(_envelope(deadline=time.time() + 10.0))))
+        except SwarmError as exc:
+            outcomes.append(("err", exc.code))
+
+    threads = [threading.Thread(target=call, daemon=True) for _ in range(2)]
+    for t in threads:
+        t.start()
+    barrier.wait()
+    time.sleep(0.3)
+    release.set()
+    for t in threads:
+        t.join(5.0)
+    assert state["max_inside"] == 1
+    assert sorted(k for k, _ in outcomes) == ["err", "ok"]
+    assert ("err", ErrorCode.E_CAPACITY) in outcomes
+
+
+def test_callable_class_instance_capability_receives_cancel():
+    class Coop:
+        def __init__(self):
+            self.saw_cancel = threading.Event()
+
+        def __call__(self, operation, payload, cancel):
+            if cancel.wait(2.0):
+                self.saw_cancel.set()
+            return {"ok": True}
+
+    cap = Coop()
+    recv = _make(cap, allowed={"realm-host": {"lane.attach"}}, clock=time.time)
+    with pytest.raises(fd.ForeignTimeoutError):
+        recv.receive(_envelope(deadline=time.time() + 0.05))
+    assert cap.saw_cancel.wait(1.0)
+
+
+def test_varargs_and_partial_capabilities_receive_cancel():
+    import functools
+
+    saw: list = []
+
+    def star(*args):
+        saw.append(("star", args[2].wait(2.0)))
+        return {"ok": True}
+
+    recv = _make(star, allowed={"realm-host": {"lane.attach"}}, clock=time.time)
+    with pytest.raises(fd.ForeignTimeoutError):
+        recv.receive(_envelope(deadline=time.time() + 0.05))
+    assert saw == [("star", True)]
+
+    def with_ctx(ctx, operation, payload, cancel):
+        saw.append((ctx, cancel.wait(2.0)))
+        return {"ok": True}
+
+    recv2 = _make(functools.partial(with_ctx, "ctx"), allowed={"realm-host": {"lane.attach"}},
+                  clock=time.time)
+    with pytest.raises(fd.ForeignTimeoutError):
+        recv2.receive(_envelope(deadline=time.time() + 0.05))
+    assert saw[-1] == ("ctx", True)
+
+
+def test_deadline_canonicalisation_int_float_iso_equivalent():
+    # One instant, three spellings -> one signature (pinned canonical form).
+    sig_int = fd.receive_signature(SECRET, "realm-host", "lane.attach",
+                                   {"lane": "alpha", "replicas": 2}, int(NOW) + 60)
+    sig_float = fd.receive_signature(SECRET, "realm-host", "lane.attach",
+                                     {"lane": "alpha", "replicas": 2}, NOW + 60.0)
+    sig_iso = fd.receive_signature(SECRET, "realm-host", "lane.attach",
+                                   {"lane": "alpha", "replicas": 2}, "2023-11-14T22:14:20Z")
+    assert sig_int == sig_float == sig_iso
+    # Cross-check through the receiver in both directions.
+    cap = FixtureCapability()
+    recv = _receiver(cap)
+    env = _envelope(deadline=NOW + 60.0)
+    env["signature"] = sig_int
+    assert recv.receive(env)["status"] == "completed"
+    env2 = _envelope(deadline=int(NOW) + 60)
+    env2["signature"] = sig_float
+    assert recv.receive(env2)["status"] == "completed"
+    assert len(cap.calls) == 2
+
+
+def test_external_manual_int_deadline_signature_verifies():
+    # Wire protocol pinned without the helper: sorted-keys JSON, int deadline.
+    import hashlib
+    import hmac
+    import json as _json
+
+    cap = FixtureCapability()
+    recv = _receiver(cap)
+    payload = {"lane": "alpha", "replicas": 2}
+    message = _json.dumps({"source": "realm-host", "operation": "lane.attach",
+                           "payload": payload, "deadline": int(NOW) + 60},
+                          sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    sig = hmac.new(SECRET.encode(), message, hashlib.sha256).hexdigest()
+    env = {"source": "realm-host", "operation": "lane.attach", "payload": payload,
+           "deadline": NOW + 60.0, "signature": sig}  # float on the wire, int signed
+    assert recv.receive(env)["status"] == "completed"
+
+
+def test_unknown_source_refused_before_payload_freeze():
+    # Payload that would fail the freeze bounds is never frozen for an
+    # unknown source: auth refusal comes first (F-3 deferral).
+    cap = FixtureCapability()
+    env = _envelope(source="unknown-host",
+                    payload={"big": 1 << (fd.MAX_PAYLOAD_INT_BITS + 1)})
+    with pytest.raises(fd.ForeignAuthError):
+        _receiver(cap).receive(env)
+    assert cap.calls == []

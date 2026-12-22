@@ -1,10 +1,10 @@
 {
-  "briefHash": "692a611781333621a3252defdfceefba9c79235b6c2880f73264747eb870d726",
+  "briefHash": "bfa22ec624dde5cc3046a71e4c3bafdda9a8b932880561e0c978acd52fa314b6",
   "verdict": {
-    "briefHash": "692a611781333621a3252defdfceefba9c79235b6c2880f73264747eb870d726",
+    "briefHash": "bfa22ec624dde5cc3046a71e4c3bafdda9a8b932880561e0c978acd52fa314b6",
     "repo": "swcstudiospace/swarm",
     "pr": 201,
-    "headSha": "af5533a7405de7b2be44235bb9a1fcae90623943",
+    "headSha": "19e94b6ebc14d7c264cca75293cf73db4557527f",
     "round": 1,
     "score": {
       "score": 3.5,
@@ -25,16 +25,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 201,
-        "headSha": "af5533a7405de7b2be44235bb9a1fcae90623943",
+        "headSha": "19e94b6ebc14d7c264cca75293cf73db4557527f",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/foreign_dispatch.py"
         },
-        "title": "Unbounded payload validation runs before any authorization, letting even a non-allowlisted caller exhaust stack or memory in the receiver process.",
-        "body": "Unbounded payload validation runs before any authorization, letting even a non-allowlisted caller exhaust stack or memory in the receiver process.\n\nChain: 1. Attacker who can submit an envelope (no authentication is checked anywhere in receive()) sends a payload with extreme nesting depth or enormous element count. 2. receive() calls _validate_receive_envelope before the allowlist check, and _freeze_json_like recurses over lists/mappings with no depth, size, element-count, or integer-magnitude bound (the _require_json_like helper is never called and imposes no bound either). 3. Deep nesting drives unbounded Python recursion (RecursionError/stack exhaustion, uncaught as a typed ForeignEnvelopeError) and huge payloads drive unbounded allocation/copying, crashing or wedging the receiving thread/process before E-POLICY can refuse the caller. The allowlist therefore does not gate the resource-exhaustion impact.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code inspection of receive() ordering (validate/freeze before policy) and the unbounded recursion in _freeze_json_like in this diff\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Per-element payload bounds do not bound aggregate bytes, and canonicalisation for HMAC runs before signature comparison, so an unauthenticated caller can force large allocation expanded from a small a",
+        "body": "Per-element payload bounds do not bound aggregate bytes, and canonicalisation for HMAC runs before signature comparison, so an unauthenticated caller can force large allocation expanded from a small aliased payload.\n\nChain: 1. Attacker without any per-source secret submits an envelope whose payload maps ~10,000 distinct keys to the same 100,000-character string object (small in-memory input, each element within MAX_PAYLOAD_ELEMENTS/MAX_PAYLOAD_STRING_CHARS). 2. receive() calls _validate_receive_envelope before authentication; _freeze_json_like charges only 1 budget unit per node and checks string length only per string, with no aggregate byte budget, so the aliased payload passes. 3. receive() then builds _canonical_receive_message via json.dumps(...).encode('utf-8') to compute the expected HMAC, expanding the aliased string ~10,000 times (~1 GB serialized/copied) before compare_digest can refuse. 4. Repeated envelopes exhaust receiver memory/CPU pre-authentication, bypassing the HMAC gate.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code inspection showing _charge decrements by 1 per node regardless of string length, _freeze_json_like returns str(value) aliasing repeated values, and canonical HMAC message construction precedes signature verification in receive()\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -46,16 +46,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 201,
-        "headSha": "af5533a7405de7b2be44235bb9a1fcae90623943",
+        "headSha": "19e94b6ebc14d7c264cca75293cf73db4557527f",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/foreign_dispatch.py"
         },
-        "title": "Timeout refusal does not stop the privileged capability: the daemon worker keeps running and its side effects complete after receive() has reported E-TIMEOUT and discarded the result.",
-        "body": "Timeout refusal does not stop the privileged capability: the daemon worker keeps running and its side effects complete after receive() has reported E-TIMEOUT and discarded the result.\n\nChain: 1. Attacker spoofs an allowlisted source string in the caller-asserted envelope (source is never authenticated) and sets a deadline just far enough ahead to pass the pre-dispatch E-TIMEOUT check. 2. receive() spawns the capability on a daemon worker thread that cannot be killed Python-side. 3. A slow privileged capability (e.g. lane.attach/checkpoint.pair) outlives the deadline; receive() raises ForeignTimeoutError and discards the result, so callers/auditors see a refusal. 4. The orphaned worker nonetheless runs to completion and commits the privileged side effect unattended. Combined impact exceeds plain unauthenticated invocation: the timeout/audit signal falsely indicates the operation did not happen.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code inspection of the worker-thread dispatch loop in receive() showing join-polling, result discard on timeout, and no cancellation of the daemon thread\" is not driver-verifiable and does not lift the ceiling",
+        "title": "The single-active-worker capacity gate is check-then-set under separate lock acquisitions, so concurrent authenticated calls can each pass the alive check and spawn racing capability workers, defeatin",
+        "body": "The single-active-worker capacity gate is check-then-set under separate lock acquisitions, so concurrent authenticated calls can each pass the alive check and spawn racing capability workers, defeating the E-CAPACITY protection meant to stop a timed-out worker racing later dispatches.\n\nChain: 1. A holder of a valid per-source secret (or a threaded front-end relaying signed envelopes) issues concurrent receive() calls on one ForeignReceiver. 2. Each call checks _active_worker.is_alive() under _worker_lock, releases the lock, and only later re-acquires it to assign self._active_worker = worker; calls interleaved in that window all observe no live worker. 3. Each spawns its own daemon capability thread and overwrites _active_worker, losing track of earlier workers. 4. Privileged operations (e.g. lane.attach/checkpoint.pair) run concurrently and can race each other's side effects; a worker abandoned at its deadline likewise no longer blocks later dispatches via E-CAPACITY, and repeated racing calls multiply threads beyond the intended bound.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code inspection of receive() showing the is_alive check, assignment, and thread start in separate critical sections with thread construction/inspection between check and assignment\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -67,16 +67,16 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 201,
-        "headSha": "af5533a7405de7b2be44235bb9a1fcae90623943",
+        "headSha": "19e94b6ebc14d7c264cca75293cf73db4557527f",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/foreign_dispatch.py"
         },
-        "title": "Spoofed source plus a self-asserted far-future deadline plus unbounded per-call thread spawning enables thread-exhaustion denial of service against the receiver host.",
-        "body": "Spoofed source plus a self-asserted far-future deadline plus unbounded per-call thread spawning enables thread-exhaustion denial of service against the receiver host.\n\nChain: 1. Attacker spoofs any allowlisted source (unauthenticated envelope field) and sets a far-future finite deadline (any finite epoch or far-future ISO date is accepted; there is no maximum horizon). 2. Each receive() spawns a new daemon worker thread running the capability and polls it every 50ms until the capability returns or the distant deadline passes, with no concurrency cap, admission limit, or thread pool bound. 3. Repeated envelopes invoking a slow or blocking capability pin one thread and one polling loop each indefinitely. 4. Thread/memory/CPU exhaustion denies service to legitimate realm-host dispatch. The far-future deadline defeats the only lifetime bound the design has.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code inspection of _deadline_epoch (finite-only check, no horizon cap), threading.Thread spawn per receive(), and absence of any concurrency limit in ForeignReceiver\" is not driver-verifiable and does not lift the ceiling",
+        "title": "A payload string containing a lone surrogate passes freeze validation but crashes canonical encoding with an uncaught UnicodeEncodeError before authentication, so an unauthenticated caller obtains an ",
+        "body": "A payload string containing a lone surrogate passes freeze validation but crashes canonical encoding with an uncaught UnicodeEncodeError before authentication, so an unauthenticated caller obtains an untyped process/handler failure instead of the pinned typed refusal.\n\nChain: 1. Attacker without a secret sends a JSON envelope with a payload string containing a lone surrogate escape (for example \\ud800), well within depth/element/string bounds and with a bogus signature. 2. _validate_receive_envelope/_freeze_json_like accept it (str subclass normalised with str(value), no surrogate rejection) and return no typed ForeignEnvelopeError. 3. receive() computes the expected signature via _canonical_receive_message, whose json.dumps(..., ensure_ascii=False).encode('utf-8') raises UnicodeEncodeError (surrogates not allowed). 4. That exception is not caught or mapped to E-CONTRACT/E-POLICY, propagating out of receive() to crash the handling thread/request (and the process if the receiver runs on a serving/main loop), repeatedly and pre-authentication.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code inspection showing _freeze_json_like performs no lone-surrogate check, _canonical_receive_message encodes with ensure_ascii=False, and receive() wraps only RecursionError in validation while the HMAC canonicalisation sits outside any typed-error mapping\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -223,8 +223,8 @@
         }
       ]
     },
-    "synthesisAt": 1797958208917,
-    "signature": "3f38b40d7cfba170c214aa6644dc35a3260cb0cc0efa8ccd5d7ccf370fe7ea21"
+    "synthesisAt": 1797961041225,
+    "signature": "c677b11909129cab9f87c26a76f93d324b9f1e92f2677de05ca6351273a3ee45"
   },
   "panelScore": {
     "score": 3.5,
@@ -241,10 +241,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
+    "openMajors": 2,
     "openMinors": 6,
     "openNits": 0,
     "minorDeduction": 2,
@@ -270,27 +270,25 @@
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/foreign_dispatch.py|security|Spoofed source plus a self-asserted far-future deadline plus unbounded per-call thread spawning enables thread-exhaustio",
-      "swarm/foreign_dispatch.py|security|Timeout refusal does not stop the privileged capability: the daemon worker keeps running and its side effects complete a",
-      "swarm/foreign_dispatch.py|security|Unbounded payload validation runs before any authorization, letting even a non-allowlisted caller exhaust stack or memor"
+      "swarm/foreign_dispatch.py|security|A payload string containing a lone surrogate passes freeze validation but crashes canonical encoding with an uncaught Un",
+      "swarm/foreign_dispatch.py|security|Per-element payload bounds do not bound aggregate bytes, and canonicalisation for HMAC runs before signature comparison,",
+      "swarm/foreign_dispatch.py|security|The single-active-worker capacity gate is check-then-set under separate lock acquisitions, so concurrent authenticated c"
     ],
     "incumbentOnly": [
-      "swarm/foreign_dispatch.py|correctness|'clock or time.time' silently discards a legitimate but falsey callable clock (a callable object defining __bool__/__len",
-      "swarm/foreign_dispatch.py|correctness|The worker catches only Exception; a capability raising BaseException (e.g. SystemExit, KeyboardInterrupt) kills the wor",
-      "swarm/foreign_dispatch.py|runtime|Timeout does not stop the capability: it runs on a daemon worker thread that cannot be killed, so after receive() raises",
-      "swarm/foreign_dispatch.py|security|ForeignReceiver authorizes solely on the caller-asserted envelope 'source' string: receive() strips and allowlist-checks",
-      "swarm/foreign_dispatch.py|security|ForeignReceiver reports E-TIMEOUT and discards the capability result at the deadline, but the capability runs on an unki",
-      "swarm/foreign_dispatch.py|security|The deadline that is supposed to bound capability execution is entirely attacker-controlled and only checked for finiten",
-      "swarm/foreign_dispatch.py|security|Unauthenticated payloads and deadlines are both self-asserted in the envelope: an attacker can set a far-future deadline",
-      "swarm/foreign_dispatch.py|security|Untrusted payloads have no size, element-count, nesting-depth, or integer-magnitude bound, and payload freezing (unbound",
-      "swarm/foreign_dispatch.py|security|_freeze_json_like (and the retained _require_json_like) recurse on untrusted payloads with no depth, element-count, tota",
-      "swarm/foreign_dispatch.py|simplification|_require_json_like is now dead code: validation goes through _freeze_json_like, so the duplicated recursive validator is"
+      "scripts/ts/orch_scorecard_v2.ts|runtime|scripts/ts/orch_scorecard_v2.ts imports ./passthrough.ts unconditionally; if that module does not exist on this branch/b",
+      "swarm/foreign_dispatch.py|correctness|Canonicalisation mismatch can reject validly signed envelopes: _canonical_receive_message encodes deadline as float (e.g",
+      "swarm/foreign_dispatch.py|correctness|Capability arity detection via inspect.signature counts POSITIONAL_ONLY/POSITIONAL_OR_KEYWORD params; a 3-arg capability",
+      "swarm/foreign_dispatch.py|correctness|Race in worker admission: _active_worker check/clear and set are in separate lock sections with worker start in between;",
+      "swarm/foreign_dispatch.py|runtime|Timeout blocked-forever residual: after E-TIMEOUT the unkillable daemon capability may run unboundedly and _active_worke",
+      "swarm/foreign_dispatch.py|security|Capacity/single-flight gate is check-then-register in two separate locked sections, so concurrent authenticated envelope",
+      "swarm/foreign_dispatch.py|security|Timing/ordering: auth is checked before policy, so a non-allowlisted source leaks nothing, but _validate_receive_envelop",
+      "tests/test_foreign_receiver.py|test-quality|Test-quality: tests for the previously-incumbent findings are incomplete - no test that an uncooperative timed-out worke"
     ]
   },
   "perLens": [
@@ -331,7 +329,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-201-af5533a7405d",
+    "runId": "ci-swcstudiospace/swarm-201-19e94b6ebc14",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

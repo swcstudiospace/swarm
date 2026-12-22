@@ -467,9 +467,45 @@ def _secret_bytes(secret: Any) -> bytes:
 
 
 def _canonical_receive_message(source: str, operation: str, payload: Any, deadline_epoch: float) -> bytes:
+    """The one wire canonical form (pinned cross-language).
+
+    JSON with sorted keys and ``(",", ":")`` separators over
+    ``{source, operation, payload, deadline}`` where ``source``/
+    ``operation`` are stripped, ``payload`` is the frozen plain-JSON
+    form (see :func:`_freeze_json_like`), and ``deadline`` is epoch
+    seconds as an ``int`` when integral, else a ``float``. An external
+    signer MUST canonicalise an ISO-8601 deadline to epoch seconds
+    and an integral float/int deadline to the integer form; signing
+    the raw int, float, or ISO spelling interchangeably then verifies
+    identically.
+    """
+    epoch = float(deadline_epoch)
+    canonical_deadline: int | float = int(epoch) if epoch.is_integer() else epoch
     return json.dumps(
-        {"source": source, "operation": operation, "payload": payload, "deadline": deadline_epoch},
+        {"source": source, "operation": operation, "payload": payload, "deadline": canonical_deadline},
         sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _accepts_cancel_argument(capability: Callable[..., Any]) -> bool:
+    """Whether ``capability`` can be called with a third positional argument.
+
+    Determined by *binding* three positional placeholders against the
+    callable's signature, not by counting declared parameters: this
+    handles callable class instances (signature follows ``__call__``),
+    ``functools.partial`` objects (signature already reflects bound
+    arguments), three-argument callables whose third parameter has a
+    default, and ``*args`` callables. Callables whose signature cannot
+    be introspected fall back to the two-argument form.
+    """
+    try:
+        signature = inspect.signature(capability)
+    except (TypeError, ValueError):
+        return False
+    try:
+        signature.bind(None, None, None)
+    except TypeError:
+        return False
+    return True
 
 
 def receive_signature(secret: str | bytes, source: str, operation: str, payload: Any, deadline: Any) -> str:
@@ -477,6 +513,8 @@ def receive_signature(secret: str | bytes, source: str, operation: str, payload:
 
     Signing binds the deadline (and every other signed field) to the
     per-source secret, so none of them can be altered after signing.
+    The signed bytes are :func:`_canonical_receive_message` — see its
+    docstring for the pinned int-vs-float-vs-ISO deadline form.
     """
     if not isinstance(source, str) or not source.strip():
         raise ForeignEnvelopeError(f"foreign dispatch source must be a non-empty string, got {source!r}")
@@ -493,7 +531,18 @@ def receive_signature(secret: str | bytes, source: str, operation: str, payload:
 
 
 def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, Any], float, str]:
-    """Strictly validate one receive envelope (fail-closed, pre-authentication)."""
+    """Cheap shape validation only (fail-closed); payload NOT yet frozen.
+
+    Field set, source/operation/signature shapes, payload-is-a-mapping,
+    and deadline normalisation are checked here. The bounded payload
+    freeze (deepcopy-equivalent work over up to ``MAX_PAYLOAD_*``) is
+    deferred to :meth:`ForeignReceiver.receive`, after the source is
+    known to hold a secret, so unauthenticated callers naming an
+    unknown source never trigger it. Residual: a caller spoofing a
+    *known* source name can still force one bounded freeze per call
+    before signature verification — bounded by ``MAX_PAYLOAD_*``, with
+    no in-process rate limit.
+    """
     if not isinstance(envelope, Mapping):
         raise ForeignEnvelopeError("foreign dispatch envelope is not a mapping")
     fields = set(envelope.keys())
@@ -513,11 +562,7 @@ def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, An
     payload = envelope["payload"]
     if not isinstance(payload, Mapping):
         raise ForeignEnvelopeError("foreign dispatch payload must be a mapping")
-    try:
-        frozen_payload = _freeze_json_like(payload, "payload")
-    except RecursionError as exc:  # defence in depth; the depth bound precludes this
-        raise ForeignEnvelopeError("foreign dispatch payload exceeds maximum depth") from exc
-    return source.strip(), operation.strip(), frozen_payload, _deadline_epoch(envelope["deadline"]), signature
+    return source.strip(), operation.strip(), payload, _deadline_epoch(envelope["deadline"]), signature
 
 
 class ForeignReceiver:
@@ -544,6 +589,7 @@ class ForeignReceiver:
         secrets: Mapping[str, str | bytes] | None = None,
         clock: Callable[[], float] | None = None,
         max_deadline_s: float = MAX_DEADLINE_HORIZON_S,
+        timeout_grace_s: float = 5.0,
     ) -> None:
         if not isinstance(allowed, Mapping):
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: allowed must map source to operations")
@@ -572,6 +618,9 @@ class ForeignReceiver:
         if isinstance(max_deadline_s, bool) or not isinstance(max_deadline_s, (int, float)) \
                 or not math.isfinite(float(max_deadline_s)) or float(max_deadline_s) <= 0:
             raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: max_deadline_s must be a positive finite number, got {max_deadline_s!r}")
+        if isinstance(timeout_grace_s, bool) or not isinstance(timeout_grace_s, (int, float)) \
+                or not math.isfinite(float(timeout_grace_s)) or float(timeout_grace_s) < 0:
+            raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: timeout_grace_s must be a non-negative finite number, got {timeout_grace_s!r}")
         if secrets is None or not isinstance(secrets, Mapping):
             raise SwarmError(ErrorCode.E_INPUT,
                              "ForeignReceiver: per-source secrets are required (unauthenticated dispatch is refused)")
@@ -593,7 +642,10 @@ class ForeignReceiver:
         self._secrets = frozen_secrets
         self._clock = clock if clock is not None else time.time
         self._max_deadline_s = float(max_deadline_s)
+        self._timeout_grace_s = float(timeout_grace_s)
+        self._accepts_cancel = _accepts_cancel_argument(capability)
         self._active_worker: threading.Thread | None = None
+        self._abandon_after_monotonic: float | None = None
         self._worker_lock = threading.Lock()
 
     def _now(self) -> float:
@@ -622,13 +674,21 @@ class ForeignReceiver:
         captured and propagated/mapped on the caller thread, never
         silently converted to a completed result.
         """
-        source, operation, payload, deadline, signature = _validate_receive_envelope(envelope)
+        source, operation, raw_payload, deadline, signature = _validate_receive_envelope(envelope)
         secret = self._secrets.get(source)
-        expected = None
-        if secret is not None:
-            expected = hmac.new(secret, _canonical_receive_message(source, operation, payload, deadline),
-                                hashlib.sha256).hexdigest()
-        if expected is None or not hmac.compare_digest(expected, signature):
+        if secret is None:
+            # Refused before the bounded payload freeze: an unknown source
+            # never triggers freeze/deepcopy-equivalent work (see F-3 note
+            # in _validate_receive_envelope for the known-source residual).
+            raise ForeignAuthError(
+                f"foreign dispatch refused: envelope is not authenticated for source {source!r}")
+        try:
+            payload = _freeze_json_like(raw_payload, "payload")
+        except RecursionError as exc:  # defence in depth; the depth bound precludes this
+            raise ForeignEnvelopeError("foreign dispatch payload exceeds maximum depth") from exc
+        expected = hmac.new(secret, _canonical_receive_message(source, operation, payload, deadline),
+                            hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, signature):
             raise ForeignAuthError(
                 f"foreign dispatch refused: envelope is not authenticated for source {source!r}")
         if operation not in self._allowed.get(source, frozenset()):
@@ -642,26 +702,12 @@ class ForeignReceiver:
             raise ForeignTimeoutError(
                 f"foreign dispatch deadline beyond receiver horizon for ({source!r}, {operation!r}): "
                 f"deadline {deadline!r} exceeds now {now!r} + {self._max_deadline_s!r}s")
-        with self._worker_lock:
-            if self._active_worker is not None and self._active_worker.is_alive():
-                raise SwarmError(ErrorCode.E_CAPACITY,
-                                 "ForeignReceiver: a previous capability is still running after its "
-                                 "deadline; refusing a concurrent dispatch that could race it")
-            self._active_worker = None
         cancel = threading.Event()
         outcome: dict[str, Any] = {}
 
         def _run() -> None:
             try:
-                accepts_cancel = False
-                try:
-                    params = [p for p in inspect.signature(self._capability).parameters.values()
-                              if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                                            inspect.Parameter.POSITIONAL_OR_KEYWORD)]
-                    accepts_cancel = len(params) >= 3
-                except (TypeError, ValueError):
-                    accepts_cancel = False
-                if accepts_cancel:
+                if self._accepts_cancel:
                     outcome["result"] = self._capability(operation, copy.deepcopy(payload), cancel)
                 else:
                     outcome["result"] = self._capability(operation, copy.deepcopy(payload))
@@ -669,12 +715,31 @@ class ForeignReceiver:
                 outcome["error"] = exc
 
         worker = threading.Thread(target=_run, daemon=True, name="foreign-dispatch-capability")
+        # Atomic admission (F-4): check, reserve, and start under ONE lock
+        # hold, so two concurrent receive() calls cannot both pass and run
+        # capabilities concurrently. A timed-out worker that is still alive
+        # blocks admission only until its abandon time (F-1): after
+        # `timeout_grace_s` past the timeout it is abandoned (the daemon
+        # thread cannot be force-killed and may still run/side-effect —
+        # documented residual) and the receiver recovers instead of being
+        # wedged with E-CAPACITY forever.
         with self._worker_lock:
+            active = self._active_worker
+            if active is not None and active.is_alive():
+                abandoned = (self._abandon_after_monotonic is not None
+                             and time.monotonic() >= self._abandon_after_monotonic)
+                if not abandoned:
+                    raise SwarmError(ErrorCode.E_CAPACITY,
+                                     "ForeignReceiver: a previous capability is still running; "
+                                     "refusing a concurrent dispatch that could race it")
             self._active_worker = worker
-        try:
-            worker.start()
-        except RuntimeError as exc:
-            raise SwarmError(ErrorCode.E_INTERNAL, f"ForeignReceiver: could not start capability worker: {exc}") from exc
+            self._abandon_after_monotonic = None
+            try:
+                worker.start()
+            except RuntimeError as exc:
+                if self._active_worker is worker:
+                    self._active_worker = None
+                raise SwarmError(ErrorCode.E_INTERNAL, f"ForeignReceiver: could not start capability worker: {exc}") from exc
         remaining = deadline - now
         slice_s = min(max(remaining, 0.001), 0.05)
         while worker.is_alive():
@@ -684,12 +749,18 @@ class ForeignReceiver:
             checked = self._now()
             if checked > deadline:
                 cancel.set()
+                # F-1: bound the wedge — the (possibly uncooperative) worker
+                # blocks later dispatches only until the abandon time.
+                with self._worker_lock:
+                    if self._active_worker is worker:
+                        self._abandon_after_monotonic = time.monotonic() + self._timeout_grace_s
                 raise ForeignTimeoutError(
                     f"foreign dispatch deadline expired for ({source!r}, {operation!r}): "
                     f"capability did not return before deadline {deadline!r} (now {checked!r})")
         with self._worker_lock:
             if self._active_worker is worker:
                 self._active_worker = None
+                self._abandon_after_monotonic = None
         finished = self._now()
         if finished > deadline:
             cancel.set()
