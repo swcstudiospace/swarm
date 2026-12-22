@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -38,6 +39,10 @@ class WorkbookStep:
     #: cited guards are evaluated by swarm.loop_contract.evaluate_guard
     #: when the step's state is recorded.
     guards: tuple[str, ...] = ()
+    #: Step ids that must pass before this step may start (U29). Empty for a
+    #: step with no prerequisites; unknown ids, self-dependencies and cycles
+    #: refuse at verify time (see ``validate_step_dependencies``).
+    depends_on: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -121,6 +126,146 @@ def _workbook_bytes(raw: Any) -> bytes:
     raise SwarmError(ErrorCode.E_INPUT, "workbook fetch returned non-bytes content")
 
 
+def validate_step_dependencies(steps: Any) -> None:
+    """Refuse self-dependencies, unknown dependency ids and dependency cycles.
+
+    Raises E-CONTRACT naming the offending step (and, for a cycle, the cycle
+    path). The cycle report is deterministic: steps are visited in declared
+    order and dependencies in declared order, so the same input always names
+    the same cycle.
+    """
+    steps = tuple(steps)
+    ids = {step.id for step in steps}
+    for step in steps:
+        for dep in step.depends_on:
+            if dep == step.id:
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"workbook step {step.id} depends on itself (self-dependency)",
+                )
+            if dep not in ids:
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"workbook step {step.id} depends on unknown step {dep!r}",
+                )
+    by_id = {step.id: step for step in steps}
+    state: dict[str, int] = {}  # absent/0 unvisited, 1 on stack, 2 done
+    stack: list[str] = []
+
+    def visit(node: str) -> None:
+        state[node] = 1
+        stack.append(node)
+        for dep in by_id[node].depends_on:
+            if state.get(dep, 0) == 1:
+                cycle = stack[stack.index(dep):] + [dep]
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    "workbook step dependency cycle: " + " -> ".join(cycle),
+                )
+            if state.get(dep, 0) == 0:
+                visit(dep)
+        stack.pop()
+        state[node] = 2
+
+    for step in steps:
+        if state.get(step.id, 0) == 0:
+            visit(step.id)
+
+
+def serialize_workbook(workbook: Workbook) -> bytes:
+    """Canonical workbook bytes for a Workbook (the inverse of the verify parse)."""
+    doc = {
+        "steps": [
+            {
+                "id": step.id,
+                "tools": list(step.tools),
+                "skills": list(step.skills),
+                "checks": list(step.checks),
+                "acceptance": step.acceptance,
+                "guards": list(step.guards),
+                "depends_on": list(step.depends_on),
+            }
+            for step in workbook.steps
+        ]
+    }
+    return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def backfill_depends_on_file(path: Any) -> bool:
+    """Add ``"depends_on": []`` to every step lacking the key; return True if changed.
+
+    A file whose steps all carry the key is left untouched and returns False,
+    so a second run is a byte-identical no-op. Handles a ``{"steps": [...]}``
+    document and a bare step list. Unreadable or non-JSON input fails loud.
+    """
+    target = Path(path)
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SwarmError(
+            ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
+        ) from exc
+    steps = doc.get("steps") if isinstance(doc, dict) else doc
+    if not isinstance(steps, list):
+        raise SwarmError(
+            ErrorCode.E_INPUT, f"cannot backfill workbook {target}: no steps list"
+        )
+    changed = False
+    for step in steps:
+        if isinstance(step, dict) and "depends_on" not in step:
+            step["depends_on"] = []
+            changed = True
+    if not changed:
+        return False
+    target.write_bytes(
+        json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    return True
+
+
+_DEPENDENCY_PROSE = re.compile(r"\b(depends on|blocked by)\b", re.IGNORECASE)
+
+
+def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
+    """Scan markdown/text files for dependency prose; reads only, writes nothing.
+
+    Returns one ``{path, line, text, match}`` dict per matching line, in file
+    order (directories walk *.md/*.markdown/*.txt in sorted order).
+    """
+    files: list[Path] = []
+    for raw in paths:
+        candidate = Path(raw)
+        if candidate.is_dir():
+            files.extend(
+                sorted(
+                    p for p in candidate.rglob("*")
+                    if p.is_file() and p.suffix.lower() in {".md", ".markdown", ".txt"}
+                )
+            )
+        else:
+            files.append(candidate)
+    candidates: list[dict[str, Any]] = []
+    for source in files:
+        text = source.read_text(encoding="utf-8", errors="replace")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            match = _DEPENDENCY_PROSE.search(line)
+            if match:
+                candidates.append({
+                    "path": str(source),
+                    "line": lineno,
+                    "text": line.strip(),
+                    "match": match.group(1).lower(),
+                })
+    return candidates
+
+
+def format_prose_dependency_report(candidates: Any) -> str:
+    """One ``path:line: text`` line per prose candidate."""
+    return "\n".join(
+        f"{c['path']}:{c['line']}: {c['text']}" for c in candidates
+    )
+
+
 def default_fetch(ref: WorkbookRef) -> bytes | None:
     """Local file when named, else the substrate registry when enabled, else absent (fail-open)."""
     candidates = [ref.path] if ref.path else []
@@ -160,6 +305,7 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
             checks=tuple(str(t) for t in s.get("checks", []) or []),
             acceptance=str(s.get("acceptance", "") or ""),
             guards=tuple(str(g) for g in s.get("guards", []) or []),
+            depends_on=tuple(str(d) for d in s.get("depends_on", []) or []),
         )
         for s in steps_raw
     )
@@ -173,6 +319,7 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                     f"workbook step {step.id} cites unknown guard {guard!r}; "
                     f"known: {sorted(loop_contract.GUARD_CATALOGUE)}",
                 )
+    validate_step_dependencies(steps)
     return Workbook(ref=ref, steps=steps)
 
 
@@ -246,7 +393,8 @@ def render_brief(workbook: Workbook | None, agents_manifest: Any) -> str:
                 )
         lines.append(
             f"Step {step.id}: tools={list(step.tools)} skills={list(step.skills)} "
-            f"checks={list(step.checks)} acceptance={step.acceptance} guards={list(step.guards)}"
+            f"checks={list(step.checks)} acceptance={step.acceptance} guards={list(step.guards)} "
+            f"depends_on={list(step.depends_on)}"
         )
     return "\n".join(lines)
 
