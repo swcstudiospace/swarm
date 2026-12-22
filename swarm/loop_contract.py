@@ -38,18 +38,21 @@ import copy
 import hashlib
 import itertools
 import logging
+import os
 import re
 import threading
 import json
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, Callable, Protocol, cast
 
 from .errors import ErrorCode, SwarmError
 
 __all__ = [
     "CONTRACT_NAME", "CONTRACT_VERSION", "REGISTRY_PATH", "TABLE_IDS",
     "TABLE_VERSIONS", "GUARD_CATALOGUE", "GUARD_PREDICATES", "EDGE_GUARDS",
+    "REGISTRY_TRANSPORT_ENV", "RegistryTransport", "FileTransport",
+    "DeferredTransport", "RegistryTransportDeferredError",
     "extract_tables", "build_registry", "load_registry", "table_entry",
     "build_transition_event", "validate_event", "emit_transition", "evaluate_guard",
     "resolve_replay_table", "resolve_replay_for_record",
@@ -403,16 +406,106 @@ def build_registry(mapping: dict[str, Any] | None = None) -> dict[str, Any]:
     return doc
 
 
-def load_registry() -> dict[str, Any]:
-    """Load the registry document on disk. Raises SwarmError(E_INPUT)
-    when it is missing or malformed — the registry is load-bearing for
-    fsm_map, so absence fails loudly here, never silently."""
-    try:
-        doc = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise SwarmError(ErrorCode.E_INPUT, f"cannot load loop contract registry {REGISTRY_PATH}: {exc}") from exc
-    if not isinstance(doc, dict) or doc.get("contract") != CONTRACT_NAME:
-        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {REGISTRY_PATH} is not a {CONTRACT_NAME} document")
+# ---------------------------------------------------------------------------
+# Registry transport (D1): the hosted registry is a transport swap
+# behind load_registry, not a redesign. The external Substrate registry
+# service is deferred (UNKNOWN-02 / DECISION-D10 pattern, as in U34's
+# DeferredSubstrateTransport): DeferredTransport is the typed placeholder
+# and no live call is made from this module.
+# ---------------------------------------------------------------------------
+
+#: Env switch selecting the registry transport: unset/empty or "file"
+#: (default, in-repo document) or "deferred" (typed E-DEP placeholder).
+REGISTRY_TRANSPORT_ENV = "SWARM_LOOP_REGISTRY_TRANSPORT"
+
+
+class RegistryTransportDeferredError(SwarmError):
+    """The registry transport is deferred (D1/DECISION-D10); no live call was attempted."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(ErrorCode.E_DEP, message)
+
+
+def _require_known_registry(name: str, version: str) -> None:
+    if (name, version) != (CONTRACT_NAME, CONTRACT_VERSION):
+        raise SwarmError(ErrorCode.E_INPUT,
+                         f"unknown loop contract registry {(name, version)!r}; "
+                         f"known: {(CONTRACT_NAME, CONTRACT_VERSION)!r}")
+
+
+class RegistryTransport(Protocol):
+    """Fetch the registry document for ``(name, version)`` or raise a
+    typed SwarmError. No implementation in this repo performs a live
+    external call."""
+
+    def fetch(self, name: str, version: str) -> dict[str, Any]:
+        ...
+
+
+class FileTransport:
+    """RegistryTransport over the in-repo document: today's behavior."""
+
+    def __init__(self, path: str | Path = REGISTRY_PATH) -> None:
+        self.path = Path(path)
+
+    def fetch(self, name: str, version: str) -> dict[str, Any]:
+        _require_known_registry(name, version)
+        try:
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SwarmError(ErrorCode.E_INPUT, f"cannot load loop contract registry {self.path}: {exc}") from exc
+        return cast("dict[str, Any]", doc)
+
+
+class DeferredTransport:
+    """RegistryTransport placeholder: external Substrate hosting is
+    deferred per program decision D1 (DECISION-D10 / UNKNOWN-02)."""
+
+    def fetch(self, name: str, version: str) -> dict[str, Any]:
+        raise RegistryTransportDeferredError(
+            f"loop contract registry transport for {(name, version)!r} is deferred "
+            "(program decision D1, DECISION-D10/UNKNOWN-02): the hosted Substrate "
+            "registry is not wired yet; fall back to the in-repo document via the "
+            f"file transport (unset {REGISTRY_TRANSPORT_ENV} or set it to 'file')"
+        )
+
+
+def _selected_transport() -> RegistryTransport:
+    raw = (os.environ.get(REGISTRY_TRANSPORT_ENV) or "").strip().lower()
+    if raw in ("", "file"):
+        return FileTransport()
+    if raw == "deferred":
+        return DeferredTransport()
+    raise SwarmError(ErrorCode.E_INPUT,
+                     f"unknown {REGISTRY_TRANSPORT_ENV}={raw!r}; expected 'file' (default) or 'deferred'")
+
+
+def load_registry(name: str = CONTRACT_NAME, version: str = CONTRACT_VERSION,
+                  transport: RegistryTransport | None = None) -> dict[str, Any]:
+    """Load the registry document through the selected transport.
+
+    Default (no env pin, no ``transport``) is :class:`FileTransport` over
+    ``REGISTRY_PATH`` — identical to the pre-transport behavior. Raises
+    SwarmError(E_INPUT) when the document is missing, malformed, or names
+    an unknown registry — the registry is load-bearing for fsm_map, so
+    absence fails loudly here, never silently. Docs fetched through a
+    non-file transport are untrusted until they validate: contract/version
+    match, top-level digest recompute, and :func:`validate_registry`
+    must all pass before the doc is returned.
+    """
+    chosen: RegistryTransport = transport if transport is not None else _selected_transport()
+    doc = chosen.fetch(name, version)
+    if not isinstance(doc, dict) or doc.get("contract") != name:
+        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry fetched via {type(chosen).__name__} is not a {name!r} document")
+    if doc.get("contract_version") != version:
+        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry fetched via {type(chosen).__name__} is not version {version!r}")
+    if not isinstance(chosen, FileTransport):
+        expected = _digest({k: v for k, v in doc.items() if k != "digest"})
+        if doc.get("digest") != expected:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"registry digest drift: fetched digest {doc.get('digest')!r} != recomputed {expected!r}; "
+                             "regenerate with scripts/_gen_loop_contract_registry.py")
+        validate_registry(doc)
     return doc
 
 
