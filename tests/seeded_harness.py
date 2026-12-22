@@ -108,18 +108,27 @@ class Budget:
 
 # Pinned from the surveyed sizes of the migrated suites (U38 PLAN): raising a
 # suite's generated-case count requires raising its budget in the same diff.
+# F-34: for seeded_rng suites max_cases bounds primitive draws (random() /
+# getrandbits() calls) per returned RNG, counted by _CountingRandom; the
+# migrated suites draw several primitives per logical case (loop_guard ~27
+# calls/case, claims/orch many more), so their ceilings are draw ceilings
+# above the logical case counts (300/2400/4000/60), derived as analytic
+# per-case maxima with headroom for _randbelow rejection retries.
 SUITE_BUDGETS: dict[str, Budget] = {
-    "fsm_conformance": Budget(max_cases=7300, max_seconds=30.0),
-    "graph_authority_mirror": Budget(max_cases=60, max_seconds=30.0),
-    "loop_guard": Budget(max_cases=300, max_seconds=30.0),
-    "retry_limiter": Budget(max_cases=550, max_seconds=30.0),
-    "claims_engine": Budget(max_cases=2400, max_seconds=60.0),
-    "orch_status_write_selector": Budget(max_cases=4000, max_seconds=60.0),
+    "fsm_conformance": Budget(max_cases=10000, max_seconds=30.0),
+    "graph_authority_mirror": Budget(max_cases=5000, max_seconds=30.0),
+    "loop_guard": Budget(max_cases=30000, max_seconds=30.0),
+    "retry_limiter": Budget(max_cases=600, max_seconds=30.0),
+    "claims_engine": Budget(max_cases=40000, max_seconds=60.0),
+    "orch_status_write_selector": Budget(max_cases=150000, max_seconds=60.0),
 }
 
 # Hard ceiling for an allow_unpinned ad-hoc suite: a caller-supplied
 # max_seconds above this is capped, mirroring the pinned-budget cap.
 _UNPINNED_MAX_SECONDS = 30.0
+# F-39: all allow_unpinned suites share this one cumulative bucket, so
+# rotating caller-chosen suite names cannot reset the total per call.
+_UNPINNED_KEY = "__unpinned__"
 
 _cached_base_seed: int | None = None
 _drawn_random_seed: int | None = None
@@ -179,8 +188,18 @@ def note_test_start() -> None:
 
 
 def _reset_seed_cache() -> None:
-    """Internal cache clear (conftest configure, harness self-tests)."""
+    """Internal cache clear (conftest configure, harness self-tests).
+
+    F-37: sealed-aware like the public wrappers — once pytest_configure
+    has sealed the pins this refuses too; trusted paths reconfigure
+    inside _pin_suspended() (conftest pytest_configure/sessionfinish).
+    """
     global _cached_base_seed
+    if _sealed:
+        raise SeededHarnessError(
+            "seeded_harness._reset_seed_cache() is sealed after pytest_configure pinned the base seed; "
+            "use the trusted _pin_suspended() path (conftest) to reconfigure"
+        )
     _cached_base_seed = None
 
 
@@ -205,8 +224,17 @@ def reset_seed_cache() -> None:
 
 
 def _reset_windows() -> None:
-    """Internal window clear (conftest session finish, harness self-tests)."""
+    """Internal window clear (conftest session finish, harness self-tests).
+
+    F-37: sealed-aware like reset_windows(); the trusted sessionfinish
+    path clears inside _pin_suspended().
+    """
     global _test_start_at
+    if _sealed:
+        raise SeededHarnessError(
+            "seeded_harness._reset_windows() is sealed after pytest_configure; "
+            "use the trusted _pin_suspended() path (conftest sessionfinish) to clear"
+        )
     _windows.clear()
     _elapsed.clear()
     _reported_breaches.clear()
@@ -230,7 +258,11 @@ def reset_windows() -> None:
 def _seal_pins() -> None:
     """Freeze the resolved base seed (conftest pytest_configure, post-check)."""
     global _pinned_base_seed, _sealed
-    _pinned_base_seed = resolved_base_seed()
+    if _cached_base_seed is not None:
+        _pinned_base_seed = _cached_base_seed
+    else:
+        with _pin_suspended():
+            _pinned_base_seed = resolved_base_seed()
     _sealed = True
 
 
@@ -254,6 +286,11 @@ def resolved_base_seed() -> int:
     raise `SeedError` instead of silently falling back.
     """
     global _cached_base_seed, _drawn_random_seed
+    # F-37: once sealed, the pinned base is authoritative — env mutation
+    # and cache clears (refused above, attempted via direct assignment)
+    # can never re-derive later suites away from the printed header seed.
+    if _sealed and _pinned_base_seed is not None:
+        return _pinned_base_seed
     if _cached_base_seed is not None:
         if _sealed and _pinned_base_seed is not None and _cached_base_seed != _pinned_base_seed:
             raise SeedError(
@@ -325,17 +362,25 @@ def _open_window(suite: str) -> None:
 
 
 def _fold_window(suite: str) -> float:
+    global _test_start_at
     start = _windows.pop(suite, None)
     if start is not None:
-        _elapsed[suite] = _elapsed.get(suite, 0.0) + (time.monotonic() - start)
+        now = time.monotonic()
+        _elapsed[suite] = _elapsed.get(suite, 0.0) + (now - start)
+        # F-35: advance the test-start backfill to this fold, so a second
+        # call in the same test is not recharged elapsed since test start
+        # (and a second suite's pre-first-call work is not charged the
+        # first suite's already-folded segment again).
+        if _test_start_at is not None:
+            _test_start_at = now
     return _elapsed.get(suite, 0.0)
 
 
-def _check_cumulative(suite: str, ceiling: float) -> None:
+def _check_cumulative(suite: str, ceiling: float, label: str | None = None) -> None:
     if _elapsed.get(suite, 0.0) > ceiling:
         _reported_breaches[suite] = _test_index
         raise BudgetExceeded(
-            f"{suite}: cumulative seeded time {_elapsed[suite]:.1f}s exceeds the pinned {ceiling}s budget "
+            f"{label or suite}: cumulative seeded time {_elapsed[suite]:.1f}s exceeds the pinned {ceiling}s budget "
             f"(seeded_rng/run_seeded windows accumulate across calls and tests)"
         )
 
@@ -348,13 +393,47 @@ def _check_cases(suite: str, cases: int, budget: Budget) -> None:
         )
 
 
+class _CountingRandom(random.Random):
+    """random.Random counting primitive draws (F-34).
+
+    Every random()/getrandbits() call — the two primitives all other
+    Random methods funnel through — increments `draws`; exceeding the
+    suite's pinned max_cases raises BudgetExceeded at the draw, whether
+    or not the caller declared `cases`.
+    """
+
+    def __init__(self, seed: int, suite: str, limit: int):
+        self._draw_suite = suite
+        self._draw_limit = limit
+        self.draws = 0
+        super().__init__(seed)
+
+    def _count_draw(self) -> None:
+        self.draws += 1
+        if self.draws > self._draw_limit:
+            raise BudgetExceeded(
+                f"{self._draw_suite}: {self.draws} seeded draws exceeds the pinned "
+                f"{self._draw_limit}-draw budget (seeded_rng draws are counted, F-34)"
+            )
+
+    def random(self) -> float:
+        self._count_draw()
+        return super().random()
+
+    def getrandbits(self, k: int) -> int:
+        self._count_draw()
+        return super().getrandbits(k)
+
+
 def seeded_rng(suite: str, cases: int | None = None, *, base: int | None = None) -> random.Random:
-    """A fresh `random.Random` for `suite`'s derived seed.
+    """A fresh counting `random.Random` for `suite`'s derived seed.
 
     Every call returns an identical sequence (the determinism pattern the
     migrated suites already rely on). When `cases` is given it is checked
-    against the pinned case budget; the first call in a test records the
-    time window that `check_windows` (pytest teardown) bounds.
+    against the pinned case budget; actual draws are always counted by
+    _CountingRandom against the same budget (omitting `cases` no longer
+    skips enforcement). The first call in a test records the time window
+    that `check_windows` (pytest teardown) bounds.
     """
     budget = _budget_for(suite)
     if cases is not None:
@@ -363,7 +442,7 @@ def seeded_rng(suite: str, cases: int | None = None, *, base: int | None = None)
     if base is not None:
         _check_explicit_seed(suite, derived, "base")
     _open_window(suite)
-    return random.Random(derived)
+    return _CountingRandom(derived, suite, budget.max_cases)
 
 
 def check_windows(*, final: bool = False) -> None:
@@ -375,30 +454,31 @@ def check_windows(*, final: bool = False) -> None:
     or `run_seeded` are backfilled to the current test's start, so work done
     before the first seeded call in a test is attributed too.
 
-    F-30: a reported breach is retained in `_elapsed` and re-reported by
-    the next test's check (dedup is per-test: the same test's teardown
-    does not re-raise), and `final=True` (pytest_sessionfinish, before
-    the internal reset) re-reports any retained breach — including one
-    whose last segment opened outside a test or after the final teardown
-    fold — instead of silently clearing it.
+    F-38: a breach is reported exactly once per suite (per session, until
+    reset). The retained total is kept for diagnostics but never
+    re-reported — not by later tests' teardowns (which would turn
+    unrelated passing tests into teardown errors masking the original
+    breach) and not by `final=True` at sessionfinish after teardown
+    already failed the responsible test. A not-yet-reported breach
+    (e.g. a segment opened outside a test) is still reported here/final.
     """
     global _test_start_at
     folded = set(_windows)
     for suite in folded:
         _fold_window(suite)
     _test_start_at = None
+    ceilings = {name: budget.max_seconds for name, budget in SUITE_BUDGETS.items()}
+    ceilings[_UNPINNED_KEY] = _UNPINNED_MAX_SECONDS
     over_suites = [
         suite
         for suite, total in _elapsed.items()
-        if suite in SUITE_BUDGETS
-        and total > SUITE_BUDGETS[suite].max_seconds
-        and (final or suite in folded or _reported_breaches.get(suite) != _test_index)
+        if suite in ceilings and total > ceilings[suite] and suite not in _reported_breaches
     ]
     if over_suites:
         for suite in over_suites:
             _reported_breaches[suite] = _test_index
         over = [
-            f"{suite}: {_elapsed[suite]:.1f}s exceeds the pinned {SUITE_BUDGETS[suite].max_seconds}s budget"
+            f"{suite}: {_elapsed[suite]:.1f}s exceeds the pinned {ceilings[suite]}s budget"
             for suite in over_suites
         ]
         raise BudgetExceeded("; ".join(over))
@@ -570,8 +650,51 @@ def shrink(cases: list[T], fails: Callable[[list[T]], bool], *, max_evals: int =
     return result
 
 
+def _run_bounded(suite: str, limit: float, work: Callable[[], T]) -> T:
+    """Run `work` bounded by `limit` in any thread (F-36).
+
+    Main thread with setitimer: _time_limit's SIGALRM interrupts in
+    place. Otherwise (worker thread / no setitimer) async injection
+    alone cannot interrupt a C-level hang or a swallowed exception
+    before the block returns, so work runs in a daemon thread joined
+    with the limit: on timeout the caller raises BudgetExceeded at the
+    deadline (after one async-injection attempt to stop a Python-level
+    hang) and abandons the thread instead of blocking past the budget.
+    """
+    can_signal = (
+        threading.current_thread() is threading.main_thread()
+        and hasattr(signal, "setitimer")
+        and hasattr(signal, "SIGALRM")
+    )
+    if can_signal:
+        with _time_limit(suite, limit):
+            return work()
+    box: dict[str, object] = {}
+
+    def _target() -> None:
+        try:
+            box["result"] = work()
+        except BaseException as exc:  # propagated to the caller thread below
+            box["exc"] = exc
+
+    thread = threading.Thread(target=_target, daemon=True, name=f"seeded-run-{suite}")
+    thread.start()
+    thread.join(limit)
+    if thread.is_alive():
+        if thread.ident is not None:
+            _inject_async_exc(
+                thread.ident,
+                BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget"),
+            )
+        thread.join(0.1)
+        raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
+    if "exc" in box:
+        raise box["exc"]  # type: ignore[misc]
+    return box.get("result")  # type: ignore[return-value]
+
+
 @contextmanager
-def _fold_window_on_failure(suite: str, ceiling: float) -> Iterator[None]:
+def _fold_window_on_failure(suite: str, ceiling: float, label: str | None = None) -> Iterator[None]:
     """F-29: fold the window on every failure exit, not only success.
 
     SeededFailure/BudgetExceeded from generate/predicate/shrink must not
@@ -587,7 +710,7 @@ def _fold_window_on_failure(suite: str, ceiling: float) -> Iterator[None]:
         if _elapsed.get(suite, 0.0) > ceiling:
             _reported_breaches[suite] = _test_index
             raise BudgetExceeded(
-                f"{suite}: cumulative seeded time {_elapsed[suite]:.1f}s exceeds the pinned {ceiling}s budget "
+                f"{label or suite}: cumulative seeded time {_elapsed[suite]:.1f}s exceeds the pinned {ceiling}s budget "
                 f"(seeded_rng/run_seeded windows accumulate across calls and tests)"
             ) from exc
         raise
@@ -628,35 +751,48 @@ def run_seeded(
     if seed is not None:
         _check_explicit_seed(suite, derived, "seed")
     ceiling = budget.max_seconds if budget is not None else _UNPINNED_MAX_SECONDS
-    _open_window(suite)
+    # F-39: unpinned suites accumulate into the shared bucket key, so
+    # rotating suite names cannot reset the cumulative total per call.
+    key = suite if budget is not None else _UNPINNED_KEY
+    label = suite if budget is not None else f"unpinned bucket (suite {suite})"
+    _open_window(key)
     start = time.monotonic()
-    # Bound generation itself (not just the predicate loop): _time_limit
-    # interrupts a generate() that runs past the limit on the main thread.
-    with _time_limit(suite, limit), _fold_window_on_failure(suite, ceiling):
-        cases = replay(derived, generate)
-        if len(cases) != count:
-            raise BudgetExceeded(
-                f"{suite}: generate() returned {len(cases)} cases, expected the declared "
-                f"count={count} (the actual generated list is checked against the case budget)"
-            )
-        if budget is not None:
-            _check_cases(suite, len(cases), budget)
-        if time.monotonic() - start > limit:
-            raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
-        for case in cases:
+
+    def _work() -> list[T]:
+        # Bound generation itself (not just the predicate loop): _run_bounded
+        # interrupts/abandons a generate() past the limit in any thread (F-36).
+        with _fold_window_on_failure(key, ceiling, label):
+            cases = replay(derived, generate)
+            if len(cases) != count:
+                raise BudgetExceeded(
+                    f"{suite}: generate() returned {len(cases)} cases, expected the declared "
+                    f"count={count} (the actual generated list is checked against the case budget)"
+                )
+            if budget is not None:
+                _check_cases(suite, len(cases), budget)
             if time.monotonic() - start > limit:
                 raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
-            if predicate(case):
-                remaining = limit - (time.monotonic() - start)
-                if remaining <= 0:
+            for case in cases:
+                if time.monotonic() - start > limit:
                     raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
-                minimal = shrink(cases, lambda seq: any(predicate(c) for c in seq), max_seconds=remaining)
-                resolved = resolved_base_seed()
-                failure_base = resolved if seed_for(suite, base=resolved) == derived else None
-                raise SeededFailure(suite, derived, failure_base, minimal, len(cases))
+                if predicate(case):
+                    remaining = limit - (time.monotonic() - start)
+                    if remaining <= 0:
+                        raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
+                    minimal = shrink(cases, lambda seq: any(predicate(c) for c in seq), max_seconds=remaining)
+                    resolved = resolved_base_seed()
+                    failure_base = resolved if seed_for(suite, base=resolved) == derived else None
+                    raise SeededFailure(suite, derived, failure_base, minimal, len(cases))
+        return cases
+
+    try:
+        cases = _run_bounded(suite, limit, _work)
+    except BaseException:
+        _fold_window(key)
+        raise
     # Success path: fold this call into the cumulative total and enforce it,
     # so many under-limit calls cannot accumulate past the pinned budget.
     # Failure paths fold via _fold_window_on_failure above (F-29).
-    _fold_window(suite)
-    _check_cumulative(suite, ceiling)
+    _fold_window(key)
+    _check_cumulative(key, ceiling, label)
     return cases

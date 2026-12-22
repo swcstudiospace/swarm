@@ -1,0 +1,451 @@
+{
+  "briefHash": "0e9cb7773d3a6758c283562938f8a0f340e65a59237f4b017aa81983072a2e7c",
+  "verdict": {
+    "briefHash": "0e9cb7773d3a6758c283562938f8a0f340e65a59237f4b017aa81983072a2e7c",
+    "repo": "swcstudiospace/swarm",
+    "pr": 221,
+    "headSha": "9e0a69ca05230e63416de2ed7f3c9e3e29167a0e",
+    "round": 7,
+    "score": {
+      "score": 0,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 5,
+      "openMinors": 4,
+      "openNits": 0,
+      "minorDeduction": 2,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 221,
+        "headSha": "9e0a69ca05230e63416de2ed7f3c9e3e29167a0e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "tests/seeded_harness.py _time_limit._watchdog: `while not done.wait(max(deadline-now,0))` exits only when done is set, so after the deadline it busy-spins forever and the timed_out/pthread_kill/_injec",
+        "body": "tests/seeded_harness.py _time_limit._watchdog: `while not done.wait(max(deadline-now,0))` exits only when done is set, so after the deadline it busy-spins forever and the timed_out/pthread_kill/_inject_async_exc code is unreachable; a hanging generate/predicate in a non-main thread is never interrupted (the threaded test passes only via the post-return elapsed check).",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 221,
+        "headSha": "9e0a69ca05230e63416de2ed7f3c9e3e29167a0e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "tests/seeded_harness.py _open_window/_fold_window via run_seeded: folding a window never advances/clears _test_start_at (only check_windows does), so the next seeded call in the same test backfills to",
+        "body": "tests/seeded_harness.py _open_window/_fold_window via run_seeded: folding a window never advances/clears _test_start_at (only check_windows does), so the next seeded call in the same test backfills to the original test start and re-adds already-folded elapsed plus the inter-call gap, inflating _elapsed and falsely raising BudgetExceeded; a second suite in the same test likewise inherits the full test-start backfill.",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 221,
+        "headSha": "9e0a69ca05230e63416de2ed7f3c9e3e29167a0e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "tests/seeded_harness.py run_seeded: _fold_window_on_failure is inside _time_limit, so a BudgetExceeded raised by _time_limit after yield (swallowed/late return) and its entry raise for seconds<=0 bypa",
+        "body": "tests/seeded_harness.py run_seeded: _fold_window_on_failure is inside _time_limit, so a BudgetExceeded raised by _time_limit after yield (swallowed/late return) and its entry raise for seconds<=0 bypass folding entirely, leaving the opened _windows segment stale contrary to the F-29 fold-on-failure contract.",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 221,
+        "headSha": "9e0a69ca05230e63416de2ed7f3c9e3e29167a0e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "tests/conftest.py pytest_configure/is_ci_pinned: an `env -i SWARM_TEST_SEED=<chosen> ... pytest` step scrubs all CI/GITHUB_*/RUNNER_* markers so ci_pinned=False and the chosen base resolves without Us",
+        "body": "tests/conftest.py pytest_configure/is_ci_pinned: an `env -i SWARM_TEST_SEED=<chosen> ... pytest` step scrubs all CI/GITHUB_*/RUNNER_* markers so ci_pinned=False and the chosen base resolves without UsageError; the static proxy in test_ci_test_job_pins_the_exact_default_seed_as_interim_proxy only bans `env -u` of classic markers, not env -i/--unset/unset, so the F-16 fail-closed pin is bypassable.",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 221,
+        "headSha": "9e0a69ca05230e63416de2ed7f3c9e3e29167a0e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "tests/seeded_harness.py seeded_rng: returns a plain random.Random and only checks the caller-declared `cases` argument when given, never counting actual draws (omitting cases skips the check entirely)",
+        "body": "tests/seeded_harness.py seeded_rng: returns a plain random.Random and only checks the caller-declared `cases` argument when given, never counting actual draws (omitting cases skips the check entirely), so SUITE_BUDGETS max_cases is not enforced for actual seeded_rng draws despite the module docstring.",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 221,
+        "headSha": "9e0a69ca05230e63416de2ed7f3c9e3e29167a0e",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/conftest.py"
+        },
+        "title": "CI seed pin remains fail-open via environment scrubbing shapes the static proxy does not forbid, and the scrubbed attacker seed is then sealed as the pinned base.",
+        "body": "CI seed pin remains fail-open via environment scrubbing shapes the static proxy does not forbid, and the scrubbed attacker seed is then sealed as the pinned base.\n\nChain: 1) A PR modifies the CI test step to invoke pytest with a scrubbed environment, e.g. 'env -i PATH=$PATH HOME=$HOME SWARM_TEST_SEED=<chosen> python -m pytest ...' or shell 'unset' of the runner markers, instead of the classic 'env -u CI ...' shape. 2) tests/test_seeded_harness.py::test_ci_test_job_pins_the_exact_default_seed_as_interim_proxy still passes: it only regex-checks the first/exact SWARM_TEST_SEED pin in the test-job section, forbids --swarm-test-seed/PYTEST_ADDOPTS on pytest lines, and forbids only 'env -u' mentioning the classic five markers -- 'env -i' and 'unset' are not matched. 3) pytest_configure snapshots pinned_seed=<chosen> and is_ci_pinned() finds no CI/GITHUB_ACTIONS and none of the finite _CI_PRESENT_MARKERS list in seeded_harness.py (all cleared by env -i), so ci_pinned=False and the F-16 UsageError is skipped even though resolved != DEFAULT_SEED. 4) resolved_base_seed() caches <chosen>, _seal_pins() freezes it as _pinned_base_seed, and seed_for SHA-256-derives every migrated suite from it. 5) Offline search over base values using the public derivation finds sequences for fsm_conformance/claims_engine/loop_guard/retry_limiter/graph_authority_mirror/orch_status_write_selector avoiding bug-triggering inputs; case/time budgets measure only volume/elapsed, never seed identity, and the header prints the chosen seed as deliberate. Result: green CI with attacker-selected coverage the pinned default would have exercised.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: is_ci_pinned/_CI_PRESENT_MARKERS is a finite env-marker list in tests/seeded_harness.py, while the static proxy in tests/test_seeded_harness.py forbids only env -u of the classic five markers and flag strings on pytest lines\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-7",
+        "repo": "swcstudiospace/swarm",
+        "pr": 221,
+        "headSha": "9e0a69ca05230e63416de2ed7f3c9e3e29167a0e",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/seeded_harness.py"
+        },
+        "title": "F-28 sealing guards only the public reset names; private/suspendedpin helpers conditionnally let test code temporarily unseal, re-derive suites from an attacker base, erase cumulative time via the pri",
+        "body": "F-28 sealing guards only the public reset names; private/suspendedpin helpers conditionnally let test code temporarily unseal, re-derive suites from an attacker base, erase cumulative time via the private window reset, and restore the pinned cache before exit so no later divergence check fires.\n\nChain: 1) pytest_configure passes with the pinned default, seals pins, and pytest_report_header prints resolved_base_seed() (pinned). 2) Code in an untrusted migrated test/helper imports seeded_harness and enters seeded_harness._pin_suspended() (sets _sealed=False/_pinned_base_seed=None) or directly assigns seeded_harness._sealed/_pinned_base_seed -- Python underscore privacy is not enforcement, and the public reset_seed_cache/reset_windows sealing checks are only in those wrappers. 3) Inside the suspended context it sets SWARM_TEST_SEED to an offline cherry-picked base, calls seeded_harness._reset_seed_cache() (private, unguarded), and calls seeded_rng/run_seeded; _check_explicit_seed derives its expectation from the now-mutated resolved_base_seed(), so it passes. 4) It can also call seeded_harness._reset_windows() (private, unguarded) to clear _windows/_elapsed/_reported_breaches mid-session. 5) Before exiting _pin_suspended it restores the env to the pinned value, calls _reset_seed_cache() and resolved_base_seed() so _cached_base_seed again equals the sealed pinned seed; the context manager then restores _sealed=True with a matching cache, so the sealed divergence recheck in resolved_base_seed() never fires. 6) Budgets pass on volume/time and logs show the pinned header. Result: green CI, pinned appearance, attacker-selected sequences and erased cumulative time, despite sealing.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: reset_seed_cache/reset_windows public wrappers check _sealed, but _reset_seed_cache/_reset_windows/_pin_suspended and module globals _sealed/_pinned_base_seed/_cached_base_seed remain directly callable/assignable, and _check_explicit_seed compares against mutable resolved_base_seed() rather than a configure-time snapshot\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-8",
+        "repo": "swcstudiospace/swarm",
+        "pr": 221,
+        "headSha": "9e0a69ca05230e63416de2ed7f3c9e3e29167a0e",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/seeded_harness.py"
+        },
+        "title": "Exported pure primitives seed_for()/replay() bypass the explicit-seed equality check and all case/time/window budgets, so a suite rewritten to a hand-rolled replay loop cherry-picks coverage with no e",
+        "body": "Exported pure primitives seed_for()/replay() bypass the explicit-seed equality check and all case/time/window budgets, so a suite rewritten to a hand-rolled replay loop cherry-picks coverage with no env/flag control and a pinned-looking header.\n\nChain: 1) A PR author who can modify a migrated suite searches offline for a benign explicit seed using the public seed_for derivation. 2) The suite replaces seeded_rng/run_seeded with replay(seed_for(suite, base=<chosen>), generate) (or random.Random(seed_for(suite, base=<chosen>))) plus a manual predicate loop; replay() contains no _check_explicit_seed, no _check_cases on the actual generated length, no _time_limit, and no _open_window registration, and _check_explicit_seed's own docstring exempts seed_for()/replay() as pure primitives. 3) pytest_configure's CI-pin check passes because resolved_base_seed() is unchanged, and pytest_report_header prints that pinned resolved base regardless of the per-call seed actually used. 4) pytest_runtest_teardown check_windows() sees no window/elapsed entry for the suite (and seeded_rng itself only validates a caller-declared cases argument, never counting actual draws from the returned plain random.Random), so neither per-call nor cumulative case/time budgets are enforced for arbitrary counts/durations. 5) Result: green CI with pinned-seed logs while the suite ran attacker-chosen benign cases, hiding a planted FSM/claims/scheduler regression.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: seed_for/replay are in __all__ and replay() has no budget/window/explicit-seed calls, while pytest_report_header and the CI-pin check use only resolved_base_seed()\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-9",
+        "repo": "swcstudiospace/swarm",
+        "pr": 221,
+        "headSha": "9e0a69ca05230e63416de2ed7f3c9e3e29167a0e",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/seeded_harness.py"
+        },
+        "title": "Cumulative time accounting for allow_unpinned run_seeded is keyed by the caller-chosen suite string and check_windows only raises for pinned suites, so rotating suite names composes unbounded runtime ",
+        "body": "Cumulative time accounting for allow_unpinned run_seeded is keyed by the caller-chosen suite string and check_windows only raises for pinned suites, so rotating suite names composes unbounded runtime entirely from under-cap calls.\n\nChain: 1) Caller invokes run_seeded('adhoc_<i>', generate, predicate, count=N, max_seconds=29, allow_unpinned=True) repeatedly with a fresh suite name per call; the name is an unchecked caller parameter. 2) Each call opens/folds its window into _elapsed[<caller name>] and _check_cumulative compares only that fresh name's total against the 30s unpinned ceiling, which passes. 3) check_windows() builds over_suites only from suites present in SUITE_BUDGETS, so unpinned cumulative totals are never raised at teardown or at pytest_sessionfinish(final=True), which finally clears them via _reset_windows(). 4) The same shape works for expensive generation split across calls/tests. 5) Impact: i calls of just-under-30s accumulate unbounded CI runtime until the outer job timeout while every per-call limit and every pinned budget appears respected.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: run_seeded allow_unpinned path folds into _elapsed keyed by the caller-supplied suite string with ceiling _UNPINNED_MAX_SECONDS, while check_windows filters over-budget suites to SUITE_BUDGETS only\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "2 parts across 12 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 2 confidence 0.8"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "4 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1797965943789,
+    "signature": "79d372dd03ab426bf6a792379e9aef17dd168765c6a73fd3ba6b35a0d79b9754"
+  },
+  "panelScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 5,
+    "openMinors": 4,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 7,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (18 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "tests/conftest.py|security|CI seed pin remains fail-open via environment scrubbing shapes the static proxy does not forbid, and the scrubbed attack",
+      "tests/seeded_harness.py|security|Cumulative time accounting for allow_unpinned run_seeded is keyed by the caller-chosen suite string and check_windows on",
+      "tests/seeded_harness.py|security|Exported pure primitives seed_for()/replay() bypass the explicit-seed equality check and all case/time/window budgets, s",
+      "tests/seeded_harness.py|security|F-28 sealing guards only the public reset names; private/suspendedpin helpers conditionnally let test code temporarily u",
+      "|correctness|tests/conftest.py pytest_configure/is_ci_pinned: an `env -i SWARM_TEST_SEED=<chosen> ... pytest` step scrubs all CI/GITH",
+      "|correctness|tests/seeded_harness.py _open_window/_fold_window via run_seeded: folding a window never advances/clears _test_start_at ",
+      "|correctness|tests/seeded_harness.py _time_limit._watchdog: `while not done.wait(max(deadline-now,0))` exits only when done is set, s",
+      "|correctness|tests/seeded_harness.py run_seeded: _fold_window_on_failure is inside _time_limit, so a BudgetExceeded raised by _time_l",
+      "|correctness|tests/seeded_harness.py seeded_rng: returns a plain random.Random and only checks the caller-declared `cases` argument w"
+    ],
+    "incumbentOnly": [
+      "tests/conftest.py|security|CI pin is checked once in pytest_configure against resolved_base_seed(), but reset_seed_cache()/reset_windows() remain p",
+      "tests/conftest.py|security|CI seed pin fails open under env-scrubbing invocation: is_ci_pinned trusts mutable env markers and pytest_configure unco",
+      "tests/seeded_harness.py|correctness|_open_window backfills a new segment to _test_start_at, but run_seeded's success path folds via _fold_window without adv",
+      "tests/seeded_harness.py|correctness|check_windows deletes/folds and retains over-budget _elapsed; pytest_runtest_teardown calls it after every test. After a",
+      "tests/seeded_harness.py|correctness|seeded_rng only validates the caller-declared `cases` argument and returns a plain random.Random; actual draws are never",
+      "tests/seeded_harness.py|runtime|_time_limit falls back to a post-block elapsed check when not on the main thread or setitimer is unavailable (watchdog i",
+      "tests/seeded_harness.py|security|Cumulative time accounting for allow_unpinned run_seeded calls is keyed by the caller-chosen suite string, so rotating n",
+      "tests/seeded_harness.py|security|F-28 sealing blocks only the public reset entry points; the private unseal/reset hooks and mutable module globals remain",
+      "tests/seeded_harness.py|security|run_seeded allow_unpinned cumulative accounting is keyed by caller-chosen suite string in _elapsed; rotating unique suit",
+      "tests/seeded_harness.py|security|seed_for()/replay() remain exported pure primitives exempt from explicit-seed, case-count, window, and time-limit enforc",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time timing guard asserts t_big < 8*t_small + 0.05 with minima of 5 runs; "
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 5,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 4,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-221-9e0a69ca0523",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

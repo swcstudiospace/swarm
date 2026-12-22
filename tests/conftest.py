@@ -206,10 +206,15 @@ def pytest_configure(config):
     # a step overriding the seed and unsetting CI still carries GITHUB_* markers.
     ci_pinned = pinned_seed == str(seeded_harness.DEFAULT_SEED) or seeded_harness.is_ci_pinned()
     flag_seed = config.getoption("--swarm-test-seed", default=None) if config is not None else None
-    if flag_seed is not None:
-        os.environ[seeded_harness.SEED_ENV] = str(flag_seed)
-        seeded_harness._reset_seed_cache()
-    resolved = seeded_harness.resolved_base_seed()
+    # F-37: reconfigure only inside the trusted suspension (the private
+    # reset refuses once sealed); _seal_pins below re-pins + the CI check
+    # below re-runs on every configure call, and once sealed
+    # resolved_base_seed() returns the pinned seed regardless of env.
+    with seeded_harness._pin_suspended():
+        if flag_seed is not None:
+            os.environ[seeded_harness.SEED_ENV] = str(flag_seed)
+            seeded_harness._reset_seed_cache()
+        resolved = seeded_harness.resolved_base_seed()
     # F-16: CI pins SWARM_TEST_SEED to DEFAULT_SEED in ci.yml; a flag (CLI or
     # PYTEST_ADDOPTS) or step-env override that resolves elsewhere must fail
     # loud instead of silently re-deriving every suite from a chosen base.
@@ -244,7 +249,9 @@ def pytest_sessionfinish(session, exitstatus):
     try:
         seeded_harness.check_windows(final=True)
     finally:
-        seeded_harness._reset_windows()
+        # F-37: trusted clear inside the suspension (private reset refuses sealed).
+        with seeded_harness._pin_suspended():
+            seeded_harness._reset_windows()
 
 
 def _scrubbed_base_env() -> dict:

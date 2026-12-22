@@ -17,12 +17,15 @@ import seeded_harness as h
 ROOT = Path(__file__).resolve().parent.parent
 
 PINNED_BUDGETS = {
-    "fsm_conformance": (7300, 30),
-    "graph_authority_mirror": (60, 30),
-    "loop_guard": (300, 30),
-    "retry_limiter": (550, 30),
-    "claims_engine": (2400, 60),
-    "orch_status_write_selector": (4000, 60),
+    # F-34: max_cases is the per-RNG primitive-draw ceiling for seeded_rng
+    # suites (logical case counts 7300/60/300/550/2400/4000 draw several
+    # primitives per case in loop_guard/claims/graph/orch).
+    "fsm_conformance": (10000, 30),
+    "graph_authority_mirror": (5000, 30),
+    "loop_guard": (30000, 30),
+    "retry_limiter": (600, 30),
+    "claims_engine": (40000, 60),
+    "orch_status_write_selector": (150000, 60),
 }
 
 
@@ -195,20 +198,17 @@ def test_windows_accumulate_across_checks():
     h._windows["loop_guard"] = h.time.monotonic() - 20
     with pytest.raises(h.BudgetExceeded):
         h.check_windows()  # cumulative 40s > 30s pinned budget
-    # Breach total is retained, not discarded: a check with no new segment
-    # does not re-raise it, but the next segment reports the new cumulative.
+    # F-38: breach total is retained for diagnostics but reported exactly
+    # once — later checks (new segment, next test, final=True) never
+    # re-raise it into unrelated tests' teardowns or sessionfinish.
     assert h._elapsed["loop_guard"] >= 40
     h.check_windows()
     h._windows["loop_guard"] = h.time.monotonic() - 20
-    with pytest.raises(h.BudgetExceeded, match=r"60\.\ds"):
-        h.check_windows()  # cumulative 60s, reported again (not reset to 20s)
-    # F-30: retained breach re-reported by the next test, and by final=True.
-    h.check_windows()  # same test, no new segment: deduped, no re-raise
+    h.check_windows()  # cumulative 60s: retained, not re-reported
+    assert h._elapsed["loop_guard"] >= 60
     h.note_test_start()
-    with pytest.raises(h.BudgetExceeded, match=r"60\.\ds"):
-        h.check_windows()
-    with pytest.raises(h.BudgetExceeded, match=r"60\.\ds"):
-        h.check_windows(final=True)
+    h.check_windows()
+    h.check_windows(final=True)
 
 
 def test_run_seeded_refuses_unpinned_without_explicit_allowance():
@@ -254,15 +254,21 @@ def test_sealed_pins_refuse_mid_session_reset_and_reresolution(monkeypatch):
     monkeypatch.delenv(h.SEED_ENV, raising=False)
     h._reset_seed_cache()
     h._seal_pins()
+    pinned = h.resolved_base_seed()
     try:
         with pytest.raises(h.SeededHarnessError, match="sealed"):
             h.reset_seed_cache()
         with pytest.raises(h.SeededHarnessError, match="sealed"):
             h.reset_windows()
+        # F-37: private resets refuse once sealed too, and env mutation
+        # cannot re-derive suites: sealed resolution returns the pin.
+        with pytest.raises(h.SeededHarnessError, match="sealed"):
+            h._reset_seed_cache()
+        with pytest.raises(h.SeededHarnessError, match="sealed"):
+            h._reset_windows()
         monkeypatch.setenv(h.SEED_ENV, "999")
-        h._reset_seed_cache()
-        with pytest.raises(h.SeedError, match="sealed pinned seed"):
-            h.resolved_base_seed()
+        assert h.resolved_base_seed() == pinned
+        assert h.seed_for("loop_guard") == h.seed_for("loop_guard", base=pinned)
     finally:
         with h._pin_suspended():
             h._reset_seed_cache()
@@ -398,3 +404,62 @@ def test_ci_test_job_pins_the_exact_default_seed_as_interim_proxy():
     # CONFLICT-04: branch protection is 404, so this is the interim proxy,
     # never claimed as armed required-check membership.
     assert "interim proxy" in section and "CONFLICT-04" in section
+
+
+def test_seeded_rng_counts_actual_draws_without_declared_cases(monkeypatch):
+    # F-34: draws are counted per RNG against max_cases even when the
+    # caller omits `cases` (previously the check was skipped entirely).
+    monkeypatch.setitem(h.SUITE_BUDGETS, "loop_guard", h.Budget(max_cases=5, max_seconds=30.0))
+    rng = h.seeded_rng("loop_guard")
+    for _ in range(5):
+        rng.random()
+    assert rng.draws == 5
+    with pytest.raises(h.BudgetExceeded, match="seeded draws"):
+        rng.random()
+    rng2 = h.seeded_rng("loop_guard", cases=5)
+    with pytest.raises(h.BudgetExceeded, match="seeded draws"):
+        for _ in range(6):
+            rng2.randint(0, 100)
+
+
+def test_second_run_seeded_call_not_recharged_since_test_start():
+    # F-35: after the first call folds, _test_start_at advances to the
+    # fold, so the second same-suite call only charges its own segment.
+    h.note_test_start()
+    h._test_start_at -= 20
+    h.run_seeded("loop_guard", lambda rng: [1, 2, 3], lambda c: False, count=3)
+    assert 20 <= h._elapsed["loop_guard"] < 21
+    h.run_seeded("loop_guard", lambda rng: [1, 2, 3], lambda c: False, count=3)
+    assert h._elapsed["loop_guard"] < 21  # not ~40s recharged since test start
+
+
+def test_unpinned_cumulative_shared_across_rotating_suite_names(monkeypatch):
+    # F-39: allow_unpinned calls accumulate into one bucket; rotating
+    # suite names cannot reset the cumulative total.
+    monkeypatch.setattr(h, "_UNPINNED_MAX_SECONDS", 0.3)
+    def slow(rng):
+        h.time.sleep(0.2)
+        return [1, 2, 3]
+    h.run_seeded("ad_hoc_a", slow, lambda c: False, count=3, max_seconds=0.25, allow_unpinned=True)
+    with pytest.raises(h.BudgetExceeded, match="unpinned bucket"):
+        h.run_seeded("ad_hoc_b", slow, lambda c: False, count=3, max_seconds=0.25, allow_unpinned=True)
+
+
+def test_run_seeded_from_worker_thread_is_time_bounded():
+    # F-36: off the main thread the per-call limit still bounds the
+    # caller (daemon offload + join timeout), not just post-hoc checks.
+    outcome = []
+    def slow(rng):
+        h.time.sleep(5)
+        return [1, 2, 3]
+    def worker():
+        try:
+            h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.05)
+        except h.BudgetExceeded:
+            outcome.append("budget")
+    started = h.time.monotonic()
+    t = h.threading.Thread(target=worker)
+    t.start()
+    t.join(timeout=3)
+    assert outcome == ["budget"]
+    assert h.time.monotonic() - started < 2
