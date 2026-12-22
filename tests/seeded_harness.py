@@ -25,9 +25,12 @@ import hashlib
 import os
 import random
 import secrets
+import signal
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, TypeVar
+from typing import Callable, Iterator, TypeVar
 
 __all__ = [
     "DEFAULT_SEED",
@@ -41,6 +44,7 @@ __all__ = [
     "check_windows",
     "replay",
     "reset_seed_cache",
+    "reset_windows",
     "resolved_base_seed",
     "run_seeded",
     "seed_for",
@@ -102,12 +106,32 @@ SUITE_BUDGETS: dict[str, Budget] = {
 }
 
 _cached_base_seed: int | None = None
+_drawn_random_seed: int | None = None
+# Open seeded-work windows (suite -> monotonic start of the current segment)
+# and the cumulative elapsed already attributed to each suite. check_windows()
+# folds each open segment into _elapsed and closes it, so a suite spread over
+# multiple tests accumulates its total instead of resetting per test, and the
+# gap between tests (before the next seeded_rng call) is not attributed.
 _windows: dict[str, float] = {}
+_elapsed: dict[str, float] = {}
 
 
 def reset_seed_cache() -> None:
+    """Clear the cached resolution, preserving any drawn 'random' value.
+
+    'random' is documented as drawn once per process: re-resolving after a
+    reset must reuse the value already drawn (the one printed in the pytest
+    header), not draw a new one. An explicit env value set after a reset
+    still wins, since it is re-read from the environment.
+    """
     global _cached_base_seed
     _cached_base_seed = None
+
+
+def reset_windows() -> None:
+    """Clear all window/elapsed accounting (session finish, test isolation)."""
+    _windows.clear()
+    _elapsed.clear()
 
 
 def resolved_base_seed() -> int:
@@ -117,14 +141,16 @@ def resolved_base_seed() -> int:
     the pytest header is exactly the value that replay needs. Invalid values
     raise `SeedError` instead of silently falling back.
     """
-    global _cached_base_seed
+    global _cached_base_seed, _drawn_random_seed
     if _cached_base_seed is not None:
         return _cached_base_seed
     raw = os.environ.get(SEED_ENV)
     if raw is None:
         _cached_base_seed = DEFAULT_SEED
     elif raw == "random":
-        _cached_base_seed = secrets.randbits(31)
+        if _drawn_random_seed is None:
+            _drawn_random_seed = secrets.randbits(31)
+        _cached_base_seed = _drawn_random_seed
     else:
         try:
             value = int(raw, 10)
@@ -174,16 +200,62 @@ def seeded_rng(suite: str, cases: int | None = None, *, base: int | None = None)
 
 
 def check_windows() -> None:
-    """Raise `BudgetExceeded` if any suite window exceeds its time budget; always clears."""
+    """Fold open windows into per-suite cumulative elapsed and close them.
+
+    Raises `BudgetExceeded` if a suite's cumulative elapsed exceeds its pinned
+    budget. Cumulative (not per-test) so a suite spread over multiple tests
+    cannot reset its budget at each teardown; closing the segment also pauses
+    attribution until the next `seeded_rng` call, so inter-test gaps and
+    pre-first-call work are not counted. Use `reset_windows()` at session
+    finish to clear the accumulated totals.
+    """
     now = time.monotonic()
-    over = [
-        f"{suite}: {now - start:.1f}s exceeds the pinned {SUITE_BUDGETS[suite].max_seconds}s budget"
-        for suite, start in _windows.items()
-        if now - start > SUITE_BUDGETS[suite].max_seconds
-    ]
+    for suite, start in _windows.items():
+        _elapsed[suite] = _elapsed.get(suite, 0.0) + (now - start)
     _windows.clear()
+    over = [
+        f"{suite}: {elapsed:.1f}s exceeds the pinned {SUITE_BUDGETS[suite].max_seconds}s budget"
+        for suite, elapsed in _elapsed.items()
+        if suite in SUITE_BUDGETS and elapsed > SUITE_BUDGETS[suite].max_seconds
+    ]
     if over:
         raise BudgetExceeded("; ".join(over))
+
+
+@contextmanager
+def _time_limit(suite: str, seconds: float) -> Iterator[None]:
+    """Interrupt the wrapped block at `seconds` (SIGALRM on the main thread).
+
+    Falls back to a post-block elapsed check where signals are unavailable
+    (non-main thread / platform without setitimer): the caller still checks
+    elapsed time, but a hanging generate() cannot be interrupted there.
+    """
+    if seconds <= 0:
+        raise BudgetExceeded(f"{suite}: generation/check exceeded the {seconds}s time budget")
+    start = time.monotonic()
+    can_signal = (
+        threading.current_thread() is threading.main_thread()
+        and hasattr(signal, "setitimer")
+        and hasattr(signal, "SIGALRM")
+    )
+    if not can_signal:
+        yield
+        if time.monotonic() - start > seconds:
+            raise BudgetExceeded(f"{suite}: generation/check exceeded the {seconds}s time budget")
+        return
+    def _handler(signum, frame):
+        raise BudgetExceeded(f"{suite}: generation/check exceeded the {seconds}s time budget")
+    old_handler = signal.signal(signal.SIGALRM, _handler)
+    old_timer = signal.getitimer(signal.ITIMER_REAL)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old_handler)
+        if old_timer[0] > 0:
+            remaining = old_timer[0] - (time.monotonic() - start)
+            signal.setitimer(signal.ITIMER_REAL, max(remaining, 1e-6), old_timer[1])
 
 
 def replay(seed: int, generate: Callable[[random.Random], list[T]]) -> list[T]:
@@ -191,7 +263,7 @@ def replay(seed: int, generate: Callable[[random.Random], list[T]]) -> list[T]:
     return generate(random.Random(seed))
 
 
-def shrink(cases: list[T], fails: Callable[[list[T]], bool], *, max_evals: int = 10_000) -> list[T]:
+def shrink(cases: list[T], fails: Callable[[list[T]], bool], *, max_evals: int = 10_000, max_seconds: float | None = None) -> list[T]:
     """Deterministically minimize a failing case list to a 1-minimal reproducer.
 
     ddmin-lite: chunk removal at doubling granularity, then single-element
@@ -199,12 +271,15 @@ def shrink(cases: list[T], fails: Callable[[list[T]], bool], *, max_evals: int =
     `fails`; shrinking a non-failing list is a `SeededHarnessError`.
     """
     evals = 0
+    shrink_start = time.monotonic()
 
     def check(candidate: list[T]) -> bool:
         nonlocal evals
         evals += 1
         if evals > max_evals:
             raise BudgetExceeded(f"shrink exceeded its budget of {max_evals} predicate evaluations")
+        if max_seconds is not None and time.monotonic() - shrink_start > max_seconds:
+            raise BudgetExceeded(f"shrink exceeded its time budget of {max_seconds}s")
         return fails(candidate)
 
     result = list(cases)
@@ -246,6 +321,7 @@ def run_seeded(
     count: int,
     seed: int | None = None,
     max_seconds: float | None = None,
+    allow_unpinned: bool = False,
 ) -> list[T]:
     """Generate `count` cases for `suite` and check `predicate` on each.
 
@@ -258,17 +334,31 @@ def run_seeded(
     if budget is not None:
         _check_cases(suite, count, budget)
         limit = budget.max_seconds if max_seconds is None else max_seconds
-    else:
-        # Ad-hoc suite (e.g. a planted negative control): the explicit `count`
-        # and time limit are the bound; migrated suites must pin a budget.
+    elif allow_unpinned:
+        # Explicit ad-hoc allowance (e.g. a planted negative control): the
+        # caller's count and time limit are the bound; migrated suites must
+        # pin a budget instead of relying on this fallback.
         limit = 30.0 if max_seconds is None else max_seconds
+    else:
+        raise SeededHarnessError(
+            f"no pinned budget for suite {suite!r}; refusing an unbounded budget "
+            f"(pin SUITE_BUDGETS or pass allow_unpinned=True explicitly)"
+        )
     derived = seed_for(suite) if seed is None else seed
     start = time.monotonic()
-    cases = replay(derived, generate)
-    for case in cases:
+    # Bound generation itself (not just the predicate loop): _time_limit
+    # interrupts a generate() that runs past the limit on the main thread.
+    with _time_limit(suite, limit):
+        cases = replay(derived, generate)
         if time.monotonic() - start > limit:
             raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
-        if predicate(case):
-            minimal = shrink(cases, lambda seq: any(predicate(c) for c in seq))
-            raise SeededFailure(suite, derived, resolved_base_seed(), minimal, len(cases))
+        for case in cases:
+            if time.monotonic() - start > limit:
+                raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
+            if predicate(case):
+                remaining = limit - (time.monotonic() - start)
+                if remaining <= 0:
+                    raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
+                minimal = shrink(cases, lambda seq: any(predicate(c) for c in seq), max_seconds=remaining)
+                raise SeededFailure(suite, derived, resolved_base_seed(), minimal, len(cases))
     return cases

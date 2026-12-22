@@ -29,10 +29,13 @@ PINNED_BUDGETS = {
 @pytest.fixture(autouse=True)
 def _fresh_seed():
     h.reset_seed_cache()
-    h.check_windows()
+    h.reset_windows()
     yield
     h.reset_seed_cache()
-    h.check_windows()
+    try:
+        h.check_windows()
+    finally:
+        h.reset_windows()
 
 
 def _ints(rng: h.random.Random, count: int = 200) -> list[int]:
@@ -82,7 +85,7 @@ def test_planted_failure_replays_exactly_and_shrinks_to_minimal():
     sequence = h.replay(seed, _ints)
     target = sequence[5]
     with pytest.raises(h.SeededFailure) as caught:
-        h.run_seeded("planted_failure", _ints, lambda c: c == target, count=200, seed=seed)
+        h.run_seeded("planted_failure", _ints, lambda c: c == target, count=200, seed=seed, allow_unpinned=True)
     failure = caught.value
     assert failure.seed == seed
     assert failure.minimal == [target]
@@ -112,6 +115,40 @@ def test_budget_breach_is_a_typed_loud_failure():
     # Planted shrink-evaluation breach.
     with pytest.raises(h.BudgetExceeded):
         h.shrink(list(range(100)), lambda seq: bool(seq), max_evals=3)
+
+
+def test_random_seed_survives_cache_reset(monkeypatch):
+    monkeypatch.setenv(h.SEED_ENV, "random")
+    h.reset_seed_cache()
+    drawn = h.resolved_base_seed()
+    h.reset_seed_cache()
+    assert h.resolved_base_seed() == drawn
+
+
+def test_windows_accumulate_across_checks():
+    h.reset_windows()
+    h._windows["loop_guard"] = h.time.monotonic() - 20
+    h.check_windows()  # 20s accumulated, segment closed, no raise yet
+    assert "loop_guard" not in h._windows
+    h._windows["loop_guard"] = h.time.monotonic() - 20
+    with pytest.raises(h.BudgetExceeded):
+        h.check_windows()  # cumulative 40s > 30s pinned budget
+
+
+def test_run_seeded_refuses_unpinned_without_explicit_allowance():
+    with pytest.raises(h.SeededHarnessError):
+        h.run_seeded("typo_suite", _ints, lambda c: False, count=10)
+    assert h.run_seeded("typo_suite", _ints, lambda c: False, count=10, allow_unpinned=True)
+
+
+def test_run_seeded_bounds_generation_time():
+    def slow_generate(rng):
+        h.time.sleep(0.3)
+        return [1, 2, 3]
+    with pytest.raises(h.BudgetExceeded):
+        h.run_seeded("loop_guard", slow_generate, lambda c: False, count=3, max_seconds=0.05)
+    with pytest.raises(h.BudgetExceeded):
+        h.shrink(list(range(50)), lambda seq: h.time.sleep(0.05) or bool(seq), max_seconds=0.01)
 
 
 def test_budgets_are_pinned_to_the_surveyed_suite_sizes():

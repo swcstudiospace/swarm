@@ -213,8 +213,14 @@ def pytest_report_header(config):
 
 
 def pytest_runtest_teardown(item):
-    # U38: a seeded suite that ran past its pinned time budget fails loud.
+    # U38: fold this test's seeded segments into the per-suite cumulative
+    # totals and fail loud past a pinned budget (does not reset totals).
     seeded_harness.check_windows()
+
+
+def pytest_sessionfinish(session, exitstatus):
+    # Cumulative window totals live for the whole session; clear at the end.
+    seeded_harness.reset_windows()
 
 
 def _scrubbed_base_env() -> dict:

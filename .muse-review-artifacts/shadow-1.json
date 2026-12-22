@@ -1,19 +1,19 @@
 {
-  "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+  "briefHash": "11bd0dc0dcea2491b59c35e262d927949d75176f1ddbd11aab31b5d60d35f3ae",
   "verdict": {
-    "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+    "briefHash": "11bd0dc0dcea2491b59c35e262d927949d75176f1ddbd11aab31b5d60d35f3ae",
     "repo": "swcstudiospace/swarm",
-    "pr": 164,
-    "headSha": "70a16dc710786eccc7ddb8b862a8f13a4fca11bb",
+    "pr": 221,
+    "headSha": "40e3837b9eb385121aea153ac7776a7d3cf01af0",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,17 +22,41 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 221,
+        "headSha": "40e3837b9eb385121aea153ac7776a7d3cf01af0",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/seeded_harness.py",
+          "lineStart": 109,
+          "side": "RIGHT"
+        },
+        "title": "New CI/test seed-resolution path makes the whole seeded suite deterministic from one attacker-controllable base value, with time budgeting that resets after every test, allowing a crafted SWARM_TEST_S",
+        "body": "New CI/test seed-resolution path makes the whole seeded suite deterministic from one attacker-controllable base value, with time budgeting that resets after every test, allowing a crafted SWARM_TEST_SEED to suppress/corrupt coverage while remaining green.\n\nChain: 1) An actor who can influence CI/test environment or the --swarm-test-seed flag value (e.g. fork PR workflow inputs, a compromised/misconfigured runner env, or a developer/CI job that forwards SWARM_TEST_SEED) sets it to a value whose SHA-256-derived suite seeds (seed_for: sha256(f'swarm-test-seed:{base}:{suite}')[:8]) avoid the sequences that trigger a bug/failure in fsm_conformance, claims_engine, loop_guard, retry_limiter, graph_authority_mirror, or orch_status_write_selector. 2) pytest_configure copies the flag into SWARM_TEST_SEED and caches resolved_base_seed(), so every migrated suite deterministically generates the attacker-chosen benign cases instead of the previously fixed diverse per-suite seeds (20261204, 20261029, 2064, 20261216, 1234, 1405), and the header prints that seed making the run look reproducible/legitimate. 3) Time-budget loud failure is neutralized in the same chain: seeded_rng only setdefault()s the first window start, and conftest's pytest_runtest_teardown calls check_windows() after every single test, which clears _windows unconditionally, so a suite spread across many tests (or a slow generated case split across tests) never accumulates >30/60s in one window despite SUITE_BUDGETS appearing pinned, and the only other enforcement is the case count the attacker-seeded generator chooses to pass to seeded_rng(cases=N). 4) Result: CI gates that supposedly pin budgets and replay failures can pass with attacker-selected weak coverage and unbounded-ish total runtime, hiding a real FSM/claims/scheduler bug that the pre-PR fixed seeds would have caught — impact is loss of test integrity / CI resource exhaustion, reachable only by combining env/flag control + deterministic derivation + per-test window clearing; no single line alone shows it.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: tests/conftest.py pytest_runtest_teardown unconditionally calls check_windows() which clears _windows (seeded_harness.py check_windows:_windows.clear()), combined with deterministic SHA-256 seed_for derivation from the single env/flag base seed\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "12 parts across 59 files"
+        "detail": "2 parts across 12 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 5 confidence 0.9"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -42,7 +66,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +76,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +185,17 @@
         }
       ]
     },
-    "synthesisAt": 1797582242153,
-    "signature": "a002e0865cedb6003e8cb0f91e94b08b92a0463e9d737ab213d34a0bd33be9c1"
+    "synthesisAt": 1797963908967,
+    "signature": "73d251f0ccbfcf6b9f077634b1bdc9baf979d8d5e3dd44bf9bda954c1f3b4c8c"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +205,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 1.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 2,
-    "openMinors": 2,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,22 +229,25 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "tests/seeded_harness.py|security|New CI/test seed-resolution path makes the whole seeded suite deterministic from one attacker-controllable base value, w"
+    ],
     "incumbentOnly": [
-      "crates/gsd-nif-core/src/lib.rs|correctness|json_depth (and json_depth_bytes) returns as soon as depth exceeds MAX_INPUT_DEPTH, reporting 9 for any deeper value (e.",
-      "swarm/circuit_breaker.py|runtime|release_trial silently returns when _native is not None, leaving a half-open trial outstanding with no release. A caller",
-      "swarm/tool_audit.py|correctness|AuditLog.record validates duration_ms only with >=0, so float('inf') passes and is serialized by json.dumps as Infinity ",
-      "swarm/tool_audit.py|security|redact_payload scrubs values but never scrubs mapping keys for secret substrings. If a caller puts a secret string as a "
+      "tests/conftest.py|correctness|check_windows() is called from pytest_runtest_teardown after every test and unconditionally clears _windows, so a suite ",
+      "tests/seeded_harness.py|correctness|reset_seed_cache() breaks the documented 'draws once per process' guarantee for SWARM_TEST_SEED=random: resolved_base_se",
+      "tests/seeded_harness.py|correctness|run_seeded silently accepts any unpinned suite name (no case-budget check, default 30s limit) whereas seeded_rng refuses",
+      "tests/seeded_harness.py|runtime|run_seeded does not bound generation time during replay(): time is only checked at the top of the predicate loop, after ",
+      "tests/test_redact.py|test-quality|The linear-time guard is ineffective at these sizes: with +1.0s of slack added to 8*t_small, a quadratic implementation "
     ]
   },
   "perLens": [
@@ -247,9 +274,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -261,7 +288,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-70a16dc71078",
+    "runId": "ci-swcstudiospace/swarm-221-40e3837b9eb3",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
