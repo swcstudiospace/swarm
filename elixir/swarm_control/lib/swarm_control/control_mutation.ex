@@ -2,8 +2,11 @@ defmodule SwarmControl.ControlMutationSeen do
   @moduledoc """
   In-process single-use store for consumed control-mutation signatures.
 
-  Maps a signature to its expiry (unix seconds); entries are pruned on
-  each consume so the map stays bounded by the freshness window.
+  Maps a signature to its expiry (unix microseconds); entries are pruned on
+  each consume so the map stays bounded by the freshness window. This store
+  is in-memory only: it is lost on restart/supervisor restart and is not
+  shared across replicas, so a captured entry replayed to a fresh process
+  or another replica within its freshness window is not recalled.
   """
 
   def start_link(_opts) do
@@ -14,12 +17,12 @@ defmodule SwarmControl.ControlMutationSeen do
     %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}}
   end
 
-  # ``expires_at`` is absolute unix seconds derived from the entry's
+  # ``expires_at`` is absolute unix microseconds derived from the entry's
   # issued_at (issued + max_age), not now + ttl: a future-dated entry
   # (within clock skew) would otherwise be pruned while still fresh.
   @spec consume(String.t(), integer()) :: :ok | {:error, String.t()}
   def consume(sig, expires_at) do
-    now = System.os_time(:second)
+    now = System.os_time(:microsecond)
 
     Agent.get_and_update(__MODULE__, fn seen ->
       pruned = Map.reject(seen, fn {_sig, expires} -> expires < now end)
@@ -43,8 +46,10 @@ defmodule SwarmControl.ControlMutation do
   `SWARM_CONTROL_MUTATION_KEY` (or `config :swarm_control,
   :control_mutation_key`). Bearer auth alone is not sufficient. The entry
   must bind the expected action/target, be fresh (300s window, 60s future
-  skew, mirroring the Python guard), and its signature is single-use:
-  a consumed signature is rejected as replayed. A missing/weak key
+  skew, mirroring the Python guard), and its signature is single-use
+  within this process's lifetime only (the consumed-signature store is
+  in-memory, lost on restart and not shared across replicas): a consumed
+  signature is rejected as replayed. A missing/weak key
   refuses every mutation route. Non-mutation routes pass through.
   """
 
@@ -60,6 +65,12 @@ defmodule SwarmControl.ControlMutation do
               "test-signing-key", "insecure", "default", "example",
               "u40-ephemeral-key-0123456789ab",
               "test-control-mutation-key-0123456789"]
+
+  # Formerly shipped deterministic test keys (hex SHA-256 of public seeds):
+  # computable by anyone, so never accepted as deployment keys.
+  @weak_key_seeds ["u40-ephemeral-seed-control-mutation", "u40-ephemeral-seed-other",
+                   "u40-ephemeral-seed-ledger", "u40-ephemeral-seed-phoenix-test",
+                   "swarm-control-test-mutation-seed"]
 
   @impl true
   def init(opts), do: opts
@@ -105,7 +116,7 @@ defmodule SwarmControl.ControlMutation do
       key when is_binary(key) ->
         trimmed = String.trim(key)
 
-        if byte_size(trimmed) >= 16 and String.downcase(trimmed) not in @weak_keys do
+        if byte_size(trimmed) >= 16 and not weak_key?(trimmed) do
           {:ok, trimmed}
         else
           {:error, "weak-key"}
@@ -114,6 +125,15 @@ defmodule SwarmControl.ControlMutation do
       _other ->
         {:error, "missing-key"}
     end
+  end
+
+  defp weak_key?(trimmed) do
+    lowered = String.downcase(trimmed)
+
+    lowered in @weak_keys or
+      Enum.any?(@weak_key_seeds, fn seed ->
+        Base.encode16(:crypto.hash(:sha256, seed), case: :lower) == lowered
+      end)
   end
 
   defp body_params(%Plug.Conn{body_params: %Plug.Conn.Unfetched{}}),
@@ -209,12 +229,12 @@ defmodule SwarmControl.ControlMutation do
   defp verify_freshness(body) do
     case DateTime.from_iso8601(String.trim(body["issued_at"])) do
       {:ok, issued, _offset} ->
-        age = DateTime.diff(DateTime.utc_now(), issued, :second)
+        age = DateTime.diff(DateTime.utc_now(), issued, :microsecond)
 
         cond do
-          age < -@clock_skew_seconds -> {:error, "not-yet-valid"}
-          age > @max_age_seconds -> {:error, "expired"}
-          true -> {:ok, DateTime.to_unix(issued)}
+          age < -@clock_skew_seconds * 1_000_000 -> {:error, "not-yet-valid"}
+          age > @max_age_seconds * 1_000_000 -> {:error, "expired"}
+          true -> {:ok, DateTime.to_unix(issued, :microsecond)}
         end
 
       _other ->
@@ -223,7 +243,7 @@ defmodule SwarmControl.ControlMutation do
   end
 
   defp consume(sig, issued_at) do
-    case SwarmControl.ControlMutationSeen.consume(sig, issued_at + @max_age_seconds) do
+    case SwarmControl.ControlMutationSeen.consume(sig, issued_at + @max_age_seconds * 1_000_000) do
       :ok -> :ok
       {:error, reason} -> {:error, reason}
     end

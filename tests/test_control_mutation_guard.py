@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -20,11 +21,10 @@ from swarm.control_mutation_guard import (
 from swarm.errors import ErrorCode
 from swarm.hitl_ledger_store import approval_token
 
-# Ephemeral per-test keys derived from seeds (the literals themselves are
-# not signing keys): never production values.
-_KEY = hashlib.sha256(b"u40-ephemeral-seed-control-mutation").hexdigest().encode()
-_OTHER_KEY = hashlib.sha256(b"u40-ephemeral-seed-other").hexdigest().encode()
-_LEDGER_KEY = hashlib.sha256(b"u40-ephemeral-seed-ledger").hexdigest().encode()
+# Ephemeral random per-run keys: never shipped, never production values.
+_KEY = secrets.token_hex(32).encode()
+_OTHER_KEY = secrets.token_hex(32).encode()
+_LEDGER_KEY = secrets.token_hex(32).encode()
 
 
 def _now() -> datetime:
@@ -123,7 +123,8 @@ def test_weak_or_missing_key_fails_closed(monkeypatch):
     with pytest.raises(ControlMutationGuardError) as excinfo:
         sign_control_mutation(_entry(), key=b"short")
     assert excinfo.value.reason == "weak-key"
-    for public_key in (b"u40-ephemeral-key-0123456789ab", b"test-control-mutation-key-0123456789"):
+    former_derived = hashlib.sha256(b"u40-ephemeral-seed-control-mutation").hexdigest().encode()
+    for public_key in (b"u40-ephemeral-key-0123456789ab", b"test-control-mutation-key-0123456789", former_derived):
         with pytest.raises(ControlMutationGuardError) as excinfo:
             sign_control_mutation(_entry(), key=public_key)
         assert excinfo.value.reason == "weak-key"
@@ -161,7 +162,8 @@ def test_verified_mutation_anchors_through_hitl_client_seam():
     assert request.approver == "operator-1"
     assert request.approver_proof == approval_token(_LEDGER_KEY, "operator-1")
     assert request.approver_proof != approval_token(_KEY, "operator-1")
-    assert request.answer == f"sig:{signed['sig']}"
+    assert request.answer == f"sig:{signed['sig'][:16]}"
+    assert signed["sig"] not in request.answer
     assert request.idempotency_key.startswith("control-mutation:stop:p1:")
 
 
@@ -215,6 +217,8 @@ def test_stale_future_and_unparseable_issued_at_refused():
         _now().replace(tzinfo=None).isoformat(),
         _now().date().isoformat(),
         _iso(now)[:-1] + "z",
+        "20260101T000000+0000",
+        "2026-01-01T00:00:00+0000",
     ):
         with pytest.raises(ControlMutationGuardError) as excinfo:
             sign_control_mutation({**_entry(), "issued_at": bad_issued_at}, key=_KEY)

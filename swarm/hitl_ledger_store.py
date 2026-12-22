@@ -107,6 +107,13 @@ _WEAK_KEYS = frozenset({
     b"u40-ephemeral-key-0123456789ab",
     b"test-control-mutation-key-0123456789",
 })
+#: Formerly shipped deterministic test keys (hex SHA-256 of public seeds):
+#: computable by anyone, so never accepted as deployment keys.
+_WEAK_KEYS = _WEAK_KEYS | frozenset(
+    hashlib.sha256(seed).hexdigest().encode() for seed in (
+        b"u40-ephemeral-seed-control-mutation", b"u40-ephemeral-seed-other",
+        b"u40-ephemeral-seed-ledger", b"u40-ephemeral-seed-phoenix-test",
+        b"swarm-control-test-mutation-seed"))
 _WEAK_KEY_PREFIXES = (b"test-signing-key", b"dev-insecure-key", b"runtime-signing-key")
 _HEXDIGITS = frozenset("0123456789abcdefABCDEF")
 

@@ -260,7 +260,9 @@ class PhoenixClient:
         Freshness is enforced here (the guard's default 300s window) and the
         signature is consumed in this client's consumed set, so replaying
         the same entry through this client is refused as ``replayed``
-        before any HTTP. The deprecated unsigned shim (``allow_unsigned``
+        before any HTTP. The set is per-instance/in-memory only: a new
+        client, a restart, or another replica does not recall it, so a
+        captured entry can still replay there within the freshness window. The deprecated unsigned shim (``allow_unsigned``
         or env ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1``) applies ONLY to
         legacy ``circuit-reset``: for ``pause``/``stop`` unsigned mutations
         are always refused. The shim warns and sends NO request body,

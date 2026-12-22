@@ -12,6 +12,12 @@ fields. ``issued_at`` must be fresh (within ``max_age_seconds`` of the
 verification time, allowing a small clock skew into the future); a captured
 entry therefore stops verifying after the window instead of replaying
 forever. Pass ``max_age_seconds=None`` only for offline/local checks.
+
+Single-use note: the optional ``consumed_sigs`` set (and the server's
+consumed-signature store) is in-memory only -- it is lost on restart and
+not shared across replicas, so a captured entry replayed through a fresh
+process/replica within the freshness window is not recalled. Callers
+needing durable single-use must supply a persistent/shared store.
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -52,6 +59,16 @@ _WEAK_KEYS = frozenset({
     b"u40-ephemeral-key-0123456789ab",
     b"test-control-mutation-key-0123456789",
 })
+#: Formerly shipped deterministic test keys: hex SHA-256 of these public
+#: seed strings. Anyone can compute them, so they are never accepted as
+#: deployment keys even though they pass the length check.
+_WEAK_KEY_SEEDS = (
+    b"u40-ephemeral-seed-control-mutation", b"u40-ephemeral-seed-other",
+    b"u40-ephemeral-seed-ledger", b"u40-ephemeral-seed-phoenix-test",
+    b"swarm-control-test-mutation-seed",
+)
+_WEAK_KEYS = _WEAK_KEYS | frozenset(
+    hashlib.sha256(seed).hexdigest().encode() for seed in _WEAK_KEY_SEEDS)
 _SIG_HEX_LEN = 64
 _HEXDIGITS = frozenset("0123456789abcdef")
 #: Signed payload fields, in canonical order. Anything else is not part of a
@@ -168,13 +185,21 @@ def _canonical_entry(mutation: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+# Extended ISO8601 only, mirroring Elixir DateTime.from_iso8601:
+# YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM). Basic format (20260101T000000+0000),
+# missing separators, a space separator and lowercase z/t are refused.
+_EXTENDED_ISO8601_RE = re.compile(
+    r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\Z")
+
+
 def _parse_issued_at(value: str) -> datetime | None:
-    # Strictly mirror the Elixir server (DateTime.from_iso8601): an explicit
-    # offset (Z or ±HH:MM) and a 'T' time separator are required. Naive,
-    # date-only, space-separated and lowercase-z forms are refused here too,
-    # so a Python-minted entry cannot be one the server rejects.
+    # Strictly mirror the Elixir server (DateTime.from_iso8601 extended
+    # grammar): an explicit offset (Z or ±HH:MM) and a 'T' time separator
+    # are required. Naive, date-only, basic-format, space-separated and
+    # lowercase-z forms are refused here too, so a Python-minted entry
+    # cannot be one the server rejects.
     text = value.strip()
-    if not text or text.endswith("z") or "T" not in text:
+    if not text or not _EXTENDED_ISO8601_RE.match(text):
         return None
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
@@ -301,7 +326,10 @@ def require_signed_control_mutation(
     given, a valid entry whose signature is already in the set is refused
     as ``replayed`` and a newly accepted signature is added to it: this is
     the single-use seam for capture/replay defence (the Phoenix server
-    keeps its own consumed set; the client passes a per-client set).
+    keeps its own consumed set; the client passes a per-client set). The
+    set is in-memory only: it does not survive restart and is not shared
+    across replicas, so a fresh set/process can replay a captured entry
+    within its freshness window.
     ``None`` (the default) performs no consumption, for offline checks.
 
     Refuses loudly (typed error naming action/target + reason) on unsigned,
@@ -397,7 +425,8 @@ def anchor_signed_control_mutation(
     """Verify, then anchor through the existing HITL client seam (U10 pattern).
 
     Reuses ``HitlLedgerClient.record_answer`` unchanged (item
-    ``control-mutation:<action>:<target>``, answer ``sig:<sig>``,
+    ``control-mutation:<action>:<target>``, answer ``sig:<sig[:16]>`` --
+    an audit fingerprint only, never the reusable full signature,
     idempotency key derived from action+target+signature, so
     re-anchoring the same entry is a deduped no-op). ``approver`` defaults
     to the entry's bound approver. The item must already exist in the
@@ -429,7 +458,7 @@ def anchor_signed_control_mutation(
     sig = verified["sig"]
     return client.record_answer(AnswerRequest(
         item_id=f"control-mutation:{action}:{target}",
-        answer=f"sig:{sig}",
+        answer=f"sig:{sig[:16]}",
         approver=who,
         approver_proof=approval_token(
             _ledger_key_bytes(client, ledger_key=ledger_key, signing_key=signing_key), who),

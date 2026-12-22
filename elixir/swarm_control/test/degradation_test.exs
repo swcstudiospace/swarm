@@ -21,7 +21,7 @@ defmodule SwarmControl.DegradationTest do
     |> post(path, Jason.encode!(body))
   end
 
-  @mutation_key Base.encode16(:crypto.hash(:sha256, "swarm-control-test-mutation-seed"), case: :lower)
+  defp mutation_key, do: Application.get_env(:swarm_control, :control_mutation_key)
 
   defp signed_body(action, project) do
     base = %{
@@ -32,7 +32,7 @@ defmodule SwarmControl.DegradationTest do
     }
 
     key_id =
-      :crypto.hash(:sha256, @mutation_key)
+      :crypto.hash(:sha256, mutation_key())
       |> Base.encode16(case: :lower)
       |> String.slice(0, 16)
 
@@ -44,7 +44,7 @@ defmodule SwarmControl.DegradationTest do
         ",\"target\":" <> Jason.encode!(project) <> "}"
 
     sig =
-      :crypto.mac(:hmac, :sha256, @mutation_key, canonical)
+      :crypto.mac(:hmac, :sha256, mutation_key(), canonical)
       |> Base.encode16(case: :lower)
 
     Map.merge(base, %{"key_id" => key_id, "sig" => sig})

@@ -8,4 +8,4 @@ config :swarm_control, SwarmControl.Endpoint,
 
 config :swarm_control, :api_token, "test-token"
 config :swarm_control, :control_mutation_key,
-  Base.encode16(:crypto.hash(:sha256, "swarm-control-test-mutation-seed"), case: :lower)
+  Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
