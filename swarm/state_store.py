@@ -5,9 +5,12 @@ Extended n6 for full states LOADING IN_PROGRESS COMPLETED FAILED EMPTY ERROR in 
 
 from __future__ import annotations
 import json
+import logging
 import os
 import sqlite3
+import threading
 import time
+import warnings
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -31,6 +34,97 @@ def gsd_state_path() -> Path | None:
     """GSD STATE.md mirror target. Off unless SWARM_GSD_STATE_FILE names a file: unset and empty both mean off."""
     override = os.environ.get("SWARM_GSD_STATE_FILE")
     return Path(override) if override else None
+
+
+_LOG = logging.getLogger(__name__)
+
+#: U36 fossil surface: the persisted swarm-state.json projection. Its canonical
+#: writer (observability.build_swarm_state) already derives swarm_state+progress
+#: from TaskStore rows and then persists them here, so the file is a projection
+#: of derivable state, not a source. SWARM_STATE_SOURCE selects the read path
+#: behind SwarmStateStore.get(): "derived" (forward migration) or "legacy"
+#: (rollback; the default until HITL-14 confirms the flip). Read per call, like
+#: SWARM_CLAUDE_STATE_DIR above. No stored data is deleted by either mode.
+def state_source() -> str:
+    return "derived" if os.environ.get("SWARM_STATE_SOURCE") == "derived" else "legacy"
+
+
+_FOSSIL_WRITE_DEPRECATIONS = 0
+_FOSSIL_WRITE_LOCK = threading.Lock()
+
+
+def fossil_write_deprecations() -> int:
+    """Number of deprecated fossil writes signalled in derived mode (U36)."""
+    with _FOSSIL_WRITE_LOCK:
+        return _FOSSIL_WRITE_DEPRECATIONS
+
+
+def _note_fossil_write_deprecation() -> None:
+    global _FOSSIL_WRITE_DEPRECATIONS
+    with _FOSSIL_WRITE_LOCK:
+        _FOSSIL_WRITE_DEPRECATIONS += 1
+    msg = ("swarm-state.json fossil write path deprecated (U36): reads derive from "
+           "the Task Store under SWARM_STATE_SOURCE=derived; the write still "
+           "functions for legacy readers")
+    _LOG.warning(msg)
+    warnings.warn(msg, DeprecationWarning, stacklevel=3)
+
+
+def derive_swarm_state(root: str | Path | None = None, *, corr: str | None = None) -> dict[str, Any]:
+    """Derived swarm-state view from TaskStore rows only (U36 forward path).
+
+    The mapping is verbatim observability.build_swarm_state's derivation:
+    EMPTY with no tasks, COMPLETED when every task is DONE/APPROVED,
+    PARTIAL_FAILURE/ERROR on FAILED/ESCALATED, else IN_PROGRESS; an unreadable
+    Task Store is ERROR. Lazy TaskStore import (observability's pattern) avoids
+    the taskstore -> envelope -> state_store cycle.
+    """
+    done = total = active = 0
+    try:
+        from .taskstore import TaskStore
+
+        ts = TaskStore(root=root)
+        try:
+            tasks = ts.list(correlation_id=corr) if corr else ts.list()
+        finally:
+            ts.close()
+    except Exception:  # noqa: BLE001 - an unreadable Task Store is ERROR, never derived from events
+        state = "ERROR"
+    else:
+        total = len(tasks)
+        done = sum(1 for t in tasks if t.get("state") in ("DONE", "APPROVED"))
+        failures = sum(1 for t in tasks if t.get("state") in ("FAILED", "ESCALATED"))
+        active = sum(1 for t in tasks if t.get("state") in ("PENDING", "RUNNING", "IN_PROGRESS"))
+        if total == 0:
+            state = "EMPTY"
+        elif done == total:
+            state = "COMPLETED"
+        elif failures > 0:
+            state = "PARTIAL_FAILURE" if done > 0 else "ERROR"
+        else:
+            state = "IN_PROGRESS"
+    return {
+        "version": "1.0",
+        "correlation_id": corr,
+        "swarm_state": state,
+        "progress": {"done": done, "total": total, "active": active},
+    }
+
+
+_PARITY_KEYS = ("swarm_state", "correlation_id", "progress")
+
+
+def parity_report(root: str | Path | None = None, *, corr: str | None = None) -> dict[str, Any]:
+    """Exact legacy-vs-derived diff over the parity keys (U36 G2 proof).
+
+    `ok` is True iff the fossil view and the derived view agree on every key.
+    """
+    legacy_full = SwarmStateStore(root=root)._read_fossil()
+    derived_full = derive_swarm_state(root, corr=corr)
+    legacy = {k: legacy_full.get(k) for k in _PARITY_KEYS}
+    derived = {k: derived_full.get(k) for k in _PARITY_KEYS}
+    diff = {k: {"legacy": legacy[k], "derived": derived[k]} for k in _PARITY_KEYS if legacy[k] != derived[k]}
+    return {"ok": not diff, "diff": diff, "legacy": legacy, "derived": derived}
 
 
 @contextmanager
@@ -83,9 +177,6 @@ class TriggerStore:
         finally:
             conn.close()
 
-    def record(self, trigger_id: str, **kw: Any) -> None:
-        self.seen_trigger(trigger_id, **kw)
-
     def forget(self, trigger_id: str) -> None:
         """Delete one firing row so an identical retry can claim it again. Used when the spawn that claimed it failed."""
         conn = sqlite3.connect(self.path)
@@ -129,6 +220,8 @@ class SwarmStateStore:
         """Extend update to support gsd states (LOADING IN_PROGRESS etc), immediate state transitions for OMP gsd.
         Support error_agg, perID partial when state FAILED/ERROR.
         """
+        if state_source() == "derived":
+            _note_fossil_write_deprecation()
         try:
             if gsd_state:
                 state = gsd_state
@@ -170,7 +263,7 @@ class SwarmStateStore:
         except Exception:
             return {"swarm_state": state, "error": "update_isolated"}
 
-    def get(self) -> dict[str, Any]:
+    def _read_fossil(self) -> dict[str, Any]:
         try:
             if self.claude_path.exists():
                 loaded: dict[str, Any] = json.loads(self.claude_path.read_text())
@@ -178,6 +271,21 @@ class SwarmStateStore:
             return {}
         except Exception:
             return {}
+
+    def get(self, *, corr: str | None = None) -> dict[str, Any]:
+        """Public read API. Legacy mode returns the fossil file exactly as
+        before (rollback); derived mode overlays the TaskStore-derived view
+        (swarm_state/progress win; fossil extras and updated_at are preserved,
+        and a fossil correlation_id survives when no corr is given)."""
+        fossil = self._read_fossil()
+        if state_source() != "derived":
+            return fossil
+        merged = {**fossil, **derive_swarm_state(self.root, corr=corr)}
+        if corr is None and fossil.get("correlation_id") is not None:
+            merged["correlation_id"] = fossil["correlation_id"]
+        if fossil.get("updated_at"):
+            merged["updated_at"] = fossil["updated_at"]
+        return merged
 
     def append_gsd_line(self, line: str, *, root: str | Path | None = None, state: str | None = None) -> None:
         try:
