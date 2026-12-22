@@ -1,10 +1,10 @@
 {
-  "briefHash": "ad83033b228a3a2704839f8a754ff726bc0ba52267a4d2fda507f4d16dc61f91",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "ad83033b228a3a2704839f8a754ff726bc0ba52267a4d2fda507f4d16dc61f91",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
     "pr": 222,
-    "headSha": "5222f6d692647b6a1cd0356f39e81ab4015a4ada",
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "10 parts across 20 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1797958387497,
-    "signature": "632ec2dbf0dbc169d2065f183c3646ff75b58a4cda89e965bdb7f4cafed68c0e"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
     "score": 4,
@@ -181,13 +181,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 2,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +205,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -217,9 +217,7 @@
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      ".gitignore|correctness|Removal of /rust/Cargo.lock from .gitignore while deleting rust/Cargo.toml leaves Cargo.lock no longer ignored at repo r",
-      "python/orchestrator/pool.py|correctness|Deleting python/orchestrator/* and the standalone rust/ crate (gsd_orchestrator) removes public modules without updating",
-      "scripts/ts/orch_scorecard_v2.ts|test-quality|New scripts/ts/orch_scorecard_v2.ts unconditionally calls passthrough('orch_scorecard_v2') and process.exit with its res"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -260,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-5222f6d69264",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
