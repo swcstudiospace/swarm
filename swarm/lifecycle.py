@@ -379,8 +379,8 @@ def _check_wait_kind(wait_kind: object) -> str | None:
 
 
 def allowed_events(state: RunState | str, *, wait_kind: str | None = None) -> list[RunEvent]:
-    """Events legal from `state`, in table order. For `waiting`, a known `wait_kind` filters kind-specific entry events;
-    with `wait_kind=None` the entry events are listed and the caller must supply the matching kind to take one.
+    """Events legal from `state`, in table order. For `waiting`, kind-specific entry events are listed only with their
+    matching `wait_kind` (F-58: `wait_kind=None` hides them, exactly as `can_transition` refuses them).
     Legacy `waiting` never lists a resolution event (F-16/F-24/F-40): refine via `await_*` first. For a wait-kind state
     the resolution is listed only with that state's own kind (None hides it): its kind is derivable from the state, so the
     enumerator must never advertise an event `can_transition` refuses for omission. From `running`, an `await_*` entry
@@ -392,7 +392,7 @@ def allowed_events(state: RunState | str, *, wait_kind: str | None = None) -> li
         if src is not st:
             continue
         need = _WAIT_KIND_REQUIRED.get(ev) if st is RunState.WAITING else None
-        if need is not None and wait_kind is not None and wait_kind != need:
+        if need is not None and wait_kind != need:
             continue
         if st is RunState.RUNNING and ev in _ENTRY_EVENTS:
             if wait_kind != _ENTRY_EVENTS[ev]:
@@ -526,6 +526,21 @@ def from_task_state(task_state: str, *, deps_met: bool = True, wait_kind: str | 
     if name is None:
         raise SwarmError(ErrorCode.E_CONTRACT, f"task_state must be a string, got {type(task_state).__name__}")
     wait_kind = _check_wait_kind(wait_kind)
+    # F-56: unknown task states fail closed (as fsm_map does) instead of
+    # projecting to legacy WAITING (no per-kind deadline) or, with an
+    # asserted kind, to that kind's state.
+    _known = set(_TASK_TO_RUN) | {"CREATED", "VALIDATED", "PLANNED", "RETRY", "CHANGES_REQUESTED"}
+    if name not in _known:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"unknown task_state {_safe_repr(task_state)}; known: {sorted(_known)}")
+    # F-57: PLANNED/RETRY with wait_kind='dependency' is its deps-unmet
+    # waiting variant (as fsm_map._require_waiting_row allows), whatever
+    # deps_met says; any other kind on them mismatches the bound kind.
+    if name in ("PLANNED", "RETRY") and wait_kind is not None:
+        if wait_kind != WAIT_DEPENDENCY:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"wait_kind {wait_kind!r} does not bind task_state {name!r}; its derivable kind is {WAIT_DEPENDENCY!r}",
+                             wait_kind=wait_kind)
+        return WAIT_KIND_STATES[wait_kind]
     if name == "PLANNED" or name == "RETRY":
         base = RunState.QUEUED if deps_met else RunState.WAITING
     else:

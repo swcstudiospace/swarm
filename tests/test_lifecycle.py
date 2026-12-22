@@ -187,7 +187,8 @@ class TestWaitKind:
         assert "await_realm" in rel and "deps_satisfied" not in rel and "realm_resolved" not in rel
         assert "await_foreign" in frn and "realm_resolved" not in frn and "foreign_resolved" not in frn
         assert "await_bus" in bus and "bus_resolved" not in bus and "await_plane" in pln and "plane_resolved" not in pln
-        assert both == dep | inp | rel | frn | bus | pln
+        # F-58: with no kind, await_* entries are hidden (can_transition refuses them).
+        assert both == {"cancel", "deadline_exceeded", "finish_error"}
 
     def test_await_input_roundtrip(self):
         # F-42: running --await_input--> requires the explicit matching kind.
@@ -321,7 +322,8 @@ class TestFromTaskState:
             assert ei.value.code == ErrorCode.E_CONTRACT
         # a lying __eq__ cannot alias: only the underlying plain str counts
         # (F-42: unknown/BLOCKED/PLANNED-unmet projections need a kind now)
-        assert from_task_state(_LyingStr("napping")) is RunState.WAITING
+        with pytest.raises(SwarmError):  # F-56: unknown states fail closed
+            from_task_state(_LyingStr("napping"))
         assert from_task_state(_LyingStr("DONE")) is RunState.COMPLETED
         assert from_task_state(_BenignStr("BLOCKED")) is RunState.WAITING_DEPENDENCY
         assert from_task_state(_BenignStr("PLANNED"), deps_met=False) is RunState.WAITING_DEPENDENCY

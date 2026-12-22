@@ -365,8 +365,9 @@ def test_restart_snapshot_preserves_wait_kind():
     with pytest.raises(ValueError):
         fsm_map.restore_state(
             {"table_version": "1", "task_state": "BLOCKED", "wait_kind": None})
-    with pytest.raises(ValueError):
-        fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED"})
+    # F-53: legacy two-key snapshots migrate (bound kind derived for waiting rows).
+    assert fsm_map.restore_state({"table_version": "1", "task_state": "DONE"})["run"] == "completed"
+    assert fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED"})["run"] == "waiting_dependency"
     with pytest.raises(ValueError):
         fsm_map.persist_state("BLOCKED", wait_kind="napping")
     with pytest.raises(ValueError):

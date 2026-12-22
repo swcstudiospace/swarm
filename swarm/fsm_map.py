@@ -161,8 +161,8 @@ def _derivable_kind(task_name: str) -> str | None:
     return None
 
 
-def _snapshot_digest(task_name: str, kind: str | None) -> str:
-    """Integrity digest binding (version, task_state, wait_kind) (F-25).
+def _snapshot_digest(task_name: str, kind: str | None, task_id: str | None = None, run_id: str | None = None) -> str:
+    """Integrity digest binding (version, task_state, wait_kind, identity) (F-25/F-54).
 
     A rewritten snapshot that merely relabels `wait_kind` carries a stale
     digest and refuses in `restore_state`; `persist_state` mints it. This
@@ -170,8 +170,12 @@ def _snapshot_digest(task_name: str, kind: str | None) -> str:
     secret lives in this module) -- so every waiting row is additionally
     bound outright to its derivable kind in `WAIT_KIND_TASK_EQUIVALENTS`
     (F-41): a fabricated `CREATED`+`input` record refuses even with a
-    correctly recomputed digest, because CREATED binds to `dependency`."""
-    return hashlib.sha256(f"{TABLE_VERSION}\0{task_name}\0{kind or ''}".encode()).hexdigest()
+    correctly recomputed digest, because CREATED binds to `dependency`.
+    Callers that know the expected task/run identity pass it to
+    `restore_state` (and minted it via `persist_state(task_id=/run_id=)`)
+    so a snapshot relabelled onto another task/run refuses that check --
+    snapshots are a projection of trusted stored state, not a credential."""
+    return hashlib.sha256(f"{TABLE_VERSION}\0{task_name}\0{kind or ''}\0{task_id or ''}\0{run_id or ''}".encode()).hexdigest()
 
 #: Inverse of `WAIT_KIND_RUN_STATES`: wait-kind run state -> kind.
 _RUN_STATE_KIND: dict[str, str] = {state: kind for kind, state in WAIT_KIND_RUN_STATES.items()}
@@ -332,7 +336,7 @@ def readiness(task_state: Any, *, wait_kind: Any = None) -> dict[str, str]:
 _MISSING: Any = object()
 
 
-def persist_state(task_state: Any, *, wait_kind: Any = None, run_state: Any = None) -> dict[str, Any]:
+def persist_state(task_state: Any, *, wait_kind: Any = None, run_state: Any = None, task_id: Any = None, run_id: Any = None) -> dict[str, Any]:
     """Persist ``(table_version, task_state)`` for restart, plus ``wait_kind``
     when the run is in a wait-kind state (or equivalently via ``run_state``).
     JSON-serializable. A snapshot of a `waiting` row always records a
@@ -354,13 +358,21 @@ def persist_state(task_state: Any, *, wait_kind: Any = None, run_state: Any = No
     if kind is None and MAPPING[name]["run"] == "waiting":
         kind = _derivable_kind(name)
         _require_waiting_row(name, kind)
-    record["snapshot_digest"] = _snapshot_digest(name, kind)
+    tid = _plain(task_id) if task_id is not None else None
+    rid = _plain(run_id) if run_id is not None else None
+    if (task_id is not None and tid is None) or (run_id is not None and rid is None):
+        raise ValueError(f"task_id/run_id must be plain strings, got {_safe_repr(task_id)!r}/{_safe_repr(run_id)!r}")
+    record["snapshot_digest"] = _snapshot_digest(name, kind, tid, rid)
+    if tid is not None:
+        record["task_id"] = tid
+    if rid is not None:
+        record["run_id"] = rid
     if kind is not None:
         record["wait_kind"] = kind
     return record
 
 
-def restore_state(record: Mapping[str, Any]) -> dict[str, str]:
+def restore_state(record: Mapping[str, Any], *, task_id: Any = None, run_id: Any = None) -> dict[str, str]:
     """Re-derive readiness from a :func:`persist_state` record.
 
     Refuses snapshots pinned to a different ``table_version`` or naming an
@@ -409,8 +421,24 @@ def restore_state(record: Mapping[str, Any]) -> dict[str, str]:
     effective_kind = kind
     if effective_kind is None and MAPPING[name]["run"] == "waiting":
         effective_kind = _derivable_kind(name)
-    raw_digest = record.get("snapshot_digest")
-    if _plain(raw_digest) != _snapshot_digest(name, effective_kind):
+    # F-54: bind any recorded/expected task/run identity into the digest
+    # check; an expected identity that differs from the record's refuses.
+    rec_tid, rec_rid = _plain(record.get("task_id")), _plain(record.get("run_id"))
+    if task_id is not None and _plain(task_id) != rec_tid:
+        raise ValueError("snapshot task_id does not match the expected task identity")
+    if run_id is not None and _plain(run_id) != rec_rid:
+        raise ValueError("snapshot run_id does not match the expected run identity")
+    raw_digest = record.get("snapshot_digest", _MISSING)
+    if raw_digest is _MISSING:
+        # F-53: legacy migration -- a pre-digest two-key (or wait_kind-only)
+        # snapshot pinned to this TABLE_VERSION restores, deriving the
+        # bound kind for waiting rows; `readiness` still enforces the
+        # derivable-kind binding. An explicit wait_kind=None is a
+        # fabricated kind-less form, not the legacy two-key shape: refuse.
+        if raw_kind is not _MISSING and raw_kind is None:
+            raise ValueError("snapshot_digest does not bind the record's task_state/wait_kind "
+                             "(missing or stale); re-persist with persist_state")
+    elif _plain(raw_digest) != _snapshot_digest(name, effective_kind, rec_tid, rec_rid):
         raise ValueError(
             "snapshot_digest does not bind the record's task_state/wait_kind "
             "(missing or stale); re-persist with persist_state")

@@ -435,11 +435,16 @@ def test_snapshot_restore_preserves_wait_kind():
         fsm_map.restore_state(
             {"table_version": fsm_map.TABLE_VERSION, "task_state": "BLOCKED",
              "wait_kind": None})
-    with pytest.raises(ValueError):
-        fsm_map.restore_state(
-            {"table_version": fsm_map.TABLE_VERSION, "task_state": "BLOCKED"})
+    # F-53: legacy two-key snapshots migrate to the bound kind / canonical row.
+    assert fsm_map.restore_state(
+        {"table_version": fsm_map.TABLE_VERSION, "task_state": "BLOCKED"})["run"] == "waiting_dependency"
+    assert fsm_map.restore_state(
+        {"table_version": fsm_map.TABLE_VERSION, "task_state": "DONE"})["run"] == "completed"
     assert fsm_map.restore_state(fsm_map.persist_state("DONE"))["run"] == "completed"
     assert from_task_state("PLANNED", deps_met=False, wait_kind="dependency") is RunState.WAITING_DEPENDENCY
+    # F-57: PLANNED+dependency is the deps-unmet variant even with deps_met=True.
+    assert from_task_state("PLANNED", deps_met=True, wait_kind="dependency") is RunState.WAITING_DEPENDENCY
+    assert from_task_state("RETRY", deps_met=True, wait_kind="dependency") is RunState.WAITING_DEPENDENCY
     # F-21: a valid kind on a non-waiting projection fails closed, not discarded.
     for _ts, _kw in (("IN_PROGRESS", {}), ("DONE", {}), ("PLANNED", {"deps_met": True})):
         with pytest.raises(SwarmError):

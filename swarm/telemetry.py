@@ -738,10 +738,11 @@ class Telemetry:
                 refined = next_state(before, _KIND_EDGES[res_kind][0], wait_kind=res_kind, count_entry=False)
                 after = next_state(refined, ev, wait_kind=res_kind)
             elif entry_kind is not None:
-                if recorded is None or (wait_kind is not None and wait_kind != entry_kind) \
-                        or (wait_kind is None and recorded != entry_kind):
+                # F-55: the recorded kind must match outright -- a matching
+                # caller kind cannot silently override a different recorded gate kind.
+                if recorded != entry_kind or (wait_kind is not None and wait_kind != entry_kind):
                     raise SwarmError(ErrorCode.E_CONTRACT,
-                                     f"refining 'waiting' via {ev.value!r} requires recorded wait_kind {entry_kind!r} (or a matching caller kind), got recorded={recorded!r} caller={wait_kind!r}",
+                                     f"refining 'waiting' via {ev.value!r} requires recorded wait_kind {entry_kind!r} (and a matching caller kind if given), got recorded={recorded!r} caller={wait_kind!r}",
                                      wait_kind=_safe_str(wait_kind) if wait_kind is not None else None)
                 after = next_state(before, ev, wait_kind=entry_kind)
         if after is None and ev is not None and before in WAIT_KIND_OF_STATE:
@@ -1356,13 +1357,12 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
         if state is None:
             try:
                 state = from_task_state(task_state, deps_met=deps_met)
-                # F-48: never display legacy unsorted WAITING (unknown
-                # states); F-49: known waiting rows derive bound kinds.
-                if state is RunState.WAITING:
-                    state = RunState.FAILED
                 state = known[task_state] = state
             except SwarmError:
-                state = known[task_state] = RunState.FAILED
+                # F-59: an unknown/future task state displays as WAITING
+                # (as tests/telemetry_refresh_oracle.py maps it), never as
+                # the terminal FAILED a legacy-WAITING projection became.
+                state = known[task_state] = RunState.WAITING
         attempt = int(attempt_raw or 0)
         if attempt < 1:
             attempt = 1
