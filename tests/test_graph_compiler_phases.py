@@ -85,6 +85,14 @@ def test_kindless_existing_inputs_unchanged_with_default_phase():
     assert all(p["verdict"] == "unverified" for p in record["phases"])
 
 
+@pytest.mark.parametrize("key", ["deps", "after", "dependencies"])
+def test_phase_depends_on_normalises_alternative_dep_keys(key):
+    record = compile_graph([{"id": "a"}, {"id": "b", key: ["a"]}])
+    phases = {p["id"]: p for p in record["phases"]}
+    assert phases["a"]["depends_on"] == []
+    assert phases["b"]["depends_on"] == ["a"]
+
+
 def test_planner_and_mirror_negative_control():
     from swarm.graph_mirror import python_graph_order
     from swarm.graph_planner import plan_graph

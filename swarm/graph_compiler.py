@@ -220,7 +220,7 @@ def _phase_graph(
     fill as the phase runs.
     """
     deps_by_id = {
-        str(task.get("id")): sorted({str(d) for d in (task.get("depends_on") or [])})
+        str(task.get("id")): sorted(set(_node_deps(task)))
         for task in tasks
         if isinstance(task, dict)
     }
