@@ -733,6 +733,7 @@ class Telemetry:
             frm=before.value, to=after.value, event=ev.value,
             correlation_id=self.correlation_id,
             guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
+            wait_kind=current_kind,
             root=self.root,
         )
         return after

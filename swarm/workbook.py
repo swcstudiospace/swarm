@@ -367,6 +367,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
             loop_contract.emit_transition(
                 table="swarm.workbook", entity_kind="workbook-step", entity_id=key,
                 frm=before_states.get(key), to=new_state,
+                evidence=entry.get("evidence"),
                 guards=("workbook.evidence-required", "workbook.sequential-order")
                 if new_state in PASS_STATES else (),
             )

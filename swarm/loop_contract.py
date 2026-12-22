@@ -22,9 +22,11 @@ What this module owns:
   guard catalogue. ``scripts/_gen_loop_contract_registry.py``
   regenerates it; ``--check`` fails on drift.
 - **The F1 transition-event envelope.** :func:`build_transition_event`
-  / :func:`validate_event` / :func:`emit_transition`. Emission is
-  fail-open: a broken sink never breaks a transition (drops are
-  counted, see :func:`dropped_events`). The default sink forwards to
+  / :func:`validate_event` / :func:`emit_transition`. Emission sink
+  failures are fail-open (drops are counted, see
+  :func:`dropped_events`), but contract/guard validation failures are
+  fail-closed: the specific ``SwarmError`` surfaces to the caller. The
+  default sink forwards to
   ``swarm.runlog`` as ``loop.transition`` events and keeps a bounded
   in-memory ring (:func:`recent_events`) for status surfaces.
 
@@ -598,7 +600,9 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
                            guards: tuple[str, ...] | list[str] = (),
                            registry: dict[str, Any] | None = None,
                            ledger_key: str | None = None,
-                           gate_ref: str | None = None) -> dict[str, Any]:
+                           gate_ref: str | None = None,
+                           evidence: Any = None,
+                           wait_kind: str | None = None) -> dict[str, Any]:
     """Build one F1 transition event. ``frm=None`` is an entry event
     (creation, not a transition — the fsm.py convention). The event
     pins the table's ``(version, digest)`` from the registry so a
@@ -625,6 +629,10 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
     }
     if gate_ref is not None:
         ev["gate_ref"] = gate_ref
+    if evidence is not None:
+        ev["evidence"] = evidence
+    if wait_kind is not None:
+        ev["wait_kind"] = wait_kind
     return ev
 
 
@@ -663,7 +671,7 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     elif kind == "state-pairs":
         legal = [frm, to] in transitions
     elif kind == "event-transitions":
-        legal = any(r["from"] == frm and r["to"] == to and (ev.get("event") is None or r["event"] == ev.get("event"))
+        legal = any(r["from"] == frm and r["to"] == to and r["event"] == ev.get("event")
                     for r in transitions)
     else:  # pragma: no cover - registry kinds are closed above
         legal = False
@@ -674,14 +682,37 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
             table=str(ev["table"]),
         )
     # Real-path edge-guard enforcement (not simulation-only): consult the
-    # table's EDGE_GUARDS via its normalised edges. A waive edge requires
-    # a gate ref naming the waiving gate, mirroring workbook.transition.
+    # table's EDGE_GUARDS via its normalised edges with exact
+    # (from, to, event) matching — an omitted/spoofed event can neither
+    # dodge a guarded edge nor borrow another edge's guard. Eventless
+    # tables normalise the event to None, so a spoofed event there
+    # cannot bypass the guard either.
+    effective_event = ev.get("event") if kind == "event-transitions" else None
     edge_guard = next(
         (r["guard"] for r in _normalised_edges(entry)
-         if r["from"] == frm and r["to"] == to
-         and (r["event"] is None or ev.get("event") is None or r["event"] == ev.get("event"))),
+         if r["from"] == frm and r["to"] == to and r["event"] == effective_event),
         None,
     )
+    if edge_guard == "workbook.evidence-required":
+        verdict = evaluate_guard(edge_guard, {"state": to, "evidence": ev.get("evidence")}, registry)
+        if verdict["verdict"] != "pass":
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"loop transition {frm!r} -> {to!r} in {ev['table']} requires evidence "
+                f"(guard {edge_guard!r}): {verdict['reason']}",
+                table=str(ev["table"]), guard=edge_guard,
+            )
+    elif edge_guard == "lifecycle.wait-kind":
+        required_wait_kind = {"deps_satisfied": "dependency",
+                              "input_received": "input"}.get(ev.get("event"))
+        if required_wait_kind is None or ev.get("wait_kind") != required_wait_kind:
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"loop transition {frm!r} -> {to!r} (event={ev.get('event')!r}) in {ev['table']} "
+                f"requires wait_kind={required_wait_kind!r}, got {ev.get('wait_kind')!r} "
+                f"(guard {edge_guard!r})",
+                table=str(ev["table"]), guard=edge_guard,
+            )
     if edge_guard == "workbook.waived-requires-gate-ref":
         gate_ref = ev.get("gate_ref")
         if not (isinstance(gate_ref, str) and gate_ref.strip()):
@@ -698,10 +729,16 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                     graph_id: str | None = None, correlation_id: str | None = None,
                     guards: tuple[str, ...] | list[str] = (),
                     gate_ref: str | None = None,
+                    evidence: Any = None,
+                    wait_kind: str | None = None,
                     root: str | Path | None = None, state_dir: str | Path | None = None) -> dict[str, Any] | None:
-    """Build, validate and emit one F1 transition event. Fail-open: any
-    failure (bad registry, broken sink) is counted and ``None`` is
-    returned — emission never breaks the transition it describes.
+    """Build, validate and emit one F1 transition event. Sink/registry
+    build failures are fail-open (counted, ``None`` returned), but a
+    contract/guard validation failure is fail-closed: the specific
+    ``SwarmError`` from :func:`validate_event` surfaces to the caller
+    (and is counted) instead of being silently dropped — a guarded
+    transition without its gate ref / evidence / wait_kind must not
+    pass indistinguishable from a sink outage.
 
     `root` / `state_dir` steer the default runlog sink to the ledger
     of the store that made the transition (a store knows its own
@@ -713,9 +750,17 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
         ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
                                     frm=frm, to=to, event=event, graph_id=graph_id,
                                     correlation_id=correlation_id, guards=guards,
-                                    ledger_key=_ledger_key(root, state_dir), gate_ref=gate_ref)
+                                    ledger_key=_ledger_key(root, state_dir), gate_ref=gate_ref,
+                                    evidence=evidence, wait_kind=wait_kind)
+    except Exception:  # noqa: BLE001 - build/sink failures fail open by contract
+        _dropped += 1
+        return None
+    try:
         validate_event(ev)
-    except Exception:  # noqa: BLE001 - fail-open by contract
+    except SwarmError:
+        _dropped += 1
+        raise  # fail-closed: the specific contract/guard error surfaces
+    except Exception:  # noqa: BLE001 - unexpected validation faults fail open
         _dropped += 1
         return None
     _RING.append(ev)
@@ -854,10 +899,14 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
     real). Illegal steps, unknown start/table/guard raise SwarmError.
 
     Returns ``{"table", "start", "path", "status", "final", "blocked_at",
-    "guards"}``; ``blocked_at`` is ``{"state", "to", "guard", "verdict",
-    "reason"}`` or ``None``. Status is ``completed`` (steps done),
-    ``blocked``, ``terminal`` (greedy reached a terminal state), or
-    ``incomplete`` (greedy stuck / ``max_steps``)."""
+    "guards", "skipped"}``; ``blocked_at`` is ``{"state", "to", "guard",
+    "verdict", "reason"}`` or ``None``, and ``skipped`` records every
+    guard-blocked edge the greedy walk passed over (so a greedy
+    ``terminal`` arrived via an alternate edge is not proof the
+    intended edge passed). Status is ``completed`` (steps done),
+    ``blocked``, ``terminal`` (greedy reached a terminal state),
+    ``incomplete`` (greedy stuck: no untaken edge), or ``truncated``
+    (``max_steps`` exhausted at a non-terminal state)."""
     if registry is not None:
         entry: dict[str, Any] = table_entry(table_id, registry)  # rejects non-TABLE_IDS
         fresh_entry = extract_tables().get(table_id)
@@ -891,7 +940,7 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
         edges.setdefault(row["from"], []).append(row)
     for rows in edges.values():
         rows.sort(key=lambda r: (r["to"], r["event"] or ""))
-    path, guard_log = [start], []
+    path, guard_log, skipped_log = [start], [], []
     used_edges: set[tuple[Any, Any, Any]] = set()
 
     def take(edge: dict[str, Any]) -> dict[str, Any] | None:
@@ -917,7 +966,8 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
 
     def result(status: str, blocked_at: dict[str, Any] | None = None) -> dict[str, Any]:
         return {"table": table_id, "start": start, "path": path, "status": status,
-                "final": path[-1], "blocked_at": blocked_at, "guards": guard_log}
+                "final": path[-1], "blocked_at": blocked_at, "guards": guard_log,
+                "skipped": skipped_log}
 
     if steps is not None:
         current = start
@@ -955,10 +1005,12 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
         return result("completed")
 
     terminal = set(entry.get("terminal") or [])
-    while len(path) - 1 < max_steps:
+    while True:
         current = path[-1]
         if current in terminal:
             return result("terminal")
+        if len(path) - 1 >= max_steps:
+            return result("truncated")
         # Revisits/self-transitions are legitimate: forbid re-taking an
         # *edge* already in this walk, not a state already in the path.
         # Try candidates in sorted (to, event) order — including a
@@ -974,8 +1026,8 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
             blocked = take(cand)
             if blocked is None:
                 break
+            skipped_log.append(blocked)
             if first_blocked is None:
                 first_blocked = blocked
         else:
             return result("blocked", first_blocked)
-    return result("terminal" if path[-1] in terminal else "incomplete")

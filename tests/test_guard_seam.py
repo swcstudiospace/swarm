@@ -103,9 +103,12 @@ def test_real_emit_and_validate_refuse_waive_without_gate_ref():
     loop_contract.set_sink(captured.append)
     try:
         before = loop_contract.dropped_events()
-        assert loop_contract.emit_transition(
-            table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
-            frm="active", to="waived-by-gate") is None
+        with pytest.raises(SwarmError) as emit_exc:
+            loop_contract.emit_transition(
+                table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+                frm="active", to="waived-by-gate")
+        assert emit_exc.value.code == ErrorCode.E_CONTRACT
+        assert emit_exc.value.details.get("guard") == "workbook.waived-requires-gate-ref"
         assert loop_contract.dropped_events() == before + 1
         assert captured == []
         ev = loop_contract.build_transition_event(
@@ -121,6 +124,55 @@ def test_real_emit_and_validate_refuse_waive_without_gate_ref():
         loop_contract.validate_event(gated)
     finally:
         loop_contract.set_sink(None)
+
+
+def test_real_validate_refuses_evidence_and_wait_kind_guards():
+    # F-7/F-8: evidence-required and wait-kind fail closed on the real
+    # path, and an omitted/spoofed event cannot dodge or borrow a guard.
+    no_ev = loop_contract.build_transition_event(
+        table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+        frm="active", to="check-passed")
+    with pytest.raises(SwarmError) as excinfo:
+        loop_contract.validate_event(no_ev)
+    assert excinfo.value.details.get("guard") == "workbook.evidence-required"
+    spoofed = loop_contract.build_transition_event(
+        table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+        frm="active", to="check-passed", event="finish_ok")
+    with pytest.raises(SwarmError):
+        loop_contract.validate_event(spoofed)
+    with_ev = loop_contract.build_transition_event(
+        table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+        frm="active", to="check-passed", evidence="run.log")
+    loop_contract.validate_event(with_ev)
+    no_kind = loop_contract.build_transition_event(
+        table="swarm.lifecycle", entity_kind="run", entity_id="r1",
+        frm="waiting", to="queued", event="deps_satisfied")
+    with pytest.raises(SwarmError) as excinfo:
+        loop_contract.validate_event(no_kind)
+    assert excinfo.value.details.get("guard") == "lifecycle.wait-kind"
+    wrong_kind = loop_contract.build_transition_event(
+        table="swarm.lifecycle", entity_kind="run", entity_id="r1",
+        frm="waiting", to="queued", event="deps_satisfied", wait_kind="input")
+    with pytest.raises(SwarmError):
+        loop_contract.validate_event(wrong_kind)
+    eventless = loop_contract.build_transition_event(
+        table="swarm.lifecycle", entity_kind="run", entity_id="r1",
+        frm="waiting", to="queued")
+    with pytest.raises(SwarmError):
+        loop_contract.validate_event(eventless)
+    loop_contract.validate_event(loop_contract.build_transition_event(
+        table="swarm.lifecycle", entity_kind="run", entity_id="r1",
+        frm="waiting", to="queued", event="deps_satisfied", wait_kind="dependency"))
+
+
+def test_greedy_walk_truncated_at_cap_and_skipped_blocked_edges():
+    # F-10: cap exhaustion at a non-terminal state is "truncated", not
+    # terminal/incomplete; rerouted-around blocked edges are recorded.
+    capped = loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": "x"}, max_steps=1)
+    assert capped["status"] == "truncated"
+    rerouted = loop_contract.simulate_walk("swarm.workbook", "active", {})
+    assert rerouted["status"] == "blocked"
+    assert rerouted["skipped"]
 
 
 # --- seam shape -----------------------------------------------------------------
@@ -314,6 +366,7 @@ def test_greedy_walk_reroutes_around_blocked_first_successor(monkeypatch):
     assert result["path"] == ["active", "check-passed"]
     assert result["blocked_at"] is None
     assert len(result["guards"]) == 1 and result["guards"][0]["to"] == "check-passed"
+    assert [s["to"] for s in result["skipped"]] == ["check-failed"]
 
 
 def test_greedy_walk_allows_revisiting_states():

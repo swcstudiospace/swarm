@@ -94,7 +94,9 @@ def test_envelope_walk_every_transition_of_every_table():
             pairs = [(frm, to) for frm, tos in entry["transitions"].items() for to in tos]
             for frm, to in pairs:
                 ev = loop_contract.build_transition_event(
-                    table=table_id, entity_kind="probe", entity_id="walk", frm=frm, to=to)
+                    table=table_id, entity_kind="probe", entity_id="walk", frm=frm, to=to,
+                    evidence="probe-evidence",
+                    gate_ref="probe-gate" if to == "waived-by-gate" else None)
                 loop_contract.validate_event(ev, doc)
                 walked += 1
         elif entry["kind"] == "state-pairs":
@@ -107,7 +109,9 @@ def test_envelope_walk_every_transition_of_every_table():
             for row in entry["transitions"]:
                 ev = loop_contract.build_transition_event(
                     table=table_id, entity_kind="probe", entity_id="walk",
-                    frm=row["from"], to=row["to"], event=row["event"])
+                    frm=row["from"], to=row["to"], event=row["event"],
+                    wait_kind={"deps_satisfied": "dependency",
+                               "input_received": "input"}.get(row["event"]))
                 loop_contract.validate_event(ev, doc)
                 walked += 1
     assert walked > 100  # the four tables together carry well over 100 edges

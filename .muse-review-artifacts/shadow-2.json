@@ -1,19 +1,19 @@
 {
-  "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+  "briefHash": "09f270e10ad46dd42cfa69348939418d1f7bc935de0742b3477d6c3f6bff2653",
   "verdict": {
-    "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+    "briefHash": "09f270e10ad46dd42cfa69348939418d1f7bc935de0742b3477d6c3f6bff2653",
     "repo": "swcstudiospace/swarm",
-    "pr": 157,
-    "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+    "pr": 187,
+    "headSha": "8b453566ffc0fc5895f729fc83fc42ab89e17bd0",
     "round": 2,
     "score": {
-      "score": 1,
+      "score": 3.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
-      "openMinors": 2,
+      "openMajors": 0,
+      "openMinors": 3,
       "openNits": 0,
-      "minorDeduction": 1,
+      "minorDeduction": 1.5,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -24,13 +24,17 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaki",
-        "body": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaking internal detail.",
+        "pr": 187,
+        "headSha": "8b453566ffc0fc5895f729fc83fc42ab89e17bd0",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "validate_event enforces only workbook.waived-requires-gate-ref on the real path. The other EDGE_GUARDS (workbook.evidence-required on active/started -> check-passed/evidence-attached and lifecycle.wai",
+        "body": "validate_event enforces only workbook.waived-requires-gate-ref on the real path. The other EDGE_GUARDS (workbook.evidence-required on active/started -> check-passed/evidence-attached and lifecycle.wait-kind on waiting -> queued/running via deps_satisfied/input_received) are evaluated only in simulate_walk, so emit_transition/validate_event accept those guarded transitions with no evidence or wait-kind check at all, while the registry and simulation advertise them as fail-closed.\n\nChain: 1. Attacker-influenced entity is active/started (workbook) or waiting (lifecycle). 2. Attacker calls emit_transition/validate_event for check-passed/evidence-attached or queued/running; validate_event checks edge_guard only against the waived-requires-gate-ref literal, so evidence-required and wait-kind edges pass unchecked. 3. Attacker or misled operator runs simulate_walk with fabricated caller-supplied context ({evidence: ...} / wait-kind context) obtaining completed/terminal, or cites the on-disk registry edge_guards record as proof of enforcement. 4. Auditors relying on simulation/registry see a guard recorded and a passing walk, while the real state change landed with no evidence/wait-kind verification: gate/evidence integrity bypass.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: validate_event hunk explicitly handles only edge_guard == workbook.waived-requires-gate-ref, while EDGE_GUARDS defines evidence-required and wait-kind edges consumed only by simulate_walk/_normalised_edges\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -41,13 +45,17 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task wit",
-        "body": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task with attacker-chosen agent/capability and initial_transition=CLAIMED, bypassing scheduler claim.",
+        "pr": 187,
+        "headSha": "8b453566ffc0fc5895f729fc83fc42ab89e17bd0",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "The one guard validate_event does enforce, workbook.waived-requires-gate-ref, accepts any non-empty string as gate_ref (isinstance str and gate_ref.strip()). There is no lookup that the named gate exi",
+        "body": "The one guard validate_event does enforce, workbook.waived-requires-gate-ref, accepts any non-empty string as gate_ref (isinstance str and gate_ref.strip()). There is no lookup that the named gate exists, approved, or is authoritative, and build_transition_event/emit_transition merely carry the caller-supplied string into the event.\n\nChain: 1. Entity sits in pending/active/started/check-failed/check-passed/evidence-attached. 2. Attacker calls emit_transition(..., to='waived-by-gate', gate_ref='gate-1' or any fabricated non-empty string); validate_event sees a truthy stripped string and admits the waive, and the event is emitted/sunk via set_sink. 3. Downstream consumers trusting gate_ref as proof a real gate waived the step treat the fabricated ref as authorization. 4. Audit trail shows a gate_ref present, masking that no actual gate approved: waiver/gate bypass with forged provenance.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: gate_ref acceptance is solely isinstance+strip check in validate_event with no gate registry/allowlist lookup anywhere in the hunk, and new test passes gate_ref='gate-1' as sufficient\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -58,55 +66,17 @@
       {
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge",
-        "body": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge from transition() path.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 187,
+        "headSha": "8b453566ffc0fc5895f729fc83fc42ab89e17bd0",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "crates/gsd-server/src/swarm_surface.rs"
+          "path": "swarm/loop_contract.py"
         },
-        "title": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capabilit",
-        "body": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capability, P0 priority, low risk, and initial_transition=CLAIMED, bypassing scheduler ownership and claim checks. Downstream Python executor trusts .swarm/tasks.db as authoritative orchestration state, so forged row executes as trusted workflow member.\n\nChain: 1. Attacker obtains/leaks single GSD_SERVER_TOKEN. 2. Enumerate GET /swarm/tasks/{id} (bearer+shape only, no ownership check) via get_task which returns correlation_id, agent_id, capability, title, acceptance. 3. POST /swarm/dispatch reusing harvested correlation_id with attacker-chosen agent/capability pair valid per agents.json, risk_class=low, priority=P0, initial_transition=CLAIMED (PLANNED->CLAIMED is legal, skipping scheduler). 4. record_dispatch INSERTs CREATED and walks CREATED->VALIDATED->PLANNED->CLAIMED committing to shared tasks.db. 5. Downstream scheduler/executor reads tasks.db and runs injected task as member of victim correlation with forged agent privileges.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs uniform check_auth on swarm_dispatch/swarm_get_task and swarm_surface.rs get_task returning full task row plus dispatch validating only shape and agents.json binding with client-supplied correlation_id/agent/capability/risk/priority/initial_transition\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/lib.rs"
-        },
-        "title": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a t",
-        "body": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a token holder can flood dispatches to exhaust the small concurrency cap (default 4, ceiling 32), causing legitimate dispatches to fail with E_CAPACITY 503.\n\nChain: 1. Attacker without token polls unauthenticated GET /health and reads swarm.dispatch=accepting plus in_flight/max_in_flight. 2. Attacker with token (or after token leak) bursts >max_in_flight POST /swarm/dispatch requests. 3. First max_in_flight occupy slots inside record_dispatch (SQLite I/O suspends admission), remainder hit E_CAPACITY and are refused. 4. Legitimate dispatcher hitting bound receives 503 E_CAPACITY and cannot dispatch until slots free; during drain health additionally reveals exact draining transition for timing.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs health handler takes only State with no check_auth and returns swarm slice, versus swarm_dispatch capacity check rejecting with E_CAPACITY when in_flight exceeds max_in_flight\" is not driver-verifiable and does not lift the ceiling",
+        "title": "validate_event does not drift-check the registry entry it uses against code ground truth, unlike simulate_walk and validate_registry which both perform exact entry/edge_guards comparison. validate_eve",
+        "body": "validate_event does not drift-check the registry entry it uses against code ground truth, unlike simulate_walk and validate_registry which both perform exact entry/edge_guards comparison. validate_event obtains the entry via table_entry(table, registry) (caller/on-disk registry) and derives edge_guard from that entry's edge_guards via _normalised_edges, so a registry with the waive edge guard stripped yields edge_guard=None and the gate-ref check is skipped. emit_transition is additionally fail-open: validate failures are swallowed, counted as dropped, and return None rather than a hard refusal to callers that ignore the return.\n\nChain: 1. Attacker who can influence the supplied/on-disk loop-contract registry (or callers passing a registry to validate_event) removes or alters the waived-by-gate edge_guards record while keeping the (from,to,event) transition itself legal. 2. validate_event loads that entry, _normalised_edges assigns guard=None to the waive edge, and the gate-ref check never fires; no validate_registry/exact-drift check runs on this path. 3. Attacker emits the waive transition with no gate_ref, or relies on emit_transition fail-open returning None being ignored by an upstream caller that already mutated local state. 4. simulate_walk/validate_registry would have rejected the same tampered registry, so assurance tooling reports fail-closed while the real path accepted the unchecked waive.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: simulate_walk and validate_registry hunks add exact entry != fresh_entry drift rejection, but the validate_event hunk adds no such check before _normalised_edges(entry), and emit_transition retains except Exception: _dropped+=1; return None\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -119,12 +89,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 8 files"
+        "detail": "4 parts across 7 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 3 confidence 0.8"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -134,7 +104,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "3 trio findings"
       },
       {
         "stage": "sca",
@@ -144,12 +114,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -253,17 +223,17 @@
         }
       ]
     },
-    "synthesisAt": 1797472395150,
-    "signature": "a171b89488ef5402f573813fa8b0affdb83427dc32756f7eb2c0004e8f76122d"
+    "synthesisAt": 1797972091694,
+    "signature": "76ec61b2a1338f9ac361b89c9e4f1aa972fd84140d22a08a7a15a97cc3cdaf25"
   },
   "panelScore": {
-    "score": 1,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 2,
+    "openMajors": 0,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -271,13 +241,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 2,
-    "openMinors": 0,
-    "openNits": 0,
-    "minorDeduction": 0,
+    "openMinors": 5,
+    "openNits": 1,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -295,26 +265,30 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-server/src/lib.rs|security|GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refus",
-      "crates/gsd-server/src/swarm_surface.rs|security|Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then d",
-      "|correctness|Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumera",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/",
-      "|correctness|record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory stat"
+      "swarm/loop_contract.py|security|The one guard validate_event does enforce, workbook.waived-requires-gate-ref, accepts any non-empty string as gate_ref (",
+      "swarm/loop_contract.py|security|validate_event does not drift-check the registry entry it uses against code ground truth, unlike simulate_walk and valid",
+      "swarm/loop_contract.py|security|validate_event enforces only workbook.waived-requires-gate-ref on the real path. The other EDGE_GUARDS (workbook.evidenc"
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/swarm_surface.rs|security|In `transition()` and `get_task()` in crates/gsd-server/src/swarm_surface.rs, sqlx error Display is formatted into Swarm",
-      "crates/gsd-server/src/swarm_surface.rs|security|Ownership-free task read plus client-authoritative dispatch fields let any holder of the single server-wide bearer token"
+      ".muse-review-artifacts/shadow-1.json|pattern-consistency|.muse-review-artifacts/shadow-1.json is committed with a stale/contradictory verdict: panel score 4 capped for missing s",
+      "scripts/ts/orch_scorecard_v2.ts|security|orch_scorecard_v2.ts resolve(ROOT,'scripts',`${STEM}.py`) and existsSync check are TOCTOU / path-traversal-safe only if ",
+      "swarm/loop_contract.py|correctness|emit_transition is documented fail-open and wraps build+validate in `except Exception: _dropped+=1; return None`. The ne",
+      "swarm/loop_contract.py|correctness|simulate_walk greedy path reports status='terminal' when max_steps is exhausted at a terminal state via the final return",
+      "swarm/loop_contract.py|correctness|validate_event edge-guard lookup matches an edge when r['event'] is None OR ev.get('event') is None OR events equal: `(r",
+      "swarm/loop_contract.py|security|EDGE_GUARDS for workbook.evidence-required and lifecycle.wait-kind are still enforced only in simulate_walk, not in vali",
+      "swarm/loop_contract.py|security|Real-path enforcement added in validate_event covers only workbook.waived-requires-gate-ref; workbook.evidence-required ",
+      "tests/test_redact.py|test-quality|New timing tests still mask quadratic blowups: t_small is measured on small*reps (repetition changes cache/lexer state v"
     ]
   },
   "perLens": [
@@ -327,9 +301,9 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -341,7 +315,7 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 3,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -355,7 +329,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-157-7d562ce25762",
+    "runId": "ci-swcstudiospace/swarm-187-8b453566ffc0",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

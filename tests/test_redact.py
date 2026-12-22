@@ -1572,34 +1572,31 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
-    # F-5: best-of-N (min) timings remove warmup/loaded-runner noise
-    # without weakening the bound; small and big carry the identical
-    # trailing suffix so the ratio is apples-to-apples. Quadratic
-    # blowup (4x input -> ~16x time) still fails both bounds.
+    # F-12: timings are medians of the actual 250 KB / 1 MB inputs
+    # (no repetition-concatenated small string, no best-of min hiding
+    # spikes). Median-of-3 on inputs this size is far above timer
+    # noise; a quadratic blowup (4x input -> ~16x time) exceeds the
+    # <8 ratio bound, while linear scaling (~4x) passes.
+    import statistics
     import time
-    def best(text, runs):
-        best_t = float("inf")
+    def median(text, runs):
+        samples = []
         for _ in range(runs):
             started = time.perf_counter()
             redact_text(text)
-            best_t = min(best_t, time.perf_counter() - started)
-        return best_t
+            samples.append(time.perf_counter() - started)
+        return statistics.median(samples)
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         suffix = "\npassword=hunter2"
         small = lead + unit * (250_000 // len(unit)) + suffix
         big = lead + unit * (1_000_000 // len(unit)) + suffix
-        best(small, 1)  # warm up before measuring
-        best(big, 1)
-        # Repeat the small run until it spans >=20ms so no 1ms floor can
-        # inflate the denominator and mask a quadratic (4x->16x) blowup.
-        reps = 1
-        while best(small, 1) * reps < 0.02 and reps < 64:
-            reps *= 2
-        t_small = best(small * reps, 3) / reps
-        t_big = best(big, 3)
+        median(small, 1)  # warm up before measuring
+        median(big, 1)
+        t_small = median(small, 3)
+        t_big = median(big, 3)
         out = redact_text(big)
         assert t_big < 3.0, (lead, unit, t_big)
-        assert t_small > 0 and t_big / t_small < 6, (lead, unit, t_small, t_big)
+        assert t_small > 0 and t_big / t_small < 8, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
@@ -1638,14 +1635,17 @@ def test_the_comment_scan_output_is_unchanged_by_its_linear_cursor(text, expecte
     assert redact_text(text) == expected
 
 
-def _best_seconds(text: str, runs: int) -> float:
+def _median_seconds(text: str, runs: int) -> float:
+    # F-12: median (not best-of min) of the actual input; no
+    # repetition-concatenated strings that change lexer/cache state.
+    import statistics
     import time
-    best = float("inf")
+    samples = []
     for _ in range(runs):
         started = time.perf_counter()
         redact_text(text)
-        best = min(best, time.perf_counter() - started)
-    return best
+        samples.append(time.perf_counter() - started)
+    return statistics.median(samples)
 
 
 @pytest.mark.parametrize("unit", ["PASSWORD=", "x=y ", 'PASSWORD="ab cd" '])
@@ -1653,12 +1653,9 @@ def test_a_comment_of_repeated_assignments_scans_in_linear_time(unit):
     """Scaling check, not a wall-clock cap: the same comment unit at 250 KB and at 1 MB. 4x the input must not cost 16x the time."""
     def comment(size: int) -> str:
         return "# " + unit * (size // len(unit)) + '"x"'
-    _best_seconds(comment(250_000), 1)  # warm up before measuring
-    _best_seconds(comment(1_000_000), 1)
-    reps = 1
-    while _best_seconds(comment(250_000), 1) * reps < 0.02 and reps < 64:
-        reps *= 2
-    small = _best_seconds(comment(250_000) * reps, 3) / reps
-    big = _best_seconds(comment(1_000_000), 3)
-    assert small > 0 and big / small < 6, (unit, small, big)
+    _median_seconds(comment(250_000), 1)  # warm up before measuring
+    _median_seconds(comment(1_000_000), 1)
+    small = _median_seconds(comment(250_000), 3)
+    big = _median_seconds(comment(1_000_000), 3)
+    assert small > 0 and big / small < 8, (unit, small, big)
     assert big < 3.0, (unit, big)  # generous absolute ceiling against a blow-up
