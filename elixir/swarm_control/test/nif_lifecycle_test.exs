@@ -126,6 +126,7 @@ defmodule SwarmControl.NifLifecycleTest do
         assert_raise ErlangError, fn -> Native.version() end
 
       {:raised, :nif_not_loaded} ->
+        assert_raise ErlangError, fn -> Native.version() end
         assert {:error, {:version_unavailable, _}} = Boot.validate([])
         assert Boot.validate(allow_native_unavailable: true) == :ok
     end
