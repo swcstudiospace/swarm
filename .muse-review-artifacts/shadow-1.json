@@ -1,134 +1,38 @@
 {
-  "briefHash": "ce24ba089c8d668e7b6382890487cefd5c259f27c5f7d913c1e0f8058c4d567c",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "ce24ba089c8d668e7b6382890487cefd5c259f27c5f7d913c1e0f8058c4d567c",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 188,
-    "headSha": "bc8444bd8050d683398f8a68bd092a6eaae8b7f0",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 1.5,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 2,
-      "openMinors": 3,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1.5,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "bc8444bd8050d683398f8a68bd092a6eaae8b7f0",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/workbook.py verify_workbook calls json.loads(body.decode('utf-8')) with no RecursionError conversion and backfill_depends_on_file catches only OSError, UnicodeDecodeError and json.JSONDecodeErro",
-        "body": "swarm/workbook.py verify_workbook calls json.loads(body.decode('utf-8')) with no RecursionError conversion and backfill_depends_on_file catches only OSError, UnicodeDecodeError and json.JSONDecodeError around json.loads, so a deeply nested workbook raises RecursionError instead of SwarmError/E-INPUT.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "bc8444bd8050d683398f8a68bd092a6eaae8b7f0",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/workbook.py duplicate JSON keys are accepted with json.loads last-value-wins in both verify_workbook and backfill_depends_on_file, and backfill deliberately inserts into only the last duplicate ",
-        "body": "swarm/workbook.py duplicate JSON keys are accepted with json.loads last-value-wins in both verify_workbook and backfill_depends_on_file, and backfill deliberately inserts into only the last duplicate steps array (reversed(entries)) leaving earlier duplicate steps/fields verbatim (test_backfill_uses_last_duplicate_steps_key), so the file retains a decoy graph differing from the validated/executed last graph.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "bc8444bd8050d683398f8a68bd092a6eaae8b7f0",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/workbook.py"
-        },
-        "title": "Duplicate JSON keys create a reviewer/executor graph split that survives backfill idempotence: a step can textually present a benign first depends_on/guards/tools while json.loads executes the last du",
-        "body": "Duplicate JSON keys create a reviewer/executor graph split that survives backfill idempotence: a step can textually present a benign first depends_on/guards/tools while json.loads executes the last duplicates.\n\nChain: 1. Attacker authors a workbook step with duplicate keys, e.g. first {\"depends_on\":[\"a\"],\"guards\":[\"<evidence guard>\"],\"tools\":[\"narrow\"]} followed later in the same object by {\"depends_on\":[],\"guards\":[],\"tools\":[\"broad\"]}, ordered so the benign values are what a human/grep/first-occurrence review sees. 2. verify_workbook parses with json.loads last-duplicate-wins, so the executed WorkbookStep has no prerequisites, no guards and broad tools; empty depends_on/guards are valid, so validate_step_dependencies and guard-catalogue checks pass. 3. backfill_depends_on_file computes missing from that same json.loads dict: because the last depends_on key exists (even as []), the step is not missing, returns False/no-op, and the decoy first keys remain verbatim in the file it certifies as migrated. 4. The top-level analogue is codified in-diff: _json_object_entries/backfill deliberately picks the last steps via reversed(entries) and test_backfill_uses_last_duplicate_steps_key asserts the dead first steps array remains in the output. 5. Review/migration sign-off inspects the first/decoy graph while the agent runtime executes the last graph, smuggling a prerequisite- and guard-stripped step past migration and review into execution.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in same diff: backfill selects last top-level steps with reversed(entries) and test_backfill_uses_last_duplicate_steps_key codifies last-wins/decoy-retention, while verify_workbook/backfill missing-check use json.loads last-duplicate-wins for step fields.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "bc8444bd8050d683398f8a68bd092a6eaae8b7f0",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/workbook.py"
-        },
-        "title": "Deeply nested JSON defeats the recursion-hardened dependency validation at both parse entry points, converting an expected SwarmError/E-INPUT refusal into an uncaught RecursionError crash of the loade",
-        "body": "Deeply nested JSON defeats the recursion-hardened dependency validation at both parse entry points, converting an expected SwarmError/E-INPUT refusal into an uncaught RecursionError crash of the loader/migrator.\n\nChain: 1. validate_step_dependencies is explicitly iterative and test_long_dependency_chain_does_not_hit_recursion_limit (5000 steps) signals recursion exhaustion was in the threat model. 2. verify_workbook calls json.loads(body.decode('utf-8')) and backfill_depends_on_file calls json.loads(raw_text) inside a handler catching only OSError/UnicodeDecodeError/JSONDecodeError; neither converts RecursionError (a RuntimeError) to SwarmError. 3. Attacker supplies a workbook, fetched or on disk, with deeply nested arrays/objects inside steps or a step field, well within backfill's 16MiB cap and with no fetch size cap shown for verify. 4. Python's recursive JSON decoder raises RecursionError before the iterative DFS or the iterative _json_scan_value scanner runs. 5. Callers that fail closed on SwarmError/E-INPUT instead crash; every CI/agent retry on the same untrusted workbook re-crashes, giving persistent denial of workbook loading/migration rather than a clean refusal.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in same diff: iterative DFS comment/test for RecursionError protection in validate_step_dependencies, while both json.loads call sites lack RecursionError handling (backfill handler enumerates only OSError, UnicodeDecodeError, JSONDecodeError).\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "bc8444bd8050d683398f8a68bd092a6eaae8b7f0",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/workbook.py"
-        },
-        "title": "The prose scanner's symlink/FIFO hardening creates a safe-to-scan impression, but its unbounded read() lets a large regular .md/.txt in an untrusted tree OOM the scanner, unlike the size-capped siblin",
-        "body": "The prose scanner's symlink/FIFO hardening creates a safe-to-scan impression, but its unbounded read() lets a large regular .md/.txt in an untrusted tree OOM the scanner, unlike the size-capped sibling backfill path.\n\nChain: 1. find_dependency_prose_candidates gates symlinks, non-regular files and swapped FIFOs/devices via is_symlink/lstat/S_ISREG/O_NOFOLLOW/O_NONBLOCK/fstat, and its docstring warns only 'Callers must not pass untrusted roots'. 2. A caller/tool reasonably relying on those gates scans an attacker tree containing a multi-gigabyte regular *.txt/*.md file (passed gates: regular, non-symlink). 3. The scanner then does handle.read() with no size cap, followed by utf-8 decode and splitlines(), materialising several copies in memory; sibling backfill_depends_on_file in the same diff caps at _WORKBOOK_BACKFILL_MAX_BYTES (16MiB) with fstat size check, showing the size threat was recognised for one reader but not this one. 4. Scanner/evaluator process OOMs or swaps to death before returning candidates, turning a read-only advisory scan of untrusted docs into a persistent DoS of the review/agent tooling.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in same diff: backfill_depends_on_file enforces _WORKBOOK_BACKFILL_MAX_BYTES via fstat before a bounded read, while find_dependency_prose_candidates' hardened open sequence ends in unbounded handle.read() with no size check.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 3 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 4 confidence 0.75"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -138,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "3 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -148,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -257,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1797944052111,
-    "signature": "d4c668796c19ce7ce449416ea7cdd5285292ff55a442921523b343d64e565c85"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 1.5,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1.5,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 6,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -299,31 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "swarm/workbook.py|security|Deeply nested JSON defeats the recursion-hardened dependency validation at both parse entry points, converting an expect",
-      "swarm/workbook.py|security|Duplicate JSON keys create a reviewer/executor graph split that survives backfill idempotence: a step can textually pres",
-      "swarm/workbook.py|security|The prose scanner's symlink/FIFO hardening creates a safe-to-scan impression, but its unbounded read() lets a large regu",
-      "|correctness|swarm/workbook.py duplicate JSON keys are accepted with json.loads last-value-wins in both verify_workbook and backfill_",
-      "|correctness|swarm/workbook.py verify_workbook calls json.loads(body.decode('utf-8')) with no RecursionError conversion and backfill_"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "swarm/workbook.py|correctness|RecursionError from deeply nested JSON is not converted to SwarmError at either parse site: verify_workbook uses bare js",
-      "swarm/workbook.py|correctness|backfill rewrite computes insertions by scanning raw text with _json_scan_value which tracks depth by counting braces/br",
-      "swarm/workbook.py|correctness|verify_workbook coerces legacy fields via coerced_str_list which wraps a bare string/scalar into a 1-tuple. For guards t",
-      "swarm/workbook.py|security|Duplicate JSON keys are not rejected: json.loads keeps the last top-level `steps` and last step fields, while backfill i",
-      "swarm/workbook.py|security|Duplicate JSON keys create a parser differential between the workbook a reviewer sees and the workbook Swarm validates a",
-      "swarm/workbook.py|security|The new iterative dependency validator protects long acyclic and cyclic step chains from recursion exhaustion, but both ",
-      "swarm/workbook.py|security|find_dependency_prose_candidates reads explicitly-passed files with unbounded handle.read() and no size cap, despite O_N"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -336,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 2,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -350,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -364,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-188-bc8444bd8050",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
