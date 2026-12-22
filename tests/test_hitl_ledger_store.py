@@ -563,6 +563,75 @@ def test_torn_pending_marker_does_not_brick_intact_chain(tmp_path: Path):
     assert not (tmp_path / "hitl.jsonl.pending").exists()
 
 
+def test_lone_surrogate_proof_is_typed_e_policy(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    with pytest.raises(SwarmError) as excinfo:
+        store.record_answer("HITL-01", "yes", "alice", "kp", approver_proof="bad\ud800proof")
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    with pytest.raises(SwarmError) as excinfo:
+        HitlLedgerStore(tmp_path / "h2.jsonl", signing_key=_KEY,
+                        authorized_approvers=_APPROVERS).migrate_ledger(
+                            default_ledger(), migrator="alice", migrator_proof="bad\ud800proof")
+    assert excinfo.value.code is ErrorCode.E_POLICY
+
+
+def test_unlink_data_file_during_append_preserves_record(tmp_path: Path, monkeypatch):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    path = tmp_path / "hitl.jsonl"
+    original = store._write_anchor_locked
+
+    def unlinking(record):
+        path.unlink(missing_ok=True)
+        return original(record)
+
+    monkeypatch.setattr(store, "_write_anchor_locked", unlinking)
+    decision = store.record_answer("HITL-01", "yes", "alice", "k-unlink", approver_proof=_proof("alice"))
+    monkeypatch.setattr(store, "_write_anchor_locked", original)
+    assert path.is_file()
+    assert store.get_answer("HITL-01") is not None and store.get_answer("HITL-01").seq == decision.seq  # type: ignore[union-attr]
+
+
+def test_stale_pending_marker_after_advance_is_cleared(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "yes", "alice", "k1", approver_proof=_proof("alice"))
+    path = tmp_path / "hitl.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    recs = store.records()
+    ans = recs[-1]
+    start = sum(len(x) for x in lines[: ans.seq - 1])
+    stale = {"seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash, "start": start,
+             "mac": store._pending_mac(ans.seq, ans.hash, ans.prev_hash, start)}
+    store.record_answer("HITL-02", "go", "alice", "k2", approver_proof=_proof("alice"))
+    (tmp_path / "hitl.jsonl.pending").write_text(json.dumps(stale, sort_keys=True) + "\n", encoding="utf-8")
+    assert len(store.records()) == len(recs) + 1
+    assert not (tmp_path / "hitl.jsonl.pending").exists()
+
+
+def test_deleting_all_sidecars_including_init_is_detected(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "no", "alice", "kdel", approver_proof=_proof("alice"))
+    for p in tmp_path.glob("hitl.jsonl*"):
+        p.unlink()
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+
+
+def test_restored_genesis_sidecars_with_emptied_jsonl_is_detected(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "no", "alice", "kgen", approver_proof=_proof("alice"))
+    path = tmp_path / "hitl.jsonl"
+    path.write_bytes(b"")
+    store._atomic_write_json_locked(store._anchor_path,
+        {"seq": 0, "head": "0" * 64, "mac": store._head_mac(0, "0" * 64)})
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+
+
 def test_predictable_tmp_symlink_not_followed(tmp_path: Path):
     victim = tmp_path / "victim.txt"
     victim.write_text("keep me", encoding="utf-8")

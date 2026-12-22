@@ -11,10 +11,15 @@ seq + head hash + HMAC over them, replaced atomically under the same lock); trun
 tail and rewriting the anchor without the key fails verification on read with
 ``E-CONTRACT``, as does an unterminated final line. A MACed ``<file>.init`` marker planted
 at bootstrap is never removed, so deleting the JSONL plus ``.head``/``.genesis``/``.pending``
-is detected as rollback rather than first use (deleting ``.init`` too remains
-indistinguishable from first use without an external anchor). (An attacker who holds the
-signing key can forge both chain and anchor — that key is the trust root and must stay
-secret; no external monotonic anchor is consulted.) The store fails closed (``E-DEP``) when no signing
+is detected as rollback rather than first use. Every head advance also rewrites a MACed
+external monotonic anchor outside the store directory (``external_anchor_path``, else
+``SWARM_HITL_EXTERNAL_ANCHOR_DIR``, else ``$XDG_STATE_HOME/swarm/hitl-anchors/`` keyed by
+the resolved store path and bound to the store parent's dev+inode), so deleting the JSONL
+plus all sidecars including ``.init``, or restoring seq-0 sidecars beside an emptied JSONL,
+is detected as rollback instead of bootstrapping a fresh-history store — unless that
+external anchor is deleted too or the store parent directory is recreated. (An attacker
+who holds the signing key can forge chain and anchors — that key is the trust root and
+must stay secret.) The store fails closed (``E-DEP``) when no signing
 key of at least 16 bytes — or a known weak/public value — is configured; there is no
 unkeyed mode.
 
@@ -241,7 +246,7 @@ def _proof_matches(provided: str | None, expected: str) -> bool:
         return False
     try:
         return hmac.compare_digest(provided.strip().encode("utf-8"), expected.encode("utf-8"))
-    except TypeError:
+    except (TypeError, UnicodeEncodeError, ValueError):
         return False
 
 
@@ -440,8 +445,11 @@ class HitlLedgerStore:
         authorized_approvers: Iterable[str] | None = None,
         migrator: str | None = None,
         migrator_proof: str | None = None,
+        external_anchor_path: str | Path | None = None,
     ) -> None:
         self.path = Path(path)
+        self._explicit_external_anchor_path = (
+            Path(external_anchor_path) if external_anchor_path is not None else None)
         # Per-path process lock: serializes same-process instances even without flock.
         self._lock = _process_lock_for(self.path)
         if isinstance(signing_key, str):
@@ -473,6 +481,84 @@ class HitlLedgerStore:
     @property
     def _init_path(self) -> Path:
         return self.path.with_name(self.path.name + ".init")
+
+    @property
+    def _external_anchor_path(self) -> Path:
+        if self._explicit_external_anchor_path is not None:
+            return self._explicit_external_anchor_path
+        digest = hashlib.sha256(str(self.path.resolve()).encode("utf-8", "surrogatepass")).hexdigest()
+        env_dir = os.environ.get("SWARM_HITL_EXTERNAL_ANCHOR_DIR")
+        if env_dir:
+            return Path(env_dir) / f"{digest}.json"
+        state_home = os.environ.get("XDG_STATE_HOME")
+        base = Path(state_home) if state_home else Path.home() / ".local" / "state"
+        return base / "swarm" / "hitl-anchors" / f"{digest}.json"
+
+    def _parent_identity(self) -> tuple[int, int]:
+        st = os.stat(self.path.parent)
+        return (st.st_dev, st.st_ino)
+
+    def _external_mac(self, payload: dict[str, Any]) -> str:
+        return _record_hash({"purpose": "hitl-external-anchor", **payload}, self._key())
+
+    def _read_external_anchor_locked(self) -> dict[str, Any] | None:
+        anchor = self._external_anchor_path
+        if not anchor.is_file():
+            return None
+        try:
+            obj = json.loads(anchor.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HitlStoreCorruptError(f"{anchor}: unreadable external anchor ({exc})") from exc
+        mac = obj.get("mac") if isinstance(obj, dict) else None
+        if (
+            not isinstance(obj, dict)
+            or set(obj) != {"store", "parent_dev", "parent_ino", "seq", "head", "mac"}
+            or not isinstance(obj.get("store"), str)
+            or type(obj.get("parent_dev")) is not int or type(obj.get("parent_ino")) is not int
+            or type(obj.get("seq")) is not int or obj["seq"] < 0
+            or not _is_hex_digest(obj.get("head"))
+            or not _is_hex_digest(mac)
+        ):
+            raise HitlStoreCorruptError(f"{anchor}: invalid external anchor (tampered?)")
+        payload = {k: obj[k] for k in ("store", "parent_dev", "parent_ino", "seq", "head")}
+        try:
+            expected_mac = self._external_mac(payload)
+        except UnicodeEncodeError as exc:
+            raise HitlStoreCorruptError(f"{anchor}: invalid external anchor (tampered?)") from exc
+        if not hmac.compare_digest(mac, expected_mac):
+            raise HitlStoreCorruptError(f"{anchor}: invalid external anchor (tampered?)")
+        if obj["store"] != str(self.path.resolve()):
+            return None
+        try:
+            current_parent = self._parent_identity()
+        except OSError:
+            return None
+        if (obj["parent_dev"], obj["parent_ino"]) != current_parent:
+            return None  # stale anchor from a previous incarnation of this path
+        return obj
+
+    def _check_external_anchor_locked(self, records: list[HitlRecord]) -> None:
+        ext = self._read_external_anchor_locked()
+        if ext is None:
+            return
+        expected = (len(records), records[-1].hash if records else _GENESIS)
+        if (ext["seq"], ext["head"]) != expected:
+            raise HitlStoreCorruptError(
+                f"{self.path}: chain desynchronised from external anchor (rollback?)")
+
+    def _write_external_anchor_locked(self, seq: int, head: str) -> None:
+        try:
+            parent_dev, parent_ino = self._parent_identity()
+            payload: dict[str, Any] = {
+                "store": str(self.path.resolve()), "parent_dev": parent_dev,
+                "parent_ino": parent_ino, "seq": seq, "head": head,
+            }
+            payload["mac"] = self._external_mac(payload)
+            target = self._external_anchor_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._atomic_write_json_locked(target, payload)
+        except (OSError, UnicodeEncodeError, ValueError):
+            pass  # best-effort mirror; the local head anchor remains authoritative
 
     def _init_mac(self) -> str:
         return _record_hash({"purpose": "hitl-init", "seq": 0, "head": _GENESIS}, self._key())
@@ -531,6 +617,7 @@ class HitlLedgerStore:
         return True
 
     def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
+        self._check_external_anchor_locked(records)
         genesis_present = self._check_genesis_marker_locked()
         anchor = self._anchor_path
         if records:
@@ -608,6 +695,7 @@ class HitlLedgerStore:
     def _write_head_locked(self, seq: int, head: str) -> None:
         self._atomic_write_json_locked(
             self._anchor_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
+        self._write_external_anchor_locked(seq, head)
 
     def _write_init_marker_locked(self) -> None:
         if self._init_path.is_file():
@@ -768,6 +856,8 @@ class HitlLedgerStore:
                 self._write_anchor_locked(records[-1])
             else:
                 self._write_head_locked(0, _GENESIS)
+        elif self._try_check_anchor_locked(records):
+            pass  # stale/replayed marker: chain+anchor already advanced past it
         else:
             raise HitlStoreCorruptError(
                 f"{self.path}: chain desynchronised from pending append (tampered?)")
@@ -787,6 +877,34 @@ class HitlLedgerStore:
         # no history lost); once any append lands, _write_anchor_locked plants it.
         self._write_init_marker_locked()
 
+    def _data_file_linked_locked(self, fh: Any) -> bool:
+        try:
+            path_stat = os.stat(self.path)
+        except OSError:
+            return False
+        fh_stat = os.fstat(fh.fileno())
+        return (path_stat.st_dev, path_stat.st_ino) == (fh_stat.st_dev, fh_stat.st_ino)
+
+    def _ensure_data_file_linked_locked(self, fh: Any) -> None:
+        # The flock guards the opened inode, not the pathname: if the JSONL was
+        # unlinked mid-operation, sidecar writes by pathname would advance anchors
+        # for a chain that no longer exists at the path. Resurrect the same inode
+        # at the path when it is merely unlinked; a replaced path is corruption.
+        if self._data_file_linked_locked(fh):
+            return
+        try:
+            os.stat(self.path)
+        except FileNotFoundError:
+            try:
+                os.link(f"/proc/self/fd/{fh.fileno()}", self.path)
+                self._fsync_dir_locked()
+                if self._data_file_linked_locked(fh):
+                    return
+            except OSError:
+                pass
+        raise HitlStoreCorruptError(
+            f"{self.path}: data file unlinked or replaced during locked operation")
+
     @contextmanager
     def _locked(self, *, exclusive: bool) -> Iterator[Any]:
         # Always exclusive: reads may need to bootstrap or resolve a pending append,
@@ -798,11 +916,7 @@ class HitlLedgerStore:
             try:
                 if fcntl is not None:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                # Recheck under the flock: another instance may have bootstrapped
-                # (and appended) while we waited. Bootstrap any still-empty ledger
-                # with no sidecars and no .init marker — including a pre-existing
-                # empty file touched before first bootstrap finished (F-6). A
-                # rolled-back store keeps .init, so it is never re-bootstrapped (F-1).
+                self._ensure_data_file_linked_locked(fh)
                 fh.seek(0, 2)
                 if (
                     fh.tell() == 0
@@ -811,8 +925,18 @@ class HitlLedgerStore:
                     and not self._pending_path.is_file()
                     and not self._init_path.is_file()
                 ):
+                    ext = self._read_external_anchor_locked()
+                    if ext is not None and not (ext["seq"] == 0 and ext["head"] == _GENESIS):
+                        raise HitlStoreCorruptError(
+                            f"{self.path}: store erased but external anchor records seq "
+                            f"{ext['seq']} (rollback?)")
                     self._bootstrap_locked()
-                yield fh
+                try:
+                    yield fh
+                except BaseException:
+                    raise
+                else:
+                    self._ensure_data_file_linked_locked(fh)
             finally:
                 if fcntl is not None:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
@@ -849,11 +973,13 @@ class HitlLedgerStore:
             fh.write((json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
             fh.flush()
             os.fsync(fh.fileno())
+            self._ensure_data_file_linked_locked(fh)
             if created:
                 self._fsync_dir_locked()
             records.append(record)
             appended = True
             self._write_anchor_locked(record)
+            self._ensure_data_file_linked_locked(fh)
             try:
                 self._clear_pending_locked()
             except OSError:
