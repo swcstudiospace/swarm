@@ -1,0 +1,433 @@
+{
+  "briefHash": "f9df1aa14829632f9b55a9c2ed657c8fe74c7d298fbe5bbb9e6062cffd9643e2",
+  "verdict": {
+    "briefHash": "f9df1aa14829632f9b55a9c2ed657c8fe74c7d298fbe5bbb9e6062cffd9643e2",
+    "repo": "swcstudiospace/swarm",
+    "pr": 217,
+    "headSha": "3399b178a29e1c700d0197b0475db0b5128b2d34",
+    "round": 6,
+    "score": {
+      "score": 0,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 4,
+      "openMinors": 4,
+      "openNits": 0,
+      "minorDeduction": 2,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 217,
+        "headSha": "3399b178a29e1c700d0197b0475db0b5128b2d34",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "elixir/swarm_control/lib/swarm_control/control_mutation.ex ControlMutationSeen.consume()/seen_path(): the check-then-append is serialized only by the per-node Agent, with no cross-process lock or fsyn",
+        "body": "elixir/swarm_control/lib/swarm_control/control_mutation.ex ControlMutationSeen.consume()/seen_path(): the check-then-append is serialized only by the per-node Agent, with no cross-process lock or fsync, and the default path is a per-host tmpdir file; the same captured sig consumed concurrently by two processes/replicas sharing a path, or after a crash losing an unsynced append, can execute again within the 300s plus 60s-skew freshness window.",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 217,
+        "headSha": "3399b178a29e1c700d0197b0475db0b5128b2d34",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "elixir/swarm_control/lib/swarm_control/control_mutation.ex ControlMutationSeen.load()/persist(): raw consumed signatures are appended to a predictable tmp file that is never compacted, while every con",
+        "body": "elixir/swarm_control/lib/swarm_control/control_mutation.ex ControlMutationSeen.load()/persist(): raw consumed signatures are appended to a predictable tmp file that is never compacted, while every consume re-reads and merges the whole file, so the store grows without bound with O(n) cost per mutation and retains full bearer signatures long after expiry.",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 217,
+        "headSha": "3399b178a29e1c700d0197b0475db0b5128b2d34",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/phoenix_client.py PhoenixClient._require_mutation(): SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 or allow_unsigned=True still sends a bodyless unsigned circuit-reset for any project; against not-yet",
+        "body": "swarm/phoenix_client.py PhoenixClient._require_mutation(): SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 or allow_unsigned=True still sends a bodyless unsigned circuit-reset for any project; against not-yet-upgraded Phoenix peers (the verifying plug is added in this diff) that reset is accepted repeatedly with no signature, freshness, or single-use check.",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 217,
+        "headSha": "3399b178a29e1c700d0197b0475db0b5128b2d34",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/phoenix_client.py reset_circuit(): the previous reset_circuit(project) contract is broken because unsigned calls now raise missing-signature before HTTP unless the circuit-reset-only shim is set",
+        "body": "swarm/phoenix_client.py reset_circuit(): the previous reset_circuit(project) contract is broken because unsigned calls now raise missing-signature before HTTP unless the circuit-reset-only shim is set, and that shim does not work against upgraded verifying servers, so existing callers must migrate to signed entries.",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 217,
+        "headSha": "3399b178a29e1c700d0197b0475db0b5128b2d34",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "elixir/swarm_control/lib/swarm_control/control_mutation.ex"
+        },
+        "title": "Single-use server enforcement can be bypassed across replicas and under concurrent replay. PhoenixClient forwards the complete signed dict (sig, key_id, issued_at) as the HTTP body, so server/proxy/lo",
+        "body": "Single-use server enforcement can be bypassed across replicas and under concurrent replay. PhoenixClient forwards the complete signed dict (sig, key_id, issued_at) as the HTTP body, so server/proxy/log capture yields a complete credential. The Elixir seen store defaults to a per-process tmpdir file (System.tmp_dir!()/swarm_control_mutation_seen.tsv) unless a shared path is explicitly configured, and even on a shared path consume() does load-then-append with no inter-process lock: two replicas can both load a file not yet containing the sig and both persist/execute. The per-instance Python consumed set does not help against a direct POST.\n\nChain: 1) Operator signs a pause/stop/circuit-reset entry; PhoenixClient POSTs the full signed dict to Phoenix, exposing sig to transport/server/proxy logs. 2) Attacker with log/proxy capture and the ordinary Phoenix bearer token replays the identical dict directly (bypassing PhoenixClient) to a second replica, a restarted node, or two replicas in parallel. 3) On a disjoint-path replica the ControlMutationSeen Agent/file has never seen the sig; on a shared path the concurrent requests both load() before either persist() appends. 4) The plug re-verifies HMAC/freshness and consume() returns :ok anew on each, so the one-time approval executes repeatedly (e.g. repeated circuit-resets masking an outage, or pause after an intervening resume) within the 300s freshness window.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: phoenix_client.py sends the entire signed dict via _request while ControlMutationSeen.seen_path() defaults to a tmpdir file and consume() merges load(path) then appends via File.write with no file lock or cross-process coordination.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 217,
+        "headSha": "3399b178a29e1c700d0197b0475db0b5128b2d34",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "elixir/swarm_control/lib/swarm_control/control_mutation.ex"
+        },
+        "title": "The default seen-store path is predictable in a shared tmpdir and its contents are trusted without ownership, permission, or symlink checks. load() accepts any 'sig<TAB>expires' line with expires>=now",
+        "body": "The default seen-store path is predictable in a shared tmpdir and its contents are trusted without ownership, permission, or symlink checks. load() accepts any 'sig<TAB>expires' line with expires>=now, persist() appends with File.write (following symlinks), and a persist failure fails closed as replay-store-unavailable for every mutation route. A local unprivileged account/sidecar sharing the tmpdir can therefore erase consumed signatures to enable replay of a captured entry, or pre-plant the path to brick the control plane.\n\nChain: 1) Attacker with write access to the shared tmpdir (but not the service uid or the mutation key) captures a valid signed dict from logs/transport as in finding 1. 2) Attacker truncates or replaces swarm_control_mutation_seen.tsv, deleting the consumed-sig line, or pre-plants that path before service start as an attacker-owned unwritable file, a directory, or a symlink to a service-writable file. 3) Truncation: the plug re-verifies the captured dict, load() finds no entry, consume() appends and the already-executed mutation executes again. 4) Unwritable/directory plant: persist() fails and every pause/stop/circuit-reset is refused replay-store-unavailable, so operators cannot halt a runaway project. 5) Symlink plant: the next legitimate consume appends an attacker-influenced line to the symlink target with service privileges.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: seen_path() falls back to Path.join(System.tmp_dir!(), \"swarm_control_mutation_seen.tsv\") with no O_EXCL/permissions/ownership check, load() trusts file lines verbatim, and persist() failure maps to a fail-closed refusal in the plug.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-7",
+        "repo": "swcstudiospace/swarm",
+        "pr": 217,
+        "headSha": "3399b178a29e1c700d0197b0475db0b5128b2d34",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/control_mutation_guard.py"
+        },
+        "title": "Approver identity is a self-asserted string inside a symmetric HMAC shared by every signer/verifier, and neither the Python guard nor the Elixir plug authenticates the approver beyond possession of th",
+        "body": "Approver identity is a self-asserted string inside a symmetric HMAC shared by every signer/verifier, and neither the Python guard nor the Elixir plug authenticates the approver beyond possession of the shared key. Any low-privilege worker holding SWARM_CONTROL_MUTATION_KEY can mint an entry naming a victim approver; the plug accepts it, and anchor_signed_control_mutation then mints a genuine HITL approval_token under the separate ledger key for that victim, producing a ledger proof indistinguishable from a real victim approval.\n\nChain: 1) Attacker compromises or legitimately runs any PhoenixClient worker/process that holds SWARM_CONTROL_MUTATION_KEY for signing/verifying. 2) Attacker calls make_signed_control_mutation('stop', target, 'victim-operator', now, key=shared_key); approver is only checked non-empty, never against a per-approver credential or allowlist of key holders. 3) The entry passes the Elixir plug (HMAC, freshness, action/target, single-use all succeed) and the destructive action executes. 4) Attacker submits the entry to the anchoring service; anchor_signed_control_mutation verifies it, the bound-approver check passes because the attacker chose 'victim-operator', and approval_token(ledger_key, 'victim-operator') is minted and recorded via record_answer. 5) HITL investigators/verifiers see a validly-tokened victim approval for an action the victim never authorized, defeating authorization and non-repudiation together with no compromise of the ledger key.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _validate_fields and the Elixir require_fields/check_action/check_target only require a non-empty approver string, while anchor_signed_control_mutation derives approver_proof=approval_token(_ledger_key_bytes(...), bound_approver) from that same self-asserted field.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-8",
+        "repo": "swcstudiospace/swarm",
+        "pr": 217,
+        "headSha": "3399b178a29e1c700d0197b0475db0b5128b2d34",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/phoenix_client.py"
+        },
+        "title": "The deprecated unsigned shim remains env-wide for circuit-reset (SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 or allow_unsigned=True) with only a DeprecationWarning and no request body, no sunset, and no p",
+        "body": "The deprecated unsigned shim remains env-wide for circuit-reset (SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 or allow_unsigned=True) with only a DeprecationWarning and no request body, no sunset, and no per-project scoping. Because the verifying Elixir plug is added by this same diff, any rolling deployment necessarily has pre-upgrade Phoenix peers with no signature, freshness, or single-use check; the shim's clients (and any bearer holder) can reset circuits on those peers repeatedly.\n\nChain: 1) During migration a shared client/worker sets SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 so legacy reset_circuit(project) callers keep working. 2) The rolling upgrade leaves some Phoenix peers running pre-plug code that accepts POST /api/projects/:project/circuit/reset on the ordinary bearer token alone. 3) Attacker with influence over a reset call site in the shim-enabled process, or direct network reachability plus any ordinarily-held Phoenix token to an old peer via the load balancer, invokes reset_circuit(target) with mutation=None. 4) _require_mutation short-circuits on the env var, warns only, returns None without resolving SWARM_CONTROL_MUTATION_KEY, and sends no body. 5) The old peer executes the reset; repeating 3-4 resets any project repeatedly, masking outages and re-enabling flapping projects, with no signed entry or key material at any layer.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: the env-var branch in PhoenixClient._require_mutation returns None for circuit-reset before require_signed_control_mutation is called, and the server-side SwarmControl.ControlMutation plug is newly added in this diff so not-yet-upgraded peers have no sig check.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "3 parts across 7 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 4 confidence 0.82"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "4 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1797965922976,
+    "signature": "209d95d6bae09faee3a3084e2d58cf5edc21df6a44ade53987a2cf10b8c3e7eb"
+  },
+  "panelScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 4,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 2,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 1,
+    "openMinors": 8,
+    "openNits": 2,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (20 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "elixir/swarm_control/lib/swarm_control/control_mutation.ex|security|Single-use server enforcement can be bypassed across replicas and under concurrent replay. PhoenixClient forwards the co",
+      "elixir/swarm_control/lib/swarm_control/control_mutation.ex|security|The default seen-store path is predictable in a shared tmpdir and its contents are trusted without ownership, permission",
+      "swarm/control_mutation_guard.py|security|Approver identity is a self-asserted string inside a symmetric HMAC shared by every signer/verifier, and neither the Pyt",
+      "swarm/phoenix_client.py|security|The deprecated unsigned shim remains env-wide for circuit-reset (SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 or allow_unsign",
+      "|correctness|elixir/swarm_control/lib/swarm_control/control_mutation.ex ControlMutationSeen.consume()/seen_path(): the check-then-app",
+      "|correctness|elixir/swarm_control/lib/swarm_control/control_mutation.ex ControlMutationSeen.load()/persist(): raw consumed signatures",
+      "|correctness|swarm/phoenix_client.py PhoenixClient._require_mutation(): SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 or allow_unsigned=Tru",
+      "|correctness|swarm/phoenix_client.py reset_circuit(): the previous reset_circuit(project) contract is broken because unsigned calls n"
+    ],
+    "incumbentOnly": [
+      "elixir/swarm_control/lib/swarm_control/control_mutation.ex|runtime|Elixir mutation_key(): Application.get_env(...) || System.get_env(...) - if config key is present but weak/empty string,",
+      "elixir/swarm_control/lib/swarm_control/control_mutation.ex|security|File-backed single-use store makes the seen check racy/non-atomic across replicas and can lose entries: consume() loads/",
+      "elixir/swarm_control/lib/swarm_control/control_mutation.ex|security|Server-side single-use does not hold across replicas: ControlMutationSeen.consume re-reads, checks and appends the share",
+      "elixir/swarm_control/lib/swarm_control/control_mutation.ex|security|The consumed-signature store defaults to a predictable filename in the shared system tmpdir and persist failures fail cl",
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts is a bare passthrough with process.exit(passthrough(...)) - need check passthrough retur",
+      "swarm/control_mutation_guard.py|correctness|Canonical bytes: Python json.dumps with ensure_ascii=False then textual replace of &, <, > with \\u0026 etc. This also re",
+      "swarm/control_mutation_guard.py|correctness|_parse_issued_at rejects fractional seconds? No - it allows. Check: Elixir DateTime.from_iso8601 accepts offsets like +0",
+      "swarm/control_mutation_guard.py|correctness|verify_signature in Elixir: Plug.Crypto.secure_compare(String.trim(body[\"key_id\"]), fingerprint) - if body key_id is bin",
+      "swarm/phoenix_client.py|correctness|_validate_project is called in _require_mutation but _project_path may URL-encode differently? Inspect phoenix_client _p",
+      "swarm/phoenix_client.py|runtime|anchor_signed_control_mutation now correctly requires explicit ledger_key and refuses approver override, but it calls re",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time weakened? Diff shows it keeps absolute 3s bound and adds comment, var"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 4,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 4,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-217-3399b178a29e",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

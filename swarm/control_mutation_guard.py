@@ -302,14 +302,21 @@ def _verify_reason(
     action, target = _validate_fields(mutation)
     if isinstance(mutation, dict) and set(mutation) - _SIGNED_FIELD_SET - _ENVELOPE_FIELDS:
         return "unexpected-field"
-    if expected_action is not None and action != expected_action:
+    # Expected values and key_id are canonicalised (stripped) exactly as
+    # the signed fields are, mirroring the Elixir server's String.trim
+    # comparisons: a whitespace-padded key_id/expected value signs and
+    # verifies consistently instead of failing fail-closed here only.
+    exp_action = expected_action.strip() if isinstance(expected_action, str) else expected_action
+    exp_target = expected_target.strip() if isinstance(expected_target, str) else expected_target
+    if exp_action is not None and action != exp_action:
         return "action-mismatch"
-    if expected_target is not None and target != expected_target:
+    if exp_target is not None and target != exp_target:
         return "target-mismatch"
     sig = mutation.get("sig") if isinstance(mutation, dict) else None
     if not isinstance(sig, str) or not sig:
         return "missing-signature"
-    if mutation.get("key_id") != hashlib.sha256(key_bytes).hexdigest()[:16]:
+    raw_key_id = mutation.get("key_id") if isinstance(mutation, dict) else None
+    if not isinstance(raw_key_id, str) or raw_key_id.strip() != hashlib.sha256(key_bytes).hexdigest()[:16]:
         return "key-mismatch"
     if len(sig) != _SIG_HEX_LEN or any(c not in _HEXDIGITS for c in sig):
         return "tampered"
@@ -431,6 +438,7 @@ def anchor_signed_control_mutation(
     signed_mutation: dict[str, Any], *, client: HitlLedgerClient,
     approver: str | None = None, key: str | bytes | None = None,
     ledger_key: str | bytes | None = None, signing_key: str | bytes | None = None,
+    consumed_sigs: set[str] | None = None,
 ) -> Any:
     """Verify, then anchor through the existing HITL client seam (U10 pattern).
 
@@ -448,7 +456,7 @@ def anchor_signed_control_mutation(
     """
     from .hitl_ledger_store import AnswerRequest, approval_token
 
-    verified = require_signed_control_mutation(signed_mutation, key=key)
+    verified = require_signed_control_mutation(signed_mutation, key=key, consumed_sigs=consumed_sigs)
     bound_approver = _canonical_str(verified, "approver")
     if approver is not None and approver.strip() != bound_approver:
         raise ControlMutationGuardError(

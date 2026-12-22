@@ -4,15 +4,19 @@ defmodule SwarmControl.ControlMutationSeen do
 
   Maps a signature to its expiry (unix microseconds); entries are pruned on
   each consume so the map stays bounded by the freshness window. Each
-  consumed signature is appended to a file (path from config
+  consume re-reads/merges the file (path from config
   `:control_mutation_seen_path` or env `SWARM_CONTROL_MUTATION_SEEN_PATH`,
-  defaulting to a tmpdir file) and re-read/merged on every consume, so
-  single-use survives process/supervisor restart on the same filesystem
-  and a fresh client/direct POST cannot bypass it. Replicas sharing the
-  configured path (shared filesystem) likewise share consumed signatures
-  (subject to filesystem visibility); replicas pointed at disjoint paths
-  lose cross-replica recall, so deployments must share the path. A failed
-  persist fails closed (`replay-store-unavailable`) without consuming.
+  defaulting to a tmpdir file) under an exclusive lock directory beside
+  it, then rewrites the file with only the live entries (temp file +
+  atomic rename) instead of appending, so the check-and-record step is
+  atomic across processes/replicas sharing the path and the file never
+  grows past the live entries. Single-use therefore survives
+  process/supervisor restart on the same filesystem and a fresh
+  client/direct POST cannot bypass it. Replicas sharing the configured
+  path (shared filesystem) likewise share consumed signatures; replicas
+  pointed at disjoint paths lose cross-replica recall, so deployments
+  must share the path. A failed persist (or a contended lock) fails
+  closed (`replay-store-unavailable`) without consuming.
   """
 
   def start_link(_opts) do
@@ -30,18 +34,85 @@ defmodule SwarmControl.ControlMutationSeen do
   @spec consume(String.t(), integer()) :: :ok | {:error, String.t()}
   def consume(sig, expires_at) do
     Agent.get_and_update(__MODULE__, fn {seen, path} ->
-      now = System.os_time(:microsecond)
-      merged = Map.merge(prune(seen, now), load(path, now))
+      lock_path = path <> ".lock"
 
-      if Map.has_key?(merged, sig) do
-        {{:error, "replayed"}, {merged, path}}
-      else
-        case persist(path, sig, expires_at) do
-          :ok -> {:ok, {Map.put(merged, sig, expires_at), path}}
-          {:error, _reason} -> {{:error, "replay-store-unavailable"}, {seen, path}}
-        end
+      case acquire_lock(lock_path, 100) do
+        :ok ->
+          try do
+            now = System.os_time(:microsecond)
+            merged = Map.merge(prune(seen, now), load(path, now))
+
+            if Map.has_key?(merged, sig) do
+              # Best-effort: drop expired lines from the file too, so a
+              # replay attempt cannot leave the file unbounded.
+              _ = persist(path, merged)
+              {{:error, "replayed"}, {merged, path}}
+            else
+              entries = Map.put(merged, sig, expires_at)
+
+              case persist(path, entries) do
+                :ok -> {:ok, {entries, path}}
+                {:error, _reason} -> {{:error, "replay-store-unavailable"}, {seen, path}}
+              end
+            end
+          after
+            release_lock(lock_path)
+          end
+
+        :error ->
+          {{:error, "replay-store-unavailable"}, {seen, path}}
       end
     end)
+  end
+
+  # Cross-process mutual exclusion via an atomic mkdir lock directory
+  # beside the seen file: replicas (and other processes) sharing the
+  # path serialise their load-check-rewrite, so two of them cannot both
+  # pass the seen check for the same signature. A lock left behind by a
+  # crashed holder is stolen once it is stale.
+  defp acquire_lock(lock_path, attempts_left) do
+    with :ok <- File.mkdir_p(Path.dirname(lock_path)) else
+      _other -> :error
+    end
+    |> case do
+      :error ->
+        :error
+
+      _ready ->
+      case File.mkdir(lock_path) do
+        :ok ->
+          :ok
+
+        {:error, :eexist} when attempts_left > 0 ->
+          if stale_lock?(lock_path) do
+            File.rm_rf(lock_path)
+            acquire_lock(lock_path, attempts_left)
+          else
+            Process.sleep(10)
+            acquire_lock(lock_path, attempts_left - 1)
+          end
+
+        _other ->
+          :error
+      end
+    end
+  end
+
+  defp release_lock(lock_path), do: File.rm_rf(lock_path)
+
+  defp stale_lock?(lock_path) do
+    case File.stat(lock_path) do
+      {:ok, %File.Stat{mtime: mtime}} ->
+        modified = :calendar.datetime_to_gregorian_seconds(mtime)
+
+        now =
+          :calendar.universal_time() |> :calendar.datetime_to_gregorian_seconds()
+
+        now - modified > 5
+
+      _other ->
+        false
+    end
   end
 
   defp prune(seen, now), do: Map.reject(seen, fn {_sig, expires} -> expires < now end)
@@ -71,10 +142,25 @@ defmodule SwarmControl.ControlMutationSeen do
     end
   end
 
-  defp persist(path, sig, expires_at) do
+  # Rewrite (never append) the live entries via a temp file + atomic
+  # rename in the same directory, so expired lines are dropped from the
+  # file as well as the map and the file stays bounded.
+  defp persist(path, entries) do
+    tmp = path <> ".tmp." <> Integer.to_string(System.unique_integer([:positive, :monotonic]))
+
+    data =
+      Enum.map_join(entries, "", fn {sig, expires_at} ->
+        sig <> "\t" <> Integer.to_string(expires_at) <> "\n"
+      end)
+
     with :ok <- File.mkdir_p(Path.dirname(path)),
-         :ok <- File.write(path, sig <> "\t" <> Integer.to_string(expires_at) <> "\n", [:append]) do
+         :ok <- File.write(tmp, data),
+         :ok <- File.rename(tmp, path) do
       :ok
+    else
+      _other ->
+        File.rm(tmp)
+        {:error, :persist}
     end
   end
 

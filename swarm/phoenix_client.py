@@ -275,7 +275,8 @@ class PhoenixClient:
         servers; against a verifying server it fails closed (403
         E_POLICY) -- it does not keep legacy callers working there.
         """
-        _validate_project(project)
+        validated_project = _validate_project(project)
+        self._prune_consumed_mutation_sigs()
         if mutation is None and action == "circuit-reset" and (
                 allow_unsigned or os.environ.get("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED") == "1"):
             warnings.warn(
@@ -284,21 +285,42 @@ class PhoenixClient:
                 DeprecationWarning, stacklevel=3)
             return None
         verified = require_signed_control_mutation(
-            mutation, key=key, expected_action=action, expected_target=project)
+            mutation, key=key, expected_action=action, expected_target=validated_project)
         sig = verified.get("sig")
         if isinstance(sig, str) and sig in self._consumed_mutation_sigs:
             raise ControlMutationGuardError(
                 ErrorCode.E_POLICY,
-                f"control mutation refused: {action!r}->{project!r}: replayed",
-                action=action, target=project, reason="replayed")
+                f"control mutation refused: {action!r}->{validated_project!r}: replayed",
+                action=action, target=validated_project, reason="replayed")
         return verified
+
+    def _prune_consumed_mutation_sigs(self) -> None:
+        """Drop consumed sigs past their freshness expiry (bounded growth).
+
+        Entries are stored as ``sig -> expiry`` (unix seconds, issued_at
+        window plus clock skew); a legacy plain set is treated as empty.
+        """
+        import time as _time
+
+        if isinstance(self._consumed_mutation_sigs, dict):
+            cutoff = _time.time()
+            self._consumed_mutation_sigs = {
+                s: e for s, e in self._consumed_mutation_sigs.items() if e >= cutoff
+            }
 
     def _consume_mutation(self, signed: dict[str, Any] | None) -> None:
         """Mark a signature consumed only after the server accepted it (HTTP 200)."""
         if isinstance(signed, dict):
             sig = signed.get("sig")
             if isinstance(sig, str):
-                self._consumed_mutation_sigs.add(sig)
+                import time as _time
+
+                self._prune_consumed_mutation_sigs()
+                current = self._consumed_mutation_sigs if isinstance(self._consumed_mutation_sigs, dict) else {}
+                # Retain through the freshness window (300s) plus the 60s
+                # future clock skew; after that the entry is expired anyway.
+                current[sig] = _time.time() + 360.0
+                self._consumed_mutation_sigs = current  # type: ignore[assignment]
 
     def pause_project(
         self, project: str, *, mutation: Any = None, key: str | bytes | None = None,
