@@ -225,21 +225,38 @@ class TriggerStore:
         # Validate before warn(): under warnings-as-errors the
         # DeprecationWarning would otherwise mask the intended TypeError,
         # and unknown kwargs must be rejected here, not delegated.
-        id_kw = kw.pop("id", None)
-        tid_kw = kw.pop("trigger_id", None)
-        corr_kw = kw.pop("corr", None)
+        # Sentinel distinguishes "kwarg absent" from an explicit ''/None,
+        # so empty-string ids delegate exactly as positional '' did.
+        _missing = object()
+        id_kw = kw.pop("id", _missing)
+        tid_kw = kw.pop("trigger_id", _missing)
+        corr_kw = kw.pop("corr", _missing)
+        if trigger_id is not None and (id_kw is not _missing or tid_kw is not _missing):
+            raise TypeError("record() got multiple values for argument 'trigger_id'")
+        if id_kw is not _missing and tid_kw is not _missing:
+            raise TypeError("record() got multiple values for argument 'trigger_id'")
         if trigger_id is None:
-            trigger_id = id_kw or tid_kw
+            if id_kw is not _missing:
+                trigger_id = id_kw
+            elif tid_kw is not _missing:
+                trigger_id = tid_kw
         if trigger_id is None:
             raise TypeError("record() missing required argument: 'trigger_id'")
         if kw:
             raise TypeError(f"record() got an unexpected keyword argument '{next(iter(kw))}'")
-        if correlation_id is None:
+        if correlation_id is not None and corr_kw is not _missing:
+            raise TypeError("record() got multiple values for argument 'correlation_id'")
+        if correlation_id is None and corr_kw is not _missing:
             correlation_id = corr_kw
-        warnings.warn(
-            "TriggerStore.record is deprecated; use seen_trigger instead",
-            DeprecationWarning, stacklevel=2,
-        )
+        # Like SwarmStateStore.update(): a warnings-as-errors filter must
+        # not abort the (still-supported) delegation/dedup record.
+        try:
+            warnings.warn(
+                "TriggerStore.record is deprecated; use seen_trigger instead",
+                DeprecationWarning, stacklevel=2,
+            )
+        except DeprecationWarning:
+            pass
         return self.seen_trigger(trigger_id, correlation_id=correlation_id, brief_hash=brief_hash)
 
     def forget(self, trigger_id: str) -> None:
@@ -354,12 +371,14 @@ class SwarmStateStore:
         ``state_divergence``/``derived_state``."""
         fossil = self._read_fossil()
         fossil_corr = fossil.get("correlation_id")
+        if state_source() != "derived":
+            # Rollback contract: legacy returns the fossil exactly as
+            # before, whatever corr was asked for.
+            return fossil
         if corr is not None and fossil_corr != corr:
             # Fossil is a single global projection for fossil_corr only; a
             # different corr must not inherit its extras/version/state.
             return derive_swarm_state(self.root, corr=corr)
-        if state_source() != "derived":
-            return fossil
         effective_corr = corr if corr is not None else fossil_corr
         derived = derive_swarm_state(self.root, corr=effective_corr)
         merged = {**fossil, **derived}

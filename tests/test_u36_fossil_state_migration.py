@@ -243,16 +243,24 @@ def test_derived_get_preserves_fossil_on_taskstore_outage(monkeypatch: pytest.Mo
 
 def test_get_mismatched_corr_never_leaks_fossil(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     root = _fixture_root(tmp_path)
-    for mode in ("legacy", "derived"):
-        monkeypatch.setenv("SWARM_STATE_SOURCE", mode)
-        store = SwarmStateStore(root=root)
-        store.update("FAILED", corr=CORR, progress={"done": 0, "total": 99, "active": 0})
-        got = store.get(corr="other-corr")
-        assert got["correlation_id"] == "other-corr"
-        assert got["swarm_state"] == "EMPTY"
-        assert got["progress"]["total"] == 0
-        assert "updated_at" not in got
+    # Legacy rollback contract: get() returns the fossil exactly as
+    # before, even for a mismatched corr.
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "legacy")
+    store = SwarmStateStore(root=root)
+    store.update("FAILED", corr=CORR, progress={"done": 0, "total": 99, "active": 0})
+    legacy_got = store.get(corr="other-corr")
+    assert legacy_got["correlation_id"] == CORR
+    assert legacy_got["swarm_state"] == "FAILED"
+    assert legacy_got["progress"]["total"] == 99
+    # Derived mode: a mismatched corr must not inherit fossil extras/state.
     monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
+    store = SwarmStateStore(root=root)
+    store.update("FAILED", corr=CORR, progress={"done": 0, "total": 99, "active": 0})
+    got = store.get(corr="other-corr")
+    assert got["correlation_id"] == "other-corr"
+    assert got["swarm_state"] == "EMPTY"
+    assert got["progress"]["total"] == 0
+    assert "updated_at" not in got
     # corr='' is unscoped/global (legacy falsy semantics), not an empty scope.
     assert SwarmStateStore(root=root).get(corr="")["swarm_state"] == "IN_PROGRESS"
     assert SwarmStateStore(root=root).get(corr="")["progress"] == {"done": 1, "total": 2, "active": 1}
@@ -329,3 +337,37 @@ def test_derived_empty_does_not_mask_as_completed_fossil(monkeypatch: pytest.Mon
     assert got["progress"]["total"] == 0
     assert got["derived_state"] == "EMPTY"
     assert got["state_divergence"]["fossil_state"] == "COMPLETED"
+
+
+def test_record_warnings_as_errors_still_records(tmp_path: Path) -> None:
+    triggers = TriggerStore(tmp_path / "trigger-tasks.db")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        assert triggers.record("tid-warn", corr="c1") is False
+        assert triggers.record("tid-warn") is True
+    assert triggers.seen_trigger("tid-warn") is True
+
+
+def test_record_conflicting_kwargs_raise_and_do_not_record(tmp_path: Path) -> None:
+    triggers = TriggerStore(tmp_path / "trigger-tasks.db")
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        with pytest.raises(TypeError):
+            triggers.record("tid-a", id="tid-b")
+        with pytest.raises(TypeError):
+            triggers.record("tid-a", correlation_id="c1", corr="c2")
+        with pytest.raises(TypeError):
+            triggers.record(trigger_id="tid-a", id="tid-b")
+    assert triggers.seen_trigger("tid-a") is False
+    assert triggers.seen_trigger("tid-b") is False
+
+
+def test_record_empty_string_id_delegates_consistently(tmp_path: Path) -> None:
+    triggers = TriggerStore(tmp_path / "trigger-tasks.db")
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        assert triggers.record(id="") is False
+        assert triggers.record(id="") is True
+        assert triggers.record("") is True
+        assert triggers.record(trigger_id="") is True
+    assert triggers.seen_trigger("") is True
