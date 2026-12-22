@@ -12,7 +12,11 @@
 //!
 //! - `api` must equal [`crate::NIF_API_VERSION`] (`"swarm.nif.v1"`);
 //! - `crate` must be a non-empty (after trimming) string;
-//! - no other keys are accepted by [`VersionPayload::decode`]: `v1` has exactly these two keys.
+//! - no other keys are accepted by [`VersionPayload::decode`]: `v1` has exactly these two keys;
+//! - duplicate keys in the wire bytes are rejected by [`VersionPayload::decode`] (via
+//!   [`crate::parse_bounded_json`]'s raw-bytes duplicate scan, before `serde_json::Map`
+//!   would collapse them last-wins); [`VersionPayload::from_value`] cannot see duplicates
+//!   because a `Value` object has already collapsed them.
 //!
 //! [`VersionPayload::encode`] reproduces [`crate::version_payload`]'s bytes exactly;
 //! `version_payload()` itself is unchanged and remains the negative control.
@@ -311,6 +315,25 @@ mod tests {
             (
                 r#"{"api":"swarm.nif.v1","crate":"1.0.0","extra":true}"#,
                 "unknown key in version payload: extra",
+            ),
+            // Duplicate keys (incl. the evil-first/well-formed-second smuggle) are
+            // rejected on the raw bytes before serde_json::Map collapses last-wins.
+            (
+                r#"{"api":"evil","api":"swarm.nif.v1","crate":"1"}"#,
+                "duplicate key in JSON object: api",
+            ),
+            (
+                r#"{"api":"swarm.nif.v1","crate":"1","crate":"2"}"#,
+                "duplicate key in JSON object: crate",
+            ),
+            (
+                r#"{"api":"swarm.nif.v1","api":"swarm.nif.v1","crate":"1"}"#,
+                "duplicate key in JSON object: api",
+            ),
+            // Escaped spelling of the same key still collides after decoding.
+            (
+                "{\"\\u0061pi\":\"evil\",\"api\":\"swarm.nif.v1\",\"crate\":\"1\"}",
+                "duplicate key in JSON object: api",
             ),
         ];
         for (input, needle) in cases {

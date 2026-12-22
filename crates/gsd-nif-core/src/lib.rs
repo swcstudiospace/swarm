@@ -169,10 +169,112 @@ pub fn check_json_depth(input: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Decoded key of the duplicate JSON object key in `input`, if any. Tolerant scanner:
+/// malformed input yields `None` and is left for `serde_json` to reject as `invalid json`.
+/// String escapes (including `\uXXXX` surrogate pairs) are decoded, so `"api"` and
+/// `"\\u0061pi"` collide as they do after parsing. Runs after the depth cap, so its
+/// recursion is bounded by [`MAX_INPUT_DEPTH`].
+fn duplicate_json_key(input: &str) -> Option<String> {
+    struct Scan<'a> { b: &'a [u8], i: usize }
+    impl Scan<'_> {
+        fn ws(&mut self) { while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) { self.i += 1; } }
+        fn peek(&mut self) -> Option<u8> { self.ws(); self.b.get(self.i).copied() }
+        fn hex4(&mut self) -> Option<u32> {
+            let s = std::str::from_utf8(self.b.get(self.i..self.i + 4)?).ok()?;
+            let v = u32::from_str_radix(s, 16).ok()?;
+            self.i += 4;
+            Some(v)
+        }
+        fn string(&mut self) -> Option<String> {
+            if self.peek()? != b'"' { return None; }
+            self.i += 1;
+            let mut out = String::new();
+            loop {
+                let c = *self.b.get(self.i)?; self.i += 1;
+                match c {
+                    b'"' => return Some(out),
+                    b'\\' => {
+                        let e = *self.b.get(self.i)?; self.i += 1;
+                        match e {
+                            b'"' => out.push('"'), b'\\' => out.push('\\'), b'/' => out.push('/'),
+                            b'b' => out.push('\u{8}'), b'f' => out.push('\u{c}'),
+                            b'n' => out.push('\n'), b'r' => out.push('\r'), b't' => out.push('\t'),
+                            b'u' => {
+                                let mut cp = self.hex4()?;
+                                if (0xD800..0xDC00).contains(&cp) {
+                                    if self.b.get(self.i..self.i + 2)? == b"\\u" {
+                                        self.i += 2;
+                                        let lo = self.hex4()?;
+                                        cp = 0x10000 + ((cp - 0xD800) << 10) + lo.checked_sub(0xDC00)?;
+                                    } else { return None; }
+                                }
+                                out.push(char::from_u32(cp)?);
+                            }
+                            _ => return None,
+                        }
+                    }
+                    _ => {
+                        // Copy one UTF-8 char verbatim.
+                        let start = self.i - 1;
+                        let len = if c < 0x80 { 1 } else if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 };
+                        out.push_str(std::str::from_utf8(self.b.get(start..start + len)?).ok()?);
+                        self.i = start + len;
+                    }
+                }
+            }
+        }
+        fn value(&mut self) -> Result<(), String> {
+            match self.peek() {
+                Some(b'{') => {
+                    self.i += 1;
+                    let mut seen = std::collections::HashSet::new();
+                    if self.peek() == Some(b'}') { self.i += 1; return Ok(()); }
+                    loop {
+                        let key = self.string().ok_or(()) .map_err(|_| String::new())?;
+                        if !seen.insert(key.clone()) { return Err(key); }
+                        if self.peek() != Some(b':') { return Err(String::new()); }
+                        self.i += 1;
+                        self.value()?;
+                        match self.peek() {
+                            Some(b',') => { self.i += 1; }
+                            Some(b'}') => { self.i += 1; return Ok(()); }
+                            _ => return Err(String::new()),
+                        }
+                    }
+                }
+                Some(b'[') => {
+                    self.i += 1;
+                    if self.peek() == Some(b']') { self.i += 1; return Ok(()); }
+                    loop {
+                        self.value()?;
+                        match self.peek() {
+                            Some(b',') => { self.i += 1; }
+                            Some(b']') => { self.i += 1; return Ok(()); }
+                            _ => return Err(String::new()),
+                        }
+                    }
+                }
+                Some(b'"') => { self.string().ok_or_else(|| String::new())?; Ok(()) }
+                Some(_) => {
+                    while matches!(self.b.get(self.i), Some(c) if !matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')) { self.i += 1; }
+                    Ok(())
+                }
+                None => Err(String::new()),
+            }
+        }
+    }
+    match Scan { b: input.as_bytes(), i: 0 }.value() {
+        Err(key) if !key.is_empty() => Some(key),
+        _ => None,
+    }
+}
+
 /// Parses a JSON value enforcing the byte cap and [`MAX_INPUT_DEPTH`].
 ///
 /// The depth check runs on raw bytes before `serde_json` parses, so an over-deep
-/// payload is rejected without a full recursive parse.
+/// payload is rejected without a full recursive parse. Duplicate object keys are
+/// also rejected on the raw bytes: `serde_json::Map` would otherwise collapse
+/// them last-wins and lose the ambiguity.
 pub fn parse_bounded_json(input: &str) -> Result<Value, String> {
     if input.len() > MAX_PAYLOAD_BYTES {
         return Err(format!(
@@ -181,6 +283,10 @@ pub fn parse_bounded_json(input: &str) -> Result<Value, String> {
         ));
     }
     check_json_depth(input)?;
+    if let Some(key) = duplicate_json_key(input) {
+        let escaped: String = key.escape_debug().take(64).collect();
+        return Err(format!("E-INPUT: duplicate key in JSON object: {escaped}"));
+    }
     let value: Value =
         serde_json::from_str(input).map_err(|e| format!("E-INPUT: invalid json: {e}"))?;
     let depth = json_depth(&value);

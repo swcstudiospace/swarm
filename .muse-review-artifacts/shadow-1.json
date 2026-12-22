@@ -1,10 +1,10 @@
 {
-  "briefHash": "2580ea3f9274f5c3fd905f4e1f9b254f38eb26afeeda114d30737ae3b28d160b",
+  "briefHash": "6684c1931a10d379c5b21bd6aa4729803b4fcdb9e2601370d9b41fed834d51b7",
   "verdict": {
-    "briefHash": "2580ea3f9274f5c3fd905f4e1f9b254f38eb26afeeda114d30737ae3b28d160b",
+    "briefHash": "6684c1931a10d379c5b21bd6aa4729803b4fcdb9e2601370d9b41fed834d51b7",
     "repo": "swcstudiospace/swarm",
     "pr": 191,
-    "headSha": "0a76abc739991503a9e080eae73e90b5c10482ee",
+    "headSha": "56dd839393ec5c6ae677ca8ac3ccb7346c853c61",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "5 parts across 7 files"
+        "detail": "5 parts across 8 files"
       },
       {
         "stage": "ember",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (8 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1797960062072,
-    "signature": "6392290646250be79a7f88cdb220eaf35367d2342551780039f6b7cbbb1db69c"
+    "synthesisAt": 1797964511236,
+    "signature": "ce9727026c8645729fd8bfd5f7cb71dc177d24fa51d289afce8d0164cc4c00d1"
   },
   "panelScore": {
     "score": 4,
@@ -181,13 +181,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 1,
-    "openNits": 2,
-    "minorDeduction": 0.5,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +205,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (8 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -217,9 +217,8 @@
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-nif-core/src/typed.rs|correctness|echo_for_error counts chars before escaping but escape_debug can expand a single char to 4+ bytes (e.g. \\u{...}); loop c",
-      "elixir/swarm_control/lib/swarm_control/boot.ex|simplification|decode_version maps every unknown key to :unknown, so a payload with two distinct extra keys e.g. %{\"extra\"=>1,\"other\"=>",
-      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts unconditionally calls passthrough(\"orch_scorecard_v2\") with no validation that passthrou"
+      "crates/gsd-nif-core/src/typed.rs|correctness|VersionPayload::decode/from_value silently collapse duplicate JSON keys via serde_json::Map (last wins), so wire input l",
+      "tests/test_redact.py|test-quality|The new scaling assertion t_big < t_small*8+1.0 has a 1s additive slack that can mask quadratic behaviour on fast runner"
     ]
   },
   "perLens": [
@@ -260,7 +259,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-191-0a76abc73999",
+    "runId": "ci-swcstudiospace/swarm-191-56dd839393ec",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
