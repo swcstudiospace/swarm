@@ -40,13 +40,44 @@ from .errors import ErrorCode, SwarmError
 from .scheduler_ports import LEGAL_TRANSITIONS, PhaseVerdict
 from .state_store import _db_path, _tx
 
-__all__ = ["PhaseStateStore", "STATE_GAPS", "parse_frontmatter", "serialize_state_md"]
+__all__ = ["PhaseStateStore", "STATE_GAPS", "VERDICT_TO_PHASE_STATE",
+           "parse_frontmatter", "phase_state_for_verdict", "serialize_state_md"]
 
 STATE_GAPS: tuple[str, ...] = (
     "G-STATE-1 phase_state table is new (§10.3); state_store had only trigger_firings",
     "G-STATE-2 STATE.md frontmatter parse/serialize is new; state_store had only gsd_state_path resolver",
     "G-STATE-3 lifecycle guard enforcement is new; state_store had no transition table",
 )
+
+#: U30 mapping table (data): Core verdict (scheduler_ports.PhaseVerdict — the
+#: exact source verdict type; workbook STEP_STATES are a separate U29 axis,
+#: not translated here) -> phase-state target `stage` value. Total over the
+#: enum; the applied row's `verdict` slot is always the verdict value.
+#: unverified/not_run park back at their pre-verdict stages; all other
+#: verdicts are verdict-as-state, matching transition_phase's convention.
+VERDICT_TO_PHASE_STATE: dict[PhaseVerdict, str] = {
+    PhaseVerdict.UNVERIFIED: "verification",
+    PhaseVerdict.PASSED: "passed",
+    PhaseVerdict.PASSED_WITH_DEBT: "passed_with_recorded_debt",
+    PhaseVerdict.GAPS_FOUND: "gaps_found",
+    PhaseVerdict.HUMAN_NEEDED: "human_needed",
+    PhaseVerdict.FAILED: "failed",
+    PhaseVerdict.NOT_RUN: "undiscussed",
+}
+
+
+def phase_state_for_verdict(verdict: PhaseVerdict | str) -> str:
+    """Target phase `stage` for a Core verdict. Unknown verdict is loud
+    (E-INPUT) — the table is total, so a miss means a bogus input."""
+    v = verdict if isinstance(verdict, PhaseVerdict) else None
+    if v is None:
+        try:
+            v = PhaseVerdict(verdict)
+        except ValueError:
+            raise SwarmError(ErrorCode.E_INPUT, f"unknown verdict {verdict!r}",
+                             field="verdict") from None
+    return VERDICT_TO_PHASE_STATE[v]
+
 
 _PHASE_RE = re.compile(r"^[0-9]+(\.[0-9]+)*$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -131,6 +162,14 @@ class PhaseStateStore:
             "correlation_id": row["correlation_id"],
         }
 
+    def _has_row(self, phase_id: str) -> bool:
+        conn = self._conn()
+        try:
+            return conn.execute("SELECT 1 FROM phase_state WHERE phase_id=?",
+                                (phase_id,)).fetchone() is not None
+        finally:
+            conn.close()
+
     def get_phase_state(self, phase_id: str) -> dict[str, Any]:
         _check_phase_id(phase_id)
         conn = self._conn()
@@ -144,7 +183,8 @@ class PhaseStateStore:
         finally:
             conn.close()
 
-    def put_phase_state(self, state: dict[str, Any]) -> dict[str, Any]:
+    def put_phase_state(self, state: dict[str, Any], *,
+                        _verdict_owner: bool = False) -> dict[str, Any]:
         phase_id = _check_phase_id(state.get("phase_id", ""))
         stage = state.get("stage", "undiscussed")
         verdict = state.get("verdict", "not_run")
@@ -152,6 +192,17 @@ class PhaseStateStore:
         corr = state.get("correlation_id") or ""
         if not corr:
             raise SwarmError(ErrorCode.E_INPUT, "correlation_id required", field="correlation_id")
+        # U30 single-writer fence: apply_verdict is the only verdict-driven
+        # writer. A raw put may seed a fresh row or update a row without
+        # changing its verdict; changing an existing row's verdict here is
+        # refused typed (E-POLICY) instead of silently writing.
+        if not _verdict_owner and self._has_row(phase_id):
+            if verdict != self.get_phase_state(phase_id)["verdict"]:
+                raise SwarmError(
+                    ErrorCode.E_POLICY,
+                    "phase verdict changes must go through "
+                    "PhaseStateStore.apply_verdict (single verdict writer)",
+                    field="verdict")
         self._check_guards(verdict, state)
         conn = self._conn()
         try:
@@ -190,6 +241,63 @@ class PhaseStateStore:
             if not awaiting.get("kind") or not awaiting.get("detail"):
                 raise SwarmError(ErrorCode.E_CONTRACT, "human_needed requires awaiting{kind,detail}", field="awaiting")
 
+    def apply_verdict(self, phase_id: str, verdict: PhaseVerdict | str, *,
+                      correlation_id: str, evidence_digest: str | None = None,
+                      ruling_ref: str | None = None, _from_transition: bool = False,
+                      **fields: Any) -> dict[str, Any]:
+        """Single verdict-driven writer (U30): apply a Core PhaseVerdict to a
+        phase via VERDICT_TO_PHASE_STATE. Idempotent: a row already at the
+        mapped (stage, verdict) is returned unchanged (winner-return, no
+        emit, guards skipped). Existing rows (and routed transition_phase
+        calls) enforce §4.3 LEGAL_TRANSITIONS + hold-exit ruling; a fresh
+        phase is established directly, guards enforced. Unknown verdict is
+        loud (E-INPUT)."""
+        target = phase_state_for_verdict(verdict)  # validates; raises E-INPUT if unknown
+        value = verdict.value if isinstance(verdict, PhaseVerdict) else str(verdict)
+        _check_phase_id(phase_id)
+        if not correlation_id:
+            raise SwarmError(ErrorCode.E_INPUT, "correlation_id required", field="correlation_id")
+        current = self.get_phase_state(phase_id)
+        exists = self._has_row(phase_id)
+        if exists and current["stage"] == target and current["verdict"] == value:
+            return current
+        from_state = current["stage"]
+        if exists or _from_transition:
+            if (from_state, target) not in LEGAL_TRANSITIONS:
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"illegal transition {from_state} -> {target}", field="to_stage")
+            if from_state in ("blocked_hold", "conflict_hold") and not ruling_ref:
+                raise SwarmError(ErrorCode.E_CONTRACT, "leaving hold requires ruling_ref", field="ruling_ref")
+        nxt = dict(current)
+        nxt.update(fields)
+        nxt["phase_id"] = phase_id
+        nxt["correlation_id"] = correlation_id
+        nxt["stage"] = target
+        nxt["verdict"] = value
+        if evidence_digest:
+            ev = dict(nxt.get("evidence") or {})
+            ev["verifier_digest"] = evidence_digest
+            nxt["evidence"] = ev
+        if ruling_ref:
+            ev = dict(nxt.get("evidence") or {})
+            ev["ruling_ref"] = ruling_ref
+            nxt["evidence"] = ev
+        nxt["updated_at"] = _now()
+        result = self.put_phase_state(nxt, _verdict_owner=True)
+        from . import loop_contract
+
+        guards = []
+        if from_state in ("blocked_hold", "conflict_hold"):
+            guards.append("phase.hold-exit-requires-ruling")
+        if target == "passed":
+            guards.append("phase.evidence-digest-required")
+        loop_contract.emit_transition(
+            table="swarm.workflow", entity_kind="phase", entity_id=phase_id,
+            frm=from_state, to=target, correlation_id=correlation_id, guards=guards,
+            state_dir=self.path.parent,
+        )
+        return result
+
     def transition_phase(self, phase_id: str, to_stage: str, *, correlation_id: str,
                          evidence_digest: str | None = None, ruling_ref: str | None = None,
                          **fields: Any) -> dict[str, Any]:
@@ -199,6 +307,12 @@ class PhaseStateStore:
         _check_phase_id(phase_id)
         if not correlation_id:
             raise SwarmError(ErrorCode.E_INPUT, "correlation_id required", field="correlation_id")
+        # U30: verdict targets route through the single verdict writer.
+        if to_stage in {v.value for v in PhaseVerdict}:
+            return self.apply_verdict(phase_id, PhaseVerdict(to_stage),
+                                     correlation_id=correlation_id,
+                                     evidence_digest=evidence_digest,
+                                     ruling_ref=ruling_ref, _from_transition=True, **fields)
         current = self.get_phase_state(phase_id)
         from_state = current["stage"]
         # Verdict-as-state: callers transition on stage; verdict moves live
