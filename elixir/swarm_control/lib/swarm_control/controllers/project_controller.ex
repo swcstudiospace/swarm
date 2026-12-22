@@ -180,20 +180,19 @@ defmodule SwarmControl.ProjectController do
 
   defp respond_status(conn, {:ok, status}), do: json(conn, status_json(status))
 
-  # Any non-2xx mutation outcome releases the plug-consumed signature
-  # so the same signed entry can be legitimately retried.
-  defp release_mutation(conn), do: SwarmControl.ControlMutation.release_consumed(conn)
-
+  # F-70: a plug-consumed signature is NEVER released on controller
+  # failure (404/409/other). Single-use means single attempt; a retry
+  # requires a freshly signed entry.
   defp respond_status(conn, {:error, :not_found}) do
-    conn |> release_mutation() |> put_status(:not_found) |> json(%{"error" => "unknown project"})
+    conn |> put_status(:not_found) |> json(%{"error" => "unknown project"})
   end
 
   defp respond_status(conn, {:error, :invalid_transition}) do
-    conn |> release_mutation() |> put_status(:conflict) |> json(%{"error" => "invalid transition"})
+    conn |> put_status(:conflict) |> json(%{"error" => "invalid transition"})
   end
 
   defp respond_status(conn, {:error, _other}) do
-    conn |> release_mutation() |> put_status(:bad_request) |> json(%{"error" => "invalid request"})
+    conn |> put_status(:bad_request) |> json(%{"error" => "invalid request"})
   end
 
   defp status_json(status) do
@@ -311,7 +310,7 @@ defmodule SwarmControl.ProjectController do
 
     case Projects.circuit_reset(project) do
       {:ok, _reset} -> json(conn, %{"reset" => true})
-      {:error, message} -> error(release_mutation(conn), message)
+      {:error, message} -> error(conn, message)
     end
   end
 

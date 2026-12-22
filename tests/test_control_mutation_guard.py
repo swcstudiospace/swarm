@@ -155,10 +155,11 @@ class _FakeHitlClient:
         return request
 
 
-def test_verified_mutation_anchors_through_hitl_client_seam():
+def test_verified_mutation_anchors_through_hitl_client_seam(monkeypatch):
+    monkeypatch.setenv("SWARM_CONTROL_MUTATION_APPROVER_KEY_IDS", f"operator-1:{hashlib.sha256(_APPROVER_KEY).hexdigest()[:16]}")
     client = _FakeHitlClient()
     signed = make_signed_control_mutation("stop", "p1", "operator-1", _iso(_now()), key=_KEY)
-    anchor_signed_control_mutation(signed, client=client, key=_KEY, ledger_key=_LEDGER_KEY, approver_key=_APPROVER_KEY)
+    anchor_signed_control_mutation(signed, client=client, key=_KEY, ledger_key=_LEDGER_KEY, approver_key=_APPROVER_KEY, approver_key_id=hashlib.sha256(_APPROVER_KEY).hexdigest()[:16])
     (request,) = client.requests
     assert request.item_id == "control-mutation:stop:p1"
     assert request.approver == "operator-1"
@@ -167,7 +168,7 @@ def test_verified_mutation_anchors_through_hitl_client_seam():
     assert request.approver_proof != approval_token(_LEDGER_KEY, "operator-1")
     assert request.approver_proof != approval_token(_KEY, "operator-1")
     assert len(request.approver_proof) == 64
-    assert request.answer == f"sig:{signed['sig'][:16]}"
+    assert request.answer == f"sigfp:{hashlib.sha256(signed['sig'].encode()).hexdigest()}"
     assert signed["sig"] not in request.answer
     assert request.idempotency_key.startswith("control-mutation:stop:p1:")
 
@@ -232,7 +233,8 @@ def test_stale_future_and_unparseable_issued_at_refused():
     assert verify_control_mutation(fresh, key=_KEY, now=_now())
 
 
-def test_anchor_refuses_caller_supplied_different_approver():
+def test_anchor_refuses_caller_supplied_different_approver(monkeypatch):
+    monkeypatch.setenv("SWARM_CONTROL_MUTATION_APPROVER_KEY_IDS", f"operator-1:{hashlib.sha256(_APPROVER_KEY).hexdigest()[:16]}")
     client = _FakeHitlClient()
     signed = make_signed_control_mutation("stop", "p1", "operator-1", _iso(_now()), key=_KEY)
     with pytest.raises(ControlMutationGuardError) as excinfo:
@@ -242,7 +244,7 @@ def test_anchor_refuses_caller_supplied_different_approver():
     assert client.requests == []
     # naming the bound approver explicitly is accepted
     anchor_signed_control_mutation(
-        signed, client=client, key=_KEY, ledger_key=_LEDGER_KEY, approver="operator-1", approver_key=_APPROVER_KEY)
+        signed, client=client, key=_KEY, ledger_key=_LEDGER_KEY, approver="operator-1", approver_key=_APPROVER_KEY, approver_key_id=hashlib.sha256(_APPROVER_KEY).hexdigest()[:16])
     assert client.requests[0].approver == "operator-1"
 
 

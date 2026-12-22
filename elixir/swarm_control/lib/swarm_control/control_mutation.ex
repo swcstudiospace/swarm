@@ -42,8 +42,13 @@ defmodule SwarmControl.ControlMutationSeen do
   # (within clock skew) would otherwise be pruned while still fresh.
   @spec consume(String.t(), integer()) :: :ok | {:error, String.t()}
   def consume(sig, expires_at) do
-    Agent.get_and_update(__MODULE__, fn {seen, path} ->
-      lock_path = path <> ".lock"
+    case seen_path() do
+      nil ->
+        {:error, "replay-store-unavailable"}
+
+      _configured ->
+        Agent.get_and_update(__MODULE__, fn {seen, path} ->
+          lock_path = path <> ".lock"
 
       case acquire_lock(lock_path, 100) do
         {:ok, lock_token} ->
@@ -77,8 +82,9 @@ defmodule SwarmControl.ControlMutationSeen do
 
         :error ->
           {{:error, "replay-store-unavailable"}, {seen, path}}
-      end
-    end)
+          end
+        end)
+    end
   end
 
   # Release a previously consumed signature (controller/NativeGuard
@@ -160,7 +166,8 @@ defmodule SwarmControl.ControlMutationSeen do
                 if lock_owner(stolen) == observed and observed != nil and
                      stale_lock?(stolen) do
                   File.rm_rf(stolen)
-                  acquire_lock(lock_path, attempts_left)
+                  Process.sleep(10)
+                  acquire_lock(lock_path, attempts_left - 1)
                 else
                   case File.rename(stolen, lock_path) do
                     :ok -> :ok
@@ -239,14 +246,14 @@ defmodule SwarmControl.ControlMutationSeen do
 
     case lock_owner(lock_path) do
       {ts, _tok} ->
-        now - ts > 5
+        now - ts > 30
 
       nil ->
         case File.stat(lock_path) do
           {:ok, %File.Stat{mtime: mtime}} ->
             case mtime_posix(mtime) do
               nil -> false
-              posix -> now - posix > 5
+              posix -> now - posix > 30
             end
 
           _other ->
@@ -300,6 +307,8 @@ defmodule SwarmControl.ControlMutationSeen do
   end
 
   defp prune(seen, now), do: Map.reject(seen, fn {_sig, expires} -> expires < now end)
+
+  defp load(nil), do: %{}
 
   defp load(path) do
     case load_checked(path, System.os_time(:microsecond)) do
@@ -436,6 +445,9 @@ defmodule SwarmControl.ControlMutationSeen do
     end
   end
 
+  # F-72: fail closed without an explicitly configured (shared) store.
+  # No per-host default: a captured signed dict replayed to a replica
+  # with a disjoint default store would not be recognised there.
   defp seen_path do
     configured =
       Application.get_env(:swarm_control, :control_mutation_seen_path) ||
@@ -443,7 +455,7 @@ defmodule SwarmControl.ControlMutationSeen do
 
     case configured do
       path when is_binary(path) and path != "" -> path
-      _other -> default_seen_path()
+      _other -> nil
     end
   end
 
@@ -525,21 +537,8 @@ defmodule SwarmControl.ControlMutation do
     end
   end
 
-  # Called by mutation controllers on any non-2xx outcome (and by
-  # NativeGuard ordering, which now runs before this plug): the plug
-  # consumed the signature atomically before the controller, so a
-  # transient 404/409/500 must release it or legitimate retry with
-  # the same signed entry is impossible. Release is a no-op for
-  # non-mutation conns.
-  @spec release_consumed(Plug.Conn.t()) :: Plug.Conn.t()
-  def release_consumed(conn) do
-    case conn.assigns[:control_mutation_sig] do
-      sig when is_binary(sig) -> SwarmControl.ControlMutationSeen.release(sig)
-      _other -> :ok
-    end
-
-    conn
-  end
+  # F-70: no release_consumed/1. A signature consumed by this plug is
+  # never released on controller failure; retry needs a fresh entry.
 
   defp mutation_route(%{method: "POST", request_path: path}) do
     case String.split(path, "/", trim: true) do

@@ -1,0 +1,317 @@
+{
+  "briefHash": "711574efce34ba628aa5c46f7c8d2109b2126783c064c301b89c6e9e1b30224f",
+  "verdict": {
+    "briefHash": "711574efce34ba628aa5c46f7c8d2109b2126783c064c301b89c6e9e1b30224f",
+    "repo": "swcstudiospace/swarm",
+    "pr": 217,
+    "headSha": "e7eebe45b88b7c00f7368c759e79a87bb1677286",
+    "round": 9,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 217,
+        "headSha": "e7eebe45b88b7c00f7368c759e79a87bb1677286",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "elixir/swarm_control/lib/swarm_control/control_mutation.ex"
+        },
+        "title": "A captured signed pause/circuit-reset dict remains reusable across replicas and after failed attempts: PhoenixClient forwards the full sig+key_id+issued_at dict, the Elixir seen store defaults to a pe",
+        "body": "A captured signed pause/circuit-reset dict remains reusable across replicas and after failed attempts: PhoenixClient forwards the full sig+key_id+issued_at dict, the Elixir seen store defaults to a per-host XDG path with disjoint replica recall, the plug consumes before the controller and release_consumed deletes the sig on 409/other non-2xx, resume is bearer-only and not a mutation route, and anchoring records only sig[:16] with an idempotency key derived from it.\n\nChain: 1) Attacker captures the complete signed dict from the PhoenixClient POST body in server/proxy/transport logs within the 300s (+60s skew) freshness window. 2) Attacker replays it with the ordinary Phoenix bearer token to a second replica/pod whose default per-host ControlMutationSeen store (or fresh pod filesystem) has never seen the sig; the plug verifies HMAC/freshness and consume() passes anew. 3) If the replay lands while already paused, the controller returns 409 and release_consumed removes the sig from that store, preserving the credential instead of burning it. 4) Attacker POSTs the unsigned resume route (absent from mutation_route) to restore running state, then replays the same pause dict successfully; for circuit-reset, attacker/trips re-open the circuit and replays again. 5) Alternating replicas/pods as each store burns the sig on success, and resume/release between attempts, yields repeated executions from one approval within the window. 6) Re-anchoring dedupes on control-mutation:<action>:<target>:<sig[:16]> and the ledger stores only sig[:16], so many executions leave exactly one HITL approval record.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: mutation_route covers only pause/stop/circuit-reset, project_controller calls release_consumed on non-2xx outcomes, ControlMutationSeen default_seen_path is per-host XDG with moduledoc admitting disjoint-path loss of recall, and anchor_signed_control_mutation derives both answer and idempotency_key from sig[:16]\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 217,
+        "headSha": "e7eebe45b88b7c00f7368c759e79a87bb1677286",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/phoenix_client.py"
+        },
+        "title": "The signed regime covers only three POST routes while equivalent or stronger bearer-only routes remain, and the double opt-in allow_unsigned shim still sends bodyless unsigned pause/stop/circuit-reset",
+        "body": "The signed regime covers only three POST routes while equivalent or stronger bearer-only routes remain, and the double opt-in allow_unsigned shim still sends bodyless unsigned pause/stop/circuit-reset. Against rolling pre-upgrade peers this gives repeatable unsigned control with no expiry, single-use store, or HITL anchor at any layer.\n\nChain: 1) During migration a shared client/worker process has SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 and a legacy caller passes allow_unsigned=True; PhoenixClient._require_mutation returns None and sends no body for pause, stop, and circuit-reset alike. 2) In the rolling upgrade some Phoenix peers still run pre-plug code (the verifying ControlMutation plug is added by this same diff) accepting those POSTs on the shared bearer token alone. 3) Attacker with any ordinarily held bearer token, or influence over a legacy call site in the shim-enabled process, invokes unsigned pause/stop/reset for any project routed to an old peer. 4) The old peer executes with no signature, freshness, or single-use check; repeating step 3 resets circuits repeatedly, masking outages and re-enabling flapping projects. 5) Even on upgraded peers, attacker uses bearer-only POST resume to undo a legitimately signed pause and bearer-only DELETE /api/projects/:project (delete_project) to remove the project outright, achieving stop-equivalent destruction with no signed entry and no anchor record after the signed stop itself.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _require_mutation double opt-in returns None before require_signed_control_mutation is called, mutation_route in control_mutation.ex matches only pause/stop/circuit-reset POSTs, and lifecycle/client tests exercise resume and DELETE with bearer auth and no signed body\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "3 parts across 7 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1797966970737,
+    "signature": "7bead3d3f2888273a6589bfd9a933f39486511249ce7e620f8fb8f835bb6e2ad"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 7,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (24 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "elixir/swarm_control/lib/swarm_control/control_mutation.ex|security|A captured signed pause/circuit-reset dict remains reusable across replicas and after failed attempts: PhoenixClient for",
+      "swarm/phoenix_client.py|security|The signed regime covers only three POST routes while equivalent or stronger bearer-only routes remain, and the double o"
+    ],
+    "incumbentOnly": [
+      "elixir/swarm_control/lib/swarm_control/control_mutation.ex|runtime|acquire_lock stale-steal recurses with unchanged attempts_left and no sleep after File.rm_rf(stolen); a holder delayed o",
+      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|security|Release-on-failure defeats single-use: the Elixir plug consumes the sig, but project_controller releases it on 404/409/o",
+      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|security|The plug consumes the signature before the controller, but every non-2xx controller outcome releases it deleted from the",
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts is a bare passthrough with process.exit(passthrough(...)); if passthrough returns a non-",
+      "swarm/control_mutation_guard.py|security|Approver identity remains a self-asserted non-empty string inside a symmetric HMAC shared by every holder of SWARM_CONTR",
+      "swarm/control_mutation_guard.py|security|Approver identity remains a self-asserted non-empty string inside the shared symmetric control-key HMAC, and the new anc",
+      "swarm/phoenix_client.py|security|Cross-replica single-use depends on every replica sharing SWARM_CONTROL_MUTATION_SEEN_PATH, but the default is a per-hos",
+      "swarm/phoenix_client.py|security|Full signed dict (sig+key_id+issued_at) is forwarded as the HTTP POST body and is a complete reusable credential for the",
+      "swarm/phoenix_client.py|security|The deprecated unsigned path was narrowed to a double opt-in but not removed: allow_unsigned=True together with SWARM_CO",
+      "swarm/phoenix_client.py|security|Unsigned bypass still exists despite the docstring claiming no unsigned path: _require_mutation returns None when mutati",
+      "tests/test_phoenix_client.py|test-quality|test_unsigned_shim_never_applies_to_pause_or_stop sets SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 and immediately deletes i"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-217-e7eebe45b88b",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

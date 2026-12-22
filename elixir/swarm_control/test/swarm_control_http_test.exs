@@ -219,6 +219,14 @@ defmodule SwarmControl.HttpTest do
     assert {:error, "replayed"} == SwarmControl.ControlMutationSeen.consume(sig, expires_at)
   end
 
+  test "plug-consumed signature is not released on controller 404 (F-70)" do
+    body = signed_body("pause", "replay_404_project")
+    first = post_json(authed_conn(), "/api/projects/replay_404_project/pause", body)
+    assert json_response(first, 404) == %{"error" => "unknown project"}
+    second = post_json(authed_conn(), "/api/projects/replay_404_project/pause", body)
+    assert json_response(second, 403) == %{"error" => "control mutation refused: replayed"}
+  end
+
   test "circuit reset accepts Jason-canonical approver with html-special and unicode" do
     project = "circuit_unicode_project"
     assert json_response(open_thread(project, "t1"), 201) == %{"id" => "t1"}

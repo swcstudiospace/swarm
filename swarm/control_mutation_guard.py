@@ -43,6 +43,7 @@ __all__ = [
     "CONTROL_MUTATION_MAX_AGE_SECONDS",
     "ControlMutationGuardError",
     "anchor_signed_control_mutation",
+    "approver_key_id",
     "canonical_control_mutation_bytes",
     "control_mutation_key_id",
     "make_signed_control_mutation",
@@ -179,6 +180,17 @@ def _resolve_key(key: str | bytes | None) -> bytes:
 def control_mutation_key_id(key: str | bytes | None = None) -> str:
     """Public fingerprint of the dedicated key: sha256(key)[:16] hex. Not secret."""
     return hashlib.sha256(_resolve_key(key)).hexdigest()[:16]
+
+
+def approver_key_id(key: str | bytes) -> str:
+    """Registered fingerprint of an approver's own key: sha256(key)[:16] hex.
+
+    Trusted config registers one fingerprint per approver identity; the
+    presenter must prove possession of the matching key at anchor time.
+    """
+    raw = _trim(key).encode("utf-8") if isinstance(key, str) else _trim(
+        key.decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape").strip() if isinstance(key, bytes) else b""
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def _field(mutation: Any, name: str) -> str:
@@ -505,6 +517,7 @@ def anchor_signed_control_mutation(
     approver: str | None = None, key: str | bytes | None = None,
     ledger_key: str | bytes | None = None, signing_key: str | bytes | None = None,
     approver_key: str | bytes | None = None,
+    approver_key_id: str | bytes | None = None,
     consumed_sigs: set[str] | None = None,
 ) -> Any:
     """Verify, then anchor through the existing HITL client seam (U10 pattern).
@@ -574,12 +587,38 @@ def anchor_signed_control_mutation(
             ErrorCode.E_POLICY,
             "approver key must be distinct from the control-mutation and ledger keys",
             action=action, target=target, reason="approver-key-not-distinct")
+    # F-71: expected fingerprint comes ONLY from trusted registered
+    # config (env SWARM_CONTROL_MUTATION_APPROVER_KEY_IDS=
+    # "name:fp16,..."), never from a caller-supplied approver_key_id
+    # (kept ignored for compat: a presenter must not register their
+    # own key as the victim's fingerprint).
+    _ = approver_key_id
+    _registry = _trim(os.environ.get("SWARM_CONTROL_MUTATION_APPROVER_KEY_IDS") or "")
+    _expected = ""
+    for _entry in _registry.split(","):
+        _name, _sep, _fp = _entry.rpartition(":")
+        if _sep and _trim(_name) == who:
+            _expected = _trim(_fp)
+    if not _expected:
+        raise ControlMutationGuardError(
+            ErrorCode.E_DEP,
+            "fail-closed: no registered approver fingerprint for the bound "
+            "approver in SWARM_CONTROL_MUTATION_APPROVER_KEY_IDS",
+            action=action, target=target, reason="missing-approver-key-id")
+    if not hmac.compare_digest(hashlib.sha256(approver_bytes).hexdigest()[:16], _expected):
+        raise ControlMutationGuardError(
+            ErrorCode.E_POLICY,
+            "approver key does not match the registered fingerprint for the bound approver",
+            action=action, target=target, reason="approver-key-mismatch")
     proof = hmac.new(
         approver_bytes, canonical_control_mutation_bytes(verified), hashlib.sha256).hexdigest()
+    # F-72: full-length (non-credential) fingerprint of the sig, never the
+    # reusable sig itself and never a truncated prefix.
+    sig_fp = hashlib.sha256(sig.encode("utf-8")).hexdigest()
     return client.record_answer(AnswerRequest(
         item_id=f"control-mutation:{action}:{target}",
-        answer=f"sig:{sig[:16]}",
+        answer=f"sigfp:{sig_fp}",
         approver=who,
         approver_proof=proof,
-        idempotency_key=f"control-mutation:{action}:{target}:{sig[:16]}",
+        idempotency_key=f"control-mutation:{action}:{target}:{sig_fp}",
     ))
