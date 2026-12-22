@@ -24,6 +24,7 @@ from typing import Any
 import pytest  # type: ignore[import-not-found, unused-ignore]  # absent from a mypy environment that is not this interpreter's
 
 import swarm.claims as C
+from swarm._native_loader import NATIVE_API_VERSION
 from swarm.claims import EXCLUSIVE, SHARED, Claim, ClaimConflict, ClaimResult, ClaimTable, NativeClaimTable, make_claim_table
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "parity"))
@@ -84,6 +85,9 @@ class FakeNative(types.ModuleType):
     def ClaimTable(self) -> Any:  # noqa: N802 - the extension's own name
         self.built += 1
         return self._factory()
+
+    def native_api_version(self) -> str:
+        return NATIVE_API_VERSION
 
 
 class ObservedTable:
@@ -262,7 +266,9 @@ def test_a_missing_extension_falls_back_with_one_warning_and_no_import_retry(
 def test_a_stale_extension_without_claim_table_falls_back_with_one_warning(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, rust: None
 ) -> None:
-    monkeypatch.setitem(sys.modules, NATIVE, types.ModuleType(NATIVE))  # a module with no ClaimTable
+    stale = types.ModuleType(NATIVE)  # a module with no ClaimTable
+    stale.native_api_version = lambda: NATIVE_API_VERSION  # current handshake, still no ClaimTable
+    monkeypatch.setitem(sys.modules, NATIVE, stale)
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         tables = [make_claim_table(), make_claim_table()]
     assert [type(t) for t in tables] == [ClaimTable, ClaimTable]
