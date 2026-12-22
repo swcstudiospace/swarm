@@ -79,6 +79,23 @@ def test_discard_requires_user(queue):
         queue.discard(dlq["dlq_id"], approved_by="agent")
     got = queue.discard(dlq["dlq_id"], approved_by="user")
     assert got["entry_state"] == "discarded" and queue.list_dead_letter() == []
+    # F-4: discard is idempotent and always reports 'discarded' — for an
+    # already-discarded entry and for an already-redriven one alike.
+    again = queue.discard(dlq["dlq_id"], approved_by="user")
+    assert again["entry_state"] == "discarded"
+    queue.enqueue(_intent("k2"))
+    queue.deliver_all(lambda it: (_ for _ in ()).throw(
+        SwarmError(ErrorCode.E_INPUT, "bad", field="body")))
+    dlq2 = queue.list_dead_letter()[0]
+    conn = queue._conn()  # noqa: SLF001 - fixture pin for the redriven state
+    try:
+        conn.execute("UPDATE sync_dlq SET entry_state='redriven' WHERE dlq_id=?",
+                     (dlq2["dlq_id"],))
+        conn.commit()
+    finally:
+        conn.close()
+    got2 = queue.discard(dlq2["dlq_id"], approved_by="user")
+    assert got2["entry_state"] == "discarded"
 
 
 def test_backoff_is_deterministic_bounded():

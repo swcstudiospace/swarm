@@ -193,3 +193,62 @@ def test_emission_is_fail_open(_capture_sink):
         frm="CREATED", to="VALIDATED")
     assert ev is not None and ev["to"] == "VALIDATED"
     assert loop_contract.dropped_events() == before + 1
+
+
+def test_sink_failure_does_not_consume_dedupe_record():
+    # F-1: a failed sink must not mark the record applied, or a later
+    # replay hits the duplicate branch and the emission is lost.
+    state = {"fail": True}
+    seen: list[dict] = []
+
+    def sink(ev):
+        if state["fail"]:
+            raise RuntimeError("sink down")
+        seen.append(ev)
+
+    loop_contract.set_sink(sink)
+    try:
+        applied_before = loop_contract.transition_metrics()["applied"]
+        ev = loop_contract.emit_transition(
+            table="swarm.taskstore", entity_kind="task", entity_id="T-f1",
+            frm="CREATED", to="VALIDATED")
+        assert ev is not None and seen == []
+        assert loop_contract.transition_metrics()["applied"] == applied_before
+        state["fail"] = False
+        assert loop_contract.apply_transition_event(ev) is True
+        assert loop_contract.apply_transition_event(ev) is False
+    finally:
+        loop_contract.set_sink(None)
+
+
+def test_dedupe_survives_flood_past_snapshot_bound():
+    # F-2: flooding >512 distinct events from another ledger must not
+    # evict the victim's dedupe entry and resurrect it as a first apply.
+    victim = loop_contract.build_transition_event(
+        table="swarm.taskstore", entity_kind="task", entity_id="victim-f2",
+        frm="CREATED", to="VALIDATED", ledger_key="flood-victim")
+    assert loop_contract.apply_transition_event(victim, ledger_key="flood-victim") is True
+    for i in range(520):
+        ev = loop_contract.build_transition_event(
+            table="swarm.taskstore", entity_kind="task", entity_id=f"flood-{i}",
+            frm="CREATED", to="VALIDATED", ledger_key="flood-other")
+        assert loop_contract.apply_transition_event(ev, ledger_key="flood-other") is True
+    assert loop_contract.apply_transition_event(victim, ledger_key="flood-victim") is False
+
+
+def test_forged_future_seq_cannot_preapply():
+    # F-3: a crafted record bearing the ledger's predictable next seq
+    # (never issued) is refused unmarked, so the legitimate emission
+    # for that seq is not suppressed as a duplicate.
+    legit = loop_contract.build_transition_event(
+        table="swarm.taskstore", entity_kind="task", entity_id="victim-f3",
+        frm="CREATED", to="VALIDATED", ledger_key="forge-ledger")
+    forged = dict(legit)
+    forged["seq"] = legit["seq"] + 1
+    with pytest.raises(SwarmError):
+        loop_contract.apply_transition_event(forged, ledger_key="forge-ledger")
+    nxt = loop_contract.build_transition_event(
+        table="swarm.taskstore", entity_kind="task", entity_id="victim-f3",
+        frm="CREATED", to="VALIDATED", ledger_key="forge-ledger")
+    assert nxt["seq"] == forged["seq"]
+    assert loop_contract.apply_transition_event(nxt, ledger_key="forge-ledger") is True

@@ -632,6 +632,12 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
 
 _SEQ_LOCK = threading.Lock()
 _SEQ_BY_LEDGER: dict[str, "itertools.count[int]"] = {}
+#: Per-ledger high-water mark of seqs actually issued by _next_seq in
+#: this process. apply_transition_event refuses seqs beyond it: such a
+#: seq was never issued here, so accepting it would let a caller
+#: pre-apply a crafted record bearing the victim ledger's predictable
+#: next seq and suppress the legitimate emission for that seq.
+_SEQ_ISSUED_MAX: dict[str, int] = {}
 
 
 def _next_seq(ledger_key: str) -> int:
@@ -644,7 +650,9 @@ def _next_seq(ledger_key: str) -> int:
         counter = _SEQ_BY_LEDGER.get(ledger_key)
         if counter is None:
             counter = _SEQ_BY_LEDGER[ledger_key] = itertools.count(1)
-        return next(counter)
+        seq = next(counter)
+        _SEQ_ISSUED_MAX[ledger_key] = seq
+        return seq
 
 
 def _ledger_key(root: str | Path | None = None, state_dir: str | Path | None = None) -> str:
@@ -665,6 +673,11 @@ _RING: deque[dict[str, Any]] = deque(maxlen=512)
 _sink: Callable[[dict[str, Any]], Any] | None = None
 _dropped = 0
 _APPLIED: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+#: Dedupe registry: every (ledger, dedupe-key) ever applied. Unlike the
+#: bounded _APPLIED snapshot store above, this set is never evicted —
+#: flooding >512 distinct events (from any ledger) must not make a
+#: replay of an already-applied record look like a first apply.
+_APPLIED_KEYS: set[tuple[str, str]] = set()
 _APPLY_LOCK = threading.Lock()
 _APPLIED_COUNT = 0
 _DUPLICATE_COUNT = 0
@@ -730,16 +743,36 @@ def apply_transition_event(ev: dict[str, Any], *, ledger_key: str | None = None)
     """
     global _APPLIED_COUNT, _DUPLICATE_COUNT, _ORPHAN_COUNT, _CORRELATED_COUNT
     validate_event(ev)
-    key = (ledger_key or _ledger_key(), transition_dedupe_key(ev))
+    ledger = ledger_key or _ledger_key()
+    seq = ev.get("seq")
+    if seq is not None:
+        with _SEQ_LOCK:
+            issued_max = _SEQ_ISSUED_MAX.get(ledger, 0)
+        if seq > issued_max:
+            # Ledger-cursor check: this seq was never issued for this
+            # ledger in this process, so the record cannot be a genuine
+            # ledger record (e.g. a crafted pre-apply predicting the
+            # next seq). Refuse it without marking anything applied, so
+            # the legitimate emission for that seq still fires.
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"loop event seq {seq!r} is ahead of the issued cursor {issued_max} "
+                f"for ledger {ledger!r}: record was never issued for this ledger",
+                table=str(ev.get("table")),
+            )
+    key = (ledger, transition_dedupe_key(ev))
     # Snapshot before storing: the caller (and emit_transition's return
     # value, and any sink) keeps a reference to ``ev`` and may mutate
     # it after emission; the dedupe record and ring must not alias it.
     snapshot = copy.deepcopy(ev)
     with _APPLY_LOCK:
-        if key in _APPLIED:
+        if key in _APPLIED_KEYS:
             _DUPLICATE_COUNT += 1
             return False
+        _APPLIED_KEYS.add(key)
         _APPLIED[key] = snapshot
+        # Only the snapshot store is bounded; _APPLIED_KEYS above is
+        # never evicted, so a flood cannot resurrect a deduped record.
         while len(_APPLIED) > 512:
             _APPLIED.popitem(last=False)
         _RING.append(snapshot)
@@ -806,6 +839,9 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
             raise SwarmError(ErrorCode.E_CONTRACT, f"loop event missing field {key!r}")
     if ev.get("phase_id") is not None and not isinstance(ev.get("phase_id"), str):
         raise SwarmError(ErrorCode.E_CONTRACT, f"loop event phase_id must be a string or null, got {ev.get('phase_id')!r}")
+    seq = ev.get("seq")
+    if seq is not None and (not isinstance(seq, int) or isinstance(seq, bool) or seq < 1):
+        raise SwarmError(ErrorCode.E_CONTRACT, f"loop event seq must be a positive integer or null, got {seq!r}")
     if ev["contract"] != CONTRACT_NAME or ev["kind"] != "transition":
         raise SwarmError(ErrorCode.E_CONTRACT, f"not a {CONTRACT_NAME} transition event: {ev.get('contract')!r}/{ev.get('kind')!r}")
     entry = table_entry(str(ev["table"]), registry)
@@ -858,7 +894,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
     state directory; cwd-relative resolution would land the record in
     whatever directory the caller happens to run from). A replacement
     sink owns its destination and ignores them."""
-    global _dropped
+    global _dropped, _DUPLICATE_COUNT
     try:
         ledger_key = _ledger_key(root, state_dir)
         ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
@@ -866,7 +902,11 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                                     correlation_id=correlation_id, guards=guards,
                                     phase_id=phase_id, ledger_key=ledger_key)
         validate_event(ev)
-        if not apply_transition_event(ev, ledger_key=ledger_key):
+        with _APPLY_LOCK:
+            duplicate = (ledger_key, transition_dedupe_key(ev)) in _APPLIED_KEYS
+            if duplicate:
+                _DUPLICATE_COUNT += 1
+        if duplicate:
             return ev  # same ledger record replayed: already effective, sink not re-fired
     except Exception:  # noqa: BLE001 - fail-open by contract
         _dropped += 1
@@ -876,6 +916,15 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
             _default_sink(ev, root=root, state_dir=state_dir)
         else:
             _sink(ev)
+    except Exception:  # noqa: BLE001 - fail-open by contract
+        # The sink/downstream failed, so the emission was NOT delivered:
+        # leave the record unapplied (no dedupe mark) so a retry/replay
+        # of this same record can fire the sink instead of hitting the
+        # duplicate branch and losing the emission permanently.
+        _dropped += 1
+        return ev
+    try:
+        apply_transition_event(ev, ledger_key=ledger_key)
     except Exception:  # noqa: BLE001 - fail-open by contract
         _dropped += 1
     return ev

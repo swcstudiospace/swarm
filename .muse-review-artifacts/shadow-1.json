@@ -1,10 +1,10 @@
 {
-  "briefHash": "9a85293d45815539505caf07f8a0f387e10fefa1d8221bd51892a3488d701651",
+  "briefHash": "753bced9e597c4a96fa937b4dc58f4a9bf2a3eb6d594bf17775a89d6d104b227",
   "verdict": {
-    "briefHash": "9a85293d45815539505caf07f8a0f387e10fefa1d8221bd51892a3488d701651",
+    "briefHash": "753bced9e597c4a96fa937b4dc58f4a9bf2a3eb6d594bf17775a89d6d104b227",
     "repo": "swcstudiospace/swarm",
     "pr": 218,
-    "headSha": "53352a280a4bff3439d3a8b687778bcc4d207922",
+    "headSha": "76d298a3df6d83836c3ad3b9cf96d6aec769de10",
     "round": 1,
     "score": {
       "score": 3,
@@ -25,18 +25,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 218,
-        "headSha": "53352a280a4bff3439d3a8b687778bcc4d207922",
+        "headSha": "76d298a3df6d83836c3ad3b9cf96d6aec769de10",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/loop_contract.py",
-          "lineStart": 868,
-          "side": "RIGHT"
+          "path": "swarm/loop_contract.py"
         },
-        "title": "apply_transition_event marks a record applied before the sink runs, so a transient sink failure permanently suppresses that transition's audit emission for the life of the process.",
-        "body": "apply_transition_event marks a record applied before the sink runs, so a transient sink failure permanently suppresses that transition's audit emission for the life of the process.\n\nChain: 1. A state-changing write commits first (e.g. SyncQueue.discard/redrive/deliver or TrackerSync._save), then _emit calls emit_transition. 2. emit_transition calls apply_transition_event before invoking the sink; apply stores the (ledger_key, dedupe_key) entry, appends to _RING and increments counters. 3. The attacker transiently breaks the sink (unwritable ledger path, disk full, or a sink that throws on first call); the failure is counted as dropped but the dedupe entry remains. 4. Any retry/replay of the same ledger record now hits the duplicate branch and returns the event without firing the sink. 5. The destructive or terminal transition is permanently absent from the emitted ledger in-process, concealable by anyone who can cause a momentary sink failure.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: sink is invoked only after apply_transition_event in emit_transition, and SyncQueue._emit is documented as called only after the writing transaction commits\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Unauthenticated pre-apply, apply-before-sink suppression, and the global 512-entry FIFO eviction combine to give an in-process attacker on/off control over audit visibility for a committed transition.",
+        "body": "Unauthenticated pre-apply, apply-before-sink suppression, and the global 512-entry FIFO eviction combine to give an in-process attacker on/off control over audit visibility for a committed transition.\n\nChain: 1) Attacker observes or predicts the victim ledger's next seq (per-ledger cursor exposed on returned/recent events) and copies public registry fields (table_digest, legal from/to edge, entity, guards, correlation/graph ids). 2) Attacker calls the exported apply_transition_event with that future record first; validate_event checks only shape and registry legality, so it is stored as applied. 3) The legitimate SyncQueue/TrackerSync write commits, then emit_transition finds the duplicate and returns the event as handled without firing the sink, concealing the transition. 4) Attacker floods >512 distinct valid events in their own ledger; the single global _APPLIED cap evicts the victim entry and the 512-maxlen _RING drops its record. 5) Attacker replays the same record via apply_transition_event: now a first-apply again, it is re-appended to the ring, counters increment, and audit consumers see an attacker-timed resurrection of a transition that was previously suppressed. Pre-apply alone could only suppress and eviction alone could only duplicate stale records; together the attacker chooses whether, when, and how often a destructive/terminal transition (delivered, discarded, redriven, synced) appears in the audit trail.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: emit_transition's duplicate branch returns without firing the sink only while the key survives in the 512-entry _APPLIED OrderedDict, and SyncQueue._emit/TrackerSync emission run only after the underlying write commits\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -48,18 +46,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 218,
-        "headSha": "53352a280a4bff3439d3a8b687778bcc4d207922",
+        "headSha": "76d298a3df6d83836c3ad3b9cf96d6aec769de10",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/loop_contract.py",
-          "lineStart": 737,
-          "side": "RIGHT"
+          "path": "swarm/loop_contract.py"
         },
-        "title": "The idempotence guarantee is bounded by a single global 512-entry FIFO cache, so flooding cheap events evicts a victim ledger's dedupe entries and re-enables replay of already-applied records.",
-        "body": "The idempotence guarantee is bounded by a single global 512-entry FIFO cache, so flooding cheap events evicts a victim ledger's dedupe entries and re-enables replay of already-applied records.\n\nChain: 1. Attacker generates more than 512 distinct valid transition events, possibly entirely within their own ledger. 2. _APPLIED is a single OrderedDict capped globally (while len>512: popitem(last=False)), so the flood evicts oldest entries belonging to other ledgers/tables despite ledger_key scoping. 3. Attacker replays a victim's previously applied record via apply_transition_event/emit_transition. 4. With its dedupe entry evicted it is treated as first-apply: re-appended to _RING, counters incremented again, and the sink is re-fired. 5. Downstream consumers trusting U31 idempotent-apply process a duplicate transition/audit record, and the cycle repeats with each flood.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: the duplicate branch in emit_transition suppresses the sink only while the key survives in _APPLIED, so eviction flips suppressed replays back to sink-firing first-applies\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Because transition_dedupe_key hashes caller-supplied graph_id, correlation_id, phase_id and guards verbatim, and validate_event does not bind those fields to the ledger/entity, the same logical transi",
+        "body": "Because transition_dedupe_key hashes caller-supplied graph_id, correlation_id, phase_id and guards verbatim, and validate_event does not bind those fields to the ledger/entity, the same logical transition can be replayed under unlimited distinct identities, also flipping orphan/correlated classification.\n\nChain: 1) Attacker obtains a legitimate applied record from a returned envelope, sink payload, or recent_events(). 2) Attacker replays the identical ledger/entity/from/to/event/seq but alters graph_id, correlation_id, phase_id, or guards; validate_event accepts any string phase_id and does not authenticate or bind graph/correlation ids. 3) The altered field changes transition_dedupe_key, so apply_transition_event treats the replay as a new first-apply: snapshot stored, ring appended, applied counter incremented. 4) Removing graph_id reclassifies a correlated GoT transition as an orphan in transition_metrics(), or inventing one makes an orphan appear correlated, misleading monitors that trust the orphan/correlated split. 5) Repeated variants flood the 512-entry cache/ring, evicting the genuine record so only attacker variants remain visible. Neither seq predictability nor field inclusion alone yields this: identical replays are suppressed, but identity-field mutation under the same seq defeats idempotence indefinitely.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _DEDUPE_FIELDS includes graph_id, phase_id, correlation_id, guards and seq, while validate_event only type-checks phase_id and checks registry legality of from/to\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -71,18 +67,16 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 218,
-        "headSha": "53352a280a4bff3439d3a8b687778bcc4d207922",
+        "headSha": "76d298a3df6d83836c3ad3b9cf96d6aec769de10",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/loop_contract.py",
-          "lineStart": 736,
-          "side": "RIGHT"
+          "path": "swarm/tracker_sync.py"
         },
-        "title": "Emitted events are stored by reference in both the dedupe cache and the recent-events ring, so any holder of the returned/sunk dict can rewrite audit history after validation or change its dedupe iden",
-        "body": "Emitted events are stored by reference in both the dedupe cache and the recent-events ring, so any holder of the returned/sunk dict can rewrite audit history after validation or change its dedupe identity.\n\nChain: 1. apply_transition_event stores the caller's exact dict (_APPLIED[key]=ev, _RING.append(ev)) with no copy, and emit_transition returns that same object and passes it to the sink. 2. An agent/sink/caller holding the reference mutates fields after validate_event, e.g. changing 'to', entity id, guards or 'seq'. 3. Ring consumers (recent_events/replay/monitoring) now read a forged transition that never passed validation, while the cache key still reflects the pre-mutation digest. 4. Mutating 'seq' (a dedupe field) changes transition_dedupe_key on re-application, bypassing duplicate suppression and applying the same logical record twice. 5. Result is audit forgery and idempotence bypass by any code that merely receives a legitimate envelope.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: transition_dedupe_key hashes mutable fields including seq/from/to/guards, and no copy is made between validate_event, _APPLIED storage, _RING append and the sink call\" is not driver-verifiable and does not lift the ceiling",
+        "title": "TrackerSync._commit_records adopts the caller's records dict by reference with no copy, and the tracker-sync table permits every non-self edge, so post-save in-memory mutation forges the next transiti",
+        "body": "TrackerSync._commit_records adopts the caller's records dict by reference with no copy, and the tracker-sync table permits every non-self edge, so post-save in-memory mutation forges the next transition's frm and the fence still passes.\n\nChain: 1) A caller/agent holding the records dict (or engine._records) reference lets _commit_records adopt it (self._records = records), persist via _save(), and emit envelopes. 2) The holder mutates a SyncRecord.state in place after persistence; durable JSON and emitted history show the old state, in-memory state now shows a forged state (unlike loop_contract, which snapshots events with copy.deepcopy). 3) On the next sync()/commit, previous.state is the forged value; validation checks forged->new against TRANSITIONS, which for swarm.tracker-sync contains every non-self edge between known states, so any forged frm passes fail-closed checks. 4) emit_transition then produces a validate_event-clean envelope (e.g. synced->synced-adjacent or conflict->synced) for a transition path that never occurred in the persisted store, while the real persisted path (e.g. skipped_unavailable/blocked) is concealed from ledger consumers.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: TRANSITIONS is built as all SyncState pairs except self, and _commit_records rolls back only the reference on _save failure, not object mutation after adoption\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -94,18 +88,16 @@
         "id": "F-4",
         "repo": "swcstudiospace/swarm",
         "pr": 218,
-        "headSha": "53352a280a4bff3439d3a8b687778bcc4d207922",
+        "headSha": "76d298a3df6d83836c3ad3b9cf96d6aec769de10",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/loop_contract.py",
-          "lineStart": 720,
-          "side": "RIGHT"
+          "path": "swarm/sync_queue.py"
         },
-        "title": "seq is a predictable per-ledger sequential stamp and apply_transition_event is exported without authentication, allowing a crafted record to pre-apply the next legitimate event and suppress its sink e",
-        "body": "seq is a predictable per-ledger sequential stamp and apply_transition_event is exported without authentication, allowing a crafted record to pre-apply the next legitimate event and suppress its sink emission.\n\nChain: 1. Attacker who can import/call the exported apply_transition_event (or feed a replay record) predicts the victim ledger's next seq and copies public registry values (table_digest, legal from/to edge, entity, guards, graph/correlation ids). 2. Attacker builds a valid event dict with that future seq and applies it first; validate_event passes because it checks shape/registry legality only. 3. The legitimate FSM transition then occurs and emit_transition builds the identical record with the same seq. 4. apply_transition_event returns False (duplicate) and emit_transition returns the event without firing the sink. 5. State changed in the underlying store but no ledger/sink record is emitted, silently concealing the transition from audit consumers.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: dedupe key explicitly includes the per-ledger cursor seq awarded by _next_seq, and emit_transition's duplicate branch returns the event as if handled while skipping the sink\" is not driver-verifiable and does not lift the ceiling",
+        "title": "The new SyncQueue discard early-return for non-pending entries combines with the globally settable sink and apply-before-sink marking to make a selectively dropped discarded/redriven emission permanen",
+        "body": "The new SyncQueue discard early-return for non-pending entries combines with the globally settable sink and apply-before-sink marking to make a selectively dropped discarded/redriven emission permanently unrecoverable in-process.\n\nChain: 1) Any in-process agent calls set_sink with a selective sink that throws only for a target transition (e.g. to=discarded for a victim dlq id), or transiently breaks the ledger path. 2) Victim calls discard(approved_by='user'); the DB transaction commits entry_state=discarded, then _emit runs. 3) emit_transition calls apply_transition_event before the sink, marks the record applied and counts it, then the sink throws and the emission is merely counted as dropped. 4) A retry of discard now sees pre_state != pending_redrive and returns early with no emission by design, and the retained dedupe entry would suppress any emit replay anyway. 5) The discard (or DLQ redrive/dead-letter pair, whose deskewed second emission can be dropped the same way) is terminal in the DB but permanently absent from the ledger/sink for the process life, with no startup re-emission path. Sink failure alone is recoverable in principle; combined with discard's no-transition early-return it is not.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: discard() returns {entry_state: pre_state} without emitting when pre_state != pending_redrive, and emit_transition marks applied via apply_transition_event before invoking _sink/_default_sink\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -118,7 +110,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "2 parts across 7 files"
+        "detail": "4 parts across 10 files"
       },
       {
         "stage": "ember",
@@ -143,7 +135,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -252,8 +244,8 @@
         }
       ]
     },
-    "synthesisAt": 1797951356290,
-    "signature": "c7cfae2fd21bace055a30f4c23bc34830cd8fcfc4906953225fdbdb0b1a532d2"
+    "synthesisAt": 1797965238907,
+    "signature": "ff53a07335237e4994c1403fba00431cabd6fff4b50090af239a837448bf738c"
   },
   "panelScore": {
     "score": 3,
@@ -270,11 +262,11 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 4,
+    "openMajors": 1,
+    "openMinors": 6,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -294,30 +286,30 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/loop_contract.py|security|Emitted events are stored by reference in both the dedupe cache and the recent-events ring, so any holder of the returne",
-      "swarm/loop_contract.py|security|The idempotence guarantee is bounded by a single global 512-entry FIFO cache, so flooding cheap events evicts a victim l",
-      "swarm/loop_contract.py|security|apply_transition_event marks a record applied before the sink runs, so a transient sink failure permanently suppresses t",
-      "swarm/loop_contract.py|security|seq is a predictable per-ledger sequential stamp and apply_transition_event is exported without authentication, allowing"
+      "swarm/loop_contract.py|security|Because transition_dedupe_key hashes caller-supplied graph_id, correlation_id, phase_id and guards verbatim, and validat",
+      "swarm/loop_contract.py|security|Unauthenticated pre-apply, apply-before-sink suppression, and the global 512-entry FIFO eviction combine to give an in-p",
+      "swarm/sync_queue.py|security|The new SyncQueue discard early-return for non-pending entries combines with the globally settable sink and apply-before",
+      "swarm/tracker_sync.py|security|TrackerSync._commit_records adopts the caller's records dict by reference with no copy, and the tracker-sync table permi"
     ],
     "incumbentOnly": [
-      "swarm/loop_contract.py|correctness|apply_transition_event stores the caller's mutable dict directly in _APPLIED and _RING, and emit_transition returns that",
-      "swarm/loop_contract.py|security|Idempotent apply is backed only by a process-global 512-entry OrderedDict. Once more than 512 distinct transitions have ",
-      "swarm/loop_contract.py|security|The dedupe key hashes caller/record-supplied identity fields (graph_id, correlation_id, phase_id, guards, seq) taken ver",
-      "swarm/loop_contract_registry.json|correctness|Registry lifecycle semantics expanded (waiting_bus/waiting_dependency/waiting_foreign/waiting_input/waiting_plane/waitin",
-      "swarm/sync_queue.py|correctness|In deliver_all, after a non-terminal transient failure current is set to 'failed_transient', but MAX_ATTEMPTS loop exhau",
-      "swarm/sync_queue.py|correctness|discard() hardcodes frm='pending_redrive' without checking the entry's actual state after commit; discarding an already-",
-      "swarm/tracker_sync.py|runtime|_commit_records adopts records (self._records = records) before _save(); if _save() raises (disk/JSON-mapping IO error),"
+      "swarm/loop_contract.py|correctness|emit_transition marks dedupe via apply_transition_event before the sink/default sink runs. If the sink then fails (count",
+      "swarm/loop_contract.py|security|Global sink replacement combined with apply-before-sink and post-commit SyncQueue/TrackerSync writes permanently suppres",
+      "swarm/loop_contract.py|security|Post-commit emission combined with unauthenticated pre-apply and the bounded dedupe cache lets an attacker commit-concea",
+      "swarm/loop_contract.py|security|apply dedupe is a single global 512-entry FIFO (_APPLIED eviction at >512). Flooding >512 distinct events (including fro",
+      "swarm/loop_contract.py|security|transition_dedupe_key includes caller-supplied seq and apply_transition_event validates only shape/registry legality wit",
+      "swarm/sync_queue.py|correctness|discard() now returns the pre-existing entry_state without updating when pre_state != 'pending_redrive', changing the pr",
+      "swarm/tracker_sync.py|security|The complete-graph swarm.tracker-sync table nullifies edge-legality as a defence for unauthenticated apply, enabling for"
     ]
   },
   "perLens": [
@@ -358,7 +350,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-218-53352a280a4b",
+    "runId": "ci-swcstudiospace/swarm-218-76d298a3df6d",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
