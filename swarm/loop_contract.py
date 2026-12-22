@@ -773,7 +773,10 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
 
     ``steps`` is the intended walk: target states, or ``{"to", "event"}``
     dicts. Without ``steps``, walk greedily (successors sorted by
-    ``(to, event)``, skipping visited states). A ``fail`` or
+    ``(to, event)``, skipping visited states): only the first successor
+    per step is attempted, so a blocked guard on that deterministic
+    successor stops the walk at that edge instead of being masked by
+    rerouting to a later destination. A ``fail`` or
     ``not-evaluable`` guard verdict blocks the walk fail-closed (the
     owning code path still enforces not-evaluable guards for real).
     Illegal steps, unknown start/table/guard raise SwarmError.
@@ -900,13 +903,10 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
             candidates.append(e)
         if not candidates:
             return result("incomplete")
-        first_blocked = None
-        for cand in candidates:
-            blocked = take(cand)
-            if blocked is None:
-                break
-            if first_blocked is None:
-                first_blocked = blocked
-        else:
-            return result("blocked", first_blocked)
+        # Deterministic successor only: if its guard blocks, stop there.
+        # Trying later destinations would mask blocked_at and route the
+        # walk around a guard that should block it.
+        blocked = take(candidates[0])
+        if blocked is not None:
+            return result("blocked", blocked)
     return result("terminal" if path[-1] in terminal else "incomplete")

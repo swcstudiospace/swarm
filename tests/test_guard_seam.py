@@ -250,6 +250,27 @@ def test_row_level_guard_and_extra_edge_guard_keys_are_drift():
         loop_contract.validate_registry(extra_key)
 
 
+def test_greedy_walk_does_not_reroute_around_blocked_first_successor(monkeypatch):
+    # First sorted successor (active->check-failed) is guard-blocked while a
+    # later destination (active->check-passed, guard removed) would pass:
+    # greedy must stop at the deterministic successor, not reroute past it.
+    import copy
+    tables = copy.deepcopy(loop_contract.extract_tables())
+    guards = tables["swarm.workbook"]["edge_guards"]
+    guards[:] = [g for g in guards if not (g["from"] == "active" and g["to"] == "check-passed")]
+    guards.append({"from": "active", "to": "check-failed", "guard": "workbook.evidence-required"})
+    monkeypatch.setattr(loop_contract, "extract_tables", lambda: tables)
+    result = loop_contract.simulate_walk("swarm.workbook", "active", {})
+    assert result["status"] == "blocked"
+    assert result["path"] == ["active"]
+    assert result["guards"] == []
+    assert result["blocked_at"] == {
+        "state": "active", "to": "check-failed",
+        "guard": "workbook.evidence-required", "verdict": "fail",
+        "reason": "state check-failed requires evidence",
+    }
+
+
 def test_greedy_walk_allows_revisiting_states():
     result = loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": "x"})
     assert result["status"] == "terminal"
