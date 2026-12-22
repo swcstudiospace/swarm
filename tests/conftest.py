@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from install_helpers import _ENV_KEYS, _yaml  # noqa: E402  (after ROOT is on sys.path, as the installer expects)
+import seeded_harness  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -185,11 +186,35 @@ def _test_engine() -> str:
 _WITNESS_FILE: str | None = None  # the native gate's witness file, taken out of this process's environment in pytest_configure
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--swarm-test-seed",
+        default=None,
+        help="Base seed for seeded suites (overrides SWARM_TEST_SEED; 'random' draws and prints one).",
+    )
+
+
 def pytest_configure(config):
     global _WITNESS_FILE
     _test_engine()
     # The witness covers child runs only: this process's own in-process runs execute the Python scheduler by design (SWARM_PURE_PYTHON=1).
     _WITNESS_FILE = os.environ.pop("SWARM_SCHEDULER_WITNESS", None)
+    # U38: resolve the single seed source before collection imports suites
+    # (flag > SWARM_TEST_SEED > fixed default); an invalid value fails loud here.
+    flag_seed = config.getoption("--swarm-test-seed", default=None)
+    if flag_seed is not None:
+        os.environ[seeded_harness.SEED_ENV] = str(flag_seed)
+        seeded_harness.reset_seed_cache()
+    seeded_harness.resolved_base_seed()
+
+
+def pytest_report_header(config):
+    return [f"swarm-test-seed: {seeded_harness.resolved_base_seed()} ({seeded_harness.SEED_ENV})"]
+
+
+def pytest_runtest_teardown(item):
+    # U38: a seeded suite that ran past its pinned time budget fails loud.
+    seeded_harness.check_windows()
 
 
 def _scrubbed_base_env() -> dict:
