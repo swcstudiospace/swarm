@@ -128,7 +128,7 @@ def test_long_dependency_chain_does_not_hit_recursion_limit():
         for i in range(5000)
     )
     validate_step_dependencies(steps)  # must not raise RecursionError
-    cyclic = steps[:-1] + (WorkbookStep(id="s4999", depends_on=("s0",)),)
+    cyclic = (WorkbookStep(id="s0", depends_on=("s4999",)),) + steps[1:]
     with pytest.raises(SwarmError) as ei:
         validate_step_dependencies(cyclic)
     assert "cycle" in str(ei.value)
