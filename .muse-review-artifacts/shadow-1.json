@@ -1,22 +1,20 @@
 {
-  "briefHash": "cd0a01b490b354267433800f0d943833178d70f168887a7758a73d4c5799d823",
+  "briefHash": "9a85293d45815539505caf07f8a0f387e10fefa1d8221bd51892a3488d701651",
   "verdict": {
-    "briefHash": "cd0a01b490b354267433800f0d943833178d70f168887a7758a73d4c5799d823",
+    "briefHash": "9a85293d45815539505caf07f8a0f387e10fefa1d8221bd51892a3488d701651",
     "repo": "swcstudiospace/swarm",
-    "pr": 187,
-    "headSha": "1cccc5b36e471f6163b763bb3a74c2cde2325a79",
+    "pr": 218,
+    "headSha": "53352a280a4bff3439d3a8b687778bcc4d207922",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 1,
+      "openMinors": 4,
       "openNits": 0,
-      "minorDeduction": 0.5,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 2,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
@@ -26,17 +24,88 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 187,
-        "headSha": "1cccc5b36e471f6163b763bb3a74c2cde2325a79",
+        "pr": 218,
+        "headSha": "53352a280a4bff3439d3a8b687778bcc4d207922",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/loop_contract.py"
+          "path": "swarm/loop_contract.py",
+          "lineStart": 868,
+          "side": "RIGHT"
         },
-        "title": "simulate_walk's new registry verification is fail-open for table_ids absent from extract_tables(): the digest/version/edge_guards equality check only runs when fresh_entry is not None, while resolve_g",
-        "body": "simulate_walk's new registry verification is fail-open for table_ids absent from extract_tables(): the digest/version/edge_guards equality check only runs when fresh_entry is not None, while resolve_guard trusts registry['guards'] for any non-GUARD_CATALOGUE name and take() synthesizes a pass verdict when edge guard is None. A forged custom table mirroring swarm.workbook transitions therefore completes without the hardcoded evidence-required or waived-requires-gate-ref guards ever being applied.\n\nChain: 1) Attacker supplies a registry defining a custom table_id not present in extract_tables() (fresh_entry is None) whose transitions mirror swarm.workbook edges active/started->check-passed, ->evidence-attached, or ->waived-by-gate, with edge_guards omitted or naming a registry-only guard. 2) Victim calls simulate_walk(custom_table, start, ctx, registry=attacker_reg); the digest/version/edge_guards drift check is skipped because it requires fresh_entry is not None, and the start-state check passes against the attacker table. 3) _normalised_edges yields guard=None (synthesized pass verdict 'no guard on edge' in take()) or the custom guard name. 4) For a custom guard, resolve_guard falls back to attacker registry['guards'] (only GUARD_CATALOGUE names are pinned), and a trivial spec such as state-in[field] on the destination passes because take() injects state/to equal to the edge target into the evaluation context. 5) simulate_walk returns status=completed at check-passed/evidence-attached/waived-by-gate with no evidence or gate-ref in the original context. 6) A caller iterating attacker registry tables or mapping the completed final state onto the real workbook transition performs the forbidden transition, bypassing workbook.evidence-required and workbook.waived-requires-gate-ref.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in same diff: simulate_walk skips digest/version/edge_guards verification when extract_tables().get(table_id) is None, combined with resolve_guard's registry fallback for non-catalogue names and take()'s guard=None pass synthesis; no deterministic D-ref or kb-pack this round, so capped at minor\" is not driver-verifiable and does not lift the ceiling",
+        "title": "apply_transition_event marks a record applied before the sink runs, so a transient sink failure permanently suppresses that transition's audit emission for the life of the process.",
+        "body": "apply_transition_event marks a record applied before the sink runs, so a transient sink failure permanently suppresses that transition's audit emission for the life of the process.\n\nChain: 1. A state-changing write commits first (e.g. SyncQueue.discard/redrive/deliver or TrackerSync._save), then _emit calls emit_transition. 2. emit_transition calls apply_transition_event before invoking the sink; apply stores the (ledger_key, dedupe_key) entry, appends to _RING and increments counters. 3. The attacker transiently breaks the sink (unwritable ledger path, disk full, or a sink that throws on first call); the failure is counted as dropped but the dedupe entry remains. 4. Any retry/replay of the same ledger record now hits the duplicate branch and returns the event without firing the sink. 5. The destructive or terminal transition is permanently absent from the emitted ledger in-process, concealable by anyone who can cause a momentary sink failure.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: sink is invoked only after apply_transition_event in emit_transition, and SyncQueue._emit is documented as called only after the writing transaction commits\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 218,
+        "headSha": "53352a280a4bff3439d3a8b687778bcc4d207922",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py",
+          "lineStart": 737,
+          "side": "RIGHT"
+        },
+        "title": "The idempotence guarantee is bounded by a single global 512-entry FIFO cache, so flooding cheap events evicts a victim ledger's dedupe entries and re-enables replay of already-applied records.",
+        "body": "The idempotence guarantee is bounded by a single global 512-entry FIFO cache, so flooding cheap events evicts a victim ledger's dedupe entries and re-enables replay of already-applied records.\n\nChain: 1. Attacker generates more than 512 distinct valid transition events, possibly entirely within their own ledger. 2. _APPLIED is a single OrderedDict capped globally (while len>512: popitem(last=False)), so the flood evicts oldest entries belonging to other ledgers/tables despite ledger_key scoping. 3. Attacker replays a victim's previously applied record via apply_transition_event/emit_transition. 4. With its dedupe entry evicted it is treated as first-apply: re-appended to _RING, counters incremented again, and the sink is re-fired. 5. Downstream consumers trusting U31 idempotent-apply process a duplicate transition/audit record, and the cycle repeats with each flood.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: the duplicate branch in emit_transition suppresses the sink only while the key survives in _APPLIED, so eviction flips suppressed replays back to sink-firing first-applies\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 218,
+        "headSha": "53352a280a4bff3439d3a8b687778bcc4d207922",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py",
+          "lineStart": 736,
+          "side": "RIGHT"
+        },
+        "title": "Emitted events are stored by reference in both the dedupe cache and the recent-events ring, so any holder of the returned/sunk dict can rewrite audit history after validation or change its dedupe iden",
+        "body": "Emitted events are stored by reference in both the dedupe cache and the recent-events ring, so any holder of the returned/sunk dict can rewrite audit history after validation or change its dedupe identity.\n\nChain: 1. apply_transition_event stores the caller's exact dict (_APPLIED[key]=ev, _RING.append(ev)) with no copy, and emit_transition returns that same object and passes it to the sink. 2. An agent/sink/caller holding the reference mutates fields after validate_event, e.g. changing 'to', entity id, guards or 'seq'. 3. Ring consumers (recent_events/replay/monitoring) now read a forged transition that never passed validation, while the cache key still reflects the pre-mutation digest. 4. Mutating 'seq' (a dedupe field) changes transition_dedupe_key on re-application, bypassing duplicate suppression and applying the same logical record twice. 5. Result is audit forgery and idempotence bypass by any code that merely receives a legitimate envelope.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: transition_dedupe_key hashes mutable fields including seq/from/to/guards, and no copy is made between validate_event, _APPLIED storage, _RING append and the sink call\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 218,
+        "headSha": "53352a280a4bff3439d3a8b687778bcc4d207922",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py",
+          "lineStart": 720,
+          "side": "RIGHT"
+        },
+        "title": "seq is a predictable per-ledger sequential stamp and apply_transition_event is exported without authentication, allowing a crafted record to pre-apply the next legitimate event and suppress its sink e",
+        "body": "seq is a predictable per-ledger sequential stamp and apply_transition_event is exported without authentication, allowing a crafted record to pre-apply the next legitimate event and suppress its sink emission.\n\nChain: 1. Attacker who can import/call the exported apply_transition_event (or feed a replay record) predicts the victim ledger's next seq and copies public registry values (table_digest, legal from/to edge, entity, guards, graph/correlation ids). 2. Attacker builds a valid event dict with that future seq and applies it first; validate_event passes because it checks shape/registry legality only. 3. The legitimate FSM transition then occurs and emit_transition builds the identical record with the same seq. 4. apply_transition_event returns False (duplicate) and emit_transition returns the event without firing the sink. 5. State changed in the underlying store but no ledger/sink record is emitted, silently concealing the transition from audit consumers.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: dedupe key explicitly includes the per-ledger cursor seq awarded by _next_seq, and emit_transition's duplicate branch returns the event as if handled while skipping the sink\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -49,7 +118,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 4 files"
+        "detail": "2 parts across 7 files"
       },
       {
         "stage": "ember",
@@ -64,7 +133,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "4 trio findings"
       },
       {
         "stage": "sca",
@@ -74,12 +143,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -183,31 +252,29 @@
         }
       ]
     },
-    "synthesisAt": 1797941867705,
-    "signature": "cd1f1f160a1b56fc6174abf5dc3a03eecbce3e1af2b926748311d91e342cbc17"
+    "synthesisAt": 1797951356290,
+    "signature": "c7cfae2fd21bace055a30f4c23bc34830cd8fcfc4906953225fdbdb0b1a532d2"
   },
   "panelScore": {
-    "score": 4,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 1,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 0.5,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 2,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 7,
+    "openMajors": 3,
+    "openMinors": 4,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -227,7 +294,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -238,16 +305,19 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/loop_contract.py|security|simulate_walk's new registry verification is fail-open for table_ids absent from extract_tables(): the digest/version/ed"
+      "swarm/loop_contract.py|security|Emitted events are stored by reference in both the dedupe cache and the recent-events ring, so any holder of the returne",
+      "swarm/loop_contract.py|security|The idempotence guarantee is bounded by a single global 512-entry FIFO cache, so flooding cheap events evicts a victim l",
+      "swarm/loop_contract.py|security|apply_transition_event marks a record applied before the sink runs, so a transient sink failure permanently suppresses t",
+      "swarm/loop_contract.py|security|seq is a predictable per-ledger sequential stamp and apply_transition_event is exported without authentication, allowing"
     ],
     "incumbentOnly": [
-      "swarm/loop_contract.py|correctness|Greedy mode remains incorrect for event-transitions and for visited-state handling: candidates are filtered only by e['t",
-      "swarm/loop_contract.py|correctness|Steps-mode underspecification check is incomplete: it raises only when event is None and any matching edge has a non-Non",
-      "swarm/loop_contract.py|correctness|_normalised_edges lets a transition row's own 'guard' key in a caller-supplied entry take precedence implicitly: for eve",
-      "swarm/loop_contract.py|correctness|validate_registry completeness check compares _edge_guard_records(on_disk) to fresh, but on_disk edge_guards records are",
-      "swarm/loop_contract.py|security|When a caller-supplied registry names a table_id that extract_tables() does not know, fresh_entry is None and simulate_w",
-      "swarm/loop_contract.py|security|simulate_walk still trusts a caller-supplied registry for custom (non-hardcoded) tables: when table_id is not in extract",
-      "swarm/loop_contract.py|security|simulate_walk's caller-supplied-registry drift check compares only the digest string, version, and edge_guards records a"
+      "swarm/loop_contract.py|correctness|apply_transition_event stores the caller's mutable dict directly in _APPLIED and _RING, and emit_transition returns that",
+      "swarm/loop_contract.py|security|Idempotent apply is backed only by a process-global 512-entry OrderedDict. Once more than 512 distinct transitions have ",
+      "swarm/loop_contract.py|security|The dedupe key hashes caller/record-supplied identity fields (graph_id, correlation_id, phase_id, guards, seq) taken ver",
+      "swarm/loop_contract_registry.json|correctness|Registry lifecycle semantics expanded (waiting_bus/waiting_dependency/waiting_foreign/waiting_input/waiting_plane/waitin",
+      "swarm/sync_queue.py|correctness|In deliver_all, after a non-terminal transient failure current is set to 'failed_transient', but MAX_ATTEMPTS loop exhau",
+      "swarm/sync_queue.py|correctness|discard() hardcodes frm='pending_redrive' without checking the entry's actual state after commit; discarding an already-",
+      "swarm/tracker_sync.py|runtime|_commit_records adopts records (self._records = records) before _save(); if _save() raises (disk/JSON-mapping IO error),"
     ]
   },
   "perLens": [
@@ -274,7 +344,7 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 4,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -288,7 +358,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-187-1cccc5b36e47",
+    "runId": "ci-swcstudiospace/swarm-218-53352a280a4b",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

@@ -76,7 +76,11 @@ TABLE_IDS = ("swarm.taskstore", "swarm.lifecycle", "swarm.workflow", "swarm.work
 #: change (a digest change alone is a content change, not a version).
 TABLE_VERSIONS: dict[str, str] = {
     "swarm.taskstore": "1",
-    "swarm.lifecycle": "1",
+    # v2: the registry entry is re-pinned to the live
+    # swarm.lifecycle.TRANSITIONS table; the waiting_*
+    # registry-only states/events/edges shipped under v1 had no
+    # corresponding lifecycle source change and are removed.
+    "swarm.lifecycle": "2",
     "swarm.workflow": "1",
     # v2: STEP_STATES grew (pending/active/started-alias/waived-by-gate)
     # and STEP_TRANSITIONS + workbook.transition (with the waived-by-gate
@@ -676,7 +680,7 @@ def set_sink(fn: Callable[[dict[str, Any]], Any] | None) -> None:
 
 
 def recent_events() -> list[dict[str, Any]]:
-    return list(_RING)
+    return [copy.deepcopy(ev) for ev in _RING]
 
 
 def dropped_events() -> int:
@@ -727,16 +731,20 @@ def apply_transition_event(ev: dict[str, Any], *, ledger_key: str | None = None)
     global _APPLIED_COUNT, _DUPLICATE_COUNT, _ORPHAN_COUNT, _CORRELATED_COUNT
     validate_event(ev)
     key = (ledger_key or _ledger_key(), transition_dedupe_key(ev))
+    # Snapshot before storing: the caller (and emit_transition's return
+    # value, and any sink) keeps a reference to ``ev`` and may mutate
+    # it after emission; the dedupe record and ring must not alias it.
+    snapshot = copy.deepcopy(ev)
     with _APPLY_LOCK:
         if key in _APPLIED:
             _DUPLICATE_COUNT += 1
             return False
-        _APPLIED[key] = ev
+        _APPLIED[key] = snapshot
         while len(_APPLIED) > 512:
             _APPLIED.popitem(last=False)
-        _RING.append(ev)
+        _RING.append(snapshot)
         _APPLIED_COUNT += 1
-        if _got_correlated(ev):
+        if _got_correlated(snapshot):
             _CORRELATED_COUNT += 1
         else:
             _ORPHAN_COUNT += 1

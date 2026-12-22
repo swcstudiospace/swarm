@@ -172,12 +172,7 @@
     }
    ],
    "events": [
-    "await_bus",
-    "await_dependency",
-    "await_foreign",
     "await_input",
-    "await_plane",
-    "await_realm",
     "begin_handoff",
     "bus_resolved",
     "cancel",
@@ -203,13 +198,7 @@
     "running",
     "starting",
     "timed_out",
-    "waiting",
-    "waiting_bus",
-    "waiting_dependency",
-    "waiting_foreign",
-    "waiting_input",
-    "waiting_plane",
-    "waiting_realm"
+    "waiting"
    ],
    "terminal": [
     "cancelled",
@@ -304,36 +293,6 @@
      "to": "running"
     },
     {
-     "event": "await_bus",
-     "from": "waiting",
-     "to": "waiting_bus"
-    },
-    {
-     "event": "await_dependency",
-     "from": "waiting",
-     "to": "waiting_dependency"
-    },
-    {
-     "event": "await_foreign",
-     "from": "waiting",
-     "to": "waiting_foreign"
-    },
-    {
-     "event": "await_input",
-     "from": "waiting",
-     "to": "waiting_input"
-    },
-    {
-     "event": "await_plane",
-     "from": "waiting",
-     "to": "waiting_plane"
-    },
-    {
-     "event": "await_realm",
-     "from": "waiting",
-     "to": "waiting_realm"
-    },
-    {
      "event": "bus_resolved",
      "from": "waiting",
      "to": "running"
@@ -376,130 +335,10 @@
     {
      "event": "realm_resolved",
      "from": "waiting",
-     "to": "running"
-    },
-    {
-     "event": "bus_resolved",
-     "from": "waiting_bus",
-     "to": "running"
-    },
-    {
-     "event": "cancel",
-     "from": "waiting_bus",
-     "to": "cancelled"
-    },
-    {
-     "event": "deadline_exceeded",
-     "from": "waiting_bus",
-     "to": "timed_out"
-    },
-    {
-     "event": "finish_error",
-     "from": "waiting_bus",
-     "to": "failed"
-    },
-    {
-     "event": "cancel",
-     "from": "waiting_dependency",
-     "to": "cancelled"
-    },
-    {
-     "event": "deadline_exceeded",
-     "from": "waiting_dependency",
-     "to": "timed_out"
-    },
-    {
-     "event": "deps_satisfied",
-     "from": "waiting_dependency",
-     "to": "queued"
-    },
-    {
-     "event": "finish_error",
-     "from": "waiting_dependency",
-     "to": "failed"
-    },
-    {
-     "event": "cancel",
-     "from": "waiting_foreign",
-     "to": "cancelled"
-    },
-    {
-     "event": "deadline_exceeded",
-     "from": "waiting_foreign",
-     "to": "timed_out"
-    },
-    {
-     "event": "finish_error",
-     "from": "waiting_foreign",
-     "to": "failed"
-    },
-    {
-     "event": "foreign_resolved",
-     "from": "waiting_foreign",
-     "to": "running"
-    },
-    {
-     "event": "cancel",
-     "from": "waiting_input",
-     "to": "cancelled"
-    },
-    {
-     "event": "deadline_exceeded",
-     "from": "waiting_input",
-     "to": "timed_out"
-    },
-    {
-     "event": "finish_error",
-     "from": "waiting_input",
-     "to": "failed"
-    },
-    {
-     "event": "input_received",
-     "from": "waiting_input",
-     "to": "running"
-    },
-    {
-     "event": "cancel",
-     "from": "waiting_plane",
-     "to": "cancelled"
-    },
-    {
-     "event": "deadline_exceeded",
-     "from": "waiting_plane",
-     "to": "timed_out"
-    },
-    {
-     "event": "finish_error",
-     "from": "waiting_plane",
-     "to": "failed"
-    },
-    {
-     "event": "plane_resolved",
-     "from": "waiting_plane",
-     "to": "running"
-    },
-    {
-     "event": "cancel",
-     "from": "waiting_realm",
-     "to": "cancelled"
-    },
-    {
-     "event": "deadline_exceeded",
-     "from": "waiting_realm",
-     "to": "timed_out"
-    },
-    {
-     "event": "finish_error",
-     "from": "waiting_realm",
-     "to": "failed"
-    },
-    {
-     "event": "realm_resolved",
-     "from": "waiting_realm",
      "to": "running"
     }
    ],
-   "version": "1"
+   "version": "2"
   },
   "swarm.sync-queue": {
    "digest": "915a2e02a77067b2e3c4e603c3bc0a545b875be9b4d41e0c5cbb677905a66346",

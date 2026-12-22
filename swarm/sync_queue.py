@@ -236,7 +236,8 @@ class SyncQueue:
             finally:
                 conn.close()
             backoffs: list[float] = []
-            outcome = "delivered"
+            outcome: str | None = None
+            last_error: str | None = None
             attempt = row["attempt"]
             current = row["state"]
             for _ in range(MAX_ATTEMPTS - attempt + 1):
@@ -254,6 +255,7 @@ class SyncQueue:
                     outcome = "delivered"
                     break
                 except SwarmError as err:
+                    last_error = str(err)
                     if not _is_transient(err):
                         conn = self._conn()
                         try:
@@ -275,7 +277,9 @@ class SyncQueue:
                                 self._to_dlq(conn, row, str(err))
                         finally:
                             conn.close()
-                        self._emit_dead_lettered(row["intent_id"], current, row["correlation_id"])
+                        self._emit(entity_kind="sync-intent", entity_id=row["intent_id"],
+                                   frm=current, to="failed_transient", correlation_id=row["correlation_id"])
+                        self._emit_dead_lettered(row["intent_id"], "failed_transient", row["correlation_id"])
                         outcome = "dead_lettered"
                         break
                     conn = self._conn()
@@ -291,6 +295,23 @@ class SyncQueue:
                                frm=current, to="failed_transient", correlation_id=row["correlation_id"])
                     current = "failed_transient"
                     attempt += 1
+            if outcome is None:
+                # Loop exhaustion without a success/terminal branch
+                # (e.g. a persisted attempt already past MAX_ATTEMPTS,
+                # so the retry loop runs zero times): dead-letter now,
+                # via failed_transient, instead of falling through as
+                # delivered or emitting dead_lettered from a stale frm.
+                conn = self._conn()
+                try:
+                    with _tx(conn):
+                        self._to_dlq(conn, row, last_error or row["last_error"] or "max attempts exceeded")
+                finally:
+                    conn.close()
+                if current != "failed_transient":
+                    self._emit(entity_kind="sync-intent", entity_id=row["intent_id"],
+                               frm=current, to="failed_transient", correlation_id=row["correlation_id"])
+                self._emit_dead_lettered(row["intent_id"], "failed_transient", row["correlation_id"])
+                outcome = "dead_lettered"
             results.append({"intent_id": item["intent_id"], "outcome": outcome,
                             "attempts": attempt, "backoffs": backoffs})
         return results
@@ -339,14 +360,21 @@ class SyncQueue:
         if approved_by != "user":
             raise SwarmError(ErrorCode.E_POLICY, "discard requires explicit user action", field="approved_by")
         conn = self._conn()
+        pre_state: str | None = None
         try:
             with _tx(conn):
                 row = conn.execute("SELECT * FROM sync_dlq WHERE dlq_id=?", (dlq_id,)).fetchone()
                 if row is None:
                     raise SwarmError(ErrorCode.E_INPUT, f"no dlq entry {dlq_id!r}", field="dlq_id")
-                conn.execute("UPDATE sync_dlq SET entry_state='discarded' WHERE dlq_id=?", (dlq_id,))
+                pre_state = row["entry_state"]
+                if pre_state == "pending_redrive":
+                    conn.execute("UPDATE sync_dlq SET entry_state='discarded' WHERE dlq_id=?", (dlq_id,))
         finally:
             conn.close()
-        self._emit(entity_kind="sync-dlq-entry", entity_id=dlq_id, frm="pending_redrive",
+        if pre_state != "pending_redrive":
+            # Already redriven/discarded: no transition occurred, so
+            # emit nothing (no phantom pending_redrive -> discarded).
+            return {"dlq_id": dlq_id, "entry_state": pre_state}
+        self._emit(entity_kind="sync-dlq-entry", entity_id=dlq_id, frm=pre_state,
                    to="discarded")
         return {"dlq_id": dlq_id, "entry_state": "discarded"}

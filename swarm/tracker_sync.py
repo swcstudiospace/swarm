@@ -334,7 +334,15 @@ class TrackerSync:
         self._records = records
         if not persist:
             return
-        self._save()
+        try:
+            self._save()
+        except Exception:
+            # Roll back adoption: in-memory state must not diverge
+            # from persisted state on a save failure, or the next
+            # sync() would compute transitions from never-persisted
+            # states (wrong frm values).
+            self._records = previous_records
+            raise
         from . import loop_contract  # lazy: emission helpers stay out of import time
 
         for ext in sorted(records):
