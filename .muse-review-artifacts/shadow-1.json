@@ -1,38 +1,152 @@
 {
-  "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+  "briefHash": "94f6a836fde6420c200a14a8f0ea0470e9cfaa33b7ec8f6ebb6498aad6c95e16",
   "verdict": {
-    "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+    "briefHash": "94f6a836fde6420c200a14a8f0ea0470e9cfaa33b7ec8f6ebb6498aad6c95e16",
     "repo": "swcstudiospace/swarm",
-    "pr": 164,
-    "headSha": "70a16dc710786eccc7ddb8b862a8f13a4fca11bb",
+    "pr": 211,
+    "headSha": "cd0e1a17c9d84b7b8a5f109f2d53bbe45e534534",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 5,
       "openNits": 0,
-      "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 2,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 211,
+        "headSha": "cd0e1a17c9d84b7b8a5f109f2d53bbe45e534534",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/binding_receipt.py",
+          "lineStart": 14,
+          "side": "RIGHT"
+        },
+        "title": "Receipt binds source/operation/deadline/task_id/producer/issued_at but deliberately excludes the dispatch payload, and no payload hash is verified on the read path. A verified receipt therefore authen",
+        "body": "Receipt binds source/operation/deadline/task_id/producer/issued_at but deliberately excludes the dispatch payload, and no payload hash is verified on the read path. A verified receipt therefore authenticates metadata for a payload it never signed.\n\nChain: 1) Legitimate envelope E(payload=P) is signed via bind_task(), producing a receipt R that verifies. 2) Attacker who can modify the dispatch envelope/task payload in transit or in storage (but cannot forge R) replaces P with attacker payload P' while keeping source/operation/deadline unchanged. 3) Victim calls read_binding_receipt()/require_verified_binding_receipt(), verification passes because P' is never hashed or compared, and victim dispatches/executes P' believing it is the bound dispatch.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: sign_binding_receipt discards _payload from _validate_receive_envelope and canonical_receipt_bytes signs only the 8 non-sig receipt fields (no payload field exists in RECEIPT_FIELDS)\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 211,
+        "headSha": "cd0e1a17c9d84b7b8a5f109f2d53bbe45e534534",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/binding_receipt.py",
+          "lineStart": 190,
+          "side": "RIGHT"
+        },
+        "title": "verify_binding_receipt/_verify_reason never enforce deadline or issued_at freshness: _shape_ok only requires finite numbers. An expired (or not-yet-valid/future-issued) receipt verifies forever, and s",
+        "body": "verify_binding_receipt/_verify_reason never enforce deadline or issued_at freshness: _shape_ok only requires finite numbers. An expired (or not-yet-valid/future-issued) receipt verifies forever, and signature validity is conflated with dispatch liveness.\n\nChain: 1) Attacker obtains a once-legitimate receipt R for task T (e.g. from notes_json/backup/log exposure - receipts are stored plaintext in the task row). 2) After deadline passes, attacker replays/reinserts R onto T via set_notes (or the task is simply processed late). 3) read_binding_receipt() -> require_verified_binding_receipt() returns R as verified because only HMAC, key_id, shape and task_id are checked, never now<deadline or issued_at<=deadline. 4) Downstream treats a dead dispatch binding as live authority to act.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _shape_ok checks _is_finite_number(deadline) and _is_finite_number(issued_at) only; no time.time() comparison exists in _verify_reason/read_binding_receipt despite deadline being the U32 envelope expiry\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 211,
+        "headSha": "cd0e1a17c9d84b7b8a5f109f2d53bbe45e534534",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/binding_receipt.py",
+          "lineStart": 215,
+          "side": "RIGHT"
+        },
+        "title": "Producer identity is a caller-supplied free-form string signed verbatim under a shared env key, with no binding between the authenticated key holder and the claimed producer. Any process/agent able to",
+        "body": "Producer identity is a caller-supplied free-form string signed verbatim under a shared env key, with no binding between the authenticated key holder and the claimed producer. Any process/agent able to invoke bind_task() with SWARM_BINDING_RECEIPT_KEY can mint provenance impersonating any producer for any task/envelope.\n\nChain: 1) Low-privilege agent shares the host/process environment or can call the library with key=None, resolving SWARM_BINDING_RECEIPT_KEY. 2) It calls sign_binding_receipt()/bind_task(store, victim_task, attacker_envelope, producer='a01-orchestrator'). 3) _require_non_empty only checks non-blank; the systemd key has no per-producer identity. 4) Receipt verifies under the dedicated key, so the forged provenance is indistinguishable from the real orchestrator's, and downstream trusts its source/operation/deadline binding.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _resolve_key accepts a single shared env secret for all producers and binding_receipt_key_id is a single fingerprint; no producer-to-key mapping or caller authentication is checked in bind_task/sign_binding_receipt\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 211,
+        "headSha": "cd0e1a17c9d84b7b8a5f109f2d53bbe45e534534",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/binding_receipt.py",
+          "lineStart": 280,
+          "side": "RIGHT"
+        },
+        "title": "Verification is opt-in and legacy downgrade is silent: TaskStore.get never verifies (by design), and read_binding_receipt(require=False) returns None for a task with no receipt. Deleting the receipt n",
+        "body": "Verification is opt-in and legacy downgrade is silent: TaskStore.get never verifies (by design), and read_binding_receipt(require=False) returns None for a task with no receipt. Deleting the receipt note downgrades a bound task to legacy-readable with no refusal.\n\nChain: 1) Task T is legitimately bound. 2) Attacker with notes/task-row write access (same store used by legitimate set_notes calls) removes notes_json['binding_receipt'] via set_notes/storage write, or simply creates a fresh unbound task impersonating the bound workflow. 3) Consumer using plain TaskStore.get (unchanged) sees the task normally; consumer using read_binding_receipt() default gets None and, per legacy policy, proceeds. 4) Provenance check is bypassed without breaking any signature, because absence is treated as legacy rather than tampering.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: module docstring states plain TaskStore.get is unchanged and never verifies, and read_binding_receipt raises missing-receipt only under require=True which no caller in this diff enables\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 211,
+        "headSha": "cd0e1a17c9d84b7b8a5f109f2d53bbe45e534534",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/binding_receipt.py",
+          "lineStart": 205,
+          "side": "RIGHT"
+        },
+        "title": "Public verify_binding_receipt() performs no task binding (expected_task_id=None skipped in _verify_reason). A receipt lifted from one task verifies as a standalone valid receipt for any other context ",
+        "body": "Public verify_binding_receipt() performs no task binding (expected_task_id=None skipped in _verify_reason). A receipt lifted from one task verifies as a standalone valid receipt for any other context that uses this simpler API.\n\nChain: 1) Attacker copies a valid receipt R (task_id=T-victim-legit) from a task row. 2) Attacker presents R attached to a different task/dispatch they control. 3) Consumer calling verify_binding_receipt(R) (the boolean public API) gets True because _verify_reason is called with expected_task_id=None and the task-mismatch check is skipped. 4) Cross-task replay is accepted unless the consumer happens to use read_binding_receipt/require_verified with task_id.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: test coverage shows verify_binding_receipt returns True for a well-signed receipt and task-mismatch is only exercised via read_binding_receipt, confirming the boolean API does not bind context\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "12 parts across 59 files"
+        "detail": "2 parts across 3 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 5 confidence 0.9"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -42,7 +156,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "5 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +166,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "5 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,33 +275,31 @@
         }
       ]
     },
-    "synthesisAt": 1797582242153,
-    "signature": "a002e0865cedb6003e8cb0f91e94b08b92a0463e9d737ab213d34a0bd33be9c1"
+    "synthesisAt": 1797952074806,
+    "signature": "ab3510aba8b3b0dcf1920aaf9fad96c0d2c1b6a408ca4817e6b5eb468ff28290"
   },
   "panelScore": {
-    "score": 4,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 5,
     "openNits": 0,
-    "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 2,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 2,
+    "openMajors": 0,
+    "openMinors": 7,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,22 +317,31 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/binding_receipt.py|security|Producer identity is a caller-supplied free-form string signed verbatim under a shared env key, with no binding between ",
+      "swarm/binding_receipt.py|security|Public verify_binding_receipt() performs no task binding (expected_task_id=None skipped in _verify_reason). A receipt li",
+      "swarm/binding_receipt.py|security|Receipt binds source/operation/deadline/task_id/producer/issued_at but deliberately excludes the dispatch payload, and n",
+      "swarm/binding_receipt.py|security|Verification is opt-in and legacy downgrade is silent: TaskStore.get never verifies (by design), and read_binding_receip",
+      "swarm/binding_receipt.py|security|verify_binding_receipt/_verify_reason never enforce deadline or issued_at freshness: _shape_ok only requires finite numb"
+    ],
     "incumbentOnly": [
-      "crates/gsd-nif-core/src/lib.rs|correctness|json_depth (and json_depth_bytes) returns as soon as depth exceeds MAX_INPUT_DEPTH, reporting 9 for any deeper value (e.",
-      "swarm/circuit_breaker.py|runtime|release_trial silently returns when _native is not None, leaving a half-open trial outstanding with no release. A caller",
-      "swarm/tool_audit.py|correctness|AuditLog.record validates duration_ms only with >=0, so float('inf') passes and is serialized by json.dumps as Infinity ",
-      "swarm/tool_audit.py|security|redact_payload scrubs values but never scrubs mapping keys for secret substrings. If a caller puts a secret string as a "
+      "swarm/binding_receipt.py|correctness|Trailing whitespace in a strong key bypasses the weak-key check while the unstripped key is used for signing: _resolve_k",
+      "swarm/binding_receipt.py|correctness|_shape_ok accepts any finite deadline/issued_at including negative or far-future values and int/float mixing: a receipt ",
+      "swarm/binding_receipt.py|correctness|bind_task signs then calls store.set_notes(task_id, **{BINDING_RECEIPT_FIELD: receipt}) without verifying the task exist",
+      "swarm/binding_receipt.py|correctness|read_binding_receipt treats any non-Mapping notes_json or missing task row as legacy None: row.get('notes_json') is None",
+      "swarm/binding_receipt.py|security|Missing-receipt downgrade: a present-but-invalid receipt refuses, but deleting notes.binding_receipt is indistinguishabl",
+      "swarm/binding_receipt.py|security|Unhandled OverflowError on attacker-controlled receipt numbers: _is_finite_number calls float(value) on any int, so a hu",
+      "swarm/binding_receipt.py|security|verify path leaks key-mismatch vs tampered distinction before signature check and _verify_reason returns key-mismatch wh"
     ]
   },
   "perLens": [
@@ -247,9 +368,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 5,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -261,7 +382,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-70a16dc71078",
+    "runId": "ci-swcstudiospace/swarm-211-cd0e1a17c9d8",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

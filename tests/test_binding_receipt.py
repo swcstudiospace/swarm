@@ -111,13 +111,21 @@ def test_tampered_field_refused_typed(field, value):
     assert _FIELD in str(excinfo.value)
 
 
-def test_wrong_key_refused_key_mismatch():
+def test_wrong_key_refused_tampered_no_key_probe():
+    # Signature is checked before key_id, so a wrong key (and a forged
+    # key_id) both collapse to tampered instead of probing the configured key.
     receipt = _receipt()
     assert br.verify_binding_receipt(receipt, key=_OTHER_KEY) is False
     with pytest.raises(br.BindingReceiptError) as excinfo:
         br.require_verified_binding_receipt(receipt, key=_OTHER_KEY)
     assert excinfo.value.code == ErrorCode.E_POLICY
-    assert excinfo.value.reason == "key-mismatch"
+    assert excinfo.value.reason == "tampered"
+
+    forged = _receipt()
+    forged["key_id"] = "0" * 16
+    with pytest.raises(br.BindingReceiptError) as excinfo:
+        br.require_verified_binding_receipt(forged, key=_KEY)
+    assert excinfo.value.reason == "tampered"
 
 
 def test_missing_signature_and_extra_field_refused():
@@ -219,7 +227,7 @@ def test_wrong_key_refused_on_read_path(tmp_path):
     )
     with pytest.raises(br.BindingReceiptError) as excinfo:
         br.read_binding_receipt(store, "T-bind", key=_OTHER_KEY)
-    assert excinfo.value.reason == "key-mismatch"
+    assert excinfo.value.reason == "tampered"
 
 
 def test_legacy_task_without_receipt_still_readable(tmp_path):
@@ -243,3 +251,63 @@ def test_receipt_bound_to_other_task_refused_on_read(tmp_path):
     with pytest.raises(br.BindingReceiptError) as excinfo:
         br.read_binding_receipt(store, "T-bind", key=_KEY)
     assert excinfo.value.reason == "task-mismatch"
+
+
+def test_whitespace_padded_key_is_the_stripped_key():
+    padded = b"  " + _KEY + b" \t"
+    assert br.binding_receipt_key_id(padded) == br.binding_receipt_key_id(_KEY)
+    assert _receipt(key=padded) == _receipt()
+    with pytest.raises(br.BindingReceiptError) as excinfo:
+        _receipt(key=b"  test-signing-key  ")
+    assert excinfo.value.reason == "weak-key"
+
+
+def test_negative_and_far_future_epochs_refused():
+    import hashlib, hmac
+    for kwargs in ({"issued_at": -1.0}, {"envelope": _envelope(deadline=-1.0)}):
+        with pytest.raises(br.BindingReceiptError) as excinfo:
+            _receipt(**kwargs)
+        assert excinfo.value.code == ErrorCode.E_INPUT
+    for field, value in (("deadline", -1.0), ("issued_at", 1e308)):
+        crafted = _receipt()
+        crafted[field] = value
+        crafted["sig"] = hmac.new(_KEY, br.canonical_receipt_bytes(crafted), hashlib.sha256).hexdigest()
+        assert br.verify_binding_receipt(crafted, key=_KEY) is False
+
+
+class _StubStore:
+    def __init__(self, row, *, set_notes_impl=None):
+        self._row, self._set = row, set_notes_impl
+    def get(self, task_id):
+        return self._row
+    def set_notes(self, task_id, **kv):
+        if self._set:
+            self._set(self, task_id, kv)
+
+
+@pytest.mark.parametrize("row", [None, {}, ["x"], {"notes_json": None},
+                                  {"notes_json": "x"}, {"notes_json": {"binding_receipt": None}}])
+def test_read_corrupt_notes_not_masked_as_legacy(row):
+    with pytest.raises(br.BindingReceiptError) as excinfo:
+        br.read_binding_receipt(_StubStore(row), "T-bind", key=_KEY)
+    assert excinfo.value.reason in {"missing-task", "corrupt-notes"}
+    assert br.read_binding_receipt(_StubStore({"notes_json": {}}), "T-bind", key=_KEY) is None
+
+
+def test_bind_missing_task_and_store_failures_refused(tmp_path):
+    store = _store(tmp_path)
+    with pytest.raises(br.BindingReceiptError) as excinfo:
+        br.bind_task(store, "T-missing", _envelope(), "a01-orchestrator", key=_KEY, issued_at=_ISSUED_AT)
+    assert excinfo.value.reason == "missing-task"
+
+    def _boom(_s, _t, _kv):
+        raise RuntimeError("disk on fire")
+    with pytest.raises(br.BindingReceiptError) as excinfo:
+        br.bind_task(_StubStore({"notes_json": {}}, set_notes_impl=_boom),
+                     "T-bind", _envelope(), "a01-orchestrator", key=_KEY, issued_at=_ISSUED_AT)
+    assert excinfo.value.reason == "store-error"
+    # A set_notes that silently stores nothing must not report success.
+    with pytest.raises(br.BindingReceiptError) as excinfo:
+        br.bind_task(_StubStore({"notes_json": {}}), "T-bind", _envelope(),
+                     "a01-orchestrator", key=_KEY, issued_at=_ISSUED_AT)
+    assert excinfo.value.reason == "read-back-mismatch"

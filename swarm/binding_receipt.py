@@ -66,6 +66,8 @@ _WEAK_KEYS = frozenset({
 })
 _SIG_HEX_LEN = 64
 _HEXDIGITS = frozenset("0123456789abcdef")
+# Epoch seconds must be a plausible calendar time: 1970-01-01 .. 9999-12-31.
+_MAX_EPOCH_SECONDS = 253402300799.0
 
 RECEIPT_VERSION = "swarm-binding-receipt.v1"
 #: notes_json key the receipt lives under (display: ``notes.binding_receipt``).
@@ -121,7 +123,10 @@ def _resolve_key(key: str | bytes | None) -> bytes:
             f"fail-closed: binding-receipt signing key too short (<{_MIN_KEY_LEN} bytes) "
             "or a known weak/public value",
             reason="weak-key")
-    return raw
+    # Sign/verify with the stripped key actually checked above, so a key
+    # padded with accidental whitespace (e.g. from the environment) is the
+    # same key an operator inspected, not a silently different one.
+    return stripped
 
 
 def binding_receipt_key_id(key: str | bytes | None = None) -> str:
@@ -183,12 +188,19 @@ def sign_binding_receipt(
     named_task = _require_non_empty(task_id, "task_id")
     named_producer = _require_non_empty(producer, "producer")
     source, operation, _payload, deadline = _validate_receive_envelope(envelope)
+    if not _is_epoch_seconds(deadline):
+        raise BindingReceiptError(
+            ErrorCode.E_INPUT,
+            "binding receipt deadline must be finite epoch seconds in [0, "
+            f"{_MAX_EPOCH_SECONDS:g}]",
+            task_id=named_task, reason="bad-input")
     if issued_at is None:
         issued_at = time.time()
-    if isinstance(issued_at, bool) or not isinstance(issued_at, (int, float)) \
-            or not math.isfinite(float(issued_at)):
+    if not _is_epoch_seconds(issued_at):
         raise BindingReceiptError(
-            ErrorCode.E_INPUT, "binding receipt issued_at must be finite epoch seconds",
+            ErrorCode.E_INPUT,
+            "binding receipt issued_at must be finite epoch seconds in [0, "
+            f"{_MAX_EPOCH_SECONDS:g}]",
             task_id=named_task, reason="bad-input")
     key_bytes = _resolve_key(key)
     body: dict[str, Any] = {
@@ -210,6 +222,10 @@ def _is_finite_number(value: Any) -> bool:
         and math.isfinite(float(value))
 
 
+def _is_epoch_seconds(value: Any) -> bool:
+    return _is_finite_number(value) and 0.0 <= float(value) <= _MAX_EPOCH_SECONDS
+
+
 def _shape_ok(receipt: Mapping[str, Any]) -> bool:
     if receipt.get("receipt_version") != RECEIPT_VERSION:
         return False
@@ -217,8 +233,8 @@ def _shape_ok(receipt: Mapping[str, Any]) -> bool:
         value = receipt.get(name)
         if not isinstance(value, str) or not value.strip():
             return False
-    return _is_finite_number(receipt.get("deadline")) \
-        and _is_finite_number(receipt.get("issued_at"))
+    return _is_epoch_seconds(receipt.get("deadline")) \
+        and _is_epoch_seconds(receipt.get("issued_at"))
 
 
 def _verify_reason(receipt: Any, key_bytes: bytes, expected_task_id: str | None) -> str:
@@ -230,8 +246,12 @@ def _verify_reason(receipt: Any, key_bytes: bytes, expected_task_id: str | None)
         return "missing-signature"
     if set(receipt.keys()) != RECEIPT_FIELDS or not _shape_ok(receipt):
         return "tampered"
-    if receipt.get("key_id") != hashlib.sha256(key_bytes).hexdigest()[:16]:
-        return "key-mismatch"
+    # Check the signature (format and value) before key_id: reporting
+    # key-mismatch first would leak which key_id is configured to anyone
+    # who can submit receipts, and would label a tampered receipt whose
+    # key_id was forged as a mere key mismatch, obscuring tamper evidence.
+    # Both failures are therefore collapsed to "tampered"; key-mismatch is
+    # reported only for a validly signed receipt claiming another key_id.
     if len(sig) != _SIG_HEX_LEN or any(c not in _HEXDIGITS for c in sig):
         return "tampered"
     try:
@@ -240,6 +260,8 @@ def _verify_reason(receipt: Any, key_bytes: bytes, expected_task_id: str | None)
         return "unencodable"
     if not hmac.compare_digest(sig, expected):
         return "tampered"
+    if receipt.get("key_id") != hashlib.sha256(key_bytes).hexdigest()[:16]:
+        return "key-mismatch"
     if expected_task_id is not None and receipt["task_id"].strip() != expected_task_id:
         return "task-mismatch"
     return ""
@@ -266,6 +288,36 @@ def require_verified_binding_receipt(
     return dict(receipt)
 
 
+def _notes_or_refuse(row: Any, named_task: str) -> Mapping[str, Any]:
+    """Notes mapping of a store row, refusing missing/corrupt rows typed.
+
+    Legacy is an absent receipt key in a well-formed notes mapping; a
+    missing row or a row/notes shape that is not a mapping is corruption
+    (or a missing task), never legacy.
+    """
+    if row is None:
+        named = named_task or "<missing>"
+        raise BindingReceiptError(
+            ErrorCode.E_INPUT,
+            f"binding receipt for task {named!r} field {_FIELD_DISPLAY!r}: missing-task",
+            task_id=named, reason="missing-task")
+    if not isinstance(row, Mapping) or "notes_json" not in row:
+        raise _refusal(named_task, "corrupt-notes")
+    notes = row.get("notes_json")
+    if not isinstance(notes, Mapping):
+        raise _refusal(named_task, "corrupt-notes")
+    return notes
+
+
+def _wrap_store_error(exc: Exception, named_task: str, reason: str) -> BindingReceiptError:
+    code = exc.code if isinstance(exc, SwarmError) else ErrorCode.E_POLICY
+    return BindingReceiptError(
+        code,
+        f"binding receipt for task {named_task!r} field {_FIELD_DISPLAY!r}: "
+        f"{reason} (store operation failed: {exc})",
+        task_id=named_task, reason=reason)
+
+
 def bind_task(
     store: Any, task_id: str, envelope: Mapping[str, Any], producer: str,
     *, key: str | bytes | None = None, issued_at: float | None = None,
@@ -273,13 +325,38 @@ def bind_task(
     """Sign a receipt for ``task_id`` and store it additively in its notes.
 
     Uses the existing ``TaskStore.set_notes`` merge, so every other
-    ``notes_json`` key is preserved. Signing fails before any write.
+    ``notes_json`` key is preserved. The task is checked to exist before
+    signing/writing, store failures are wrapped as ``BindingReceiptError``,
+    and the stored receipt is read back and compared before success is
+    returned — a receipt is never reported bound when nothing was stored.
     """
+    named_task = _require_non_empty(task_id, "task_id")
+    try:
+        existing = store.get(named_task)
+    except BindingReceiptError:
+        raise
+    except Exception as exc:
+        raise _wrap_store_error(exc, named_task, "missing-task") from exc
+    _notes_or_refuse(existing, named_task)
     receipt = sign_binding_receipt(
-        task_id=task_id, envelope=envelope, producer=producer,
+        task_id=named_task, envelope=envelope, producer=producer,
         issued_at=issued_at, key=key,
     )
-    store.set_notes(task_id, **{BINDING_RECEIPT_FIELD: receipt})
+    try:
+        store.set_notes(named_task, **{BINDING_RECEIPT_FIELD: receipt})
+    except BindingReceiptError:
+        raise
+    except Exception as exc:
+        raise _wrap_store_error(exc, named_task, "store-error") from exc
+    try:
+        stored_row = store.get(named_task)
+    except BindingReceiptError:
+        raise
+    except Exception as exc:
+        raise _wrap_store_error(exc, named_task, "store-error") from exc
+    stored = _notes_or_refuse(stored_row, named_task).get(BINDING_RECEIPT_FIELD)
+    if stored != receipt:
+        raise _refusal(named_task, "read-back-mismatch")
     return receipt
 
 
@@ -289,14 +366,18 @@ def read_binding_receipt(
     """Verify and return the stored receipt for ``task_id`` (the receipt read path).
 
     Legacy tasks without a receipt return ``None`` (still readable), or raise
-    ``missing-receipt`` under ``require=True``. A present-but-invalid receipt
-    always refuses typed, naming the task and field.
+    ``missing-receipt`` under ``require=True``. A present-but-invalid receipt,
+    a missing task row, or corrupt (non-mapping) notes always refuse typed,
+    naming the task and field — never a silent legacy ``None``.
     """
+    named_task = task_id.strip() if isinstance(task_id, str) else ""
     row = store.get(task_id)
-    notes = row.get("notes_json") if isinstance(row, Mapping) else None
-    receipt = notes.get(BINDING_RECEIPT_FIELD) if isinstance(notes, Mapping) else None
-    if receipt is None:
+    notes = _notes_or_refuse(row, named_task)
+    if BINDING_RECEIPT_FIELD not in notes:
         if require:
-            raise _refusal(task_id.strip(), "missing-receipt")
+            raise _refusal(named_task, "missing-receipt")
         return None
-    return require_verified_binding_receipt(receipt, key=key, task_id=task_id)
+    receipt = notes.get(BINDING_RECEIPT_FIELD)
+    if receipt is None:
+        raise _refusal(named_task, "corrupt-notes")
+    return require_verified_binding_receipt(receipt, key=key, task_id=named_task or None)
