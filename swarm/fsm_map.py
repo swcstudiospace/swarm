@@ -124,10 +124,12 @@ ALLOWLIST: frozenset[tuple[str, str, str, str]] = frozenset(
 #: `loop_contract` / `scheduler_ports` entry points). The lifecycle test
 #: pins this dict equal to `lifecycle.WAIT_KIND_STATES`. `TABLE_VERSION`
 #: does not bump: `MAPPING` rows are unchanged. A snapshot of a
-#: `waiting` row always records its kind (F-3): a kind, or explicit
-#: `None` for a genuinely unsorted wait -- a kind-less (two-key)
-#: snapshot records neither and `restore_state` refuses it rather than
-#: collapsing a kind-scoped run to legacy `waiting`.
+#: `waiting` row always records its concrete kind (F-3/F-8): neither a
+#: kind-less (two-key) snapshot nor an explicit ``wait_kind=None``
+#: snapshot is accepted by `restore_state`, and `persist_state`
+#: refuses to mint either -- both would collapse a kind-scoped run to
+#: legacy `waiting`, where any caller-asserted kind's direct
+#: resolution is accepted and no per-kind deadline exists (F-9).
 WAIT_KIND_RUN_STATES: dict[str, str] = {
     state.removeprefix("waiting_"): state
     for state in sorted(RUN_STATES)
@@ -227,9 +229,14 @@ def _resolve_wait_kind(wait_kind: Any = None, run_state: Any = None) -> str | No
             raise ValueError(f"unknown wait_kind {_safe_repr(wait_kind)}; known: {sorted(WAIT_KIND_RUN_STATES)}")
     run_kind = None
     if run_state is not None:
-        run_kind = _canon(run_state, _RUN_STATE_KIND)
-        if run_kind is None:
+        # `_canon` over a dict yields its keys (the run-state strings,
+        # e.g. 'waiting_bus'); translate that state key to its kind
+        # ('bus') -- returning the key itself would store/compare
+        # 'waiting_bus' as if it were a kind (F-6/F-7).
+        run_state_key = _canon(run_state, _RUN_STATE_KIND)
+        if run_state_key is None:
             raise ValueError(f"run_state {_safe_repr(run_state)} is not a wait-kind run state; known: {sorted(WAIT_KIND_RUN_STATES.values())}")
+        run_kind = _RUN_STATE_KIND[run_state_key]
     if kind is not None and run_kind is not None and kind != run_kind:
         raise ValueError(f"conflicting wait_kind {_safe_repr(kind)} and run_state {_safe_repr(run_state)}")
     return kind or run_kind
@@ -272,10 +279,14 @@ _MISSING: Any = object()
 def persist_state(task_state: Any, *, wait_kind: Any = None, run_state: Any = None) -> dict[str, Any]:
     """Persist ``(table_version, task_state)`` for restart, plus ``wait_kind``
     when the run is in a wait-kind state (or equivalently via ``run_state``).
-    JSON-serializable. A snapshot of a `waiting` row always records the
-    kind (F-3): a kind, or explicit ``None`` when genuinely unsorted --
-    never a missing key, which would not record which (pin ``wait_kind``
-    to preserve a kind-scoped run instead of collapsing it to legacy)."""
+    JSON-serializable. A snapshot of a `waiting` row always records a
+    concrete kind (F-3/F-8): pin ``wait_kind`` (or the equivalent
+    ``run_state``) to preserve a kind-scoped run. Refuses (``ValueError``)
+    to mint a kind-less or explicit-``None`` waiting snapshot -- either
+    form restores to legacy `waiting`, where any caller-asserted kind's
+    direct resolution is accepted and `wait_deadline_s` has no single
+    deadline to re-derive (F-9); genuinely unsorted callers must refine
+    to a kind before persisting."""
     name = _plain(task_state)
     if name is None or name not in MAPPING:
         raise ValueError(f"unknown task_state {_safe_repr(task_state)}; known: {sorted(MAPPING)}")
@@ -285,7 +296,10 @@ def persist_state(task_state: Any, *, wait_kind: Any = None, run_state: Any = No
     if kind is not None:
         record["wait_kind"] = kind
     elif MAPPING[name]["run"] == "waiting":
-        record["wait_kind"] = None
+        raise ValueError(
+            f"task_state {name!r} is a 'waiting' row and requires a concrete "
+            "wait_kind/run_state to persist; a kind-less or explicit-None "
+            "snapshot would collapse a kind-scoped wait to legacy 'waiting'")
     return record
 
 
@@ -296,12 +310,13 @@ def restore_state(record: Mapping[str, Any]) -> dict[str, str]:
     unknown ``task_state``/``wait_kind`` with ``ValueError``; never assumes
     the current code's table still matches the persisted one. A pinned
     ``wait_kind`` (or wait-kind ``run_state``) restores the kind state
-    rather than collapsing to legacy ``waiting``; an explicit
-    ``wait_kind=None`` restores plain legacy ``waiting`` (a recorded
-    unsorted wait). A kind-less (legacy two-key) snapshot of a
-    ``waiting`` row records neither and refuses (F-3): it cannot tell
-    unsorted from kind-scoped, so restoring it would collapse a
-    kind-scoped run to resume-with-any-kind legacy ``waiting``.
+    rather than collapsing to legacy ``waiting``. A kind-less (legacy
+    two-key) snapshot of a ``waiting`` row -- and equally a fabricated
+    explicit ``wait_kind=None`` snapshot, which is indistinguishable
+    from one (F-45: records carry no digest/authentication) -- refuses
+    (F-3/F-8): restoring either would collapse a kind-scoped run to
+    resume-with-any-caller-asserted-kind legacy ``waiting``, which
+    also has no per-kind deadline to re-derive on restart (F-9).
     """
     if not isinstance(record, Mapping):
         raise ValueError(f"persisted state must be a mapping, got {type(record).__name__}")
@@ -321,14 +336,17 @@ def restore_state(record: Mapping[str, Any]) -> dict[str, str]:
         raise ValueError(f"unknown task_state {_safe_repr(task_raw)}; known: {sorted(MAPPING)}")
     raw_kind = record.get("wait_kind", _MISSING)
     kind = _resolve_wait_kind(None if raw_kind is _MISSING else raw_kind, record.get("run_state"))
-    # F-3: a kind-less snapshot of a waiting row is ambiguous (unsorted
-    # vs kind-scoped -- persist_state did not record which); refuse it
-    # rather than collapsing a kind-scoped run to legacy `waiting`.
-    if kind is None and raw_kind is _MISSING and MAPPING[name]["run"] == "waiting":
+    # F-3/F-8/F-9: a waiting row with no concrete kind -- kind-less
+    # (raw_kind missing) or fabricated explicit wait_kind=None, which
+    # unauthenticated records cannot distinguish -- refuses rather
+    # than collapsing a kind-scoped run to legacy `waiting` (any-kind
+    # direct resolution, no per-kind deadline). `_require_waiting_row`
+    # in readiness() covers the kind-on-non-waiting case.
+    if kind is None and MAPPING[name]["run"] == "waiting":
         raise ValueError(
-            "kind-less snapshot of a 'waiting' row is ambiguous (unsorted vs "
-            "kind-scoped) and refuses to restore to legacy 'waiting'; "
-            "re-persist with wait_kind pinned (or explicit None if unsorted)")
+            "snapshot of a 'waiting' row without a concrete wait_kind/run_state "
+            "refuses to restore to legacy 'waiting' (kind-less and explicit-None "
+            "forms alike); re-persist with wait_kind pinned")
     # F-45: no snapshot_digest. An unauthenticated SHA-256 over the public
     # (version, task_state, wait_kind) fields binds nothing -- any caller
     # able to craft a record can mint a valid digest (or call

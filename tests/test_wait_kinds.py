@@ -257,11 +257,18 @@ def test_deadline_exotic_values_and_single_kind_isolation():
         def __eq__(self, other): return True
 
     assert wait_deadline_s("bus", {_HostileKey("plane"): 999.0}) == validated_wait_deadlines()["bus"]
-    # F-4: the hash cross-check (hash("bus") != hash("plane") for plain
+    # F-4/F-1: the hash cross-check (hash("bus") != hash("plane") for plain
     # "plane") refuses this key as exotic for its own plain kind too;
     # canonicalisation matches by plain value only and never consults
     # the caller's __eq__, so the bus result above holds whoever is
     # checked first and a lying __eq__ cannot alias "bus".
+    # Distinct refusal semantics, deliberately: a single-kind lookup
+    # (wait_deadline_s) skips every key that does not canonicalise to
+    # the queried kind -- exotic keys included, exactly like an
+    # unrelated kind's invalid override (F-9 isolation above) -- so it
+    # returns the queried kind's default; the whole-config validator
+    # (validated_wait_deadlines) instead refuses any non-canonical key
+    # anywhere in the config. Same key, different contracts.
     assert wait_deadline_s("plane", {_HostileKey("plane"): 999.0}) == validated_wait_deadlines()["plane"]
     with pytest.raises(SwarmError):
         validated_wait_deadlines({_HostileKey("plane"): 999.0})
@@ -382,17 +389,26 @@ def test_snapshot_restore_preserves_wait_kind():
         with pytest.raises(SwarmError):
             next_state(restored["run"], KINDS[kind][1])
     assert fsm_map.persist_state("BLOCKED", run_state="waiting_bus")["wait_kind"] == "bus"
+    # F-6/F-7: a matching wait_kind/run_state pair agrees on the kind.
+    assert fsm_map.persist_state("BLOCKED", wait_kind="bus", run_state="waiting_bus")["wait_kind"] == "bus"
+    assert fsm_map.restore_state({"table_version": fsm_map.TABLE_VERSION, "task_state": "BLOCKED",
+                                  "wait_kind": "bus", "run_state": "waiting_bus"})["run"] == "waiting_bus"
     assert fsm_map.restore_state({"table_version": fsm_map.TABLE_VERSION,
                                   "task_state": "BLOCKED", "run_state": "waiting_bus"})["run"] == "waiting_bus"
-    # F-3: waiting-row snapshots always record the kind (explicit None
-    # when genuinely unsorted, restoring to plain legacy `waiting`); a
-    # legacy kind-less two-key snapshot is ambiguous and refuses rather
-    # than collapsing a kind-scoped wait to legacy `waiting`.
-    assert fsm_map.persist_state("BLOCKED") == {
-        "table_version": fsm_map.TABLE_VERSION, "task_state": "BLOCKED", "wait_kind": None}
-    assert fsm_map.restore_state(
-        {"table_version": fsm_map.TABLE_VERSION, "task_state": "BLOCKED",
-         "wait_kind": None})["run"] == "waiting"
+    # F-9: the restored kind state re-derives its per-kind deadline.
+    assert wait_deadline_s(
+        fsm_map.restore_state(fsm_map.persist_state("BLOCKED", run_state="waiting_bus"))["run"]
+    ) == validated_wait_deadlines()["bus"]
+    # F-3/F-8: waiting-row snapshots always record a concrete kind; a
+    # kind-less two-key snapshot and a fabricated explicit-None snapshot
+    # alike refuse rather than collapsing a kind-scoped wait to legacy
+    # `waiting` (any caller-asserted kind's direct resolution, no deadline).
+    with pytest.raises(ValueError):
+        fsm_map.persist_state("BLOCKED")
+    with pytest.raises(ValueError):
+        fsm_map.restore_state(
+            {"table_version": fsm_map.TABLE_VERSION, "task_state": "BLOCKED",
+             "wait_kind": None})
     with pytest.raises(ValueError):
         fsm_map.restore_state(
             {"table_version": fsm_map.TABLE_VERSION, "task_state": "BLOCKED"})

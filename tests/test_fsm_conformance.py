@@ -206,21 +206,24 @@ def test_seeded_walks_are_deterministic():
 
 @pytest.mark.parametrize("task_state", sorted(FSM_TARGETS))
 def test_restart_fixture_re_derives_identical_readiness(task_state):
-    # F-3: non-waiting rows keep the legacy two-key form; waiting rows
-    # always record wait_kind (a kind, or explicit None when unsorted)
-    # so restore never guesses unsorted-vs-kind-scoped.
-    saved = fsm_map.persist_state(task_state)
-    expected_saved = {"table_version": "1", "task_state": task_state}
+    # F-3/F-8: non-waiting rows keep the legacy two-key form; waiting rows
+    # require a concrete wait_kind -- kind-less/explicit-None snapshots
+    # refuse to persist or restore rather than collapsing to legacy.
     if fsm_map.MAPPING[task_state]["run"] == "waiting":
-        expected_saved["wait_kind"] = None
-    assert saved == expected_saved
-    restored = fsm_map.restore_state(json.loads(json.dumps(saved)))
-    assert restored == fsm_map.readiness(task_state) == fsm_map.MAPPING[task_state]
-    if fsm_map.MAPPING[task_state]["run"] == "waiting":
+        with pytest.raises(ValueError):
+            fsm_map.persist_state(task_state)
+        with pytest.raises(ValueError):
+            fsm_map.restore_state(json.loads(json.dumps(
+                {"table_version": "1", "task_state": task_state, "wait_kind": None})))
         kind_saved = fsm_map.persist_state(task_state, wait_kind="bus")
         assert kind_saved == {"table_version": "1", "task_state": task_state, "wait_kind": "bus"}
         assert fsm_map.restore_state(json.loads(json.dumps(kind_saved))) == fsm_map.readiness(
             task_state, wait_kind="bus")
+        return
+    saved = fsm_map.persist_state(task_state)
+    assert saved == {"table_version": "1", "task_state": task_state}
+    restored = fsm_map.restore_state(json.loads(json.dumps(saved)))
+    assert restored == fsm_map.readiness(task_state) == fsm_map.MAPPING[task_state]
     assert fsm_map.restore_state(json.loads(json.dumps(saved))) == fsm_map.restore_state(dict(saved))
 
 
@@ -340,13 +343,18 @@ def test_restart_snapshot_preserves_wait_kind():
     saved = fsm_map.persist_state("BLOCKED", wait_kind="bus")
     assert saved == {"table_version": "1", "task_state": "BLOCKED", "wait_kind": "bus"}
     assert fsm_map.restore_state(json.loads(json.dumps(saved)))["run"] == "waiting_bus"
-    # F-3: waiting-row snapshots always record the kind (explicit None
-    # when genuinely unsorted, restoring to plain `waiting`); a legacy
-    # kind-less two-key snapshot is ambiguous and refuses.
-    assert fsm_map.persist_state("BLOCKED") == {
-        "table_version": "1", "task_state": "BLOCKED", "wait_kind": None}
-    assert fsm_map.restore_state(
-        {"table_version": "1", "task_state": "BLOCKED", "wait_kind": None})["run"] == "waiting"
+    # F-3/F-8/F-9: waiting-row snapshots always record a concrete kind;
+    # a kind-less two-key snapshot and a fabricated explicit-None one
+    # alike refuse, so a restored wait keeps its kind state and deadline.
+    # F-6/F-7: run_state resolves to its kind, matching pairs agree.
+    assert fsm_map.persist_state("BLOCKED", run_state="waiting_bus")["wait_kind"] == "bus"
+    assert fsm_map.persist_state(
+        "BLOCKED", wait_kind="bus", run_state="waiting_bus")["wait_kind"] == "bus"
+    with pytest.raises(ValueError):
+        fsm_map.persist_state("BLOCKED")
+    with pytest.raises(ValueError):
+        fsm_map.restore_state(
+            {"table_version": "1", "task_state": "BLOCKED", "wait_kind": None})
     with pytest.raises(ValueError):
         fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED"})
     with pytest.raises(ValueError):

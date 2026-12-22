@@ -256,7 +256,10 @@ def wait_deadline_s(wait_kind: str | RunState, overrides: object = None) -> floa
     """Configured deadline (seconds) for a wait kind (`"bus"`), its run
     state enum, or that state's string value (`"waiting_bus"` — the form
     persisted states arrive in). Legacy unsorted `waiting` (enum or
-    string) has no single deadline and refuses."""
+    string) has no single deadline and refuses. Single-kind lookup
+    skips override keys that do not canonicalise to the queried kind
+    (exotic keys included); `validated_wait_deadlines` instead refuses
+    any non-canonical key in the whole config (F-1)."""
     kind = _canonical_wait_kind(wait_kind)
     if kind is None:
         raise SwarmError(ErrorCode.E_CONTRACT,
