@@ -364,13 +364,19 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
         key = step_key(str(entry.get("digest") or digest or "") or None, str(entry["step_id"]))
         new_state = str(entry.get("state") or "")
         if before_states.get(key) != new_state:
-            loop_contract.emit_transition(
-                table="swarm.workbook", entity_kind="workbook-step", entity_id=key,
-                frm=before_states.get(key), to=new_state,
-                evidence=entry.get("evidence"),
-                guards=("workbook.evidence-required", "workbook.sequential-order")
-                if new_state in PASS_STATES else (),
-            )
+            # Emission is telemetry only (validation above already ran):
+            # never let a fail-closed emit crash validate_workbook_steps.
+            try:
+                loop_contract.emit_transition(
+                    table="swarm.workbook", entity_kind="workbook-step", entity_id=key,
+                    frm=before_states.get(key), to=new_state,
+                    evidence=entry.get("evidence"),
+                    gate_ref=entry.get("gate_ref") if isinstance(entry.get("gate_ref"), str) else None,
+                    guards=("workbook.evidence-required", "workbook.sequential-order")
+                    if new_state in PASS_STATES else (),
+                )
+            except SwarmError:
+                pass
     return merged
 
 

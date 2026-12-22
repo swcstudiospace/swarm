@@ -9,9 +9,10 @@
  *   positionals are refused with E-INPUT, exit 2);
  * - the twin must resolve (realpath, no symlink escape) to exactly
  *   ROOT/scripts/orch_scorecard_v2.py and is opened O_NOFOLLOW; the
- *   child is spawned from the opened fd (/dev/fd/N, POSIX) so a swap
- *   between check and spawn cannot substitute another script. Where
- *   /dev/fd is unavailable the checked realpath is spawned directly.
+ *   child is spawned from the opened fd (/dev/fd/N, POSIX, passed
+ *   through stdio so it is inherited) so a swap between check and
+ *   spawn cannot substitute another script. Where /dev/fd is
+ *   unavailable this fails closed instead of spawning by pathname.
  */
 import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, fstatSync, openSync, realpathSync } from "node:fs";
@@ -69,13 +70,12 @@ if (!fstatSync(fd).isFile()) {
   fail("E-POLICY", `orch_scorecard_v2: Python twin is not a regular file: ${realTwin}`);
 }
 const fdPath = `/dev/fd/${fd}`;
-let scriptPath = realTwin;
-let env = process.env;
-if (existsSync(fdPath)) {
-  scriptPath = fdPath;
-  env = { ...process.env, PYTHONPATH: [ROOT, process.env.PYTHONPATH ?? ""].filter(Boolean).join(":") };
+if (!existsSync(fdPath)) {
+  closeSync(fd);
+  fail("E-POLICY", `orch_scorecard_v2: /dev/fd unavailable for checked twin: ${fdPath}`);
 }
-const r = spawnSync("python3", [scriptPath, ...argv], { cwd: process.cwd(), stdio: "inherit", env });
+const env = { ...process.env, PYTHONPATH: [ROOT, process.env.PYTHONPATH ?? ""].filter(Boolean).join(":") };
+const r = spawnSync("python3", [fdPath, ...argv], { cwd: process.cwd(), stdio: ["inherit", "inherit", "inherit", fd], env });
 closeSync(fd);
 if (r.error) {
   fail("E-DEP", `orch_scorecard_v2: failed to spawn Python twin: ${String(r.error)}`);

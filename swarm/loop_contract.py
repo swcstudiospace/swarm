@@ -458,7 +458,7 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
     disagrees with the live tables or its mapping names unknown states."""
     reg = registry if registry is not None else load_registry()
     fresh = extract_tables()
-    if isinstance(reg.get("guards"), dict) and reg["guards"] != GUARD_CATALOGUE:
+    if reg.get("guards") != GUARD_CATALOGUE:
         raise SwarmError(ErrorCode.E_CONTRACT,
                          "registry guards drifted from the hardcoded GUARD_CATALOGUE; "
                          "regenerate with scripts/_gen_loop_contract_registry.py")
@@ -649,6 +649,14 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     if ev["contract"] != CONTRACT_NAME or ev["kind"] != "transition":
         raise SwarmError(ErrorCode.E_CONTRACT, f"not a {CONTRACT_NAME} transition event: {ev.get('contract')!r}/{ev.get('kind')!r}")
     entry = table_entry(str(ev["table"]), registry)
+    fresh_entry = extract_tables().get(str(ev["table"]))
+    if fresh_entry is None or entry != fresh_entry:
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"registry table {ev['table']} drifted from code; refusing to validate "
+            "against an unverified registry (stripped/altered edge_guards included)",
+            table=str(ev["table"]),
+        )
     if ev["table_version"] != entry["version"] or ev["table_digest"] != entry["digest"]:
         raise SwarmError(
             ErrorCode.E_CONTRACT,
@@ -715,10 +723,16 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
             )
     if edge_guard == "workbook.waived-requires-gate-ref":
         gate_ref = ev.get("gate_ref")
-        if not (isinstance(gate_ref, str) and gate_ref.strip()):
+        # Lookup, not mere presence: the ref must name a known gate
+        # (union of taskstore.GATES_BY_RISK; kept local to avoid an
+        # import cycle). A fabricated string naming no known gate
+        # is not gate authorization.
+        tokens = set(re.split(r"[^a-z]+", gate_ref.strip().lower())) if isinstance(gate_ref, str) else set()
+        if not (tokens & frozenset({"review", "quality", "security", "release"})):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"loop transition {frm!r} -> {to!r} in {ev['table']} requires a gate ref "
+                f"naming a known gate (review/quality/security/release), got {gate_ref!r} "
                 f"(guard {edge_guard!r})",
                 table=str(ev["table"]), guard=edge_guard,
             )

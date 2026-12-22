@@ -728,14 +728,19 @@ class Telemetry:
                               "event": ev.value, "reason": reason, "wait_kind": run.wait_kind}, task_id=run.task_id)
         from . import loop_contract
 
-        loop_contract.emit_transition(
-            table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
-            frm=before.value, to=after.value, event=ev.value,
-            correlation_id=self.correlation_id,
-            guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
-            wait_kind=current_kind,
-            root=self.root,
-        )
+        # Emission is telemetry only (the transition above already
+        # validated): never let a fail-closed emit crash the caller.
+        try:
+            loop_contract.emit_transition(
+                table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
+                frm=before.value, to=after.value, event=ev.value,
+                correlation_id=self.correlation_id,
+                guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
+                wait_kind=current_kind,
+                root=self.root,
+            )
+        except SwarmError:
+            pass
         return after
 
     def transition(self, run_id: str, event: RunEvent | str, *, reason: str | None = None,

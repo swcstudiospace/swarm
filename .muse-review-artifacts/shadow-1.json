@@ -1,1 +1,58 @@
-{}
+{
+  "briefHash": "09f270e10ad46dd42cfa69348939418d1f7bc935de0742b3477d6c3f6bff2653",
+  "verdict": {
+    "briefHash": "09f270e10ad46dd42cfa69348939418d1f7bc935de0742b3477d6c3f6bff2653",
+    "repo": "swcstudiospace/swarm",
+    "pr": 187,
+    "headSha": "0153f2ec9588f6d0b2d7c9f7686de4e80a9f2e45",
+    "round": 1,
+    "score": {
+      "score": 3.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 3,
+      "openNits": 0,
+      "minorDeduction": 1.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [],
+    "panelComplete": false,
+    "gateEligible": false
+  },
+  "panelScore": {
+    "score": 3.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 1,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 5,
+    "openNits": 1,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "diff": {
+    "agreed": [],
+    "panelOnly": [],
+    "incumbentOnly": []
+  }
+}

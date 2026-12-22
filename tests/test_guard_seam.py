@@ -119,8 +119,8 @@ def test_real_emit_and_validate_refuse_waive_without_gate_ref():
         assert excinfo.value.code == ErrorCode.E_CONTRACT
         gated = loop_contract.emit_transition(
             table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
-            frm="active", to="waived-by-gate", gate_ref="gate-1")
-        assert gated is not None and gated["gate_ref"] == "gate-1" and len(captured) == 1
+            frm="active", to="waived-by-gate", gate_ref="quality")
+        assert gated is not None and gated["gate_ref"] == "quality" and len(captured) == 1
         loop_contract.validate_event(gated)
     finally:
         loop_contract.set_sink(None)
@@ -374,3 +374,29 @@ def test_greedy_walk_allows_revisiting_states():
     assert result["status"] == "terminal"
     assert result["path"].count("active") >= 2
     assert len(result["guards"]) == len(result["path"]) - 1
+
+
+def test_validate_event_rejects_stripped_edge_guards_and_fabricated_gate():
+    # F-16/F-18: stripped guards or a gate_ref naming no known gate fail closed.
+    import copy
+    crafted = copy.deepcopy(loop_contract.load_registry())
+    crafted["tables"]["swarm.workbook"]["edge_guards"] = []
+    ev = loop_contract.build_transition_event(
+        table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+        frm="active", to="waived-by-gate", gate_ref="quality")
+    with pytest.raises(SwarmError):
+        loop_contract.validate_event(ev, crafted)
+    fabricated = loop_contract.build_transition_event(
+        table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+        frm="active", to="waived-by-gate", gate_ref="gate-1")
+    with pytest.raises(SwarmError):
+        loop_contract.validate_event(fabricated)
+
+
+def test_validate_registry_rejects_non_dict_guards():
+    # F-19: a non-dict guards section cannot skip the drift check.
+    import copy
+    crafted = copy.deepcopy(loop_contract.load_registry())
+    crafted["guards"] = ["quality"]
+    with pytest.raises(SwarmError):
+        loop_contract.validate_registry(crafted)
