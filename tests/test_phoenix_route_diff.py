@@ -32,31 +32,96 @@ def _canon(path: str) -> str:
     return path
 
 
+# Phoenix route macros that carry a quoted path (`live` is a GET).
+_ROUTE_MACROS = r"(get|post|delete|put|patch|live)"
+# Macros that expand to many routes without a single quoted verb+path line;
+# seeing one must fail loudly instead of silently under-counting.
+_UNPARSED_ROUTE_MACROS = ("resources", "forward", "match")
+
+
+def _code_only(line: str) -> str:
+    # Blank string contents and drop any trailing comment so `do`/`end`
+    # block counting never sees keywords inside paths or prose.
+    # (`pipe_through` lines carry no path and register no route on their own.)
+    return re.sub(r'"(?:\\.|[^"\\])*"', '""', line).split("#", 1)[0]
+
+
 def phoenix_routes() -> set[tuple[str, str]]:
     routes: set[tuple[str, str]] = set()
-    prefix = ""
-    for line in ROUTER.read_text().splitlines():
-        scope = re.search(r'scope\s+"([^"]*)"', line)
-        if scope:
-            prefix = scope.group(1)
-        verb = re.search(rf"\b{_VERBS}\s+\"([^\"]+)\"", line)
+    scopes: list[tuple[str, int]] = []  # (prefix, block depth before its `do`)
+    depth = 0
+    pending: str | None = None  # a verb whose quoted path is on a later line
+    for raw in ROUTER.read_text().splitlines():
+        code = _code_only(raw)
+        candidate = raw if pending is None else pending + " " + raw.strip()
+        verb = re.search(rf"^\s*{_ROUTE_MACROS}\s+\"([^\"]+)\"", candidate)
         if verb:
-            base = "" if prefix in ("", "/") else prefix.rstrip("/")
-            routes.add((verb.group(1).upper(), _canon(base + verb.group(2))))
+            prefix = "".join(p.rstrip("/") for p, _ in scopes)
+            method = "GET" if verb.group(1) == "live" else verb.group(1).upper()
+            routes.add((method, _canon(prefix + verb.group(2))))
+            pending = None
+        elif pending is not None:
+            pending = candidate
+        elif re.match(rf"\s*{_ROUTE_MACROS}\s*$", raw.strip()):
+            pending = raw.strip()
+        elif re.match(rf"\s*{_ROUTE_MACROS}\b", raw):
+            raise AssertionError(f"unparsed Phoenix route macro (expected a quoted path): {raw.strip()}")
+        elif (unparsed := re.match(rf"\s*({'|'.join(_UNPARSED_ROUTE_MACROS)})\b", raw)):
+            raise AssertionError(f"unparsed Phoenix route macro {unparsed.group(1)!r} expands to many routes: {raw.strip()}")
+        if (scope := re.search(r'scope\s+"([^"]*)"', raw)) and re.search(r"\bdo\b", code):
+            scopes.append((scope.group(1), depth))
+        depth += len(re.findall(r"\bdo\b", code)) - len(re.findall(r"\bend\b", code))
+        while scopes and depth <= scopes[-1][1]:
+            scopes.pop()
+        if depth < 0:
+            raise AssertionError(f"unbalanced `end` in router.ex at: {raw.strip()}")
+    if pending is not None:
+        raise AssertionError(f"Phoenix route verb without a quoted path: {pending}")
+    if scopes or depth != 0:
+        raise AssertionError(f"unbalanced scope/do/end blocks in router.ex (depth={depth}, open scopes={scopes})")
     for sock in re.finditer(r'socket\s+"([^"]+)"', ENDPOINT.read_text()):
         routes.add(("WS", _canon(sock.group(1))))
     return routes
 
 
+def _balanced_args(text: str, open_paren: int) -> str:
+    # The argument text of the call whose `(` is at open_paren, string-aware.
+    depth, i = 0, open_paren
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            i += 1
+            while i < len(text) and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren + 1 : i]
+        i += 1
+    raise AssertionError("unbalanced parentheses in a Rust .route(...) call")
+
+
 def rust_routes() -> set[tuple[str, str]]:
     # Production registrations only: stop at the first #[cfg(test)] module.
     prod = RUST_LIB.read_text().split("#[cfg(test)]", 1)[0]
-    routes = {
-        (m.group(2).upper(), _canon(m.group(1)))
-        for m in re.finditer(
-            rf'\.route\(\s*"([^"]+)"\s*,\s*{_VERBS}\s*\(', prod, re.S
-        )
-    }
+    for macro in ("nest", "route_service", "fallback_service", "fallback"):
+        if re.search(rf"\.{macro}\s*\(", prod):
+            raise AssertionError(f"unparsed axum .{macro}(...) registration hides routes from this inventory")
+    routes: set[tuple[str, str]] = set()
+    for m in re.finditer(r"(?:\.|::)route\s*\(", prod):
+        args = _balanced_args(prod, m.end() - 1)
+        path = re.match(r'\s*"([^"]+)"\s*,', args)
+        if not path:
+            raise AssertionError(f"Rust route without a literal path (cannot inventory): .route({args[:80]}...)")
+        # Every verb call in the handler argument counts: direct get(h),
+        # post(handler), and chaining such as get(h).post(h2) each register.
+        verbs = re.findall(rf"\b{_VERBS}\s*\(", args[path.end() :])
+        if not verbs:
+            raise AssertionError(f"Rust .route({path.group(1)!r}, ...) has no get/post/... handler to inventory: {args[:80]}")
+        for verb in verbs:
+            routes.add((verb.upper(), _canon(path.group(1))))
     return routes
 
 

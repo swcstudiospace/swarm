@@ -94,29 +94,41 @@ defmodule SwarmControl.NifLifecycleTest do
                     %{state: :ready}}
   end
 
-  test "real NIF surface: loaded version passes the Boot handshake, absent NIF fails closed" do
-    case Projects.version() do
-      {:ok, payload} ->
-        # NIF built and loaded (CI with the Rustler artifact): the call-ok
-        # stage must satisfy the same handshake boot requires.
-        assert Boot.validate_version(payload) == :ok
-        assert Boot.validate(allow_native_unavailable: true) == :ok
+  # Scoped to the Projects.version/0 call only: a raised :nif_not_loaded
+  # there is the absent-NIF branch, while an ErlangError from any later
+  # assertion (or from Native.version/0 itself) must fail this test.
+  defp safe_projects_version do
+    try do
+      Projects.version()
+    rescue
+      ErlangError -> {:raised, :nif_not_loaded}
+    end
+  end
 
-      {:error, message} ->
+  test "real NIF surface: loaded version passes the Boot handshake, absent NIF fails closed" do
+    case safe_projects_version() do
+      {:ok, payload} ->
+        # NIF built and loaded (CI with the Rustler artifact): the direct
+        # Native.version/0 call must succeed and decode to the very payload
+        # Projects.version/0 returned, and boot without any allowance must
+        # pass the handshake on it.
+        assert {:ok, json} = Native.version()
+        assert Jason.decode!(json) == payload
+        assert Boot.validate_version(payload) == :ok
+        assert Boot.validate([]) == :ok
+
+      {:error, message} when is_binary(message) ->
         # NIF absent: version surfaces as a typed unavailable error, boot
         # stays fail-closed without the allowance and usable with it.
-        assert is_binary(message)
         assert {:error, {:version_unavailable, _}} = Boot.validate([])
 
         assert Boot.validate(allow_native_unavailable: true) == :ok
         assert_raise ErlangError, fn -> Native.version() end
+
+      {:raised, :nif_not_loaded} ->
+        assert {:error, {:version_unavailable, _}} = Boot.validate([])
+        assert Boot.validate(allow_native_unavailable: true) == :ok
     end
-  rescue
-    # The Rustler stub raises :erlang.nif_error(:nif_not_loaded), which
-    # Projects.version/0 may let escape depending on build state.
-    ErlangError ->
-      assert {:error, {:version_unavailable, _}} = Boot.validate([])
-      assert Boot.validate(allow_native_unavailable: true) == :ok
   end
 
   test "error surfaces typed: handshake mismatch and malformed probe results degrade with their reason" do
