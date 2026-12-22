@@ -332,3 +332,44 @@ def test_reply_errors_match_guest_messages(raw, message):
         decode_reply_wire(raw)
     assert str(excinfo.value) == message
     assert excinfo.value.code == "E-CONTRACT"
+
+
+def test_duplicate_keys_are_invalid_json():
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        decode_request(b'{"mode": "list", "mode": "history"}')
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"
+    with pytest.raises(OrchStatusCodecError) as nested:
+        decode_request(b'{"tasks": [{"task_id": "T", "task_id": "U"}]}')
+    assert str(nested.value) == "E-INPUT: invalid JSON"
+    with pytest.raises(OrchStatusCodecError) as replied:
+        decode_reply_wire(b'{"exit_code": 0, "exit_code": 1, "stdout": "x"}')
+    assert str(replied.value) == "E-CONTRACT: reply is not valid JSON"
+
+
+def test_missing_correlation_and_history_task_are_bad_fields():
+    with pytest.raises(OrchStatusCodecError) as corr:
+        decode_request({k: v for k, v in LIST_REQUEST.items() if k != "correlation"})
+    assert str(corr.value) == "E-INPUT: request field correlation is missing or has the wrong type"
+    history = {k: v for k, v in HISTORY_REQUEST["history"].items() if k != "task"}
+    with pytest.raises(OrchStatusCodecError) as task:
+        decode_request({**HISTORY_REQUEST, "history": history})
+    assert str(task.value) == "E-INPUT: request field history.task is missing or has the wrong type"
+
+
+def test_encode_rejects_out_of_i64_ints():
+    base = decode_request(LIST_REQUEST)
+    for change in (
+        {"events": 2**63},
+        {"now_wall": 2**63},
+        {"event_walls": (("T-A", (2**63,)),)},
+        {"tasks": ({"n": 2**63},)},
+    ):
+        bad = OrchStatusRequest(**{**base.__dict__, **change})
+        with pytest.raises(ValueError):
+            encode_request(bad)
+
+
+def test_large_int_walls_round_trip_byte_identical():
+    payload = {**LIST_REQUEST, "now_wall": 9007199254740993, "event_walls": {"T-A": [2**63 - 1]}}
+    raw = _wire(payload)
+    assert encode_request(decode_request(raw)) == raw

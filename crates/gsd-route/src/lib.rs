@@ -229,11 +229,21 @@ enum JsonFault {
     IntegerOutOfRange,
 }
 
+/// Parses JSON text like [`parse_json`], additionally refusing duplicate object keys.
+pub(crate) fn parse_json_no_duplicates(text: &str) -> Result<Json, SeamError> {
+    parse_json_checked_strict(text, true).map_err(|_| invalid_json())
+}
+
 fn parse_json_checked(text: &str) -> Result<Json, JsonFault> {
+    parse_json_checked_strict(text, false)
+}
+
+fn parse_json_checked_strict(text: &str, reject_duplicates: bool) -> Result<Json, JsonFault> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         pos: 0,
         overflowed: false,
+        reject_duplicates,
     };
     let value = parser.value(0).ok_or(JsonFault::Invalid)?;
     parser.skip_ws();
@@ -255,6 +265,7 @@ struct Parser<'a> {
     pos: usize,
     /// Set when an integer literal exceeds i64; parsing goes on so that a later syntax error still reports as invalid JSON.
     overflowed: bool,
+    reject_duplicates: bool,
 }
 
 impl Parser<'_> {
@@ -318,6 +329,7 @@ impl Parser<'_> {
             self.eat(b':')?;
             let value = self.value(depth + 1)?;
             match index.get(&key) {
+                Some(&at) if self.reject_duplicates => return None,
                 Some(&at) => fields[at].1 = value,
                 None => {
                     index.insert(key.clone(), fields.len());

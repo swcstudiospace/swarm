@@ -154,8 +154,18 @@ def _loads(data: bytes | str, *, code: str, utf8_message: str, json_message: str
     def _reject_constant(name: str) -> Any:
         raise ValueError(name)
 
+    def _object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, item in pairs:
+            if key in obj:
+                raise ValueError(key)
+            obj[key] = item
+        return obj
+
     try:
-        value = json.loads(text, parse_constant=_reject_constant)
+        value = json.loads(
+            text, parse_constant=_reject_constant, object_pairs_hook=_object_pairs
+        )
         return _check_i64(value)
     except (ValueError, OverflowError, RecursionError, _TooDeep):
         raise OrchStatusCodecError(code, json_message) from None
@@ -241,6 +251,8 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
     mode_text = _str_of(fields, "mode")
     agent = _str_of(fields, "agent")
     script = _str_of(fields, "script")
+    if "correlation" not in fields:
+        raise _bad_field("correlation")
     correlation_value = fields.get("correlation")
     if correlation_value is None:
         correlation: str | None = None
@@ -282,6 +294,8 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
         if not isinstance(history_value, dict):
             raise _bad_field("history")
         task_id = _str_of(history_value, "task_id", "history.task_id")
+        if "task" not in history_value:
+            raise _bad_field("history.task")
         task_value = history_value.get("task")
         if task_value is None:
             task: dict[str, Any] | None = None
@@ -349,11 +363,16 @@ def encode_request(request: OrchStatusRequest) -> bytes:
     """Render a typed request exactly as the host builder does (canonical key order).
 
     Raises ``ValueError`` on a non-finite float (``allow_nan=False``): NaN/Infinity have
-    no JSON spelling the guest parser accepts, so they must not reach the wire.
+    no JSON spelling the guest parser accepts, so they must not reach the wire. An
+    integer outside the i64 range anywhere in the request likewise fails before dumping,
+    since the guest parser rejects it as invalid JSON.
     """
-    return json.dumps(
-        _request_value(request), indent=2, ensure_ascii=True, allow_nan=False
-    ).encode("utf-8")
+    value = _request_value(request)
+    try:
+        _check_i64(value)
+    except (OverflowError, RecursionError, _TooDeep):
+        raise _input("invalid JSON") from None
+    return json.dumps(value, indent=2, ensure_ascii=True, allow_nan=False).encode("utf-8")
 
 
 def encode_reply_wire(reply: ReplyWire) -> bytes:

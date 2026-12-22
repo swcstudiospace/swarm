@@ -12,9 +12,9 @@ use gsd_codes::ErrorCode;
 
 use crate::{
     check_safe_id, count_state, empty_status, finish, history_fields, jstr, obj_get, parse_json,
-    presence_for, push_indent, push_latest, py_float, satisfied_ids, status_list, status_row,
-    to_python_json, write_str, write_value, Fields, Json, LatestRow, Reply, SeamError, StatusRow,
-    Task, MAX_JSON_DEPTH,
+    parse_json_no_duplicates, presence_for, push_indent, push_latest, py_float, satisfied_ids,
+    status_list, status_row, to_python_json, write_str, write_value, Fields, Json, LatestRow,
+    Reply, SeamError, StatusRow, Task, MAX_JSON_DEPTH,
 };
 
 /// Verdict rows of the request, keyed by task id.
@@ -85,13 +85,41 @@ fn list_of_named<'a>(
     }
 }
 
-/// A wall-clock number as `(value, was_int)`: the int spelling must survive a
-/// decode/encode round-trip, since Python's `json.dumps` renders `5` and `5.0`
-/// differently (the host may send either).
-fn wall_number(value: &Json) -> Option<(f64, bool)> {
+fn has_duplicate_keys(value: &Json) -> bool {
+    let mut stack: Vec<&Json> = vec![value];
+    while let Some(item) = stack.pop() {
+        match item {
+            Json::Obj(fields) => {
+                let mut seen = std::collections::HashSet::new();
+                for (key, child) in fields {
+                    if !seen.insert(key.as_str()) {
+                        return true;
+                    }
+                    stack.push(child);
+                }
+            }
+            Json::Arr(items) => stack.extend(items.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn reject_duplicate_keys(value: &Json) -> Result<(), SeamError> {
+    if has_duplicate_keys(value) {
+        return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
+    }
+    Ok(())
+}
+
+/// A wall-clock number as `(value, was_int, original_int)`: the int spelling must
+/// survive a decode/encode round-trip, since Python's `json.dumps` renders `5` and
+/// `5.0` differently (the host may send either), and an int beyond 2^53 has no
+/// exact f64 form to re-render from.
+fn wall_number(value: &Json) -> Option<(f64, bool, Option<i64>)> {
     match value {
-        Json::Int(number) => Some((*number as f64, true)),
-        Json::Float(number) => Some((*number, false)),
+        Json::Int(number) => Some((*number as f64, true, Some(*number))),
+        Json::Float(number) => Some((*number, false, None)),
         _ => None,
     }
 }
@@ -102,9 +130,9 @@ fn now_wall_of(fields: &[(String, Json)]) -> Result<f64, SeamError> {
     Ok(now_wall_value(fields)?.0)
 }
 
-fn now_wall_value(fields: &[(String, Json)]) -> Result<(f64, bool), SeamError> {
+fn now_wall_value(fields: &[(String, Json)]) -> Result<(f64, bool, Option<i64>), SeamError> {
     match obj_get(fields, "now_wall") {
-        None | Some(Json::Null) => Ok((0.0, false)),
+        None | Some(Json::Null) => Ok((0.0, false, None)),
         Some(value) => wall_number(value).ok_or_else(|| bad_field("now_wall")),
     }
 }
@@ -119,31 +147,42 @@ fn event_walls_of(fields: &[(String, Json)]) -> Result<Vec<(String, Vec<f64>)>, 
 /// Like [`event_walls_of`] plus, per wall, whether the host sent it as a JSON int.
 fn event_walls_value(
     fields: &[(String, Json)],
-) -> Result<(Vec<(String, Vec<f64>)>, Vec<(String, Vec<bool>)>), SeamError> {
+) -> Result<
+    (
+        Vec<(String, Vec<f64>)>,
+        Vec<(String, Vec<bool>)>,
+        Vec<(String, Vec<Option<i64>>)>,
+    ),
+    SeamError,
+> {
     let entries = match obj_get(fields, "event_walls") {
-        None | Some(Json::Null) => return Ok((Vec::new(), Vec::new())),
+        None | Some(Json::Null) => return Ok((Vec::new(), Vec::new(), Vec::new())),
         Some(Json::Obj(entries)) => entries,
         _ => return Err(bad_field("event_walls")),
     };
     let mut walls = Vec::with_capacity(entries.len());
     let mut was_int = Vec::with_capacity(entries.len());
+    let mut ints = Vec::with_capacity(entries.len());
     for (lane, values) in entries {
         let Json::Arr(values) = values else {
             return Err(bad_field("event_walls"));
         };
         let mut lane_walls = Vec::with_capacity(values.len());
+        let mut lane_flags = Vec::with_capacity(values.len());
         let mut lane_ints = Vec::with_capacity(values.len());
         for value in values {
-            let Some((wall, is_int)) = wall_number(value) else {
+            let Some((wall, is_int, original)) = wall_number(value) else {
                 return Err(bad_field("event_walls"));
             };
             lane_walls.push(wall);
-            lane_ints.push(is_int);
+            lane_flags.push(is_int);
+            lane_ints.push(original);
         }
         walls.push((lane.clone(), lane_walls));
-        was_int.push((lane.clone(), lane_ints));
+        was_int.push((lane.clone(), lane_flags));
+        ints.push((lane.clone(), lane_ints));
     }
-    Ok((walls, was_int))
+    Ok((walls, was_int, ints))
 }
 
 fn row_fields(row: &Json, name: &str) -> Result<Fields, SeamError> {
@@ -201,6 +240,7 @@ fn latest_for(verdicts: &Verdicts<'_>, task_id: &str) -> Result<Vec<LatestRow>, 
 /// A row is a JSON object keyed by the Task Store column names. Its `task_id` must pass
 /// [`check_safe_id`] in history mode; an absent task row is an `E-INPUT` `unknown task` error.
 pub fn orch_status_reply(request: &Json) -> Result<Reply, SeamError> {
+    reject_duplicate_keys(request)?;
     let fields = object_of(request, "request")?;
     let mode = str_of(fields, "mode")?;
     let header = Header {
@@ -313,7 +353,7 @@ fn encode_reply(reply: &Reply) -> String {
 pub fn orch_status_invoke(input: &[u8]) -> Result<Vec<u8>, SeamError> {
     let text = std::str::from_utf8(input)
         .map_err(|_| SeamError::new(ErrorCode::Input, "request is not valid UTF-8"))?;
-    let request = parse_json(text)?;
+    let request = parse_json_no_duplicates(text)?;
     let reply = orch_status_reply(&request)?;
     Ok(encode_reply(&reply).into_bytes())
 }
@@ -324,7 +364,8 @@ pub fn orch_status_invoke(input: &[u8]) -> Result<Vec<u8>, SeamError> {
 /// `E-CONTRACT`.
 pub fn decode_reply_wire(bytes: &[u8]) -> Result<Reply, SeamError> {
     let text = std::str::from_utf8(bytes).map_err(|_| wire_error("reply is not valid UTF-8"))?;
-    let value = parse_json(text).map_err(|_| wire_error("reply is not valid JSON"))?;
+    let value =
+        parse_json_no_duplicates(text).map_err(|_| wire_error("reply is not valid JSON"))?;
     let Json::Obj(fields) = &value else {
         return Err(wire_error("reply must be a JSON object"));
     };
@@ -398,10 +439,15 @@ pub struct OrchStatusRequest<'a> {
     pub now_wall: f64,
     /// Whether `now_wall` arrived as a JSON int (renders `5`, not `5.0`).
     pub now_wall_is_int: bool,
+    /// The original `now_wall` int when it arrived as one: an int beyond 2^53
+    /// has no exact f64 form, so the spelling is kept alongside the value.
+    pub now_wall_int: Option<i64>,
     pub event_walls: Vec<(String, Vec<f64>)>,
     /// Per-wall int flags parallel to `event_walls` (same shape; a missing or
     /// mismatched entry renders as a float).
     pub event_walls_is_int: Vec<(String, Vec<bool>)>,
+    /// Per-wall original ints parallel to `event_walls` (`None` for a float wall).
+    pub event_walls_int: Vec<(String, Vec<Option<i64>>)>,
 }
 
 /// Decodes a request object into [`OrchStatusRequest`], with the same helpers, validation
@@ -411,6 +457,7 @@ pub struct OrchStatusRequest<'a> {
 /// in history mode). Semantic checks (safe ids, row columns, unknown task) stay with the
 /// engine; this is the structural typed form of the schema.
 pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError> {
+    reject_duplicate_keys(request)?;
     let fields = object_of(request, "request")?;
     let mode = str_of(fields, "mode")?;
     let agent = str_of(fields, "agent")?;
@@ -423,8 +470,8 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
     let db_path = str_of(fields, "db_path")?;
     let swarm_dir = str_of(fields, "swarm_dir")?;
     let events = int_of(fields, "events")?;
-    let (now_wall, now_wall_is_int) = now_wall_value(fields)?;
-    let (event_walls, event_walls_is_int) = event_walls_value(fields)?;
+    let (now_wall, now_wall_is_int, now_wall_int) = now_wall_value(fields)?;
+    let (event_walls, event_walls_is_int, event_walls_int) = event_walls_value(fields)?;
     let mut verdicts: Vec<VerdictEntry<'_>> = Vec::new();
     for entry in list_of(fields, "verdicts")? {
         let entry_fields = object_of(entry, "verdicts")?;
@@ -505,8 +552,10 @@ pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError
         history,
         now_wall,
         now_wall_is_int,
+        now_wall_int,
         event_walls,
         event_walls_is_int,
+        event_walls_int,
     })
 }
 
@@ -543,6 +592,13 @@ fn ensure_finite(value: &Json) -> Result<(), SeamError> {
 }
 
 fn wall_text(wall: f64, was_int: bool) -> String {
+    wall_text_int(wall, was_int, None)
+}
+
+fn wall_text_int(wall: f64, was_int: bool, int_value: Option<i64>) -> String {
+    if let Some(number) = int_value {
+        return number.to_string();
+    }
     if was_int && wall.fract() == 0.0 && wall >= i64::MIN as f64 && wall < 9223372036854775808.0 {
         (wall as i64).to_string()
     } else {
@@ -606,6 +662,24 @@ fn write_fields_obj(fields: &[(String, Json)], level: usize, out: &mut String) {
 /// normalizes to). Fails with `E-INPUT` when `now_wall`, an `event_walls` entry, or any
 /// row float is non-finite, since that would render non-JSON `NaN`/`Infinity` tokens.
 pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamError> {
+    for row in request.tasks {
+        reject_duplicate_keys(row)?;
+    }
+    for entry in &request.verdicts {
+        for row in entry.rows {
+            reject_duplicate_keys(row)?;
+        }
+    }
+    if let Some(history) = &request.history {
+        if let Some(task) = history.task {
+            for (_, value) in task {
+                reject_duplicate_keys(value)?;
+            }
+        }
+        for row in history.transitions {
+            reject_duplicate_keys(row)?;
+        }
+    }
     if !request.now_wall.is_finite() {
         return Err(nonfinite_error());
     }
@@ -721,7 +795,11 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
     }
     field_sep(&mut out, &mut first, 1);
     out.push_str("\"now_wall\": ");
-    out.push_str(&wall_text(request.now_wall, request.now_wall_is_int));
+    out.push_str(&wall_text_int(
+        request.now_wall,
+        request.now_wall_is_int,
+        request.now_wall_int,
+    ));
     field_sep(&mut out, &mut first, 1);
     out.push_str("\"event_walls\": ");
     if request.event_walls.is_empty() {
@@ -753,7 +831,14 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
                         .and_then(|(_, flags)| flags.get(j))
                         .copied()
                         .unwrap_or(false);
-                    out.push_str(&wall_text(*wall, was_int));
+                    let original = request
+                        .event_walls_int
+                        .get(index)
+                        .filter(|(seen, _)| seen == lane)
+                        .and_then(|(_, values)| values.get(j))
+                        .copied()
+                        .flatten();
+                    out.push_str(&wall_text_int(*wall, was_int, original));
                 }
                 out.push('\n');
                 push_indent(&mut out, 2);
@@ -1297,6 +1382,38 @@ mod tests {
         let out = orch_status_invoke(bytes.as_bytes()).map_err(message)?;
         let reply = decode_reply_wire(&out).map_err(message)?;
         assert_eq!(encode_reply_wire(&reply), out);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_keys_and_large_int_walls() -> TestResult {
+        let err = orch_status_invoke(br#"{"mode":"list","mode":"history"}"#)
+            .err()
+            .ok_or("expected an error")?;
+        assert_eq!(message(err), "E-INPUT: invalid JSON");
+        let dup = Json::Obj(vec![
+            ("mode".to_string(), jstr("list")),
+            ("mode".to_string(), jstr("history")),
+        ]);
+        assert_eq!(
+            message(decode_request(&dup).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
+        );
+        let Json::Obj(mut fields) = request("list", Vec::new(), Vec::new(), Json::Null) else {
+            return Err("request is not an object".to_string());
+        };
+        fields.push(("now_wall".to_string(), Json::Int(9007199254740993)));
+        fields.push((
+            "event_walls".to_string(),
+            Json::Obj(vec![(
+                "T-A".to_string(),
+                Json::Arr(vec![Json::Int(i64::MAX)]),
+            )]),
+        ));
+        let typed = decode_request(&Json::Obj(fields)).map_err(message)?;
+        let wire = encode_request(&typed).map_err(message)?;
+        assert!(wire.contains("9007199254740993"), "{wire}");
+        assert!(wire.contains("9223372036854775807"), "{wire}");
         Ok(())
     }
 }

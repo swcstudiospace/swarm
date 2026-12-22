@@ -1,10 +1,10 @@
 {
-  "briefHash": "e10b105a6611f1a0ec0d642d771c83b3f366d2b347281ff2000550e80ddf4c3a",
+  "briefHash": "a6723161ced18398d40a40d1c2e8d576f024731a8c089f83ce8bd976e4362108",
   "verdict": {
-    "briefHash": "e10b105a6611f1a0ec0d642d771c83b3f366d2b347281ff2000550e80ddf4c3a",
+    "briefHash": "a6723161ced18398d40a40d1c2e8d576f024731a8c089f83ce8bd976e4362108",
     "repo": "swcstudiospace/swarm",
     "pr": 190,
-    "headSha": "76b81962d72a941dededc87cfce2a01bdfbad171",
+    "headSha": "70a3e30fa0c534784a9fc9670caa6b0fbba36e05",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,16 +27,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 190,
-        "headSha": "76b81962d72a941dededc87cfce2a01bdfbad171",
+        "headSha": "70a3e30fa0c534784a9fc9670caa6b0fbba36e05",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/orch_status_codec.py"
         },
-        "title": "Parser-differential smuggling via duplicate JSON keys: the new Python codec and the Rust guest can read different values for the same raw request bytes, so a request validated/normalized by one side c",
-        "body": "Parser-differential smuggling via duplicate JSON keys: the new Python codec and the Rust guest can read different values for the same raw request bytes, so a request validated/normalized by one side can carry a different db_path/mode/agent to the other.\n\nChain: 1) Attacker supplies raw JSON text with duplicate keys, e.g. two \"db_path\" (or \"mode\"/\"agent\"/\"correlation\") entries with different values, plus otherwise-valid list fields. 2) swarm/orch_status_codec.py:_loads uses json.loads, which keeps the LAST duplicate key, and decode_request validates/acts on that last value (and _check_i64 only range/recursion-checks). 3) The same raw bytes are forwarded to the Rust guest (orch_status_invoke/decode_request over parsed Json), whose object_of/obj_get over Vec<(String,Json)> returns the FIRST matching key (typical linear search), so the engine reads the first, attacker-chosen value. 4) Any deployment that uses the Python codec as a validation/pre-filter (or logs/audits the Python-decoded db_path/swarm_dir/agent) while the Rust engine executes the raw bytes therefore validates one db_path/mode/correlation and executes another, bypassing check_safe_id/correlation and path expectations applied to the validated value. Fix: reject duplicate keys on decode in both codecs (object_pairs_hook in Python; duplicate detection in the Rust parser/obj_get) or forward only canonical re-encoded bytes (encode_request of the decoded typed value), never the raw attacker text.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code-level manual review of the new Python _loads/json.loads (last-duplicate-wins) vs Rust fields-as-Vec<(String,Json)> with obj_get/get-first lookup in orch_status_wire.rs, introduced/expanded by this PR's public decode_request/encode_request surface; no deterministic finding corroborates it, so capped at minor\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Parser-differential smuggling via duplicate JSON keys across the new Python codec and the Rust guest, including nested objects and the reply wire. Python json.loads collapses duplicate keys last-wins,",
+        "body": "Parser-differential smuggling via duplicate JSON keys across the new Python codec and the Rust guest, including nested objects and the reply wire. Python json.loads collapses duplicate keys last-wins, so decode_request validates, logs and audits the last value of mode/agent/correlation/db_path/swarm_dir, history.task_id/task, verdict-row fields and event_walls lanes, and decode_reply_wire's exactly-two-fields check counts collapsed keys. The Rust side parses objects as Vec<(String, Json)> preserving every pair, obj_get returns the first match used by decode_request/orch_status_invoke, and write_fields_obj re-emits all pairs, so the engine executes the first value for the same raw bytes. The Python module docstring claims first-fault parity with the guest, which makes reliance on it as a pre-validation/audit layer unsafe for duplicate-key input.\n\nChain: 1) Attacker supplies raw JSON text with duplicate keys: two mode, db_path, agent, correlation or swarm_dir entries (and/or duplicates inside history, history.task, verdict rows, or event_walls lane keys), where the last values satisfy any Python-side allowlist, safe-id, correlation or audit check and the first values select the target. 2) swarm/orch_status_codec.py _loads applies json.loads, which keeps only the last duplicate, and decode_request validates and reports that last value, so pre-filtering, logging and safe-id/correlation checks run on the attacker-approved value. 3) The identical raw bytes are forwarded to the Rust guest; crates/gsd-route/src/orch_status_wire.rs parse_json preserves all pairs in Json::Obj(Vec<(String, Json)>) and obj_get returns the first matching key, so orch_status_invoke/decode_request execute the first db_path, mode, agent, correlation, history task or verdict assignment. 4) A deployment that validates or audits with the Python codec while executing the raw bytes in Rust therefore checks one mode/db_path/agent/task and runs another, bypassing path, correlation and identity expectations bound to the validated value; the reply direction is analogous, with duplicate exit_code/stdout keys collapsing to two dict entries in Python while Rust sees the full pair list. Fix by rejecting duplicate keys in both parsers (object_pairs_hook in Python, duplicate detection in the Rust parser/object access) on request, nested rows and reply wire, or by forwarding only canonical re-encoded bytes from the decoded typed value and never raw attacker text.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: code-level manual review of swarm/orch_status_codec.py _loads using json.loads with last-duplicate-wins dict collapse versus crates/gsd-route/src/orch_status_wire.rs Json::Obj(Vec<(String, Json)>) with obj_get first-match semantics in decode_request and pair-preserving write_fields_obj in encode_request; no deterministic D-ref and no kb-pack on record, so capped at minor\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -183,8 +183,8 @@
         }
       ]
     },
-    "synthesisAt": 1797940838199,
-    "signature": "68ac404f9688fee93597537496e93e6d06a1674b83fe22b6f5115357e3a35577"
+    "synthesisAt": 1797941956177,
+    "signature": "2eb69b23d90ce82f0c5f57cc30c7de859dcd575f14cc98aa5c6352ee2f6db8ce"
   },
   "panelScore": {
     "score": 4,
@@ -203,12 +203,12 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 4,
-    "openNits": 1,
+    "openMajors": 2,
+    "openMinors": 5,
+    "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
@@ -232,23 +232,22 @@
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/orch_status_codec.py|security|Parser-differential smuggling via duplicate JSON keys: the new Python codec and the Rust guest can read different values"
+      "swarm/orch_status_codec.py|security|Parser-differential smuggling via duplicate JSON keys across the new Python codec and the Rust guest, including nested o"
     ],
     "incumbentOnly": [
-      "crates/gsd-route/src/orch_status_wire.rs|correctness|decode_request validates history fields via str_of/list_of with field names 'task_id', 'task', 'transitions' (bad_field ",
-      "crates/gsd-route/src/orch_status_wire.rs|correctness|encode_request writes now_wall/event_walls as Json::Float, but ensure_finite is the only guard and it runs before to_pyt",
-      "crates/gsd-route/src/orch_status_wire.rs|optimisation|encode_request (Rust) clones the entire request into owned Json (tasks.to_vec(), rows.to_vec(), history row to_vec(), tr",
-      "crates/gsd-route/src/orch_status_wire.rs|runtime|ensure_finite recurses over Arr/Obj values with no depth limit. A programmatically constructed OrchStatusRequest with de",
-      "schemas/orch_status_invoke.v1.json|correctness|Schema 'request' requires only mode/agent/script/correlation/db_path/swarm_dir/events/verdicts unconditionally and relie",
-      "swarm/orch_status_codec.py|correctness|In history mode decode_request sets tasks=() and in list mode history=None without validating the opposite-mode field at",
-      "swarm/orch_status_codec.py|correctness|Python _check_i64 converts every Mapping to a plain dict and every list/tuple to new containers on the Mapping decode pa",
-      "swarm/orch_status_codec.py|correctness|_request_value coerces now_wall and every event_walls entry with float(), and _now_wall_of/_event_walls_of do the same o"
+      "crates/gsd-route/src/orch_status_wire.rs|correctness|wall_number converts Json::Int to f64, so integer walls beyond 2^53 lose precision (for example 9007199254740993 becomes",
+      "swarm/orch_status_codec.py|correctness|Missing correlation is accepted as null because fields.get('correlation') returns None for an absent key and that is tre",
+      "swarm/orch_status_codec.py|correctness|Missing history.task is accepted because history_value.get('task') collapses an absent key to None, which is treated as ",
+      "swarm/orch_status_codec.py|correctness|encode_request never applies the i64 range check (it only relies on allow_nan=False for non-finite floats), so a manuall",
+      "swarm/orch_status_codec.py|security|Non-finite float smuggling on the decode path via numeric overflow (e.g. 1e999, -1e999): Python _loads rejects the liter",
+      "swarm/orch_status_codec.py|security|Parser-differential smuggling via duplicate JSON keys in the new mirrored request codecs: Python json.loads keeps the la",
+      "swarm/orch_status_codec.py|security|_loads uses json.loads without object_pairs_hook, so duplicate JSON keys keep the last value. The Rust guest stores obje"
     ]
   },
   "perLens": [
@@ -289,7 +288,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-190-76b81962d72a",
+    "runId": "ci-swcstudiospace/swarm-190-70a3e30fa0c5",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
