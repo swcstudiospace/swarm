@@ -20,12 +20,11 @@ from swarm.taskstore import TaskState
 
 # The contract restated independently of swarm.lifecycle.TRANSITIONS. `waiting` rows carry the wait_kind they need.
 EXPECTED = {
-    ("waiting", "deps_satisfied", "dependency"): "queued",
+    # F-47: no direct resolutions from legacy `waiting` (any kind) --
+    # refine via the matching await_* event into the kind state first.
     ("waiting", "cancel", None): "cancelled",
     ("waiting", "deadline_exceeded", None): "timed_out",
     ("waiting", "finish_error", None): "failed",
-    ("waiting", "input_received", "input"): "running",
-    ("waiting", "realm_resolved", "realm"): "running",
     ("queued", "slot_acquired", None): "starting",
     ("queued", "cancel", None): "cancelled",
     ("queued", "deadline_exceeded", None): "timed_out",
@@ -43,6 +42,39 @@ EXPECTED = {
     ("handing_off", "finish_error", None): "failed",
     ("handing_off", "cancel", None): "cancelled",
     ("handing_off", "deadline_exceeded", None): "timed_out",
+    # U1 wait-kind states: entry from legacy `waiting` (gated by kind) and the
+    # kind state's own exits (resolution gated by the state's kind, like
+    # legacy `waiting`: None is illegal).
+    ("waiting", "await_dependency", "dependency"): "waiting_dependency",
+    ("waiting", "await_input", "input"): "waiting_input",
+    ("waiting", "await_realm", "realm"): "waiting_realm",
+    ("waiting", "await_foreign", "foreign"): "waiting_foreign",
+    ("waiting", "await_bus", "bus"): "waiting_bus",
+    ("waiting", "await_plane", "plane"): "waiting_plane",
+    ("waiting_dependency", "deps_satisfied", "dependency"): "queued",
+    ("waiting_dependency", "cancel", None): "cancelled",
+    ("waiting_dependency", "deadline_exceeded", None): "timed_out",
+    ("waiting_dependency", "finish_error", None): "failed",
+    ("waiting_input", "input_received", "input"): "running",
+    ("waiting_input", "cancel", None): "cancelled",
+    ("waiting_input", "deadline_exceeded", None): "timed_out",
+    ("waiting_input", "finish_error", None): "failed",
+    ("waiting_realm", "realm_resolved", "realm"): "running",
+    ("waiting_realm", "cancel", None): "cancelled",
+    ("waiting_realm", "deadline_exceeded", None): "timed_out",
+    ("waiting_realm", "finish_error", None): "failed",
+    ("waiting_foreign", "foreign_resolved", "foreign"): "running",
+    ("waiting_foreign", "cancel", None): "cancelled",
+    ("waiting_foreign", "deadline_exceeded", None): "timed_out",
+    ("waiting_foreign", "finish_error", None): "failed",
+    ("waiting_bus", "bus_resolved", "bus"): "running",
+    ("waiting_bus", "cancel", None): "cancelled",
+    ("waiting_bus", "deadline_exceeded", None): "timed_out",
+    ("waiting_bus", "finish_error", None): "failed",
+    ("waiting_plane", "plane_resolved", "plane"): "running",
+    ("waiting_plane", "cancel", None): "cancelled",
+    ("waiting_plane", "deadline_exceeded", None): "timed_out",
+    ("waiting_plane", "finish_error", None): "failed",
 }
 ALL_STATES = [s.value for s in RunState]
 ALL_EVENTS = [e.value for e in RunEvent]
@@ -51,15 +83,19 @@ ALL_EVENTS = [e.value for e in RunEvent]
 def _legal(state: str, event: str, wait_kind: str | None) -> str | None:
     """Expected target for (state, event, wait_kind) per the contract, or None when illegal."""
     for (s, e, need), target in EXPECTED.items():
-        if (s, e) == (state, event) and (need is None or need == wait_kind):
+        if (s, e) != (state, event):
+            continue
+        if need is None or need == wait_kind:
             return target
     return None
 
 
 def test_enum_values_are_pinned():
-    assert ALL_STATES == ["waiting", "queued", "starting", "running", "handing_off", "completed", "failed",
-                          "cancelled", "timed_out"]
-    assert ALL_EVENTS == ["deps_satisfied", "slot_acquired", "process_started", "await_input", "input_received",
+    assert ALL_STATES == ["waiting", "waiting_dependency", "waiting_input", "waiting_realm", "waiting_foreign",
+                          "waiting_bus", "waiting_plane", "queued", "starting", "running", "handing_off",
+                          "completed", "failed", "cancelled", "timed_out"]
+    assert ALL_EVENTS == ["deps_satisfied", "slot_acquired", "process_started", "await_input", "await_dependency",
+                          "await_realm", "await_foreign", "await_bus", "await_plane", "input_received",
                           "realm_resolved", "foreign_resolved", "bus_resolved", "plane_resolved",
                           "begin_handoff", "handoff_done", "finish_ok", "finish_error", "cancel",
                           "deadline_exceeded"]
@@ -107,18 +143,27 @@ def test_unknown_wait_kind_is_rejected():
 
 class TestWaitKind:
     def test_deps_satisfied_requires_dependency(self):
-        assert next_state("waiting", "deps_satisfied", wait_kind="dependency") is RunState.QUEUED
+        # F-36: directly from legacy `waiting` with the matching kind only.
         for bad in (None, "input"):
-            with pytest.raises(SwarmError) as ei:
+            with pytest.raises(SwarmError):
                 next_state("waiting", "deps_satisfied", wait_kind=bad)
-            assert "wait_kind" in str(ei.value) and "'dependency'" in str(ei.value)
+        with pytest.raises(SwarmError):  # F-47: direct from legacy waiting refuses even with matching kind
+            next_state("waiting", "deps_satisfied", wait_kind="dependency")
+        state = next_state("waiting", "await_dependency", wait_kind="dependency")
+        assert next_state(state, "deps_satisfied", wait_kind="dependency") is RunState.QUEUED
+        with pytest.raises(SwarmError):
+            next_state(state, "deps_satisfied", wait_kind="input")
 
     def test_input_received_requires_input(self):
-        assert next_state("waiting", "input_received", wait_kind="input") is RunState.RUNNING
         for bad in (None, "dependency"):
-            with pytest.raises(SwarmError) as ei:
+            with pytest.raises(SwarmError):
                 next_state("waiting", "input_received", wait_kind=bad)
-            assert "'input'" in str(ei.value)
+        with pytest.raises(SwarmError):  # F-47
+            next_state("waiting", "input_received", wait_kind="input")
+        state = next_state("waiting", "await_input", wait_kind="input")
+        assert next_state(state, "input_received", wait_kind="input") is RunState.RUNNING
+        with pytest.raises(SwarmError):
+            next_state(state, "input_received", wait_kind="dependency")
 
     @pytest.mark.parametrize("wait_kind", [None, "dependency", "input", "realm"])
     @pytest.mark.parametrize("event", ["cancel", "deadline_exceeded", "finish_error"])
@@ -138,16 +183,25 @@ class TestWaitKind:
         bus = {e.value for e in allowed_events("waiting", wait_kind="bus")}
         pln = {e.value for e in allowed_events("waiting", wait_kind="plane")}
         both = {e.value for e in allowed_events("waiting")}
-        assert "deps_satisfied" in dep and "input_received" not in dep
-        assert "input_received" in inp and "deps_satisfied" not in inp
-        assert "realm_resolved" in rel and "deps_satisfied" not in rel
-        assert "foreign_resolved" in frn and "realm_resolved" not in frn
-        assert "bus_resolved" in bus and "plane_resolved" in pln
+        # F-51: legacy `waiting` never lists a direct resolution (F-47 refuses it for any kind).
+        assert "await_dependency" in dep and "deps_satisfied" not in dep
+        assert "await_input" in inp and "input_received" not in inp
+        assert "await_realm" in rel and "deps_satisfied" not in rel and "realm_resolved" not in rel
+        assert "await_foreign" in frn and "realm_resolved" not in frn and "foreign_resolved" not in frn
+        assert "await_bus" in bus and "await_plane" in pln
+        assert "bus_resolved" not in bus and "plane_resolved" not in pln
+        assert not (both & {"deps_satisfied", "input_received", "realm_resolved",
+                            "foreign_resolved", "bus_resolved", "plane_resolved"})
         assert both == dep | inp | rel | frn | bus | pln
 
     def test_await_input_roundtrip(self):
         s = next_state("running", "await_input")
         assert s is RunState.WAITING
+        # F-47: direct resolution from legacy waiting refuses; refine first.
+        with pytest.raises(SwarmError):
+            next_state(s, "input_received", wait_kind="input")
+        s = next_state(s, "await_input", wait_kind="input")
+        assert s is RunState.WAITING_INPUT
         assert next_state(s, "input_received", wait_kind="input") is RunState.RUNNING
 
 
@@ -164,8 +218,11 @@ class TestTerminal:
 
     def test_terminal_set_is_exactly_the_four(self):
         assert {s.value for s in TERMINAL_STATES} == {"completed", "failed", "cancelled", "timed_out"}
-        assert [s.value for s in RunState if not is_terminal(s)] == ["waiting", "queued", "starting", "running",
-                                                                    "handing_off"]
+        assert [s.value for s in RunState if not is_terminal(s)] == ["waiting", "waiting_dependency",
+                                                                    "waiting_input", "waiting_realm",
+                                                                    "waiting_foreign", "waiting_bus",
+                                                                    "waiting_plane", "queued", "starting",
+                                                                    "running", "handing_off"]
 
     def test_every_live_state_can_be_cancelled(self):
         for s in RunState:
@@ -230,3 +287,40 @@ class TestFromTaskState:
         with pytest.raises(SwarmError) as ei:
             from_task_state(None)  # type: ignore[arg-type]
         assert ei.value.code == ErrorCode.E_CONTRACT
+
+    def test_exotic_task_state_is_canonicalised(self):
+        # F-42: exotic str subclasses refuse as E_CONTRACT, never leak
+        # __eq__/__hash__ errors, and a lying __eq__ cannot alias a row.
+        class _RaisingStr(str):
+            def __eq__(self, other): raise RuntimeError("boom")
+            def __hash__(self): raise RuntimeError("boom")
+
+        class _LyingStr(str):
+            __hash__ = str.__hash__
+            def __eq__(self, other): return True
+
+        class _UnhashableStr(str):
+            __hash__ = None
+
+        class _BenignStr(str):
+            pass
+
+        for bad in (_RaisingStr("BLOCKED"), _UnhashableStr("BLOCKED")):
+            with pytest.raises(SwarmError) as ei:
+                from_task_state(bad)  # type: ignore[arg-type]
+            assert ei.value.code == ErrorCode.E_CONTRACT
+        # a lying __eq__ cannot alias: only the underlying plain str counts
+        assert from_task_state(_LyingStr("napping")) is RunState.WAITING
+        assert from_task_state(_LyingStr("DONE")) is RunState.COMPLETED
+        assert from_task_state(_BenignStr("BLOCKED")) is RunState.WAITING
+        assert from_task_state(_BenignStr("PLANNED"), deps_met=False) is RunState.WAITING
+
+    def test_wait_kind_on_non_waiting_projection_rejected(self):
+        # F-21: a valid kind whose projection is not `waiting` fails closed
+        # instead of being silently discarded.
+        for task_state, kwargs in (("IN_PROGRESS", {}), ("DONE", {}), ("CLAIMED", {}),
+                                   ("PLANNED", {"deps_met": True}), ("RETRY", {"deps_met": True})):
+            with pytest.raises(SwarmError) as ei:
+                from_task_state(task_state, wait_kind="bus", **kwargs)
+            assert ei.value.code == ErrorCode.E_CONTRACT
+        assert from_task_state("PLANNED", deps_met=False, wait_kind="dependency") is RunState.WAITING_DEPENDENCY

@@ -36,7 +36,7 @@ importing this module has no side effects.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum
 from typing import Any
 
@@ -52,6 +52,8 @@ __all__ = [
     "MAPPING",
     "ALLOWLIST",
     "impossible",
+    "WAIT_KIND_RUN_STATES",
+    "WAIT_KIND_TASK_EQUIVALENTS",
     "is_possible",
     "readiness",
     "persist_state",
@@ -114,15 +116,83 @@ ALLOWLIST: frozenset[tuple[str, str, str, str]] = frozenset(
     (task, row["run"], row["stage"], row["lifecycle"]) for task, row in MAPPING.items()
 )
 
+#: U1 wait-kind run states (additive refinement of legacy `waiting`): wait
+#: kind -> run-state value. Derived from the registry's `swarm.lifecycle`
+#: table states (`RUN_STATES`) — deliberately NOT by importing
+#: `swarm.lifecycle` at module level, so importing this module can never
+#: observe a partially-initialised lifecycle (import-order cycle via
+#: `loop_contract` / `scheduler_ports` entry points). The lifecycle test
+#: pins this dict equal to `lifecycle.WAIT_KIND_STATES`. `TABLE_VERSION`
+#: does not bump: `MAPPING` rows are unchanged. But a kind-less snapshot
+#: of a `waiting` row fails closed (F-15): it cannot distinguish a genuinely
+#: unsorted legacy wait from a kind-scoped run downgraded to legacy
+#: `waiting`, where any caller-asserted kind's resolution would then be
+#: accepted. `persist_state`/`restore_state` therefore require `wait_kind`
+#: on every waiting row; two-key legacy snapshots stay valid only for
+#: non-waiting rows, which can never be kind-scoped.
+WAIT_KIND_RUN_STATES: dict[str, str] = {
+    state.removeprefix("waiting_"): state
+    for state in sorted(RUN_STATES)
+    if state.startswith("waiting_")
+}
+
+#: No task-state equivalents for the wait-kind states, by design: they
+#: join the run-gap states (`handing_off` / `timed_out`) at `MAPPING`
+#: granularity. Mapping every kind onto the whole waiting-family tuple
+#: (tasks whose canonical run is `waiting` for unrelated reasons) would
+#: let reverse-mapping consumers treat e.g. a dependency-blocked task as
+#: input-blocked; there is no authoritative kind-specific task mapping in
+#: the registry, so this fails closed (empty) instead of guessing. The
+#: kind is therefore not derivable from the task state: it is carried
+#: explicitly in snapshots (`persist_state(wait_kind=...)` /
+#: `restore_state`) and refining projections (`readiness(wait_kind=...)`,
+#: `lifecycle.from_task_state(wait_kind=...)`), never guessed.
+WAIT_KIND_TASK_EQUIVALENTS: dict[str, tuple[str, ...]] = {}
+
+#: Inverse of `WAIT_KIND_RUN_STATES`: wait-kind run state -> kind.
+_RUN_STATE_KIND: dict[str, str] = {state: kind for kind, state in WAIT_KIND_RUN_STATES.items()}
+
 #: Reserved for a future fabric-identity reference. The burn helper below is
 #: a pure local computation (same inputs, same numbers); it deliberately
 #: takes no clock, no environment, no config and no source-of-truth lookup.
 
 
 def _plain(value: Any) -> str | None:
-    if isinstance(value, Enum):
-        value = value.value
-    return value if isinstance(value, str) else None
+    """Canonical plain str for `value`, or None when non-str/exotic (F-35).
+
+    Mirrors `lifecycle._canonical_wait_kind`: consults the caller's
+    hash (an exotic str subclass raising from it refuses here, never
+    leaks into a dict membership test) and strips the subclass via
+    `str.__str__`, so callers only ever hash/compare plain strs."""
+    try:
+        if isinstance(value, Enum):
+            value = value.value
+        if not isinstance(value, str):
+            return None
+        plain = str.__str__(value)
+        if hash(value) != hash(plain):
+            return None
+        return plain
+    except Exception:  # noqa: BLE001 - exotic subclass dunders refuse as unknown
+        return None
+
+
+def _safe_repr(value: Any) -> str:
+    try:
+        return repr(value)
+    except Exception:  # noqa: BLE001 - exotic __repr__ must not mask the ValueError
+        return f"<{type(value).__name__}>"
+
+
+def _canon(value: Any, candidates: Iterable[str]) -> str | None:
+    """The canonical candidate equal to `value`'s plain str, or None."""
+    plain = _plain(value)
+    if plain is None:
+        return None
+    for cand in candidates:
+        if cand == plain:
+            return cand
+    return None
 
 
 def is_possible(combo: Any) -> bool:
@@ -144,32 +214,106 @@ def is_possible(combo: Any) -> bool:
     return tuple(parts) in ALLOWLIST
 
 
-def readiness(task_state: Any) -> dict[str, str]:
+def _resolve_wait_kind(wait_kind: Any = None, run_state: Any = None) -> str | None:
+    """Validate an explicit wait kind (or an equivalent wait-kind run state).
+
+    Both values are canonicalised (F-35): exotic str subclasses refuse
+    as `ValueError` — never leaking their `__hash__`/`__eq__`/`__repr__`
+    — and the result is always a canonical plain str from
+    `WAIT_KIND_RUN_STATES`/`_RUN_STATE_KIND`, safe to store in
+    `persist_state` records and hash into readiness lookups."""
+    kind = None
+    if wait_kind is not None:
+        kind = _canon(wait_kind, WAIT_KIND_RUN_STATES)
+        if kind is None:
+            raise ValueError(f"unknown wait_kind {_safe_repr(wait_kind)}; known: {sorted(WAIT_KIND_RUN_STATES)}")
+    run_kind = None
+    if run_state is not None:
+        run_kind = _canon(run_state, _RUN_STATE_KIND)
+        if run_kind is None:
+            raise ValueError(f"run_state {_safe_repr(run_state)} is not a wait-kind run state; known: {sorted(WAIT_KIND_RUN_STATES.values())}")
+    if kind is not None and run_kind is not None and kind != run_kind:
+        raise ValueError(f"conflicting wait_kind {_safe_repr(kind)} and run_state {_safe_repr(run_state)}")
+    return kind or run_kind
+
+
+def _require_waiting_row(task_name: str, kind: str | None) -> None:
+    """A wait kind only refines a row whose canonical run is legacy
+    ``waiting`` (as in ``lifecycle.from_task_state``); anything else
+    fails closed instead of silently contradicting the task state."""
+    if kind is not None and MAPPING[task_name]["run"] != "waiting":
+        raise ValueError(
+            f"wait_kind {kind!r} refines only a 'waiting' row; "
+            f"task_state {task_name!r} canonical run is {MAPPING[task_name]['run']!r}"
+        )
+
+
+def _require_snapshot_kind(task_name: str, kind: str | None) -> None:
+    """A snapshot of a `waiting` row must pin its kind (F-15). The kind is
+    not derivable from the task state (`WAIT_KIND_TASK_EQUIVALENTS` is
+    empty), so a kind-less snapshot of a waiting row is ambiguous between
+    a genuinely unsorted legacy wait and a kind-scoped run whose kind was
+    dropped; restoring either to plain `waiting` would let any
+    caller-asserted kind resume it. Fail closed instead."""
+    if kind is None and MAPPING[task_name]["run"] == "waiting":
+        raise ValueError(
+            f"wait_kind required to snapshot task_state {task_name!r}: a kind-less "
+            f"snapshot would downgrade a kind-scoped run to legacy 'waiting'; "
+            f"pass wait_kind (one of {sorted(WAIT_KIND_RUN_STATES)}) or run_state"
+        )
+
+
+def readiness(task_state: Any, *, wait_kind: Any = None) -> dict[str, str]:
     """Return a copy of the ``MAPPING`` row for ``task_state``.
 
     Accepts a ``TaskState`` or its string value. Unknown states fail closed
-    with ``ValueError`` (never a default row).
+    with ``ValueError`` (never a default row). With ``wait_kind``, the row's
+    run is refined to that kind's first-class ``waiting_*`` state (the kind
+    cannot be recovered from the task state alone); a ``wait_kind`` on a row
+    whose canonical run is not ``waiting`` fails closed with ``ValueError``.
     """
     name = _plain(task_state)
     if name is None or name not in MAPPING:
-        raise ValueError(f"unknown task_state {task_state!r}; known: {sorted(MAPPING)}")
-    return dict(MAPPING[name])
+        raise ValueError(f"unknown task_state {_safe_repr(task_state)}; known: {sorted(MAPPING)}")
+    row = dict(MAPPING[name])
+    kind = _resolve_wait_kind(wait_kind)
+    _require_waiting_row(name, kind)
+    if kind is not None:
+        row["run"] = WAIT_KIND_RUN_STATES[kind]
+    return row
 
 
-def persist_state(task_state: Any) -> dict[str, str]:
-    """Persist ``(table_version, task_state)`` for restart. JSON-serializable."""
+def persist_state(task_state: Any, *, wait_kind: Any = None, run_state: Any = None) -> dict[str, str]:
+    """Persist ``(table_version, task_state)`` for restart, plus ``wait_kind``
+    when the run is in a wait-kind state (or equivalently via ``run_state``).
+    JSON-serializable. A `waiting` row requires ``wait_kind``/``run_state``
+    (F-15): the caller must declare the kind rather than produce a two-key
+    snapshot that restore would have to collapse to legacy `waiting`.
+    Two-key snapshots remain valid only for non-waiting rows."""
     name = _plain(task_state)
     if name is None or name not in MAPPING:
-        raise ValueError(f"unknown task_state {task_state!r}; known: {sorted(MAPPING)}")
-    return {"table_version": TABLE_VERSION, "task_state": name}
+        raise ValueError(f"unknown task_state {_safe_repr(task_state)}; known: {sorted(MAPPING)}")
+    record = {"table_version": TABLE_VERSION, "task_state": name}
+    kind = _resolve_wait_kind(wait_kind, run_state)
+    _require_waiting_row(name, kind)
+    _require_snapshot_kind(name, kind)
+    if kind is not None:
+        record["wait_kind"] = kind
+    return record
 
 
 def restore_state(record: Mapping[str, Any]) -> dict[str, str]:
     """Re-derive readiness from a :func:`persist_state` record.
 
     Refuses snapshots pinned to a different ``table_version`` or naming an
-    unknown ``task_state`` with ``ValueError``; never assumes the current
-    code's table still matches the persisted one.
+    unknown ``task_state``/``wait_kind`` with ``ValueError``; never assumes
+    the current code's table still matches the persisted one. A pinned
+    ``wait_kind`` (or wait-kind ``run_state``) restores the kind state
+    rather than collapsing to legacy ``waiting``. A kind-less snapshot of
+    a ``waiting`` row is refused (F-15): pre-existing two-key snapshots
+    cannot tell a kind-scoped run from an unsorted wait, and restoring
+    either to plain ``waiting`` would let any caller-asserted kind resume
+    a kind-scoped run through the wrong resolution event.
     """
     if not isinstance(record, Mapping):
         raise ValueError(f"persisted state must be a mapping, got {type(record).__name__}")
@@ -178,7 +322,18 @@ def restore_state(record: Mapping[str, Any]) -> dict[str, str]:
             f"persisted table_version {record.get('table_version')!r} "
             f"!= {TABLE_VERSION!r}; pins a different table"
         )
-    return readiness(record.get("task_state"))
+    name = _plain(record.get("task_state"))
+    if name is None or name not in MAPPING:
+        raise ValueError(f"unknown task_state {_safe_repr(record.get('task_state'))}; known: {sorted(MAPPING)}")
+    kind = _resolve_wait_kind(record.get("wait_kind"), record.get("run_state"))
+    _require_snapshot_kind(name, kind)
+    # F-45: no snapshot_digest. An unauthenticated SHA-256 over the public
+    # (version, task_state, wait_kind) fields binds nothing -- any caller
+    # able to craft a record can mint a valid digest (or call
+    # `persist_state`), so it never authenticated the kind against a run.
+    # The record's kind is caller-supplied snapshot data, trusted as such;
+    # the F-15 kind requirement above is the real gate.
+    return readiness(name, wait_kind=kind)
 
 
 def htil_burn(htil_id: str, sla_class: str, now_s: float, created_s: float) -> dict[str, Any]:
