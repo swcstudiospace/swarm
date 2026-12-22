@@ -197,3 +197,48 @@ def test_stale_future_and_unparseable_issued_at_refused():
     assert excinfo.value.reason == "invalid-issued-at"
     fresh = sign_control_mutation(_entry(), key=_KEY)
     assert verify_control_mutation(fresh, key=_KEY, now=_now())
+
+
+def test_anchor_refuses_caller_supplied_different_approver():
+    client = _FakeHitlClient()
+    signed = make_signed_control_mutation("stop", "p1", "operator-1", _iso(_now()), key=_KEY)
+    with pytest.raises(ControlMutationGuardError) as excinfo:
+        anchor_signed_control_mutation(signed, client=client, key=_KEY, approver="victim-operator")
+    assert excinfo.value.reason == "approver-mismatch"
+    assert client.requests == []
+    # naming the bound approver explicitly is accepted
+    anchor_signed_control_mutation(signed, client=client, key=_KEY, approver="operator-1")
+    assert client.requests[0].approver == "operator-1"
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("action", 1, "missing-action"),
+    ("target", ["p1"], "missing-target"),
+    ("approver", 42, "missing-approver"),
+    ("issued_at", 123, "missing-issued-at"),
+])
+def test_signing_refuses_non_string_signed_fields(field, value, reason):
+    with pytest.raises(ControlMutationGuardError) as excinfo:
+        sign_control_mutation({**_entry(), field: value}, key=_KEY)
+    assert excinfo.value.reason == reason
+
+
+def test_whitespace_padded_fields_are_canonicalised_at_signing():
+    signed = sign_control_mutation(
+        {**_entry(), "target": " p1 ", "approver": " operator-1 ",
+         "issued_at": f" {_iso(_now())} "}, key=_KEY)
+    assert signed["target"] == "p1" and signed["approver"] == "operator-1"
+    out = require_signed_control_mutation(
+        signed, key=_KEY, expected_action="pause", expected_target="p1")
+    assert out["target"] == "p1"
+
+
+def test_consumed_signature_set_makes_entry_single_use():
+    signed = sign_control_mutation(_entry(), key=_KEY)
+    consumed: set[str] = set()
+    require_signed_control_mutation(signed, key=_KEY, consumed_sigs=consumed)
+    with pytest.raises(ControlMutationGuardError) as excinfo:
+        require_signed_control_mutation(signed, key=_KEY, consumed_sigs=consumed)
+    assert excinfo.value.reason == "replayed"
+    # without a consumed set, offline verification stays repeatable
+    assert require_signed_control_mutation(signed, key=_KEY)["sig"] == signed["sig"]

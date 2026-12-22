@@ -21,6 +21,38 @@ defmodule SwarmControl.DegradationTest do
     |> post(path, Jason.encode!(body))
   end
 
+  @mutation_key "test-control-mutation-key-0123456789"
+
+  defp signed_body(action, project) do
+    base = %{
+      "action" => action,
+      "target" => project,
+      "approver" => "operator-1",
+      "issued_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+    }
+
+    key_id =
+      :crypto.hash(:sha256, @mutation_key)
+      |> Base.encode16(case: :lower)
+      |> String.slice(0, 16)
+
+    canonical =
+      "{\"action\":" <> Jason.encode!(action) <>
+        ",\"approver\":" <> Jason.encode!(base["approver"]) <>
+        ",\"issued_at\":" <> Jason.encode!(base["issued_at"]) <>
+        ",\"key_id\":" <> Jason.encode!(key_id) <>
+        ",\"target\":" <> Jason.encode!(project) <> "}"
+
+    sig =
+      :crypto.mac(:hmac, :sha256, @mutation_key, canonical)
+      |> Base.encode16(case: :lower)
+
+    Map.merge(base, %{"key_id" => key_id, "sig" => sig})
+  end
+
+  defp signed_post(conn, path, action, project),
+    do: post_json(conn, path, signed_body(action, project))
+
   defp unique(prefix), do: "#{prefix}_#{System.unique_integer([:positive])}"
 
   test "unauthenticated requests to mutating routes are refused" do
@@ -40,7 +72,7 @@ defmodule SwarmControl.DegradationTest do
     assert json_response(get(authed_conn(), "/api/projects/#{name}/status"), 404) ==
              %{"error" => "unknown project"}
 
-    assert json_response(post(authed_conn(), "/api/projects/#{name}/pause"), 404) ==
+    assert json_response(signed_post(authed_conn(), "/api/projects/#{name}/pause", "pause", name), 404) ==
              %{"error" => "unknown project"}
 
     assert json_response(get(authed_conn(), "/api/projects/#{name}/workpool"), 404) ==
@@ -54,10 +86,10 @@ defmodule SwarmControl.DegradationTest do
     assert json_response(post_json(authed_conn(), "/api/projects", %{"name" => project}), 201)["state"] ==
              "running"
 
-    assert json_response(post(authed_conn(), "/api/projects/#{project}/stop"), 200)["state"] ==
+    assert json_response(signed_post(authed_conn(), "/api/projects/#{project}/stop", "stop", project), 200)["state"] ==
              "stopped"
 
-    paused = post(authed_conn(), "/api/projects/#{project}/pause")
+    paused = signed_post(authed_conn(), "/api/projects/#{project}/pause", "pause", project)
     assert json_response(paused, 409) == %{"error" => "invalid transition"}
 
     status = json_response(get(authed_conn(), "/api/projects/#{project}/status"), 200)

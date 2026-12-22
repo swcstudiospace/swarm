@@ -19,6 +19,7 @@ defmodule SwarmControl.Router do
       json_decoder: Jason
 
     plug SwarmControl.Auth
+    plug SwarmControl.ControlMutation
     plug SwarmControl.NativeGuard
   end
 

@@ -12,6 +12,7 @@ import pytest
 from swarm.control_mutation_guard import (
     ControlMutationGuardError,
     make_signed_control_mutation,
+    require_signed_control_mutation,
 )
 from swarm.errors import ErrorCode, SwarmError
 from swarm.phoenix_client import DEFAULT_URL, PhoenixClient
@@ -27,6 +28,7 @@ def _ts(offset_seconds: float = 0) -> str:
 class Stub(BaseHTTPRequestHandler):
     seen: list[tuple[str, str, str | None, Any]] = []
     fail_projects: int | None = None
+    consumed_sigs: set[str] = set()
 
     def log_message(self, *a):  # noqa: D401
         return
@@ -77,6 +79,20 @@ class Stub(BaseHTTPRequestHandler):
         ok, body = self._record("POST")
         if not ok:
             return
+        # Server-side verification (mirrors the Phoenix plug): a bearer token
+        # alone is not enough for control mutations; the signed, fresh,
+        # single-use entry must verify here, on the server side.
+        if self.path.endswith(("/pause", "/stop", "/circuit/reset")):
+            action = ("circuit-reset" if self.path.endswith("/circuit/reset")
+                      else "pause" if self.path.endswith("/pause") else "stop")
+            target = self.path.split("/")[3]
+            try:
+                require_signed_control_mutation(
+                    body, key=_MUTATION_KEY, expected_action=action,
+                    expected_target=target, consumed_sigs=Stub.consumed_sigs)
+            except ControlMutationGuardError as exc:
+                self._send(403, {"error": f"control mutation refused: {exc.reason}"})
+                return
         if self.path.endswith("/circuit/reset"):
             self._send(200, {"reset": True})
         elif self.path.endswith("/pause"):
@@ -112,6 +128,7 @@ class Stub(BaseHTTPRequestHandler):
 def client():
     Stub.seen = []
     Stub.fail_projects = None
+    Stub.consumed_sigs = set()
     server = HTTPServer(("127.0.0.1", 0), Stub)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -207,10 +224,37 @@ def test_tampered_and_replayed_mutations_refused_before_http(client, action, cal
     assert len(Stub.seen) == seen_before
 
 
-def test_legacy_unsigned_reset_circuit_shim_warns_and_sends_empty_body(client):
+def test_legacy_unsigned_reset_circuit_shim_warns_and_sends_no_body(client):
     with pytest.warns(DeprecationWarning):
-        assert client.reset_circuit("p1", allow_unsigned=True) is True
-    assert Stub.seen[-1][3] == {}
+        with pytest.raises(SwarmError) as err:
+            client.reset_circuit("p1", allow_unsigned=True)
+    # no JSON {} body is sent (pre-signing wire shape); the verifying
+    # server-side stub refuses the unsigned entry with 403/E_POLICY
+    assert err.value.code is ErrorCode.E_POLICY
+    assert Stub.seen[-1][3] is None
+
+
+def test_unsigned_shim_never_applies_to_pause_or_stop(client, monkeypatch):
+    monkeypatch.setenv("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED", "1")
+    for call in (lambda: client.pause_project("p1", key=_MUTATION_KEY),
+                 lambda: client.stop_project("p1", key=_MUTATION_KEY),
+                 lambda: client.pause_project("p1", key=_MUTATION_KEY, allow_unsigned=True),
+                 lambda: client.stop_project("p1", key=_MUTATION_KEY, allow_unsigned=True)):
+        seen_before = len(Stub.seen)
+        with pytest.raises(ControlMutationGuardError) as excinfo:
+            call()
+        assert excinfo.value.reason == "missing-signature"
+        assert len(Stub.seen) == seen_before
+
+
+def test_same_signed_entry_replayed_through_client_refused_before_http(client):
+    signed = make_signed_control_mutation("pause", "p1", "operator-1", _ts(), key=_MUTATION_KEY)
+    assert client.pause_project("p1", mutation=signed, key=_MUTATION_KEY)["state"] == "paused"
+    seen_before = len(Stub.seen)
+    with pytest.raises(ControlMutationGuardError) as excinfo:
+        client.pause_project("p1", mutation=signed, key=_MUTATION_KEY)
+    assert excinfo.value.reason == "replayed"
+    assert len(Stub.seen) == seen_before
     # Extra fields on a signed entry are refused before any HTTP.
     signed = make_signed_control_mutation("circuit-reset", "p1", "operator-1", _ts(), key=_MUTATION_KEY)
     seen_before = len(Stub.seen)

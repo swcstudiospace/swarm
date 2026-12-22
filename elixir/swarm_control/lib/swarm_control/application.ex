@@ -20,6 +20,7 @@ defmodule SwarmControl.Application do
     children = [
       SwarmControl.NativeLifecycle,
       {Registry, keys: :unique, name: SwarmControl.ProjectRegistry},
+      SwarmControl.ControlMutationSeen,
       SwarmControl.ProjectSupervisor,
       SwarmControl.Endpoint
     ]

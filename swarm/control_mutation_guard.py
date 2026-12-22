@@ -115,10 +115,26 @@ def _field(mutation: Any, name: str) -> str:
     return ""
 
 
+def _canonical_str(mutation: Any, name: str) -> str:
+    """Stripped string value of a signed field; '' when missing or non-string."""
+    if isinstance(mutation, dict):
+        value = mutation.get(name)
+        if isinstance(value, str):
+            return value.strip()
+    return ""
+
+
 def _validate_fields(mutation: Any) -> tuple[str, str]:
-    """(action, target) or raise typed; used by both sign and require paths."""
-    action = _field(mutation, "action")
-    target = _field(mutation, "target")
+    """(action, target) stripped, or raise typed; used by both sign and require paths.
+
+    Every signed field must be a real string: a non-string value is refused
+    under that field's ``missing-*`` reason instead of being signed verbatim
+    (sign/verify asymmetry). Surrounding whitespace is canonicalised away
+    here, so signing, verification and expected-action/target comparisons
+    all operate on the stripped values that are actually signed.
+    """
+    action = _canonical_str(mutation, "action")
+    target = _canonical_str(mutation, "target")
 
     def refuse(reason: str, label: str) -> ControlMutationGuardError:
         return ControlMutationGuardError(
@@ -126,17 +142,27 @@ def _validate_fields(mutation: Any) -> tuple[str, str]:
             f"control mutation {action or '<missing>'}->{target or '<missing>'}: {label}",
             action=action, target=target, reason=reason)
 
-    if not action.strip():
+    if not action:
         raise refuse("missing-action", "'action' must be a non-empty string")
     if action not in CONTROL_MUTATION_ACTIONS:
         raise refuse("unknown-action", f"action {action!r} is not pause/stop/circuit-reset")
-    if not target.strip():
+    if not target:
         raise refuse("missing-target", "'target' must be a non-empty string")
-    if not _field(mutation, "approver").strip():
+    if not _canonical_str(mutation, "approver"):
         raise refuse("missing-approver", "'approver' must be a non-empty string")
-    if not _field(mutation, "issued_at").strip():
+    if not _canonical_str(mutation, "issued_at"):
         raise refuse("missing-issued-at", "'issued_at' must be a non-empty string")
     return action, target
+
+
+def _canonical_entry(mutation: dict[str, Any]) -> dict[str, Any]:
+    """Signed/envelope fields with string values stripped (the signed form)."""
+    out: dict[str, Any] = {}
+    for k in (*_SIGNED_FIELDS, "key_id", "sig"):
+        if k in mutation:
+            value = mutation[k]
+            out[k] = value.strip() if isinstance(value, str) else value
+    return out
 
 
 def _parse_issued_at(value: str) -> datetime | None:
@@ -171,9 +197,10 @@ def _freshness_reason(mutation: Any, *, now: datetime | None, max_age_seconds: f
 
 def canonical_control_mutation_bytes(mutation: dict[str, Any]) -> bytes:
     """Canonical JSON of the signed fields (plus ``key_id``), without ``sig``."""
-    body = {k: mutation[k] for k in _SIGNED_FIELDS if k in mutation}
+    body = {k: (mutation[k].strip() if isinstance(mutation[k], str) else mutation[k])
+            for k in _SIGNED_FIELDS if k in mutation}
     if "key_id" in mutation:
-        body["key_id"] = mutation["key_id"]
+        body["key_id"] = mutation["key_id"].strip() if isinstance(mutation["key_id"], str) else mutation["key_id"]
     try:
         return json.dumps(
             body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
@@ -195,8 +222,10 @@ def sign_control_mutation(mutation: dict[str, Any], *, key: str | bytes | None =
     """Return a signed copy of ``mutation`` (input is not mutated; any old sig is dropped)."""
     _validate_fields(mutation)
     key_bytes = _resolve_key(key)
-    # Allowlist only: extra input fields never enter (or leak from) a signed entry.
-    signed = {k: mutation[k] for k in _SIGNED_FIELDS if k in mutation}
+    # Allowlist only, canonical (stripped-string) values: extra input fields
+    # never enter (or leak from) a signed entry, and what is signed is exactly
+    # what verification canonicalises and compares.
+    signed = {k: mutation[k].strip() for k in _SIGNED_FIELDS if k in mutation}
     signed["key_id"] = hashlib.sha256(key_bytes).hexdigest()[:16]
     signed["sig"] = _signature(signed, key_bytes)
     return signed
@@ -249,8 +278,16 @@ def require_signed_control_mutation(
     expected_action: str | None = None, expected_target: str | None = None,
     now: datetime | None = None,
     max_age_seconds: float | None = CONTROL_MUTATION_MAX_AGE_SECONDS,
+    consumed_sigs: set[str] | None = None,
 ) -> dict[str, Any]:
     """Return a sanitized copy of ``mutation`` only when validly signed.
+
+    When ``consumed_sigs`` (a caller-owned set of signature strings) is
+    given, a valid entry whose signature is already in the set is refused
+    as ``replayed`` and a newly accepted signature is added to it: this is
+    the single-use seam for capture/replay defence (the Phoenix server
+    keeps its own consumed set; the client passes a per-client set).
+    ``None`` (the default) performs no consumption, for offline checks.
 
     Refuses loudly (typed error naming action/target + reason) on unsigned,
     mismatched-key, tampered, malformed, stale (``expired``/``not-yet-valid``/
@@ -283,7 +320,18 @@ def require_signed_control_mutation(
             ErrorCode.E_POLICY,
             f"control mutation refused: {action!r}->{target!r}: {reason}",
             action=action, target=target, reason=reason)
-    return {k: mutation[k] for k in (*_SIGNED_FIELDS, "key_id", "sig") if k in mutation}
+    canonical = _canonical_entry(mutation)
+    if consumed_sigs is not None:
+        sig_value = canonical.get("sig")
+        if isinstance(sig_value, str) and sig_value in consumed_sigs:
+            raise ControlMutationGuardError(
+                ErrorCode.E_POLICY,
+                f"control mutation refused: {_field(mutation, 'action')!r}->{_field(mutation, 'target')!r}: replayed",
+                action=_field(mutation, "action"), target=_field(mutation, "target"),
+                reason="replayed")
+        if isinstance(sig_value, str):
+            consumed_sigs.add(sig_value)
+    return canonical
 
 
 def verify_control_mutation(
@@ -323,7 +371,15 @@ def anchor_signed_control_mutation(
     from .hitl_ledger_store import AnswerRequest, approval_token
 
     verified = require_signed_control_mutation(signed_mutation, key=key)
-    who = (approver or verified.get("approver") or "").strip()
+    bound_approver = _canonical_str(verified, "approver")
+    if approver is not None and approver.strip() != bound_approver:
+        raise ControlMutationGuardError(
+            ErrorCode.E_POLICY,
+            "anchoring a signed control mutation as a different approver than "
+            "the approver bound in the signed entry is refused",
+            action=_field(verified, "action"), target=_field(verified, "target"),
+            reason="approver-mismatch")
+    who = bound_approver
     if not who:
         raise ControlMutationGuardError(
             ErrorCode.E_INPUT,

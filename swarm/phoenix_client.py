@@ -88,6 +88,7 @@ class PhoenixClient:
         self._base = base_url.rstrip("/")
         self._token = token or ""
         self._timeout = timeout
+        self._consumed_mutation_sigs: set[str] = set()
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
     @classmethod
@@ -253,23 +254,30 @@ class PhoenixClient:
     def _require_mutation(
         self, action: str, project: str, mutation: Any, key: str | bytes | None,
         *, allow_unsigned: bool = False,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         """Verify the signed entry BEFORE any HTTP; refuse unsigned/tampered/replayed.
 
-        ``allow_unsigned`` (or env ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1``)
-        is a deprecated migration shim for legacy unsigned callers such as
-        ``reset_circuit(project)``: it warns and sends an empty body instead of
-        a signed entry. It defaults off; new callers must pass a signed entry.
+        Freshness is enforced here (the guard's default 300s window) and the
+        signature is consumed in this client's consumed set, so replaying
+        the same entry through this client is refused as ``replayed``
+        before any HTTP. The deprecated unsigned shim (``allow_unsigned``
+        or env ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1``) applies ONLY to
+        legacy ``circuit-reset``: for ``pause``/``stop`` unsigned mutations
+        are always refused. The shim warns and sends NO request body,
+        preserving the pre-signing wire shape for not-yet-upgraded servers;
+        a verifying server requires a signed entry for every action.
         """
         _validate_project(project)
-        if mutation is None and (allow_unsigned or os.environ.get("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED") == "1"):
+        if mutation is None and action == "circuit-reset" and (
+                allow_unsigned or os.environ.get("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED") == "1"):
             warnings.warn(
-                "unsigned control mutation accepted via deprecated allow_unsigned shim; "
+                "unsigned circuit-reset accepted via deprecated allow_unsigned shim; "
                 "migrate to make_signed_control_mutation",
                 DeprecationWarning, stacklevel=3)
-            return {}
+            return None
         return require_signed_control_mutation(
-            mutation, key=key, expected_action=action, expected_target=project)
+            mutation, key=key, expected_action=action, expected_target=project,
+            consumed_sigs=self._consumed_mutation_sigs)
 
     def pause_project(
         self, project: str, *, mutation: Any = None, key: str | bytes | None = None,

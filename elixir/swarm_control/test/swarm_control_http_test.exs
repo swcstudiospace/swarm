@@ -19,6 +19,38 @@ defmodule SwarmControl.HttpTest do
     |> post(path, Jason.encode!(body))
   end
 
+  @mutation_key "test-control-mutation-key-0123456789"
+
+  defp signed_body(action, project) do
+    base = %{
+      "action" => action,
+      "target" => project,
+      "approver" => "operator-1",
+      "issued_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+    }
+
+    key_id =
+      :crypto.hash(:sha256, @mutation_key)
+      |> Base.encode16(case: :lower)
+      |> String.slice(0, 16)
+
+    canonical =
+      "{\"action\":" <> Jason.encode!(action) <>
+        ",\"approver\":" <> Jason.encode!(base["approver"]) <>
+        ",\"issued_at\":" <> Jason.encode!(base["issued_at"]) <>
+        ",\"key_id\":" <> Jason.encode!(key_id) <>
+        ",\"target\":" <> Jason.encode!(project) <> "}"
+
+    sig =
+      :crypto.mac(:hmac, :sha256, @mutation_key, canonical)
+      |> Base.encode16(case: :lower)
+
+    Map.merge(base, %{"key_id" => key_id, "sig" => sig})
+  end
+
+  defp signed_post(conn, path, action, project),
+    do: post_json(conn, path, signed_body(action, project))
+
   defp open_thread(project, thread_id, subagent_type \\ "a01-orchestrator") do
     post_json(
       authed_conn(),
@@ -134,7 +166,8 @@ defmodule SwarmControl.HttpTest do
     assert is_map(snapshot)
     assert snapshot["state"] == "closed"
 
-    reset_conn = post(authed_conn(), "/api/projects/#{project}/circuit/reset")
+    reset_conn =
+      signed_post(authed_conn(), "/api/projects/#{project}/circuit/reset", "circuit-reset", project)
     assert json_response(reset_conn, 200) == %{"reset" => true}
   end
 

@@ -1,19 +1,19 @@
 {
-  "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+  "briefHash": "d5ab051f6aaa87deb0416714b005cddba5b6226aa6bcf99facd08e29a5f8fd48",
   "verdict": {
-    "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+    "briefHash": "d5ab051f6aaa87deb0416714b005cddba5b6226aa6bcf99facd08e29a5f8fd48",
     "repo": "swcstudiospace/swarm",
-    "pr": 157,
-    "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+    "pr": 217,
+    "headSha": "0f300f79cecd5b7913f2b4616ff162d4b38c4143",
     "round": 2,
     "score": {
-      "score": 1,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
-      "openMinors": 2,
+      "openMajors": 0,
+      "openMinors": 4,
       "openNits": 0,
-      "minorDeduction": 1,
+      "minorDeduction": 2,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -24,13 +24,17 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaki",
-        "body": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaking internal detail.",
+        "pr": 217,
+        "headSha": "0f300f79cecd5b7913f2b4616ff162d4b38c4143",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/control_mutation_guard.py"
+        },
+        "title": "The shipped test key u40-ephemeral-key-0123456789ab in tests/test_control_mutation_guard.py and tests/test_phoenix_client.py is at least 16 bytes and absent from _WEAK_KEYS, so _resolve_key() accepts ",
+        "body": "The shipped test key u40-ephemeral-key-0123456789ab in tests/test_control_mutation_guard.py and tests/test_phoenix_client.py is at least 16 bytes and absent from _WEAK_KEYS, so _resolve_key() accepts the public value as a strong dedicated key. A deployment copying it (the pattern prior HITL keys established) lets anyone mint fresh signed pause/stop/circuit-reset entries for any target and approver; anchor_signed_control_mutation() then mints a real approval_token for a caller-chosen approver, producing a trusted HITL audit record for an approval that never happened.\n\nChain: 1) Attacker reads the public _KEY/_MUTATION_KEY literals from the shipped tests; _key checks only length >=16 and exact denylist membership, so the value passes. 2) Attacker calls make_signed_control_mutation('stop', victim_project, 'victim-operator', now_iso, key=public_test_key); the HMAC and key_id verify under the deployment key and issued_at is fresh. 3) Attacker presents the entry through any PhoenixClient-holding service (or services that accept signed entries), passing _require_mutation() before any HTTP. 4) Attacker calls anchor_signed_control_mutation(entry, client=hitl_client, approver='victim-operator', key=public_test_key); approval_token(public_test_key, 'victim-operator') is minted with the deployment key and recorded in the HITL ledger. 5) Result is not merely an unauthorized stop: the ledger shows a validly-tokened approval by the victim operator for a forged signature, defeating both authorization and non-repudiation with zero secret knowledge.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _WEAK_KEYS exact-match denylist plus the >=16-byte length check in _resolve_key() accepts the literal test keys, and anchor_signed_control_mutation() derives approver_proof from that same resolved key for a caller-supplied approver.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -41,13 +45,17 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task wit",
-        "body": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task with attacker-chosen agent/capability and initial_transition=CLAIMED, bypassing scheduler claim.",
+        "pr": 217,
+        "headSha": "0f300f79cecd5b7913f2b4616ff162d4b38c4143",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/phoenix_client.py"
+        },
+        "title": "Freshness (300s) and signature checks exist only in the client library, while anchoring persists the full sig in the HITL ledger (answer=f'sig:{sig}') and PhoenixClient forwards the full signed dict a",
+        "body": "Freshness (300s) and signature checks exist only in the client library, while anchoring persists the full sig in the HITL ledger (answer=f'sig:{sig}') and PhoenixClient forwards the full signed dict as the HTTP body. The audit trail therefore becomes a permanent credential store: the captured sig never expires server-side because this diff adds no Phoenix verification of sig or issued_at, so a low-privilege ledger/log reader can replay a stop long after the client-side window closes.\n\nChain: 1) Operator legitimately signs a stop entry; PhoenixClient.stop_project verifies it locally, then POSTs the entire signed dict (sig+key_id) to the Phoenix server, and anchor_signed_control_mutation stores 'sig:<sig>' with action/target in the HITL ledger item id. 2) Weeks later, an attacker with only read access to the ledger (or Phoenix/proxy logs) extracts sig, action, target and approver from those plaintext records. 3) Attacker bypasses PhoenixClient entirely and POSTs the captured dict (or an empty body) directly to /api/projects/:target/stop with any ordinarily-held Phoenix auth token; the receiving service shown in this diff/test stub performs no sig check and no issued_at expiry check. 4) The replayed stop executes indefinitely after the one-time approval, even after the entry would fail verify_control_mutation() client-side as expired. 5) Repeated ledger/log harvesting yields a reusable stop/pause capability per project, converting the accountability anchor into the attacker's credential source.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: anchor_signed_control_mutation() persists answer=f'sig:{sig}' in the ledger while _freshness_reason() expiry is enforced only in require/verify paths called by PhoenixClient, with no corresponding server-side check in the diff or test Stub handlers.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -58,13 +66,17 @@
       {
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge",
-        "body": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge from transition() path.",
+        "pr": 217,
+        "headSha": "0f300f79cecd5b7913f2b4616ff162d4b38c4143",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/phoenix_client.py"
+        },
+        "title": "PhoenixClient._require_mutation() treats the environment variable SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 as sufficient to skip signing entirely (mutation=None returns {} with only a DeprecationWarnin",
+        "body": "PhoenixClient._require_mutation() treats the environment variable SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 as sufficient to skip signing entirely (mutation=None returns {} with only a DeprecationWarning), for pause, stop and circuit-reset alike. Combined with the absence of server-side verification, any code execution or attacker-influenced call site inside a process running with that legacy migration env var set can pause/stop/reset any project with no signed entry, no key, and no captured credential.\n\nChain: 1) A deployment sets SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 to keep legacy reset_circuit(project) callers working during migration; the shim is permanent and env-wide, not per-call or per-project. 2) Attacker who gains influence over any call site in such a process (compromised plugin/worker, SSRF-to-internal-callable, or a lower-privileged service sharing the env) invokes stop_project(target) / pause_project(target) / reset_circuit(target) with mutation=None. 3) _require_mutation() sees the env var, emits only a DeprecationWarning, and returns {} without resolving or checking SWARM_CONTROL_MUTATION_KEY. 4) The client POSTs the empty body to /pause, /stop or /circuit/reset; since the Phoenix side in this diff performs no signature check (test Stub returns 200 on path alone), the destructive action executes. 5) The signed-control-plane protection is thus fully bypassed by ambient environment state, with no key material involved at any step.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: the env-var branch in _require_mutation() short-circuits require_signed_control_mutation() for mutation=None, and the test Stub handlers for /pause, /stop and /circuit/reset return 200 based solely on path with no sig check.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -75,38 +87,17 @@
       {
         "id": "F-4",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 217,
+        "headSha": "0f300f79cecd5b7913f2b4616ff162d4b38c4143",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "crates/gsd-server/src/swarm_surface.rs"
+          "path": "swarm/control_mutation_guard.py"
         },
-        "title": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capabilit",
-        "body": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capability, P0 priority, low risk, and initial_transition=CLAIMED, bypassing scheduler ownership and claim checks. Downstream Python executor trusts .swarm/tasks.db as authoritative orchestration state, so forged row executes as trusted workflow member.\n\nChain: 1. Attacker obtains/leaks single GSD_SERVER_TOKEN. 2. Enumerate GET /swarm/tasks/{id} (bearer+shape only, no ownership check) via get_task which returns correlation_id, agent_id, capability, title, acceptance. 3. POST /swarm/dispatch reusing harvested correlation_id with attacker-chosen agent/capability pair valid per agents.json, risk_class=low, priority=P0, initial_transition=CLAIMED (PLANNED->CLAIMED is legal, skipping scheduler). 4. record_dispatch INSERTs CREATED and walks CREATED->VALIDATED->PLANNED->CLAIMED committing to shared tasks.db. 5. Downstream scheduler/executor reads tasks.db and runs injected task as member of victim correlation with forged agent privileges.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs uniform check_auth on swarm_dispatch/swarm_get_task and swarm_surface.rs get_task returning full task row plus dispatch validating only shape and agents.json binding with client-supplied correlation_id/agent/capability/risk/priority/initial_transition\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/lib.rs"
-        },
-        "title": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a t",
-        "body": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a token holder can flood dispatches to exhaust the small concurrency cap (default 4, ceiling 32), causing legitimate dispatches to fail with E_CAPACITY 503.\n\nChain: 1. Attacker without token polls unauthenticated GET /health and reads swarm.dispatch=accepting plus in_flight/max_in_flight. 2. Attacker with token (or after token leak) bursts >max_in_flight POST /swarm/dispatch requests. 3. First max_in_flight occupy slots inside record_dispatch (SQLite I/O suspends admission), remainder hit E_CAPACITY and are refused. 4. Legitimate dispatcher hitting bound receives 503 E_CAPACITY and cannot dispatch until slots free; during drain health additionally reveals exact draining transition for timing.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs health handler takes only State with no check_auth and returns swarm slice, versus swarm_dispatch capacity check rejecting with E_CAPACITY when in_flight exceeds max_in_flight\" is not driver-verifiable and does not lift the ceiling",
+        "title": "anchor_signed_control_mutation() discards the approver bound into the signed entry whenever the caller supplies approver=, then mints approval_token(_resolve_key(key), who) for that arbitrary identity",
+        "body": "anchor_signed_control_mutation() discards the approver bound into the signed entry whenever the caller supplies approver=, then mints approval_token(_resolve_key(key), who) for that arbitrary identity using the dedicated control key itself. For the minted proof to verify in the real HITL store, the control key must double as the HITL ledger key, collapsing the claimed key separation: possession of the control-plane key (held by every PhoenixClient worker) yields valid approval tokens for arbitrary HITL items, and the override lets any key-holding caller frame any named operator in the ledger.\n\nChain: 1) Attacker obtains any valid signed entry (e.g. their own legitimate pause approval as approver 'attacker') or access to a key-holding anchoring service. 2) Attacker calls anchor_signed_control_mutation(entry, client=hitl_client, approver='victim-operator', key=control_key); require_signed_control_mutation() verifies the entry, but who is then replaced by the supplied string with no equality check against verified['approver']. 3) approval_token(control_key, 'victim-operator') is computed and record_answer() persists it; because HITL verification expects proofs under the ledger key, deployments must reuse the control key as the ledger key for anchoring to work at all. 4) The ledger now shows victim-operator validly approving the attacker's action/target, indistinguishable from a genuine victim approval. 5) Escalation: the same coupled key lets the attacker mint approval_token(control_key, anyone) for arbitrary HITL items directly, forging yes/no gate decisions far beyond pause/stop, while investigators trusting ledger proofs misattribute control mutations to framed operators.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: who=(approver or verified.get('approver')) with no equality assertion before approval_token(_resolve_key(key), who), combined with the dedicated-key design being reused as the HITL approval-token key in the same call.\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -119,12 +110,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 8 files"
+        "detail": "3 parts across 7 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 3 confidence 0.8"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -134,7 +125,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "4 trio findings"
       },
       {
         "stage": "sca",
@@ -144,12 +135,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -253,17 +244,17 @@
         }
       ]
     },
-    "synthesisAt": 1797472395150,
-    "signature": "a171b89488ef5402f573813fa8b0affdb83427dc32756f7eb2c0004e8f76122d"
+    "synthesisAt": 1797964350988,
+    "signature": "0e714751b2ec5a121000f98b9c3dd24558ef720465c1228714edebf6ac17d0d4"
   },
   "panelScore": {
-    "score": 1,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 2,
+    "openMajors": 0,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -271,13 +262,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 2,
-    "openMinors": 0,
+    "openMinors": 7,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -295,26 +286,32 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (8 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-server/src/lib.rs|security|GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refus",
-      "crates/gsd-server/src/swarm_surface.rs|security|Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then d",
-      "|correctness|Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumera",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/",
-      "|correctness|record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory stat"
+      "swarm/control_mutation_guard.py|security|The shipped test key u40-ephemeral-key-0123456789ab in tests/test_control_mutation_guard.py and tests/test_phoenix_clien",
+      "swarm/control_mutation_guard.py|security|anchor_signed_control_mutation() discards the approver bound into the signed entry whenever the caller supplies approver",
+      "swarm/phoenix_client.py|security|Freshness (300s) and signature checks exist only in the client library, while anchoring persists the full sig in the HIT",
+      "swarm/phoenix_client.py|security|PhoenixClient._require_mutation() treats the environment variable SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 as sufficient "
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/swarm_surface.rs|security|In `transition()` and `get_task()` in crates/gsd-server/src/swarm_surface.rs, sqlx error Display is formatted into Swarm",
-      "crates/gsd-server/src/swarm_surface.rs|security|Ownership-free task read plus client-authoritative dispatch fields let any holder of the single server-wide bearer token"
+      "swarm/control_mutation_guard.py|correctness|sign_control_mutation strips extra fields but _validate_fields is called before stripping without checking types of sign",
+      "swarm/control_mutation_guard.py|security|The shipped ephemeral test key b'u40-ephemeral-key-0123456789ab' used as _KEY/_MUTATION_KEY in tests is at least 16 byte",
+      "swarm/control_mutation_guard.py|security|anchor_signed_control_mutation lets a caller-supplied approver override the approver bound in the HMAC-signed entry and ",
+      "swarm/control_mutation_guard.py|security|anchor_signed_control_mutation lets a caller-supplied approver replace the approver bound into the HMAC, then mints a va",
+      "swarm/phoenix_client.py|correctness|_require_mutation accepts unsigned mutations when env SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1 is set regardless of allow",
+      "swarm/phoenix_client.py|security|A captured signed entry is permanent against the real Phoenix service despite the client's 300s freshness check: Phoenix",
+      "swarm/phoenix_client.py|security|Freshness is not enforced on the Phoenix path by default server-side and the 300s window does not prevent replay/capture",
+      "swarm/phoenix_client.py|security|Protection is client-side only: PhoenixClient._require_mutation verifies locally then POSTs the full signed dict (sig+ke",
+      "swarm/phoenix_client.py|security|The deprecated allow_unsigned migration shim is implemented in the shared _require_mutation helper used by pause_project"
     ]
   },
   "perLens": [
@@ -327,9 +324,9 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -341,7 +338,7 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 4,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -355,7 +352,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-157-7d562ce25762",
+    "runId": "ci-swcstudiospace/swarm-217-0f300f79cecd",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
