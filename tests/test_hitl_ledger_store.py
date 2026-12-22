@@ -589,7 +589,8 @@ def test_pure_read_with_lagging_anchor_writes_nothing(tmp_path: Path):
     store._write_head_locked(prev.seq, prev.hash)  # crash between record fsync and anchor commit
     sidecars = {n: (tmp_path / n).read_bytes()
                 for n in ("hitl.jsonl", "hitl.jsonl.head", "hitl.jsonl.genesis", "hitl.jsonl.pending")}
-    assert store.records()[-1].seq == last.seq  # landed record visible, anchor lag explained
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()  # lagging pre-append anchor is indistinguishable from rollback: fail closed
     assert {n: (tmp_path / n).read_bytes() for n in sidecars} == sidecars  # read mutated nothing
 
 

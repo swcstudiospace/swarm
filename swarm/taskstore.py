@@ -82,6 +82,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   depends_on TEXT DEFAULT '[]', assigned_to TEXT, notes TEXT,
   created_at REAL, updated_at REAL
 );
+CREATE INDEX IF NOT EXISTS idx_tasks_order ON tasks(dag_depth, created_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_corr_order ON tasks(correlation_id, dag_depth, created_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_state_order ON tasks(state, dag_depth, created_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_corr_state_order ON tasks(correlation_id, state, dag_depth, created_at, task_id);
 CREATE TABLE IF NOT EXISTS transitions (
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, from_state TEXT, to_state TEXT,
   actor TEXT, reason TEXT, ts REAL

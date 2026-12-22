@@ -22,6 +22,7 @@ import json
 import re
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ __all__ = ["list_tasks", "task_history", "DEFAULT_LIMIT", "MAX_LIMIT"]
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 1000
 _INT64_MAX = 2**63 - 1
+_SCAN_BUDGET_S = 5.0
 _STATES = frozenset(s.value for s in TaskState)
 
 
@@ -96,6 +98,11 @@ def list_tasks(
     with _open(store_path) as store:
         # One deferred read transaction: count and page read the same snapshot,
         # so a concurrent write cannot make total disagree with the page.
+        # Bounded scan: a progress-handler deadline aborts COUNT/LIST on a
+        # large store instead of unbounded sort work per request.
+        deadline = time.monotonic() + _SCAN_BUDGET_S
+        store.conn.set_progress_handler(
+            lambda: 1 if time.monotonic() > deadline else 0, 1000)
         begun = False
         try:
             store.conn.execute("BEGIN")
@@ -104,9 +111,12 @@ def list_tasks(
             rows = store.list(correlation_id=correlation_id, state=state, limit=lim, offset=off)
         except OverflowError as exc:
             raise SwarmError(ErrorCode.E_INPUT, "invalid integer parameter") from exc
+        except sqlite3.OperationalError as exc:
+            raise SwarmError(ErrorCode.E_DEP, "task store unavailable") from exc
         except sqlite3.Error as exc:
             raise SwarmError(ErrorCode.E_DEP, "task store unavailable") from exc
         finally:
+            store.conn.set_progress_handler(None, 0)
             if begun:
                 try:
                     store.conn.execute("ROLLBACK")
@@ -141,7 +151,9 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     i = 0
     while i < len(argv):
         tok = argv[i]
-        if tok in _VALUE_OPTS and i + 1 < len(argv):
+        if tok in _VALUE_OPTS:
+            if i + 1 >= len(argv):
+                raise SwarmError(ErrorCode.E_INPUT, f"{tok} requires a value")
             out.append(f"{tok}={argv[i + 1]}")
             i += 2
         else:

@@ -1,0 +1,373 @@
+{
+  "briefHash": "22abe2bacf94b669934b216df3b71e140fff72a6faf3440ff231f5f4ce1699a5",
+  "verdict": {
+    "briefHash": "22abe2bacf94b669934b216df3b71e140fff72a6faf3440ff231f5f4ce1699a5",
+    "repo": "swcstudiospace/swarm",
+    "pr": 209,
+    "headSha": "4ed791efdd655893e9de3bb48b3d33749d46a59b",
+    "round": 6,
+    "score": {
+      "score": 1.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 2,
+      "openMinors": 3,
+      "openNits": 0,
+      "minorDeduction": 1.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "4ed791efdd655893e9de3bb48b3d33749d46a59b",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _head_mac/_genesis_mac/_check_anchor_locked: the seq-0 head and new genesis MACs bind only seq/head (plus purpose) under the shared key, with no store identity, so truncatin",
+        "body": "swarm/hitl_ledger_store.py _head_mac/_genesis_mac/_check_anchor_locked: the seq-0 head and new genesis MACs bind only seq/head (plus purpose) under the shared key, with no store identity, so truncating the JSONL to empty and restoring a bootstrap or sibling seq-0 .head alongside a valid new .genesis still verifies as a fresh empty chain; the next store-signed append then proceeds on erased history with no distinguishing record.",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "4ed791efdd655893e9de3bb48b3d33749d46a59b",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex run_task_read_helper/2: Task.shutdown(task, :brutal_kill) on timeout kills only the BEAM task/port owner and sends no signal to",
+        "body": "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex run_task_read_helper/2: Task.shutdown(task, :brutal_kill) on timeout kills only the BEAM task/port owner and sends no signal to the external python3 child started by System.cmd, contrary to the comment claiming the child is terminated; a CPU-bound helper keeps running until it next writes, so repeated authenticated slow GET /api/tasks requests can accumulate orphan python processes despite the timeout returning 503.",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "4ed791efdd655893e9de3bb48b3d33749d46a59b",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "The head anchor MAC binds only (seq, head) to the deployment key and the genesis marker is static, with no external monotonic witness or store identity. A consistently restored prefix plus its matchin",
+        "body": "The head anchor MAC binds only (seq, head) to the deployment key and the genesis marker is static, with no external monotonic witness or store identity. A consistently restored prefix plus its matching .head therefore verifies as a genuine chain at that earlier seq, so the pending/genesis rollback protections (which only cover torn appends and rollback to an empty chain) do not detect rollback to an arbitrary earlier snapshot.\n\nChain: 1) An attacker with ledger-directory read access snapshots hitl.jsonl and its .head at seq k (e.g. just after migration, before any answer). 2) A legitimate blocking NO is later recorded at seq k+1 and .head advances. 3) The attacker restores the JSONL prefix truncated to seq k together with the saved seq-k .head; genesis remains the unchanged valid marker. 4) _parse verifies the prefix record HMACs and _check_anchor_locked verifies _head_mac(k, head_k) against the restored prefix, so the store accepts the rolled-back chain as intact instead of raising anchor-desync. 5) The committed NO is gone from _winners()/ledger_view() with no audit record; the attacker re-seeds the item through the store migration seam using a self-asserted allowlisted migrator name (string membership only, no credential or migrator identity recorded on item/gates records), the store signs the forged ANSWERED snapshot with its env key, latest-snapshot folding makes it authoritative, and gate() passes on a decision that supersedes the erased human NO.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _head_mac payload contains only seq/head with no store identity or external sequence state, combined with migrate authorization remaining string-only and item/gates records carrying no migrator identity\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "4ed791efdd655893e9de3bb48b3d33749d46a59b",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "The new domain-separated genesis MAC and the seq-0 head MAC still bind only public constants (purpose/seq/head) to the shared deployment key, with no ledger path or store identity. The seq-0 .head {se",
+        "body": "The new domain-separated genesis MAC and the seq-0 head MAC still bind only public constants (purpose/seq/head) to the shared deployment key, with no ledger path or store identity. The seq-0 .head {seq:0, head:_GENESIS} and the new .genesis marker are therefore byte-identical across every ledger using SWARM_HITL_LEDGER_KEY, so the empty-chain branch of _check_anchor_locked accepts transplanted anchors from any sibling empty store as a fresh target store.\n\nChain: 1) An attacker with ledger-directory write access obtains a valid seq-0 .head and a new-format .genesis from any still-empty sibling ledger in the same deployment (or a snapshot of the target bootstrap pair); both MACs verify verbatim on the target because they depend only on seq/head/purpose and the shared key. 2) The attacker truncates the target JSONL to zero bytes, erasing all answers including blocking NO decisions, and installs the transplanted seq-0 .head with the valid genesis marker. 3) _check_anchor_locked's empty-chain branch verifies the seq-0 head MAC and the domain-separated genesis MAC (the legacy-marker guard does not apply to the new MAC) and treats the emptied store as fresh rather than rollback-to-genesis corruption. 4) The attacker re-seeds the ledger through the store's own signing append/migration path with a self-asserted allowlisted migrator name; the store signs the forged history with its env key, _winners()/ledger_view() honour it, and gate() can pass while the legitimate history is gone with no distinguishing record.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _genesis_mac/_head_mac payloads contain no store identity so {seq:0,head:_GENESIS} is identical across ledgers under one key, combined with the empty-chain branch accepting a valid seq-0 head plus new genesis as fresh\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "4ed791efdd655893e9de3bb48b3d33749d46a59b",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex"
+        },
+        "title": "Each authenticated GET /api/tasks spawns a fresh python3 helper that runs COUNT(*) plus a full filtered ORDER BY dag_depth, created_at, task_id scan before LIMIT/OFFSET slicing, with no bound on concu",
+        "body": "Each authenticated GET /api/tasks spawns a fresh python3 helper that runs COUNT(*) plus a full filtered ORDER BY dag_depth, created_at, task_id scan before LIMIT/OFFSET slicing, with no bound on concurrent helper processes in the Elixir controller. The timeout only converts the client response to 503; it does not bound the aggregate work already started.\n\nChain: 1) An authenticated attacker repeatedly requests GET /api/tasks (small limit, filter matching a large task set) faster than each helper completes. 2) Every request spawns python3 -m swarm.task_read via System.cmd inside Task.async, and the helper runs COUNT plus the full ORDER BY over the filtered set before the LIMIT applies, burning seconds of CPU per request on a large store. 3) After task_read_timeout_ms the Elixir side returns 503 and brutal-kills the task/port owner, but requests already in flight have each committed a full scan/sort, and a python child that has not yet written output is not promptly signalled. 4) Repeating within the helper lifetime accumulates concurrent unsupervised python processes doing full sorts, saturating host CPU and starving legitimate task reads and the other System.cmd python helpers (including the HITL answer seam) sharing the host.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: list_tasks/count run an unindexed full filtered scan+sort per request before pagination, combined with per-request System.cmd process spawn and a timeout path that only kills the Elixir task returning 503\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 9 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 4 confidence 0.8"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (9 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1797971971497,
+    "signature": "78437215be73ae0b2d7ed2c73763fe7bc6419a6cfe1228bd5071fd00181d6eb1"
+  },
+  "panelScore": {
+    "score": 1.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 3,
+    "openMinors": 6,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (16 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|security|Each authenticated GET /api/tasks spawns a fresh python3 helper that runs COUNT(*) plus a full filtered ORDER BY dag_dep",
+      "swarm/hitl_ledger_store.py|security|The head anchor MAC binds only (seq, head) to the deployment key and the genesis marker is static, with no external mono",
+      "swarm/hitl_ledger_store.py|security|The new domain-separated genesis MAC and the seq-0 head MAC still bind only public constants (purpose/seq/head) to the s",
+      "|correctness|elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex run_task_read_helper/2: Task.shutdown(task, :br",
+      "|correctness|swarm/hitl_ledger_store.py _head_mac/_genesis_mac/_check_anchor_locked: the seq-0 head and new genesis MACs bind only se"
+    ],
+    "incumbentOnly": [
+      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|correctness|task_history forwards the route param as a separate argv token via the '--task-id='<>task_id form in this version, but a",
+      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|security|Each authenticated GET /api/tasks spawns a fresh python3 helper via System.cmd inside Task.async with no concurrency cap",
+      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|security|run_task_read_helper uses Task.async + System.cmd and on timeout only Task.shutdown(task, :brutal_kill). That kills the ",
+      "swarm/hitl_ledger_store.py|correctness|_check_anchor_locked pending branch accepts a chain whose anchor matches either the pending head OR the pre-append ancho",
+      "swarm/hitl_ledger_store.py|security|Pending recovery still legitimizes rollback of a committed record: _append_locked writes a MAC-valid .pending before the",
+      "swarm/hitl_ledger_store.py|security|The seq-0 head and genesis MACs bind only seq/head (and the genesis purpose string) to the shared deployment key, with n",
+      "swarm/hitl_ledger_store.py|security|_legacy_genesis_mac() hashes {seq:0,head:_GENESIS}, byte-identical to _head_mac(0,_GENESIS), and _write_genesis_marker_l",
+      "swarm/task_read.py|optimisation|list_tasks runs COUNT(*) and store.list with LIMIT/OFFSET in a transaction, but TaskStore.list ordering and paging still",
+      "tests/test_redact.py|test-quality|Timing guard in test_quote_noise_floods_are_scanned_in_linear_time asserts t_big < t_small*10 with best-of-3/2 runs and "
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-209-4ed791efdd65",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

@@ -211,7 +211,7 @@ defmodule SwarmControl.ProjectController do
       {store, root} when is_binary(store) and is_binary(root) ->
         case query_args(params, ["correlation_id", "state", "limit", "offset"]) do
           {:ok, extra} ->
-            args = ["-m", "swarm.task_read", "--store", store] ++ extra
+            args = ["-m", "swarm.task_read", "--store=" <> store] ++ extra
             run_task_read(conn, root, args, ["tasks", "total", "limit", "offset"])
 
           {:error, message} ->
@@ -233,7 +233,7 @@ defmodule SwarmControl.ProjectController do
   def task_history(conn, %{"task_id" => task_id}) do
     case {task_store_path(), swarm_root()} do
       {store, root} when is_binary(store) and is_binary(root) ->
-        args = ["-m", "swarm.task_read", "--store", store, "--task-id=" <> task_id]
+        args = ["-m", "swarm.task_read", "--store=" <> store, "--task-id=" <> task_id]
         run_task_read(conn, root, args, ["task_id", "history"])
 
       _other ->
@@ -303,16 +303,60 @@ defmodule SwarmControl.ProjectController do
   end
 
   defp run_task_read_helper(root, args) do
-    task = Task.async(fn -> System.cmd("python3", args, cd: root, stderr_to_stdout: false) end)
-
-    case Task.yield(task, task_read_timeout_ms()) do
-      {:ok, {output, status}} -> {:ok, output, status}
-      {:exit, reason} -> {:error, reason}
+    case System.find_executable("python3") do
       nil ->
-        # Brutal-kill waits for the task (System.cmd port owner) to die, which
-        # closes its port and terminates the python3 child instead of orphaning it.
-        _ = Task.shutdown(task, :brutal_kill)
-        {:error, :timeout}
+        {:error, :enoent}
+
+      exe ->
+        port =
+          Port.open({:spawn_executable, exe}, [:binary, :exit_status, {:cd, root}, {:args, args}])
+
+        os_pid = Port.info(port)[:os_pid]
+        deadline = System.monotonic_time(:millisecond) + task_read_timeout_ms()
+        collect_task_read_port(port, os_pid, deadline, "")
+    end
+  end
+
+  defp collect_task_read_port(port, os_pid, deadline, acc) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      kill_task_read_port(port, os_pid)
+    else
+      receive do
+        {^port, {:data, data}} ->
+          collect_task_read_port(port, os_pid, deadline, acc <> data)
+
+        {^port, {:exit_status, status}} ->
+          {:ok, acc, status}
+      after
+        remaining -> kill_task_read_port(port, os_pid)
+      end
+    end
+  end
+
+  defp kill_task_read_port(port, os_pid) do
+    if is_integer(os_pid), do: System.cmd("kill", ["-KILL", Integer.to_string(os_pid)])
+    drain_task_read_port(port, 1_000)
+    {:error, :timeout}
+  rescue
+    _exc -> {:error, :timeout}
+  end
+
+  defp drain_task_read_port(port, timeout_ms) do
+    receive do
+      {^port, {:exit_status, _status}} ->
+        :ok
+
+      {^port, {:data, _data}} ->
+        drain_task_read_port(port, timeout_ms)
+    after
+      timeout_ms ->
+        try do
+          if Port.info(port), do: Port.close(port)
+        rescue
+          ArgumentError -> :ok
+        end
     end
   end
 

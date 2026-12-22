@@ -532,8 +532,6 @@ class HitlLedgerStore:
                 raise HitlStoreCorruptError(f"{self.path}: chain desynchronised from head anchor (truncation or rewrite?)")
             if self._anchor_matches_locked(len(records), records[-1].hash):
                 return
-            if self._anchor_matches_locked(pending["seq"] - 1, pending["prev_hash"]):
-                return
             raise HitlStoreCorruptError(f"{self.path}: chain desynchronised from head anchor (truncation or rewrite?)")
         anchor = self._anchor_path
         if records:
@@ -629,6 +627,13 @@ class HitlLedgerStore:
             self._anchor_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
 
     def _write_anchor_locked(self, record: HitlRecord) -> None:
+        # Verify the anchor is at this record's head or its predecessor before
+        # any genesis upgrade: upgrading first would launder a rolled-back
+        # chain's legacy marker before anchor verification could reject it.
+        if not (self._anchor_matches_locked(record.seq, record.hash)
+                or self._anchor_matches_locked(record.seq - 1, record.prev_hash)):
+            raise HitlStoreCorruptError(
+                f"{self.path}: chain desynchronised from head anchor (truncation or rewrite?)")
         self._write_genesis_marker_locked()
         self._write_head_locked(record.seq, record.hash)
 
@@ -694,9 +699,9 @@ class HitlLedgerStore:
             # append (desync), never a legitimate rollback.
             if len(recs) != obj["seq"]:
                 return False  # only the landed pending record can be explained
-            if self._anchor_matches_locked(len(recs), recs[-1].hash):
-                return True
-            return self._anchor_matches_locked(obj["seq"] - 1, obj["prev_hash"])
+            # A pre-append (seq-1) anchor never explains the chain: it is
+            # indistinguishable from a rolled-back anchor, so fail closed.
+            return self._anchor_matches_locked(len(recs), recs[-1].hash)
         fh.seek(0)
         data = fh.read()
         try:
@@ -739,7 +744,9 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(
                 f"{self.path}: chain desynchronised from head anchor (pending append does not explain it)")
         if not writable:
-            return resolved, obj  # pending explains any anchor lag; a pure read writes nothing
+            return resolved, obj  # anchor already at pending head; a pure read writes nothing
+        # Verify chain+anchor+genesis before any genesis upgrade/anchor rewrite.
+        self._check_anchor_locked(resolved, pending=obj)
         rseq = len(resolved)
         rhead = resolved[-1].hash if resolved else _GENESIS
         if not self._anchor_matches_locked(rseq, rhead):
@@ -747,10 +754,7 @@ class HitlLedgerStore:
                 self._write_anchor_locked(resolved[-1])
             else:
                 self._write_head_locked(0, _GENESIS)
-        try:
-            self._clear_pending_locked()
-        except OSError:
-            pass  # idempotent: the next locked read re-resolves the same marker
+        self._clear_pending_locked()
         return None
 
     # -- locking / IO primitives (join_ledger pattern: flock the data file itself) --
@@ -851,10 +855,6 @@ class HitlLedgerStore:
             records.append(record)
             appended = True
             self._write_anchor_locked(record)
-            try:
-                self._clear_pending_locked()
-            except OSError:
-                pass  # anchor already committed; next locked read clears the marker
         except BaseException:
             # Truncate the failed append and restore the previous anchor (the anchor
             # replace may already have landed before a dir-fsync failure). Best
@@ -895,6 +895,7 @@ class HitlLedgerStore:
                     except Exception:
                         pass
             raise
+        self._clear_pending_locked()
         return record
 
     # -- reads --
