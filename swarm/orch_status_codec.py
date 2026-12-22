@@ -340,6 +340,11 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
 def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
     if not _is_number(request.now_wall):
         raise ValueError("now_wall must be a number")
+    seen_task_ids: set[str] = set()
+    for entry in request.verdicts:
+        if entry.task_id in seen_task_ids:
+            raise _input("request field verdicts has a duplicate task entry")
+        seen_task_ids.add(entry.task_id)
     seen_lanes: set[str] = set()
     for lane, walls in request.event_walls:
         if lane in seen_lanes:

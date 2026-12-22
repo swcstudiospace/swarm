@@ -183,6 +183,14 @@ def test_encode_rejects_duplicate_event_wall_lanes():
         encode_request(bad)
 
 
+def test_encode_rejects_duplicate_verdict_task_ids():
+    base = decode_request(LIST_REQUEST)
+    bad = OrchStatusRequest(**{**base.__dict__, "verdicts": base.verdicts * 2})
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_request(bad)
+    assert str(excinfo.value) == "E-INPUT: request field verdicts has a duplicate task entry"
+
+
 def test_schema_rejects_nonempty_opposite_mode_field():
     from pathlib import Path
 

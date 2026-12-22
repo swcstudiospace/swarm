@@ -688,6 +688,17 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
     }
     {
         let mut seen = std::collections::HashSet::new();
+        for entry in &request.verdicts {
+            if !seen.insert(entry.task_id) {
+                return Err(SeamError::new(
+                    ErrorCode::Input,
+                    "request field verdicts has a duplicate task entry",
+                ));
+            }
+        }
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
         for (lane, _) in &request.event_walls {
             if !seen.insert(lane.as_str()) {
                 return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
@@ -1433,6 +1444,23 @@ mod tests {
         assert_eq!(
             message(encode_request(&dup_lanes).err().ok_or("expected an error")?),
             "E-INPUT: invalid JSON"
+        );
+        let rows = vec![verdict_json("T-A")];
+        let mut dup_verdicts =
+            decode_request(&request("list", Vec::new(), Vec::new(), Json::Null)).map_err(message)?;
+        dup_verdicts.verdicts = vec![
+            VerdictEntry {
+                task_id: "T-A",
+                rows: &rows,
+            },
+            VerdictEntry {
+                task_id: "T-A",
+                rows: &rows,
+            },
+        ];
+        assert_eq!(
+            message(encode_request(&dup_verdicts).err().ok_or("expected an error")?),
+            "E-INPUT: request field verdicts has a duplicate task entry"
         );
         Ok(())
     }
