@@ -1,109 +1,38 @@
 {
-  "briefHash": "150f9b9952ad7f17bcb94363d8397d8ce2a71baf17cf14f188791c15062b312b",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "150f9b9952ad7f17bcb94363d8397d8ce2a71baf17cf14f188791c15062b312b",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 197,
-    "headSha": "1b13b8f512268b9ecc8fbe7a0ec87f297b69f5e7",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 1.5,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
-      "openMinors": 1,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 0.5,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 197,
-        "headSha": "1b13b8f512268b9ecc8fbe7a0ec87f297b69f5e7",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Security (minor): crates/gsd-nif/src/lib.rs telemetry_snapshot NIF and Projects.telemetry_snapshot/0 in elixir/swarm_control/lib/swarm_control/projects.ex expose all 36 global histogram series with no",
-        "body": "Security (minor): crates/gsd-nif/src/lib.rs telemetry_snapshot NIF and Projects.telemetry_snapshot/0 in elixir/swarm_control/lib/swarm_control/projects.ex expose all 36 global histogram series with no caller_project_names/authorize_caller check, unlike list_projects/remove_project; a caller scoped to one project can read cross-tenant aggregate counts and latencies and repeatedly invoke the DirtyCpu snapshot. Gate it to a wildcard/admin caller.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 197,
-        "headSha": "1b13b8f512268b9ecc8fbe7a0ec87f297b69f5e7",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Correctness (minor): crates/gsd-nif/src/telemetry.rs read_consistent() falls back after MAX_READ_ATTEMPTS to a best-effort unordered read that can be torn mid-record (count updated, bucket not yet), v",
-        "body": "Correctness (minor): crates/gsd-nif/src/telemetry.rs read_consistent() falls back after MAX_READ_ATTEMPTS to a best-effort unordered read that can be torn mid-record (count updated, bucket not yet), violating the module guarantee that snapshots never observe torn counters and the buckets-sum-to-count invariant asserted in tests; histogram_snapshot presents that torn sample to :telemetry as authoritative.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 197,
-        "headSha": "1b13b8f512268b9ecc8fbe7a0ec87f297b69f5e7",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Regression (minor, tests): tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time weakens the original 3.0s absolute bound to 10.0s plus a t_big < t_small*8 + 1.0 ratio bound, whose +",
-        "body": "Regression (minor, tests): tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time weakens the original 3.0s absolute bound to 10.0s plus a t_big < t_small*8 + 1.0 ratio bound, whose +1s slack can mask quadratic scaling when the small-input baseline is fast, reducing the linear-time guard.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 197,
-        "headSha": "1b13b8f512268b9ecc8fbe7a0ec87f297b69f5e7",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-nif/src/lib.rs"
-        },
-        "title": "Unauthenticated global telemetry enables a cross-tenant reconnaissance-plus-starvation chain: telemetry_snapshot returns all 36 operation/scheduler histogram series with no caller authorization, discl",
-        "body": "Unauthenticated global telemetry enables a cross-tenant reconnaissance-plus-starvation chain: telemetry_snapshot returns all 36 operation/scheduler histogram series with no caller authorization, disclosing other tenants' operation volumes and latencies, and its DirtyCpu seqlock reads retry up to 10,000 attempts per cell under concurrent writes, so a low-privilege caller can use the disclosed activity to target a flood and repeatedly occupy dirty schedulers.\n\nChain: 1) A caller restricted to its own project for list_projects/remove_project calls SwarmControl.Projects.telemetry_snapshot/0, whose Native.telemetry_snapshot performs no authorize_caller/caller_project check and returns histogram_snapshot() for every operation and scheduler. 2) From count/sum_ns/max_ns/buckets the caller identifies which operations other tenants are exercising and when. 3) The caller continuously floods a permitted operation such as poll/submit against its own project, causing record() to repeatedly toggle that cell's seqlock version. 4) The caller repeatedly calls telemetry_snapshot concurrently; histogram_snapshot() invokes read_consistent() on all 36 cells on a DirtyCpu scheduler, repeatedly retrying and yielding under the induced contention. 5) Occupied DirtyCpu threads delay legitimate list_projects, project_summary, circuit_status/reset and remove_project calls, while each snapshot continues to leak cross-tenant timing and volume information.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: sibling NIFs list_projects/remove_project gate on caller_project_names/authorize_caller while telemetry_snapshot calls only tagged(histogram_snapshot), and telemetry.rs read_consistent() performs up to 10,000 yielding retries per cell on the DirtyCpu telemetry_snapshot path\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "5 parts across 8 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 4 confidence 0.8"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -113,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -123,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -232,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1797968816101,
-    "signature": "dd79242cc1516d6086f634cbcf2b69e9a76a1d98b3ea3677639925274ac4e3f6"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 1.5,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 1,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 0.5,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 4,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -274,29 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (8 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "crates/gsd-nif/src/lib.rs|security|Unauthenticated global telemetry enables a cross-tenant reconnaissance-plus-starvation chain: telemetry_snapshot returns",
-      "|correctness|Correctness (minor): crates/gsd-nif/src/telemetry.rs read_consistent() falls back after MAX_READ_ATTEMPTS to a best-effo",
-      "|correctness|Regression (minor, tests): tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time weakens the original ",
-      "|correctness|Security (minor): crates/gsd-nif/src/lib.rs telemetry_snapshot NIF and Projects.telemetry_snapshot/0 in elixir/swarm_con"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-nif/src/lib.rs|security|telemetry_snapshot NIF and Projects.telemetry_snapshot/0 perform no caller_project_names/authorize_caller check unlike l",
-      "crates/gsd-nif/src/lib.rs|security|telemetry_snapshot NIF and SwarmControl.Projects.telemetry_snapshot/0 perform no caller_project_names/authorize_caller c",
-      "crates/gsd-nif/src/telemetry.rs|correctness|read_consistent() violates its never-torn guarantee: after MAX_READ_ATTEMPTS it falls back to an unordered Relaxed read ",
-      "crates/gsd-nif/src/telemetry.rs|runtime|Bound is per-cell but large in aggregate and runs on DirtyCpu: worst case 36 cells * 10000 attempts with a yield every 6",
-      "crates/gsd-nif/src/telemetry.rs|security|Under a poll/submit flood, telemetry recording silently drops contended samples and contested snapshots fall back to tor",
-      "elixir/swarm_control/lib/swarm_control/projects.ex|correctness|:telemetry.execute measurements must be numeric; emitting buckets as a list measurement breaks the :telemetry contract a"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -309,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -323,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -337,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-197-1b13b8f51226",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
