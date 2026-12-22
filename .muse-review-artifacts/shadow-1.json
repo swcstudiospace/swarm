@@ -1,19 +1,19 @@
 {
-  "briefHash": "b7801601e5125bb82d20a949086e4400328986134c2a26eaed3c84094c50d41b",
+  "briefHash": "38053a869bb2c0f0f81de04f509092046dc3472f7f2c1fbb5eef4d5d0536e3bc",
   "verdict": {
-    "briefHash": "b7801601e5125bb82d20a949086e4400328986134c2a26eaed3c84094c50d41b",
+    "briefHash": "38053a869bb2c0f0f81de04f509092046dc3472f7f2c1fbb5eef4d5d0536e3bc",
     "repo": "swcstudiospace/swarm",
     "pr": 189,
-    "headSha": "3c06fb980a8eddf0080026cc971bbcfb1c3eb6c3",
+    "headSha": "922a8a7176bd38dd0d7155e3630fe8fc745a562a",
     "round": 1,
     "score": {
-      "score": 3,
+      "score": 1.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
-      "openMinors": 4,
+      "openMajors": 3,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 2,
+      "minorDeduction": 0.5,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,16 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3c06fb980a8eddf0080026cc971bbcfb1c3eb6c3",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/hitl_ledger_store.py"
-        },
-        "title": "record_answer dedupes only answer-kind idempotency keys, but _parse rejects any duplicate idempotency key across all record kinds. The deterministic migrate keys are therefore a corruption trigger ava",
-        "body": "record_answer dedupes only answer-kind idempotency keys, but _parse rejects any duplicate idempotency key across all record kinds. The deterministic migrate keys are therefore a corruption trigger available through the normal answer API.\n\nChain: 1) A migrated store contains an item record with key 'migrate:item:HITL-01' or a gates record with key 'migrate:phase_blockers' (predictable format in migrate_ledger). 2) A caller records an answer for an unanswered item using one of those keys as the idempotency_key. 3) record_answer's dedupe loop requires kind == 'answer', so the item/gates match is ignored and a new answer record reusing the same key is appended. 4) Every subsequent read (records, ledger_view, verify, record_answer, migrate_ledger) runs _parse, which raises HitlStoreCorruptError on the duplicate key. 5) The append-only store has no repair/truncate API, so the HITL ledger is permanently unreadable (denial of service of the approval gate).",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Two independent in-diff signals: _parse maintains a global seen_keys set across all record kinds, while record_answer matches idempotency_key only when record.kind == 'answer'; migrate_ledger uses deterministic 'migrate:item:{id}' and 'migrate:phase_blockers' keys.\" is not driver-verifiable and does not lift the ceiling",
+        "headSha": "922a8a7176bd38dd0d7155e3630fe8fc745a562a",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py record_answer and HitlLedgerClient.record_answer accept any non-empty free-text approver with no identity or role authentication, so a caller can self-approve a blocking HIT",
+        "body": "swarm/hitl_ledger_store.py record_answer and HitlLedgerClient.record_answer accept any non-empty free-text approver with no identity or role authentication, so a caller can self-approve a blocking HITL item and ledger_view/gate will treat it as the human decision.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -46,16 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3c06fb980a8eddf0080026cc971bbcfb1c3eb6c3",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/hitl_ledger_store.py"
-        },
-        "title": "Chain integrity is self-referential only: _record_hash is unkeyed SHA-256 over public canonical JSON, and _parse accepts any internally consistent prefix of the file. A writer can roll back or rewrite",
-        "body": "Chain integrity is self-referential only: _record_hash is unkeyed SHA-256 over public canonical JSON, and _parse accepts any internally consistent prefix of the file. A writer can roll back or rewrite approval history and impersonate an approver, and ledger_view/gate enforcement will trust the result.\n\nChain: 1) Actor with write access to the JSONL store (the same filesystem access legitimate appenders have) reads the valid chain. 2) Actor truncates tail record(s) (e.g. a 'no' answer to a blocking item) — _parse has no external head-hash/length anchor, so the shorter prefix still verifies — or rewrites the whole file recomputing seq/prev_hash/hash with the public _record_hash algorithm. 3) Actor appends a forged 'yes' answer with approver set to any free-text string; record_answer/_validate_record never authenticate approver identity. 4) verify() returns True, ledger_view() folds the forged answer to ANSWERED, and gate() unblocks the phase without the real human decision.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent in-diff signals: _record_hash uses bare hashlib.sha256 with no key, signature, or external anchor; _parse only checks internal seq/prev_hash continuity and newline termination; approver is an unchecked stripped string in record_answer and _validate_record.\" is not driver-verifiable and does not lift the ceiling",
+        "headSha": "922a8a7176bd38dd0d7155e3630fe8fc745a562a",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _record_hash is unkeyed SHA-256 over public canonical JSON and _parse only checks internal seq/prev_hash/hash continuity, so a writer can rewrite approval history, recompute",
+        "body": "swarm/hitl_ledger_store.py _record_hash is unkeyed SHA-256 over public canonical JSON and _parse only checks internal seq/prev_hash/hash continuity, so a writer can rewrite approval history, recompute hashes with the public algorithm, and pass verify()/ledger_view(); there is no signature, key, or external head anchor.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -67,16 +59,12 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3c06fb980a8eddf0080026cc971bbcfb1c3eb6c3",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/hitl_ledger_store.py"
-        },
-        "title": "migrate_ledger is first-writer-wins on deterministic keys with no provenance check, and the same unauthenticated store object exposes migration and answering. A crafted first migration permanently sup",
-        "body": "migrate_ledger is first-writer-wins on deterministic keys with no provenance check, and the same unauthenticated store object exposes migration and answering. A crafted first migration permanently suppresses the legitimate item snapshots and gate map.\n\nChain: 1) Before legitimate migration, an actor calls migrate_ledger with a crafted ledger — e.g. zero items and empty phase_blockers, or items already marked ANSWERED with attacker-chosen answers. 2) Only the gates record ('migrate:phase_blockers' with {}) or the crafted item records are appended. 3) The legitimate migrate_from_json/migrate_ledger later finds every 'migrate:item:{id}' key (and the gates key) already in seen and skips them, so real blockers/answers never enter the store. 4) ledger_view() folds gates={} (or the forged ANSWERED snapshots), so open_blocking_ids/gate see no blockers and the phase proceeds despite blocking HITL items never being answered by a human. The poisoning is permanent because there is no supersede/amend API.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent in-diff signals: migrate_ledger skips any key already in seen for both items and phase_blockers with deterministic keys; HitlLedgerStore exposes migrate_ledger, record_answer, and ledger_view with no authentication or role separation; ledger_view defaults gates to {} when no gates record fold applies.\" is not driver-verifiable and does not lift the ceiling",
+        "headSha": "922a8a7176bd38dd0d7155e3630fe8fc745a562a",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py migrate_ledger uses predictable deterministic keys migrate:item:{id} and migrate:phase_blockers with first-writer-wins seen-skip and no provenance check or supersede path, s",
+        "body": "swarm/hitl_ledger_store.py migrate_ledger uses predictable deterministic keys migrate:item:{id} and migrate:phase_blockers with first-writer-wins seen-skip and no provenance check or supersede path, so a crafted first migration (empty gates or pre-answered items) permanently suppresses the legitimate snapshots and gate map.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -88,16 +76,16 @@
         "id": "F-4",
         "repo": "swcstudiospace/swarm",
         "pr": 189,
-        "headSha": "3c06fb980a8eddf0080026cc971bbcfb1c3eb6c3",
+        "headSha": "922a8a7176bd38dd0d7155e3630fe8fc745a562a",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/hitl_ledger_store.py"
         },
-        "title": "Answering before migration wedges the gate permanently: record_answer allows arbitrary item ids on an answer-only/empty store, but ledger_view folds a later OPEN item record over the earlier answer st",
-        "body": "Answering before migration wedges the gate permanently: record_answer allows arbitrary item ids on an answer-only/empty store, but ledger_view folds a later OPEN item record over the earlier answer stub, while get_answer/record_answer keep returning the recorded winner and refuse any new answer.\n\nChain: 1) On an empty store, an actor (or a buggy retry) calls record_answer for a predictable future item id such as 'HITL-01' with answer 'yes'; the unknown-item guard only fires when known_items is non-empty, so the answer record is appended. 2) Legitimate migration then appends the OPEN blocking item snapshot after the answer record. 3) ledger_view() first creates an ANSWERED stub from the answer record, then replaces it wholesale with the OPEN snapshot (status OPEN, answer None), so gate() keeps blocking the phase. 4) Retried record_answer calls return the original winner via _winner_locked and append nothing, and re-migration is skipped by idempotency keys — contradictory get_answer vs ledger_view state with no repair path, permanently wedging the gate.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent in-diff signals: the known_items guard in record_answer is conditioned on known_items being non-empty; ledger_view processes records in chain order and item records overwrite the answer stub; _winner_locked/get_answer scan for the first answer record regardless of later item snapshots.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Unauthenticated migration squatting combined with tail truncation gives a complete, undetectable gate bypass in two moves, neither of which the individual weaknesses achieve alone at the same trust le",
+        "body": "Unauthenticated migration squatting combined with tail truncation gives a complete, undetectable gate bypass in two moves, neither of which the individual weaknesses achieve alone at the same trust level. migrate_ledger is first-writer-wins on the deterministic keys migrate:item:{id} and migrate:phase_blockers with no provenance check, and _parse accepts any internally consistent newline-terminated prefix because the hash chain is unkeyed SHA-256 over public canonical JSON with no external head/length anchor (explicitly documented in the module docstring). Chain: 1) In a fresh store an attacker (any local caller of the same unauthenticated store API that legitimate appenders use) calls migrate_ledger with a crafted ledger containing zero items and empty phase_blockers, permanently writing the gates record under migrate:phase_blockers; the legitimate migration is then skipped for that key forever because there is no supersede/amend API. 2) ledger_view() folds gates={} and open_blocking_ids/gate see no blockers, so the phase proceeds with blocking HITL items never answered. 3) To erase evidence of even this squat, the attacker with file write access cleanly truncates whole trailing records (or rewrites and re-hashes the file with the public _record_hash algorithm) and appends a forged yes answer with a free-text approver; verify() returns True on the shorter prefix. The combination chains API-level squatting (no file access needed) with file-level truncation/rewriting (no key needed) into permanent, verifiable-looking removal of the human approval gate, whereas squatting alone leaves a visible empty-gates record and truncation alone requires pre-existing file access and loses the migration records themselves.\n\nChain: 1) Attacker calls unauthenticated migrate_ledger with empty items/phase_blockers on a fresh store -> deterministic migrate:phase_blockers ({} ) and any crafted migrate:item:{id} records are appended first-writer-wins. 2) Legitimate migrate_from_json/migrate_ledger later finds those keys already in seen and skips them, so real blockers never enter the store; no supersede API exists. 3) ledger_view() folds gates={} (or forged ANSWERED snapshots) so gate()/open_blocking_ids unblock the phase without a human decision. 4) Attacker truncates the tail records cleanly at a newline boundary or rewrites+rehashes with public unkeyed _record_hash and appends a forged yes/approver answer; _parse/verify() accept the prefix/rewrite as a valid chain because there is no external anchor. 5) Result: permanently suppressed blocking items plus a self-consistent forged approval history that passes verification.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Two independent in-diff signals: migrate_ledger skips keys already in seen for both items and phase_blockers with deterministic keys and no provenance/role check on the same unauthenticated store object as record_answer; _record_hash is bare unkeyed hashlib.sha256 over canonical JSON and _parse only checks internal seq/prev_hash continuity and newline termination, with approver an unchecked stripped string in record_answer/_validate_record\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -110,12 +98,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "2 parts across 2 files"
+        "detail": "3 parts across 3 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 4 confidence 0.7"
       },
       {
         "stage": "claude",
@@ -125,7 +113,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "4 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -135,12 +123,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -244,17 +232,17 @@
         }
       ]
     },
-    "synthesisAt": 1797940125534,
-    "signature": "27ed874f55aa32e2995b76d72115d7e8cdb8efbe4d049f9660f1387265e51dbc"
+    "synthesisAt": 1797940552047,
+    "signature": "26e36856f56fe0567daffe223cd78a95c5235054af2621af24d4a90328eaf706"
   },
   "panelScore": {
-    "score": 3,
+    "score": 1.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 4,
+    "openMajors": 3,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -266,7 +254,7 @@
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 3,
-    "openMinors": 5,
+    "openMinors": 4,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -286,31 +274,30 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/hitl_ledger_store.py|security|Answering before migration wedges the gate permanently: record_answer allows arbitrary item ids on an answer-only/empty ",
-      "swarm/hitl_ledger_store.py|security|Chain integrity is self-referential only: _record_hash is unkeyed SHA-256 over public canonical JSON, and _parse accepts",
-      "swarm/hitl_ledger_store.py|security|migrate_ledger is first-writer-wins on deterministic keys with no provenance check, and the same unauthenticated store o",
-      "swarm/hitl_ledger_store.py|security|record_answer dedupes only answer-kind idempotency keys, but _parse rejects any duplicate idempotency key across all rec"
+      "swarm/hitl_ledger_store.py|security|Unauthenticated migration squatting combined with tail truncation gives a complete, undetectable gate bypass in two move",
+      "|correctness|swarm/hitl_ledger_store.py _record_hash is unkeyed SHA-256 over public canonical JSON and _parse only checks internal se",
+      "|correctness|swarm/hitl_ledger_store.py migrate_ledger uses predictable deterministic keys migrate:item:{id} and migrate:phase_blocke",
+      "|correctness|swarm/hitl_ledger_store.py record_answer and HitlLedgerClient.record_answer accept any non-empty free-text approver with"
     ],
     "incumbentOnly": [
-      "swarm/hitl_ledger_store.py|correctness|Idempotent retry returns the stored decision without checking that the retry is for the same item: record_answer('HITL-0",
-      "swarm/hitl_ledger_store.py|correctness|ledger_view loses a recorded answer when an item record arrives after the answer: the answer creates an ANSWERED stub (c",
-      "swarm/hitl_ledger_store.py|correctness|record_answer only dedupes idempotency keys on kind=='answer', but _parse enforces global key uniqueness across all reco",
-      "swarm/hitl_ledger_store.py|security|Any caller can self-approve a blocking HITL item and lock out the human: record_answer accepts approver as an unauthenti",
-      "swarm/hitl_ledger_store.py|security|Predictable migration keys can be squatted before migration to neutralize the HITL gate: migrate_ledger skips any item/g",
-      "swarm/hitl_ledger_store.py|security|Tail truncation is undetectable despite the module docstring claiming truncation fails verification: _parse verifies any",
-      "swarm/hitl_ledger_store.py|security|The hash chain provides no tamper evidence against a file writer: _record_hash is unkeyed SHA-256 over the record itself",
-      "swarm/hitl_ledger_store.py|security|record_answer can brick the store permanently by reusing a migration idempotency key: its dedup loop and winner check ig"
+      "swarm/hitl_ledger_store.py|correctness|ledger_view folds records in chain order: an answer creates an ANSWERED stub, and a later item record for the same id ch",
+      "swarm/hitl_ledger_store.py|security|On an empty/answer-only store record_answer accepts arbitrary predictable item ids, and the later migration plus ledger_",
+      "swarm/hitl_ledger_store.py|security|_record_hash is unkeyed SHA-256 over public canonical JSON and _parse accepts any internally consistent newline-terminat",
+      "swarm/hitl_ledger_store.py|security|migrate_ledger is first-writer-wins on predictable deterministic keys (migrate:item:{id}, migrate:phase_blockers) with n",
+      "swarm/hitl_ledger_store.py|security|migrate_ledger is first-writer-wins on predictable deterministic keys with no provenance or role separation from record_",
+      "swarm/hitl_ledger_store.py|security|record_answer accepts any free-text approver with no authentication and, on an empty/answer-only store, arbitrary item i",
+      "swarm/hitl_ledger_store.py|security|record_answer prevents a second answer once a winner exists, but a file writer can remove that winner undetectably and t"
     ]
   },
   "perLens": [
@@ -323,9 +310,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 3,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -337,7 +324,7 @@
     },
     {
       "lens": "security",
-      "raised": 4,
+      "raised": 1,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -351,7 +338,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-189-3c06fb980a8e",
+    "runId": "ci-swcstudiospace/swarm-189-922a8a7176bd",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

@@ -4,16 +4,29 @@ The file ledger in :mod:`swarm.hitl_ledger` stays the human/machine view; this s
 append-only record of record. Records are never mutated or deleted — the only write is an
 append under an exclusive ``flock`` (the ``swarm.join_ledger`` pattern), guarded by a thread
 lock. Each record carries ``seq`` + ``prev_hash`` chaining to the previous record's ``hash``
-(sha256 of the canonical record without ``hash``; genesis prev is 64 zeroes), so tampering
-with a record fails verification on read with ``E-CONTRACT``, as does an unterminated final
-line. Clean truncation of whole trailing records is NOT detectable from the file alone (any
-newline-terminated prefix is a valid chain): detecting it requires an external head/length
-anchor, which this store does not maintain.
+(HMAC-SHA256 of the canonical record without ``hash``, keyed by the store signing key;
+genesis prev is 64 zeroes), so a file writer without the key cannot rewrite history and pass
+verification. Every append also rewrites a sidecar head anchor (``<file>.head``: seq + head
+hash, replaced atomically under the same lock); a clean tail truncation or a wholesale
+rewrite desynchronises the chain from the anchor and fails verification on read with
+``E-CONTRACT``, as does an unterminated final line. The store fails closed (``E-DEP``) when
+no signing key is configured — there is no unkeyed mode.
+
+Answers additionally require a *known* item (an item record must already exist, so an
+answer-only/empty store cannot pre-approve a future item) and an approver from the
+configured allowlist (constructor ``authorized_approvers`` or ``SWARM_HITL_APPROVERS``).
 
 Exactly-one semantics: :meth:`HitlLedgerStore.record_answer` returns the already-recorded
 winner — and writes nothing — when the idempotency key was seen before or the item already has
-a decision (an earlier answer record, or a migrated ANSWERED snapshot). Concurrent retries
-therefore converge on a single appended record and a single decision.
+a decision (an answer record, which always wins, or the latest item snapshot when it is
+ANSWERED). Concurrent retries therefore converge on a single appended record and a single
+decision. ``ledger_view``/``get_answer`` share this one winner rule, so they cannot disagree.
+
+Migration keys are content-derived (``migrate:item:<id>:<digest>``,
+``migrate:phase_blockers:<digest>``): re-migrating identical content is a no-op, while
+different content appends a superseding snapshot that the fold (latest snapshot wins) and
+the gate map (latest gates record wins) honour — a crafted first migration can be repaired
+by the legitimate migration instead of permanently suppressing it.
 
 Substrate transport (DECISION-D10) is deliberately only the :class:`SubstrateHitlTransport`
 protocol plus :class:`DeferredSubstrateTransport`, which raises ``E-DEP`` and writes nothing.
@@ -23,10 +36,11 @@ No live external calls are made from this module.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -131,12 +145,19 @@ class ParityReport:
     items_equal: bool
 
 
-def _record_hash(payload: dict[str, Any]) -> str:
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+def _canonical(payload: Any) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
-def _parse(data: bytes, where: str) -> list[HitlRecord]:
+def _record_hash(payload: dict[str, Any], key: bytes) -> str:
+    return hmac.new(key, _canonical(payload), hashlib.sha256).hexdigest()
+
+
+def _content_digest(payload: Any) -> str:
+    return hashlib.sha256(_canonical(payload)).hexdigest()[:16]
+
+
+def _parse(data: bytes, where: str, key: bytes) -> list[HitlRecord]:
     if not data:
         return []
     if not data.endswith(b"\n"):
@@ -153,7 +174,7 @@ def _parse(data: bytes, where: str) -> list[HitlRecord]:
         if not isinstance(obj, dict):
             raise HitlStoreCorruptError(f"{at}: record must be a JSON object")
         payload = {k: v for k, v in obj.items() if k != "hash"}
-        if obj.get("hash") != _record_hash(payload):
+        if not isinstance(obj.get("hash"), str) or not hmac.compare_digest(obj["hash"], _record_hash(payload, key)):
             raise HitlStoreCorruptError(f"{at}: hash mismatch (record was tampered with)")
         record = _validate_record(obj, at)
         if record.seq != len(records) + 1:
@@ -234,9 +255,70 @@ def _decision_from_record(record: HitlRecord, *, already: bool) -> HitlDecision:
 class HitlLedgerStore:
     """Append-only JSONL store for HITL items, gates and answers. Append is the only write."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self, path: str | Path, *, signing_key: str | bytes | None = None,
+        authorized_approvers: Iterable[str] | None = None,
+    ) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
+        self._explicit_key = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
+        self._explicit_approvers = (
+            frozenset(a.strip() for a in authorized_approvers if a.strip())
+            if authorized_approvers is not None else None
+        )
+
+    @property
+    def _anchor_path(self) -> Path:
+        return self.path.with_name(self.path.name + ".head")
+
+    def _key(self) -> bytes:
+        raw = self._explicit_key
+        if raw is None:
+            env = os.environ.get("SWARM_HITL_LEDGER_KEY") or os.environ.get("SWARM_SIGNING_KEY") or ""
+            raw = env.encode("utf-8")
+        if not raw or raw == b"dev-insecure-key":
+            raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: no HITL ledger signing key configured "
+                "(pass signing_key or set SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY to a non-public-dev secret)")
+        return raw
+
+    def _authorized_approvers(self) -> frozenset[str]:
+        if self._explicit_approvers is not None:
+            return self._explicit_approvers
+        return frozenset(a.strip() for a in os.environ.get("SWARM_HITL_APPROVERS", "").split(",") if a.strip())
+
+    def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
+        anchor = self._anchor_path
+        if records:
+            if not anchor.is_file():
+                raise HitlStoreCorruptError(f"{self.path}: head anchor missing (truncation or rewrite?)")
+            try:
+                obj = json.loads(anchor.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HitlStoreCorruptError(f"{anchor}: unreadable head anchor ({exc})") from exc
+            if not isinstance(obj, dict) or obj.get("seq") != len(records) or obj.get("head") != records[-1].hash:
+                raise HitlStoreCorruptError(f"{self.path}: chain desynchronised from head anchor (truncation or rewrite?)")
+        elif anchor.is_file():
+            try:
+                obj = json.loads(anchor.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HitlStoreCorruptError(f"{anchor}: unreadable head anchor ({exc})") from exc
+            if isinstance(obj, dict) and obj.get("seq"):
+                raise HitlStoreCorruptError(f"{self.path}: empty chain but head anchor records seq {obj.get('seq')!r}")
+
+    def _write_anchor_locked(self, record: HitlRecord) -> None:
+        anchor = self._anchor_path
+        tmp = anchor.with_name(f".{anchor.name}.tmp.{os.getpid()}")
+        data = json.dumps({"seq": record.seq, "head": record.hash}, sort_keys=True) + "\n"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, anchor)
+        dir_fd = os.open(str(self.path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
     # -- locking / IO primitives (join_ledger pattern: flock the data file itself) --
     @contextmanager
@@ -255,13 +337,15 @@ class HitlLedgerStore:
 
     def _read_locked(self, fh: Any) -> list[HitlRecord]:
         fh.seek(0)
-        return _parse(fh.read(), str(self.path))
+        records = _parse(fh.read(), str(self.path), self._key())
+        self._check_anchor_locked(records)
+        return records
 
     def _append_locked(self, fh: Any, records: list[HitlRecord], payload: dict[str, Any]) -> HitlRecord:
         seq = len(records) + 1
         prev_hash = records[-1].hash if records else _GENESIS
         body = {"seq": seq, "prev_hash": prev_hash, **payload}
-        obj = {**body, "hash": _record_hash(body)}
+        obj = {**body, "hash": _record_hash(body, self._key())}
         created = fh.tell() == 0 and seq == 1
         fh.seek(0, 2)
         fh.write((json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
@@ -275,6 +359,7 @@ class HitlLedgerStore:
                 os.close(dir_fd)
         record = _validate_record(obj, f"{self.path}:{seq}")
         records.append(record)
+        self._write_anchor_locked(record)
         return record
 
     # -- reads --
@@ -288,60 +373,59 @@ class HitlLedgerStore:
         self.records()
         return True
 
+    @staticmethod
+    def _winners(records: list[HitlRecord]) -> dict[str, HitlDecision]:
+        """One winner rule shared by view/get_answer/record_answer: the first answer
+        record for an item wins; absent one, the latest item snapshot wins when it is
+        ANSWERED (so a superseding OPEN snapshot reopens a forged ANSWERED snapshot)."""
+        out: dict[str, HitlDecision] = {}
+        latest_snap: dict[str, HitlRecord] = {}
+        for record in records:
+            if record.item_id is None:
+                continue
+            if record.kind == "answer":
+                out.setdefault(record.item_id, _decision_from_record(record, already=True))
+            elif record.kind == "item":
+                latest_snap[record.item_id] = record
+        for item_id, record in latest_snap.items():
+            if item_id not in out and record.item is not None and record.item.get("status") == "ANSWERED":
+                out[item_id] = _decision_from_record(record, already=True)
+        return out
+
     def ledger_view(self) -> HitlLedger:
-        """Fold records into a HitlLedger in record order; the first recorded answer wins."""
+        """Fold records into a HitlLedger: latest item snapshot supplies metadata, the
+        shared winner rule (see ``_winners``) supplies status/answer, latest gates win."""
+        records = list(self.records())
+        winners = self._winners(records)
         items: dict[str, HitlItem] = {}
         gates: dict[str, list[str]] = {}
-        answers: dict[str, str | None] = {}
-        for record in self.records():
+        for record in records:
             if record.kind == "item" and record.item is not None:
                 raw = record.item
-                item = HitlItem(
-                    id=str(raw.get("id", "")),
-                    phase=str(raw.get("phase", "")),
-                    header=str(raw.get("header", "")),
-                    question=str(raw.get("question", "")),
+                items[record.item_id or ""] = HitlItem(
+                    id=str(raw.get("id", "")), phase=str(raw.get("phase", "")),
+                    header=str(raw.get("header", "")), question=str(raw.get("question", "")),
                     why=str(raw.get("why", "")),
-                    options=[
-                        HitlOption(str(o.get("label", "")), str(o.get("description", "")))
-                        for o in raw.get("options", [])
-                        if isinstance(o, dict)
-                    ],
-                    default=str(raw.get("default", "")),
-                    blocking=bool(raw.get("blocking", False)),
+                    options=[HitlOption(str(o.get("label", "")), str(o.get("description", "")))
+                             for o in raw.get("options", []) if isinstance(o, dict)],
+                    default=str(raw.get("default", "")), blocking=bool(raw.get("blocking", False)),
                     status=str(raw.get("status", "OPEN")),
                     answer=str(raw["answer"]) if raw.get("answer") is not None else None,
                 )
-                if item.id in answers:  # an earlier answer record already won for this item
-                    item.status = "ANSWERED"
-                    item.answer = answers[item.id]
-                elif item.status == "ANSWERED":
-                    answers[item.id] = item.answer
-                items[record.item_id or ""] = item
             elif record.kind == "gates" and record.phase_blockers is not None:
                 gates = {k: list(v) for k, v in record.phase_blockers.items()}
-            elif record.kind == "answer" and record.item_id is not None:
-                answers.setdefault(record.item_id, record.answer)
-                item = items.get(record.item_id)
-                if item is None:  # answer-only store (no migration): stub until items arrive
-                    item = items[record.item_id] = HitlItem(
-                        id=record.item_id, phase="", header="", question="", why="",
-                        options=[], default="", blocking=False,
-                    )
-                if item.status != "ANSWERED":
-                    item.status = "ANSWERED"
-                    item.answer = record.answer
+        for item_id, winner in winners.items():
+            item = items.get(item_id)
+            if item is None:  # legacy answer-only record: stub until items arrive
+                item = items[item_id] = HitlItem(id=item_id, phase="", header="", question="", why="",
+                                                 options=[], default="", blocking=False)
+            item.status = "ANSWERED"
+            item.answer = winner.answer
         return HitlLedger(items=list(items.values()), phase_blockers=gates)
 
     def get_answer(self, item_id: str) -> HitlDecision | None:
-        """The recorded winning decision for ``item_id`` (answer record or ANSWERED snapshot)."""
-        for record in self.records():
-            if record.item_id == item_id and (
-                record.kind == "answer"
-                or (record.kind == "item" and record.item is not None and record.item.get("status") == "ANSWERED")
-            ):
-                return _decision_from_record(record, already=True)
-        return None
+        """The recorded winning decision for ``item_id`` (same rule as ``ledger_view``)."""
+        return self._winners(list(self.records())).get(item_id)
 
     # -- writes (append-only; no update/delete API) --
     def record_answer(
@@ -361,7 +445,7 @@ class HitlLedgerStore:
             raise _input("idempotency_key must not be empty")
         with self._locked(exclusive=True) as fh:
             records = self._read_locked(fh)
-            if idempotency_key == "migrate:phase_blockers" or idempotency_key.startswith("migrate:item:"):
+            if idempotency_key.startswith("migrate:"):
                 raise _input(f"idempotency key {idempotency_key!r} is reserved for migration records")
             for record in records:
                 if record.idempotency_key != idempotency_key:
@@ -377,8 +461,11 @@ class HitlLedgerStore:
             if winner is not None:
                 return winner
             known_items = {r.item_id for r in records if r.kind == "item"}
-            if known_items and item_id not in known_items:
-                raise _input(f"unknown HITL item {item_id!r}")
+            if item_id not in known_items:
+                raise _input(f"unknown HITL item {item_id!r} (migrate the ledger before answering)")
+            if approver not in self._authorized_approvers():
+                raise HitlStoreError(ErrorCode.E_POLICY,
+                    f"approver {approver!r} is not in the configured authorized-approver allowlist")
             record = self._append_locked(fh, records, {
                 "kind": "answer",
                 "idempotency_key": idempotency_key,
@@ -390,14 +477,7 @@ class HitlLedgerStore:
 
     @staticmethod
     def _winner_locked(records: list[HitlRecord], item_id: str) -> HitlDecision | None:
-        for record in records:
-            if record.item_id != item_id:
-                continue
-            if record.kind == "answer":
-                return _decision_from_record(record, already=True)
-            if record.kind == "item" and record.item is not None and record.item.get("status") == "ANSWERED":
-                return _decision_from_record(record, already=True)
-        return None
+        return HitlLedgerStore._winners(records).get(item_id)
 
     def migrate_ledger(self, ledger: HitlLedger) -> int:
         """Append item snapshots + the gate map from ``ledger``; idempotent, first snapshot wins.
@@ -407,6 +487,8 @@ class HitlLedgerStore:
         Returns the number of records appended (0 when already migrated).
         """
         ids = [item.id for item in ledger.items]
+        if not ids:
+            raise _input("refusing to migrate an empty ledger (no items to record)")
         if any(not i for i in ids) or len(set(ids)) != len(ids):
             raise _input("ledger items must have unique, non-empty ids")
         with self._locked(exclusive=True) as fh:
@@ -414,20 +496,21 @@ class HitlLedgerStore:
             seen = {r.idempotency_key for r in records}
             written = 0
             for item in ledger.items:
-                key = f"migrate:item:{item.id}"
+                snapshot = _as_dict(item)
+                key = f"migrate:item:{item.id}:{_content_digest(snapshot)}"
                 if key in seen:
                     continue
                 self._append_locked(fh, records, {
                     "kind": "item", "idempotency_key": key, "item_id": item.id,
-                    "item": _as_dict(item),
+                    "item": snapshot,
                 })
                 seen.add(key)
                 written += 1
-            if "migrate:phase_blockers" not in seen:
+            gates = {p: list(v) for p, v in ledger.phase_blockers.items()}
+            gates_key = f"migrate:phase_blockers:{_content_digest(gates)}"
+            if gates_key not in seen:
                 self._append_locked(fh, records, {
-                    "kind": "gates",
-                    "idempotency_key": "migrate:phase_blockers",
-                    "phase_blockers": {p: list(v) for p, v in ledger.phase_blockers.items()},
+                    "kind": "gates", "idempotency_key": gates_key, "phase_blockers": gates,
                 })
                 written += 1
             return written
