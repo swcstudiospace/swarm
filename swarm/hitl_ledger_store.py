@@ -6,21 +6,36 @@ append under an exclusive ``flock`` (the ``swarm.join_ledger`` pattern), guarded
 lock. Each record carries ``seq`` + ``prev_hash`` chaining to the previous record's ``hash``
 (HMAC-SHA256 of the canonical record without ``hash``, keyed by the store signing key;
 genesis prev is 64 zeroes), so a file writer without the key cannot rewrite history and pass
-verification. Every append also rewrites a sidecar head anchor (``<file>.head``: seq + head
-hash, replaced atomically under the same lock); a clean tail truncation or a wholesale
-rewrite desynchronises the chain from the anchor and fails verification on read with
-``E-CONTRACT``, as does an unterminated final line. The store fails closed (``E-DEP``) when
-no signing key is configured — there is no unkeyed mode.
+verification. Every append also rewrites a MACed sidecar head anchor (``<file>.head``:
+seq + head hash + HMAC over them, replaced atomically under the same lock); truncating the
+tail and rewriting the anchor without the key fails verification on read with
+``E-CONTRACT``, as does an unterminated final line. (An attacker who holds the signing key
+can forge both chain and anchor — that key is the trust root and must stay secret; no
+external monotonic anchor is consulted.) The store fails closed (``E-DEP``) when no signing
+key of at least 16 bytes — or a known weak/public value — is configured; there is no
+unkeyed mode.
 
 Answers additionally require a *known* item (an item record must already exist, so an
 answer-only/empty store cannot pre-approve a future item) and an approver from the
 configured allowlist (constructor ``authorized_approvers`` or ``SWARM_HITL_APPROVERS``).
 
-Exactly-one semantics: :meth:`HitlLedgerStore.record_answer` returns the already-recorded
-winner — and writes nothing — when the idempotency key was seen before or the item already has
-a decision (an answer record, which always wins, or the latest item snapshot when it is
-ANSWERED). Concurrent retries therefore converge on a single appended record and a single
-decision. ``ledger_view``/``get_answer`` share this one winner rule, so they cannot disagree.
+Exactly-one semantics: :meth:`HitlLedgerStore.record_answer` checks the approver allowlist
+(``E-POLICY``) and the reserved ``migrate:`` key prefix *before* any idempotent-replay or
+already-decided return, so an unauthorized caller cannot probe a recorded decision. It then
+returns the already-recorded winner — and writes nothing — when the idempotency key was seen
+before or an answer record exists for the item. A latest ANSWERED snapshot (no answer record)
+is a migration decision: a differing ``answer`` is an ``E-POLICY`` conflict, not a silent
+return. Concurrent retries therefore converge on a single appended record and a single
+decision. ``ledger_view``/``get_answer`` share the answer-winner rule, so they cannot disagree.
+
+Read-time validation mirrors the write-time invariants: answer records must name an item
+already seen in the chain, an allowlisted approver, a non-empty answer, and a non-``migrate:``
+key (exactly one answer per item); item/gates records must carry the content-derived
+``migrate:`` key for their exact payload; item snapshots must be fully typed (see
+``_validate_record``). A MAC-valid record that violates these is ``E-CONTRACT`` corruption.
+
+Migration is authenticated like answering: ``migrate_ledger``/``migrate_from_json`` require a
+``migrator`` (alias ``approver``) in the same allowlist, else ``E-POLICY`` and no append.
 
 Migration keys are content-derived (``migrate:item:<id>:<digest>``,
 ``migrate:phase_blockers:<digest>``): re-migrating identical content is a no-op, while
@@ -72,6 +87,17 @@ __all__ = [
 _GENESIS = "0" * 64
 _ITEM_KEYS = frozenset(_as_dict(HitlItem("", "", "", "", "", [], "", False)).keys())
 _COMMON_KEYS = frozenset({"seq", "prev_hash", "hash", "kind", "idempotency_key"})
+_STATUSES = frozenset({"OPEN", "ANSWERED"})
+_MIN_KEY_LEN = 16
+_WEAK_KEYS = frozenset({
+    b"dev-insecure-key", b"test", b"secret", b"password", b"changeme",
+    b"test-signing-key", b"insecure", b"default", b"example",
+})
+_HEXDIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_hex_digest(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in _HEXDIGITS for c in value)
 
 
 class HitlStoreError(SwarmError):
@@ -157,13 +183,18 @@ def _content_digest(payload: Any) -> str:
     return hashlib.sha256(_canonical(payload)).hexdigest()[:16]
 
 
-def _parse(data: bytes, where: str, key: bytes) -> list[HitlRecord]:
+def _parse(
+    data: bytes, where: str, key: bytes,
+    authorized_approvers: frozenset[str] | None = None,
+) -> list[HitlRecord]:
     if not data:
         return []
     if not data.endswith(b"\n"):
         raise HitlStoreCorruptError(f"{where}: final line is not newline-terminated (truncated append?)")
     records: list[HitlRecord] = []
     seen_keys: set[str] = set()
+    known_items: set[str] = set()
+    answered_items: set[str] = set()
     prev_hash = _GENESIS
     for lineno, raw in enumerate(data.split(b"\n")[:-1], start=1):
         at = f"{where}:{lineno}"
@@ -174,9 +205,18 @@ def _parse(data: bytes, where: str, key: bytes) -> list[HitlRecord]:
         if not isinstance(obj, dict):
             raise HitlStoreCorruptError(f"{at}: record must be a JSON object")
         payload = {k: v for k, v in obj.items() if k != "hash"}
-        if not isinstance(obj.get("hash"), str) or not hmac.compare_digest(obj["hash"], _record_hash(payload, key)):
+        if not _is_hex_digest(obj.get("hash")) or not hmac.compare_digest(obj["hash"], _record_hash(payload, key)):
             raise HitlStoreCorruptError(f"{at}: hash mismatch (record was tampered with)")
-        record = _validate_record(obj, at)
+        record = _validate_record(obj, at, authorized_approvers)
+        # Read-time write invariants (F3/F7/F10): a MAC-valid record must still obey policy.
+        if record.kind == "item":
+            known_items.add(record.item_id or "")
+        elif record.kind == "answer":
+            if record.item_id not in known_items:
+                raise HitlStoreCorruptError(f"{at}: answer for unknown item {record.item_id!r}")
+            if record.item_id in answered_items:
+                raise HitlStoreCorruptError(f"{at}: second answer record for item {record.item_id!r}")
+            answered_items.add(record.item_id or "")
         if record.seq != len(records) + 1:
             raise HitlStoreCorruptError(f"{at}: seq {record.seq} breaks the chain (expected {len(records) + 1})")
         if record.prev_hash != prev_hash:
@@ -189,7 +229,9 @@ def _parse(data: bytes, where: str, key: bytes) -> list[HitlRecord]:
     return records
 
 
-def _validate_record(obj: dict[str, Any], at: str) -> HitlRecord:
+def _validate_record(
+    obj: dict[str, Any], at: str, authorized_approvers: frozenset[str] | None = None,
+) -> HitlRecord:
     kind = obj.get("kind")
     extra = {
         "item": {"item_id", "item"},
@@ -203,9 +245,11 @@ def _validate_record(obj: dict[str, Any], at: str) -> HitlRecord:
     seq = obj["seq"]
     if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
         raise HitlStoreCorruptError(f"{at}: seq must be a positive int")
-    for name in ("prev_hash", "hash", "idempotency_key"):
-        if not isinstance(obj[name], str) or not obj[name]:
-            raise HitlStoreCorruptError(f"{at}: {name} must be a non-empty string")
+    for name in ("prev_hash", "hash"):
+        if not _is_hex_digest(obj[name]):
+            raise HitlStoreCorruptError(f"{at}: {name} must be a 64-char hex digest")
+    if not isinstance(obj["idempotency_key"], str) or not obj["idempotency_key"]:
+        raise HitlStoreCorruptError(f"{at}: idempotency_key must be a non-empty string")
     base: dict[str, Any] = {
         "seq": seq,
         "prev_hash": obj["prev_hash"],
@@ -217,21 +261,49 @@ def _validate_record(obj: dict[str, Any], at: str) -> HitlRecord:
         item = obj["item"]
         if not isinstance(item, dict) or set(item) != set(_ITEM_KEYS):
             raise HitlStoreCorruptError(f"{at}: item snapshot has wrong fields")
-        if not isinstance(obj["item_id"], str) or obj["item_id"] != item.get("id"):
+        if not isinstance(obj["item_id"], str) or not obj["item_id"] or obj["item_id"] != item.get("id"):
             raise HitlStoreCorruptError(f"{at}: item_id does not match the item snapshot id")
+        for name in ("id", "phase", "header", "question", "why", "default", "status"):
+            if not isinstance(item[name], str):
+                raise HitlStoreCorruptError(f"{at}: item.{name} must be a string")
+        if item["status"] not in _STATUSES:
+            raise HitlStoreCorruptError(f"{at}: item.status must be one of {sorted(_STATUSES)}")
+        if type(item["blocking"]) is not bool:
+            raise HitlStoreCorruptError(f"{at}: item.blocking must be a bool")
+        if not isinstance(item["options"], list) or not all(
+            isinstance(o, dict) and set(o) == {"label", "description"}
+            and isinstance(o["label"], str) and isinstance(o["description"], str)
+            for o in item["options"]
+        ):
+            raise HitlStoreCorruptError(f"{at}: item.options must be [{label, description}] string pairs")
+        if item["answer"] is not None and not isinstance(item["answer"], str):
+            raise HitlStoreCorruptError(f"{at}: item.answer must be a string or null")
+        if item["status"] == "ANSWERED" and not (isinstance(item["answer"], str) and item["answer"].strip()):
+            raise HitlStoreCorruptError(f"{at}: ANSWERED item must carry a non-empty answer")
+        expected_key = f"migrate:item:{item['id']}:{_content_digest(item)}"
+        if obj["idempotency_key"] != expected_key:
+            raise HitlStoreCorruptError(f"{at}: item record key must be its content-derived {expected_key!r}")
         return HitlRecord(**base, item_id=obj["item_id"], item=item)
     if kind == "gates":
         gates = obj["phase_blockers"]
         if not isinstance(gates, dict) or not all(
-            isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v)
+            isinstance(k, str) and k and isinstance(v, list) and all(isinstance(x, str) for x in v)
             for k, v in gates.items()
         ):
             raise HitlStoreCorruptError(f"{at}: phase_blockers must map phase -> list of item ids")
-        return HitlRecord(**base, phase_blockers={k: list(v) for k, v in gates.items()})
-    if not isinstance(obj["item_id"], str) or not obj["item_id"]:
-        raise HitlStoreCorruptError(f"{at}: item_id must be a non-empty string")
-    if not isinstance(obj["answer"], str) or not isinstance(obj["approver"], str):
-        raise HitlStoreCorruptError(f"{at}: answer and approver must be strings")
+        normalized = {k: list(v) for k, v in gates.items()}
+        expected_key = f"migrate:phase_blockers:{_content_digest(normalized)}"
+        if obj["idempotency_key"] != expected_key:
+            raise HitlStoreCorruptError(f"{at}: gates record key must be its content-derived {expected_key!r}")
+        return HitlRecord(**base, phase_blockers=normalized)
+    for name in ("item_id", "answer", "approver"):
+        value = obj[name]
+        if not isinstance(value, str) or not value.strip() or value != value.strip():
+            raise HitlStoreCorruptError(f"{at}: {name} must be a non-empty stripped string")
+    if obj["idempotency_key"].startswith("migrate:"):
+        raise HitlStoreCorruptError(f"{at}: answer record must not use a reserved migrate: key")
+    if authorized_approvers is not None and obj["approver"] not in authorized_approvers:
+        raise HitlStoreCorruptError(f"{at}: approver {obj['approver']!r} is not authorized")
     return HitlRecord(
         **base, item_id=obj["item_id"], answer=obj["answer"], approver=obj["approver"],
     )
@@ -258,6 +330,7 @@ class HitlLedgerStore:
     def __init__(
         self, path: str | Path, *, signing_key: str | bytes | None = None,
         authorized_approvers: Iterable[str] | None = None,
+        migrator: str | None = None,
     ) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
@@ -266,6 +339,7 @@ class HitlLedgerStore:
             frozenset(a.strip() for a in authorized_approvers if a.strip())
             if authorized_approvers is not None else None
         )
+        self._explicit_migrator = migrator.strip() if migrator is not None else None
 
     @property
     def _anchor_path(self) -> Path:
@@ -276,9 +350,10 @@ class HitlLedgerStore:
         if raw is None:
             env = os.environ.get("SWARM_HITL_LEDGER_KEY") or os.environ.get("SWARM_SIGNING_KEY") or ""
             raw = env.encode("utf-8")
-        if not raw or raw == b"dev-insecure-key":
-            raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: no HITL ledger signing key configured "
-                "(pass signing_key or set SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY to a non-public-dev secret)")
+        if not raw or len(raw) < _MIN_KEY_LEN or raw.strip().lower() in _WEAK_KEYS:
+            raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: HITL ledger signing key missing, too "
+                f"short (<{_MIN_KEY_LEN} bytes), or a known weak/public value "
+                "(pass signing_key or set SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY to a strong secret)")
         return raw
 
     def _authorized_approvers(self) -> frozenset[str]:
@@ -295,7 +370,13 @@ class HitlLedgerStore:
                 obj = json.loads(anchor.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise HitlStoreCorruptError(f"{anchor}: unreadable head anchor ({exc})") from exc
-            if not isinstance(obj, dict) or obj.get("seq") != len(records) or obj.get("head") != records[-1].hash:
+            mac = obj.get("mac") if isinstance(obj, dict) else None
+            expected_mac = _record_hash({"seq": len(records), "head": records[-1].hash}, self._key())
+            if (
+                not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}
+                or obj.get("seq") != len(records) or obj.get("head") != records[-1].hash
+                or not _is_hex_digest(mac) or not hmac.compare_digest(mac, expected_mac)
+            ):
                 raise HitlStoreCorruptError(f"{self.path}: chain desynchronised from head anchor (truncation or rewrite?)")
         elif anchor.is_file():
             try:
@@ -308,7 +389,8 @@ class HitlLedgerStore:
     def _write_anchor_locked(self, record: HitlRecord) -> None:
         anchor = self._anchor_path
         tmp = anchor.with_name(f".{anchor.name}.tmp.{os.getpid()}")
-        data = json.dumps({"seq": record.seq, "head": record.hash}, sort_keys=True) + "\n"
+        mac = _record_hash({"seq": record.seq, "head": record.hash}, self._key())
+        data = json.dumps({"seq": record.seq, "head": record.hash, "mac": mac}, sort_keys=True) + "\n"
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(data)
             fh.flush()
@@ -337,7 +419,7 @@ class HitlLedgerStore:
 
     def _read_locked(self, fh: Any) -> list[HitlRecord]:
         fh.seek(0)
-        records = _parse(fh.read(), str(self.path), self._key())
+        records = _parse(fh.read(), str(self.path), self._key(), self._authorized_approvers())
         self._check_anchor_locked(records)
         return records
 
@@ -346,7 +428,9 @@ class HitlLedgerStore:
         prev_hash = records[-1].hash if records else _GENESIS
         body = {"seq": seq, "prev_hash": prev_hash, **payload}
         obj = {**body, "hash": _record_hash(body, self._key())}
-        created = fh.tell() == 0 and seq == 1
+        # Validate before any byte is written: a rejected payload must leave no trace.
+        record = _validate_record(obj, f"{self.path}:{seq}", self._authorized_approvers())
+        created = seq == 1
         fh.seek(0, 2)
         fh.write((json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
         fh.flush()
@@ -357,7 +441,6 @@ class HitlLedgerStore:
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
-        record = _validate_record(obj, f"{self.path}:{seq}")
         records.append(record)
         self._write_anchor_locked(record)
         return record
@@ -443,10 +526,15 @@ class HitlLedgerStore:
             raise _input("approver must not be empty")
         if not idempotency_key:
             raise _input("idempotency_key must not be empty")
+        # Authorization/reservation first: no replay or winner return may leak a decision
+        # to an unauthorized approver (F1/F10).
+        if idempotency_key.startswith("migrate:"):
+            raise _input(f"idempotency key {idempotency_key!r} is reserved for migration records")
+        if approver not in self._authorized_approvers():
+            raise HitlStoreError(ErrorCode.E_POLICY,
+                f"approver {approver!r} is not in the configured authorized-approver allowlist")
         with self._locked(exclusive=True) as fh:
             records = self._read_locked(fh)
-            if idempotency_key.startswith("migrate:"):
-                raise _input(f"idempotency key {idempotency_key!r} is reserved for migration records")
             for record in records:
                 if record.idempotency_key != idempotency_key:
                     continue
@@ -457,15 +545,22 @@ class HitlLedgerStore:
                 if record.item_id != item_id or record.answer != answer or record.approver != approver:
                     raise _input(f"idempotency key {idempotency_key!r} already used for a different answer")
                 return _decision_from_record(record, already=True)
-            winner = self._winner_locked(records, item_id)
-            if winner is not None:
-                return winner
+            answer_winner = next(
+                (r for r in records if r.kind == "answer" and r.item_id == item_id), None)
+            if answer_winner is not None:
+                return _decision_from_record(answer_winner, already=True)
+            latest_snap = next(
+                (r for r in reversed(records) if r.kind == "item" and r.item_id == item_id), None)
+            if latest_snap is not None and latest_snap.item is not None \
+                    and latest_snap.item.get("status") == "ANSWERED":
+                if str(latest_snap.item.get("answer") or "") != answer:
+                    raise HitlStoreError(ErrorCode.E_POLICY,
+                        f"item {item_id!r} already decided by a migration snapshot; "
+                        "a differing answer conflicts with the recorded decision")
+                return _decision_from_record(latest_snap, already=True)
             known_items = {r.item_id for r in records if r.kind == "item"}
             if item_id not in known_items:
                 raise _input(f"unknown HITL item {item_id!r} (migrate the ledger before answering)")
-            if approver not in self._authorized_approvers():
-                raise HitlStoreError(ErrorCode.E_POLICY,
-                    f"approver {approver!r} is not in the configured authorized-approver allowlist")
             record = self._append_locked(fh, records, {
                 "kind": "answer",
                 "idempotency_key": idempotency_key,
@@ -479,13 +574,22 @@ class HitlLedgerStore:
     def _winner_locked(records: list[HitlRecord], item_id: str) -> HitlDecision | None:
         return HitlLedgerStore._winners(records).get(item_id)
 
-    def migrate_ledger(self, ledger: HitlLedger) -> int:
-        """Append item snapshots + the gate map from ``ledger``; idempotent, first snapshot wins.
+    def migrate_ledger(
+        self, ledger: HitlLedger, migrator: str | None = None, *, approver: str | None = None,
+    ) -> int:
+        """Append item snapshots + the gate map from ``ledger``; idempotent, content wins.
 
-        Answer records already in the store are untouched (items answer via snapshots here,
-        but ``record_answer`` against an ANSWERED snapshot returns that snapshot as winner).
+        Requires an authorized migrator identity — ``migrator``/``approver`` argument, else
+        the store-bound ``migrator`` — in the same allowlist as ``record_answer`` (``E-POLICY``
+        and no append otherwise), so migration cannot be used as an unauthenticated approval
+        path. Answer records already in the store are untouched; ``record_answer`` against an
+        ANSWERED snapshot with a differing answer is an ``E-POLICY`` conflict.
         Returns the number of records appended (0 when already migrated).
         """
+        effective = (migrator or approver or self._explicit_migrator or "").strip()
+        if not effective or effective not in self._authorized_approvers():
+            raise HitlStoreError(ErrorCode.E_POLICY,
+                f"migrate_ledger requires an authorized migrator identity (got {effective!r})")
         ids = [item.id for item in ledger.items]
         if not ids:
             raise _input("refusing to migrate an empty ledger (no items to record)")
@@ -515,12 +619,14 @@ class HitlLedgerStore:
                 written += 1
             return written
 
-    def migrate_from_json(self, json_path: str | Path) -> int:
+    def migrate_from_json(
+        self, json_path: str | Path, migrator: str | None = None, *, approver: str | None = None,
+    ) -> int:
         """Import the JSON companion ledger at ``json_path`` (e.g. HITL_DECISIONS.json)."""
         path = Path(json_path)
         if not path.is_file():
             raise _input(f"HITL ledger JSON not found: {path}")
-        return self.migrate_ledger(load_ledger(path, path))
+        return self.migrate_ledger(load_ledger(path, path), migrator, approver=approver)
 
 
 def parity_report(source: HitlLedger, store: HitlLedgerStore) -> ParityReport:
@@ -529,11 +635,13 @@ def parity_report(source: HitlLedger, store: HitlLedgerStore) -> ParityReport:
     phases = sorted(set(source.phase_blockers) | set(view.phase_blockers))
     differing = tuple(
         phase for phase in phases
-        if (phase in source.phase_blockers) != (phase in view.phase_blockers)
-        or open_blocking_ids(source, phase) != open_blocking_ids(view, phase)
+        if open_blocking_ids(source, phase) != open_blocking_ids(view, phase)
     )
     def item_tuples(ledger: HitlLedger) -> list[tuple[str, str, bool, str, str | None]]:
-        return [(i.id, i.phase, i.blocking, i.status, i.answer) for i in ledger.items]
+        return sorted(
+            [(i.id, i.phase, i.blocking, i.status, i.answer) for i in ledger.items],
+            key=lambda t: t[0],
+        )
 
     items_equal = item_tuples(source) == item_tuples(view)
     return ParityReport(equal=not differing and items_equal, differing_phases=differing, items_equal=items_equal)

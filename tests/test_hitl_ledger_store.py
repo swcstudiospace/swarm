@@ -20,12 +20,15 @@ from swarm.hitl_ledger_store import (
 )
 
 
-_KEY = "test-signing-key"
+_KEY = "test-signing-key-0123456789abcdef"
 _APPROVERS = {"alice", "bob", "tester", "approver", "mallory"}
 
 
 def _store(tmp_path: Path) -> HitlLedgerStore:
-    return HitlLedgerStore(tmp_path / "hitl.jsonl", signing_key=_KEY, authorized_approvers=_APPROVERS)
+    return HitlLedgerStore(
+        tmp_path / "hitl.jsonl", signing_key=_KEY,
+        authorized_approvers=_APPROVERS, migrator="alice",
+    )
 
 
 def test_migration_parity_with_file_ledger(tmp_path: Path):
@@ -107,7 +110,10 @@ def test_answer_for_migrated_answered_item_returns_snapshot_winner(tmp_path: Pat
     ledger = default_ledger()
     store.migrate_ledger(ledger)
     already = next(i for i in ledger.items if i.status == "ANSWERED")
-    decision = store.record_answer(already.id, "override attempt", "mallory", "k-override")
+    with pytest.raises(SwarmError) as excinfo:  # differing payload conflicts, not silent winner
+        store.record_answer(already.id, "override attempt", "alice", "k-override")
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    decision = store.record_answer(already.id, already.answer, "alice", "k-same")
     assert decision.already_recorded and decision.answer == already.answer
     assert not [r for r in store.records() if r.kind == "answer"]
 
@@ -277,3 +283,109 @@ def test_crafted_migration_is_superseded_by_legitimate_migration(tmp_path: Path)
     assert view["HITL-01"].status == "OPEN"
     assert store.get_answer("HITL-01") is None
     assert open_blocking_ids(store.ledger_view(), "PH-7") == ["HITL-01", "HITL-02"]
+
+
+def test_unauthorized_approver_cannot_probe_winner_or_replay(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "yes", "alice", "k1")
+    for args in [("HITL-01", "yes", "mallory-unlisted", "k1"), ("HITL-01", "no", "mallory-unlisted", "k2")]:
+        with pytest.raises(SwarmError) as excinfo:
+            store.record_answer(*args)
+        assert excinfo.value.code is ErrorCode.E_POLICY
+
+
+def test_unauthorized_migrator_rejected_and_appends_nothing(tmp_path: Path):
+    store = HitlLedgerStore(tmp_path / "hitl.jsonl", signing_key=_KEY, authorized_approvers=_APPROVERS)
+    for kwargs in [{}, {"migrator": "mallory-unlisted"}]:
+        with pytest.raises(SwarmError) as excinfo:
+            store.migrate_ledger(default_ledger(), **kwargs)
+        assert excinfo.value.code is ErrorCode.E_POLICY
+    assert store.records() == ()
+
+
+def test_weak_signing_keys_rejected(tmp_path: Path):
+    for key in ("test", "secret", "dev-insecure-key", "short"):
+        store = HitlLedgerStore(tmp_path / "weakh.jsonl", signing_key=key, authorized_approvers=_APPROVERS)
+        with pytest.raises(SwarmError) as excinfo:
+            store.records()
+        assert excinfo.value.code is ErrorCode.E_DEP
+
+
+def test_truncation_with_rewritten_unsigned_anchor_rejected(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    path = tmp_path / "hitl.jsonl"
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    path.write_text("".join(lines[:-1]), encoding="utf-8")
+    tail = json.loads(lines[-2])
+    (tmp_path / "hitl.jsonl.head").write_text(
+        json.dumps({"seq": len(lines) - 1, "head": tail["hash"]}) + "\n", encoding="utf-8")
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+
+
+def test_parity_ignores_item_and_empty_phase_ordering(tmp_path: Path):
+    ledger = default_ledger()
+    store = _store(tmp_path)
+    store.migrate_ledger(ledger)
+    reordered = HitlLedger(items=list(reversed(ledger.items)), phase_blockers={})
+    assert parity_report(reordered, store).items_equal
+
+
+def _canon(payload) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _append_crafted(tmp_path: Path, payload: dict) -> HitlLedgerStore:
+    import hmac as _hmac
+
+    store = _store(tmp_path)
+    records = store.records()
+    body = {"seq": len(records) + 1, "prev_hash": records[-1].hash if records else "0" * 64, **payload}
+    obj = {**body, "hash": _hmac.new(_KEY.encode(), _canon(body), hashlib.sha256).hexdigest()}
+    path = tmp_path / "hitl.jsonl"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(_canon(obj).decode() + "\n")
+    mac = _hmac.new(_KEY.encode(), _canon({"seq": obj["seq"], "head": obj["hash"]}), hashlib.sha256).hexdigest()
+    (tmp_path / "hitl.jsonl.head").write_text(
+        json.dumps({"seq": obj["seq"], "head": obj["hash"], "mac": mac}, sort_keys=True) + "\n", encoding="utf-8")
+    return store
+
+
+def test_crafted_mac_valid_records_rejected_on_read(tmp_path: Path):
+    cases = [
+        {"kind": "answer", "idempotency_key": "cx1", "item_id": "HITL-99", "answer": "x", "approver": "alice"},
+        {"kind": "answer", "idempotency_key": "cx2", "item_id": "HITL-01", "answer": "x", "approver": "mallory-unlisted"},
+        {"kind": "answer", "idempotency_key": "migrate:item:HITL-01:00", "item_id": "HITL-01", "answer": "x", "approver": "alice"},
+    ]
+    for i, payload in enumerate(cases):
+        sub = tmp_path / f"case{i}"
+        sub.mkdir()
+        _store(sub).migrate_ledger(default_ledger())
+        crafted = _append_crafted(sub, payload)
+        with pytest.raises(HitlStoreCorruptError):
+            crafted.records()
+    sub = tmp_path / "case-item"
+    sub.mkdir()
+    _store(sub).migrate_ledger(default_ledger())
+    item = {"id": "HITL-99", "phase": "PH-7", "header": "h", "question": "q", "why": "w",
+            "options": [], "default": "", "blocking": "false", "status": 123, "answer": None}
+    digest = hashlib.sha256(_canon(item)).hexdigest()[:16]
+    crafted = _append_crafted(sub, {"kind": "item", "idempotency_key": f"migrate:item:HITL-99:{digest}",
+                                    "item_id": "HITL-99", "item": item})
+    with pytest.raises(HitlStoreCorruptError):
+        crafted.records()
+
+
+def test_validate_before_write_leaves_no_trace(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    path = tmp_path / "hitl.jsonl"
+    before = path.read_bytes()
+    with store._locked(exclusive=True) as fh:
+        records = store._read_locked(fh)
+        with pytest.raises(HitlStoreCorruptError):
+            store._append_locked(fh, records, {"kind": "answer", "idempotency_key": "bad-1",
+                                               "item_id": "HITL-01", "answer": "", "approver": "alice"})
+    assert path.read_bytes() == before
