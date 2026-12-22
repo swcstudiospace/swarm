@@ -122,3 +122,39 @@ def test_anchor_requires_verified_signed_finding_and_approver():
     signed = sign_finding(_finding(), key=_KEY)
     with pytest.raises(GraphFindingGuardError):
         require_phase_exit([signed], key=_KEY, hitl_client=client)
+
+
+def test_anchor_refuses_forged_or_wrong_key_finding():
+    client = _FakeHitlClient()
+    forged = {**sign_finding(_finding(), key=_KEY), "sig": "0" * 64}
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        anchor_signed_finding(forged, client=client, approver="alice", key=_KEY)
+    assert excinfo.value.reason == "tampered"
+    wrong_key = sign_finding(_finding(), key=_OTHER_KEY)
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        anchor_signed_finding(wrong_key, client=client, approver="alice", key=_KEY)
+    assert excinfo.value.reason == "key-mismatch"
+    assert client.requests == []
+
+
+def test_whitespace_padded_key_is_same_key():
+    padded = b"  " + _KEY + b"\n"
+    assert sign_finding(_finding(), key=padded) == sign_finding(_finding(), key=_KEY)
+
+
+class _FailSecondClient(_FakeHitlClient):
+    def record_answer(self, request: AnswerRequest) -> AnswerRequest:
+        if len(self.requests) == 1:
+            raise RuntimeError("store unavailable")
+        return super().record_answer(request)
+
+
+def test_partial_anchoring_failure_names_anchored_ids():
+    findings = [sign_finding(_finding("GQ-1"), key=_KEY), sign_finding(_finding("GQ-2"), key=_KEY)]
+    client = _FailSecondClient()
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit(findings, key=_KEY, hitl_client=client, approver="alice")
+    assert excinfo.value.reason == "anchor-failed"
+    assert excinfo.value.finding_id == "GQ-2"
+    assert excinfo.value.anchored_finding_ids == ("GQ-1",)
+    assert [r.item_id for r in client.requests] == ["graph-finding:GQ-1"]

@@ -1,38 +1,79 @@
 {
-  "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+  "briefHash": "466ab425d1aa0299c9a39fcac7bdd8d31b8b8e923a97e4398c19a682f395aeb1",
   "verdict": {
-    "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+    "briefHash": "466ab425d1aa0299c9a39fcac7bdd8d31b8b8e923a97e4398c19a682f395aeb1",
     "repo": "swcstudiospace/swarm",
-    "pr": 164,
-    "headSha": "70a16dc710786eccc7ddb8b862a8f13a4fca11bb",
+    "pr": 202,
+    "headSha": "9d2436fc31d15453d6116fe0c9059b94798084f4",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 2,
       "openNits": 0,
-      "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 1,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 202,
+        "headSha": "9d2436fc31d15453d6116fe0c9059b94798084f4",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_finding_guard.py"
+        },
+        "title": "anchor_signed_finding is exported but never verifies the finding: it has no key parameter and checks only that sig is a non-empty string, so any caller can anchor a forged/tampered finding into the HI",
+        "body": "anchor_signed_finding is exported but never verifies the finding: it has no key parameter and checks only that sig is a non-empty string, so any caller can anchor a forged/tampered finding into the HITL ledger as sig:<attacker-string>. require_phase_exit ignoring the record_answer result and unconditionally setting anchored=True, plus the idempotency key truncated to sig[:16] and the ledger exactly-one rule per item_id, lets a pre-anchored fake block or masquerade as the legitimate anchor.\n\nChain: 1) Attacker who can reach the exported anchor path (or a finding-processing path that calls it) submits finding {id:GQ-1, severity:info, sig:<arbitrary, sharing the first 16 hex chars of the expected sig>}. 2) anchor_signed_finding passes the non-empty check without HMAC/key_id verification and calls record_answer(item_id=graph-finding:GQ-1, answer=sig:<fake>, idempotency_key=graph-finding:GQ-1:<first16>). 3) The ledger now holds the attacker's record under that item/idempotency key. 4) The legitimate signed finding later anchors to the same item/idempotency prefix and is deduped or refused by the exactly-one rule, while require_phase_exit still returns anchored=True. 5) Downstream audit trusts the ledger entry as proof a verified finding was anchored, although the recorded signature was never verified.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: anchor_signed_finding contains no _verify_reason/_signature/hmac.compare_digest call and accepts no key, while its idempotency_key is built from the unverified sig[:16] and require_phase_exit sets anchored=True without inspecting the record_answer return value.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 202,
+        "headSha": "9d2436fc31d15453d6116fe0c9059b94798084f4",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_finding_guard.py"
+        },
+        "title": "Signatures bind only each individual finding body (canonical JSON minus sig, no phase/repo/list/count/freshness binding), and require_phase_exit explicitly exits clean on an empty list. A tamperer on ",
+        "body": "Signatures bind only each individual finding body (canonical JSON minus sig, no phase/repo/list/count/freshness binding), and require_phase_exit explicitly exits clean on an empty list. A tamperer on the findings channel therefore need not forge anything: deleting or replacing findings with previously signed clean ones produces a set that verifies perfectly, defeating the guard's stated refuse-tampering purpose.\n\nChain: 1) A legitimate critical finding {id:GQ-2, severity:critical} and a clean finding {id:GQ-1, severity:info} are signed. 2) An attacker positioned between producer and phase exit drops GQ-2 and optionally replays the old signed GQ-1 (no expiry, phase, or set-membership binding in canonical bytes to refuse it). 3) require_phase_exit verifies only presented items, each HMAC-valid, and admits exit; with only GQ-1 presented, or even an empty list, it returns a clean receipt. 4) The phase advances despite the critical graph finding that the guard was meant to make non-removable.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: canonical_finding_bytes signs the finding minus sig with no list/phase/context field, the require_phase_exit loop checks items independently with no completeness/count check, and the added test explicitly asserts an empty findings list exits clean.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "12 parts across 59 files"
+        "detail": "2 parts across 3 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 5 confidence 0.9"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -42,7 +83,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "2 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +93,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,20 +202,18 @@
         }
       ]
     },
-    "synthesisAt": 1797582242153,
-    "signature": "a002e0865cedb6003e8cb0f91e94b08b92a0463e9d737ab213d34a0bd33be9c1"
+    "synthesisAt": 1797953245441,
+    "signature": "e3f718ae1e739b98835417d557dc581c5c950cfbd622cc727861060c74becc64"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 1,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
@@ -184,10 +223,10 @@
     "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 2,
+    "openMajors": 1,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,22 +244,26 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/graph_finding_guard.py|security|Signatures bind only each individual finding body (canonical JSON minus sig, no phase/repo/list/count/freshness binding)",
+      "swarm/graph_finding_guard.py|security|anchor_signed_finding is exported but never verifies the finding: it has no key parameter and checks only that sig is a "
+    ],
     "incumbentOnly": [
-      "crates/gsd-nif-core/src/lib.rs|correctness|json_depth (and json_depth_bytes) returns as soon as depth exceeds MAX_INPUT_DEPTH, reporting 9 for any deeper value (e.",
-      "swarm/circuit_breaker.py|runtime|release_trial silently returns when _native is not None, leaving a half-open trial outstanding with no release. A caller",
-      "swarm/tool_audit.py|correctness|AuditLog.record validates duration_ms only with >=0, so float('inf') passes and is serialized by json.dumps as Infinity ",
-      "swarm/tool_audit.py|security|redact_payload scrubs values but never scrubs mapping keys for secret substrings. If a caller puts a secret string as a "
+      "swarm/graph_finding_guard.py|correctness|In require_phase_exit, verification of all findings happens before any anchoring, but anchoring is not atomic: if anchor",
+      "swarm/graph_finding_guard.py|correctness|_resolve_key returns `raw` unstripped while length/weak checks use `stripped`/lowercased bytes. A key with surrounding w",
+      "swarm/graph_finding_guard.py|security|anchor_signed_finding is exported but never verifies the finding: it only checks that sig is a non-empty string, with no",
+      "swarm/graph_finding_guard.py|security|anchor_signed_finding only checks that sig is a non-empty string; it never verifies the signature or key_id against the ",
+      "swarm/graph_finding_guard.py|security|require_phase_exit verifies only the findings it is handed and has no completeness binding (no expected ids, count, or s"
     ]
   },
   "perLens": [
@@ -247,9 +290,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 2,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -261,7 +304,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-70a16dc71078",
+    "runId": "ci-swcstudiospace/swarm-202-9d2436fc31d1",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

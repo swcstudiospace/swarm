@@ -28,6 +28,13 @@ with the existing gates; this guard only proves findings are authentic.
 Optionally, verified findings are anchored through the existing HITL ledger
 client seam (``HitlLedgerClient.record_answer``) — no new write path, and the
 seam's constraint (the item must already exist in the store) is inherited.
+
+Anchoring is per-finding and idempotent (idempotency key derived from
+finding id + signature), but not atomic across a batch: if anchoring fails
+part-way through :func:`require_phase_exit`, earlier findings stay anchored
+and the raised error names the failing finding (``anchor-failed``) plus the
+ids already anchored (``anchored_finding_ids``). Re-running is safe —
+already-anchored findings dedupe at the seam — and resumes the remainder.
 """
 
 from __future__ import annotations
@@ -69,10 +76,13 @@ _HEXDIGITS = frozenset("0123456789abcdef")
 class GraphFindingGuardError(SwarmError):
     """Phase-exit refusal (or key failure) naming the finding and the reason."""
 
-    def __init__(self, code: ErrorCode, message: str, *, finding_id: str = "", reason: str = "") -> None:
+    def __init__(self, code: ErrorCode, message: str, *, finding_id: str = "", reason: str = "",
+                 anchored_finding_ids: tuple[str, ...] = ()) -> None:
         super().__init__(code, message)
         self.finding_id = finding_id
         self.reason = reason
+        # Ids anchored before a mid-batch anchor failure (empty otherwise).
+        self.anchored_finding_ids = tuple(anchored_finding_ids)
 
 
 @dataclass(frozen=True)
@@ -117,7 +127,7 @@ def _resolve_key(key: str | bytes | None) -> bytes:
             f"fail-closed: graph-finding signing key too short (<{_MIN_KEY_LEN} bytes) "
             "or a known weak/public value",
             reason="weak-key")
-    return raw
+    return stripped
 
 
 def finding_key_id(key: str | bytes | None = None) -> str:
@@ -197,26 +207,15 @@ def verify_finding(finding: dict[str, Any], *, key: str | bytes | None = None) -
         return False
 
 
-def anchor_signed_finding(
-    signed_finding: dict[str, Any], *, client: HitlLedgerClient, approver: str,
-    approver_proof: str | None = None,
+def _anchor_verified_finding(
+    signed_finding: dict[str, Any], *, key_bytes: bytes, client: HitlLedgerClient,
+    approver: str, approver_proof: str | None = None,
 ) -> Any:
-    """Anchor one verified finding through the existing HITL client seam.
-
-    Reuses ``HitlLedgerClient.record_answer`` unchanged (item
-    ``graph-finding:<id>``, answer ``sig:<sig>``, idempotency key derived from
-    id+signature, so re-anchoring the same finding is a deduped no-op). The
-    item must already exist in the store (the seam's inherited constraint);
-    the store's exactly-one answer rule applies.
-    """
+    """Record the anchor for a finding already verified under ``key_bytes``."""
     from .hitl_ledger_store import AnswerRequest
 
     fid = _require_id(signed_finding)
-    sig = signed_finding.get("sig")
-    if not isinstance(sig, str) or not sig:
-        raise GraphFindingGuardError(
-            ErrorCode.E_POLICY, f"graph finding {fid!r}: cannot anchor an unsigned finding",
-            finding_id=fid, reason="missing-signature")
+    sig = signed_finding["sig"]
     return client.record_answer(AnswerRequest(
         item_id=f"graph-finding:{fid}",
         answer=f"sig:{sig}",
@@ -224,6 +223,39 @@ def anchor_signed_finding(
         approver_proof=approver_proof,
         idempotency_key=f"graph-finding:{fid}:{sig[:16]}",
     ))
+
+
+def anchor_signed_finding(
+    signed_finding: dict[str, Any], *, client: HitlLedgerClient, approver: str,
+    approver_proof: str | None = None, key: str | bytes | None = None,
+) -> Any:
+    """Verify, then anchor one finding through the existing HITL client seam.
+
+    The finding must verify under the dedicated key (``key`` or
+    ``SWARM_GRAPH_FINDING_KEY``): unsigned, mismatched-key, and tampered
+    findings are refused typed and never reach the store — a caller cannot
+    anchor a forged finding by supplying an arbitrary ``sig``. Reuses
+    ``HitlLedgerClient.record_answer`` unchanged (item
+    ``graph-finding:<id>``, answer ``sig:<sig>``, idempotency key derived from
+    id+signature, so re-anchoring the same finding is a deduped no-op). The
+    item must already exist in the store (the seam's inherited constraint);
+    the store's exactly-one answer rule applies.
+    """
+    fid = _require_id(signed_finding)
+    sig = signed_finding.get("sig")
+    if not isinstance(sig, str) or not sig:
+        raise GraphFindingGuardError(
+            ErrorCode.E_POLICY, f"graph finding {fid!r}: cannot anchor an unsigned finding",
+            finding_id=fid, reason="missing-signature")
+    key_bytes = _resolve_key(key)
+    reason = _verify_reason(signed_finding, key_bytes)
+    if reason:
+        raise GraphFindingGuardError(
+            ErrorCode.E_POLICY, f"graph finding {fid!r}: cannot anchor unverified finding: {reason}",
+            finding_id=fid, reason=reason)
+    return _anchor_verified_finding(
+        signed_finding, key_bytes=key_bytes, client=client,
+        approver=approver, approver_proof=approver_proof)
 
 
 def require_phase_exit(
@@ -237,7 +269,10 @@ def require_phase_exit(
     Refuses loudly (typed error naming finding id + reason) on unsigned legacy
     findings, mismatched-key findings, and tampered findings. An empty list
     exits clean. When ``hitl_client`` is given, ``approver`` is required and
-    each verified finding is anchored via :func:`anchor_signed_finding`.
+    each verified finding is anchored in order. Anchoring is per-finding
+    idempotent but not atomic: a mid-batch anchor failure raises
+    ``anchor-failed`` naming the failing finding and the ids already anchored
+    (``anchored_finding_ids``); re-running dedupes those and resumes.
     """
     if hitl_client is not None and not (approver and approver.strip()):
         raise GraphFindingGuardError(
@@ -266,7 +301,20 @@ def require_phase_exit(
         from .hitl_ledger_store import approval_token
 
         proof = approval_token(key_bytes, approver)
+        anchored_ids: list[str] = []
         for finding in findings:
-            anchor_signed_finding(finding, client=hitl_client, approver=approver, approver_proof=proof)
+            fid = _finding_id_of(finding)
+            try:
+                _anchor_verified_finding(
+                    finding, key_bytes=key_bytes, client=hitl_client,
+                    approver=approver, approver_proof=proof)
+            except Exception as exc:
+                raise GraphFindingGuardError(
+                    ErrorCode.E_DEP,
+                    f"phase exit refused: anchoring graph finding {fid!r} failed ({exc}); "
+                    f"already anchored: {tuple(anchored_ids)!r}; re-running is safe (idempotent)",
+                    finding_id=fid, reason="anchor-failed",
+                    anchored_finding_ids=tuple(anchored_ids)) from exc
+            anchored_ids.append(fid)
         anchored = True
     return PhaseExitReceipt(verified_finding_ids=tuple(verified), anchored=anchored)
