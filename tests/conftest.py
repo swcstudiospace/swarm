@@ -208,7 +208,7 @@ def pytest_configure(config):
     flag_seed = config.getoption("--swarm-test-seed", default=None) if config is not None else None
     if flag_seed is not None:
         os.environ[seeded_harness.SEED_ENV] = str(flag_seed)
-        seeded_harness.reset_seed_cache()
+        seeded_harness._reset_seed_cache()
     resolved = seeded_harness.resolved_base_seed()
     # F-16: CI pins SWARM_TEST_SEED to DEFAULT_SEED in ci.yml; a flag (CLI or
     # PYTEST_ADDOPTS) or step-env override that resolves elsewhere must fail
@@ -219,6 +219,9 @@ def pytest_configure(config):
             f"{seeded_harness.DEFAULT_SEED} (via --swarm-test-seed/PYTEST_ADDOPTS or env override); "
             "unset the pin/CI marker for local exploration"
         )
+    # F-28: seal after the pin check so public resets/re-resolution by
+    # test code cannot re-derive suites or erase cumulative totals.
+    seeded_harness._seal_pins()
 
 
 def pytest_report_header(config):
@@ -236,8 +239,12 @@ def pytest_runtest_teardown(item):
 
 
 def pytest_sessionfinish(session, exitstatus):
-    # Cumulative window totals live for the whole session; clear at the end.
-    seeded_harness.reset_windows()
+    # F-30: final check (re-reports retained breaches, folds any segment
+    # opened outside a test) before clearing totals for the whole session.
+    try:
+        seeded_harness.check_windows(final=True)
+    finally:
+        seeded_harness._reset_windows()
 
 
 def _scrubbed_base_env() -> dict:

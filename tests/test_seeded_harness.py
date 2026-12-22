@@ -28,14 +28,14 @@ PINNED_BUDGETS = {
 
 @pytest.fixture(autouse=True)
 def _fresh_seed():
-    h.reset_seed_cache()
-    h.reset_windows()
-    yield
-    h.reset_seed_cache()
-    try:
-        h.check_windows()
-    finally:
-        h.reset_windows()
+    # F-28: harness self-tests exercise resolution/reset in a suspended
+    # pin; real suites run sealed after pytest_configure.
+    with h._pin_suspended():
+        h._reset_seed_cache()
+        h._reset_windows()
+        yield
+        h._reset_seed_cache()
+        h._reset_windows()
 
 
 def _ints(rng: h.random.Random, count: int = 200) -> list[int]:
@@ -202,6 +202,13 @@ def test_windows_accumulate_across_checks():
     h._windows["loop_guard"] = h.time.monotonic() - 20
     with pytest.raises(h.BudgetExceeded, match=r"60\.\ds"):
         h.check_windows()  # cumulative 60s, reported again (not reset to 20s)
+    # F-30: retained breach re-reported by the next test, and by final=True.
+    h.check_windows()  # same test, no new segment: deduped, no re-raise
+    h.note_test_start()
+    with pytest.raises(h.BudgetExceeded, match=r"60\.\ds"):
+        h.check_windows()
+    with pytest.raises(h.BudgetExceeded, match=r"60\.\ds"):
+        h.check_windows(final=True)
 
 
 def test_run_seeded_refuses_unpinned_without_explicit_allowance():
@@ -239,6 +246,68 @@ def test_work_before_first_seeded_call_is_attributed():
     h.seeded_rng("loop_guard")
     with pytest.raises(h.BudgetExceeded):
         h.check_windows()
+
+
+def test_sealed_pins_refuse_mid_session_reset_and_reresolution(monkeypatch):
+    # F-28: after sealing (pytest_configure), public resets refuse and a
+    # cherry-picked env value re-resolving via the private reset raises.
+    monkeypatch.delenv(h.SEED_ENV, raising=False)
+    h._reset_seed_cache()
+    h._seal_pins()
+    try:
+        with pytest.raises(h.SeededHarnessError, match="sealed"):
+            h.reset_seed_cache()
+        with pytest.raises(h.SeededHarnessError, match="sealed"):
+            h.reset_windows()
+        monkeypatch.setenv(h.SEED_ENV, "999")
+        h._reset_seed_cache()
+        with pytest.raises(h.SeedError, match="sealed pinned seed"):
+            h.resolved_base_seed()
+    finally:
+        with h._pin_suspended():
+            h._reset_seed_cache()
+
+
+def test_run_seeded_failure_folds_window_without_teardown_hook():
+    # F-29: failure paths fold immediately; no open window remains for a
+    # later call to attribute the inter-call gap to.
+    seed = h.seed_for("planted_failure")
+    sequence = h.replay(seed, _ints)
+    with pytest.raises(h.SeededFailure):
+        h.run_seeded("planted_failure", _ints, lambda c: c == sequence[0], count=200, seed=seed, allow_unpinned=True)
+    assert "planted_failure" not in h._windows
+    def slow(rng):
+        h.time.sleep(0.3)
+        return [1, 2, 3]
+    with pytest.raises(h.BudgetExceeded):
+        h.run_seeded("loop_guard", slow, lambda c: False, count=3, max_seconds=0.05)
+    assert "loop_guard" not in h._windows
+
+
+def test_time_limit_bounds_threaded_swallowed_and_tampered_blocks():
+    # F-27 threaded run: no SIGALRM in a worker thread, watchdog bounds it.
+    outcome = []
+    def worker():
+        try:
+            with h._time_limit("loop_guard", 0.05):
+                h.time.sleep(0.5)
+        except h.BudgetExceeded:
+            outcome.append("budget")
+        except BaseException as exc:  # pragma: no cover - diagnostic
+            outcome.append(type(exc).__name__)
+    t = h.threading.Thread(target=worker)
+    t.start()
+    t.join(timeout=5)
+    assert outcome == ["budget"]
+    # Swallowed BudgetExceeded + return: still rejected after the block.
+    def swallowing_generate(rng):
+        try:
+            h.time.sleep(1)
+        except h.BudgetExceeded:
+            pass
+        return [1, 2, 3]
+    with pytest.raises(h.BudgetExceeded):
+        h.run_seeded("loop_guard", swallowing_generate, lambda c: False, count=3, max_seconds=0.05)
 
 
 def test_budgets_are_pinned_to_the_surveyed_suite_sizes():
@@ -296,6 +365,14 @@ def test_pytest_configure_rejects_flag_defeating_the_ci_seed_pin(monkeypatch):
     with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
         pytest_configure(_FakeConfig(None))
     monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    # F-26: `env -u` of the classic five markers still leaves runner markers.
+    monkeypatch.setenv("GITHUB_REPOSITORY", "swcstudiospace/swarm")
+    monkeypatch.setenv("RUNNER_OS", "Linux")
+    h._reset_seed_cache()
+    with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
+        pytest_configure(_FakeConfig(None))
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    monkeypatch.delenv("RUNNER_OS", raising=False)
     # Local exploration without the pin/CI marker stays allowed.
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv(h.SEED_ENV, raising=False)
@@ -305,12 +382,19 @@ def test_pytest_configure_rejects_flag_defeating_the_ci_seed_pin(monkeypatch):
 
 
 def test_ci_test_job_pins_the_exact_default_seed_as_interim_proxy():
-    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    match = re.search(r'SWARM_TEST_SEED:\s*"(\d+)"', ci)
-    assert match is not None, "CI test job must pin SWARM_TEST_SEED"
-    assert int(match.group(1)) == h.DEFAULT_SEED
-    pytest_lines = [ln for ln in ci.splitlines() if "pytest" in ln]
-    assert all("--swarm-test-seed" not in ln and "PYTEST_ADDOPTS" not in ln for ln in pytest_lines)
+    # F-26: scope every assertion to the `test` job’s section so a decoy
+    # job carrying the first SWARM_TEST_SEED cannot satisfy the proxy.
+    lines = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8").splitlines()
+    start = lines.index("  test:")
+    end = next(i for i in range(start + 1, len(lines)) if re.match(r"  \S[^:]*:$", lines[i]))
+    section = "\n".join(lines[start:end])
+    matches = re.findall(r'SWARM_TEST_SEED:\s*"(\d+)"', section)
+    assert matches == [str(h.DEFAULT_SEED)], "test job must pin exactly the default seed, once"
+    pytest_lines = [ln for ln in lines[start:end] if "pytest" in ln]
+    assert pytest_lines and all("--swarm-test-seed" not in ln and "PYTEST_ADDOPTS" not in ln for ln in pytest_lines)
+    assert not re.search(r"env -u[^|\n]*(CI|GITHUB_ACTIONS|GITHUB_RUN_ID|GITHUB_WORKFLOW|GITHUB_RUN_NUMBER|SWARM_TEST_SEED)", section), (
+        "test job must not unset CI/runner/seed markers around pytest"
+    )
     # CONFLICT-04: branch protection is 404, so this is the interim proxy,
     # never claimed as armed required-check membership.
-    assert "interim proxy" in ci and "CONFLICT-04" in ci
+    assert "interim proxy" in section and "CONFLICT-04" in section

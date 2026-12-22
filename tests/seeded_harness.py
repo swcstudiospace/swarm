@@ -134,11 +134,28 @@ _elapsed: dict[str, float] = {}
 # so work done before the first seeded_rng/run_seeded call in a test is still
 # attributed to that suite's cumulative budget instead of escaping the window.
 _test_start_at: float | None = None
+_test_index: int = 0
+_reported_breaches: dict[str, int] = {}
+# F-28: once conftest pytest_configure seals the pins, the public reset
+# entry points refuse to run and re-resolution is rechecked against the
+# pinned base, so test code cannot cherry-pick a new base or erase
+# cumulative elapsed mid-session after the header printed the pinned seed.
+_pinned_base_seed: int | None = None
+_sealed: bool = False
 
 # CI markers that survive a step env overriding SWARM_TEST_SEED and unsetting
-# CI: hosted runners set GITHUB_ACTIONS=true and a per-run GITHUB_RUN_ID /
-# GITHUB_WORKFLOW even when a workflow step clears CI / re-pins the seed.
-_CI_PRESENT_MARKERS = ("GITHUB_RUN_ID", "GITHUB_WORKFLOW", "GITHUB_RUN_NUMBER")
+# CI: hosted runners set far more than CI/GITHUB_ACTIONS/GITHUB_RUN_ID/
+# GITHUB_WORKFLOW/GITHUB_RUN_NUMBER (repository, sha, ref, job, runner OS/
+# temp/tool-cache, ...), so a step that `env -u`s only the classic five
+# markers still carries runner markers and the F-16 pin stays fail-closed
+# for that step shape instead of silently resolving with ci_pinned=False.
+_CI_PRESENT_MARKERS = (
+    "GITHUB_RUN_ID", "GITHUB_WORKFLOW", "GITHUB_RUN_NUMBER", "GITHUB_ACTION",
+    "GITHUB_ACTION_PATH", "GITHUB_ACTOR", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH",
+    "GITHUB_JOB", "GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_REPOSITORY",
+    "GITHUB_SHA", "GITHUB_WORKSPACE", "RUNNER_OS", "RUNNER_ARCH", "RUNNER_TEMP",
+    "RUNNER_TOOL_CACHE", "RUNNER_WORKSPACE", "RUNNER_NAME",
+)
 
 
 def is_ci_pinned() -> bool:
@@ -156,8 +173,15 @@ def is_ci_pinned() -> bool:
 
 def note_test_start() -> None:
     """Record the current test's start so pre-first-seeded-call work counts."""
-    global _test_start_at
+    global _test_start_at, _test_index
     _test_start_at = time.monotonic()
+    _test_index += 1
+
+
+def _reset_seed_cache() -> None:
+    """Internal cache clear (conftest configure, harness self-tests)."""
+    global _cached_base_seed
+    _cached_base_seed = None
 
 
 def reset_seed_cache() -> None:
@@ -167,17 +191,59 @@ def reset_seed_cache() -> None:
     reset must reuse the value already drawn (the one printed in the pytest
     header), not draw a new one. An explicit env value set after a reset
     still wins, since it is re-read from the environment.
+
+    F-28: once pytest_configure has sealed the pins this public entry
+    point refuses; the trusted configure/session paths use the private
+    reset plus the recheck in resolved_base_seed() instead.
     """
-    global _cached_base_seed
-    _cached_base_seed = None
+    if _sealed:
+        raise SeededHarnessError(
+            "reset_seed_cache() is sealed after pytest_configure pinned the base seed; "
+            "changing SWARM_TEST_SEED mid-session cannot re-derive the suites"
+        )
+    _reset_seed_cache()
 
 
-def reset_windows() -> None:
-    """Clear all window/elapsed accounting (session finish, test isolation)."""
+def _reset_windows() -> None:
+    """Internal window clear (conftest session finish, harness self-tests)."""
     global _test_start_at
     _windows.clear()
     _elapsed.clear()
+    _reported_breaches.clear()
     _test_start_at = None
+
+
+def reset_windows() -> None:
+    """Clear all window/elapsed accounting (session finish, test isolation).
+
+    F-28: sealed mid-session (see reset_seed_cache); cumulative totals
+    survive until pytest_sessionfinish's final check + internal reset.
+    """
+    if _sealed:
+        raise SeededHarnessError(
+            "reset_windows() is sealed after pytest_configure; cumulative seeded "
+            "totals cannot be erased mid-session"
+        )
+    _reset_windows()
+
+
+def _seal_pins() -> None:
+    """Freeze the resolved base seed (conftest pytest_configure, post-check)."""
+    global _pinned_base_seed, _sealed
+    _pinned_base_seed = resolved_base_seed()
+    _sealed = True
+
+
+@contextmanager
+def _pin_suspended() -> Iterator[None]:
+    """Temporarily unseal for the harness's own resolution tests."""
+    global _pinned_base_seed, _sealed
+    saved = (_pinned_base_seed, _sealed)
+    _pinned_base_seed, _sealed = None, False
+    try:
+        yield
+    finally:
+        _pinned_base_seed, _sealed = saved
 
 
 def resolved_base_seed() -> int:
@@ -189,6 +255,11 @@ def resolved_base_seed() -> int:
     """
     global _cached_base_seed, _drawn_random_seed
     if _cached_base_seed is not None:
+        if _sealed and _pinned_base_seed is not None and _cached_base_seed != _pinned_base_seed:
+            raise SeedError(
+                f"{SEED_ENV}={_cached_base_seed} diverges from the sealed pinned seed "
+                f"{_pinned_base_seed} (F-28 mid-session re-resolution refused)"
+            )
         return _cached_base_seed
     raw = os.environ.get(SEED_ENV)
     if raw is None:
@@ -205,6 +276,13 @@ def resolved_base_seed() -> int:
         if not 0 <= value < 2**63:
             raise SeedError(f"{SEED_ENV}={value} is outside the accepted range [0, 2**63)")
         _cached_base_seed = value
+    if _sealed and _pinned_base_seed is not None and _cached_base_seed != _pinned_base_seed:
+        diverged = _cached_base_seed
+        _cached_base_seed = None
+        raise SeedError(
+            f"{SEED_ENV}={diverged} diverges from the sealed pinned seed "
+            f"{_pinned_base_seed} (F-28 mid-session re-resolution refused)"
+        )
     return _cached_base_seed
 
 
@@ -255,6 +333,7 @@ def _fold_window(suite: str) -> float:
 
 def _check_cumulative(suite: str, ceiling: float) -> None:
     if _elapsed.get(suite, 0.0) > ceiling:
+        _reported_breaches[suite] = _test_index
         raise BudgetExceeded(
             f"{suite}: cumulative seeded time {_elapsed[suite]:.1f}s exceeds the pinned {ceiling}s budget "
             f"(seeded_rng/run_seeded windows accumulate across calls and tests)"
@@ -287,21 +366,21 @@ def seeded_rng(suite: str, cases: int | None = None, *, base: int | None = None)
     return random.Random(derived)
 
 
-def check_windows() -> None:
+def check_windows(*, final: bool = False) -> None:
     """Fold open windows into per-suite cumulative elapsed and close them.
 
     Raises `BudgetExceeded` if a suite's cumulative elapsed exceeds its pinned
     budget. Cumulative (not per-test) so a suite spread over multiple tests
     cannot reset its budget at each teardown; segments opened by `seeded_rng`
     or `run_seeded` are backfilled to the current test's start, so work done
-    before the first seeded call in a test is attributed too. Use
-    `reset_windows()` at session finish to clear the accumulated totals.
+    before the first seeded call in a test is attributed too.
 
-    A reported breach is retained in `_elapsed`, not deleted: the next
-    segment for the same suite keeps accumulating onto the reported total
-    and is reported again. Only suites with a segment folded by this call
-    can raise, so a later check with no new segment (e.g. the next test's
-    teardown) does not re-raise the same total.
+    F-30: a reported breach is retained in `_elapsed` and re-reported by
+    the next test's check (dedup is per-test: the same test's teardown
+    does not re-raise), and `final=True` (pytest_sessionfinish, before
+    the internal reset) re-reports any retained breach — including one
+    whose last segment opened outside a test or after the final teardown
+    fold — instead of silently clearing it.
     """
     global _test_start_at
     folded = set(_windows)
@@ -310,12 +389,14 @@ def check_windows() -> None:
     _test_start_at = None
     over_suites = [
         suite
-        for suite in folded
-        if suite in _elapsed
-        and suite in SUITE_BUDGETS
-        and _elapsed[suite] > SUITE_BUDGETS[suite].max_seconds
+        for suite, total in _elapsed.items()
+        if suite in SUITE_BUDGETS
+        and total > SUITE_BUDGETS[suite].max_seconds
+        and (final or suite in folded or _reported_breaches.get(suite) != _test_index)
     ]
     if over_suites:
+        for suite in over_suites:
+            _reported_breaches[suite] = _test_index
         over = [
             f"{suite}: {_elapsed[suite]:.1f}s exceeds the pinned {SUITE_BUDGETS[suite].max_seconds}s budget"
             for suite in over_suites
@@ -323,45 +404,115 @@ def check_windows() -> None:
         raise BudgetExceeded("; ".join(over))
 
 
+def _inject_async_exc(ident: int, exc: BaseException) -> None:
+    """Queue `exc` in thread `ident` (watchdog backstop, F-27)."""
+    try:
+        import ctypes
+
+        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(ident), ctypes.py_object(exc)
+        )
+        if res > 1:  # more than one thread state matched: undo
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(ident), None)
+    except Exception:
+        pass
+
+
 @contextmanager
 def _time_limit(suite: str, seconds: float) -> Iterator[None]:
-    """Interrupt the wrapped block at `seconds` (SIGALRM on the main thread).
+    """Interrupt the wrapped block at `seconds`, in any thread (F-27).
 
-    Falls back to a post-block elapsed check where signals are unavailable
-    (non-main thread / platform without setitimer): the caller still checks
-    elapsed time, but a hanging generate() cannot be interrupted there.
+    Main thread: SIGALRM (clean interrupt, outer timer restored). Every
+    thread gets a watchdog: at the deadline it records the breach, and
+    if the block is still running (signal unavailable in this thread, the
+    block replaced/cleared our SIGALRM handler, or it swallowed the
+    BudgetExceeded and kept going) it re-delivers SIGALRM / injects the
+    exception into the wrapped thread until the block exits. A block that
+    swallows the exception and returns is still rejected after `yield`
+    via the fired/timed-out flags and the elapsed check, so generation
+    is bounded in threaded runs too, not only checked after it returns.
     """
     if seconds <= 0:
         raise BudgetExceeded(f"{suite}: generation/check exceeded the {seconds}s time budget")
     start = time.monotonic()
+    deadline = start + seconds
     can_signal = (
         threading.current_thread() is threading.main_thread()
         and hasattr(signal, "setitimer")
         and hasattr(signal, "SIGALRM")
     )
-    if not can_signal:
-        yield
-        if time.monotonic() - start > seconds:
-            raise BudgetExceeded(f"{suite}: generation/check exceeded the {seconds}s time budget")
-        return
+    fired: list[bool] = []
+    timed_out: list[bool] = []
+    done = threading.Event()
+    target_ident = threading.get_ident()
+
     def _handler(signum, frame):
+        fired.append(True)
         raise BudgetExceeded(f"{suite}: generation/check exceeded the {seconds}s time budget")
-    old_handler = signal.signal(signal.SIGALRM, _handler)
-    old_timer = signal.getitimer(signal.ITIMER_REAL)
-    # Anchor the pre-existing timer's remaining time to when it was read,
-    # not to `start` (when this limit was entered): the two differ by the
-    # handler-setup gap, and anchoring to `start` shifts the restored
-    # outer deadline by that gap.
-    old_captured_at = time.monotonic()
-    signal.setitimer(signal.ITIMER_REAL, seconds)
+
+    old_handler = None
+    old_timer = (0.0, 0.0)
+    old_captured_at = start
+    if can_signal:
+        old_handler = signal.signal(signal.SIGALRM, _handler)
+        old_timer = signal.getitimer(signal.ITIMER_REAL)
+        # Anchor the pre-existing timer's remaining time to when it was read,
+        # not to `start` (when this limit was entered): the two differ by the
+        # handler-setup gap, and anchoring to `start` shifts the restored
+        # outer deadline by that gap.
+        old_captured_at = time.monotonic()
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+
+    def _watchdog() -> None:
+        while not done.wait(max(deadline - time.monotonic(), 0.0)):
+            pass
+        if done.is_set():
+            return
+        timed_out.append(True)
+        while not done.is_set():
+            if can_signal:
+                try:
+                    handler_intact = signal.getsignal(signal.SIGALRM) is _handler
+                except Exception:
+                    handler_intact = False
+                if handler_intact:
+                    try:
+                        signal.pthread_kill(target_ident, signal.SIGALRM)
+                    except Exception:
+                        pass
+                    if done.wait(0.02):
+                        return
+                    if fired and done.is_set():
+                        return
+                    # Handler fired but was swallowed, or delivery lost:
+                    # escalate to async injection below.
+                _inject_async_exc(
+                    target_ident,
+                    BudgetExceeded(f"{suite}: generation/check exceeded the {seconds}s time budget"),
+                )
+            else:
+                _inject_async_exc(
+                    target_ident,
+                    BudgetExceeded(f"{suite}: generation/check exceeded the {seconds}s time budget"),
+                )
+            if done.wait(0.02):
+                return
+
+    watchdog = threading.Thread(target=_watchdog, daemon=True, name=f"seeded-time-limit-{suite}")
+    watchdog.start()
     try:
         yield
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, old_handler)
-        if old_timer[0] > 0:
-            remaining = old_timer[0] - (time.monotonic() - old_captured_at)
-            signal.setitimer(signal.ITIMER_REAL, max(remaining, 1e-6), old_timer[1])
+        done.set()
+        watchdog.join(timeout=1.0)
+        if can_signal:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old_handler)
+            if old_timer[0] > 0:
+                remaining = old_timer[0] - (time.monotonic() - old_captured_at)
+                signal.setitimer(signal.ITIMER_REAL, max(remaining, 1e-6), old_timer[1])
+    if fired or timed_out or time.monotonic() - start > seconds:
+        raise BudgetExceeded(f"{suite}: generation/check exceeded the {seconds}s time budget")
 
 
 def replay(seed: int, generate: Callable[[random.Random], list[T]]) -> list[T]:
@@ -419,6 +570,29 @@ def shrink(cases: list[T], fails: Callable[[list[T]], bool], *, max_evals: int =
     return result
 
 
+@contextmanager
+def _fold_window_on_failure(suite: str, ceiling: float) -> Iterator[None]:
+    """F-29: fold the window on every failure exit, not only success.
+
+    SeededFailure/BudgetExceeded from generate/predicate/shrink must not
+    leave the window open for a teardown hook that direct library use
+    may not have: folding here closes the segment (no inter-call gap
+    attribution by the next call's setdefault) and checks the cumulative
+    total immediately, chaining a BudgetExceeded over it.
+    """
+    try:
+        yield
+    except BaseException as exc:
+        _fold_window(suite)
+        if _elapsed.get(suite, 0.0) > ceiling:
+            _reported_breaches[suite] = _test_index
+            raise BudgetExceeded(
+                f"{suite}: cumulative seeded time {_elapsed[suite]:.1f}s exceeds the pinned {ceiling}s budget "
+                f"(seeded_rng/run_seeded windows accumulate across calls and tests)"
+            ) from exc
+        raise
+
+
 def run_seeded(
     suite: str,
     generate: Callable[[random.Random], list[T]],
@@ -458,7 +632,7 @@ def run_seeded(
     start = time.monotonic()
     # Bound generation itself (not just the predicate loop): _time_limit
     # interrupts a generate() that runs past the limit on the main thread.
-    with _time_limit(suite, limit):
+    with _time_limit(suite, limit), _fold_window_on_failure(suite, ceiling):
         cases = replay(derived, generate)
         if len(cases) != count:
             raise BudgetExceeded(
@@ -482,7 +656,7 @@ def run_seeded(
                 raise SeededFailure(suite, derived, failure_base, minimal, len(cases))
     # Success path: fold this call into the cumulative total and enforce it,
     # so many under-limit calls cannot accumulate past the pinned budget.
-    # Failure paths leave the window open for teardown's check_windows fold.
+    # Failure paths fold via _fold_window_on_failure above (F-29).
     _fold_window(suite)
     _check_cumulative(suite, ceiling)
     return cases

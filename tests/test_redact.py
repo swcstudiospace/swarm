@@ -1586,19 +1586,18 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        redact_text(small)  # warm up: one-time costs must not inflate t_small
-        redact_text(big)
-        # Minima of 5 runs, with a floored denominator and additive slack:
-        # a pure ratio flakes when t_small's minimum sits near timer
-        # resolution on a loaded runner while t_big legitimately varies.
+        # No warm-up calls (F-31): a warm-up would mask first-call quadratic
+        # setup; the timed minima below include the first call at each size.
+        # Minima of 5 runs damp jitter without a floored denominator or
+        # additive slack absorbing a quadratic 16x ratio at these sizes
+        # (250k chars is far above timer resolution, so t_small is real).
         t_small = _best_seconds(small, 5)
         t_big = _best_seconds(big, 5)
         out = redact_text(big)
-        # Linear scaling: 4x input ~4x time; quadratic would be ~16x. The
-        # 6x ratio (tighter than the old 8x) plus 0.5s slack still rejects
-        # quadratic growth at these absolute sizes without flaking on jitter.
+        # Linear scaling: 4x input ~4x time; quadratic would be ~16x.
+        # 8x sits midway: linear passes with headroom, quadratic fails.
         assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big < max(t_small, 0.02) * 6 + 0.5, (lead, unit, t_small, t_big)
+        assert t_big < t_small * 8 + 0.05, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
