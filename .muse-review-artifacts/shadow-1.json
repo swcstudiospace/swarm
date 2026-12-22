@@ -1,10 +1,10 @@
 {
-  "briefHash": "7204163522b1af71dd0081cc5cee200075c7f8f3fc4f867446bc84262f20a933",
+  "briefHash": "efbb8b045fae8598bfe6f80b1d0c93ca21527de8395de8ca853c3fe007610c5f",
   "verdict": {
-    "briefHash": "7204163522b1af71dd0081cc5cee200075c7f8f3fc4f867446bc84262f20a933",
+    "briefHash": "efbb8b045fae8598bfe6f80b1d0c93ca21527de8395de8ca853c3fe007610c5f",
     "repo": "swcstudiospace/swarm",
     "pr": 187,
-    "headSha": "773424090299712c5efd0f164b2fee1659d8946d",
+    "headSha": "5f62e530abcb84af4f9afb059cad06b50576e023",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 187,
-        "headSha": "773424090299712c5efd0f164b2fee1659d8946d",
+        "headSha": "5f62e530abcb84af4f9afb059cad06b50576e023",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
@@ -36,9 +36,9 @@
           "lineStart": 698,
           "side": "RIGHT"
         },
-        "title": "Attacker-controlled registry can weaken guard enforcement in simulate_walk/evaluate_edge_guard: resolve_guard trusts registry['guards'] when non-empty instead of the hardcoded GUARD_CATALOGUE, yet tha",
-        "body": "Attacker-controlled registry can weaken guard enforcement in simulate_walk/evaluate_edge_guard: resolve_guard trusts registry['guards'] when non-empty instead of the hardcoded GUARD_CATALOGUE, yet that same registry supplies table_entry/edge_guards in simulate_walk. Supplying a crafted registry JSON where an edge guard names a guard present only in the crafted registry (or where edge_guards are omitted/altered) makes _normalised_edges yield guard=None for edges that should require evidence/gate-ref, so simulate_walk reports verdict=pass/no guard and completes forbidden transitions (e.g. ->waived-by-gate, ->check-passed). If any caller uses simulate_walk with a loaded/untrusted registry as an authorization pre-check and then performs the real transition, fail-open simulation bypasses workbook.evidence-required and workbook.waived-requires-gate-ref checks. Even without that caller, validate_registry only checks on-disk edge_guards against known_guards derived from reg itself (known_guards = reg.get('guards') or GUARD_CATALOGUE) plus must be in GUARD_CATALOGUE for the guard name, but does not require that the fresh/expected edge_guards match on-disk; digest check later may catch it only if registry digest validation is invoked and digest is recomputed over tables — a caller relying solely on simulate_walk(registry=attacker_reg) never calls validate_registry.\n\nChain: 1) Attacker supplies/modifies loop_contract_registry.json (or passes registry dict) removing edge_guards or redefining guards. 2) Victim code calls simulate_walk(table, start, ctx, registry=attacker_reg) or evaluate_edge_guard(name, ctx, registry=attacker_reg). 3) resolve_guard accepts attacker guards dict; _normalised_edges reads attacker entry.edge_guards, yielding guard=None. 4) take() synthesizes pass verdict, walk completes to check-passed/waived-by-gate without evidence/gate-ref. 5) Caller trusts completed walk and executes real state transition, bypassing evidence/gate controls.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: resolve_guard registry-trust at loop_contract.py:698 combined with simulate_walk registry-supplied entry at loop_contract.py:730 and _normalised_edges guard=None pass at loop_contract.py:760; no deterministic D-ref this round so capped at minor\" is not driver-verifiable and does not lift the ceiling",
+        "title": "simulate_walk/evaluate_edge_guard trust a caller-supplied registry for both the guard definitions (resolve_guard uses registry['guards'] when non-empty instead of hardcoded GUARD_CATALOGUE) and the pe",
+        "body": "simulate_walk/evaluate_edge_guard trust a caller-supplied registry for both the guard definitions (resolve_guard uses registry['guards'] when non-empty instead of hardcoded GUARD_CATALOGUE) and the per-edge guard assignment (entry['edge_guards'] via table_entry/_normalised_edges), while validate_registry only rejects edge_guards that are present but unknown or name a non-existent edge and does not require the on-disk set to be complete against the hardcoded EDGE_GUARDS. A registry that omits edge_guards, or redefines a guard to a trivially-passing spec, therefore yields guard=None (synthesized pass verdict in take()) or a vacuous guard for edges that should require workbook.evidence-required or workbook.waived-requires-gate-ref, so simulate_walk reports completed/pass and a caller using it as a pre-check executes the forbidden real transition. validate_registry does not stop this because a subset (including empty) of edge_guards passes its checks, and simulate_walk never calls validate_registry or verifies digests.\n\nChain: 1) Attacker supplies/modifies a loop-contract registry (or passes a registry dict) that omits edge_guards for swarm.workbook edges to check-passed/evidence-attached/waived-by-gate, or redefines workbook.evidence-required/workbook.waived-requires-gate-ref in guards to a weak/no-op eval spec. 2) validate_registry (if called) accepts it: its new check only rejects unknown guards or guards naming non-listed edges, and an omitted/weakened entry presents nothing illegal to reject; completeness against hardcoded EDGE_GUARDS is never required. 3) Victim calls simulate_walk(table, start, ctx, registry=attacker_reg) or evaluate_edge_guard(name, ctx, registry=attacker_reg) with no digest/validate step inside simulate_walk. 4) resolve_guard trusts attacker registry['guards'], and _normalised_edges reads attacker entry['edge_guards'], yielding guard=None or a vacuous guard; take() synthesizes verdict=pass/'no guard on edge'. 5) Walk completes to check-passed, evidence-attached, or waived-by-gate without evidence or gate-ref. 6) Caller trusting the completed walk performs the real state transition, bypassing the evidence-required and waived-requires-gate-ref controls.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: validate_registry's new subset-only edge_guards check in the same diff (rejects present-but-unknown/illegal guards, never requires completeness vs hardcoded EDGE_GUARDS) combined with resolve_guard registry-trust and simulate_walk's registry-supplied table_entry with guard=None pass synthesis; no deterministic D-ref this round so capped at minor\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -51,7 +51,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "1 parts across 2 files"
+        "detail": "2 parts across 3 files"
       },
       {
         "stage": "ember",
@@ -76,7 +76,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -185,8 +185,8 @@
         }
       ]
     },
-    "synthesisAt": 1797940004609,
-    "signature": "7115b23c11887781e23d8f63af5fa9813fb9986a1ad4b9c1792e46cb304d731a"
+    "synthesisAt": 1797941265771,
+    "signature": "c2a2e3a31cdeb8437e8f1e69f33336a98569db173322264db4a268b74a35161b"
   },
   "panelScore": {
     "score": 4,
@@ -205,10 +205,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2.5,
+    "score": 0.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
+    "openMajors": 3,
     "openMinors": 3,
     "openNits": 0,
     "minorDeduction": 1.5,
@@ -229,7 +229,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -240,13 +240,15 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/loop_contract.py|security|Attacker-controlled registry can weaken guard enforcement in simulate_walk/evaluate_edge_guard: resolve_guard trusts reg"
+      "swarm/loop_contract.py|security|simulate_walk/evaluate_edge_guard trust a caller-supplied registry for both the guard definitions (resolve_guard uses re"
     ],
     "incumbentOnly": [
-      "swarm/loop_contract.py|correctness|In simulate_walk's steps mode, a plain string step (or a dict without 'event') sets event=None and the filter `(event is",
-      "swarm/loop_contract.py|correctness|The greedy branch only ever tries candidates[0]; if that edge's guard fails or is not-evaluable the walk returns 'blocke",
-      "swarm/loop_contract.py|correctness|evaluate_edge_guard resolves the guard name against the supplied registry (resolve_guard uses registry['guards'] when pr",
-      "swarm/loop_contract.py|security|simulate_walk accepts a caller-supplied registry without validate_registry/digest verification, and a missing or null gu"
+      "swarm/loop_contract.py|correctness|Greedy take() appends every attempted candidate to guard_log via guard_log.append before checking verdict, and on blocke",
+      "swarm/loop_contract.py|correctness|In steps mode, a plain string step or dict without 'event' sets event=None and candidates filter `(event is None or e['e",
+      "swarm/loop_contract.py|correctness|validate_registry checks each on-disk edge_guard name against known_guards derived from reg itself (reg.get('guards') or",
+      "swarm/loop_contract.py|security|Attacker-controlled registry weakens both halves of edge-guard enforcement in the new simulate_walk/evaluate_edge_guard ",
+      "swarm/loop_contract.py|security|evaluate_guard now resolves via resolve_guard(name, registry), so a supplied registry can redefine eval specs for known ",
+      "swarm/loop_contract.py|security|resolve_guard trusts a caller-supplied registry's guards dict over the hardcoded GUARD_CATALOGUE, and simulate_walk/eval"
     ]
   },
   "perLens": [
@@ -287,7 +289,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-187-773424090299",
+    "runId": "ci-swcstudiospace/swarm-187-5f62e530abcb",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

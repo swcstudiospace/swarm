@@ -235,6 +235,25 @@ def _normalised_edges(entry: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(rows, key=lambda r: (r["from"], r["to"], r["event"] or ""))
 
 
+def _edge_guard_records(entry: dict[str, Any]) -> list[Any]:
+    """Normalised ``edge_guards`` records for exact comparison (``event``
+    omitted when unset, sorted); malformed records are kept verbatim so
+    they mismatch rather than being silently dropped."""
+    records: list[Any] = []
+    for eg in entry.get("edge_guards") or []:
+        if isinstance(eg, dict):
+            rec: dict[str, Any] = {"from": eg.get("from"), "to": eg.get("to"),
+                                   "guard": eg.get("guard")}
+            if eg.get("event") is not None:
+                rec["event"] = eg["event"]
+            records.append(rec)
+        else:
+            records.append(eg)
+    return sorted(records, key=lambda r: (str(r.get("from") or ""), str(r.get("to") or ""),
+                                          str(r.get("event") or ""), str(r.get("guard") or ""))
+                  if isinstance(r, dict) else ("", "", "", ""))
+
+
 def _canon(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -408,11 +427,14 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
     disagrees with the live tables or its mapping names unknown states."""
     reg = registry if registry is not None else load_registry()
     fresh = extract_tables()
-    known_guards = (reg.get("guards") or GUARD_CATALOGUE) if isinstance(reg.get("guards"), dict) else GUARD_CATALOGUE
+    if isinstance(reg.get("guards"), dict) and reg["guards"] != GUARD_CATALOGUE:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         "registry guards drifted from the hardcoded GUARD_CATALOGUE; "
+                         "regenerate with scripts/_gen_loop_contract_registry.py")
     for table_id, on_disk in (reg.get("tables") or {}).items():
         for eg in (on_disk.get("edge_guards") or []) if isinstance(on_disk, dict) else []:
             if (not isinstance(eg, dict) or not isinstance(eg.get("guard"), str)
-                    or eg["guard"] not in known_guards or eg["guard"] not in GUARD_CATALOGUE):
+                    or eg["guard"] not in GUARD_CATALOGUE):
                 raise SwarmError(ErrorCode.E_CONTRACT,
                                  f"edge guard {eg!r} in table {table_id} names an unknown guard",
                                  guard=str(eg.get("guard")) if isinstance(eg, dict) else None,
@@ -424,6 +446,15 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"edge guard {eg!r} names an edge {table_id} does not list",
                                      guard=eg["guard"], table=table_id)
+        if table_id in fresh and isinstance(on_disk, dict):
+            # Completeness, fail-loud here: a subset (removal) must not pass
+            # merely because every remaining record is individually legal.
+            if _edge_guard_records(on_disk) != _edge_guard_records(fresh[table_id]):
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"edge_guards in registry table {table_id} drifted from code: "
+                                 f"{on_disk.get('edge_guards')!r} != {fresh[table_id].get('edge_guards')!r}; "
+                                 "regenerate with scripts/_gen_loop_contract_registry.py",
+                                 table=table_id)
     for table_id, entry in fresh.items():
         on_disk = (reg.get("tables") or {}).get(table_id)
         if on_disk is None:
@@ -700,15 +731,18 @@ def resolve_guard(name: str, registry: dict[str, Any] | None = None) -> dict[str
     Unknown names fail loud (SwarmError E_CONTRACT) — guards are cited
     by name as data, so a dangling name is a contract error, never a
     silent pass."""
-    guards = GUARD_CATALOGUE
-    if registry is not None and isinstance(registry.get("guards"), dict) and registry["guards"]:
-        guards = registry["guards"]
-    entry = guards.get(name)
-    if entry is None:
-        raise SwarmError(ErrorCode.E_CONTRACT,
-                         f"unknown guard {name!r}; known: {sorted(guards)}",
-                         guard=name)
-    return cast("dict[str, Any]", entry)
+    # GUARD_CATALOGUE is the hardcoded definition: a caller-supplied
+    # registry can never redefine a known guard's spec. Registry-only
+    # names (custom tables) still resolve from the registry.
+    if name in GUARD_CATALOGUE:
+        return cast("dict[str, Any]", copy.deepcopy(GUARD_CATALOGUE[name]))
+    guards = registry.get("guards") if isinstance(registry, dict) else None
+    if isinstance(guards, dict) and name in guards:
+        return cast("dict[str, Any]", guards[name])
+    known = sorted(GUARD_CATALOGUE) + (sorted(guards) if isinstance(guards, dict) else [])
+    raise SwarmError(ErrorCode.E_CONTRACT,
+                     f"unknown guard {name!r}; known: {sorted(set(known))}",
+                     guard=name)
 
 
 def evaluate_edge_guard(name: str, context: dict[str, Any],
@@ -738,6 +772,15 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
     ``incomplete`` (greedy stuck / ``max_steps``)."""
     if registry is not None:
         entry = table_entry(table_id, registry)
+        fresh_entry = extract_tables().get(table_id)
+        if fresh_entry is not None and (
+                entry.get("digest") != fresh_entry.get("digest")
+                or entry.get("version") != fresh_entry.get("version")
+                or _edge_guard_records(entry) != _edge_guard_records(fresh_entry)):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"registry table {table_id} drifted from code (digest/version/edge_guards); "
+                             "refusing to simulate against an unverified registry",
+                             table=table_id)
     else:
         entry = extract_tables().get(table_id)
         if entry is None:
@@ -765,12 +808,14 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
                        "to": edge["to"], "event": edge["event"]}, registry)
         else:
             verdict = {"guard": None, "verdict": "pass", "reason": "no guard on edge"}
-        guard_log.append({"from": edge["from"], "to": edge["to"], "event": edge["event"],
-                          "guard": name, "verdict": verdict["verdict"],
-                          "reason": verdict["reason"]})
         if verdict["verdict"] != "pass":
             return {"state": edge["from"], "to": edge["to"], "guard": name,
                     "verdict": verdict["verdict"], "reason": verdict["reason"]}
+        # Only taken edges enter the audit log; blocked attempts surface
+        # via blocked_at, so guards[i] always gated path[i+1].
+        guard_log.append({"from": edge["from"], "to": edge["to"], "event": edge["event"],
+                          "guard": name, "verdict": verdict["verdict"],
+                          "reason": verdict["reason"]})
         path.append(edge["to"])
         return None
 
@@ -782,8 +827,14 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
         current = start
         for step in steps:
             to, event = (step.get("to"), step.get("event")) if isinstance(step, dict) else (step, None)
-            candidates = [e for e in edges.get(current, [])
-                          if e["to"] == to and (event is None or e["event"] == event)]
+            to_edges = [e for e in edges.get(current, []) if e["to"] == to]
+            if event is None and any(e["event"] is not None for e in to_edges):
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"underspecified simulated step {current!r} -> {to!r} in {table_id}: "
+                                 f"ambiguous event-transition (events={[e['event'] for e in to_edges]!r}); "
+                                 "specify 'event' to disambiguate",
+                                 table=table_id)
+            candidates = [e for e in to_edges if e["event"] == event]
             if not candidates:
                 raise SwarmError(ErrorCode.E_CONTRACT,
                                  f"illegal simulated step {current!r} -> {to!r} "

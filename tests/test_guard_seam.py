@@ -175,3 +175,41 @@ def test_catalogue_addition_is_only_the_waived_rule():
     ):
         assert legacy in loop_contract.GUARD_CATALOGUE
     assert len(loop_contract.GUARD_CATALOGUE) == 14
+
+
+# --- caller-supplied registries cannot weaken guards (F-1..F-5) ----------------
+
+def test_supplied_registry_cannot_redefine_known_guard_spec():
+    import copy
+    crafted = copy.deepcopy(loop_contract.load_registry())
+    crafted["guards"]["workbook.evidence-required"] = {"description": "x", "eval": None}
+    verdict = loop_contract.evaluate_guard(
+        "workbook.evidence-required", {"state": "check-passed", "evidence": None}, crafted)
+    assert verdict["verdict"] == "fail"
+
+
+def test_validate_and_simulate_reject_dropped_edge_guards():
+    import copy
+    crafted = copy.deepcopy(loop_contract.load_registry())
+    crafted["tables"]["swarm.workbook"]["edge_guards"].pop()
+    with pytest.raises(SwarmError):
+        loop_contract.validate_registry(crafted)
+    with pytest.raises(SwarmError):
+        loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": "x"}, registry=crafted)
+
+
+def test_simulate_walk_steps_require_event_on_event_tables():
+    with pytest.raises(SwarmError):
+        loop_contract.simulate_walk("swarm.lifecycle", "waiting", steps=["queued"])
+    with pytest.raises(SwarmError):
+        loop_contract.simulate_walk("swarm.lifecycle", "waiting", steps=[{"to": "queued"}])
+    blocked = loop_contract.simulate_walk(
+        "swarm.lifecycle", "waiting", steps=[{"to": "queued", "event": "deps_satisfied"}])
+    assert blocked["status"] == "blocked"
+
+
+def test_greedy_walk_guard_log_records_only_taken_edges():
+    result = loop_contract.simulate_walk("swarm.workbook", "active", {})
+    assert result["status"] == "blocked"
+    assert len(result["guards"]) == len(result["path"]) - 1
+    assert all(g["verdict"] == "pass" for g in result["guards"])
