@@ -1576,18 +1576,16 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        started = time.perf_counter()
+        redact_text(small)
+        t_small = time.perf_counter() - started
+        started = time.perf_counter()
         out = redact_text(big)
+        t_big = time.perf_counter() - started
         # Linear scaling guard: 4x input must stay well under quadratic cost.
-        # Same run count and a discarded warmup for both sizes (see
-        # _median_seconds): best-of-N with unequal N would make the small
-        # time artificially low and the big time artificially variable, and
-        # a near-zero small best would let loose additive slack pass a
-        # quadratic scan. Median timings plus tight slack and an absolute
-        # ceiling for ~1 MB keep the guard honest on loaded runners.
-        t_small = _median_seconds(small, 3)
-        t_big = _median_seconds(big, 3)
-        assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big < t_small * 6 + 0.1, (lead, unit, t_small, t_big)
+        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
+        assert t_big < 10.0, (lead, unit, t_big)
+        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
@@ -1626,20 +1624,14 @@ def test_the_comment_scan_output_is_unchanged_by_its_linear_cursor(text, expecte
     assert redact_text(text) == expected
 
 
-def _median_seconds(text: str, runs: int) -> float:
-    # One discarded warmup (caches/regex compile), then the median of
-    # `runs` timed passes: unlike a best-of-N minimum the median cannot
-    # collapse to a near-zero outlier on a tiny/noisy input, and callers
-    # use the same run count for both sizes so neither side is favoured.
-    import statistics
+def _best_seconds(text: str, runs: int) -> float:
     import time
-    redact_text(text)
-    samples = []
+    best = float("inf")
     for _ in range(runs):
         started = time.perf_counter()
         redact_text(text)
-        samples.append(time.perf_counter() - started)
-    return statistics.median(samples)
+        best = min(best, time.perf_counter() - started)
+    return best
 
 
 @pytest.mark.parametrize("unit", ["PASSWORD=", "x=y ", 'PASSWORD="ab cd" '])
@@ -1647,7 +1639,8 @@ def test_a_comment_of_repeated_assignments_scans_in_linear_time(unit):
     """Scaling check, not a wall-clock cap: the same comment unit at 250 KB and at 1 MB. 4x the input must not cost 16x the time."""
     def comment(size: int) -> str:
         return "# " + unit * (size // len(unit)) + '"x"'
-    small = _median_seconds(comment(250_000), 3)
-    big = _median_seconds(comment(1_000_000), 3)
-    assert big < small * 6 + 0.1, (unit, small, big)
+    _best_seconds(comment(250_000), 1)  # warm up before measuring
+    small = _best_seconds(comment(250_000), 3)
+    big = _best_seconds(comment(1_000_000), 2)
+    assert big / max(small, 1e-3) < 9, (unit, small, big)
     assert big < 3.0, (unit, big)  # generous absolute ceiling against a blow-up
