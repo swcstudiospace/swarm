@@ -214,25 +214,38 @@ def _normalised_edges(entry: dict[str, Any]) -> list[dict[str, Any]]:
     ``edge_guards`` records: a transition row's own ``guard`` key is
     ignored, so a caller-supplied row cannot add, remove, or swap a
     guard without going through the drift-checked ``edge_guards``."""
-    guards = {
-        (eg.get("from"), eg.get("to"), eg.get("event")): eg.get("guard")
-        for eg in entry.get("edge_guards") or []
-        if isinstance(eg, dict)
-    }
-    rows: list[dict[str, Any]] = []
-    kind, transitions = entry.get("kind"), entry.get("transitions")
-    normalised: list[dict[str, Any]] = []
-    if kind == "state-successors" and isinstance(transitions, dict):
-        normalised = [{"from": f, "to": t, "event": None}
-                      for f, tos in transitions.items() for t in tos]
-    elif kind == "state-pairs" and isinstance(transitions, list):
-        normalised = [{"from": a, "to": b, "event": None} for a, b in transitions]
-    elif kind == "event-transitions" and isinstance(transitions, list):
-        normalised = [{"from": r["from"], "to": r["to"], "event": r.get("event")} for r in transitions]
-    for row in normalised:
-        row["guard"] = guards.get((row["from"], row["to"], row["event"]))
-        rows.append(row)
-    return sorted(rows, key=lambda r: (r["from"], r["to"], r["event"] or ""))
+    try:
+        guards: dict[tuple[Any, Any, Any], Any] = {}
+        for eg in entry.get("edge_guards") or []:
+            if not isinstance(eg, dict):
+                continue
+            key = (eg.get("from"), eg.get("to"), eg.get("event"))
+            if key in guards:
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"duplicate edge guard for edge {key!r}: ambiguous guard definition")
+            guards[key] = eg.get("guard")
+        rows: list[dict[str, Any]] = []
+        kind, transitions = entry.get("kind"), entry.get("transitions")
+        normalised: list[dict[str, Any]] = []
+        if kind == "state-successors" and isinstance(transitions, dict):
+            normalised = [{"from": f, "to": t, "event": None}
+                          for f, tos in transitions.items() for t in tos]
+        elif kind == "state-pairs" and isinstance(transitions, list):
+            normalised = [{"from": a, "to": b, "event": None} for a, b in transitions]
+        elif kind == "event-transitions" and isinstance(transitions, list):
+            normalised = [{"from": r["from"], "to": r["to"], "event": r.get("event")} for r in transitions]
+        for row in normalised:
+            row["guard"] = guards.get((row["from"], row["to"], row["event"]))
+            rows.append(row)
+        return sorted(rows, key=lambda r: (r["from"], r["to"], r["event"] or ""))
+    except SwarmError:
+        raise
+    except (TypeError, ValueError, KeyError) as exc:
+        # Caller-supplied registries may carry unhashable/unorderable
+        # values (e.g. list from/to); fail closed as a contract error,
+        # never leak a bare TypeError to callers.
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"malformed registry entry edges: {exc}") from exc
 
 
 def _edge_guard_records(entry: dict[str, Any]) -> list[Any]:
@@ -254,7 +267,11 @@ def _edge_guard_records(entry: dict[str, Any]) -> list[Any]:
 
 
 def _canon(obj: Any) -> bytes:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    try:
+        return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"registry value is not JSON-serializable: {exc}") from exc
 
 
 def _digest(obj: Any) -> str:
@@ -361,8 +378,14 @@ def extract_tables() -> dict[str, dict[str, Any]]:
             continue
         legal = {(r["from"], r["to"], r["event"]) for r in _normalised_edges(tables[table_id])}
         attached = []
+        seen_keys: set[tuple[Any, Any, Any]] = set()
         for rec in records:
             key = (rec.get("from"), rec.get("to"), rec.get("event"))
+            if key in seen_keys:
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"duplicate edge guard for edge {key!r} in {table_id}",
+                                 guard=str(rec.get("guard")), table=table_id)
+            seen_keys.add(key)
             if key not in legal:
                 raise SwarmError(ErrorCode.E_CONTRACT,
                                  f"edge guard {rec!r} names an edge {table_id} does not list",
@@ -443,21 +466,21 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                              f"registry names unknown table {table_id!r}; known: {sorted(fresh)} "
                              "(custom caller-supplied tables have no code ground truth)",
                              table=table_id)
-        for eg in (on_disk.get("edge_guards") or []) if isinstance(on_disk, dict) else []:
-            if (not isinstance(eg, dict) or not isinstance(eg.get("guard"), str)
-                    or eg["guard"] not in GUARD_CATALOGUE):
-                raise SwarmError(ErrorCode.E_CONTRACT,
-                                 f"edge guard {eg!r} in table {table_id} names an unknown guard",
-                                 guard=str(eg.get("guard")) if isinstance(eg, dict) else None,
-                                 table=table_id)
-            if table_id in fresh:
-                legal = {(r["from"], r["to"], r["event"])
-                         for r in _normalised_edges(fresh[table_id])}
+        if isinstance(on_disk, dict) and on_disk.get("edge_guards"):
+            legal = {(r["from"], r["to"], r["event"])
+                     for r in _normalised_edges(fresh[table_id])}
+            for eg in on_disk.get("edge_guards") or []:
+                if (not isinstance(eg, dict) or not isinstance(eg.get("guard"), str)
+                        or eg["guard"] not in GUARD_CATALOGUE):
+                    raise SwarmError(ErrorCode.E_CONTRACT,
+                                     f"edge guard {eg!r} in table {table_id} names an unknown guard",
+                                     guard=str(eg.get("guard")) if isinstance(eg, dict) else None,
+                                     table=table_id)
                 if (eg.get("from"), eg.get("to"), eg.get("event")) not in legal:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"edge guard {eg!r} names an edge {table_id} does not list",
                                      guard=eg["guard"], table=table_id)
-        if table_id in fresh and isinstance(on_disk, dict):
+        if isinstance(on_disk, dict):
             # Completeness, fail-loud here: a subset (removal) must not pass
             # merely because every remaining record is individually legal.
             if _edge_guard_records(on_disk) != _edge_guard_records(fresh[table_id]):
@@ -750,7 +773,24 @@ def resolve_guard(name: str, registry: dict[str, Any] | None = None) -> dict[str
     # can neither redefine a known guard's spec nor introduce a
     # registry-only guard (e.g. a trivially-passing eval spec on a
     # custom table). ``registry`` is accepted for call compatibility
-    # but never trusted for guard resolution.
+    # (mirroring load_registry/validate_registry) but never trusted for
+    # guard resolution — and the divergence is loud, not silent: a
+    # supplied registry whose ``guards`` section differs from the
+    # catalogue (or that is not a mapping) fails closed here instead
+    # of being silently discarded. A legitimately regenerated registry
+    # must therefore match the catalogue; new guards land in code first.
+    if registry is not None:
+        if not isinstance(registry, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"guard registry must be a mapping, got {type(registry).__name__}",
+                             guard=name)
+        supplied = registry.get("guards")
+        if supplied is not None and supplied != GUARD_CATALOGUE:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "registry guards drifted from the hardcoded GUARD_CATALOGUE; "
+                             "refusing to evaluate against a divergent registry; "
+                             "regenerate with scripts/_gen_loop_contract_registry.py",
+                             guard=name)
     if name in GUARD_CATALOGUE:
         return copy.deepcopy(GUARD_CATALOGUE[name])
     raise SwarmError(ErrorCode.E_CONTRACT,
@@ -773,13 +813,16 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
 
     ``steps`` is the intended walk: target states, or ``{"to", "event"}``
     dicts. Without ``steps``, walk greedily (successors sorted by
-    ``(to, event)``, skipping visited states): only the first successor
-    per step is attempted, so a blocked guard on that deterministic
-    successor stops the walk at that edge instead of being masked by
-    rerouting to a later destination. A ``fail`` or
-    ``not-evaluable`` guard verdict blocks the walk fail-closed (the
-    owning code path still enforces not-evaluable guards for real).
-    Illegal steps, unknown start/table/guard raise SwarmError.
+    ``(to, event)``, skipping edges already taken): successors are
+    attempted in sorted order and the first whose guard passes is
+    taken; a guard-blocked successor is skipped for the rest of this
+    step (including a second event to the same destination) so the
+    walk can still explore terminal reachability. Only when every
+    candidate from the current state is blocked does the walk stop,
+    reporting the first blocked successor in ``blocked_at``. A
+    ``fail`` or ``not-evaluable`` verdict never passes fail-closed
+    (the owning code path still enforces not-evaluable guards for
+    real). Illegal steps, unknown start/table/guard raise SwarmError.
 
     Returns ``{"table", "start", "path", "status", "final", "blocked_at",
     "guards"}``; ``blocked_at`` is ``{"state", "to", "guard", "verdict",
@@ -889,24 +932,21 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
             return result("terminal")
         # Revisits/self-transitions are legitimate: forbid re-taking an
         # *edge* already in this walk, not a state already in the path.
-        # Candidates are grouped by destination: only the first edge
-        # (sorted by (to, event)) per destination is considered this
-        # step, so a guard-blocked event cannot be silently replaced
-        # by a different event to the same destination.
-        candidates = []
-        seen_to: set[Any] = set()
-        for e in edges.get(current, []):
-            key = (e["from"], e["to"], e["event"])
-            if key in used_edges or e["to"] in seen_to:
-                continue
-            seen_to.add(e["to"])
-            candidates.append(e)
+        # Try candidates in sorted (to, event) order — including a
+        # second event to the same destination — and take the first
+        # whose guard passes. ``take`` only mutates path/guard_log on
+        # success, so blocked attempts are side-effect free here.
+        candidates = [e for e in edges.get(current, [])
+                      if (e["from"], e["to"], e["event"]) not in used_edges]
         if not candidates:
             return result("incomplete")
-        # Deterministic successor only: if its guard blocks, stop there.
-        # Trying later destinations would mask blocked_at and route the
-        # walk around a guard that should block it.
-        blocked = take(candidates[0])
-        if blocked is not None:
-            return result("blocked", blocked)
+        first_blocked = None
+        for cand in candidates:
+            blocked = take(cand)
+            if blocked is None:
+                break
+            if first_blocked is None:
+                first_blocked = blocked
+        else:
+            return result("blocked", first_blocked)
     return result("terminal" if path[-1] in terminal else "incomplete")

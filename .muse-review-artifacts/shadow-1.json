@@ -1,19 +1,21 @@
 {
-  "briefHash": "904667f711addee412a04c09745206af3eb7f5d9347f6fb79040392ff57d262d",
+  "artifactStatus": "failed-panel-shadow-snapshot-not-ground-truth",
+  "artifactNote": "ember/claude/adversary stages failed in this snapshot (panelComplete=false, stagesComplete=false); scores below are historical to this incomplete run and must not be read as review coverage or ground truth by future panels. Re-run the panel for a complete verdict.",
+  "briefHash": "51154139ba3f5eca83607640ee9e9f9360fde462cde79d52bf798bd17ac0034e",
   "verdict": {
-    "briefHash": "904667f711addee412a04c09745206af3eb7f5d9347f6fb79040392ff57d262d",
+    "briefHash": "51154139ba3f5eca83607640ee9e9f9360fde462cde79d52bf798bd17ac0034e",
     "repo": "swcstudiospace/swarm",
     "pr": 187,
-    "headSha": "80df812291e0d534f37ae3854462816276dfb174",
+    "headSha": "c6768947fdb11f39de7d906016db8b4188050b03",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +24,36 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "c6768947fdb11f39de7d906016db8b4188050b03",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py",
+          "lineStart": 762,
+          "side": "RIGHT"
+        },
+        "title": "simulate_walk is presented as fail-closed in its docstring, but the workbook waive transition it guards in simulation (pending/active/started/check-*.to waived-by-gate requires a gate ref) has no corr",
+        "body": "simulate_walk is presented as fail-closed in its docstring, but the workbook waive transition it guards in simulation (pending/active/started/check-*.to waived-by-gate requires a gate ref) has no corresponding enforcement added to the real transition path in this diff: emit_transition/validate_event are untouched, and EDGE_GUARDS are only consumed by _normalised_edges/simulate_walk and registry drift checks. A caller that treats a 'completed/terminal' simulation, or the edge_guards now present in the on-disk registry digest, as proof that waived-by-gate is enforced can therefore be shown a blocked walk while the real FSM path (which does not consult edge_guards) still permits the waiver transition without the gate ref the guard name promises. The new tests pin simulation blocking but add no test that a real emit_transition to waived-by-gate without a gate ref is refused.\n\nChain: 1. Attacker-influenced workbook entity is in pending/active/started/check-passed/etc. 2. Real transition to waived-by-gate is emitted via the unchanged emit_transition/validate_event path, which does not evaluate EDGE_GUARDS guards, so no gate-ref check occurs. 3. Operators/auditors relying on simulate_walk (now fail-closed and logging guards) or on the registry edge_guards [('waived-requires-gate-ref')] record see a guard that would block the walk, giving false assurance while the underlying waiver was already accepted without a gate reference. Impact is integrity/audit bypass of the gate-ref requirement the PR advertises as a guard.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: EDGE_GUARDS consumption sites are only _normalised_edges, extract_tables attachment, validate_registry completeness, and simulate_walk take(); no hunk in emit_transition/validate_event evaluates edge guards, while tests/test_guard_seam.py new simulate_walk tests assert blocking only in simulation\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 4 files"
+        "detail": "4 parts across 7 files"
       },
       {
         "stage": "ember",
@@ -42,7 +68,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +78,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +187,17 @@
         }
       ]
     },
-    "synthesisAt": 1797945349048,
-    "signature": "2a16e980bd86733c41d40eea758f55e9d0187d1d7483eae11df0c300985fe7b1"
+    "synthesisAt": 1797964257170,
+    "signature": "9ca75a423adff909747fce2293978298cdc64e1c1c938977869f50f89d714960"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +207,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 1,
-    "openNits": 0,
-    "minorDeduction": 0.5,
+    "openMajors": 1,
+    "openMinors": 5,
+    "openNits": 1,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +231,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -215,9 +241,17 @@
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/loop_contract.py|security|simulate_walk is presented as fail-closed in its docstring, but the workbook waive transition it guards in simulation (p"
+    ],
     "incumbentOnly": [
-      "swarm/loop_contract.py|correctness|simulate_walk still trusts the caller-supplied registry for known tables only when its entry exactly matches code, but t"
+      ".muse-review-artifacts/shadow-1.json|pattern-consistency|.muse-review-artifacts/shadow-1.json committed artifact updates pr/headSha/score but shows ember stage 'failed' with tru",
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts is a new file consisting solely of passthrough import and process.exit. No command regis",
+      "swarm/loop_contract.py|correctness|_normalised_edges builds guard map with (from,to,event) -> guard, so duplicate edge_guard records for same edge silently",
+      "swarm/loop_contract.py|correctness|resolve_guard ignores the registry argument entirely (returns deepcopy of GUARD_CATALOGUE regardless), so a caller-suppl",
+      "swarm/loop_contract.py|correctness|simulate_walk greedy mode: candidates grouping by destination via seen_to skips second event to same destination even if",
+      "swarm/loop_contract.py|correctness|validate_registry recomputes legal edges inside loop for every edge_guard record (O(n*m) and redundant), and also checks",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time weakened: previously assert <3.0s on 1M input; now measures small (25"
     ]
   },
   "perLens": [
@@ -244,9 +278,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -258,7 +292,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-187-80df812291e0",
+    "runId": "ci-swcstudiospace/swarm-187-c6768947fdb1",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

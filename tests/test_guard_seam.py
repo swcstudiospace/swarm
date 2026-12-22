@@ -180,12 +180,34 @@ def test_catalogue_addition_is_only_the_waived_rule():
 # --- caller-supplied registries cannot weaken guards (F-1..F-5) ----------------
 
 def test_supplied_registry_cannot_redefine_known_guard_spec():
+    # F-1: a divergent registry is loud (SwarmError), never silently
+    # discarded in favour of the catalogue.
     import copy
     crafted = copy.deepcopy(loop_contract.load_registry())
     crafted["guards"]["workbook.evidence-required"] = {"description": "x", "eval": None}
-    verdict = loop_contract.evaluate_guard(
-        "workbook.evidence-required", {"state": "check-passed", "evidence": None}, crafted)
-    assert verdict["verdict"] == "fail"
+    with pytest.raises(SwarmError):
+        loop_contract.evaluate_guard(
+            "workbook.evidence-required", {"state": "check-passed", "evidence": None}, crafted)
+    with pytest.raises(SwarmError):
+        loop_contract.resolve_guard("workbook.evidence-required", crafted)
+
+
+def test_duplicate_and_malformed_edge_guards_fail_closed():
+    # F-2/F-4: duplicate (from,to,event) guards and unhashable/
+    # unorderable values raise SwarmError, never bare TypeError.
+    import copy
+    dup = copy.deepcopy(loop_contract.load_registry())
+    dup["tables"]["swarm.workbook"]["edge_guards"].append(
+        {"from": "active", "to": "check-passed", "guard": "lifecycle.wait-kind"})
+    with pytest.raises(SwarmError):
+        loop_contract.validate_registry(dup)
+    with pytest.raises(SwarmError):
+        loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": "x"}, registry=dup)
+    bad = copy.deepcopy(loop_contract.load_registry())
+    bad["tables"]["swarm.workbook"]["edge_guards"][0]["from"] = ["active"]
+    bad["tables"]["swarm.workbook"]["edge_guards"][0]["evil"] = object()
+    with pytest.raises(SwarmError):
+        loop_contract.validate_registry(bad)
 
 
 def test_validate_and_simulate_reject_dropped_edge_guards():
@@ -250,10 +272,11 @@ def test_row_level_guard_and_extra_edge_guard_keys_are_drift():
         loop_contract.validate_registry(extra_key)
 
 
-def test_greedy_walk_does_not_reroute_around_blocked_first_successor(monkeypatch):
-    # First sorted successor (active->check-failed) is guard-blocked while a
-    # later destination (active->check-passed, guard removed) would pass:
-    # greedy must stop at the deterministic successor, not reroute past it.
+def test_greedy_walk_reroutes_around_blocked_first_successor(monkeypatch):
+    # F-3: first sorted successor (active->check-failed) is guard-blocked
+    # while a later destination (active->check-passed, guard removed)
+    # passes: greedy takes the first passing successor instead of
+    # stopping, so terminal reachability stays explorable.
     import copy
     tables = copy.deepcopy(loop_contract.extract_tables())
     guards = tables["swarm.workbook"]["edge_guards"]
@@ -261,14 +284,10 @@ def test_greedy_walk_does_not_reroute_around_blocked_first_successor(monkeypatch
     guards.append({"from": "active", "to": "check-failed", "guard": "workbook.evidence-required"})
     monkeypatch.setattr(loop_contract, "extract_tables", lambda: tables)
     result = loop_contract.simulate_walk("swarm.workbook", "active", {})
-    assert result["status"] == "blocked"
-    assert result["path"] == ["active"]
-    assert result["guards"] == []
-    assert result["blocked_at"] == {
-        "state": "active", "to": "check-failed",
-        "guard": "workbook.evidence-required", "verdict": "fail",
-        "reason": "state check-failed requires evidence",
-    }
+    assert result["status"] == "terminal"
+    assert result["path"] == ["active", "check-passed"]
+    assert result["blocked_at"] is None
+    assert len(result["guards"]) == 1 and result["guards"][0]["to"] == "check-passed"
 
 
 def test_greedy_walk_allows_revisiting_states():
