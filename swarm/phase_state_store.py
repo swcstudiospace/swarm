@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -66,16 +67,51 @@ VERDICT_TO_PHASE_STATE: dict[PhaseVerdict, str] = {
 }
 
 
+#: ``passed_with_debt`` is the enum member's name spelled as a value; accept
+#: it as an alias for the canonical ``passed_with_recorded_debt`` value so
+#: stage- and verdict-shaped inputs for that verdict cannot diverge.
+_VERDICT_ALIASES: dict[str, PhaseVerdict] = {
+    "passed_with_debt": PhaseVerdict.PASSED_WITH_DEBT}
+
+#: Verdicts that park a row at their mapped stage (all but the pre-verdict
+#: unverified/not_run), as canonical values plus the alias above.
+_REST_VERDICTS: frozenset[str] = frozenset({
+    *(v.value for v in PhaseVerdict
+      if v not in (PhaseVerdict.UNVERIFIED, PhaseVerdict.NOT_RUN)),
+    *_VERDICT_ALIASES})
+
+#: Stage -> verdict for every verdict-as-state target, keyed by both the
+#: mapped stage and the verdict value (plus the alias). Routing a stage
+#: through this table never depends on stage == verdict coinciding.
+_STAGE_TO_VERDICT: dict[str, PhaseVerdict] = {}
+for _v, _s in VERDICT_TO_PHASE_STATE.items():
+    if _v not in (PhaseVerdict.UNVERIFIED, PhaseVerdict.NOT_RUN):
+        _STAGE_TO_VERDICT[_s] = _v
+        _STAGE_TO_VERDICT[_v.value] = _v
+_STAGE_TO_VERDICT.update(_VERDICT_ALIASES)
+del _v, _s
+
+
+def _resolve_verdict(verdict: PhaseVerdict | str) -> PhaseVerdict | None:
+    if isinstance(verdict, PhaseVerdict):
+        return verdict
+    if not isinstance(verdict, str):
+        return None
+    if verdict in _VERDICT_ALIASES:
+        return _VERDICT_ALIASES[verdict]
+    try:
+        return PhaseVerdict(verdict)
+    except ValueError:
+        return None
+
+
 def phase_state_for_verdict(verdict: PhaseVerdict | str) -> str:
     """Target phase `stage` for a Core verdict. Unknown verdict is loud
     (E-INPUT) — the table is total, so a miss means a bogus input."""
-    v = verdict if isinstance(verdict, PhaseVerdict) else None
+    v = _resolve_verdict(verdict)
     if v is None:
-        try:
-            v = PhaseVerdict(verdict)
-        except ValueError:
-            raise SwarmError(ErrorCode.E_INPUT, f"unknown verdict {verdict!r}",
-                             field="verdict") from None
+        raise SwarmError(ErrorCode.E_INPUT, f"unknown verdict {verdict!r}",
+                         field="verdict")
     return VERDICT_TO_PHASE_STATE[v]
 
 
@@ -99,10 +135,10 @@ _PAYLOAD_FIELDS = frozenset({"holds", "awaiting", "debt"})
 #: (F4): parking there manufactures a terminal verdict row with only
 #: format-level guard checks; the legal predecessor edge must be taken
 #: through apply_verdict/transition_phase instead.
-_FRESH_PUT_REST_STAGES = frozenset({
-    "passed", "passed_with_recorded_debt", "gaps_found", "human_needed", "failed"})
-_FRESH_PUT_REST_VERDICTS = frozenset({
-    "passed", "passed_with_recorded_debt", "human_needed", "failed"})
+_FRESH_PUT_REST_STAGES = frozenset(
+    VERDICT_TO_PHASE_STATE[v] for v in PhaseVerdict
+    if v not in (PhaseVerdict.UNVERIFIED, PhaseVerdict.NOT_RUN))
+_FRESH_PUT_REST_VERDICTS = _REST_VERDICTS
 
 
 def _now() -> str:
@@ -266,10 +302,8 @@ class PhaseStateStore:
                 "phase verdict changes must go through "
                 "PhaseStateStore.apply_verdict (single verdict writer)",
                 field="verdict")
-        try:
-            mapped = VERDICT_TO_PHASE_STATE[PhaseVerdict(existing["verdict"])]
-        except ValueError:
-            mapped = None
+        _existing_verdict = _resolve_verdict(existing["verdict"])
+        mapped = VERDICT_TO_PHASE_STATE[_existing_verdict] if _existing_verdict else None
         if stage == existing["stage"]:
             # F3: an unchanged stage/verdict raw put must not rewrite the
             # guard evidence that justified a verdict-parked row. The
@@ -300,6 +334,25 @@ class PhaseStateStore:
                         "raw put cannot rewrite debt of a verdict-parked "
                         "row; verdict payload is owned by apply_verdict",
                         field="debt")
+                if existing["verdict"] in _REST_VERDICTS:
+                    if state.get("correlation_id") != existing.get("correlation_id"):
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot rewrite correlation_id of a "
+                            "verdict-parked row; verdict provenance is "
+                            "owned by apply_verdict", field="correlation_id")
+                    if list(state.get("holds") or []) != list(existing.get("holds") or []):
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot rewrite holds of a verdict-parked "
+                            "row; verdict payload is owned by apply_verdict",
+                            field="holds")
+                    if (state.get("evidence") or {}) != stored_ev:
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot rewrite evidence of a "
+                            "verdict-parked row; verdict evidence is owned "
+                            "by apply_verdict", field="evidence")
             return
         verdict_states = set(VERDICT_TO_PHASE_STATE.values())
         if mapped is not None and existing["stage"] == mapped:
@@ -366,37 +419,49 @@ class PhaseStateStore:
             conn.close()
         return self.get_phase_state(phase_id)
 
+    _flush_locks: dict[tuple[str, str], threading.Lock] = {}
+    _flush_locks_guard: threading.Lock = threading.Lock()
+
     def _flush_pending(self, phase_id: str) -> dict[str, Any] | None:
-        """Emit the outbox (pending_emit_json) event recorded in the same
-        transaction as the row write; clear it only on successful emit.
-        A failed/dead emit stays pending and is retried on redelivery
-        instead of being lost behind the idempotence check.
+        """Emit the outbox event, clear only on successful emit; a failed
+        emit stays pending for redelivery.
 
-        F2 claim discipline: read-emit-clear runs inside ONE
-        ``BEGIN IMMEDIATE`` transaction, so the write lock is the claim —
-        a concurrent flusher blocks at ``BEGIN IMMEDIATE``, then re-reads
-        and finds the payload already cleared instead of emitting a
-        second copy. An emit that raises rolls the transaction back,
-        leaving the payload pending for the next redelivery."""
-        conn = self._conn()
-        try:
-            with _tx(conn):
-                _state, pending = self._read_conn(conn, phase_id)
-                if not pending:
-                    return None
-                payload = json.loads(pending)
-                from . import loop_contract
+        The emit runs OUTSIDE any BEGIN IMMEDIATE transaction, so a sink
+        writing the same DB/path never blocks on our held write lock.
+        In-process flushers for this (db, phase) serialize on a lock and
+        re-read after the winner clears, so concurrent in-process
+        flushers emit once. Exactly-once across processes/the external
+        sink is not claimed: a crash between emit and clear redelivers
+        (at-least-once); the clear is a compare-and-swap on the exact
+        payload in its own short transaction."""
+        key = (str(Path(self.path).resolve()), phase_id)
+        with type(self)._flush_locks_guard:
+            lock = type(self)._flush_locks.setdefault(key, threading.Lock())
+        with lock:
+            conn = self._conn()
+            try:
+                with _tx(conn):
+                    _state, pending = self._read_conn(conn, phase_id)
+            finally:
+                conn.close()
+            if not pending:
+                return None
+            payload = json.loads(pending)
+            from . import loop_contract
 
-                ev = loop_contract.emit_transition(**payload)
-                if ev is None:
-                    return None
-                conn.execute(
-                    "UPDATE phase_state SET pending_emit_json=NULL"
-                    " WHERE phase_id=? AND pending_emit_json=?",
-                    (phase_id, pending))
-                return ev
-        finally:
-            conn.close()
+            ev = loop_contract.emit_transition(**payload)
+            if ev is None:
+                return None
+            conn = self._conn()
+            try:
+                with _tx(conn):
+                    conn.execute(
+                        "UPDATE phase_state SET pending_emit_json=NULL"
+                        " WHERE phase_id=? AND pending_emit_json=?",
+                        (phase_id, pending))
+            finally:
+                conn.close()
+            return ev
 
     def _pending_payload(self, phase_id: str, frm: str, to: str,
                          correlation_id: str, guards: list[str]) -> str:
@@ -408,8 +473,10 @@ class PhaseStateStore:
 
     @staticmethod
     def _check_guards(verdict: str, state: dict[str, Any]) -> None:
-        if verdict not in {v.value for v in PhaseVerdict}:
+        resolved = _resolve_verdict(verdict)
+        if resolved is None:
             raise SwarmError(ErrorCode.E_INPUT, f"unknown verdict {verdict!r}", field="verdict")
+        verdict = resolved.value
         if verdict == "passed":
             digest = (state.get("evidence") or {}).get("verifier_digest")
             if not digest or not _HEX64_RE.match(str(digest)):
@@ -440,7 +507,7 @@ class PhaseStateStore:
         default, so a fresh phase can only land via a legal edge from
         there (``_from_transition`` is accepted for compat)."""
         target = phase_state_for_verdict(verdict)
-        value = verdict.value if isinstance(verdict, PhaseVerdict) else str(verdict)
+        value = _resolve_verdict(verdict).value
         _check_phase_id(phase_id)
         if not correlation_id:
             raise SwarmError(ErrorCode.E_INPUT, "correlation_id required", field="correlation_id")
@@ -517,7 +584,8 @@ class PhaseStateStore:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              "redelivery of a hold-exit verdict requires "
                              "ruling_ref", field="ruling_ref")
-        value = current["verdict"]
+        _resolved = _resolve_verdict(current["verdict"])
+        value = _resolved.value if _resolved is not None else current["verdict"]
         candidate = dict(current)
         candidate.update(fields)
         if evidence_digest is not None:
@@ -532,18 +600,23 @@ class PhaseStateStore:
         if value == "passed" and not evidence_digest:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              "redelivery of passed requires evidence_digest", field="evidence")
-        if value == "passed_with_recorded_debt" and "debt" not in fields:
+        if value == PhaseVerdict.PASSED_WITH_DEBT.value and "debt" not in fields:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              "redelivery of passed_with_recorded_debt requires debt", field="debt")
         if value == "human_needed" and "awaiting" not in fields:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              "redelivery of human_needed requires awaiting", field="awaiting")
         stored = current.get("evidence") or {}
-        if evidence_digest and stored.get("verifier_digest") != evidence_digest:
+        if evidence_digest is not None and stored.get("verifier_digest") != evidence_digest:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              "redelivered evidence_digest does not match stored verdict evidence",
                              field="evidence")
-        if ruling_ref and stored.get("ruling_ref") != ruling_ref:
+        if not evidence_digest and stored.get("verifier_digest") \
+                and value in ("passed", PhaseVerdict.PASSED_WITH_DEBT.value):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "redelivery requires the stored evidence_digest",
+                             field="evidence")
+        if ruling_ref is not None and stored.get("ruling_ref") != ruling_ref:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              "redelivered ruling_ref does not match stored verdict evidence",
                              field="ruling_ref")
@@ -568,9 +641,9 @@ class PhaseStateStore:
         # stage differs (unverified/not_run) keep transition_phase's own
         # stage semantics. F4: the legal-table check also applies to
         # fresh phases, from the undiscussed default predecessor.
-        if to_stage in {v.value for v in PhaseVerdict} \
-                and VERDICT_TO_PHASE_STATE[PhaseVerdict(to_stage)] == to_stage:
-            return self.apply_verdict(phase_id, PhaseVerdict(to_stage),
+        verdict_for_stage = _STAGE_TO_VERDICT.get(to_stage)
+        if verdict_for_stage is not None:
+            return self.apply_verdict(phase_id, verdict_for_stage,
                                      correlation_id=correlation_id,
                                      evidence_digest=evidence_digest,
                                      ruling_ref=ruling_ref, **fields)

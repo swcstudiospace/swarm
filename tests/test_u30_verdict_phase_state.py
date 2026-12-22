@@ -147,29 +147,31 @@ def test_redelivery_missing_or_mismatched_payload_is_e_contract(store):
     store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
                            "correlation_id": "seed"})
     store.apply_verdict("9", PhaseVerdict.PASSED, correlation_id="c1", evidence_digest=DIGEST)
+    # Same correlation_id="c1" below: each case isolates its own payload
+    # clause instead of failing earlier on correlation mismatch.
     with pytest.raises(SwarmError) as ei:  # passed redelivery without digest
-        store.apply_verdict("9", "passed", correlation_id="c2")
+        store.apply_verdict("9", "passed", correlation_id="c1")
     assert ei.value.code is ErrorCode.E_CONTRACT
     with pytest.raises(SwarmError) as ei:  # mismatched digest
-        store.apply_verdict("9", "passed", correlation_id="c2", evidence_digest="b" * 64)
+        store.apply_verdict("9", "passed", correlation_id="c1", evidence_digest="b" * 64)
     assert ei.value.code is ErrorCode.E_CONTRACT
     store.put_phase_state({"phase_id": "10", "stage": "verification", "verdict": "unverified",
                            "correlation_id": "seed"})
     store.apply_verdict("10", PhaseVerdict.PASSED_WITH_DEBT, correlation_id="c1",
                         evidence_digest=DIGEST, debt=DEBT)
     with pytest.raises(SwarmError) as ei:  # different debt on redelivery
-        store.apply_verdict("10", "passed_with_recorded_debt", correlation_id="c2",
+        store.apply_verdict("10", PhaseVerdict.PASSED_WITH_DEBT.value, correlation_id="c1",
                             evidence_digest=DIGEST,
                             debt=[{"item": "y", "owner": "a", "accepted_by": "user",
                                    "accepted_at": "2026-01-01T00:00:00Z"}])
     assert ei.value.code is ErrorCode.E_CONTRACT
     with pytest.raises(SwarmError) as ei:  # debt omitted on redelivery
-        store.apply_verdict("10", "passed_with_recorded_debt", correlation_id="c2",
+        store.apply_verdict("10", PhaseVerdict.PASSED_WITH_DEBT.value, correlation_id="c1",
                             evidence_digest=DIGEST)
     assert ei.value.code is ErrorCode.E_CONTRACT
     store.apply_verdict("11", PhaseVerdict.HUMAN_NEEDED, correlation_id="c1", awaiting=AWAITING)
     with pytest.raises(SwarmError) as ei:  # changed awaiting on redelivery
-        store.apply_verdict("11", "human_needed", correlation_id="c2",
+        store.apply_verdict("11", "human_needed", correlation_id="c1",
                             awaiting={"kind": "ci_evidence", "detail": "logs"})
     assert ei.value.code is ErrorCode.E_CONTRACT
 
@@ -402,3 +404,37 @@ def test_redelivery_hold_exit_ruling_and_strict_evidence(store):
         store.apply_verdict("10", "gaps_found", correlation_id="c1",
                             ruling_ref="invented-ruling")
     assert ei.value.code is ErrorCode.E_CONTRACT
+
+
+def test_transition_passed_with_recorded_debt_routes_through_verdict_writer(store):
+    store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    with pytest.raises(SwarmError) as ei:  # no debt -> verdict guard, no bogus stage row
+        store.transition_phase("9", "passed_with_recorded_debt", correlation_id="c1",
+                               evidence_digest=DIGEST)
+    assert ei.value.code is ErrorCode.E_CONTRACT
+    assert store.get_phase_state("9")["verdict"] == "unverified"
+    got = store.transition_phase("9", "passed_with_recorded_debt", correlation_id="c1",
+                                 evidence_digest=DIGEST, debt=DEBT)
+    assert got["verdict"] == PhaseVerdict.PASSED_WITH_DEBT.value
+    assert got["stage"] == "passed_with_recorded_debt"
+
+
+def test_fresh_gaps_verdict_and_passed_row_provenance_fence(store):
+    with pytest.raises(SwarmError) as ei:  # fresh gaps_found verdict via stage=verification
+        store.put_phase_state({"phase_id": "9", "stage": "verification",
+                               "verdict": "gaps_found", "correlation_id": "x"})
+    assert ei.value.code is ErrorCode.E_POLICY
+    store.put_phase_state({"phase_id": "10", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    store.apply_verdict("10", PhaseVerdict.PASSED, correlation_id="c1", evidence_digest=DIGEST)
+    for bad in ({"correlation_id": "foreign"},
+                {"holds": [{"kind": "blocked_hold"}]},
+                {"evidence": {"verifier_digest": DIGEST, "extra": 1}}):
+        state = {"phase_id": "10", "stage": "passed", "verdict": "passed",
+                 "correlation_id": "c1", "evidence": {"verifier_digest": DIGEST}}
+        state.update(bad)
+        with pytest.raises(SwarmError) as ei:
+            store.put_phase_state(state)
+        assert ei.value.code is ErrorCode.E_POLICY
+    assert store.get_phase_state("10")["correlation_id"] == "c1"
