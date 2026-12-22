@@ -61,13 +61,13 @@ def fossil_write_deprecations() -> int:
 
 def _note_fossil_write_deprecation() -> None:
     global _FOSSIL_WRITE_DEPRECATIONS
-    with _FOSSIL_WRITE_LOCK:
-        _FOSSIL_WRITE_DEPRECATIONS += 1
     msg = ("swarm-state.json fossil write path deprecated (U36): reads derive from "
            "the Task Store under SWARM_STATE_SOURCE=derived; the write still "
            "functions for legacy readers")
     _LOG.warning(msg)
     warnings.warn(msg, DeprecationWarning, stacklevel=3)
+    with _FOSSIL_WRITE_LOCK:
+        _FOSSIL_WRITE_DEPRECATIONS += 1
 
 
 def derive_swarm_state(root: str | Path | None = None, *, corr: str | None = None) -> dict[str, Any]:
@@ -98,9 +98,17 @@ def derive_swarm_state(root: str | Path | None = None, *, corr: str | None = Non
                     pass
             raise
         try:
-            tasks = ts.list(correlation_id=corr) if corr else ts.list()
+            if corr is not None:
+                tasks = ts.list(correlation_id=corr)
+                # TaskStore.list treats '' as no filter; enforce the empty scope here.
+                tasks = [t for t in tasks if t.get("correlation_id") == corr]
+            else:
+                tasks = ts.list()
         finally:
-            ts.close()
+            try:
+                ts.close()
+            except Exception:  # noqa: BLE001 - a failed close must not discard/mask the read
+                pass
     except Exception:  # noqa: BLE001 - an unreadable Task Store is ERROR, never derived from events
         state = "ERROR"
     else:
@@ -222,7 +230,7 @@ class TriggerStore:
             raise TypeError("record() missing required argument: 'trigger_id'")
         if correlation_id is None:
             correlation_id = kw.pop("corr", None)
-        return self.seen_trigger(trigger_id, correlation_id=correlation_id, brief_hash=brief_hash)
+        return self.seen_trigger(trigger_id, correlation_id=correlation_id, brief_hash=brief_hash, **kw)
 
     def forget(self, trigger_id: str) -> None:
         """Delete one firing row so an identical retry can claim it again. Used when the spawn that claimed it failed."""
@@ -267,9 +275,9 @@ class SwarmStateStore:
         """Extend update to support gsd states (LOADING IN_PROGRESS etc), immediate state transitions for OMP gsd.
         Support error_agg, perID partial when state FAILED/ERROR.
         """
-        if state_source() == "derived":
-            _note_fossil_write_deprecation()
         try:
+            if state_source() == "derived":
+                _note_fossil_write_deprecation()
             if gsd_state:
                 state = gsd_state
             if state not in self.STATES:
@@ -329,9 +337,13 @@ class SwarmStateStore:
         empty, a meaningful fossil state wins instead of being dropped, and
         the divergence is named in ``state_divergence``/``derived_state``."""
         fossil = self._read_fossil()
+        fossil_corr = fossil.get("correlation_id")
+        if corr is not None and fossil_corr != corr:
+            # Fossil is a single global projection for fossil_corr only; a
+            # different corr must not inherit its extras/version/state.
+            return derive_swarm_state(self.root, corr=corr)
         if state_source() != "derived":
             return fossil
-        fossil_corr = fossil.get("correlation_id")
         effective_corr = corr if corr is not None else fossil_corr
         derived = derive_swarm_state(self.root, corr=effective_corr)
         merged = {**fossil, **derived}

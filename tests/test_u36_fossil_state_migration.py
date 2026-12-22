@@ -237,3 +237,58 @@ def test_derived_get_preserves_fossil_on_taskstore_outage(monkeypatch: pytest.Mo
     assert got["derived_state"] == "ERROR"
     assert got["state_divergence"]["fossil_state"] == "FAILED"
     assert got["state_divergence"]["derived_state"] == "ERROR"
+
+
+def test_get_mismatched_corr_never_leaks_fossil(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    root = _fixture_root(tmp_path)
+    for mode in ("legacy", "derived"):
+        monkeypatch.setenv("SWARM_STATE_SOURCE", mode)
+        store = SwarmStateStore(root=root)
+        store.update("FAILED", corr=CORR, progress={"done": 0, "total": 99, "active": 0})
+        got = store.get(corr="other-corr")
+        assert got["correlation_id"] == "other-corr"
+        assert got["swarm_state"] == "EMPTY"
+        assert got["progress"]["total"] == 0
+        assert "updated_at" not in got
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
+    assert SwarmStateStore(root=root).get(corr="")["swarm_state"] == "EMPTY"
+    assert SwarmStateStore(root=root).get(corr="")["progress"]["total"] == 0
+
+
+def test_record_unknown_kwarg_raises_and_does_not_record(tmp_path: Path) -> None:
+    triggers = TriggerStore(tmp_path / "trigger-tasks.db")
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        with pytest.raises(TypeError):
+            triggers.record("tid-x", corelation_id="c1")
+    assert triggers.seen_trigger("tid-x") is False
+
+
+def test_derive_close_failure_preserves_successful_read(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from swarm.state_store import derive_swarm_state
+
+    class _BadClose:
+        def __init__(self, root=None, **_kw):
+            pass
+
+        def list(self, correlation_id=None, state=None):
+            return [{"state": "DONE", "correlation_id": CORR}]
+
+        def close(self):
+            raise RuntimeError("close boom")
+
+    monkeypatch.setattr("swarm.taskstore.TaskStore", _BadClose)
+    out = derive_swarm_state(tmp_path, corr=CORR)
+    assert out["swarm_state"] == "COMPLETED"
+    assert out["progress"] == {"done": 1, "total": 1, "active": 0}
+
+
+def test_derived_update_warnings_as_errors_is_isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
+    store = SwarmStateStore(root=tmp_path)
+    before = fossil_write_deprecations()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        out = store.update("IN_PROGRESS", corr=CORR)
+    assert out["error"] == "update_isolated"
+    assert fossil_write_deprecations() == before
