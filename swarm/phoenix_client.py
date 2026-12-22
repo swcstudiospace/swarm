@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import warnings
 from typing import Any
 
 from .control_mutation_guard import require_signed_control_mutation
@@ -251,17 +252,31 @@ class PhoenixClient:
 
     def _require_mutation(
         self, action: str, project: str, mutation: Any, key: str | bytes | None,
+        *, allow_unsigned: bool = False,
     ) -> dict[str, Any]:
-        """Verify the signed entry BEFORE any HTTP; refuse unsigned/tampered/replayed."""
+        """Verify the signed entry BEFORE any HTTP; refuse unsigned/tampered/replayed.
+
+        ``allow_unsigned`` (or env ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1``)
+        is a deprecated migration shim for legacy unsigned callers such as
+        ``reset_circuit(project)``: it warns and sends an empty body instead of
+        a signed entry. It defaults off; new callers must pass a signed entry.
+        """
         _validate_project(project)
+        if mutation is None and (allow_unsigned or os.environ.get("SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED") == "1"):
+            warnings.warn(
+                "unsigned control mutation accepted via deprecated allow_unsigned shim; "
+                "migrate to make_signed_control_mutation",
+                DeprecationWarning, stacklevel=3)
+            return {}
         return require_signed_control_mutation(
             mutation, key=key, expected_action=action, expected_target=project)
 
     def pause_project(
         self, project: str, *, mutation: Any = None, key: str | bytes | None = None,
+        allow_unsigned: bool = False,
     ) -> dict[str, Any]:
         """Pause a project (`POST /api/projects/:project/pause`); signed entry required."""
-        signed = self._require_mutation("pause", project, mutation, key)
+        signed = self._require_mutation("pause", project, mutation, key, allow_unsigned=allow_unsigned)
         status, body = self._request("POST", f"{self._project_path(project)}/pause", signed)
         if status != 200:
             self._raise_for(status, body, f"pause project {project}")
@@ -269,9 +284,10 @@ class PhoenixClient:
 
     def stop_project(
         self, project: str, *, mutation: Any = None, key: str | bytes | None = None,
+        allow_unsigned: bool = False,
     ) -> dict[str, Any]:
         """Stop a project (`POST /api/projects/:project/stop`); signed entry required."""
-        signed = self._require_mutation("stop", project, mutation, key)
+        signed = self._require_mutation("stop", project, mutation, key, allow_unsigned=allow_unsigned)
         status, body = self._request("POST", f"{self._project_path(project)}/stop", signed)
         if status != 200:
             self._raise_for(status, body, f"stop project {project}")
@@ -279,9 +295,17 @@ class PhoenixClient:
 
     def reset_circuit(
         self, project: str, *, mutation: Any = None, key: str | bytes | None = None,
+        allow_unsigned: bool = False,
     ) -> bool:
-        """Reset a project's circuit breaker (`POST .../circuit/reset`); signed entry required."""
-        signed = self._require_mutation("circuit-reset", project, mutation, key)
+        """Reset a project's circuit breaker (`POST .../circuit/reset`); signed entry required.
+
+        Legacy ``reset_circuit(project)`` callers migrate by passing
+        ``mutation=make_signed_control_mutation("circuit-reset", project, ...)``
+        (with ``SWARM_CONTROL_MUTATION_KEY`` set); passing
+        ``allow_unsigned=True`` (or env ``SWARM_CONTROL_MUTATION_ALLOW_UNSIGNED=1``)
+        keeps the old unsigned call working with a DeprecationWarning.
+        """
+        signed = self._require_mutation("circuit-reset", project, mutation, key, allow_unsigned=allow_unsigned)
         status, body = self._request("POST", f"{self._project_path(project)}/circuit/reset", signed)
         if status != 200:
             self._raise_for(status, body, f"reset circuit {project}")

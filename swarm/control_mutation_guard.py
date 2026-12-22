@@ -5,6 +5,13 @@ Mirrors the U10 ``graph_finding_guard`` pattern (canonical JSON + HMAC-SHA256
 for control-plane mutations. A mutation entry is
 ``{action, target, approver, issued_at}``; the signature binds all four, so
 replaying a valid signature under a different action/target is refused.
+Entries carry only those four fields plus the ``key_id``/``sig`` envelope:
+extra fields are stripped at signing and refused at verification, so a
+verified entry can be forwarded downstream without leaking unsanitized
+fields. ``issued_at`` must be fresh (within ``max_age_seconds`` of the
+verification time, allowing a small clock skew into the future); a captured
+entry therefore stops verifying after the window instead of replaying
+forever. Pass ``max_age_seconds=None`` only for offline/local checks.
 """
 
 from __future__ import annotations
@@ -13,6 +20,7 @@ import hashlib
 import hmac
 import json
 import os
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from .errors import ErrorCode, SwarmError
@@ -23,6 +31,7 @@ if TYPE_CHECKING:  # typing only; the seam is duck-typed at runtime
 __all__ = [
     "CONTROL_MUTATION_ACTIONS",
     "CONTROL_MUTATION_KEY_ENV",
+    "CONTROL_MUTATION_MAX_AGE_SECONDS",
     "ControlMutationGuardError",
     "anchor_signed_control_mutation",
     "canonical_control_mutation_bytes",
@@ -42,6 +51,15 @@ _WEAK_KEYS = frozenset({
 })
 _SIG_HEX_LEN = 64
 _HEXDIGITS = frozenset("0123456789abcdef")
+#: Signed payload fields, in canonical order. Anything else is not part of a
+#: control-mutation entry: stripped at signing, refused at verification.
+_SIGNED_FIELDS = ("action", "target", "approver", "issued_at")
+_SIGNED_FIELD_SET = frozenset(_SIGNED_FIELDS)
+_ENVELOPE_FIELDS = frozenset({"key_id", "sig"})
+#: Default freshness window for ``issued_at`` (seconds); entries older than
+#: this (or issued more than the clock skew in the future) are refused.
+CONTROL_MUTATION_MAX_AGE_SECONDS = 300.0
+_CLOCK_SKEW_SECONDS = 60.0
 
 
 class ControlMutationGuardError(SwarmError):
@@ -79,7 +97,9 @@ def _resolve_key(key: str | bytes | None) -> bytes:
             f"fail-closed: control-mutation signing key too short (<{_MIN_KEY_LEN} bytes) "
             "or a known weak/public value",
             reason="weak-key")
-    return raw
+    # Canonical key identity is the stripped key: surrounding whitespace from
+    # env/config plumbing must not change key_id or the HMAC.
+    return stripped
 
 
 def control_mutation_key_id(key: str | bytes | None = None) -> str:
@@ -119,9 +139,41 @@ def _validate_fields(mutation: Any) -> tuple[str, str]:
     return action, target
 
 
+def _parse_issued_at(value: str) -> datetime | None:
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _freshness_reason(mutation: Any, *, now: datetime | None, max_age_seconds: float | None) -> str:
+    if max_age_seconds is None:
+        return ""
+    issued = _parse_issued_at(_field(mutation, "issued_at"))
+    if issued is None:
+        return "invalid-issued-at"
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    age = (current.astimezone(timezone.utc) - issued).total_seconds()
+    if age < -_CLOCK_SKEW_SECONDS:
+        return "not-yet-valid"
+    if age > max_age_seconds:
+        return "expired"
+    return ""
+
+
 def canonical_control_mutation_bytes(mutation: dict[str, Any]) -> bytes:
-    """Canonical JSON of the entry without ``sig`` (the bytes that are signed)."""
-    body = {k: v for k, v in mutation.items() if k != "sig"}
+    """Canonical JSON of the signed fields (plus ``key_id``), without ``sig``."""
+    body = {k: mutation[k] for k in _SIGNED_FIELDS if k in mutation}
+    if "key_id" in mutation:
+        body["key_id"] = mutation["key_id"]
     try:
         return json.dumps(
             body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
@@ -143,7 +195,8 @@ def sign_control_mutation(mutation: dict[str, Any], *, key: str | bytes | None =
     """Return a signed copy of ``mutation`` (input is not mutated; any old sig is dropped)."""
     _validate_fields(mutation)
     key_bytes = _resolve_key(key)
-    signed = {k: v for k, v in mutation.items() if k != "sig"}
+    # Allowlist only: extra input fields never enter (or leak from) a signed entry.
+    signed = {k: mutation[k] for k in _SIGNED_FIELDS if k in mutation}
     signed["key_id"] = hashlib.sha256(key_bytes).hexdigest()[:16]
     signed["sig"] = _signature(signed, key_bytes)
     return signed
@@ -162,9 +215,13 @@ def make_signed_control_mutation(
 def _verify_reason(
     mutation: Any, key_bytes: bytes, *,
     expected_action: str | None = None, expected_target: str | None = None,
+    now: datetime | None = None,
+    max_age_seconds: float | None = CONTROL_MUTATION_MAX_AGE_SECONDS,
 ) -> str:
     """Empty string when valid, else the refusal reason."""
     action, target = _validate_fields(mutation)
+    if isinstance(mutation, dict) and set(mutation) - _SIGNED_FIELD_SET - _ENVELOPE_FIELDS:
+        return "unexpected-field"
     if expected_action is not None and action != expected_action:
         return "action-mismatch"
     if expected_target is not None and target != expected_target:
@@ -180,29 +237,41 @@ def _verify_reason(
         expected = _signature(mutation, key_bytes)
     except ControlMutationGuardError:
         return "unencodable"
-    return "" if hmac.compare_digest(sig, expected) else "tampered"
+    if not hmac.compare_digest(sig, expected):
+        return "tampered"
+    # Freshness last (after the signature): tampering stays "tampered", while a
+    # legitimately signed but captured entry stops verifying once it is stale.
+    return _freshness_reason(mutation, now=now, max_age_seconds=max_age_seconds)
 
 
 def require_signed_control_mutation(
     mutation: Any, *, key: str | bytes | None = None,
     expected_action: str | None = None, expected_target: str | None = None,
+    now: datetime | None = None,
+    max_age_seconds: float | None = CONTROL_MUTATION_MAX_AGE_SECONDS,
 ) -> dict[str, Any]:
-    """Return ``mutation`` only when validly signed (and bound, when expected given).
+    """Return a sanitized copy of ``mutation`` only when validly signed.
 
     Refuses loudly (typed error naming action/target + reason) on unsigned,
-    mismatched-key, tampered, malformed, or replayed-across-binding entries.
-    ``None`` is reported as ``missing-signature`` (an absent entry is the
-    unsigned legacy shape), not as a malformed entry.
+    mismatched-key, tampered, malformed, stale (``expired``/``not-yet-valid``/
+    ``invalid-issued-at``), extra-field, or replayed-across-binding entries.
+    The returned dict carries only the signed fields plus ``key_id``/``sig``,
+    so callers may forward it downstream verbatim. ``None`` is reported as
+    ``missing-signature`` (an absent entry is the unsigned legacy shape), not
+    as a malformed entry; migrate legacy callers with
+    ``make_signed_control_mutation``.
     """
     if mutation is None:
         raise ControlMutationGuardError(
             ErrorCode.E_POLICY,
-            "control mutation refused: missing-signature (no signed entry supplied)",
+            "control mutation refused: missing-signature (no signed entry supplied; "
+            "migrate with make_signed_control_mutation)",
             reason="missing-signature")
     key_bytes = _resolve_key(key)
     try:
         reason = _verify_reason(
-            mutation, key_bytes, expected_action=expected_action, expected_target=expected_target)
+            mutation, key_bytes, expected_action=expected_action, expected_target=expected_target,
+            now=now, max_age_seconds=max_age_seconds)
     except ControlMutationGuardError as exc:
         raise ControlMutationGuardError(
             exc.code, f"control mutation refused: {exc}",
@@ -214,14 +283,26 @@ def require_signed_control_mutation(
             ErrorCode.E_POLICY,
             f"control mutation refused: {action!r}->{target!r}: {reason}",
             action=action, target=target, reason=reason)
-    return mutation
+    return {k: mutation[k] for k in (*_SIGNED_FIELDS, "key_id", "sig") if k in mutation}
 
 
-def verify_control_mutation(mutation: Any, *, key: str | bytes | None = None) -> bool:
-    """True only when ``mutation`` carries a valid signature under the dedicated key."""
-    key_bytes = _resolve_key(key)
+def verify_control_mutation(
+    mutation: Any, *, key: str | bytes | None = None,
+    now: datetime | None = None,
+    max_age_seconds: float | None = CONTROL_MUTATION_MAX_AGE_SECONDS,
+) -> bool:
+    """True only when ``mutation`` carries a valid, fresh signature under the key.
+
+    Pure predicate: a missing/weak key (or any other guard failure) yields
+    ``False``, never an exception. Use ``require_signed_control_mutation``
+    when the refusal reason matters.
+    """
     try:
-        return _verify_reason(mutation, key_bytes) == ""
+        key_bytes = _resolve_key(key)
+    except ControlMutationGuardError:
+        return False
+    try:
+        return _verify_reason(mutation, key_bytes, now=now, max_age_seconds=max_age_seconds) == ""
     except ControlMutationGuardError:
         return False
 

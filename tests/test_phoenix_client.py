@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import threading
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
@@ -17,6 +18,10 @@ from swarm.phoenix_client import DEFAULT_URL, PhoenixClient
 
 TOKEN = "s3cret"
 _MUTATION_KEY = b"u40-ephemeral-key-0123456789ab"
+
+
+def _ts(offset_seconds: float = 0) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)).isoformat().replace("+00:00", "Z")
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -150,7 +155,7 @@ def test_delete_project_circuit_and_reset(client):
     assert client.circuit("p1") == {"state": "closed", "consecutive_failures": 0}
     assert Stub.seen[-1][0:2] == ("GET", "/api/projects/p1/circuit")
     reset = make_signed_control_mutation(
-        "circuit-reset", "p1", "operator-1", "2026-12-22T00:00:00Z", key=_MUTATION_KEY)
+        "circuit-reset", "p1", "operator-1", _ts(), key=_MUTATION_KEY)
     assert client.reset_circuit("p1", mutation=reset, key=_MUTATION_KEY) is True
     assert Stub.seen[-1][0:2] == ("POST", "/api/projects/p1/circuit/reset")
     assert Stub.seen[-1][3]["sig"] == reset["sig"]
@@ -158,11 +163,12 @@ def test_delete_project_circuit_and_reset(client):
 
 def test_pause_and_stop_accept_signed_entries(client):
     pause = make_signed_control_mutation(
-        "pause", "p1", "operator-1", "2026-12-22T00:00:00Z", key=_MUTATION_KEY)
+        "pause", "p1", "operator-1", _ts(), key=_MUTATION_KEY)
     assert client.pause_project("p1", mutation=pause, key=_MUTATION_KEY)["state"] == "paused"
     assert Stub.seen[-1][3]["sig"] == pause["sig"]
+    assert set(Stub.seen[-1][3]) == {"action", "target", "approver", "issued_at", "key_id", "sig"}
     stop = make_signed_control_mutation(
-        "stop", "p1", "operator-1", "2026-12-22T00:01:00Z", key=_MUTATION_KEY)
+        "stop", "p1", "operator-1", _ts(60), key=_MUTATION_KEY)
     assert client.stop_project("p1", mutation=stop, key=_MUTATION_KEY)["state"] == "stopped"
     assert Stub.seen[-1][0:2] == ("POST", "/api/projects/p1/stop")
 
@@ -187,17 +193,30 @@ def test_unsigned_mutations_refused_before_http(client, call, kwargs):
 ])
 def test_tampered_and_replayed_mutations_refused_before_http(client, action, call):
     signed = make_signed_control_mutation(
-        action, "p1", "operator-1", "2026-12-22T00:00:00Z", key=_MUTATION_KEY)
+        action, "p1", "operator-1", _ts(), key=_MUTATION_KEY)
     seen_before = len(Stub.seen)
     with pytest.raises(ControlMutationGuardError) as excinfo:
         call(client, {**signed, "approver": "attacker"})
     assert excinfo.value.reason == "tampered"
     replay = make_signed_control_mutation(
         "stop" if action != "stop" else "pause", "p1", "operator-1",
-        "2026-12-22T00:00:00Z", key=_MUTATION_KEY)
+        _ts(), key=_MUTATION_KEY)
     with pytest.raises(ControlMutationGuardError) as excinfo:
         call(client, replay)
     assert excinfo.value.reason == "action-mismatch"
+    assert len(Stub.seen) == seen_before
+
+
+def test_legacy_unsigned_reset_circuit_shim_warns_and_sends_empty_body(client):
+    with pytest.warns(DeprecationWarning):
+        assert client.reset_circuit("p1", allow_unsigned=True) is True
+    assert Stub.seen[-1][3] == {}
+    # Extra fields on a signed entry are refused before any HTTP.
+    signed = make_signed_control_mutation("circuit-reset", "p1", "operator-1", _ts(), key=_MUTATION_KEY)
+    seen_before = len(Stub.seen)
+    with pytest.raises(ControlMutationGuardError) as excinfo:
+        client.reset_circuit("p1", mutation={**signed, "extra": "x"}, key=_MUTATION_KEY)
+    assert excinfo.value.reason == "unexpected-field"
     assert len(Stub.seen) == seen_before
 
 

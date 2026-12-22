@@ -1,6 +1,8 @@
 """U40: signed pause/stop/circuit-reset entries — sign/verify/refuse (ephemeral keys only)."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from swarm.control_mutation_guard import (
@@ -21,12 +23,20 @@ _KEY = b"u40-ephemeral-key-0123456789ab"
 _OTHER_KEY = b"u40-other-ephemeral-key-98765"
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(when: datetime) -> str:
+    return when.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 def _entry(action: str = "pause", target: str = "p1") -> dict:
     return {
         "action": action,
         "target": target,
         "approver": "operator-1",
-        "issued_at": "2026-12-22T00:00:00Z",
+        "issued_at": _iso(_now()),
     }
 
 
@@ -110,8 +120,9 @@ def test_weak_or_missing_key_fails_closed(monkeypatch):
         sign_control_mutation(_entry(), key=b"short")
     assert excinfo.value.reason == "weak-key"
     signed = sign_control_mutation(_entry(), key=_KEY)
-    with pytest.raises(ControlMutationGuardError):
-        verify_control_mutation(signed, key=b"short")
+    # verify_* is a pure predicate: weak/missing keys return False, not raise.
+    assert verify_control_mutation(signed, key=b"short") is False
+    assert verify_control_mutation(signed) is False
 
 
 def test_env_key_is_the_dedicated_concept(monkeypatch):
@@ -135,7 +146,7 @@ class _FakeHitlClient:
 
 def test_verified_mutation_anchors_through_hitl_client_seam():
     client = _FakeHitlClient()
-    signed = make_signed_control_mutation("stop", "p1", "operator-1", "2026-12-22T00:00:00Z", key=_KEY)
+    signed = make_signed_control_mutation("stop", "p1", "operator-1", _iso(_now()), key=_KEY)
     anchor_signed_control_mutation(signed, client=client, key=_KEY)
     (request,) = client.requests
     assert request.item_id == "control-mutation:stop:p1"
@@ -150,3 +161,39 @@ def test_anchor_refuses_unsigned_before_any_write():
         anchor_signed_control_mutation(_entry(), client=client, key=_KEY)
     assert excinfo.value.reason == "missing-signature"
     assert client.requests == []
+
+
+def test_key_identity_ignores_surrounding_whitespace():
+    padded = b"  " + _KEY + b"\n"
+    assert control_mutation_key_id(padded) == control_mutation_key_id(_KEY)
+    signed = sign_control_mutation(_entry(), key=padded)
+    assert verify_control_mutation(signed, key=_KEY)
+    assert verify_control_mutation(signed, key="  " + _KEY.decode() + " ")
+
+
+def test_extra_fields_stripped_at_signing_and_refused_at_verify():
+    signed = sign_control_mutation({**_entry(), "extra": "leak-me", "sig": "x"}, key=_KEY)
+    assert "extra" not in signed
+    out = require_signed_control_mutation(signed, key=_KEY)
+    assert set(out) == {"action", "target", "approver", "issued_at", "key_id", "sig"}
+    with pytest.raises(ControlMutationGuardError) as excinfo:
+        require_signed_control_mutation({**signed, "extra": "leak-me"}, key=_KEY)
+    assert excinfo.value.reason == "unexpected-field"
+    assert not verify_control_mutation({**signed, "extra": 1}, key=_KEY)
+
+
+def test_stale_future_and_unparseable_issued_at_refused():
+    now = _now()
+    stale = sign_control_mutation({**_entry(), "issued_at": _iso(now - timedelta(hours=2))}, key=_KEY)
+    assert not verify_control_mutation(stale, key=_KEY, now=now)
+    with pytest.raises(ControlMutationGuardError) as excinfo:
+        require_signed_control_mutation(stale, key=_KEY, now=now)
+    assert excinfo.value.reason == "expired"
+    future = sign_control_mutation({**_entry(), "issued_at": _iso(now + timedelta(hours=1))}, key=_KEY)
+    assert not verify_control_mutation(future, key=_KEY, now=now)
+    garbled = sign_control_mutation({**_entry(), "issued_at": "not-a-time"}, key=_KEY)
+    with pytest.raises(ControlMutationGuardError) as excinfo:
+        require_signed_control_mutation(garbled, key=_KEY, now=now)
+    assert excinfo.value.reason == "invalid-issued-at"
+    fresh = sign_control_mutation(_entry(), key=_KEY)
+    assert verify_control_mutation(fresh, key=_KEY, now=_now())

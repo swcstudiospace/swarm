@@ -1,19 +1,19 @@
 {
-  "briefHash": "0905b6c74de30a41241e8f51d1dd41cfd19934a6c0262fe41dfea51f51e716ae",
+  "briefHash": "5462640ffc7694696e18f4cd1e8eba77229c75650edf2e39ca8421671622c6ea",
   "verdict": {
-    "briefHash": "0905b6c74de30a41241e8f51d1dd41cfd19934a6c0262fe41dfea51f51e716ae",
+    "briefHash": "5462640ffc7694696e18f4cd1e8eba77229c75650edf2e39ca8421671622c6ea",
     "repo": "swcstudiospace/swarm",
-    "pr": 189,
-    "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
+    "pr": 217,
+    "headSha": "8a7897b87c7585010377d30498669501008a97b4",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 3.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 4,
-      "openMinors": 5,
+      "openMajors": 0,
+      "openMinors": 3,
       "openNits": 0,
-      "minorDeduction": 2,
+      "minorDeduction": 1.5,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -24,13 +24,19 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py _key()/_WEAK_KEYS/_WEAK_KEY_PREFIXES: the newly shipped test key 'runtime-signing-key-9f27c1a8b4d64e01' in tests/test_hitl_ledger_store.py (_KEY) is not denylisted and match",
-        "body": "swarm/hitl_ledger_store.py _key()/_WEAK_KEYS/_WEAK_KEY_PREFIXES: the newly shipped test key 'runtime-signing-key-9f27c1a8b4d64e01' in tests/test_hitl_ledger_store.py (_KEY) is not denylisted and matches no blocked prefix, so a deployment copying it accepts a public key; anyone knowing it can forge record, attestation, head and genesis HMACs offline.",
+        "pr": 217,
+        "headSha": "8a7897b87c7585010377d30498669501008a97b4",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/control_mutation_guard.py",
+          "lineStart": 145,
+          "side": "RIGHT"
+        },
+        "title": "Signed control entries are bearer tokens with no expiry or single-use check: issued_at is signed but never parsed or freshness-checked in _validate_fields/_verify_reason, and PhoenixClient sends the f",
+        "body": "Signed control entries are bearer tokens with no expiry or single-use check: issued_at is signed but never parsed or freshness-checked in _validate_fields/_verify_reason, and PhoenixClient sends the full signed dict (sig+key_id) as the HTTP POST body with no nonce/replay cache. Capture of any one entry (Phoenix server logs, traffic/logs between client and server, ledger anchoring) lets the holder replay pause/stop/circuit-reset for that target indefinitely, even long after the intended one-off approval, by re-presenting it to PhoenixClient with the deployment key present in the calling process environment, or directly to the Phoenix HTTP endpoints which receive the sig as an ordinary body field in this diff.\n\nChain: 1) Operator signs e.g. {action:stop,target:p9} via make_signed_control_mutation; issued_at is bound by HMAC but validation only checks it is a non-empty string, never recency. 2) PhoenixClient.stop_project verifies locally then POSTs the entire signed dict (including sig and key_id) to /api/projects/p9/stop, exposing a reusable bearer credential to the server, proxies and logs. 3) anchor_signed_control_mutation also stores sig:<sig> in the HITL ledger. 4) Any later holder of that transcript replays the identical dict through stop_project/pause_project/reset_circuit (expected_action/target trivially match); no consumed-nonce, expiry window or ledger-replay check exists on the Phoenix path, so the one-time approval becomes a permanent stop/pause capability for p9.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: phoenix_client.py passes the complete signed dict as the HTTP request body in pause_project/stop_project/reset_circuit, and control_mutation_guard.py has no expiry/nonce/single-use check on issued_at (grep-visible absence in both sign and verify paths)\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -41,13 +47,19 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py _locked()/_bootstrap_locked(): deleting the JSONL file together with the .head and .genesis sidecars makes existed=False, so bootstrap recreates a fresh MACed empty store an",
-        "body": "swarm/hitl_ledger_store.py _locked()/_bootstrap_locked(): deleting the JSONL file together with the .head and .genesis sidecars makes existed=False, so bootstrap recreates a fresh MACed empty store and _check_anchor_locked() passes; rollback protection only detects deletion of sidecars when the data file itself survives.",
+        "pr": 217,
+        "headSha": "8a7897b87c7585010377d30498669501008a97b4",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/phoenix_client.py",
+          "lineStart": 252,
+          "side": "RIGHT"
+        },
+        "title": "The HMAC is only enforced client-side in PhoenixClient._require_mutation before _request; this diff adds no server-side verification in Phoenix (the signed dict is merely forwarded as POST body). Prot",
+        "body": "The HMAC is only enforced client-side in PhoenixClient._require_mutation before _request; this diff adds no server-side verification in Phoenix (the signed dict is merely forwarded as POST body). Protection therefore collapses for any attacker who can reach the Phoenix HTTP API directly with the client's normal auth token, bypassing the library entirely: the endpoints shown by the test Stub accept POST /pause, /stop, /circuit/reset without checking sig. Combined with the captures/replay above, a leaked Phoenix bearer token alone (without SWARM_CONTROL_MUTATION_KEY ever leaving the client) suffices to pause/stop/reset any project, defeating the stated purpose of signed control-plane mutations.\n\nChain: 1) ControlMutationGuard is presented as refusing unsigned pause/stop/circuit-reset. 2) Enforcement lives only in PhoenixClient methods in this repo; the Phoenix service receiving POST /api/projects/:project/pause|stop|circuit/reset is given the sig as body data with no verification code in the diff. 3) Stub server in tests/test_phoenix_client.py mirrors that contract, returning 200 for those paths while ignoring sig. 4) Attacker with network reachability + Phoenix token (separate, widely-held credential) skips PhoenixClient and POSTs directly, achieving pause/stop/circuit-reset with no signed entry and no knowledge of SWARM_CONTROL_MUTATION_KEY.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: tests/test_phoenix_client.py Stub handlers for /pause, /stop and /circuit/reset return 200 based solely on path, with no signature check, matching the client-only enforcement in phoenix_client.py\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -58,135 +70,19 @@
       {
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py _append_locked()/_atomic_write_json_locked(): the record is fsynced before the anchor replace and the truncate rollback only runs for in-process exceptions; a crash/power lo",
-        "body": "swarm/hitl_ledger_store.py _append_locked()/_atomic_write_json_locked(): the record is fsynced before the anchor replace and the truncate rollback only runs for in-process exceptions; a crash/power loss in that window, or a directory fsync failure after the anchor os.replace succeeds, leaves chain and anchor desynchronised with every later read raising E-CONTRACT and no in-API recovery.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py _locked()/_atomic_write_json_locked(): reads bootstrap a missing store under LOCK_SH rather than exclusive lock and temp sidecar files are named only by pid, so concurrent s",
-        "body": "swarm/hitl_ledger_store.py _locked()/_atomic_write_json_locked(): reads bootstrap a missing store under LOCK_SH rather than exclusive lock and temp sidecar files are named only by pid, so concurrent same-process readers using separate store instances race the same tmp path; a crash during bootstrap, or a pre-existing empty JSONL file which skips bootstrap, leaves an empty chain missing sidecars that raises E-CONTRACT permanently.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
+        "pr": 217,
+        "headSha": "8a7897b87c7585010377d30498669501008a97b4",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/hitl_ledger_store.py"
+          "path": "swarm/control_mutation_guard.py",
+          "lineStart": 232,
+          "side": "RIGHT"
         },
-        "title": "swarm/hitl_ledger_store.py _key()/_WEAK_KEYS/_WEAK_KEY_PREFIXES reject the old test-signing-key values by exact/prefix match, but tests/test_hitl_ledger_store.py ships a new public signing key, runtim",
-        "body": "swarm/hitl_ledger_store.py _key()/_WEAK_KEYS/_WEAK_KEY_PREFIXES reject the old test-signing-key values by exact/prefix match, but tests/test_hitl_ledger_store.py ships a new public signing key, runtime-signing-key-9f27c1a8b4d64e01, which is at least 16 bytes and matches no denylist entry or prefix, so it is accepted as strong. Every credential in the store (record HMAC, approval_token, attestation, .head MAC, .genesis MAC) is derived from that one key, so copying the test key into a deployment makes offline forgery of a fully valid chain possible with only ledger-file append access, and _winners() first-answer-wins then makes a forged answer permanent.\n\nChain: 1) Deployment uses the shipped test key runtime-signing-key-9f27c1a8b4d64e01 from tests/test_hitl_ledger_store.py; _key() accepts it because it is not in _WEAK_KEYS and does not start with test-signing-key or dev-insecure-key. 2) Attacker with only append/write access to the JSONL, .head and .genesis files reads the chain and takes a known item id and an allowlisted approver name from plaintext records already in the file. 3) Attacker crafts an answer record (or rewrites an existing NO answer and re-chains every following prev_hash/hash), computing the HMAC record hash with the public key, deriving approval_token(key, approver) and then the record attestation exactly as _attestation() does, and rewrites .head (and .genesis if needed) with MACs under the same key. 4) _parse() hash verification, _validate_record() attestation and allowlist checks, and _check_anchor_locked() MAC checks all pass because every check uses the same now-public key. 5) _winners() first-answer-wins locks the forged record in as the permanent decision: the legitimate approver's differing answer only returns the forged winner or conflicts, ledger_view() shows ANSWERED with the attacker's answer, and gate() passes on a decision no authorized human made.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: the public _KEY literal runtime-signing-key-9f27c1a8b4d64e01 in tests/test_hitl_ledger_store.py passes _key() because _WEAK_KEYS and _WEAK_KEY_PREFIXES only block test-signing-key/dev-insecure-key values, and _attestation is key-derived so the same public key forges attestations as well as hashes.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/hitl_ledger_store.py"
-        },
-        "title": "Rollback protection covers truncation of an existing file, but swarm/hitl_ledger_store.py _locked() treats a missing JSONL path as a brand-new store and bootstraps MACed genesis/head sidecars, so unli",
-        "body": "Rollback protection covers truncation of an existing file, but swarm/hitl_ledger_store.py _locked() treats a missing JSONL path as a brand-new store and bootstraps MACed genesis/head sidecars, so unlinking the JSONL file itself (rather than truncating it) plus its .head and .genesis sidecars is indistinguishable from first use and passes _check_anchor_locked()._escalated with a migrator proof minted from the public test key, the store then re-signs a completely forged history over the erased one with no audit trace.\n\nChain: 1) Legitimate history exists, including a NO answer that blocks a phase. 2) Attacker with directory write/delete access (no signing key, no store API) unlinks hitl.jsonl, hitl.jsonl.head and hitl.jsonl.genesis instead of truncating the JSONL. 3) The next store call sees existed=False in _locked(), _bootstrap_locked() plants valid MACed seq-0 genesis and head sidecars, and _read_locked()/_check_anchor_locked() pass on the empty chain that truncation would have failed. 4) Attacker mints approval_token(public_test_key, 'alice') and calls migrate_ledger() with the blocking item as ANSWERED/yes and phase_blockers={}; the store signs item and gates records with valid attestations and a fresh .head. 5) verify()/ledger_view() pass on the forged chain starting again at seq 1, the legitimate NO is gone with no record distinguishing this from a genuine genesis migration, and gate() sees the phase unblocked.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _locked() bootstraps when self.path does not exist while _check_anchor_locked() only rejects empty chains whose file still exists without valid sidecars, so unlink-of-data-file and fresh-store are indistinguishable; combined with the accepted public test key this yields a signed forged genesis.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/hitl_ledger_store.py"
-        },
-        "title": "swarm/hitl_ledger_store.py migrate_ledger() falls back to constructor-bound ambient credentials: effective migrator is taken from self._explicit_migrator and the proof from self._explicit_migrator_pro",
-        "body": "swarm/hitl_ledger_store.py migrate_ledger() falls back to constructor-bound ambient credentials: effective migrator is taken from self._explicit_migrator and the proof from self._explicit_migrator_proof when the caller supplies neither, unlike record_answer() which requires a per-call approver_proof with no ambient fallback. A store constructed once with migrator plus migrator_proof (the pattern used by tests _store()) therefore authorizes any caller who can invoke migrate_ledger/migrate_from_json on it, with no knowledge of the key or proof, to append store-signed migration snapshots persisted under the bound migrator identity.\n\nChain: 1) Service constructs a long-lived HitlLedgerStore with migrator='alice' and migrator_proof=approval_token(key,'alice') and exposes store operations (for example a migration endpoint accepting a ledger) to a less-privileged caller. 2) Attacker calls migrate_ledger(forged) supplying no migrator and no migrator_proof; the fallback proof= self._explicit_migrator_proof matches approval_token(key,'alice'), so the E-POLICY check passes without the attacker ever knowing a credential. 3) Forged ledger has the blocking item ANSWERED/yes and phase_blockers={}; _append_locked() signs item and gates records with the store key and persists migrator='alice' and a valid attestation, indistinguishable from a legitimate alice migration. 4) The real approver's differing record_answer() hits the latest ANSWERED snapshot branch and raises E-POLICY conflict; _winners()/ledger_view() return the forged snapshot and gate() passes. 5) If an operator repairs it by migrating OPEN snapshots, the attacker simply re-calls migrate_ledger() last, and latest-snapshot/latest-gates folding restores the forged state indefinitely.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: migrate_ledger() proof fallback to self._explicit_migrator_proof combined with _winners()/record_answer() honouring the latest ANSWERED migration snapshot as a permanent conflicting decision and latest snapshot/gates winning the fold.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-8",
-        "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/hitl_ledger_store.py"
-        },
-        "title": "swarm/hitl_ledger_store.py _append_locked() fsyncs the JSONL record before _write_anchor_locked() rewrites .head, and its rollback handler only truncates the record on a caught in-process exception. A",
-        "body": "swarm/hitl_ledger_store.py _append_locked() fsyncs the JSONL record before _write_anchor_locked() rewrites .head, and its rollback handler only truncates the record on a caught in-process exception. A kill/power loss between the record fsync and the anchor replace, or an I/O error after the anchor os.replace but before its directory fsync, leaves chain and anchor desynchronised; _read_locked() then rejects every read and every append with E-CONTRACT and there is no in-API anchor regeneration, so recovery requires manual key-holder surgery or unlinking the whole store and re-migrating, which erases store-only answer history.\n\nChain: 1) A legitimate append is in flight: the record is written and fsynced, the anchor temp write/replace is still pending (or the anchor was replaced but its directory fsync fails). 2) Attacker who can time a process kill/crash or disk fault during this window (repeated appends make the window recur) interrupts the sequence the truncate handler cannot run for. 3) After restart, records length disagrees with .head seq/head, so _check_anchor_locked() raises E-CONTRACT on every records()/append path forever; the store is bricked including all legitimate prior answers. 4) The only code-supported recovery is deleting JSONL plus both sidecars so _locked() bootstraps a fresh genesis (see unlink rollback) and re-migrating from the JSON companion. 5) Store-only record_answer() decisions (including NO answers never written to the JSON companion) are silently lost in that forced reset and the affected items reopen for a fresh, possibly different, decision.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _append_locked() truncate-on-exception handler covers caught errors only, while _atomic_write_json_locked() replaces the anchor before fsyncing its directory and _read_locked() gates all access on anchor agreement with no resync/repair API.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-9",
-        "repo": "swcstudiospace/swarm",
-        "pr": 189,
-        "headSha": "3b12e29b6977c1a0cd8d51c9f1dc8874e639344b",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/hitl_ledger_store.py"
-        },
-        "title": "swarm/hitl_ledger_store.py _atomic_write_json_locked() writes sidecars to a predictable temp path .<target>.tmp.<pid> in the ledger directory and opens it with open(tmp,'w'), which follows symlinks. A",
-        "body": "swarm/hitl_ledger_store.py _atomic_write_json_locked() writes sidecars to a predictable temp path .<target>.tmp.<pid> in the ledger directory and opens it with open(tmp,'w'), which follows symlinks. An attacker who can write the ledger directory can pre-plant a symlink at the predicted temp path (pid ranges are small/predictable in containers and can be brute-forced by planting many links) pointing at any service-writable file, and the next bootstrap/anchor write truncates and overwrites that victim file with anchor JSON, then renames the symlink onto the .head/.genesis path.\n\nChain: 1) Attacker with write access to the ledger directory plants symlinks named .hitl.jsonl.head.tmp.<pid> for a range of plausible service pids, each pointing at a victim file writable by the service uid (for example the HITL_DECISIONS.json companion ledger or another service data/config file). 2) Next legitimate append or bootstrap calls _write_anchor_locked()/_write_genesis_marker_locked(), which calls _atomic_write_json_locked(); open(tmp,'w') follows the symlink, truncating the victim and writing the {head,mac,seq} JSON payload plus fsync. 3) os.replace(tmp, target) then moves the symlink itself onto the .head path, leaving the victim corrupted and the anchor path a symlink to the victim. 4) Subsequent reads parse the victim as the head anchor and fail E-CONTRACT (bricked store), or migrate_from_json() fails on the corrupted companion ledger; a victim outside the ledger directory gives arbitrary-file truncation with service privileges from a foothold limited to the ledger directory.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: temp name is deterministic from os.getpid() with no O_EXCL or random component and no symlink refusal (O_NOFOLLOW) on open, combined with rename-of-symlink semantics in _atomic_write_json_locked().\" is not driver-verifiable and does not lift the ceiling",
+        "title": "anchor_signed_control_mutation accepts a caller-supplied approver that overrides the approver bound in the signed entry, then mints approval_token(key, who) for that arbitrary identity with the dedica",
+        "body": "anchor_signed_control_mutation accepts a caller-supplied approver that overrides the approver bound in the signed entry, then mints approval_token(key, who) for that arbitrary identity with the dedicated key. A valid signed entry for action X can thus be anchored in the HITL ledger under any other named approver, producing a ledger proof indistinguishable from that person having approved it. If anchoring is reachable with attacker-influenced approver input (the parameter exists precisely to be supplied by callers), the audit trail for a destructive stop can be forged to frame or shield identities, undermining non-repudiation of the same entries that authorize Phoenix mutations.\n\nChain: 1) Attacker obtains or legitimately holds any valid signed entry signed by approver A (e.g. captured stop approval). 2) Calls anchor_signed_control_mutation(entry, client=..., approver='victim-operator') in a context where approver is attacker-controlled. 3) Code replaces verified approver with supplied string and computes approver_proof=approval_token(_resolve_key(key), who) using the real dedicated key, so the forged record verifies under the same key. 4) HITL ledger now shows victim-operator approved action/target with sig:<sig>, while the actual signature binds approver A — conflicting attribution that investigators/verifiers trusting the ledger proof will misattribute.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _field/validation binds approver into the HMAC canonical body and test_anchor asserts request.approver equals the signed approver only when no override is passed; the override path in anchor_signed_control_mutation discards that bound value before token minting without any equality check\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -199,12 +95,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 3 files"
+        "detail": "3 parts across 7 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 2 confidence 0.82"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -214,7 +110,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "5 trio findings"
+        "detail": "3 trio findings"
       },
       {
         "stage": "sca",
@@ -224,12 +120,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "5 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -333,17 +229,17 @@
         }
       ]
     },
-    "synthesisAt": 1797947151462,
-    "signature": "f96fa454d12bd87717d94c1e8f45e98d493aeca25ff884470c11443cead69d46"
+    "synthesisAt": 1797964118182,
+    "signature": "f191bb6df90a1c6da4f46b9cbcf00b94aac95267ed675392397947a44f764be1"
   },
   "panelScore": {
-    "score": 0,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
-    "openMinors": 5,
+    "openMajors": 0,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -351,13 +247,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
-    "openMinors": 3,
+    "openMajors": 1,
+    "openMinors": 7,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -375,35 +271,30 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/hitl_ledger_store.py|security|Rollback protection covers truncation of an existing file, but swarm/hitl_ledger_store.py _locked() treats a missing JSO",
-      "swarm/hitl_ledger_store.py|security|swarm/hitl_ledger_store.py _append_locked() fsyncs the JSONL record before _write_anchor_locked() rewrites .head, and it",
-      "swarm/hitl_ledger_store.py|security|swarm/hitl_ledger_store.py _atomic_write_json_locked() writes sidecars to a predictable temp path .<target>.tmp.<pid> in",
-      "swarm/hitl_ledger_store.py|security|swarm/hitl_ledger_store.py _key()/_WEAK_KEYS/_WEAK_KEY_PREFIXES reject the old test-signing-key values by exact/prefix m",
-      "swarm/hitl_ledger_store.py|security|swarm/hitl_ledger_store.py migrate_ledger() falls back to constructor-bound ambient credentials: effective migrator is t",
-      "|correctness|swarm/hitl_ledger_store.py _append_locked()/_atomic_write_json_locked(): the record is fsynced before the anchor replace",
-      "|correctness|swarm/hitl_ledger_store.py _key()/_WEAK_KEYS/_WEAK_KEY_PREFIXES: the newly shipped test key 'runtime-signing-key-9f27c1a",
-      "|correctness|swarm/hitl_ledger_store.py _locked()/_atomic_write_json_locked(): reads bootstrap a missing store under LOCK_SH rather t",
-      "|correctness|swarm/hitl_ledger_store.py _locked()/_bootstrap_locked(): deleting the JSONL file together with the .head and .genesis s"
+      "swarm/control_mutation_guard.py|security|Signed control entries are bearer tokens with no expiry or single-use check: issued_at is signed but never parsed or fre",
+      "swarm/control_mutation_guard.py|security|anchor_signed_control_mutation accepts a caller-supplied approver that overrides the approver bound in the signed entry,",
+      "swarm/phoenix_client.py|security|The HMAC is only enforced client-side in PhoenixClient._require_mutation before _request; this diff adds no server-side "
     ],
     "incumbentOnly": [
-      "swarm/hitl_ledger_store.py|correctness|_append_locked fsyncs the JSONL record before _write_anchor_locked rewrites .head, and its except path only truncates th",
-      "swarm/hitl_ledger_store.py|runtime|_locked computes existed = self.path.exists() before opening and flocking the ledger, then bootstraps based on that stal",
-      "swarm/hitl_ledger_store.py|security|Rollback to genesis can still pass undetected. The seq-0 head anchor and the .genesis marker use the identical payload a",
-      "swarm/hitl_ledger_store.py|security|_check_anchor_locked detects truncation-to-empty when sidecars are missing, but _locked() bootstraps a brand-new store w",
-      "swarm/hitl_ledger_store.py|security|migrate_ledger retains a confused-deputy path that re-creates the old string-only forgery for holders of a pre-bound sto",
-      "tests/test_hitl_ledger_store.py|security|The fix denylists the old shipped key but not the new public test key. _key() in swarm/hitl_ledger_store.py only rejects",
-      "tests/test_hitl_ledger_store.py|security|The shipped test signing key \"runtime-signing-key-9f27c1a8b4d64e01\" is accepted by _key(): it is longer than 16 bytes, i"
+      "swarm/control_mutation_guard.py|correctness|_resolve_key checks stripped length/weak list but returns raw unstripped key; sign and verify both use raw, but key_id a",
+      "swarm/control_mutation_guard.py|correctness|verify_control_mutation claims to be a pure bool predicate but calls _resolve_key which raises ControlMutationGuardError",
+      "swarm/control_mutation_guard.py|security|No expiry/replay window: issued_at is only checked non-empty, never parsed or freshness-checked, so a signed pause/stop ",
+      "swarm/control_mutation_guard.py|security|Signed pause/stop/circuit-reset entries are replayable indefinitely: issued_at is signed but never freshness-checked, th",
+      "swarm/phoenix_client.py|correctness|Breaking change with no deprecation/fallback: reset_circuit now requires a signed mutation (mutation=None defaults to re",
+      "swarm/phoenix_client.py|security|Control-plane enforcement is client-side only in this diff: PhoenixClient verifies the HMAC locally then POSTs the signe",
+      "swarm/phoenix_client.py|security|Signature is computed over entire mutation dict including key_id and any extra fields, but sign_control_mutation overwri",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time weakening: replacing absolute 3s bound with t_big < t_small*8+1.0 plu"
     ]
   },
   "perLens": [
@@ -416,9 +307,9 @@
     },
     {
       "lens": "ember",
-      "raised": 4,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -430,7 +321,7 @@
     },
     {
       "lens": "security",
-      "raised": 5,
+      "raised": 3,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -444,7 +335,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-189-3b12e29b6977",
+    "runId": "ci-swcstudiospace/swarm-217-8a7897b87c75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
