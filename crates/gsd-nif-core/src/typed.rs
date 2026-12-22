@@ -108,6 +108,23 @@ impl fmt::Display for NifError {
 
 impl std::error::Error for NifError {}
 
+/// Bounded, escaped echo of an attacker-controlled value for error messages: control
+/// characters are escaped and the value is capped at 64 characters.
+fn echo_for_error(value: &str) -> String {
+    const MAX_ECHO_CHARS: usize = 64;
+    let mut out = String::with_capacity(MAX_ECHO_CHARS + 16);
+    let mut count = 0usize;
+    for c in value.chars() {
+        if count >= MAX_ECHO_CHARS {
+            out.push_str("...(truncated)");
+            return out;
+        }
+        out.extend(c.escape_debug());
+        count += 1;
+    }
+    out
+}
+
 /// Required string field of a decoded payload object, or a typed `E-INPUT` schema error.
 fn required_string(obj: &Map<String, Value>, key: &str) -> Result<String, NifError> {
     match obj.get(key) {
@@ -150,12 +167,18 @@ impl VersionPayload {
         serde_json::to_string(&self.to_value()).map_err(|e| NifError::Internal(e.to_string()))
     }
 
-    /// Decodes wire bytes, enforcing the `v1` schema (exactly `api` + `crate` strings,
-    /// `api == swarm.nif.v1`, non-empty `crate`). Malformed JSON is an `E-INPUT` error,
-    /// matching [`crate::parse_bounded_json`]'s `invalid json` wording.
+    /// Decodes wire bytes via the bounded parser ([`crate::parse_bounded_json`]: size and
+    /// depth caps enforced before/without unbounded materialization), then enforces the
+    /// `v1` schema (exactly `api` + `crate` strings, `api == swarm.nif.v1`, non-empty
+    /// `crate`). Malformed JSON is an `E-INPUT` error, matching
+    /// [`crate::parse_bounded_json`]'s `invalid json` wording.
     pub fn decode(input: &str) -> Result<Self, NifError> {
-        let value: Value = serde_json::from_str(input)
-            .map_err(|e| NifError::Input(format!("invalid json: {e}")))?;
+        let value = crate::parse_bounded_json(input).map_err(|e| {
+            match e.strip_prefix("E-INPUT: ") {
+                Some(msg) => NifError::Input(msg.to_string()),
+                None => NifError::Input(e),
+            }
+        })?;
         Self::from_value(&value)
     }
 
@@ -167,14 +190,18 @@ impl VersionPayload {
         for key in obj.keys() {
             if key != "api" && key != "crate" {
                 return Err(NifError::Input(format!(
-                    "unknown key in version payload: {key}"
+                    "unknown key in version payload: {}",
+                    echo_for_error(key)
                 )));
             }
         }
         let api = required_string(obj, "api")?;
         let crate_version = required_string(obj, "crate")?;
         if api != NIF_API_VERSION {
-            return Err(NifError::Input(format!("unexpected api version: {api}")));
+            return Err(NifError::Input(format!(
+                "unexpected api version: {}",
+                echo_for_error(&api)
+            )));
         }
         if crate_version.trim().is_empty() {
             return Err(NifError::Input(
@@ -280,6 +307,46 @@ mod tests {
                 "case {input}: {err} must mention {needle}"
             );
         }
+    }
+
+    #[test]
+    fn decode_rejects_oversize_and_overdeep_inputs_before_schema() {
+        let deep = format!("{}1{}", "[".repeat(9), "]".repeat(9));
+        let err = VersionPayload::decode(&deep).expect_err("over-deep must reject");
+        assert_eq!(err.code(), Some("E-INPUT"));
+        assert!(err.to_string().contains("input depth 9 exceeds 8"), "{err}");
+
+        let oversize = format!(
+            "{{\"api\":\"swarm.nif.v1\",\"crate\":\"{}\"}}",
+            "a".repeat(crate::MAX_PAYLOAD_BYTES)
+        );
+        let err = VersionPayload::decode(&oversize).expect_err("oversize must reject");
+        assert_eq!(err.code(), Some("E-INPUT"));
+        assert!(err.to_string().contains("input too large"), "{err}");
+    }
+
+    #[test]
+    fn decode_truncates_and_escapes_echoed_attacker_values() {
+        let long_api = format!("{}\nEVIL", "x".repeat(200));
+        let wire = serde_json::json!({"api": long_api, "crate": "1"}).to_string();
+        let err = VersionPayload::decode(&wire).expect_err("bad api must reject");
+        let msg = err.to_string();
+        assert!(msg.starts_with("E-INPUT: unexpected api version: "), "{msg}");
+        assert!(!msg.contains('\n'), "newline must be escaped: {msg:?}");
+        assert!(!msg.contains(&"x".repeat(65)), "echo must be truncated: {msg}");
+        assert!(msg.contains("...(truncated)"), "{msg}");
+
+        let long_key = format!("{}\nEVIL", "k".repeat(200));
+        let mut obj = serde_json::Map::new();
+        obj.insert("api".to_string(), Value::String("swarm.nif.v1".to_string()));
+        obj.insert("crate".to_string(), Value::String("1".to_string()));
+        obj.insert(long_key, Value::Bool(true));
+        let err = VersionPayload::from_value(&Value::Object(obj))
+            .expect_err("unknown key must reject");
+        let msg = err.to_string();
+        assert!(!msg.contains('\n'), "{msg:?}");
+        assert!(!msg.contains(&"k".repeat(65)), "{msg}");
+        assert!(msg.contains("...(truncated)"), "{msg}");
     }
 
     #[test]

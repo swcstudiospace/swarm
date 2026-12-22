@@ -75,15 +75,30 @@ defmodule SwarmControl.Boot do
   @doc """
   Decodes a native version handshake payload into the typed `version_payload` schema:
   `api` equals `swarm.nif.v1` and `crate` is a non-empty binary. String and atom keys are
-  both accepted; anything else is a `:version_mismatch`.
+  both accepted, but the payload must have exactly those two keys (matching the Rust
+  `VersionPayload::decode` schema); extra, duplicate, or missing keys are a
+  `:version_mismatch`.
   """
   @spec decode_version(term()) :: {:ok, version_payload()} | {:error, :version_mismatch}
   def decode_version(payload) when is_map(payload) do
-    api = Map.get(payload, "api") || Map.get(payload, :api)
-    crate = Map.get(payload, "crate") || Map.get(payload, :crate)
+    normalized_keys =
+      Enum.map(Map.keys(payload), fn
+        "api" -> :api
+        :api -> :api
+        "crate" -> :crate
+        :crate -> :crate
+        _other -> :unknown
+      end)
 
-    if api == @api_version and is_binary(crate) and String.trim(crate) != "" do
-      {:ok, %{api: api, crate: crate}}
+    if Enum.sort(normalized_keys) == [:api, :crate] do
+      api = Map.get(payload, "api", Map.get(payload, :api))
+      crate = Map.get(payload, "crate", Map.get(payload, :crate))
+
+      if api == @api_version and is_binary(crate) and String.trim(crate) != "" do
+        {:ok, %{api: api, crate: crate}}
+      else
+        {:error, :version_mismatch}
+      end
     else
       {:error, :version_mismatch}
     end
