@@ -635,7 +635,8 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
 # Guard evaluation (SW-8): the registry is the definition
 # ---------------------------------------------------------------------------
 
-def evaluate_guard(name: str, context: dict[str, Any]) -> dict[str, Any]:
+def evaluate_guard(name: str, context: dict[str, Any],
+                   registry: dict[str, Any] | None = None) -> dict[str, Any]:
     """Evaluate one catalogue guard against ``context`` and return the
     verdict ``{"guard", "verdict", "reason"}``.
 
@@ -652,11 +653,7 @@ def evaluate_guard(name: str, context: dict[str, Any]) -> dict[str, Any]:
     - ``sequential-order``: ``{"state", "prior_states": [...]}``.
     - ``evidence-digest``: ``{"verdict", "evidence": {...}}``.
     """
-    entry = GUARD_CATALOGUE.get(name)
-    if entry is None:
-        raise SwarmError(ErrorCode.E_CONTRACT,
-                         f"unknown guard {name!r}; known: {sorted(GUARD_CATALOGUE)}",
-                         guard=name)
+    entry = resolve_guard(name, registry)
     spec = entry.get("eval")
     if not spec:
         return {"guard": name, "verdict": "not-evaluable",
@@ -718,8 +715,7 @@ def evaluate_edge_guard(name: str, context: dict[str, Any],
                         registry: dict[str, Any] | None = None) -> dict[str, Any]:
     """Resolve an edge's guard name through the registry, then evaluate
     it pure via :func:`evaluate_guard`. Unknown names raise SwarmError."""
-    resolve_guard(name, registry)
-    return evaluate_guard(name, context)
+    return evaluate_guard(name, context, registry)
 
 
 def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = None, *,
@@ -793,6 +789,12 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
                                  f"illegal simulated step {current!r} -> {to!r} "
                                  f"(event={event!r}) in {table_id}",
                                  table=table_id)
+            if len(candidates) > 1:
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"ambiguous simulated step {current!r} -> {to!r} in {table_id}: "
+                                 f"multiple edges match (events={[c['event'] for c in candidates]!r}); "
+                                 "specify 'event' to disambiguate",
+                                 table=table_id)
             blocked = take(candidates[0])
             if blocked is not None:
                 return result("blocked", blocked)
@@ -807,7 +809,13 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
         candidates = [e for e in edges.get(current, []) if e["to"] not in path]
         if not candidates:
             return result("incomplete")
-        blocked = take(candidates[0])
-        if blocked is not None:
-            return result("blocked", blocked)
+        first_blocked = None
+        for cand in candidates:
+            blocked = take(cand)
+            if blocked is None:
+                break
+            if first_blocked is None:
+                first_blocked = blocked
+        else:
+            return result("blocked", first_blocked)
     return result("terminal" if path[-1] in terminal else "incomplete")

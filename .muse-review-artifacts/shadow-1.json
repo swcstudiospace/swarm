@@ -1,19 +1,19 @@
 {
-  "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+  "briefHash": "7204163522b1af71dd0081cc5cee200075c7f8f3fc4f867446bc84262f20a933",
   "verdict": {
-    "briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b",
+    "briefHash": "7204163522b1af71dd0081cc5cee200075c7f8f3fc4f867446bc84262f20a933",
     "repo": "swcstudiospace/swarm",
-    "pr": 164,
-    "headSha": "70a16dc710786eccc7ddb8b862a8f13a4fca11bb",
+    "pr": 187,
+    "headSha": "773424090299712c5efd0f164b2fee1659d8946d",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,17 +22,41 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "773424090299712c5efd0f164b2fee1659d8946d",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py",
+          "lineStart": 698,
+          "side": "RIGHT"
+        },
+        "title": "Attacker-controlled registry can weaken guard enforcement in simulate_walk/evaluate_edge_guard: resolve_guard trusts registry['guards'] when non-empty instead of the hardcoded GUARD_CATALOGUE, yet tha",
+        "body": "Attacker-controlled registry can weaken guard enforcement in simulate_walk/evaluate_edge_guard: resolve_guard trusts registry['guards'] when non-empty instead of the hardcoded GUARD_CATALOGUE, yet that same registry supplies table_entry/edge_guards in simulate_walk. Supplying a crafted registry JSON where an edge guard names a guard present only in the crafted registry (or where edge_guards are omitted/altered) makes _normalised_edges yield guard=None for edges that should require evidence/gate-ref, so simulate_walk reports verdict=pass/no guard and completes forbidden transitions (e.g. ->waived-by-gate, ->check-passed). If any caller uses simulate_walk with a loaded/untrusted registry as an authorization pre-check and then performs the real transition, fail-open simulation bypasses workbook.evidence-required and workbook.waived-requires-gate-ref checks. Even without that caller, validate_registry only checks on-disk edge_guards against known_guards derived from reg itself (known_guards = reg.get('guards') or GUARD_CATALOGUE) plus must be in GUARD_CATALOGUE for the guard name, but does not require that the fresh/expected edge_guards match on-disk; digest check later may catch it only if registry digest validation is invoked and digest is recomputed over tables — a caller relying solely on simulate_walk(registry=attacker_reg) never calls validate_registry.\n\nChain: 1) Attacker supplies/modifies loop_contract_registry.json (or passes registry dict) removing edge_guards or redefining guards. 2) Victim code calls simulate_walk(table, start, ctx, registry=attacker_reg) or evaluate_edge_guard(name, ctx, registry=attacker_reg). 3) resolve_guard accepts attacker guards dict; _normalised_edges reads attacker entry.edge_guards, yielding guard=None. 4) take() synthesizes pass verdict, walk completes to check-passed/waived-by-gate without evidence/gate-ref. 5) Caller trusts completed walk and executes real state transition, bypassing evidence/gate controls.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: resolve_guard registry-trust at loop_contract.py:698 combined with simulate_walk registry-supplied entry at loop_contract.py:730 and _normalised_edges guard=None pass at loop_contract.py:760; no deterministic D-ref this round so capped at minor\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "12 parts across 59 files"
+        "detail": "1 parts across 2 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 5 confidence 0.9"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -42,7 +66,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +76,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +185,17 @@
         }
       ]
     },
-    "synthesisAt": 1797582242153,
-    "signature": "a002e0865cedb6003e8cb0f91e94b08b92a0463e9d737ab213d34a0bd33be9c1"
+    "synthesisAt": 1797940004609,
+    "signature": "7115b23c11887781e23d8f63af5fa9813fb9986a1ad4b9c1792e46cb304d731a"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +205,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 2.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 2,
+    "openMajors": 1,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,22 +229,24 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (62 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (2 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/loop_contract.py|security|Attacker-controlled registry can weaken guard enforcement in simulate_walk/evaluate_edge_guard: resolve_guard trusts reg"
+    ],
     "incumbentOnly": [
-      "crates/gsd-nif-core/src/lib.rs|correctness|json_depth (and json_depth_bytes) returns as soon as depth exceeds MAX_INPUT_DEPTH, reporting 9 for any deeper value (e.",
-      "swarm/circuit_breaker.py|runtime|release_trial silently returns when _native is not None, leaving a half-open trial outstanding with no release. A caller",
-      "swarm/tool_audit.py|correctness|AuditLog.record validates duration_ms only with >=0, so float('inf') passes and is serialized by json.dumps as Infinity ",
-      "swarm/tool_audit.py|security|redact_payload scrubs values but never scrubs mapping keys for secret substrings. If a caller puts a secret string as a "
+      "swarm/loop_contract.py|correctness|In simulate_walk's steps mode, a plain string step (or a dict without 'event') sets event=None and the filter `(event is",
+      "swarm/loop_contract.py|correctness|The greedy branch only ever tries candidates[0]; if that edge's guard fails or is not-evaluable the walk returns 'blocke",
+      "swarm/loop_contract.py|correctness|evaluate_edge_guard resolves the guard name against the supplied registry (resolve_guard uses registry['guards'] when pr",
+      "swarm/loop_contract.py|security|simulate_walk accepts a caller-supplied registry without validate_registry/digest verification, and a missing or null gu"
     ]
   },
   "perLens": [
@@ -247,9 +273,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -261,7 +287,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-164-70a16dc71078",
+    "runId": "ci-swcstudiospace/swarm-187-773424090299",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
