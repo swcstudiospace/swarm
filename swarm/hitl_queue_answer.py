@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 from .errors import ErrorCode, SwarmError
 from .hitl_ledger import save_json
-from .hitl_ledger_store import AnswerRequest, HitlDecision, HitlLedgerClient, HitlLedgerStore
+from .hitl_ledger_store import AnswerRequest, HitlDecision, HitlLedgerClient, HitlLedgerStore, approval_token
 
 __all__ = ["answer_queue_item", "queue_idempotency_key", "refusals_path"]
 
@@ -54,6 +55,7 @@ def answer_queue_item(
     approver: str,
     *,
     seed_json: Path | None = None,
+    approver_proof: str | None = None,
 ) -> HitlDecision:
     """Record ``answer`` for a queue item, or return the recorded winner.
 
@@ -73,11 +75,12 @@ def answer_queue_item(
             # on every retry (the synced status/answer differ from the seed).
             known = {r.item_id for r in store.records() if r.kind == "item"}
             if item_id.strip() not in known:
-                store.migrate_from_json(seed_json, migrator=approver)
+                store.migrate_from_json(seed_json, migrator=approver, migrator_proof=approver_proof)
         decision = client.record_answer(AnswerRequest(
             item_id=item_id.strip(),
             answer=answer.strip(),
             approver=approver.strip(),
+            approver_proof=approver_proof,
             idempotency_key=queue_idempotency_key(item_id),
         ))
     except SwarmError as exc:
@@ -99,10 +102,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="HITL_DECISIONS.json companion: seed migration + post-answer sync")
     args = parser.parse_args(argv)
     client = HitlLedgerClient(HitlLedgerStore(args.store))
+    _env_key = os.environ.get("SWARM_HITL_LEDGER_KEY") or os.environ.get("SWARM_SIGNING_KEY") or ""
+    try:
+        _proof = approval_token(_env_key, args.approver.strip()) if _env_key else None
+    except UnicodeEncodeError:
+        _proof = None
     try:
         decision = answer_queue_item(
             client, args.item_id, args.answer, args.approver,
             seed_json=Path(args.json) if args.json else None,
+            approver_proof=_proof,
         )
     except SwarmError as exc:
         print(json.dumps({"error": str(exc)}))

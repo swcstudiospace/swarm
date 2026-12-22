@@ -14,10 +14,10 @@ import pytest
 
 from swarm.errors import ErrorCode, SwarmError
 from swarm.hitl_ledger import HitlItem, HitlLedger, gate, load_ledger, open_blocking_ids, save_json
-from swarm.hitl_ledger_store import HitlLedgerClient, HitlLedgerStore
+from swarm.hitl_ledger_store import HitlLedgerClient, HitlLedgerStore, approval_token
 from swarm.hitl_queue_answer import answer_queue_item, queue_idempotency_key, refusals_path
 
-_KEY = "test-signing-key-0123456789abcdef"
+_KEY = "u16-queue-signing-key-0123456789"
 _APPROVERS = {"alice", "bob"}
 
 
@@ -35,6 +35,7 @@ def _seed(tmp_path: Path) -> tuple[HitlLedgerStore, Path]:
     save_json(ledger, json_path)
     store = HitlLedgerStore(
         tmp_path / "hitl.jsonl", signing_key=_KEY, authorized_approvers=_APPROVERS, migrator="alice",
+        migrator_proof=approval_token(_KEY, "alice"),
     )
     return store, json_path
 
@@ -49,7 +50,8 @@ def test_authorized_answer_appends_once_and_unblocks_gate(tmp_path: Path):
     with pytest.raises(SwarmError):
         gate(load_ledger(json_path, json_path), "PH-7")
 
-    decision = answer_queue_item(client, "HITL-01", "yes, proceed", "alice", seed_json=json_path)
+    decision = answer_queue_item(client, "HITL-01", "yes, proceed", "alice", seed_json=json_path,
+                                 approver_proof=approval_token(_KEY, "alice"))
 
     assert not decision.already_recorded
     assert decision.idempotency_key == "queue-answer:HITL-01" == queue_idempotency_key("HITL-01")
@@ -68,11 +70,12 @@ def test_unauthorized_approver_refused_no_append_and_audited(tmp_path: Path):
     # Pre-migrate with an authorized migrator; the unauthorized call is then
     # refused by the store's allowlist (migration migrator check and/or the
     # answer approver check — both E-POLICY, both audited here).
-    store.migrate_from_json(json_path, migrator="alice")
+    store.migrate_from_json(json_path, migrator="alice", migrator_proof=approval_token(_KEY, "alice"))
     before = len(store.records())
 
     with pytest.raises(SwarmError) as excinfo:
-        answer_queue_item(client, "HITL-01", "yes", "mallory", seed_json=json_path)
+        answer_queue_item(client, "HITL-01", "yes", "mallory", seed_json=json_path,
+                          approver_proof=approval_token(_KEY, "mallory"))
 
     assert excinfo.value.code is ErrorCode.E_POLICY
     assert len(store.records()) == before
@@ -87,10 +90,12 @@ def test_unauthorized_approver_refused_no_append_and_audited(tmp_path: Path):
 def test_duplicate_answer_returns_winner_without_appending(tmp_path: Path):
     store, json_path = _seed(tmp_path)
     client = HitlLedgerClient(store)
-    first = answer_queue_item(client, "HITL-01", "yes", "alice", seed_json=json_path)
+    first = answer_queue_item(client, "HITL-01", "yes", "alice", seed_json=json_path,
+                              approver_proof=approval_token(_KEY, "alice"))
     before = len(store.records())
 
-    again = answer_queue_item(client, "HITL-01", "yes", "alice", seed_json=json_path)
+    again = answer_queue_item(client, "HITL-01", "yes", "alice", seed_json=json_path,
+                              approver_proof=approval_token(_KEY, "alice"))
 
     assert again.already_recorded and (again.seq, again.hash) == (first.seq, first.hash)
     assert len(store.records()) == before
@@ -99,7 +104,8 @@ def test_duplicate_answer_returns_winner_without_appending(tmp_path: Path):
     # A differing retry under the same item-derived key is a typed conflict
     # (store checks key ownership before the item-winner rule): no append.
     with pytest.raises(SwarmError) as excinfo:
-        answer_queue_item(client, "HITL-01", "no", "bob", seed_json=json_path)
+        answer_queue_item(client, "HITL-01", "no", "bob", seed_json=json_path,
+                          approver_proof=approval_token(_KEY, "bob"))
     assert excinfo.value.code is ErrorCode.E_INPUT
     assert len(store.records()) == before
     assert len(_answers(store)) == 1
@@ -108,11 +114,13 @@ def test_duplicate_answer_returns_winner_without_appending(tmp_path: Path):
 def test_unauthorized_duplicate_is_refused_not_a_winner_leak(tmp_path: Path):
     store, json_path = _seed(tmp_path)
     client = HitlLedgerClient(store)
-    answer_queue_item(client, "HITL-01", "yes", "alice", seed_json=json_path)
+    answer_queue_item(client, "HITL-01", "yes", "alice", seed_json=json_path,
+                      approver_proof=approval_token(_KEY, "alice"))
     before = len(store.records())
 
     with pytest.raises(SwarmError) as excinfo:
-        answer_queue_item(client, "HITL-01", "yes", "mallory", seed_json=json_path)
+        answer_queue_item(client, "HITL-01", "yes", "mallory", seed_json=json_path,
+                          approver_proof=approval_token(_KEY, "mallory"))
 
     assert excinfo.value.code is ErrorCode.E_POLICY
     assert len(store.records()) == before
