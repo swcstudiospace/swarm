@@ -72,9 +72,17 @@ def test_forward_is_additive_idempotent_and_parity_is_stamp_only(tmp_path):
 
 def test_forward_on_fully_stamped_table_issues_no_update(tmp_path):
     """Re-opening an already-migrated store must not take a write lock:
-    the second forward run probes for NULL rows and skips the UPDATE."""
+    the second forward run probes for NULL rows via the partial index
+    over unstamped rows (O(1) when none, not a full scan) and skips
+    the UPDATE and any DDL."""
     conn = _legacy_conn(tmp_path / "legacy.db")
     forward_transition_stamps(conn)
+    plan = " ".join(
+        str(row[-1]) for row in conn.execute(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM transitions WHERE table_version IS NULL LIMIT 1"
+        )
+    )
+    assert "idx_transitions_table_version_null" in plan
     statements: list[str] = []
     conn.set_trace_callback(statements.append)
     try:
@@ -82,7 +90,10 @@ def test_forward_on_fully_stamped_table_issues_no_update(tmp_path):
     finally:
         conn.set_trace_callback(None)
     assert again["added_column"] is False and again["stamped_rows"] == 0
-    assert not any(s.lstrip().upper().startswith("UPDATE") for s in statements)
+    assert not any(
+        s.lstrip().upper().startswith(("UPDATE", "CREATE", "ALTER"))
+        for s in statements
+    )
     conn.close()
 
 

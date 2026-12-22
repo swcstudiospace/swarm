@@ -1576,12 +1576,37 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        started = time.perf_counter()
+
+        def _timed(text: str) -> tuple[float, str]:
+            started = time.perf_counter()
+            result = redact_text(text)
+            return time.perf_counter() - started, result
+
+        # Best-of repeated samples, order alternated per round, after an
+        # untimed warmup of the scan on the small input. A single sample
+        # cannot distinguish linear from quadratic: a scheduling/GC pause
+        # or first-call warmup inflating one t_small lets a quadratic
+        # (16x) run pass an 8x bound, and a deflated t_small false-fails a
+        # linear (4x) run. Pauses only ever inflate a sample, so the
+        # minimum over rounds discards them (and any residual warmup);
+        # alternating small-first/big-first cancels order/load drift.
         redact_text(small)
-        t_small = time.perf_counter() - started
-        started = time.perf_counter()
-        out = redact_text(big)
-        t_big = time.perf_counter() - started
+        small_samples: list[float] = []
+        big_samples: list[float] = []
+        out = ""
+        for round_ in range(3):
+            if round_ % 2 == 0:
+                elapsed, _ = _timed(small)
+                small_samples.append(elapsed)
+                elapsed, out = _timed(big)
+                big_samples.append(elapsed)
+            else:
+                elapsed, out = _timed(big)
+                big_samples.append(elapsed)
+                elapsed, _ = _timed(small)
+                small_samples.append(elapsed)
+        t_small = min(small_samples)
+        t_big = min(big_samples)
         # Linear scaling guard: 4x input must stay well under quadratic cost.
         # Pure ratio bound, no additive slack: any fixed slack defeats the
         # check on fast runners (at t_small=0.1s a quadratic 16x run = 1.6s

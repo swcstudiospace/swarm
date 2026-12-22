@@ -301,6 +301,23 @@ def forward_transition_stamps(conn: sqlite3.Connection, table: str = "transition
         except sqlite3.OperationalError as e:  # concurrent opener added it first
             if "duplicate column" not in str(e):
                 raise
+    # Partial index over just the unstamped rows, created once (after the
+    # column exists): the probe below then answers from the index in
+    # O(number of NULL rows) instead of scanning every row to confirm
+    # there are none, so a fully stamped store costs O(1) per open no
+    # matter how large the audit table grows. The existence check keeps
+    # steady-state opens free of any DDL/write statement.
+    index_name = f"idx_{table}_table_version_null"
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (index_name,)
+    ).fetchone() is None:
+        try:
+            conn.execute(
+                f"CREATE INDEX {index_name} ON {table}(table_version) WHERE table_version IS NULL"
+            )
+        except sqlite3.OperationalError as e:  # concurrent opener created it first
+            if "already exists" not in str(e):
+                raise
     # Only write when there is work: a just-added column leaves every row
     # NULL, otherwise a cheap existence probe decides. Skipping the UPDATE
     # on a fully stamped table avoids taking a write lock on every open
@@ -319,6 +336,9 @@ def rollback_transition_stamps(conn: sqlite3.Connection, table: str = "transitio
     column is already absent. The caller owns the transaction/commit."""
     has_column = "table_version" in _transition_columns(conn, table)
     if has_column:
+        # The unstamped-rows partial index references the column, so it
+        # must go first (SQLite refuses to drop an indexed column).
+        conn.execute(f"DROP INDEX IF EXISTS idx_{table}_table_version_null")
         conn.execute(f"ALTER TABLE {table} DROP COLUMN table_version")
     rows = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
     return {"table": table, "dropped_column": has_column, "rows": int(rows)}
@@ -532,9 +552,20 @@ class TaskStore:
         """U3: idempotent additive forward migration on open — stamp
         column + NULL backfill for both transition-audit tables (see
         :func:`forward_transition_stamps`)."""
+        changed = False
         for table in TRANSITION_TABLES:
-            forward_transition_stamps(self.conn, table)
-        self._commit()
+            # A missing partial index means forward-transition-stamps
+            # creates one (a write): commit only when something actually
+            # changed, so a fully stamped reopen issues no COMMIT/write
+            # transaction on every open.
+            had_index = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (f"idx_{table}_table_version_null",),
+            ).fetchone()
+            report = forward_transition_stamps(self.conn, table)
+            changed = changed or had_index is None or bool(report["added_column"]) or bool(report["stamped_rows"])
+        if changed:
+            self._commit()
 
     def _commit(self) -> None:
         """Commit unless inside transaction(); the outermost transaction() commits."""
