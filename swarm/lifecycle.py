@@ -530,16 +530,16 @@ def from_task_state(task_state: str, *, deps_met: bool = True, wait_kind: str | 
         base = RunState.QUEUED if deps_met else RunState.WAITING
     else:
         base = _TASK_TO_RUN.get(name, RunState.WAITING)
-    if base is RunState.WAITING and wait_kind is None:
-        # F-42: a kind-less waiting projection refuses instead of returning
-        # legacy unsorted WAITING (no recorded kind, no per-kind deadline
-        # to arm). Callers must supply the kind explicitly; derivable
-        # kinds (BLOCKED/CREATED/VALIDATED -> dependency,
-        # CHANGES_REQUESTED -> input, PLANNED/RETRY unmet -> dependency)
-        # are bound and validated below.
-        raise SwarmError(ErrorCode.E_CONTRACT,
-                         f"task_state {name!r} projects to legacy 'waiting' and requires an explicit wait_kind",
-                         state=name)
+    # F-49: kind-less callers keep the previous default by deriving the
+    # bound kind (BLOCKED/CREATED/VALIDATED and PLANNED/RETRY-unmet ->
+    # dependency, CHANGES_REQUESTED -> input) instead of raising; only
+    # an unknown state with no derivable kind keeps legacy WAITING.
+    _derivable = {"BLOCKED": WAIT_DEPENDENCY, "CREATED": WAIT_DEPENDENCY,
+                  "VALIDATED": WAIT_DEPENDENCY, "CHANGES_REQUESTED": WAIT_INPUT}.get(name)
+    if name in ("PLANNED", "RETRY") and not deps_met:
+        _derivable = WAIT_DEPENDENCY
+    if base is RunState.WAITING and wait_kind is None and _derivable is not None:
+        wait_kind = _derivable
     if wait_kind is not None and base is not RunState.WAITING:
         # A valid kind on a non-waiting projection is a caller error, not a
         # no-op: fail closed (as fsm_map._require_waiting_row does) instead

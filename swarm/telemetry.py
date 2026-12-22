@@ -1355,17 +1355,14 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
         state = known.get(task_state)
         if state is None:
             try:
-                state = known[task_state] = from_task_state(task_state, deps_met=deps_met)
+                state = from_task_state(task_state, deps_met=deps_met)
+                # F-48: never display legacy unsorted WAITING (unknown
+                # states); F-49: known waiting rows derive bound kinds.
+                if state is RunState.WAITING:
+                    state = RunState.FAILED
+                state = known[task_state] = state
             except SwarmError:
-                # F-42: kind-less waiting projections refuse; retry with
-                # the row's bound kind instead of falling back to legacy
-                # unsorted `waiting`. Only an unknown task state (no bound
-                # kind) keeps the display-only legacy fallback.
-                _bound = WAIT_INPUT if task_state == "CHANGES_REQUESTED" else WAIT_DEPENDENCY
-                try:
-                    state = known[task_state] = from_task_state(task_state, deps_met=deps_met, wait_kind=_bound)
-                except SwarmError:
-                    state = known[task_state] = RunState.WAITING
+                state = known[task_state] = RunState.FAILED
         attempt = int(attempt_raw or 0)
         if attempt < 1:
             attempt = 1

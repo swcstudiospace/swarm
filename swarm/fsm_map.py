@@ -149,9 +149,16 @@ WAIT_KIND_RUN_STATES: dict[str, str] = {
 #: `restore_state`) and refining projections (`readiness(wait_kind=...)`,
 #: `lifecycle.from_task_state(wait_kind=...)`), never guessed.
 WAIT_KIND_TASK_EQUIVALENTS: dict[str, tuple[str, ...]] = {
-    "dependency": ("BLOCKED", "CREATED", "VALIDATED"),
+    "dependency": ("BLOCKED", "CREATED", "PLANNED", "RETRY", "VALIDATED"),
     "input": ("CHANGES_REQUESTED",),
 }
+
+
+def _derivable_kind(task_name: str) -> str | None:
+    for kind, tasks in WAIT_KIND_TASK_EQUIVALENTS.items():
+        if task_name in tasks:
+            return kind
+    return None
 
 
 def _snapshot_digest(task_name: str, kind: str | None) -> str:
@@ -273,19 +280,28 @@ def _require_waiting_row(task_name: str, kind: str | None) -> None:
     """A wait kind only refines a row whose canonical run is legacy
     ``waiting`` (as in ``lifecycle.from_task_state``); anything else
     fails closed instead of silently contradicting the task state."""
-    if kind is not None and MAPPING[task_name]["run"] != "waiting":
+    if kind is None:
+        return
+    # F-50: PLANNED/RETRY canonicalise to queued (deps-met happy path) but
+    # their deps-unmet variant is waiting_dependency, matching
+    # lifecycle.from_task_state; every other kind on them refuses below.
+    deps_unmet_variant = task_name in ("PLANNED", "RETRY")
+    if MAPPING[task_name]["run"] != "waiting" and not deps_unmet_variant:
         raise ValueError(
             f"wait_kind {kind!r} refines only a 'waiting' row; "
             f"task_state {task_name!r} canonical run is {MAPPING[task_name]['run']!r}"
         )
-    if kind is not None:
-        # F-25: tasks with a derivable kind are bound to it -- a snapshot
-        # relabelling e.g. BLOCKED (dependency) as waiting_input refuses.
-        for derivable_kind, tasks in WAIT_KIND_TASK_EQUIVALENTS.items():
-            if task_name in tasks and kind != derivable_kind:
-                raise ValueError(
-                    f"wait_kind {kind!r} does not bind task_state {task_name!r}; "
-                    f"its derivable kind is {derivable_kind!r}")
+    # F-47: a waiting row with no derivable binding fails closed -- a
+    # caller-asserted kind there is untrustworthy however it was minted.
+    derivable_kind = _derivable_kind(task_name)
+    if derivable_kind is None:
+        raise ValueError(
+            f"wait_kind {kind!r} does not bind task_state {task_name!r}; "
+            "no derivable kind is bound to this row")
+    if kind != derivable_kind:
+        raise ValueError(
+            f"wait_kind {kind!r} does not bind task_state {task_name!r}; "
+            f"its derivable kind is {derivable_kind!r}")
 
 
 def readiness(task_state: Any, *, wait_kind: Any = None) -> dict[str, str]:
@@ -303,15 +319,11 @@ def readiness(task_state: Any, *, wait_kind: Any = None) -> dict[str, str]:
     row = dict(MAPPING[name])
     kind = _resolve_wait_kind(wait_kind)
     _require_waiting_row(name, kind)
-    # F-42: a waiting row without a concrete kind refuses instead of
-    # returning legacy unsorted `waiting` (no recorded kind, no per-kind
-    # deadline). Every waiting row's kind is bound in
-    # WAIT_KIND_TASK_EQUIVALENTS, so callers supply that kind explicitly.
+    # F-49: kind-less callers keep the previous default by deriving the
+    # bound kind (every waiting row is bound) instead of raising or
+    # returning legacy unsorted `waiting`.
     if kind is None and row["run"] == "waiting":
-        raise ValueError(
-            f"task_state {name!r} is a 'waiting' row and requires a concrete "
-            "wait_kind/run_state; kind-less readiness would return legacy "
-            "unsorted 'waiting' with no bindable kind or deadline")
+        kind = _derivable_kind(name)
     if kind is not None:
         row["run"] = WAIT_KIND_RUN_STATES[kind]
     return row
@@ -337,14 +349,14 @@ def persist_state(task_state: Any, *, wait_kind: Any = None, run_state: Any = No
     record: dict[str, Any] = {"table_version": TABLE_VERSION, "task_state": name}
     kind = _resolve_wait_kind(wait_kind, run_state)
     _require_waiting_row(name, kind)
+    # F-49: a kind-less waiting row persists its bound kind, never a
+    # kind-less snapshot that would collapse to legacy `waiting`.
+    if kind is None and MAPPING[name]["run"] == "waiting":
+        kind = _derivable_kind(name)
+        _require_waiting_row(name, kind)
     record["snapshot_digest"] = _snapshot_digest(name, kind)
     if kind is not None:
         record["wait_kind"] = kind
-    elif MAPPING[name]["run"] == "waiting":
-        raise ValueError(
-            f"task_state {name!r} is a 'waiting' row and requires a concrete "
-            "wait_kind/run_state to persist; a kind-less or explicit-None "
-            "snapshot would collapse a kind-scoped wait to legacy 'waiting'")
     return record
 
 
@@ -387,24 +399,22 @@ def restore_state(record: Mapping[str, Any]) -> dict[str, str]:
     # than collapsing a kind-scoped run to legacy `waiting` (any-kind
     # direct resolution, no per-kind deadline). `_require_waiting_row`
     # in readiness() covers the kind-on-non-waiting case.
-    if kind is None and MAPPING[name]["run"] == "waiting":
+    # F-47/F-49: a kind-less waiting snapshot restores only to its bound
+    # kind (never legacy `waiting`, never a caller-chosen kind); the
+    # digest is verified for EVERY record -- waiting and non-waiting
+    # alike -- against the effective kind, so relabelling task_state or
+    # wait_kind without re-minting refuses. The digest is unkeyed
+    # integrity, not authentication: `_require_waiting_row` binding is
+    # the gate a freshly minted attacker-chosen kind must still pass.
+    effective_kind = kind
+    if effective_kind is None and MAPPING[name]["run"] == "waiting":
+        effective_kind = _derivable_kind(name)
+    raw_digest = record.get("snapshot_digest")
+    if _plain(raw_digest) != _snapshot_digest(name, effective_kind):
         raise ValueError(
-            "snapshot of a 'waiting' row without a concrete wait_kind/run_state "
-            "refuses to restore to legacy 'waiting' (kind-less and explicit-None "
-            "forms alike); re-persist with wait_kind pinned")
-    # F-25: a kind-carrying snapshot must carry the digest minted by
-    # `persist_state` binding (version, task_state, wait_kind): a merely
-    # rewritten/relabelled snapshot (stale or missing digest) refuses.
-    # Derivable kinds are bound outright in `_require_waiting_row` (via
-    # `readiness` below); this digest binds the remaining kinds to the
-    # snapshot content. Integrity, not authentication -- no secret here.
-    if kind is not None:
-        raw_digest = record.get("snapshot_digest")
-        if _plain(raw_digest) != _snapshot_digest(name, kind):
-            raise ValueError(
-                "snapshot_digest does not bind the record's wait_kind "
-                "(missing or stale); re-persist with persist_state")
-    return readiness(name, wait_kind=kind)
+            "snapshot_digest does not bind the record's task_state/wait_kind "
+            "(missing or stale); re-persist with persist_state")
+    return readiness(name, wait_kind=effective_kind)
 
 
 def htil_burn(htil_id: str, sla_class: str, now_s: float, created_s: float) -> dict[str, Any]:

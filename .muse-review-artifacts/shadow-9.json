@@ -1,0 +1,313 @@
+{
+  "briefHash": "9db541f3d9ef448e1dd28fdf5e9690efe0ee2d36051927c0ad4c2f0ac0b4ad77",
+  "verdict": {
+    "briefHash": "9db541f3d9ef448e1dd28fdf5e9690efe0ee2d36051927c0ad4c2f0ac0b4ad77",
+    "repo": "swcstudiospace/swarm",
+    "pr": 192,
+    "headSha": "64f06ccd3e38492b90db44ff0c39b3010cf0c774",
+    "round": 9,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 192,
+        "headSha": "64f06ccd3e38492b90db44ff0c39b3010cf0c774",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/fsm_map.py"
+        },
+        "title": "Residual forged-snapshot relabelling: fsm_map._snapshot_digest is a public unkeyed sha256 over (TABLE_VERSION, task_state, wait_kind) with no secret or run/task identity, and WAIT_KIND_TASK_EQUIVALENT",
+        "body": "Residual forged-snapshot relabelling: fsm_map._snapshot_digest is a public unkeyed sha256 over (TABLE_VERSION, task_state, wait_kind) with no secret or run/task identity, and WAIT_KIND_TASK_EQUIVALENTS binds only BLOCKED/CREATED/VALIDATED->dependency and CHANGES_REQUESTED->input. A waiting row outside that binding (and any replayed record, since no run_id is bound) can be minted with an attacker-chosen kind whose digest anyone can compute or obtain via persist_state on an attacker's own task. restore_state then yields that waiting_* state, and lifecycle/telemetry trust the kind derived from the forged state (telemetry kind_of_before) or the caller-supplied matching kind, with no recorded-kind check against the true gate. The direct-legacy-waiting and kind-less-snapshot fixes do not close this: the forged record is well-formed, kind-carrying, and correctly digested.\n\nChain: 1) Victim run is in waiting_dependency (deps unmet); only deps_satisfied(wait_kind=dependency)->QUEUED plus cancel/deadline/failure is legal and input_received is refused from waiting_dependency. 2) Attacker who can write/supply/replay a restart snapshot fabricates a kind-carrying record for an unbound waiting task_state with wait_kind=input and snapshot_digest=sha256('1\\0<task_state>\\0input') (public algorithm, or replayed from persist_state on the attacker's own task; no run_id binds it, so it also replays across runs/tasks). 3) restore_state accepts it (digest matches, _require_waiting_row has no derivable-kind binding for that row) and yields waiting_input. 4) Attacker calls next_state(waiting_input, input_received, wait_kind=input)->RUNNING via the direct lifecycle contract, or telemetry _apply derives kind_of_before=input from the forged state and resolves without a caller kind; deps_satisfied is never invoked and no recorded-kind check contradicts the forged kind. 5) Executor treats RUNNING as gate satisfied, so dependency/realm/foreign/bus/plane-blocked work (any kind pair symmetrically) executes prematurely.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent in-diff signals: fsm_map.py _snapshot_digest docstring admits integrity-not-authentication with no secret, WAIT_KIND_TASK_EQUIVALENTS binds only BLOCKED/CREATED/VALIDATED and CHANGES_REQUESTED, and lifecycle.py/telemetry.py kind-state resolution gates only on caller-supplied or state-derived kind (telemetry next_state with kind_of_before)\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 192,
+        "headSha": "64f06ccd3e38492b90db44ff0c39b3010cf0c774",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/lifecycle.py"
+        },
+        "title": "Legacy unsorted waiting remains reachable in-memory and via display fallbacks despite persist/restore/from_task_state refusals, carries no deadline, and can then be refined/resolved with any caller-as",
+        "body": "Legacy unsorted waiting remains reachable in-memory and via display fallbacks despite persist/restore/from_task_state refusals, carries no deadline, and can then be refined/resolved with any caller-asserted kind through the direct lifecycle contract, bypassing telemetry's recorded-kind refusal. telemetry.derive_snapshot and the test oracle fall back to RunState.WAITING for unknown states after the kind-less refusal, observability/telemetry display paths can surface WAITING, and a direct caller can still pass state 'waiting' to next_state; wait_deadline_s refuses legacy waiting, while TRANSITIONS waiting->waiting_* via await_* is gated only by the caller-asserted wait_kind.\n\nChain: 1) Run enters legacy waiting via a display fallback to WAITING (telemetry derive_snapshot/oracle after from_task_state refuses) or a direct lifecycle caller passing state 'waiting' / refining from running without a recorded kind. 2) wait_deadline_s(WAITING) raises E_CONTRACT instead of returning the true per-kind deadline (bus 600s, dependency 3600s, input 86400s), so no deadline is armed and no deadline_exceeded->timed_out is derived; repeating the kind-less entry on restart evades timeout containment indefinitely. 3) Holder then uses the direct lifecycle path (bypassing telemetry's recorded-kind refusal, which does not apply because no kind was ever recorded): next_state(waiting, await_bus, wait_kind=bus)->waiting_bus gated only by the asserted kind, then bus_resolved(wait_kind=bus)->RUNNING regardless of the true dependency/realm/foreign/plane gate. 4) Impact is both indefinite deadline evasion for stalled/attacker-held runs and premature execution of gate-blocked work under an attacker-chosen kind label.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent in-diff signals: lifecycle.py wait_deadline_s refusal for legacy waiting plus finite DEFAULT_WAIT_DEADLINES_S and TRANSITIONS waiting->waiting_* gated only on caller-supplied wait_kind, and telemetry.py derive_snapshot WAITING display fallback after the F-42 kind-less refusal\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 12 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1797971270713,
+    "signature": "855a169f18f39e411329d51344f279397fb3bfbac69df2247dd3cb4a2798cd4e"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (25 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/fsm_map.py|security|Residual forged-snapshot relabelling: fsm_map._snapshot_digest is a public unkeyed sha256 over (TABLE_VERSION, task_stat",
+      "swarm/lifecycle.py|security|Legacy unsorted waiting remains reachable in-memory and via display fallbacks despite persist/restore/from_task_state re"
+    ],
+    "incumbentOnly": [
+      "swarm/fsm_map.py|correctness|Inconsistent derivable-kind handling: lifecycle.from_task_state binds PLANNED/RETRY-unmet to dependency and accepts wait",
+      "swarm/fsm_map.py|security|The two sanctioned projections disagree for PLANNED/RETRY with unmet dependencies. lifecycle.from_task_state projects PL",
+      "swarm/fsm_map.py|security|_snapshot_digest is a public unkeyed sha256 over (TABLE_VERSION,task_state,wait_kind) with no secret and no run/task ide",
+      "swarm/fsm_map.py|security|restore_state trusts the snapshot record itself for task_state, wait_kind and snapshot_digest. The digest is a public un",
+      "swarm/lifecycle.py|correctness|Breaking regression: from_task_state now raises SwarmError for every kind-less waiting projection, including previously ",
+      "swarm/lifecycle.py|security|Legacy unsorted WAITING remains reachable without a bound kind: readiness/from_task_state defaults were hardened only on",
+      "tests/test_loop_contract.py|correctness|readiness('CREATED', wait_kind='input') must raise: _require_waiting_row binds CREATED to derivable kind 'dependency' in"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-192-64f06ccd3e38",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

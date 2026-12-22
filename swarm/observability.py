@@ -226,13 +226,13 @@ def emit_inline_transition(store: TaskStore, task: dict[str, Any], from_state: s
     if (task.get("notes_json") or {}).get("running") is not None:
         return []
     def _project(s: Any) -> RunState | None:
+        # F-48/F-49: known waiting rows derive their bound kind; legacy
+        # unsorted WAITING (unknown states) yields no projection here.
         try:
-            return from_task_state(s)
-        except Exception:  # noqa: BLE001 - F-42: kind-less waiting projections refuse; retry bound kind, never legacy WAITING
-            try:
-                return from_task_state(s, wait_kind="input" if s == "CHANGES_REQUESTED" else "dependency")
-            except Exception:  # noqa: BLE001 - unknown state: no projection, emit nothing
-                return None
+            state = from_task_state(s)
+        except Exception:  # noqa: BLE001 - unknown state: no projection, emit nothing
+            return None
+        return None if state is RunState.WAITING else state
 
     before, after = _project(from_state), _project(to_state)
     if before is None or after is None:

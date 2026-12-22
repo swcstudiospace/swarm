@@ -108,12 +108,10 @@ def test_legacy_waiting_behaviour_preserved():
     refined = next_state("waiting", "await_input", wait_kind="input")
     assert refined is RunState.WAITING_INPUT
     assert next_state(refined, "input_received", wait_kind="input") is RunState.RUNNING
-    # F-42: kind-less waiting projections refuse.
-    with pytest.raises(SwarmError):
-        from_task_state("BLOCKED")
+    # F-49: kind-less waiting projections derive the bound kind.
+    assert from_task_state("BLOCKED") is RunState.WAITING_DEPENDENCY
     assert from_task_state("PLANNED", deps_met=True) is RunState.QUEUED
-    with pytest.raises(SwarmError):
-        from_task_state("PLANNED", deps_met=False)
+    assert from_task_state("PLANNED", deps_met=False) is RunState.WAITING_DEPENDENCY
     assert from_task_state("PLANNED", deps_met=False, wait_kind="dependency") is RunState.WAITING_DEPENDENCY
     assert from_task_state("IN_PROGRESS") is RunState.RUNNING
 
@@ -379,7 +377,7 @@ def test_fsm_map_kind_rows():
     # F-25: only derivable kinds are bound to a task state; all other
     # waiting rows carry their kind explicitly in snapshots.
     assert fsm_map.WAIT_KIND_TASK_EQUIVALENTS == {
-        "dependency": ("BLOCKED", "CREATED", "VALIDATED"), "input": ("CHANGES_REQUESTED",)}
+        "dependency": ("BLOCKED", "CREATED", "PLANNED", "RETRY", "VALIDATED"), "input": ("CHANGES_REQUESTED",)}
     # canonical rows unchanged: snapshots pinned to TABLE_VERSION stay valid
     assert fsm_map.MAPPING["CREATED"]["run"] == "waiting"
 
@@ -429,8 +427,10 @@ def test_snapshot_restore_preserves_wait_kind():
     # kind-less two-key snapshot and a fabricated explicit-None snapshot
     # alike refuse rather than collapsing a kind-scoped wait to legacy
     # `waiting` (any caller-asserted kind's direct resolution, no deadline).
-    with pytest.raises(ValueError):
-        fsm_map.persist_state("BLOCKED")
+    # F-49/F-50: kind-less persist derives the bound kind; PLANNED persists as waiting_dependency.
+    assert fsm_map.persist_state("BLOCKED")["wait_kind"] == "dependency"
+    assert fsm_map.persist_state("PLANNED", wait_kind="dependency")["wait_kind"] == "dependency"
+    assert fsm_map.readiness("PLANNED", wait_kind="dependency")["run"] == "waiting_dependency"
     with pytest.raises(ValueError):
         fsm_map.restore_state(
             {"table_version": fsm_map.TABLE_VERSION, "task_state": "BLOCKED",

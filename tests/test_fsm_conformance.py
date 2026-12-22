@@ -210,8 +210,8 @@ def test_restart_fixture_re_derives_identical_readiness(task_state):
     # require a concrete wait_kind -- kind-less/explicit-None snapshots
     # refuse to persist or restore rather than collapsing to legacy.
     if fsm_map.MAPPING[task_state]["run"] == "waiting":
-        with pytest.raises(ValueError):
-            fsm_map.persist_state(task_state)
+        # F-49: kind-less persist derives the bound kind.
+        assert fsm_map.persist_state(task_state)["wait_kind"] == {"BLOCKED": "dependency", "CHANGES_REQUESTED": "input"}.get(task_state, "dependency")
         with pytest.raises(ValueError):
             fsm_map.restore_state(json.loads(json.dumps(
                 {"table_version": "1", "task_state": task_state, "wait_kind": None})))
@@ -361,8 +361,7 @@ def test_restart_snapshot_preserves_wait_kind():
     assert fsm_map.persist_state("CREATED", run_state="waiting_dependency")["wait_kind"] == "dependency"
     assert fsm_map.persist_state(
         "CREATED", wait_kind="dependency", run_state="waiting_dependency")["wait_kind"] == "dependency"
-    with pytest.raises(ValueError):
-        fsm_map.persist_state("BLOCKED")
+    assert fsm_map.persist_state("BLOCKED")["wait_kind"] == "dependency"
     with pytest.raises(ValueError):
         fsm_map.restore_state(
             {"table_version": "1", "task_state": "BLOCKED", "wait_kind": None})
@@ -455,7 +454,7 @@ def test_restore_state_uses_validated_task_state_once():
     from collections.abc import Mapping as _Mapping
 
     class _Flip(_Mapping):
-        def __init__(self): self._n = 0; self._d = {"table_version": "1"}
+        def __init__(self): self._n = 0; self._d = {"table_version": "1", "snapshot_digest": fsm_map._snapshot_digest("DONE", None)}
         def __getitem__(self, k): raise KeyError(k)
         def __iter__(self): return iter(self._d)
         def __len__(self): return len(self._d)
