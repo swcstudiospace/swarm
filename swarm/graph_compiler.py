@@ -69,8 +69,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from .errors import ErrorCode, SwarmError
 from .graph_intake import schedule_waves, validate_graph
@@ -122,7 +123,7 @@ def _bad_shape(why: str) -> SwarmError:
 
 
 def _node_id(node: Any) -> str:
-    if not isinstance(node, dict):
+    if not isinstance(node, Mapping):
         raise _bad_shape(f"node is not a mapping: {node!r}")
     raw = node.get("id") or node.get("node_id") or node.get("step_id")
     if raw is None or not str(raw).strip():
@@ -130,7 +131,7 @@ def _node_id(node: Any) -> str:
     return str(raw)
 
 
-def _node_deps(node: dict[str, Any]) -> list[str]:
+def _node_deps(node: Mapping[str, Any]) -> list[str]:
     for key in _DEP_KEYS:
         deps = node.get(key)
         if deps is None:
@@ -143,14 +144,28 @@ def _node_deps(node: dict[str, Any]) -> list[str]:
     return []
 
 
-def _normalise_document_nodes(nodes: Any) -> list[dict[str, Any]]:
-    """Normalise a *document's* node list to native task dicts."""
-    if not isinstance(nodes, (list, tuple)):
-        raise _bad_shape(f"graph nodes must be a list, got {type(nodes).__name__}")
+def _materialise_tasks(nodes: Any) -> list[dict[str, Any]]:
+    """One shape gate for both paths: a non-str/bytes sequence of mappings.
+
+    Lists, tuples and other sequences are accepted on both the document
+    and native paths; generators/iterators, strings and non-mapping
+    items refuse with ``graph-bad-shape`` before ``validate_graph`` (and
+    before ``_node_kinds``/``_phase_graph`` can silently skip an item).
+    """
+    if isinstance(nodes, (str, bytes)) or not isinstance(nodes, Sequence):
+        raise _bad_shape(f"graph tasks must be a list, got {type(nodes).__name__}")
     out: list[dict[str, Any]] = []
     for node in nodes:
-        if not isinstance(node, dict):
+        if not isinstance(node, Mapping):
             raise _bad_shape(f"node is not a mapping: {node!r}")
+        out.append(dict(node))
+    return out
+
+
+def _normalise_document_nodes(nodes: Any) -> list[dict[str, Any]]:
+    """Normalise a *document's* node list to native task dicts."""
+    out: list[dict[str, Any]] = []
+    for node in _materialise_tasks(nodes):
         normalised = dict(node)
         normalised["id"] = _node_id(node)
         normalised["depends_on"] = _node_deps(node)
@@ -171,27 +186,51 @@ def _native_view(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _digest(
-    view: list[dict[str, Any]], kinds: dict[str, str | None] | None = None
+    view: list[dict[str, Any]],
+    phases: list[dict[str, Any]],
+    waves: list[list[str]],
+    *,
+    graph_id: str | None = None,
+    origin: str = "swarm",
 ) -> str:
-    # Kinds join the digested body whenever any node carries one, so two
-    # graphs differing only in kind/phase_kind digest differently. Fully
-    # kindless graphs keep the pre-phases body (and its pinned digests).
-    if kinds and any(kind is not None for kind in kinds.values()):
-        body = [
+    # One schema for every graph (kinded or kindless): the digest binds
+    # graph_id/origin, the canonical view, wave grouping/order, and every
+    # emitted phase field (kind, phase_kind, depends_on, verdict,
+    # allowed_verdicts) in emitted order — so tampering with any of them
+    # invalidates the cited digest. Kind/phase_kind are taken from the
+    # emitted phases (never re-derived via a separate kinds lookup), and
+    # a view id with no phase refuses loudly instead of falling back.
+    phases_by_id: dict[str, dict[str, Any]] = {}
+    for phase in phases:
+        phases_by_id[phase["id"]] = phase
+    nodes: list[dict[str, Any]] = []
+    for task in view:
+        phase = phases_by_id.get(task["id"])
+        if phase is None:
+            raise _bad_shape(f"node {task['id']!r} has no compiled phase")
+        nodes.append({
+            "id": task["id"],
+            "depends_on": sorted(task["depends_on"]),
+            "kind": phase["kind"],
+            "phase_kind": phase["phase_kind"],
+        })
+    body = {
+        "graph_id": graph_id,
+        "origin": origin,
+        "nodes": nodes,
+        "waves": waves,
+        "phases": [
             {
-                "id": t["id"],
-                "depends_on": sorted(t["depends_on"]),
-                "kind": kinds.get(t["id"]),
-                "phase_kind": (
-                    NODE_KIND_TO_PHASE_KIND[kind]
-                    if (kind := kinds.get(t["id"]))
-                    else _KINDLESS_PHASE_KIND
-                ),
+                "id": phase["id"],
+                "kind": phase["kind"],
+                "phase_kind": phase["phase_kind"],
+                "depends_on": sorted(phase["depends_on"]),
+                "verdict": phase["verdict"],
+                "allowed_verdicts": list(phase["allowed_verdicts"]),
             }
-            for t in view
-        ]
-    else:
-        body = [{"id": t["id"], "depends_on": sorted(t["depends_on"])} for t in view]
+            for phase in phases
+        ],
+    }
     return hashlib.sha256(
         json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -203,12 +242,14 @@ def _node_kinds(tasks: list[dict[str, Any]]) -> dict[str, str | None]:
     A present, non-None ``kind`` that is not in
     :data:`NODE_KIND_TO_PHASE_KIND` (including non-string/blank values)
     refuses with ``graph-unknown-node-kind`` — never a silent drop.
-    Non-mapping tasks keep whatever ``validate_graph`` already refuses.
+    Non-mapping tasks refuse with ``graph-bad-shape`` (never skipped);
+    ids are keyed by ``str(task.get("id"))``, exactly as ``_native_view``
+    keys the view, so coerced (e.g. int) ids cannot miss the lookup.
     """
     kinds: dict[str, str | None] = {}
     for task in tasks:
-        if not isinstance(task, dict):
-            continue
+        if not isinstance(task, Mapping):
+            raise _bad_shape(f"node is not a mapping: {task!r}")
         node_id = str(task.get("id"))
         raw = task.get("kind")
         if raw is None:
@@ -227,27 +268,29 @@ def _node_kinds(tasks: list[dict[str, Any]]) -> dict[str, str | None]:
 
 
 def _phase_graph(
-    tasks: list[dict[str, Any]],
+    view: list[dict[str, Any]],
     waves: list[list[str]],
     kinds: dict[str, str | None],
 ) -> list[dict[str, Any]]:
     """Verdict-bearing phases in flattened wave order (deterministic).
 
-    Each phase carries its node kind, the mapped phase-kind (a
-    ``WorkflowStage`` value; ``undiscussed`` when kindless), sorted unique
-    deps, and a verdict slot starting at ``unverified`` with every
-    ``PhaseVerdict`` allowed — the slot ``swarm.phase_state_store`` rows
-    fill as the phase runs.
+    Deps come from the canonical ``view`` — the same ``depends_on``
+    representation ``validate_graph``/``schedule_waves`` scheduled and
+    the digest covers — never re-derived per task, so a phase's
+    ``depends_on`` cannot diverge from wave order. Each phase carries
+    its node kind, the mapped phase-kind (a ``WorkflowStage`` value;
+    ``undiscussed`` when kindless), sorted unique deps, and a verdict
+    slot starting at ``unverified`` with every ``PhaseVerdict`` allowed.
     """
     deps_by_id = {
-        str(task.get("id")): sorted(set(_node_deps(task)))
-        for task in tasks
-        if isinstance(task, dict)
+        task["id"]: sorted(set(task["depends_on"])) for task in view
     }
     phases: list[dict[str, Any]] = []
     for wave in waves:
         for node_id in wave:
-            kind = kinds.get(node_id)
+            if node_id not in kinds:
+                raise _bad_shape(f"node {node_id!r} has no compiled kind")
+            kind = kinds[node_id]
             phases.append({
                 "id": node_id,
                 "kind": kind,
@@ -412,7 +455,7 @@ def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
     compile exactly as before with ``phase_kind="undiscussed"``.
     """
     graph_id: Any = None
-    if isinstance(source, dict):
+    if isinstance(source, Mapping):
         graph_id = source.get("graph_id") or source.get("id")
         if "tasks" in source:
             nodes = source["tasks"]
@@ -422,24 +465,22 @@ def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
             raise _bad_shape("document carries neither 'tasks' nor 'nodes'")
         tasks = _normalise_document_nodes(nodes)
     else:
-        if not isinstance(source, (list, tuple)):
-            raise _bad_shape(f"graph tasks must be a list, got {type(source).__name__}")
-        tasks = cast("list[dict[str, Any]]", list(source))
-        if not all(isinstance(task, dict) for task in tasks):
-            raise _bad_shape("graph tasks must be mappings")
+        tasks = _materialise_tasks(source)
     validate_graph(tasks)
     kinds = _node_kinds(tasks)
     waves = schedule_waves(tasks)
     view = _native_view(tasks)
+    phases = _phase_graph(view, waves, kinds)
+    graph_id_str = str(graph_id) if graph_id is not None else None
     return {
         "compiler": "swarm.graph_compiler",
         "compiler_version": COMPILER_VERSION,
         "origin": origin,
-        "graph_id": str(graph_id) if graph_id is not None else None,
+        "graph_id": graph_id_str,
         "nodes": [t["id"] for t in view],
         "waves": waves,
-        "digest": _digest(view, kinds),
-        "phases": _phase_graph(tasks, waves, kinds),
+        "digest": _digest(view, phases, waves, graph_id=graph_id_str, origin=origin),
+        "phases": phases,
     }
 
 

@@ -1,10 +1,10 @@
 {
-  "briefHash": "c6adb7b7f0ce45aa9a735d9af5ad1b1629d86dd9139142474af98c10a607dff6",
+  "briefHash": "642bdca12510f90af39c7d8c4f1527096438f0a7ae3364c1e4aa82290c2acaf5",
   "verdict": {
-    "briefHash": "c6adb7b7f0ce45aa9a735d9af5ad1b1629d86dd9139142474af98c10a607dff6",
+    "briefHash": "642bdca12510f90af39c7d8c4f1527096438f0a7ae3364c1e4aa82290c2acaf5",
     "repo": "swcstudiospace/swarm",
     "pr": 196,
-    "headSha": "3d2d5a7279c517763665f361e9119d35a76c70e7",
+    "headSha": "19a24233142581e863b6ac1e23f8ea6accc784da",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,18 +27,18 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 196,
-        "headSha": "3d2d5a7279c517763665f361e9119d35a76c70e7",
+        "headSha": "19a24233142581e863b6ac1e23f8ea6accc784da",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/graph_compiler.py",
-          "lineStart": 418,
+          "lineStart": 173,
           "side": "RIGHT"
         },
-        "title": "New verdict-bearing `phases` record in swarm/graph_compiler.py is excluded from the compilation digest cited as the scheduled-graph identity: compile_graph still sets digest=_digest(view) where view=_",
-        "body": "New verdict-bearing `phases` record in swarm/graph_compiler.py is excluded from the compilation digest cited as the scheduled-graph identity: compile_graph still sets digest=_digest(view) where view=_native_view(tasks), and the diff adds phases=_phase_graph(...) outside that digest. Kind/phase_kind, phase deps, verdict and allowed_verdicts can therefore change execution semantics without changing the digest a plan record cites, and _phase_graph's own depends_on (via _node_deps) is a second, unchecked representation of ordering that need not match the digest-covered view. No deterministic corroboration exists this round, so this lands at minor.\n\nChain: 1. Attacker (or malicious/compromised upstream document/record producer) supplies or edits a compilation record whose nodes/waves/native view—and thus digest—are legitimate, but whose phases differ: e.g. a critique/verification node relabelled generate/executing via kind, a phase depends_on edge dropped, or verdict/allowed_verdicts altered toward passed/permissive. 2. Downstream verifier/plan record checks only the cited digest against the normalised graph (nodes/waves view); it passes because phases were never folded into _digest(view) and kind is not digest-bound. 3. Executor/scheduler trusting record['phases'] then runs the node in the wrong stage, out of declared order, or treats an unverified phase as verified—reaching unchecked/out-of-order execution that the digest was meant to prevent. Two graphs differing only in kind (same ids/deps/waves) likewise collide on digest while producing different phase_kinds.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: added code computes digest from _native_view(tasks) before/independently of _phase_graph(tasks,waves,kinds) and stores phases outside the digested view; the shadow artifact in the same diff lists this digest-coverage gap as an incumbentOnly signal\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Verdict-bearing phases remain mutable outside the digest identity: compile_graph computes digest=_digest(view,kinds) over id/depends_on/kind/phase_kind only, while the emitted record's phases separate",
+        "body": "Verdict-bearing phases remain mutable outside the digest identity: compile_graph computes digest=_digest(view,kinds) over id/depends_on/kind/phase_kind only, while the emitted record's phases separately carry verdict and allowed_verdicts (initially unverified/all PhaseVerdict) and a depends_on derived via _node_deps. A record edited between compilation and execution retains a valid digest for its nodes/waves/kind view, but a downstream scheduler/phase_state_store consumer trusting record['phases'] will honour a forged passed verdict or expanded allowed_verdicts, skipping verification. Fully kindless graphs are worse: _digest falls back to the pre-phases body with no kind/phase_kind at all, so phases tampering is likewise undetectable against the cited digest.\n\nChain: 1. Legitimate graph is compiled; plan record cites record.digest as scheduled-graph identity. 2. Attacker/compromised upstream producer edits only record.phases in the stored/transmitted compilation record: set verdict='passed' (or a phase_kind to verifying/executing, drop a depends_on edge) while leaving nodes/waves and digested kind view untouched. 3. Verifier recomputes _digest(view,kinds) from nodes and matches — phases were never folded into the digest beyond kind/phase_kind, and verdict/allowed_verdicts/phase depends_on are never covered. 4. Executor/phase_state_store trusting phases treats unverified work as passed/verified and runs it out of order, bypassing the verification gate the digest was meant to pin.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: in-diff _phase_graph emits verdict/allowed_verdicts/depends_on outside _digest body, and _digest conditional fallback omits kind/phase_kind entirely for kindless graphs; shadow artifact F-1 in same diff describes same digest-coverage gap\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -51,7 +51,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 4 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
@@ -61,7 +61,7 @@
       {
         "stage": "claude",
         "status": "failed",
-        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+        "detail": "git fetch failed: fatal: unable to access 'https://github.com/swcstudiospace/swarm/': Could not resolve host: github.com"
       },
       {
         "stage": "security",
@@ -76,7 +76,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -185,8 +185,8 @@
         }
       ]
     },
-    "synthesisAt": 1797954200795,
-    "signature": "2568fb6c23a1c3a3d03e2da8bba681044f479daf78a6e8fad88d061f72d2fb71"
+    "synthesisAt": 1797968654065,
+    "signature": "b4828fa2c50870feb54e37996ed8d30a26ce42463c769019822e3d0b260d51bf"
   },
   "panelScore": {
     "score": 4,
@@ -205,13 +205,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 2,
+    "openMajors": 0,
+    "openMinors": 5,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -229,24 +229,25 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/graph_compiler.py|security|New verdict-bearing `phases` record in swarm/graph_compiler.py is excluded from the compilation digest cited as the sche"
+      "swarm/graph_compiler.py|security|Verdict-bearing phases remain mutable outside the digest identity: compile_graph computes digest=_digest(view,kinds) ove"
     ],
     "incumbentOnly": [
-      "swarm/graph_compiler.py|correctness|The new phases record is not covered by the compilation digest: compile_graph still computes digest=_digest(view) over o",
-      "swarm/graph_compiler.py|runtime|_node_kinds(tasks) is now called before validate_graph(tasks). For malformed non-iterable sources (e.g. compile_graph(No",
-      "swarm/graph_compiler.py|security|New phases record is verdict-bearing but excluded from the compilation digest (digest=_digest(view) over native view, ph",
-      "swarm/graph_compiler.py|security|_phase_graph phase depends_on diverges from wave scheduling if it reads only depends_on while _DEP_KEYS (deps/after/depe"
+      "swarm/graph_compiler.py|correctness|New _digest conditional: `if kinds and any(...)` switches body schema based on presence of any kind, but kinds.get(t['id",
+      "swarm/graph_compiler.py|correctness|_phase_graph builds depends_on via _node_deps per task keyed by str(task.get('id')), while waves/scheduling come from sc",
+      "swarm/graph_compiler.py|correctness|compile_graph tightened source handling inconsistently between document and list paths: non-list/tuple non-dict sources ",
+      "swarm/graph_compiler.py|security|The compilation digest does not authenticate the verdict-bearing phases record. _digest(view, kinds) covers only id, dep",
+      "swarm/graph_compiler.py|security|Verdict-bearing phases remain outside the compilation digest identity. _digest(view,kinds) covers id, sorted depends_on,"
     ]
   },
   "perLens": [
@@ -287,7 +288,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-196-3d2d5a7279c5",
+    "runId": "ci-swcstudiospace/swarm-196-19a242331425",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

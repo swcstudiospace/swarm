@@ -87,10 +87,50 @@ def test_kindless_existing_inputs_unchanged_with_default_phase():
 
 @pytest.mark.parametrize("key", ["deps", "after", "dependencies"])
 def test_phase_depends_on_normalises_alternative_dep_keys(key):
-    record = compile_graph([{"id": "a"}, {"id": "b", key: ["a"]}])
+    # Alternative dep keys are a document-path normalisation; the phases
+    # must carry exactly what the scheduler scheduled.
+    record = compile_graph({"nodes": [{"id": "a"}, {"id": "b", key: ["a", "a"]}]})
     phases = {p["id"]: p for p in record["phases"]}
     assert phases["a"]["depends_on"] == []
     assert phases["b"]["depends_on"] == ["a"]
+    assert record["waves"] == [["a"], ["b"]]
+
+
+def test_native_alt_dep_keys_do_not_create_unchecked_phase_deps():
+    # Native lists stay uninterpreted (oracle parity): an alt key the
+    # scheduler ignores must not reappear as a phase dependency.
+    record = compile_graph([{"id": "a"}, {"id": "b", "deps": ["ghost"]}])
+    phases = {p["id"]: p for p in record["phases"]}
+    assert phases["b"]["depends_on"] == []
+    assert record["waves"] == [["a", "b"]]
+
+
+def test_digest_binds_phases_graph_id_origin_and_coerced_ids():
+    from swarm.graph_compiler import _digest
+
+    base = compile_graph([{"id": 1, "kind": "critique"}], origin="ultrathink")
+    assert base["phases"][0]["id"] == "1"
+    assert base["phases"][0]["phase_kind"] == "verification"
+    assert base["digest"] != compile_graph([{"id": 1}], origin="ultrathink")["digest"]
+    assert base["digest"] != compile_graph(
+        {"graph_id": "g2", "nodes": [{"id": 1, "kind": "critique"}]}, origin="ultrathink"
+    )["digest"]
+    assert base["digest"] != compile_graph(
+        [{"id": 1, "kind": "critique"}], origin="swarm"
+    )["digest"]
+    view = [{"id": "1", "depends_on": []}]
+    good = _digest(view, base["phases"], base["waves"], origin="ultrathink")
+    tampered = [dict(base["phases"][0], verdict="passed", allowed_verdicts=["passed"])]
+    assert good != _digest(view, tampered, base["waves"], origin="ultrathink")
+
+
+def test_sequence_and_mapping_sources_accepted():
+    from types import MappingProxyType
+
+    record = compile_graph((MappingProxyType({"id": "a"}),))
+    assert record["nodes"] == ["a"]
+    doc = compile_graph({"nodes": ({"id": "a"}, {"id": "b", "deps": ["a"]})})
+    assert doc["waves"] == [["a"], ["b"]]
 
 
 def test_digest_covers_node_kinds():
@@ -107,7 +147,8 @@ def test_digest_covers_node_kinds():
 
 
 @pytest.mark.parametrize(
-    "bad", [None, 42, "n1", (t for t in [{"id": "a"}]), [42]]
+    "bad",
+    [None, 42, "n1", (t for t in [{"id": "a"}]), [42], {"nodes": [42]}, {"nodes": "a"}],
 )
 def test_malformed_sources_refuse_with_typed_bad_shape(bad):
     with pytest.raises(SwarmError) as ei:
