@@ -19,6 +19,9 @@ defmodule SwarmControl.Application do
 
     children = [
       SwarmControl.NativeLifecycle,
+      {Phoenix.PubSub, name: SwarmControl.PubSub},
+      SwarmControl.PollingHits,
+      SwarmControl.LoopTransitionTailer,
       {Registry, keys: :unique, name: SwarmControl.ProjectRegistry},
       SwarmControl.ProjectSupervisor,
       SwarmControl.Endpoint

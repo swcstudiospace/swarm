@@ -187,7 +187,10 @@ defmodule SwarmControl.ProjectController do
           run_hitl_answer(conn, root, args)
 
         _other ->
-          error(conn, "E-DEP: HITL queue answering is not configured (no ledger store path or swarm root)")
+          error(
+            conn,
+            "E-DEP: HITL queue answering is not configured (no ledger store path or swarm root)"
+          )
       end
     else
       {:error, message} -> bad_request(conn, message)
@@ -216,7 +219,10 @@ defmodule SwarmControl.ProjectController do
         run_task_read(conn, root, args, ["tasks", "total", "limit", "offset"])
 
       _other ->
-        error(conn, "E-DEP: Task Store reads are not configured (no task store path or swarm root)")
+        error(
+          conn,
+          "E-DEP: Task Store reads are not configured (no task store path or swarm root)"
+        )
     end
   end
 
@@ -234,7 +240,10 @@ defmodule SwarmControl.ProjectController do
         run_task_read(conn, root, args, ["task_id", "history"])
 
       _other ->
-        error(conn, "E-DEP: Task Store reads are not configured (no task store path or swarm root)")
+        error(
+          conn,
+          "E-DEP: Task Store reads are not configured (no task store path or swarm root)"
+        )
     end
   end
 
@@ -268,7 +277,8 @@ defmodule SwarmControl.ProjectController do
   rescue
     exc -> error(conn, "E-DEP: Task Store read helper unavailable: #{Exception.message(exc)}")
   catch
-    kind, reason -> error(conn, "E-DEP: Task Store read helper unavailable: #{kind}: #{inspect(reason)}")
+    kind, reason ->
+      error(conn, "E-DEP: Task Store read helper unavailable: #{kind}: #{inspect(reason)}")
   end
 
   defp run_hitl_answer(conn, root, args) do
@@ -288,7 +298,8 @@ defmodule SwarmControl.ProjectController do
   rescue
     exc -> error(conn, "E-DEP: HITL answer helper unavailable: #{Exception.message(exc)}")
   catch
-    kind, reason -> error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}")
+    kind, reason ->
+      error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}")
   end
 
   defp task_store_path do
@@ -427,8 +438,19 @@ defmodule SwarmControl.ProjectController do
     end
   end
 
+  @doc """
+  Polls one message ticket's result — the deprecated polling endpoint
+  (U11, HITL-11). It is KEPT behind the deprecation window: every hit
+  increments `SwarmControl.PollingHits` (see `polling_hits/2` for the
+  removal-proof query) and the response carries `Deprecation: true`.
+  Streaming consumers should subscribe to the `loop:transitions`
+  channel instead; this endpoint is removed only at zero hits over
+  the window or on HITL confirmation.
+  """
   @spec get_result(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def get_result(conn, _params) do
+    SwarmControl.PollingHits.hit()
+    conn = put_resp_header(conn, "deprecation", "true")
     project = path_param(conn, "project")
     thread_id = path_param(conn, "thread")
     msg_id = path_param(conn, "msg_id")
@@ -462,6 +484,18 @@ defmodule SwarmControl.ProjectController do
       {:error, message} ->
         error(conn, message)
     end
+  end
+
+  @doc """
+  HITL-11 removal proof for the deprecated polling endpoint: returns
+  the `SwarmControl.PollingHits` snapshot — the hit count for
+  `get_result`, its route, and the removal rule. Zero hits over the
+  deprecation window (or HITL confirmation) is the precondition for
+  removing `get_result`; this query itself stays.
+  """
+  @spec polling_hits(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def polling_hits(conn, _params) do
+    json(conn, SwarmControl.PollingHits.snapshot())
   end
 
   @spec circuit_status(Plug.Conn.t(), map()) :: Plug.Conn.t()
