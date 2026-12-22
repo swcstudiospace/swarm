@@ -233,3 +233,66 @@ def test_source_and_archetype_length_charset_bounded():
         with pytest.raises(PriorGraphRecordError):
             record_to_shape(mutated)
     assert record_to_shape({**base, "source": "x" * 128}).source == "x" * 128
+
+
+def test_huge_counts_and_values_refused_with_typed_errors():
+    # 10**5000 exceeds sys.get_int_max_str_digits(): a bare ValueError (or
+    # unbounded repr allocation) here would bypass the typed errors.
+    huge = 10**5000
+    base = {"source": "ok", "size": 1, "archetypes": {"req": 1}, "wave_sizes": [1], "depth": 1, "outcome": {"status": "unknown"}}
+    for mutated in (
+        {**base, "size": huge},
+        {**base, "depth": huge},
+        {**base, "archetypes": {"req": huge}},
+        {**base, "wave_sizes": [huge]},
+        {**base, "outcome": {"passed": huge}},
+    ):
+        with pytest.raises(PriorGraphRecordError) as excinfo:
+            record_to_shape(mutated)
+        assert excinfo.value.code == ErrorCode.E_CONTRACT
+        assert len(str(excinfo.value)) < 500
+    assert record_to_shape({**base, "size": 10**9}).size == 10**9
+    with pytest.raises(PriorGraphInputError) as excinfo:
+        PriorGraphListRequest(limit=huge)
+    assert excinfo.value.code == ErrorCode.E_INPUT
+    assert len(str(excinfo.value)) < 500
+    shape = _shape("ok", ["req.spec"])
+    class HugeScore:
+        def similarity(self, request):
+            return PriorGraphSimilarityResponse(ranked=(PriorGraphSimilarity(shape=shape, score=huge),))
+    with pytest.raises(PriorGraphRecordError) as excinfo:
+        PriorGraphClient(HugeScore()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s"))
+    assert len(str(excinfo.value)) < 500
+
+
+def test_huge_malformed_transport_values_refused_with_bounded_message():
+    for malformed in ("x" * 100_000, b"x" * 100_000, 10**5000):
+        class BadShapes:
+            def list_priors(self, request):
+                return PriorGraphListResponse(shapes=malformed)
+        with pytest.raises(PriorGraphRecordError) as excinfo:
+            PriorGraphClient(BadShapes()).list_priors(PriorGraphListRequest())
+        assert excinfo.value.code == ErrorCode.E_CONTRACT
+        assert len(str(excinfo.value)) < 500
+
+
+def test_oversized_shape_collections_refused_before_copying():
+    from collections.abc import Iterator, Mapping
+
+    class ExplodingOutcome(Mapping):
+        def __len__(self):
+            return 2000
+        def __iter__(self):
+            raise AssertionError("outcome must not be iterated before the length check")
+        def __getitem__(self, key):
+            raise AssertionError("outcome must not be read before the length check")
+
+    oversized = (
+        GraphShape(source="ok", size=1, archetypes=tuple(("req", 1) for _ in range(1001)), wave_sizes=(1,), depth=1),
+        GraphShape(source="ok", size=1, archetypes=(("req", 1),), wave_sizes=tuple([1] * 1001), depth=1),
+        GraphShape(source="ok", size=1, archetypes=(("req", 1),), wave_sizes=(1,), depth=1, outcome=ExplodingOutcome()),
+    )
+    for shape in oversized:
+        with pytest.raises(PriorGraphRecordError) as excinfo:
+            FixturePriorGraphTransport([shape])
+        assert excinfo.value.code == ErrorCode.E_CONTRACT

@@ -1,20 +1,22 @@
 {
-  "briefHash": "b3d2d03a1d6b3e2224ffa72da89285e3a1f6464491335818cc62087c7c787380",
+  "briefHash": "511e608f23dede320a801a58119b5733552cbda2f6bd4a661ed8f0d94e016735",
   "verdict": {
-    "briefHash": "b3d2d03a1d6b3e2224ffa72da89285e3a1f6464491335818cc62087c7c787380",
+    "briefHash": "511e608f23dede320a801a58119b5733552cbda2f6bd4a661ed8f0d94e016735",
     "repo": "swcstudiospace/swarm",
     "pr": 193,
-    "headSha": "1ace3a162678e7278e1530392cd0509ddc649b49",
+    "headSha": "96f5db0c04a6d60ae19305522559f157b58c5533",
     "round": 1,
     "score": {
-      "score": 3.5,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 3,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 1.5,
-      "caps": [],
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
@@ -25,58 +27,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 193,
-        "headSha": "1ace3a162678e7278e1530392cd0509ddc649b49",
+        "headSha": "96f5db0c04a6d60ae19305522559f157b58c5533",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/graph_library.py"
         },
-        "title": "PriorGraphClient validates that transport similarity scores are finite, non-negative and internally ordered, but never recomputes the expected score from the requested archetype mix and size band. fin",
-        "body": "PriorGraphClient validates that transport similarity scores are finite, non-negative and internally ordered, but never recomputes the expected score from the requested archetype mix and size band. find_nearest additionally bypasses even the ordering check in similarity() and selects the minimum forged score. A compromised or malicious future live transport, or an attacker able to influence its responses, can therefore make an arbitrary valid shape win template selection.\n\nChain: 1) Attacker controls or compromises the prior-graph transport response, or can influence a record returned through it. 2) Attacker supplies a structurally valid GraphShape with a forged score of 0.0, regardless of its actual _score for the victim request. 3) _validated_ranked accepts the finite non-negative score, and similarity() only checks ordering against the forged values while find_nearest does not check ordering at all. 4) find_nearest selects min by forged (score, shape-key). 5) Downstream planning uses the attacker-steered shape and source as the trusted nearest prior graph and TemplateResult.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: FixturePriorGraphTransport.similarity computes scores with _score(mix, lo, hi, s), while PriorGraphClient._validated_ranked, similarity() and find_nearest never recompute _score for the requested mix/band.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 193,
-        "headSha": "1ace3a162678e7278e1530392cd0509ddc649b49",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/graph_library.py"
-        },
-        "title": "_materialize() eagerly converts transport-supplied iterables with tuple(value) before count or size validation, _check_limit() imposes no maximum, PriorGraphClient does not enforce request.limit again",
-        "body": "_materialize() eagerly converts transport-supplied iterables with tuple(value) before count or size validation, _check_limit() imposes no maximum, PriorGraphClient does not enforce request.limit against returned counts, and every returned shape is then strictly revalidated. Together these turn a transport honoring no limit into unbounded memory/CPU consumption in the swarm process.\n\nChain: 1) A broken or malicious transport returns an infinite generator or an extremely large collection for shapes, ranked hits or fixture records, ignoring request.limit. 2) _materialize() tuple-ises the entire iterable before any limit, count or per-item bound is applied, so an infinite iterable never returns and a finite oversized one exhausts memory. 3) For finite oversized input, _checked_shapes/_validated_ranked then validate and sort every item and return all of them downstream because no client-side limit check exists. 4) The swarm hangs or OOMs while materializing, validating or consuming the response.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: _check_limit accepts any positive integer with no upper bound, _materialize uses unbounded tuple(value), and neither _checked_shapes nor _validated_ranked compares the returned count with request.limit.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 193,
-        "headSha": "1ace3a162678e7278e1530392cd0509ddc649b49",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/graph_library.py"
-        },
-        "title": "The strict record contract allowlists outcome keys to stop text-bearing smuggling, but source and archetype keys are accepted as any non-empty strings with no length, charset or allowlist bound. Sourc",
-        "body": "The strict record contract allowlists outcome keys to stop text-bearing smuggling, but source and archetype keys are accepted as any non-empty strings with no length, charset or allowlist bound. Source is also the first tie-break key and is surfaced as TemplateResult.detail['prior_source'], so one attacker-controlled string can both win deterministic tie-breaks and carry misleading or injected text into downstream consumers that trust shapes-only metadata.\n\nChain: 1) Attacker who can seed a prior-graph record (less-trusted tenant/project record or compromised transport) sets source to a lexicographically minimal and/or oversized, control-character-bearing or prompt-injection string, and optionally encodes text in an archetype key, with otherwise valid numeric fields. 2) record_to_shape and _validate_shape_strict accept it because they check only non-empty string keys for source/archetypes. 3) _shape_sort_key places source first, so on an equal forged or genuine score the attacker shape deterministically wins find_nearest tie-breaking regardless of store order. 4) find_nearest surfaces shape.source in TemplateResult.detail['prior_source'] and returns the shape downstream. 5) Downstream planner/agent handling that relies on the shapes-only/no-contents assurance receives attacker text or false provenance, bypassing the outcome-key allowlist meant to close the smuggling channel.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: the _OUTCOME_COUNTER_KEYS comment states text-bearing fields are refused so outcomes cannot smuggle contents, while record_to_shape applies only strip/non-empty checks to source and archetype keys and find_nearest exposes source as prior_source.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Per-record numeric magnitude is unbounded despite the new count caps: _nonneg_int and _finite_nonneg_number (int branch) accept arbitrarily large ints for size/depth/archetypes/wave_sizes/outcome, and",
+        "body": "Per-record numeric magnitude is unbounded despite the new count caps: _nonneg_int and _finite_nonneg_number (int branch) accept arbitrarily large ints for size/depth/archetypes/wave_sizes/outcome, and _shape_sort_key repr()s outcome values and _score does arithmetic on them. A single well-formed shape therefore bypasses _MAX_LIMIT/_MAX_TRANSPORT_ITEMS and causes CPU/memory exhaustion during validation, scoring or sorting.\n\nChain: 1) Attacker controls/compromises the prior-graph transport or seeds one record (future live wire, less-trusted tenant record). 2) Attacker returns exactly one GraphShape/record, well within the 1000-item/limit cap, but with huge-magnitude ints, e.g. size/depth/archetype/wave values of 10**100000+ or outcome={'passed': 10**100000+} (wire JSON numbers parse to Python big ints). 3) _materialize's islice cap and request.limit checks pass because the count is 1. 4) record_to_shape/_nonneg_int/_finite_nonneg_number accept them (only >=0 checked, no upper bound), _validated_ranked recomputes _score with big-int arithmetic, and similarity/find_nearest build _shape_sort_key including repr(huge_int) for outcome. 5) The swarm process burns CPU/memory converting, multiplying and sorting million-digit ints and hangs/OOMs — the count-bounded DoS mitigation is defeated by magnitude, which no single count/limit finding shows.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: _check_limit/_materialize bound collection cardinality to 1000 while _nonneg_int and the int branch of _finite_nonneg_number impose no maximum magnitude on any numeric field\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -104,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "3 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -119,7 +79,7 @@
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -223,29 +183,31 @@
         }
       ]
     },
-    "synthesisAt": 1797958645643,
-    "signature": "50dad6dc5f1d5f438583ae0bc7707f55363e39fedce9b114f3bd50f546e5cae9"
+    "synthesisAt": 1797963034506,
+    "signature": "03c57e463ef80899bd67eace0fde71e8e60c37e40410b28f508672f19bc00da9"
   },
   "panelScore": {
-    "score": 3.5,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 3,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1.5,
-    "caps": [],
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 4,
+    "openMajors": 0,
+    "openMinors": 5,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -276,17 +238,14 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/graph_library.py|security|PriorGraphClient validates that transport similarity scores are finite, non-negative and internally ordered, but never r",
-      "swarm/graph_library.py|security|The strict record contract allowlists outcome keys to stop text-bearing smuggling, but source and archetype keys are acc",
-      "swarm/graph_library.py|security|_materialize() eagerly converts transport-supplied iterables with tuple(value) before count or size validation, _check_l"
+      "swarm/graph_library.py|security|Per-record numeric magnitude is unbounded despite the new count caps: _nonneg_int and _finite_nonneg_number (int branch)"
     ],
     "incumbentOnly": [
-      "swarm/graph_library.py|correctness|PriorGraphClient.list_priors/history/similarity do not enforce request.limit on the number of returned shapes/hits (simi",
-      "swarm/graph_library.py|security|PriorGraphClient._validated_ranked accepts any finite non-negative score from the transport and find_nearest selects min",
-      "swarm/graph_library.py|security|Single-record and small-response denial of service via unbounded per-record magnitude combined with unbounded collection",
-      "swarm/graph_library.py|security|Store-insertion-only template steering via deterministic source tie-break combined with the unbounded source text channe",
-      "swarm/graph_library.py|security|_materialize() calls unbounded tuple(value) on transport-supplied iterables and neither _checked_shapes, _validated_rank",
-      "swarm/graph_library.py|security|record_to_shape only checks source and archetype keys are non-empty strings with no length/charset bound, while outcome "
+      "swarm/graph_library.py|runtime|_materialize formats the entire untrusted value with {value!r} on the malformed/not-Iterable and on iteration-exception ",
+      "swarm/graph_library.py|security|Score recomputation closes forged-score attacks, but deterministic source-first tie-breaking still allows pure store-ins",
+      "swarm/graph_library.py|security|The patch bounds outer transport collections (islice in _materialize, _MAX_LIMIT/_MAX_TRANSPORT_ITEMS) and recomputes sc",
+      "swarm/graph_library.py|security|_validate_shape_strict calls shape_to_record(shape) (dict(shape.archetypes), list(shape.wave_sizes), dict(shape.outcome)",
+      "swarm/graph_library.py|security|record_to_shape/_nonneg_int and _finite_nonneg_number impose no upper bound on size, depth, archetype/wave values or out"
     ]
   },
   "perLens": [
@@ -313,7 +272,7 @@
     },
     {
       "lens": "security",
-      "raised": 3,
+      "raised": 1,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -327,7 +286,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-193-1ace3a162678",
+    "runId": "ci-swcstudiospace/swarm-193-96f5db0c04a6",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
