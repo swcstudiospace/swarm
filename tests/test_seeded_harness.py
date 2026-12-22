@@ -95,6 +95,32 @@ def test_planted_failure_replays_exactly_and_shrinks_to_minimal():
     assert str([target]) in failure.replay_line
 
 
+def test_explicit_seed_failure_replay_line_does_not_claim_false_base():
+    # An explicit seed unrelated to seed_for(suite, resolved) must not be
+    # recorded with a SWARM_TEST_SEED claim that fails to reproduce it.
+    seed = h.seed_for("planted_failure") + 1
+    assert seed != h.seed_for("planted_failure")
+    sequence = h.replay(seed, _ints)
+    target = sequence[5]
+    with pytest.raises(h.SeededFailure) as caught:
+        h.run_seeded("planted_failure", _ints, lambda c: c == target, count=200, seed=seed, allow_unpinned=True)
+    failure = caught.value
+    assert failure.seed == seed
+    assert failure.base_seed is None
+    assert f"SWARM_TEST_SEED={h.resolved_base_seed()}" not in failure.replay_line
+    assert f"seed={seed}" in failure.replay_line
+    assert h.replay(failure.seed, _ints)[5] == target
+
+
+def test_run_seeded_caps_max_seconds_at_pinned_budget(monkeypatch):
+    def slow_generate(rng):
+        h.time.sleep(0.3)
+        return [1, 2, 3]
+    monkeypatch.setitem(h.SUITE_BUDGETS, "loop_guard", h.Budget(max_cases=300, max_seconds=0.05))
+    with pytest.raises(h.BudgetExceeded):
+        h.run_seeded("loop_guard", slow_generate, lambda c: False, count=3, max_seconds=3600)
+
+
 def test_shrinker_keeps_every_needed_case_and_rejects_non_failing_input():
     noisy = [9, 3, 1, 5, 9, 3, 0, 5, 9]
     minimal = h.shrink(noisy, lambda seq: 3 in seq and 5 in seq)
@@ -133,6 +159,7 @@ def test_windows_accumulate_across_checks():
     h._windows["loop_guard"] = h.time.monotonic() - 20
     with pytest.raises(h.BudgetExceeded):
         h.check_windows()  # cumulative 40s > 30s pinned budget
+    h.check_windows()  # idempotent: the reported breach is cleared, not re-raised
 
 
 def test_run_seeded_refuses_unpinned_without_explicit_allowance():

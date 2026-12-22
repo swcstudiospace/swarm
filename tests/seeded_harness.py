@@ -73,19 +73,29 @@ class BudgetExceeded(SeededHarnessError):
 class SeededFailure(SeededHarnessError):
     """A seeded case failed its predicate; carries seed + minimal reproducer."""
 
-    def __init__(self, suite: str, seed: int, base_seed: int, minimal: list, cases: int):
+    def __init__(self, suite: str, seed: int, base_seed: int | None, minimal: list, cases: int):
         self.suite = suite
         self.seed = seed
         self.base_seed = base_seed
         self.minimal = minimal
-        self.replay_line = (
-            f"REPLAY {SEED_ENV}={base_seed} suite={suite} seed={seed} cases={cases} minimal={minimal!r}"
-        )
-        super().__init__(
-            f"seeded failure in {suite}: seed={seed} minimal={minimal!r} "
-            f"(replay: {SEED_ENV}={base_seed} reproduces the sequence; "
-            f"the suite seed {seed} reproduces it directly)"
-        )
+        # Only claim the env base reproduces this seed when it actually
+        # derives it; an explicit caller seed generally has no such base.
+        env_reproduces = base_seed is not None and seed_for(suite, base=base_seed) == seed
+        if env_reproduces:
+            self.replay_line = (
+                f"REPLAY {SEED_ENV}={base_seed} suite={suite} seed={seed} cases={cases} minimal={minimal!r}"
+            )
+            super().__init__(
+                f"seeded failure in {suite}: seed={seed} minimal={minimal!r} "
+                f"(replay: {SEED_ENV}={base_seed} reproduces the sequence; "
+                f"the suite seed {seed} reproduces it directly)"
+            )
+        else:
+            self.replay_line = f"REPLAY seed={seed} suite={suite} cases={cases} minimal={minimal!r}"
+            super().__init__(
+                f"seeded failure in {suite}: seed={seed} minimal={minimal!r} "
+                f"(replay: seed={seed} reproduces the sequence directly)"
+            )
 
 
 @dataclass(frozen=True)
@@ -213,12 +223,20 @@ def check_windows() -> None:
     for suite, start in _windows.items():
         _elapsed[suite] = _elapsed.get(suite, 0.0) + (now - start)
     _windows.clear()
-    over = [
-        f"{suite}: {elapsed:.1f}s exceeds the pinned {SUITE_BUDGETS[suite].max_seconds}s budget"
+    over_suites = [
+        suite
         for suite, elapsed in _elapsed.items()
         if suite in SUITE_BUDGETS and elapsed > SUITE_BUDGETS[suite].max_seconds
     ]
-    if over:
+    if over_suites:
+        over = [
+            f"{suite}: {_elapsed[suite]:.1f}s exceeds the pinned {SUITE_BUDGETS[suite].max_seconds}s budget"
+            for suite in over_suites
+        ]
+        # Clear the reported breach so a later check_windows() (e.g. the
+        # next test's teardown) does not re-raise the same total.
+        for suite in over_suites:
+            del _elapsed[suite]
         raise BudgetExceeded("; ".join(over))
 
 
@@ -333,7 +351,7 @@ def run_seeded(
     budget = SUITE_BUDGETS.get(suite)
     if budget is not None:
         _check_cases(suite, count, budget)
-        limit = budget.max_seconds if max_seconds is None else max_seconds
+        limit = budget.max_seconds if max_seconds is None else min(max_seconds, budget.max_seconds)
     elif allow_unpinned:
         # Explicit ad-hoc allowance (e.g. a planted negative control): the
         # caller's count and time limit are the bound; migrated suites must
@@ -360,5 +378,7 @@ def run_seeded(
                 if remaining <= 0:
                     raise BudgetExceeded(f"{suite}: generation/check exceeded the {limit}s time budget")
                 minimal = shrink(cases, lambda seq: any(predicate(c) for c in seq), max_seconds=remaining)
-                raise SeededFailure(suite, derived, resolved_base_seed(), minimal, len(cases))
+                resolved = resolved_base_seed()
+                failure_base = resolved if seed_for(suite, base=resolved) == derived else None
+                raise SeededFailure(suite, derived, failure_base, minimal, len(cases))
     return cases

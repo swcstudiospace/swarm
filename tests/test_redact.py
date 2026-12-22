@@ -1577,12 +1577,12 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
         redact_text(small)  # warm up: one-time costs must not inflate t_small
-        started = time.perf_counter()
-        redact_text(small)
-        t_small = time.perf_counter() - started
-        started = time.perf_counter()
+        # Time each size several times and compare minima: a single sample
+        # lets a scheduling/GC pause in the big run (or timer noise in the
+        # small one) inflate the ratio past the bound despite linear scaling.
+        t_small = _best_seconds(small, 3)
+        t_big = _best_seconds(big, 3)
         out = redact_text(big)
-        t_big = time.perf_counter() - started
         # Linear scaling guard: 4x input must stay well under quadratic cost
         # (~16x). No additive slack: +1.0s would let a quadratic pass easily
         # at these sizes. Ratio bound so shared/loaded runners do not flake it.
