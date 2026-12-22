@@ -1,5 +1,12 @@
 import { passthrough } from "./passthrough.ts";
-// passthrough() is typed to return a number, but guard the runtime value:
-// process.exit(undefined) would exit 0 and mask a missing-void twin.
-const code: unknown = passthrough("orch_scorecard_v2");
-process.exit(typeof code === "number" && Number.isFinite(code) ? code : 2);
+
+try {
+  if (typeof passthrough !== "function") {
+    throw new Error("passthrough unavailable");
+  }
+  const code = passthrough("orch_scorecard_v2");
+  process.exit(Number.isInteger(code) ? code : 2);
+} catch (err) {
+  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: String(err) } }));
+  process.exit(2);
+}
