@@ -30,7 +30,10 @@ The compilation record pins what was compiled: origin, graph id (when
 the document carries one), node ids in input order, the waves, and a
 sha256 digest of the normalised graph — the digest a plan record
 cites when it says which graph it scheduled (SW-3's corpus work
-builds on it).
+builds on it). Since U7 it also carries ``phases``: a verdict-bearing
+phase graph compiled from the nodes (see
+:data:`NODE_KIND_TO_PHASE_KIND`; an unmapped Ultrathink ``kind``
+refuses with ``graph-unknown-node-kind``, never a silent drop).
 
 Stated dependencies (PLAN.md only): a step section may declare explicit
 deps on one marker line per reference set. A marker line is a body line
@@ -72,9 +75,11 @@ from typing import Any
 from .errors import ErrorCode, SwarmError
 from .graph_intake import schedule_waves, validate_graph
 from .gsd_bind import _HEADING_RE, _NUMBERED_HEADING_RE, _step_id_from_heading, parse_steps
+from .scheduler_ports import PhaseVerdict, WorkflowStage
 
 __all__ = [
     "COMPILER_VERSION",
+    "NODE_KIND_TO_PHASE_KIND",
     "compile_graph",
     "compile_plan_md",
     "parse_stated_dependencies",
@@ -84,6 +89,32 @@ __all__ = [
 COMPILER_VERSION = "1"
 
 _DEP_KEYS = ("depends_on", "deps", "after", "dependencies")
+
+#: Ultrathink node-kind -> phase-kind (U7). The seven kinds are the stack's
+#: authoritative set (`scripts/orch_from_graph.py` kind map; pinned fixtures
+#: under ``tests/fixtures/graph/``). Values are ``WorkflowStage`` values —
+#: the same enum ``swarm.fsm_map`` loads — so a compiled phase's kind is a
+#: workflow stage, never a parallel vocabulary. The mapping lives here
+#: because this compiler is the document-compile path that names Ultrathink
+#: uplift documents as an input; ``fsm_map`` owns the cross-FSM table and
+#: ``orch_from_graph`` maps kinds to agents, different jobs.
+NODE_KIND_TO_PHASE_KIND: dict[str, str] = {
+    "understand": WorkflowStage.DISCUSSING.value,
+    "compare": WorkflowStage.DISCUSSING.value,
+    "decompose": WorkflowStage.PLANNING.value,
+    "generate": WorkflowStage.EXECUTING.value,
+    "refine": WorkflowStage.EXECUTING.value,
+    "critique": WorkflowStage.VERIFICATION.value,
+    "synthesize": WorkflowStage.PLANNED.value,
+}
+
+#: Phase-kind of a kindless node (existing native/Realm inputs): the
+#: not-yet-discussed stage, with ``kind=None`` preserved on the phase.
+_KINDLESS_PHASE_KIND = WorkflowStage.UNDISCUSSED.value
+
+#: Verdicts a compiled phase may receive — ``PhaseVerdict`` values in enum
+#: order (the same values the loop-contract ``phase.*`` guards name).
+_ALLOWED_VERDICTS: tuple[str, ...] = tuple(v.value for v in PhaseVerdict)
 
 
 def _bad_shape(why: str) -> SwarmError:
@@ -144,6 +175,68 @@ def _digest(view: list[dict[str, Any]]) -> str:
     return hashlib.sha256(
         json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+def _node_kinds(tasks: list[dict[str, Any]]) -> dict[str, str | None]:
+    """Node id -> Ultrathink kind (or None when kindless), refusing loudly.
+
+    A present, non-None ``kind`` that is not in
+    :data:`NODE_KIND_TO_PHASE_KIND` (including non-string/blank values)
+    refuses with ``graph-unknown-node-kind`` — never a silent drop.
+    Non-mapping tasks keep whatever ``validate_graph`` already refuses.
+    """
+    kinds: dict[str, str | None] = {}
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        node_id = str(task.get("id"))
+        raw = task.get("kind")
+        if raw is None:
+            kinds[node_id] = None
+        elif isinstance(raw, str) and raw in NODE_KIND_TO_PHASE_KIND:
+            kinds[node_id] = raw
+        else:
+            mapped = ", ".join(sorted(NODE_KIND_TO_PHASE_KIND))
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"graph-unknown-node-kind: node {node_id} kind {raw!r} is not a "
+                f"mapped Ultrathink node-kind (mapped: {mapped}; name a mapped "
+                f"kind or drop 'kind' — no phase was guessed)",
+            )
+    return kinds
+
+
+def _phase_graph(
+    tasks: list[dict[str, Any]],
+    waves: list[list[str]],
+    kinds: dict[str, str | None],
+) -> list[dict[str, Any]]:
+    """Verdict-bearing phases in flattened wave order (deterministic).
+
+    Each phase carries its node kind, the mapped phase-kind (a
+    ``WorkflowStage`` value; ``undiscussed`` when kindless), sorted unique
+    deps, and a verdict slot starting at ``unverified`` with every
+    ``PhaseVerdict`` allowed — the slot ``swarm.phase_state_store`` rows
+    fill as the phase runs.
+    """
+    deps_by_id = {
+        str(task.get("id")): sorted({str(d) for d in (task.get("depends_on") or [])})
+        for task in tasks
+        if isinstance(task, dict)
+    }
+    phases: list[dict[str, Any]] = []
+    for wave in waves:
+        for node_id in wave:
+            kind = kinds.get(node_id)
+            phases.append({
+                "id": node_id,
+                "kind": kind,
+                "phase_kind": NODE_KIND_TO_PHASE_KIND[kind] if kind else _KINDLESS_PHASE_KIND,
+                "depends_on": deps_by_id.get(node_id, []),
+                "verdict": PhaseVerdict.UNVERIFIED.value,
+                "allowed_verdicts": list(_ALLOWED_VERDICTS),
+            })
+    return phases
 
 
 _STATED_DEP_RE = re.compile(
@@ -288,8 +381,15 @@ def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
     ``source`` is a task list, a ``{"tasks": [...]}`` document, or a
     ``{"nodes": [...]}`` document. Refusals are the typed
     ``SwarmError(E_INPUT)`` of ``swarm.graph_intake`` (plus
-    ``graph-bad-shape`` for malformed documents) — never a partial
-    schedule.
+    ``graph-bad-shape`` for malformed documents and
+    ``graph-unknown-node-kind`` for an unmapped Ultrathink ``kind``) —
+    never a partial schedule.
+
+    The record also carries ``phases`` (U7): one verdict-bearing phase
+    per node in flattened wave order — node kind, mapped phase-kind
+    (:data:`NODE_KIND_TO_PHASE_KIND`), sorted deps, and a verdict slot
+    starting ``unverified`` over every ``PhaseVerdict``. Kindless nodes
+    compile exactly as before with ``phase_kind="undiscussed"``.
     """
     graph_id: Any = None
     if isinstance(source, dict):
@@ -303,6 +403,7 @@ def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
         tasks = _normalise_document_nodes(nodes)
     else:
         tasks = source
+    kinds = _node_kinds(tasks)
     validate_graph(tasks)
     waves = schedule_waves(tasks)
     view = _native_view(tasks)
@@ -314,6 +415,7 @@ def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
         "nodes": [t["id"] for t in view],
         "waves": waves,
         "digest": _digest(view),
+        "phases": _phase_graph(tasks, waves, kinds),
     }
 
 
