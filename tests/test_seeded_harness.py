@@ -67,8 +67,9 @@ def test_seed_resolution_default_env_random_and_invalid(monkeypatch):
 
 
 def test_seed_for_is_deterministic_suite_specific_and_base_sensitive():
-    assert h.seed_for("loop_guard", base=20261222) == h.seed_for("loop_guard", base=20261222)
-    assert h.seed_for("loop_guard", base=20261222) != h.seed_for("retry_limiter", base=20261222)
+    base = h.resolved_base_seed()
+    assert h.seed_for("loop_guard", base=base) == h.seed_for("loop_guard", base=base)
+    assert h.seed_for("loop_guard", base=base) != h.seed_for("retry_limiter", base=base)
     # F-50: a divergent explicit base is rejected (single seed source).
     with pytest.raises(h.SeedError, match="diverges from the single resolved seed source"):
         h.seed_for("loop_guard", base=h.resolved_base_seed() + 1)
@@ -131,15 +132,12 @@ def test_run_seeded_caps_max_seconds_at_pinned_budget(monkeypatch):
 
 
 def test_run_seeded_caps_unpinned_max_seconds_at_ceiling(monkeypatch):
-    import contextlib
     captured = []
-    orig = h._time_limit
-    @contextlib.contextmanager
-    def spy(suite, seconds):
-        captured.append(seconds)
-        with orig(suite, seconds):
-            yield
-    monkeypatch.setattr(h, "_time_limit", spy)
+    orig = h._run_bounded
+    def spy(suite, limit, work):
+        captured.append(limit)
+        return orig(suite, limit, work)
+    monkeypatch.setattr(h, "_run_bounded", spy)
     h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=200, max_seconds=3600, allow_unpinned=True)
     h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=200, max_seconds=5.0, allow_unpinned=True)
     h.run_seeded("ad_hoc_suite", _ints, lambda c: False, count=200, allow_unpinned=True)
@@ -249,7 +247,7 @@ def test_run_seeded_cumulative_time_accumulates_across_calls(monkeypatch):
 def test_work_before_first_seeded_call_is_attributed():
     # F-21: generation before the first seeded_rng call counts via test start.
     h.note_test_start()
-    h._test_start_at -= 20
+    h._test_start_at -= 35
     h.seeded_rng("loop_guard")
     with pytest.raises(h.BudgetExceeded):
         h.check_windows()
@@ -383,6 +381,8 @@ def test_pytest_configure_rejects_flag_defeating_the_ci_seed_pin(monkeypatch):
     with pytest.raises(pytest.UsageError, match="defeats the pinned CI seed"):
         pytest_configure(_FakeConfig(None))
     monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    for _marker in h._CI_PRESENT_MARKERS:
+        monkeypatch.delenv(_marker, raising=False)
     # F-26: `env -u` of the classic five markers still leaves runner markers.
     monkeypatch.setenv("GITHUB_REPOSITORY", "swcstudiospace/swarm")
     monkeypatch.setenv("RUNNER_OS", "Linux")
@@ -392,7 +392,12 @@ def test_pytest_configure_rejects_flag_defeating_the_ci_seed_pin(monkeypatch):
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
     monkeypatch.delenv("RUNNER_OS", raising=False)
     # Local exploration without the pin/CI marker stays allowed.
+    # F-76: clear every CI-present marker, not just CI/SEED, or a real
+    # runner's remaining GITHUB_*/RUNNER_* markers re-pin the seed.
     monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    for _marker in h._CI_PRESENT_MARKERS:
+        monkeypatch.delenv(_marker, raising=False)
     monkeypatch.delenv(h.SEED_ENV, raising=False)
     _reset()
     pytest_configure(_FakeConfig("999"))
@@ -482,13 +487,15 @@ def test_run_seeded_from_worker_thread_is_time_bounded():
 
 
 def test_watchdog_interrupts_hanging_threaded_block_promptly():
-    # F-45: off-main-thread _time_limit must interrupt at the deadline,
-    # not spin until the block returns.
+    # F-45/F-78: off-main-thread _time_limit must interrupt at the deadline,
+    # not spin until the block returns. Async injection cannot interrupt a
+    # C-level sleep, so the hang is a Python loop the injection can land in.
     outcome = []
     def worker():
         try:
             with h._time_limit("loop_guard", 0.05):
-                h.time.sleep(5)
+                while h.time.monotonic() - started < 5:
+                    pass
         except h.BudgetExceeded:
             outcome.append("budget")
     started = h.time.monotonic()
@@ -525,16 +532,42 @@ def test_sealed_resolved_base_seed_rejects_mutated_cache(monkeypatch):
 
 
 def test_overlapping_suites_not_double_charged_since_test_start():
-    # F-49: two suites opened in one test share one elapsed segment.
+    # F-72: each overlapping suite keeps its own segment since its open;
+    # folding one must not erase (or steal) the other's elapsed.
     h.note_test_start(); h._test_start_at -= 20
     h.seeded_rng("loop_guard"); h.seeded_rng("retry_limiter")
     h.check_windows()
-    assert h._elapsed["loop_guard"] + h._elapsed["retry_limiter"] < 21
+    assert 20 <= h._elapsed["loop_guard"] < 21
+    assert 20 <= h._elapsed["retry_limiter"] < 21
+
+
+def test_untrusted_caller_cannot_suspend_or_reseal(tmp_path):
+    # F-70/F-71: a non-trusted module must not suspend pins or re-seal
+    # mutated budgets/env as the new pinned values.
+    import importlib.util
+
+    mod_path = tmp_path / "untrusted_caller.py"
+    mod_path.write_text(
+        "import seeded_harness as h\n\n"
+        "def suspend():\n"
+        "    with h._pin_suspended():\n"
+        "        pass\n\n"
+        "def reseal():\n"
+        "    h._seal_pins()\n",
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location("untrusted_caller", mod_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    with pytest.raises(h.SeededHarnessError, match="restricted to conftest/harness trusted paths"):
+        mod.suspend()
+    with pytest.raises(h.SeededHarnessError, match="restricted to conftest/harness trusted paths"):
+        mod.reseal()
 
 
 def test_replay_enforces_budgets(monkeypatch):
     # F-50: public replay checks case budget for pinned suites.
     monkeypatch.setitem(h.SUITE_BUDGETS, "loop_guard", h.Budget(max_cases=5, max_seconds=30.0))
     seed = h.seed_for("loop_guard")
-    with pytest.raises(h.BudgetExceeded, match="exceeds the pinned 5"):
+    with pytest.raises(h.BudgetExceeded, match="exceeds the pinned CI budget of 5"):
         h.replay(seed, lambda rng: [1] * 10, suite="loop_guard")

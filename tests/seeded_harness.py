@@ -262,14 +262,43 @@ def reset_windows() -> None:
     _reset_windows()
 
 
+def _require_trusted_caller(what: str) -> None:
+    """Refuse unless the first caller outside this module is trusted (F-70).
+
+    Skips every frame defined in this module (including _pin_suspended's
+    own), so the guard cannot be satisfied by the module itself; the
+    immediate external caller must be conftest or the harness self-tests.
+    """
+    import inspect
+
+    allowed = {"conftest", "seeded_harness", "test_seeded_harness"}
+    frame = inspect.currentframe()
+    try:
+        while frame is not None and Path(frame.f_code.co_filename).resolve() == Path(__file__).resolve():
+            frame = frame.f_back
+        stem = Path(frame.f_code.co_filename).stem if frame is not None else None
+    finally:
+        del frame
+    if stem not in allowed:
+        raise SeededHarnessError(f"{what} is restricted to conftest/harness trusted paths")
+
+
 def _seal_pins() -> None:
-    """Freeze the resolved base seed (conftest pytest_configure, post-check)."""
+    """Freeze the resolved base seed (conftest pytest_configure, post-check).
+
+    F-71: trusted callers only, so test code cannot mutate the live
+    budgets/env and re-snapshot them as the new pins. F-69: the cold-cache
+    value is captured in a local and assigned after the suspension exits
+    (the suspension's finally would otherwise restore the pre-suspend pin).
+    """
     global _pinned_base_seed, _sealed, _pinned_budgets, _pinned_env_raw
+    _require_trusted_caller("_seal_pins()")
     if _cached_base_seed is not None:
-        _pinned_base_seed = _cached_base_seed
+        resolved_value = _cached_base_seed
     else:
         with _pin_suspended():
-            _pinned_base_seed = resolved_base_seed()
+            resolved_value = resolved_base_seed()
+    _pinned_base_seed = resolved_value
     _pinned_budgets = dict(SUITE_BUDGETS)
     _pinned_env_raw = os.environ.get(SEED_ENV)
     _sealed = True
@@ -287,10 +316,7 @@ def _pin_suspended() -> Iterator[None]:
     migrated suite tests importing this are refused, so test code cannot
     unseal, re-resolve a cherry-picked base, and restore the seal.
     """
-    import inspect
-    allowed = {"conftest", "seeded_harness", "test_seeded_harness"}
-    if not any(Path(f.filename).stem in allowed for f in inspect.stack()):
-        raise SeededHarnessError("_pin_suspended() is restricted to conftest/harness trusted paths")
+    _require_trusted_caller("_pin_suspended()")
     global _pinned_base_seed, _sealed, _pin_suspend_depth
     saved = (_pinned_base_seed, _sealed)
     _pinned_base_seed, _sealed = None, False
@@ -404,13 +430,17 @@ def _fold_window(suite: str) -> float:
     if start is not None:
         now = time.monotonic()
         _elapsed[suite] = _elapsed.get(suite, 0.0) + (now - start)
-        # F-35/F-49: advance the test-start backfill and every other open
-        # suite's segment start to this fold, so overlapping suites opened
-        # in the same test are not each charged the full elapsed since
-        # test start (no double-count).
-        for other in _windows:
-            if _windows[other] < now:
-                _windows[other] = now
+        # F-72: fold (do not erase) every other open suite's segment since
+        # its own start into its accumulated elapsed, then restart it at
+        # `now`. The folding suite no longer steals the whole interval
+        # regardless of fold order; each suite keeps its own segment.
+        # _test_start_at still advances so suites opened after this fold
+        # are not backfilled over the folded interval (F-35).
+        for other in list(_windows):
+            segment = now - _windows[other]
+            if segment > 0:
+                _elapsed[other] = _elapsed.get(other, 0.0) + segment
+            _windows[other] = now
         if _test_start_at is not None:
             _test_start_at = now
     return _elapsed.get(suite, 0.0)
@@ -739,15 +769,14 @@ def shrink(cases: list[T], fails: Callable[[list[T]], bool], *, max_evals: int =
 
 
 def _run_bounded(suite: str, limit: float, work: Callable[[], T]) -> T:
-    """Run `work` bounded by `limit` in any thread (F-36).
+    """Run `work` bounded by `limit` in any thread (F-36, F-73).
 
-    Main thread with setitimer: _time_limit's SIGALRM interrupts in
-    place. Otherwise (worker thread / no setitimer) async injection
-    alone cannot interrupt a C-level hang or a swallowed exception
-    before the block returns, so work runs in a daemon thread joined
-    with the limit: on timeout the caller raises BudgetExceeded at the
-    deadline (after one async-injection attempt to stop a Python-level
-    hang) and abandons the thread instead of blocking past the budget.
+    Async injection alone cannot interrupt a C-level hang or a swallowed
+    exception before the block returns, and _time_limit is not called on
+    this path, so work always runs in a daemon thread joined with the
+    limit: on timeout the caller raises BudgetExceeded at the deadline
+    (after one async-injection attempt to stop a Python-level hang) and
+    abandons the thread instead of blocking past the budget.
     """
     # F-58: always offload + join(limit) so adversarial code that clears
     # SIGALRM or swallows BudgetExceeded in a loop cannot hold the caller

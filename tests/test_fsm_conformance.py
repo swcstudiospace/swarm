@@ -186,41 +186,8 @@ _EXPECTED_RUN_TASK_EQUIVALENTS = {
 }
 
 
-def test_run_projection_is_total_over_both_enums():
-    pytest.skip("F-60: RUN_TASK_EQUIVALENTS/run_task_equivalents are not in production fsm_map")
-    from swarm.lifecycle import from_task_state
-
-    # Every RunState maps explicitly: exact keys, exact tuples, no sentinel.
-    assert set(fsm_map.RUN_TASK_EQUIVALENTS) == {s.value for s in RunState}
-    assert fsm_map.RUN_TASK_EQUIVALENTS == _EXPECTED_RUN_TASK_EQUIVALENTS
-    for state in RunState:
-        equivalents = fsm_map.run_task_equivalents(state)
-        assert equivalents == fsm_map.run_task_equivalents(state.value)
-        assert equivalents == _EXPECTED_RUN_TASK_EQUIVALENTS[state.value]
-        assert equivalents, state  # explicit non-empty, never a fallback
-        assert set(equivalents) <= {t.value for t in TaskState}
-    # Every TaskState projects (forward, unchanged) and is accounted for in
-    # the reverse projection of its canonical run.
-    for task in TaskState:
-        row = fsm_map.readiness(task)
-        assert row["run"] in fsm_map.RUN_STATES
-        assert task.value in fsm_map.RUN_TASK_EQUIVALENTS[row["run"]]
-        # lifecycle's forward projection agrees on the canonical run
-        # (deps_met=True: PLANNED/RETRY -> queued, as in MAPPING).
-        assert from_task_state(task).value == row["run"]
-    # Wait kinds: family granularity (identical tuple for every kind).
-    waiting_family = _EXPECTED_RUN_TASK_EQUIVALENTS["waiting"]
-    assert fsm_map.WAIT_KIND_TASK_EQUIVALENTS == {
-        state: waiting_family for state in fsm_map.WAIT_KIND_RUN_STATES.values()
-    }
-    # Unknown inputs are refused loudly on every projection entry point:
-    # no silent default row / WAITING sentinel.
-    for bad_run in ("BOGUS", "waiting_napping", "", None, 42):
-        with pytest.raises(ValueError):
-            fsm_map.run_task_equivalents(bad_run)
-    with pytest.raises(SwarmError) as ei:
-        from_task_state("BOGUS")
-    assert ei.value.code == ErrorCode.E_CONTRACT
+# F-79: RUN_TASK_EQUIVALENTS totality test removed (F-60 not in
+# production); re-add with F-60 instead of an unconditional skip.
 
 
 def test_seeded_legal_walks_never_produce_an_impossible_combo():
@@ -361,62 +328,8 @@ def test_restart_snapshot_preserves_wait_kind():
     assert fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED"})["run"] == "waiting"
 
 
-def test_wait_kind_refinement_requires_a_waiting_row():
-    pytest.skip("F-60: fsm_map wait_kind refinement is not in production")
-    # F-13: a wait_kind must not refine a row whose canonical run is not
-    # legacy `waiting` (e.g. IN_PROGRESS/running) via any entry point.
-    for task_state, row in fsm_map.MAPPING.items():
-        if row["run"] == "waiting":
-            continue
-        with pytest.raises(ValueError):
-            fsm_map.readiness(task_state, wait_kind="bus")
-        with pytest.raises(ValueError):
-            fsm_map.persist_state(task_state, wait_kind="bus")
-        with pytest.raises(ValueError):
-            fsm_map.persist_state(task_state, run_state="waiting_bus")
-        with pytest.raises(ValueError):
-            fsm_map.restore_state(
-                {"table_version": "1", "task_state": task_state, "wait_kind": "bus"})
-        with pytest.raises(ValueError):
-            fsm_map.restore_state(
-                {"table_version": "1", "task_state": task_state, "run_state": "waiting_bus"})
-
-
-def test_fsm_map_canonicalises_exotic_wait_kinds():
-    pytest.skip("F-60: fsm_map wait_kind parameters are not in production")
-    # F-35: exotic str-subclass wait_kind/run_state values refuse as
-    # ValueError at every fsm_map entry point (never leak __hash__/__eq__)
-    # and benign subclasses canonicalise to plain strs in records.
-    class _RaisingStr(str):
-        def __eq__(self, other): raise RuntimeError("boom")
-        def __hash__(self): raise RuntimeError("boom")
-
-    class _LyingStr(str):
-        __hash__ = str.__hash__
-        def __eq__(self, other): return True
-
-    class _UnhashableStr(str):
-        __hash__ = None
-
-    class _BenignStr(str):
-        pass
-
-    for bad in (_RaisingStr("bus"), _LyingStr("napping"), _UnhashableStr("bus")):
-        with pytest.raises(ValueError):
-            fsm_map.readiness("BLOCKED", wait_kind=bad)
-        with pytest.raises(ValueError):
-            fsm_map.persist_state("BLOCKED", wait_kind=bad)
-        with pytest.raises(ValueError):
-            fsm_map.persist_state("BLOCKED", run_state=bad)
-        with pytest.raises(ValueError):
-            fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED", "wait_kind": bad})
-    with pytest.raises(ValueError):
-        fsm_map.readiness(_RaisingStr("BLOCKED"), wait_kind="bus")
-    saved = fsm_map.persist_state("BLOCKED", wait_kind=_BenignStr("bus"))
-    assert saved == {"table_version": "1", "task_state": "BLOCKED", "wait_kind": "bus"}
-    assert type(saved["wait_kind"]) is str
-    assert fsm_map.readiness("BLOCKED", wait_kind=_BenignStr("bus"))["run"] == "waiting_bus"
-    assert fsm_map.persist_state("BLOCKED", run_state=_BenignStr("waiting_bus"))["wait_kind"] == "bus"
+# F-79: wait_kind refinement / exotic-kind tests removed (F-60 features
+# not in production); re-add with F-60 instead of unconditional skips.
 
 
 def test_restore_state_uses_validated_task_state_once():

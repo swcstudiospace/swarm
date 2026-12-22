@@ -1586,13 +1586,12 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        # F-63: untimed warm-up at both sizes, then minima over 9
-        # interleaved runs, so first-call/cache effects cannot flake the
-        # ratio on loaded CI.
+        # F-63/F-80: one untimed warm-up at both sizes, then minima over
+        # 3 interleaved runs (kept small to bound total scan volume).
         _best_seconds(small, 1)
         _best_seconds(big, 1)
         t_small = t_big = float("inf")
-        for _ in range(9):
+        for _ in range(3):
             t_small = min(t_small, _best_seconds(small, 1))
             t_big = min(t_big, _best_seconds(big, 1))
         out = redact_text(big)
