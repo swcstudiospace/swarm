@@ -257,7 +257,9 @@ def test_deadline_exotic_values_and_single_kind_isolation():
         def __eq__(self, other): return True
 
     assert wait_deadline_s("bus", {_HostileKey("plane"): 999.0}) == validated_wait_deadlines()["bus"]
-    assert wait_deadline_s("plane", {_HostileKey("plane"): 999.0}) == 999.0
+    # its lying __hash__ (hash("bus") != hash("plane")) refuses the key as
+    # exotic for its own plain kind too, so the plane default applies
+    assert wait_deadline_s("plane", {_HostileKey("plane"): 999.0}) == validated_wait_deadlines()["plane"]
 
     # F-22: entry-count snapshots canonicalise keys the same way — an
     # unhashable key refuses as E_CONTRACT (never TypeError), an

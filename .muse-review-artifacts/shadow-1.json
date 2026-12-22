@@ -1,10 +1,10 @@
 {
-  "briefHash": "904667f711addee412a04c09745206af3eb7f5d9347f6fb79040392ff57d262d",
+  "briefHash": "17d619d8015aa0cb58c7dafb28c5b73ef3ffb76f074e698a8abe5df1f7023d43",
   "verdict": {
-    "briefHash": "904667f711addee412a04c09745206af3eb7f5d9347f6fb79040392ff57d262d",
+    "briefHash": "17d619d8015aa0cb58c7dafb28c5b73ef3ffb76f074e698a8abe5df1f7023d43",
     "repo": "swcstudiospace/swarm",
-    "pr": 187,
-    "headSha": "80df812291e0d534f37ae3854462816276dfb174",
+    "pr": 192,
+    "headSha": "429430c3cf548e56033b4f41d5222dd37f589aea",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "3 parts across 4 files"
+        "detail": "4 parts across 12 files"
       },
       {
         "stage": "ember",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1797945349048,
-    "signature": "2a16e980bd86733c41d40eea758f55e9d0187d1d7483eae11df0c300985fe7b1"
+    "synthesisAt": 1797969229655,
+    "signature": "655123a3891eb723a5b3d70fc2ca65de46a221ef470dbba404ebf3c2426c6542"
   },
   "panelScore": {
     "score": 4,
@@ -181,10 +181,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 1,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
@@ -205,19 +205,20 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (4 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "swarm/loop_contract.py|correctness|simulate_walk still trusts the caller-supplied registry for known tables only when its entry exactly matches code, but t"
+      "swarm/fsm_map.py|security|Legacy kind-less snapshots collapse a kind-scoped wait back to unsorted 'waiting', where the direct lifecycle contract a",
+      "tests/test_wait_kinds.py|test-quality|Inconsistent hostile-key test expectation vs implementation: _HostileKey('plane') hashes as hash('bus'), so _canonical_w"
     ]
   },
   "perLens": [
@@ -258,7 +259,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-187-80df812291e0",
+    "runId": "ci-swcstudiospace/swarm-192-429430c3cf54",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
