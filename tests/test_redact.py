@@ -1590,14 +1590,18 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
                 times.append(time.perf_counter() - started)
             return times
 
-        _runs(small, 1)  # warm up before measuring
-        small_runs = _runs(small, 3)
-        big_runs = _runs(big, 2)
-        t_small = statistics.mean(small_runs)
-        t_big = statistics.mean(big_runs)
+        _runs(small, 2)  # warm up both sizes before measuring
+        _runs(big, 2)
+        small_runs = _runs(small, 5)
+        big_runs = _runs(big, 3)
+        t_small = min(small_runs)
+        t_big = min(big_runs)
         out = redact_text(big)
         assert max(big_runs) < 3.0, (lead, unit, big_runs)
-        assert t_big / t_small < 9, (lead, unit, t_small, t_big)
+        assert max(small_runs) < 3.0, (lead, unit, small_runs)
+        # 4x size, linear scan: ratio ~4. <6 bounds superlinear blow-up to
+        # <1.5x per doubling; combined with the absolute 3s ceiling above.
+        assert t_big / t_small < 6, (lead, unit, t_small, t_big, small_runs, big_runs)
         assert "hunter2" not in out, (lead, unit)
 
 

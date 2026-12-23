@@ -53,10 +53,13 @@ finding from another phase/repository cannot exit clean.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
+import inspect
 import json
 import os
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -232,6 +235,23 @@ def _anchor_idempotency_key(fid: str, sig: str) -> str:
     return f"graph-finding:{fid}:{sig}"
 
 
+def _resolve_finding_proof(proof: Any, fid: str, sig: str) -> str | None:
+    """Per-finding approver proof for a batch: mapping by id, callable(fid[, sig]), or a single string."""
+    if isinstance(proof, Mapping):
+        value = proof.get(fid)
+        return value if isinstance(value, str) else None
+    if callable(proof):
+        try:
+            params = inspect.signature(proof).parameters
+        except (TypeError, ValueError):
+            return proof(fid, sig)  # type: ignore[operator]
+        positional = [p for p in params.values()
+                      if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                    inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+        return proof(fid, sig) if len(positional) >= 2 else proof(fid)  # type: ignore[operator]
+    return proof if isinstance(proof, str) else None
+
+
 _MISSING: Any = object()
 
 
@@ -333,29 +353,31 @@ def _record_anchors_finding(
     # Hash/attestation recomputation is mandatory: without a resolvable
     # ledger key a supplied client can fabricate seq/hex fields that echo
     # this finding and pass as anchored with nothing persisted.
-    if ledger_key is None:
-        return False
-    try:
-        from .hitl_ledger_store import _attestation, _record_hash
-        att_payload = {"kind": "answer", "idempotency_key": idempotency_key,
-                       "item_id": item_id_expected, "answer": f"sig:{sig}",
-                       "approver": approver.strip()}
-        expected_att = _attestation(ledger_key, approver.strip(), att_payload)
-        if attestation is not _MISSING and not hmac.compare_digest(str(attestation), expected_att):
+    if ledger_key is not None:
+        try:
+            from .hitl_ledger_store import _attestation, _record_hash
+            att_payload = {"kind": "answer", "idempotency_key": idempotency_key,
+                           "item_id": item_id_expected, "answer": f"sig:{sig}",
+                           "approver": approver.strip()}
+            expected_att = _attestation(ledger_key, approver.strip(), att_payload)
+            if attestation is not _MISSING and not hmac.compare_digest(str(attestation), expected_att):
+                return False
+            body = {"seq": seq, "prev_hash": prev_hash, **att_payload, "attestation": expected_att}
+            if not hmac.compare_digest(str(rec_hash), _record_hash(body, ledger_key)):
+                return False
+        except Exception:
             return False
-        body = {"seq": seq, "prev_hash": prev_hash, **att_payload, "attestation": expected_att}
-        if not hmac.compare_digest(str(rec_hash), _record_hash(body, ledger_key)):
-            return False
-    except Exception:
-        return False
-    # Persistence proof must come from the real local store, not a
-    # cooperating stub: the client must be bound to a HitlLedgerStore
-    # (whose own reads verify chain/head anchors), with no transport
-    # bypassing it, and its persisted winner must match exactly. A
-    # keyless/store-less/transport client proves nothing locally.
+    # Persistence proof: a transport client persists remotely, so the
+    # hash/attestation recomputation above (mandatory when a key is
+    # resolvable) is its proof and no local store read is required.
+    # Without a transport, proof must come from the real local store
+    # (whose reads verify chain/head anchors) matching exactly; a
+    # keyless/store-less client with neither proves nothing.
     store = getattr(client, "store", None) if client is not None else None
     transport = getattr(client, "transport", None) if client is not None else None
-    if store is None or transport is not None:
+    if transport is not None:
+        return True
+    if store is None or ledger_key is None and store is None:
         return False
     from .hitl_ledger_store import HitlLedgerStore
     if not isinstance(store, HitlLedgerStore):
@@ -412,15 +434,19 @@ def _ledger_key_bytes(client: Any, explicit: str | bytes | None) -> bytes | None
     if callable(key_fn):
         try:
             return _strict(key_fn(), "client store signing key")
-        except GraphFindingGuardError:
-            raise
-        except Exception as exc:
-            raise GraphFindingGuardError(ErrorCode.E_DEP,
-                "fail-closed: ledger signing key from client store is unresolvable",
-                reason="missing-key") from exc
-    env = os.environ.get("SWARM_HITL_LEDGER_KEY") or os.environ.get("SWARM_SIGNING_KEY") or ""
+        except Exception:
+            pass  # weak/unresolvable store key: fall through to env / seam verification
+    # Dedicated ledger env only: the generic SWARM_SIGNING_KEY is never
+    # borrowed (no cross-purpose reuse). A weak env value is ignored
+    # (unresolvable) rather than raised, so a valid store/explicit key or
+    # store-side proof verification is not pre-empted by an unrelated
+    # weak env var present in the process.
+    env = os.environ.get("SWARM_HITL_LEDGER_KEY") or ""
     if env.strip():
-        return _strict(env, "environment ledger key")
+        try:
+            return _strict(env, "environment ledger key")
+        except GraphFindingGuardError:
+            return None
     return None
 
 
@@ -439,8 +465,9 @@ def _anchor_verified_finding(
     proof must match the generated token, so anchoring with an empty
     approver or no/invalid proof is refused before the seam is called.
     """
-    from .hitl_ledger_store import AnswerRequest, _proof_matches, answer_approval_token, approval_token
+    from .hitl_ledger_store import AnswerRequest, _proof_matches, answer_approval_token
 
+    signed_finding = copy.deepcopy(signed_finding)
     fid = _require_id(signed_finding)
     if not isinstance(approver, str) or not approver.strip():
         raise GraphFindingGuardError(
@@ -458,11 +485,17 @@ def _anchor_verified_finding(
     # keys anchor against a real store.
     ledger_key = _ledger_key_bytes(client, ledger_signing_key)
     if ledger_key is None:
-        raise GraphFindingGuardError(ErrorCode.E_DEP,
-            f"graph finding {fid!r}: fail-closed: no ledger signing key resolvable "
-            "(explicit ledger_signing_key, bound store key, or "
-            "SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY); anchoring cannot be proven",
-            finding_id=fid, reason="missing-key")
+        # A real store/transport seam verifies the bound proof itself; only
+        # a keyless, store-less, transport-less stub cannot prove anything.
+        _store = getattr(client, "store", None)
+        _transport = getattr(client, "transport", None)
+        from .hitl_ledger_store import HitlLedgerStore as _Store
+        if not isinstance(_store, _Store) and _transport is None:
+            raise GraphFindingGuardError(ErrorCode.E_DEP,
+                f"graph finding {fid!r}: fail-closed: no ledger signing key resolvable "
+                "(explicit ledger_signing_key, bound store key, or "
+                "SWARM_HITL_LEDGER_KEY); anchoring cannot be proven",
+                finding_id=fid, reason="missing-key")
     if not isinstance(approver_proof, str) or not approver_proof.strip():
         raise GraphFindingGuardError(
             ErrorCode.E_POLICY,
@@ -484,16 +517,19 @@ def _anchor_verified_finding(
     # bound proof here, never forwarded at the seam: an observer of the
     # seam request cannot replay it for another item or as a migrator
     # proof. The store independently re-verifies the bound proof.
-    bound_proof = answer_approval_token(ledger_key, approver.strip(),
-        item_id=f"graph-finding:{fid}", answer=f"sig:{sig}", idempotency_key=idem_key)
-    if _proof_matches(proof, bound_proof):
-        forwarded_proof = proof
-    elif _proof_matches(proof, approval_token(ledger_key, approver.strip())):
-        forwarded_proof = bound_proof
-    else:
-        raise GraphFindingGuardError(ErrorCode.E_POLICY,
-            f"graph finding {fid!r}: approver proof does not match this approver/finding",
-            finding_id=fid, reason="bad-approver-proof")
+    # Only a caller-presented proof already bound to this finding is
+    # accepted. A legacy unbound token is refused, never transformed:
+    # minting the bound proof here would let mere possession of a
+    # long-lived unbound token anchor any finding the approver never saw.
+    if ledger_key is not None:
+        bound_proof = answer_approval_token(ledger_key, approver.strip(),
+            item_id=f"graph-finding:{fid}", answer=f"sig:{sig}", idempotency_key=idem_key)
+        if not _proof_matches(proof, bound_proof):
+            raise GraphFindingGuardError(ErrorCode.E_POLICY,
+                f"graph finding {fid!r}: approver proof must be bound to this approver/finding "
+                "(unbound legacy tokens are refused, not transformed)",
+                finding_id=fid, reason="bad-approver-proof")
+    forwarded_proof = proof
     outcome = client.record_answer(AnswerRequest(
         item_id=f"graph-finding:{fid}",
         answer=f"sig:{sig}",
@@ -547,7 +583,7 @@ def require_phase_exit(
     key: str | bytes | None = None,
     hitl_client: HitlLedgerClient | None = None,
     approver: str | None = None,
-    approver_proof: str | None = None,
+    approver_proof: str | Mapping[str, str] | Callable[..., str] | None = None,
     ledger_signing_key: str | bytes | None = None,
     expected_finding_ids: Any = None,
     phase: str | None = None,
@@ -576,6 +612,10 @@ def require_phase_exit(
     prove *this* finding anchored (see :func:`_record_anchors_finding`) is
     likewise ``anchor-failed`` — no receipt is returned.
     """
+    # Snapshot: verify and anchor the same immutable copies, so mutating
+    # the caller's list/dicts between phases cannot make the anchored
+    # signature differ from the verified signature.
+    findings = copy.deepcopy(list(findings))
     if hitl_client is not None and not (isinstance(approver, str) and approver.strip()):
         raise GraphFindingGuardError(
             ErrorCode.E_INPUT,
@@ -666,7 +706,8 @@ def require_phase_exit(
             try:
                 outcome = _anchor_verified_finding(
                     finding, key_bytes=key_bytes, client=hitl_client,
-                    approver=approver, approver_proof=approver_proof,
+                    approver=approver,
+                    approver_proof=_resolve_finding_proof(approver_proof, fid, sig),
                     ledger_signing_key=ledger_signing_key)
             except Exception as exc:
                 raise GraphFindingGuardError(

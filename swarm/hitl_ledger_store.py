@@ -353,6 +353,8 @@ def _validate_record(
             raise HitlStoreCorruptError(f"{at}: {name} must be a 64-char hex digest")
     if not isinstance(obj["idempotency_key"], str) or not obj["idempotency_key"]:
         raise HitlStoreCorruptError(f"{at}: idempotency_key must be a non-empty string")
+    if obj["idempotency_key"] != obj["idempotency_key"].strip():
+        raise HitlStoreCorruptError(f"{at}: idempotency_key must be a stripped string")
     base: dict[str, Any] = {
         "seq": seq,
         "prev_hash": obj["prev_hash"],
@@ -421,7 +423,7 @@ def _validate_record(
         value = obj[name]
         if not isinstance(value, str) or not value.strip() or value != value.strip():
             raise HitlStoreCorruptError(f"{at}: {name} must be a non-empty stripped string")
-    if obj["idempotency_key"].startswith("migrate:"):
+    if obj["idempotency_key"].strip().lower().startswith("migrate:"):
         raise HitlStoreCorruptError(f"{at}: answer record must not use a reserved migrate: key")
     if authorized_approvers is not None and obj["approver"] not in authorized_approvers:
         raise HitlStoreCorruptError(f"{at}: approver {obj['approver']!r} is not authorized")
@@ -473,6 +475,7 @@ class HitlLedgerStore:
         )
         self._explicit_migrator = migrator.strip() if migrator is not None else None
         self._explicit_migrator_proof = migrator_proof.strip() if migrator_proof is not None else None
+        self._local = threading.local()
 
     @property
     def _anchor_path(self) -> Path:
@@ -496,6 +499,27 @@ class HitlLedgerStore:
         return _record_hash({"seq": seq, "head": head}, self._key())
 
     def _key(self) -> bytes:
+        pinned = getattr(getattr(self, "_local", None), "key", None)
+        return pinned if pinned is not None else self._resolve_key_uncached()
+
+    @contextmanager
+    def _pinned_signing_key(self) -> Iterator[None]:
+        """Pin one resolved signing key for a whole operation (no mid-call rotation)."""
+        local = getattr(self, "_local", None)
+        if local is None or getattr(local, "key", None) is not None:
+            yield
+            return
+        try:
+            local.key = self._resolve_key_uncached()
+        except Exception:
+            yield  # unpinned: the operation raises its own typed key error at _key()
+            return
+        try:
+            yield
+        finally:
+            local.key = None
+
+    def _resolve_key_uncached(self) -> bytes:
         raw = self._explicit_key
         if raw is None:
             env = os.environ.get("SWARM_HITL_LEDGER_KEY") or os.environ.get("SWARM_SIGNING_KEY") or ""
@@ -578,11 +602,12 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(f"{self.path}: empty chain but genesis marker present and "
                 "head anchor missing (rollback to genesis?)")
         else:
-            # Empty chain with neither sidecar: a genuinely new ledger, or one
-            # pre-created empty by deployment/backup tooling (e.g. `touch`) with
-            # no sidecars. Bootstrap it instead of permanently refusing first
-            # use; surviving sidecars (handled above) still block rollback.
-            self._bootstrap_locked()
+            # Empty chain with neither sidecar on the read path: refuse.
+            # _locked bootstraps only files it just created; a pre-existing
+            # empty file may be a ledger truncated to empty with sidecars
+            # deleted, so bootstrapping here would reset it undetected.
+            raise HitlStoreCorruptError(f"{self.path}: empty chain with no head anchor or "
+                "genesis sidecar (truncated/rollback?)")
 
     def _fsync_dir_locked(self) -> None:
         dir_fd = os.open(str(self.path.parent), os.O_RDONLY)
@@ -678,6 +703,26 @@ class HitlLedgerStore:
                     or (not records and obj["prev_hash"] != _GENESIS)):
                 raise HitlStoreCorruptError(
                     f"{self.path}: pending prefix does not match the bound predecessor chain")
+            # The suffix must be exactly the pending record or its torn
+            # prefix: a single JSON-object line (complete lines must carry
+            # the bound seq/head/prev_hash), never arbitrary trailing
+            # garbage that truncation would silently mask as corruption.
+            suffix = data[obj["start"]:]
+            suffix_core = suffix[:-1] if suffix.endswith(b"\n") else suffix
+            if suffix_core.count(b"\n") > 0 or not suffix_core.lstrip().startswith(b"{"):
+                raise HitlStoreCorruptError(
+                    f"{self.path}: pending suffix is not the bound pending record")
+            if suffix.endswith(b"\n"):
+                try:
+                    suffix_obj = json.loads(suffix_core.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise HitlStoreCorruptError(
+                        f"{self.path}: complete pending suffix is not valid JSON") from exc
+                if not isinstance(suffix_obj, dict) or suffix_obj.get("seq") != obj["seq"] \
+                        or suffix_obj.get("hash") != obj["head"] \
+                        or suffix_obj.get("prev_hash") != obj["prev_hash"]:
+                    raise HitlStoreCorruptError(
+                        f"{self.path}: complete pending suffix does not match the bound record")
             # Re-establish the verified prefix anchor before the destructive
             # truncation: if this write fails the file bytes and pending
             # marker are untouched, so recovery retries on the next read.
@@ -766,6 +811,10 @@ class HitlLedgerStore:
         return records
 
     def _append_locked(self, fh: Any, records: list[HitlRecord], payload: dict[str, Any]) -> HitlRecord:
+        with self._pinned_signing_key():
+            return self._append_locked_impl(fh, records, payload)
+
+    def _append_locked_impl(self, fh: Any, records: list[HitlRecord], payload: dict[str, Any]) -> HitlRecord:
         seq = len(records) + 1
         prev_hash = records[-1].hash if records else _GENESIS
         body = {"seq": seq, "prev_hash": prev_hash, **payload}
@@ -799,29 +848,36 @@ class HitlLedgerStore:
             except OSError:
                 pass  # anchor already committed; next locked read clears the marker
         except BaseException:
-            # Truncate the failed append and restore the previous anchor (the anchor
-            # replace may already have landed before a dir-fsync failure). Best
-            # effort: any leftover is resolved by pending recovery on the next read.
-            try:
-                fh.truncate(start)
-                fh.seek(start)
-                fh.flush()
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
+            # Roll back in crash-safe order: restore the predecessor anchor
+            # FIRST (pending still present, so a crash here recovers via
+            # _recover_pending_locked), then truncate, and clear pending
+            # LAST -- only once anchor and bytes agree. Never clear pending
+            # after a failed step: it is the recovery evidence.
             if appended and records and records[-1] is record:
                 records.pop()
+            anchor_ok = False
             try:
                 if records:
                     self._write_anchor_locked(records[-1])
                 else:
                     self._write_head_locked(0, _GENESIS)
+                anchor_ok = True
             except Exception:
                 pass
+            truncated = False
             try:
-                self._clear_pending_locked()
-            except Exception:
+                fh.truncate(start)
+                fh.seek(start)
+                fh.flush()
+                os.fsync(fh.fileno())
+                truncated = True
+            except OSError:
                 pass
+            if anchor_ok and truncated:
+                try:
+                    self._clear_pending_locked()
+                except Exception:
+                    pass
             raise
         return record
 
@@ -892,6 +948,14 @@ class HitlLedgerStore:
 
     # -- writes (append-only; no update/delete API) --
     def record_answer(
+        self, item_id: str, answer: str, approver: str, idempotency_key: str,
+        *, approver_proof: str | None = None,
+    ) -> HitlDecision:
+        with self._pinned_signing_key():
+            return self._record_answer_impl(
+                item_id, answer, approver, idempotency_key, approver_proof=approver_proof)
+
+    def _record_answer_impl(
         self, item_id: str, answer: str, approver: str, idempotency_key: str,
         *, approver_proof: str | None = None,
     ) -> HitlDecision:
@@ -984,6 +1048,14 @@ class HitlLedgerStore:
         self, ledger: HitlLedger, migrator: str | None = None, *, approver: str | None = None,
         migrator_proof: str | None = None,
     ) -> int:
+        with self._pinned_signing_key():
+            return self._migrate_ledger_impl(
+                ledger, migrator, approver=approver, migrator_proof=migrator_proof)
+
+    def _migrate_ledger_impl(
+        self, ledger: HitlLedger, migrator: str | None = None, *, approver: str | None = None,
+        migrator_proof: str | None = None,
+    ) -> int:
         """Append item snapshots + the gate map from ``ledger``; idempotent, content wins.
 
         Requires an authorized migrator identity — ``migrator``/``approver`` argument, else
@@ -1060,6 +1132,12 @@ class HitlLedgerStore:
                     _validate_record({"seq": len(records) + len(pending) + 1,
                                       "prev_hash": _GENESIS, "hash": "0" * 64, **gates_payload},
                                      at, self._authorized_approvers(), self._key())
+                    known_ids = {r.item_id for r in records if r.kind == "item"} | {i.id for i in ledger.items}
+                    unknown = sorted({x for v in gates.values() for x in v if x not in known_ids})
+                    if unknown:
+                        raise _input(
+                            f"phase_blockers reference unknown items {unknown!r} "
+                            "(gate ids must name migrated items)")
                     pending.append(gates_payload)
                     seen.add(gates_key)
             except HitlStoreCorruptError as exc:

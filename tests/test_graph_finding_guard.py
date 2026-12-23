@@ -28,22 +28,32 @@ def _finding(fid: str = "GQ-1") -> dict:
     return {"id": fid, "severity": "info", "summary": "graph is clean"}
 
 
+def _bound(signed: dict, approver: str = "alice", ledger_key=_LEDGER_KEY) -> str:
+    """Bound approver proof for one specific signed finding (F-50: unbound refused)."""
+    fid, sig = signed["id"], signed["sig"]
+    return answer_approval_token(
+        ledger_key, approver, item_id=f"graph-finding:{fid}",
+        answer=f"sig:{sig}", idempotency_key=f"graph-finding:{fid}:{sig}")
+
+
+def _bound_map(findings, approver: str = "alice", ledger_key=_LEDGER_KEY) -> dict:
+    return {f["id"]: _bound(f, approver, ledger_key) for f in findings}
+
+
 def test_valid_signed_finding_exits_clean():
     signed = sign_finding(_finding(), key=_KEY)
     assert verify_finding(signed, key=_KEY)
     client = _FakeHitlClient()
     receipt = require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice",
-                                 approver_proof=_PROOF, expected_finding_ids=("GQ-1",))
+                                 approver_proof=_bound(signed), expected_finding_ids=("GQ-1",))
     assert receipt.verified_finding_ids == ("GQ-1",)
     assert receipt.anchored is True
-    # Bindings are optional: verify-only exit succeeds unanchored, and
-    # anchoring without an expected set still anchors.
     verify_only = require_phase_exit([signed], key=_KEY)
     assert verify_only.verified_finding_ids == ("GQ-1",) and verify_only.anchored is False
     assert require_phase_exit([signed], key=_KEY, hitl_client=_FakeHitlClient(),
-                              approver="alice", approver_proof=_PROOF).anchored is True
+                              approver="alice", approver_proof=_bound(signed)).anchored is True
     assert require_phase_exit([], key=_KEY, hitl_client=_FakeHitlClient(), approver="alice",
-                              approver_proof=_PROOF, expected_finding_ids=()).verified_finding_ids == ()
+                              approver_proof=_bound(signed), expected_finding_ids=()).verified_finding_ids == ()
 
 
 def test_signing_does_not_mutate_input_and_strips_old_sig():
@@ -102,7 +112,7 @@ def test_env_key_is_the_dedicated_concept(monkeypatch):
     monkeypatch.setenv("SWARM_GRAPH_FINDING_KEY", _KEY.decode())
     signed = sign_finding(_finding())
     assert require_phase_exit([signed], hitl_client=_FakeHitlClient(), approver="alice",
-                              approver_proof=_PROOF, expected_finding_ids=("GQ-1",)).verified_finding_ids == ("GQ-1",)
+                              approver_proof=_bound(signed), expected_finding_ids=("GQ-1",)).verified_finding_ids == ("GQ-1",)
 
 
 class _FakeHitlClient:
@@ -114,8 +124,9 @@ class _FakeHitlClient:
     without delegating therefore correctly fail the anchored proof.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, item_ids: tuple[str, ...] = ("graph-finding:GQ-1", "graph-finding:GQ-2")) -> None:
         import tempfile
+        import weakref
         from pathlib import Path
 
         from swarm.hitl_ledger import HitlItem, HitlLedger
@@ -124,23 +135,36 @@ class _FakeHitlClient:
         self.requests: list[AnswerRequest] = []
         self.decisions: dict[str, HitlDecision] = {}
         self._tmpdir = tempfile.TemporaryDirectory()
+        weakref.finalize(self, self._tmpdir.cleanup)
         self.store = HitlLedgerStore(
             Path(self._tmpdir.name) / "ledger.jsonl", signing_key=_LEDGER_KEY,
             authorized_approvers={"alice", "bob"})
         self._HitlItem = HitlItem
         self._HitlLedger = HitlLedger
+        # Mirror production: items must pre-exist before the guard anchors.
+        self.pre_migrate_items(item_ids)
 
-    def record_answer(self, request: AnswerRequest) -> HitlDecision:
-        self.requests.append(request)
-        # The seam requires the item to pre-exist: migrate an OPEN snapshot
-        # for it (idempotent for identical content), then answer via store.
+    def close(self) -> None:
+        self._tmpdir.cleanup()
+
+    def pre_migrate_items(self, item_ids) -> None:
+        if not item_ids:
+            return
         ledger = self._HitlLedger(items=[self._HitlItem(
-            id=request.item_id, phase="phase", header="h", question="q", why="w",
-            options=[], default="", blocking=False)], phase_blockers={})
+            id=i, phase="phase", header="h", question="q", why="w",
+            options=[], default="", blocking=False) for i in item_ids], phase_blockers={})
         self.store.migrate_ledger(ledger, migrator="alice",
                                   migrator_proof=migrate_approval_token(
                                       _LEDGER_KEY, "alice",
                                       ledger_digest=ledger_content_digest(ledger)))
+
+    def pre_migrate_item(self, item_id: str) -> None:
+        self.pre_migrate_items((item_id,))
+
+    def record_answer(self, request: AnswerRequest) -> HitlDecision:
+        self.requests.append(request)
+        # No auto-migration: delegate to the store exactly like the real
+        # HitlLedgerClient, so unknown items fail as in production.
         decision = self.store.record_answer(
             request.item_id, request.answer, request.approver, request.idempotency_key,
             approver_proof=request.approver_proof)
@@ -152,7 +176,7 @@ def test_verified_findings_anchor_through_hitl_client_seam():
     signed = sign_finding(_finding(), key=_KEY)
     client = _FakeHitlClient()
     receipt = require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice",
-                                 approver_proof=_PROOF, expected_finding_ids=("GQ-1",))
+                                 approver_proof=_bound(signed), expected_finding_ids=("GQ-1",))
     assert receipt.anchored is True
     assert len(client.requests) == 1
     request = client.requests[0]
@@ -183,15 +207,17 @@ def test_fabricated_record_against_empty_store_is_not_anchored():
                                    client=client) is False
 
 
-def test_preexisting_empty_ledger_file_is_bootstrapped(tmp_path):
-    """F-42: an empty file pre-created with no sidecars initializes on first use."""
-    from swarm.hitl_ledger_store import HitlLedgerStore
+def test_preexisting_empty_ledger_file_is_refused(tmp_path):
+    """F-53: a pre-existing empty file with no sidecars may be a truncated
+    ledger whose sidecars were deleted; the read path must refuse, not
+    bootstrap it as fresh. (Files _locked itself just created bootstrap.)"""
+    from swarm.hitl_ledger_store import HitlLedgerStore, HitlStoreCorruptError
 
     path = tmp_path / "ledger.jsonl"
     path.touch()
     store = HitlLedgerStore(path, signing_key=_LEDGER_KEY, authorized_approvers={"alice"})
-    assert store.get_answer("graph-finding:GQ-1") is None
-    assert store._anchor_path.is_file()
+    with pytest.raises(HitlStoreCorruptError):
+        store.get_answer("graph-finding:GQ-1")
 
 
 def test_anchor_requires_verified_signed_finding_and_approver():
@@ -234,7 +260,7 @@ def test_partial_anchoring_failure_names_anchored_ids():
     client = _FailSecondClient()
     with pytest.raises(GraphFindingGuardError) as excinfo:
         require_phase_exit(findings, key=_KEY, hitl_client=client, approver="alice",
-                           approver_proof=_PROOF, expected_finding_ids=("GQ-1", "GQ-2"))
+                           approver_proof=_bound_map(findings), expected_finding_ids=("GQ-1", "GQ-2"))
     assert excinfo.value.reason == "anchor-failed"
     assert excinfo.value.finding_id == "GQ-2"
     assert excinfo.value.anchored_finding_ids == ("GQ-1",)
@@ -263,7 +289,7 @@ class _StaleRecordClient(_FakeHitlClient):
 def test_empty_batch_is_never_anchored():
     client = _FakeHitlClient()
     receipt = require_phase_exit([], key=_KEY, hitl_client=client, approver="alice",
-                                 approver_proof=_PROOF, expected_finding_ids=())
+                                 approver_proof=_PROOF, expected_finding_ids=())  # no findings: proof unused
     assert receipt.anchored is False
     assert client.requests == []
 
@@ -275,7 +301,7 @@ def test_unproven_anchor_outcomes_refuse_phase_exit():
     for client in (_NoRecordClient(), _StaleRecordClient()):
         with pytest.raises(GraphFindingGuardError) as excinfo:
             require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice",
-                               approver_proof=_PROOF, expected_finding_ids=("GQ-1",))
+                               approver_proof=_bound(signed), expected_finding_ids=("GQ-1",))
         assert excinfo.value.reason == "anchor-failed"
         assert excinfo.value.finding_id == "GQ-1"
         assert excinfo.value.anchored_finding_ids == ()
@@ -307,7 +333,7 @@ def test_unbound_anchor_outcomes_are_not_proof():
     for client in (_BareTrueClient(), _StatusStringClient(), _FlagOnlyClient()):
         with pytest.raises(GraphFindingGuardError) as excinfo:
             require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice",
-                               approver_proof=_PROOF, expected_finding_ids=("GQ-1",))
+                               approver_proof=_bound(signed), expected_finding_ids=("GQ-1",))
         assert excinfo.value.reason == "anchor-failed"
         assert excinfo.value.anchored_finding_ids == ()
 
@@ -342,7 +368,7 @@ def test_expected_ids_bind_completeness():
         require_phase_exit(findings, key=_KEY, expected_finding_ids=("GQ-1",))
     assert excinfo.value.reason == "incomplete-findings"
     receipt = require_phase_exit(findings, key=_KEY, hitl_client=_FakeHitlClient(), approver="alice",
-                                 approver_proof=_PROOF, expected_finding_ids=("GQ-2", "GQ-1"))
+                                 approver_proof=_bound_map(findings), expected_finding_ids=("GQ-2", "GQ-1"))
     assert receipt.verified_finding_ids == ("GQ-1", "GQ-2")
 
 
@@ -353,7 +379,7 @@ def test_phase_and_repository_binding():
     signed = sign_finding(body, key=_KEY)
     receipt = require_phase_exit([signed], key=_KEY, phase="build", repository="swarm",
                                  hitl_client=_FakeHitlClient(), approver="alice",
-                                 approver_proof=_PROOF, expected_finding_ids=("GQ-1",))
+                                 approver_proof=_bound(signed), expected_finding_ids=("GQ-1",))
     assert receipt.verified_finding_ids == ("GQ-1",)
     with pytest.raises(GraphFindingGuardError) as excinfo:
         require_phase_exit([signed], key=_KEY, phase="release")
@@ -378,13 +404,13 @@ def test_anchor_signed_finding_validates_approver_and_generates_proof():
     with pytest.raises(GraphFindingGuardError) as excinfo:
         anchor_signed_finding(signed, client=client, approver="alice", key=_KEY)
     assert excinfo.value.reason == "bad-approver-proof"
-    anchor_signed_finding(signed, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
-    # The legacy unbound caller proof is transformed, never forwarded at
-    # the seam: the store only ever sees the proof bound to this finding.
-    assert client.requests[0].approver_proof == answer_approval_token(
-        _LEDGER_KEY, "alice", item_id="graph-finding:GQ-1",
-        answer=f"sig:{signed['sig']}",
-        idempotency_key=f"graph-finding:GQ-1:{signed['sig']}")
+    # F-50: the legacy unbound token is refused, never transformed/minted.
+    with pytest.raises(GraphFindingGuardError) as unbound_exc:
+        anchor_signed_finding(signed, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
+    assert unbound_exc.value.reason == "bad-approver-proof"
+    assert client.requests == []
+    anchor_signed_finding(signed, client=client, approver="alice", approver_proof=_bound(signed), key=_KEY)
+    assert client.requests[0].approver_proof == _bound(signed)
     assert client.requests[0].approver_proof != _PROOF
     # A bogus proof is refused typed by the guard before the seam is called.
     with pytest.raises(GraphFindingGuardError) as excinfo:
@@ -414,13 +440,13 @@ def test_idempotency_key_uses_full_signature_and_distinguishes_resigned():
         {"id": "GQ-1", "severity": "info", "summary": "changed"}, key=_KEY)
     assert first["sig"] != resigned["sig"]
     client = _FakeHitlClient()
-    anchor_signed_finding(first, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
+    anchor_signed_finding(first, client=client, approver="alice", approver_proof=_bound(first), key=_KEY)
     # A resigned finding is a different answer for the same item: the real
     # store's exactly-one rule refuses it on this client, so use a fresh
     # client to observe its distinct idempotency key.
     resigned_client = _FakeHitlClient()
-    anchor_signed_finding(resigned, client=resigned_client, approver="alice", approver_proof=_PROOF, key=_KEY)
-    anchor_signed_finding(first, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
+    anchor_signed_finding(resigned, client=resigned_client, approver="alice", approver_proof=_bound(resigned), key=_KEY)
+    anchor_signed_finding(first, client=client, approver="alice", approver_proof=_bound(first), key=_KEY)
     keys = [client.requests[0].idempotency_key, resigned_client.requests[0].idempotency_key,
             client.requests[1].idempotency_key]
     assert keys[0] == f"graph-finding:GQ-1:{first['sig']}"
@@ -452,21 +478,16 @@ def test_anchoring_with_separated_ledger_key(tmp_path):
     signed = sign_finding(_finding(), key=_KEY)
     client = _FakeHitlClient()
     receipt = require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice",
-                                 approver_proof=approval_token(ledger_key, "alice"),
+                                 approver_proof=_bound(signed, ledger_key=ledger_key),
                                  expected_finding_ids=("GQ-1",),
                                  ledger_signing_key=ledger_key)
     assert receipt.anchored is True
-    # Legacy caller proof is transformed to the finding-bound proof at the seam.
-    assert client.requests[0].approver_proof == answer_approval_token(
-        ledger_key, "alice", item_id="graph-finding:GQ-1",
-        answer=f"sig:{signed['sig']}",
-        idempotency_key=f"graph-finding:GQ-1:{signed['sig']}")
+    assert client.requests[0].approver_proof == _bound(signed, ledger_key=ledger_key)
     assert client.requests[0].approver_proof != approval_token(ledger_key, "alice")
     assert client.requests[0].approver_proof != approval_token(_KEY, "alice")
-    # Caller-supplied proof minted under the ledger key also anchors.
     client2 = _FakeHitlClient()
     anchor_signed_finding(signed, client=client2, approver="alice", key=_KEY,
-                          approver_proof=approval_token(ledger_key, "alice"))
+                          approver_proof=_bound(signed, ledger_key=ledger_key))
     assert len(client2.requests) == 1
     # Padded ledger keys are the same key in the store and in tokens.
     store = HitlLedgerStore(tmp_path / "ledger.jsonl", signing_key=b"  " + ledger_key + b"\n")
