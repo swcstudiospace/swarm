@@ -1577,7 +1577,7 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     def _per_pass(text: str, runs: int) -> tuple[float, str]:
         # CPU time (immune to a busy host's neighbours) of one pass,
         # measured as the best of `runs` batches. A batch repeats the
-        # scan until it spans >= 20 ms of CPU time, so a few-ms pass is
+        # scan until it spans >= 50 ms of CPU time, so a few-ms pass is
         # never compared as a jitter-dominated single shot: dividing
         # the batch by its repetitions gives a per-pass baseline whose
         # noise is small next to the 2x headroom between the linear
@@ -1589,7 +1589,7 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
             started = time.process_time()
             for _ in range(reps):
                 redact_text(text)
-            if time.process_time() - started >= 0.02:
+            if time.process_time() - started >= 0.05:
                 break
             reps *= 2
         best = float("inf")
@@ -1604,9 +1604,10 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (500_000 // len(unit))
         big = lead + unit * (2_000_000 // len(unit)) + "\npassword=hunter2"
-        redact_text(small)  # untimed warm-up: never inflate the t_small baseline
+        redact_text(small)  # untimed warm-ups for both sizes: never
+        redact_text(big)  # inflate either baseline with first-pass costs
         t_small, _ = _per_pass(small, runs=3)
-        t_big, out = _per_pass(big, runs=2)
+        t_big, out = _per_pass(big, runs=3)
         # Pure ratio guard (see _per_pass): 4x input must cost < 8x, far
         # under the 16x a quadratic scan costs. The absolute ceiling is
         # the same 3 s CPU bound the other 1 MB linear scans use.

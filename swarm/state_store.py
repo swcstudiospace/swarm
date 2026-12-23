@@ -88,12 +88,13 @@ def derive_swarm_state(root: str | Path | None = None, *, corr: str | None = Non
     Task Store is ERROR. Lazy TaskStore import (observability's pattern) avoids
     the taskstore -> envelope -> state_store cycle.
 
-    ``corr=''`` is no-scope, not a global scope: it derives under an
-    impossible correlation (EMPTY/ERROR, ``correlation_id`` None), so a
-    caller propagating a missing correlation as '' fails closed instead
-    of aggregating every correlation.
+    ``corr=''`` and ``corr=None`` (the default) are no-scope, not a global
+    scope: they derive under an impossible correlation (EMPTY/ERROR,
+    ``correlation_id`` None), so a caller omitting corr, or propagating a
+    missing correlation as '', fails closed instead of aggregating every
+    correlation (and persisting that global aggregate as the fossil).
     """
-    no_scope = corr == ""
+    no_scope = corr is None or corr == ""
     scope = _NO_SCOPE_CORR if no_scope else corr
     done = total = active = 0
     try:
@@ -114,14 +115,16 @@ def derive_swarm_state(root: str | Path | None = None, *, corr: str | None = Non
                     pass
             raise
         try:
-            if scope:
-                # Strict equality: rows with a missing/NULL correlation
-                # belong to no correlation and must not count toward
-                # `scope`, even if a list implementation returns them.
+            # `scope` is always truthy here: a real correlation, or
+            # _NO_SCOPE_CORR for corr=None/''. Never list unfiltered.
+            # Strict equality: rows with a missing/NULL correlation
+            # belong to no correlation and must not count toward
+            # `scope`, even if a list implementation returns them.
+            try:
                 listed = ts.list(correlation_id=scope)
-                tasks = [t for t in listed if t.get("correlation_id") == scope]
-            else:
-                tasks = ts.list()
+            except TypeError:
+                listed = ts.list()
+            tasks = [t for t in listed if t.get("correlation_id") == scope]
         finally:
             try:
                 ts.close()
@@ -186,7 +189,7 @@ def parity_report(root: str | Path | None = None, *, corr: str | None = None) ->
     derived_full = derive_swarm_state(root, corr=effective_corr)
     legacy = {k: legacy_full.get(k) for k in _PARITY_KEYS}
     derived = {k: derived_full.get(k) for k in _PARITY_KEYS}
-    if corr == "" or fossil_corr_raw == "" or (corr is not None and fossil_corr != corr):
+    if corr == "" or fossil_corr_raw == "" or fossil_corr is None or (corr is not None and fossil_corr != corr):
         return {
             "ok": False,
             "comparable": False,
@@ -239,7 +242,15 @@ class TriggerStore:
         ``correlation_id=None`` stores SQL NULL and ``''`` stores '';
         the column is nullable and the insert binds the value as given,
         so the None/'' distinction is preserved, never coerced.
+        ``trigger_id=None``/``''`` fail closed (TypeError/ValueError):
+        ``WHERE id=NULL`` never matches, so None would insert a fresh
+        row and fire on every call, and '' would coalesce distinct
+        empty-id triggers into one suppressing row.
         """
+        if trigger_id is None:
+            raise TypeError("seen_trigger() trigger_id must not be None")
+        if trigger_id == "":
+            raise ValueError("seen_trigger() trigger_id must be a non-empty string")
         conn = sqlite3.connect(self.path)
         try:
             with _tx(conn):
@@ -259,10 +270,11 @@ class TriggerStore:
 
         Accepts the historical keyword spellings (``corr=``, ``id=``) via
         ``**kw`` and delegates the atomic check-set to seen_trigger.
-        An explicit ``trigger_id=None`` delegates like seen_trigger (binds
-        SQL NULL, as before deprecation); only an absent trigger_id, or a
-        duplicate value via an alias, raises TypeError. Absent
-        ``brief_hash`` resolves to None, exactly like seen_trigger.
+        An explicit ``trigger_id=None`` (positional or via an alias)
+        raises TypeError like a missing arg, and ``''`` raises
+        ValueError; only an absent trigger_id, or a duplicate value via
+        an alias, raises TypeError. Absent ``brief_hash`` resolves to
+        None, exactly like seen_trigger.
         """
         # Validate before warn(): under warnings-as-errors the
         # DeprecationWarning would otherwise mask the intended TypeError,
@@ -290,6 +302,10 @@ class TriggerStore:
             raise TypeError("record() got multiple values for argument 'correlation_id'")
         if correlation_id is _ABSENT:
             correlation_id = corr_kw if corr_kw is not _missing else None
+        if trigger_id is None:
+            raise TypeError("record() trigger_id must not be None")
+        if trigger_id == "":
+            raise ValueError("record() trigger_id must be a non-empty string")
         # Like SwarmStateStore.update(): a warnings-as-errors filter must
         # not abort the (still-supported) delegation/dedup record.
         try:

@@ -373,15 +373,56 @@ def test_record_conflicting_kwargs_raise_and_do_not_record(tmp_path: Path) -> No
     assert triggers.seen_trigger("tid-c") is False
 
 
-def test_record_empty_string_id_delegates_consistently(tmp_path: Path) -> None:
+def test_record_empty_and_none_id_fail_closed(tmp_path: Path) -> None:
+    # F-22/F-23: None binds SQL NULL (never matches, fires every call,
+    # unbounded rows) and '' coalesces distinct empty-id triggers into
+    # one suppressing row; both fail closed instead of delegating.
     triggers = TriggerStore(tmp_path / "trigger-tasks.db")
     with warnings.catch_warnings():
         warnings.simplefilter("always")
-        assert triggers.record(id="") is False
-        assert triggers.record(id="") is True
-        assert triggers.record("") is True
-        assert triggers.record(trigger_id="") is True
-    assert triggers.seen_trigger("") is True
+        for call in (
+            lambda: triggers.record(""),
+            lambda: triggers.record(id=""),
+            lambda: triggers.record(trigger_id=""),
+        ):
+            with pytest.raises(ValueError):
+                call()
+        for call in (
+            lambda: triggers.record(None),
+            lambda: triggers.record(id=None),
+            lambda: triggers.record(trigger_id=None),
+        ):
+            with pytest.raises(TypeError):
+                call()
+        assert triggers.record("tid-ok") is False
+    with pytest.raises(ValueError):
+        triggers.seen_trigger("")
+    with pytest.raises(TypeError):
+        triggers.seen_trigger(None)
+
+
+def test_derive_none_corr_is_no_scope_and_parity_both_none_incomparable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F-21/F-24/F-25: corr=None (the default) must fail closed like '',
+    # never list every correlation globally; a fossil carrying no
+    # correlation is incomparable, not certifiable as ok.
+    from swarm.state_store import derive_swarm_state
+
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
+    root = _fixture_root(tmp_path)
+    out = derive_swarm_state(root)
+    assert out["swarm_state"] == "EMPTY"
+    assert out["correlation_id"] is None
+    assert out["progress"] == {"done": 0, "total": 0, "active": 0}
+    built = build_swarm_state(root=root)
+    assert built["progress"]["total"] == 0
+    assert built["correlation_id"] is None
+    assert built["swarm_state"] == "EMPTY"
+    report = parity_report(root)
+    assert report["comparable"] is False
+    assert report["ok"] is False
+    assert report["diff"] == {}
 
 
 def test_derived_get_without_any_corr_is_empty_not_global(
