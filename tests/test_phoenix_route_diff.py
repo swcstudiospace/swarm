@@ -322,12 +322,26 @@ def phoenix_routes() -> set[tuple[str, str]]:
     if endpoint_state:
         raise AssertionError("unterminated Elixir literal in endpoint.ex cannot be inventoried")
     endpoint_aliases = _elixir_aliases(endpoint_code)
+    # F-58: endpoint.ex/router.ex are known files, not exempt files. A
+    # second module defined in endpoint.ex (e.g. a Plug.Router) must be
+    # inventoried/rejected here too; a second `defmodule` in either
+    # primary file is therefore rejected outright, regardless of use.
+    for _f, _code, _label in ((ENDPOINT, endpoint_code, "endpoint.ex"), (ROUTER, "\n".join(_code_only(r) for r in ROUTER.read_text().splitlines()), "router.ex")):
+        if len(re.findall(r"\bdefmodule\b", _code)) != 1:
+            raise AssertionError(f"unparsed extra module definition in {_label} serves routes outside router.ex/endpoint.ex inventory: {[l.strip() for l in _code.splitlines() if 'defmodule' in l]!r}")
     for raw, code in zip(endpoint_lines, endpoint_code.splitlines()):
         if re.search(r'\bsocket\s+""', code):
             _add_route(routes, ("WS", _canon(_extract_quoted(raw), "/api")))
     for plug_m in re.finditer(r"\bplug\b", endpoint_code):
         rest = endpoint_code[plug_m.end() :]
-        _cap = re.match(rf"\s*\(?\s*(?:\{{\s*)?\s*&?\s*({_MODULE})\s*\.\s*[a-z_]\w*\s*/\s*\d+", rest) or re.match(rf"\s*\(?\s*(?:\{{\s*)?\s*({_MODULE}|:\w+)\b", rest)
+        # F-58: every capture/dotted-call plug is uninventoriable, even
+        # `&Plug.RequestId.call/2` or `&SwarmControl.Router.call/2`
+        # (any function/arity may wrap another plug) and variable
+        # captures `&req.call/2`. Only a plain module/atom plug (or a
+        # plain-module tuple plug) can be inventoried.
+        if re.match(r"\s*\(?\s*(?:\{\s*)?\s*&", rest) or re.match(rf"\s*\(?\s*(?:\{{\s*)?\s*(?:{_MODULE}|[a-z_]\w*)\s*\.\s*[a-z_]\w*\s*/\s*\d+", rest):
+            raise AssertionError(f"unparsed plug form in endpoint.ex serves routes outside router.ex (variable/dynamic/capture plugs cannot be inventoried): {rest.strip()[:60]!r}")
+        _cap = re.match(rf"\s*\(?\s*(?:\{{\s*)?\s*({_MODULE}|:\w+)\b", rest)
         if not _cap:
             raise AssertionError(f"unparsed plug form in endpoint.ex serves routes outside router.ex (variable/dynamic/capture plugs cannot be inventoried): {rest.strip()[:60]!r}")
         captured = _cap.group(1)
@@ -536,9 +550,21 @@ def _rust_production(text: str, text_masked: str) -> tuple[str, str]:
         # Parse the original slice (same indices as masked): masked text
         # blanks string literals, which would drop cfg values entirely.
         _expr = text[m.end() : expr_end]
-        if _cfg_tokens(_expr) is None:
+        _toks = _cfg_tokens(_expr)
+        if _toks is None:
             raise AssertionError(f"unparseable #[cfg({_expr.strip()})] in Rust source; cannot tell test-only from production items")
-        if _cfg_provably_false(_expr):
+        # F-59: indeterminate cfg (unknown atoms) is fail-closed by
+        # refusing to inventory: keeping/excising it would make counts
+        # depend on the build's features/platform rather than source.
+        try:
+            _val, _consumed = _cfg_parse(_toks, 0)
+        except (IndexError, RecursionError, ValueError) as _exc:
+            raise AssertionError(f"unparseable #[cfg({_expr.strip()})] in Rust source; cannot tell test-only from production items") from _exc
+        if _consumed != len(_toks):
+            raise AssertionError(f"unparseable #[cfg({_expr.strip()})] in Rust source; cannot tell test-only from production items")
+        if _val is None:
+            raise AssertionError(f"indeterminate #[cfg({_expr.strip()})] in Rust source depends on unknown cfg atoms (features/platform) under test=False; make it provably production/test-only instead of guessing its extent")
+        if _val is False:
             starts.append(m.start())
     for m in re.finditer(r"\bcfg_attr\s*\(", text_masked):
         _depth, _end = 0, None
@@ -607,7 +633,13 @@ def rust_routes() -> set[tuple[str, str]]:
     prod = "\n".join(prod_parts)
     masked = "\n".join(masked_parts)
     _hidden = r"(?:route_service|nest_service|fallback_service|route|nest|fallback|merge|routes)"
-    if re.search(rf"::\s*{_hidden}\b", masked):
+    # F-60: UFCS in every spelling: plain/aliased/fully-qualified
+    # (`R::route`, `axum::routing::route_service`), angle-qualified
+    # (`<Router>::route`, `<Router as Trait>::merge`), and turbofish
+    # (`Router::<S>::route`), with whitespace/newlines around segments,
+    # as a call or a method-value (`let f = Router::merge;`).
+    _ufcs = rf"(?:::|>\s*::)\s*(?:<\s*[^;{{}}]*>\s*::\s*)?{_hidden}\b"
+    if re.search(_ufcs, masked):
         raise AssertionError("unparsed axum UFCS registration (Router::route / Router::route_service / Router::nest / Router::merge / ... call or method-value binding such as `let add = Router::route;`) hides routes from this inventory and is not segment-checked; use .route(...) in the served builder")
     if re.search(r"::\s*router\s*\(", masked):
         raise AssertionError("unparsed axum ::router(...) construction hides routes from this inventory; register them with .route(...) in a scanned crate source file")
@@ -841,11 +873,19 @@ def test_extra_module_use_paren_plug_router_raises(monkeypatch, tmp_path):
 
 
 def test_rust_production_keeps_cfg_true_when_not_test():
-    src = '#[cfg(any(not(test), test))] fn add_extra(r: Router) -> Router { r.route("/admin", post(h)) }\n#[cfg(any(test, unix))] fn a() { .route("/keep", get(h)); }\n#[cfg(all(test, unix))] fn b() { .route("/drop", get(h)); }\n#[cfg(not(test))] fn c() { .route("/keep2", get(h)); }'
+    src = '#[cfg(any(not(test), test))] fn add_extra(r: Router) -> Router { r.route("/admin", post(h)) }\n#[cfg(all(test, unix))] fn b() { .route("/drop", get(h)); }\n#[cfg(not(test))] fn c() { .route("/keep2", get(h)); }'
     prod, masked = _rust_production(src, _rust_masked(src))
-    assert "/admin" in prod and "/keep" in prod and "/keep2" in prod
+    assert "/admin" in prod and "/keep2" in prod
     assert "/drop" not in prod
-    assert masked.count(".route") == 3
+    assert masked.count(".route") == 2
+    # F-59: indeterminate cfg (unknown atoms, here `unix`) is refused.
+    for expr in ("any(test, unix)", 'feature = "x"', 'not(feature = "x")', 'any(test, feature = "x")'):
+        try:
+            _rust_production(f'#[cfg({expr})] fn a() {{ .route("/x", get(h)); }}', _rust_masked(f'#[cfg({expr})] fn a() {{ .route("/x", get(h)); }}'))
+        except AssertionError as e:
+            assert "indeterminate" in str(e)
+        else:
+            raise AssertionError(f"indeterminate cfg was not rejected: {expr}")
 
 
 def test_rust_production_cfg_string_values_are_not_bare_test():
@@ -857,11 +897,20 @@ def test_rust_production_cfg_string_values_are_not_bare_test():
     assert _cfg_provably_false('all(feature = "x test", unix)') is False
     assert _cfg_provably_false('any(not(feature = "test"), test)') is False
     assert _cfg_provably_false('all(test, feature = "x")') is True
-    src = '#[cfg(feature = "test")] fn a() { .route("/keep-feat", get(h)); }\n#[cfg(all(feature = "x test", unix))] fn b() { .route("/keep-leak", get(h)); }\n#[cfg(any(test, feature = "x"))] fn c() { .route("/keep-any", get(h)); }\n#[cfg(all(test, feature = "x"))] fn d() { .route("/drop-all-test", get(h)); }'
+    # F-59: unknown-feature cfgs are indeterminate (None) and refused
+    # rather than kept; only provably-false all(test, ...) excises.
+    src = '#[cfg(all(test, feature = "x"))] fn d() { .route("/drop-all-test", get(h)); }\n.route("/keep", get(h))'
     prod, masked = _rust_production(src, _rust_masked(src))
-    assert "/keep-feat" in prod and "/keep-leak" in prod and "/keep-any" in prod
-    assert "/drop-all-test" not in prod
-    assert masked.count(".route") == 3
+    assert "/drop-all-test" not in prod and "/keep" in prod
+    assert masked.count(".route") == 1
+    for expr in ('feature = "test"', 'all(feature = "x test", unix)'):
+        s = f'#[cfg({expr})] fn a() {{ .route("/x", get(h)); }}'
+        try:
+            _rust_production(s, _rust_masked(s))
+        except AssertionError as e:
+            assert "indeterminate" in str(e)
+        else:
+            raise AssertionError(f"indeterminate cfg was not rejected: {expr}")
 
 
 def test_code_only_question_char_literals_do_not_desync():
@@ -890,6 +939,26 @@ def test_endpoint_capture_plug_raises(monkeypatch, tmp_path):
         assert "plug" in str(e)
     else:
         raise AssertionError("capture plug &ExtraRouter.call/2 was not rejected")
+    # F-58: captures of allowed modules and variable captures raise too.
+    for plug_line in ("plug &Plug.RequestId.call/2", "plug &Plug.RequestId.evil/2", "plug &req.call/2", "plug Plug.RequestId.call/2", "plug {&SwarmControl.Router.call/2, []}"):
+        _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', f"defmodule E do\n  {plug_line}\n  plug SwarmControl.Router\nend\n")
+        try:
+            phoenix_routes()
+        except AssertionError as e:
+            assert "plug" in str(e)
+        else:
+            raise AssertionError(f"capture/dotted plug was not rejected: {plug_line}")
+
+
+def test_endpoint_second_plug_router_module_raises(monkeypatch, tmp_path):
+    # F-58: a second Plug.Router module inside endpoint.ex itself.
+    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', "defmodule E do\n  use Phoenix.Endpoint, otp_app: :x\n  plug SwarmControl.Router\nend\ndefmodule Extra do\n  use Plug.Router\n  get \"/evil\", C, :x\nend\n")
+    try:
+        phoenix_routes()
+    except AssertionError as e:
+        assert "plug" in str(e) or "module" in str(e) or "router" in str(e).lower()
+    else:
+        raise AssertionError("second Plug.Router module in endpoint.ex was not rejected")
 
 
 def test_rust_production_unbalanced_cfg_and_cfg_attr_test_raise():

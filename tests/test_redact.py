@@ -1576,16 +1576,24 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (500_000 // len(unit))
         big = lead + unit * (2_000_000 // len(unit)) + "\npassword=hunter2"
-        _timed(small)
-        _timed(big)  # warm up both paths; big's warmup exercises its trailing password scan
-        t_small = min(_timed(small) for _ in range(2))
-        t_big = min(_timed(big) for _ in range(2))
+        for _ in range(2):
+            _timed(small)
+            _timed(big)  # warm up both paths; big's warmup exercises its trailing password scan
+        # Interleaved best-of-3 (F-62): neighbour preemption between the
+        # small/big blocks cannot systematically inflate one side, and
+        # several warmups remove fixed-overhead/cache-warmup distortion
+        # of t_small that made a ratio-only check flaky at small sizes.
+        t_small = float("inf")
+        t_big = float("inf")
+        for _ in range(3):
+            t_small = min(t_small, _timed(small))
+            t_big = min(t_big, _timed(big))
         out = redact_text(big)
-        # Scaling check, not a wall-clock cap: 4x the input must not cost
-        # 16x the time (quadratic). Sizes keep both timings well above
-        # any timer floor (no max() floor that would mask a ratio), and
-        # symmetric best-of-2 keeps the ratio load-insensitive.
-        assert t_big / t_small < 9, (lead, unit, t_small, t_big)
+        # Ratio (4x input must not cost ~16x/quadratic) PLUS an absolute
+        # cap, so a uniformly slow linear regression cannot pass on ratio
+        # alone; the cap is generous enough for a loaded CI runner.
+        assert t_big < 5.0, (lead, unit, t_small, t_big)
+        assert t_big / t_small < 7, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
