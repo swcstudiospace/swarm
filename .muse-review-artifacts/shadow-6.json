@@ -1,0 +1,292 @@
+{
+  "briefHash": "25d729eb41a9a50a988e7a4da4c8fbc21b385bc67e11f83ffa68dd095460438a",
+  "verdict": {
+    "briefHash": "25d729eb41a9a50a988e7a4da4c8fbc21b385bc67e11f83ffa68dd095460438a",
+    "repo": "swcstudiospace/swarm",
+    "pr": 199,
+    "headSha": "c5e9f90cca1fda15334ea13933908212da95520d",
+    "round": 6,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 199,
+        "headSha": "c5e9f90cca1fda15334ea13933908212da95520d",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/state_store.py"
+        },
+        "title": "Derived-mode mismatched/no-scope reads protect swarm_state/progress/correlation_id but preserve all non-_FOSSIL_STATE_KEYS fossil extras verbatim, including consolidated_metrics (another correlation's",
+        "body": "Derived-mode mismatched/no-scope reads protect swarm_state/progress/correlation_id but preserve all non-_FOSSIL_STATE_KEYS fossil extras verbatim, including consolidated_metrics (another correlation's done/total/completion) and slice_id/subagent_id/task_slice. parity_report only compares swarm_state/correlation_id/progress, so it can certify the fossil as parity-ok while those extras disagree with the derived view, and legacy mode (the default) still returns the single global fossil verbatim for any requested corr.\n\nChain: 1. build_swarm_state(corr=A) for a completed attacker/buggy correlation A persists its state, progress and extras (consolidated_metrics at 100%, slice_id/subagent_id for A) into the single global swarm-state.json fossil via store.update(). 2. In default legacy mode, a victim reader calling get(corr=B) receives A's fossil verbatim regardless of B. 3. Operators flip SWARM_STATE_SOURCE=derived believing mismatched reads are now scoped; parity_report(corr=A) report ok/comparable because _PARITY_KEYS excludes consolidated_metrics and slice/subagent extras, so the poisoned extras are never flagged. 4. In derived mode get(corr=B) (or get(corr='')) returns {**extras, **derive_swarm_state(corr=B)}: progress correctly shows B EMPTY/incomplete, but consolidated_metrics still encodes A's 100% completion and slice/subagent identity survives. 5. A downstream consumer gating or attributing work on consolidated_metrics.completion or slice/subagent_id proceeds as if B were complete and as A's slice/subagent, disclosing A's aggregates across the correlation boundary the derived mode was meant to enforce.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in the diff: _FOSSIL_STATE_KEYS/_fossil_extras preserve consolidated_metrics and slice/subagent extras on mismatched/no-scope derived reads (codified by test_derived_mismatched_and_noscope_preserve_fossil_extras_not_state) while _PARITY_KEYS in parity_report excludes those same keys, and legacy get() returns the fossil verbatim for any corr\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 7 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798043640786,
+    "signature": "a24394fbb9b6de37fef1819a36ad017f0093a2b460e1ee5c8fb7878e7e7ce9a0"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 2.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 1,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (11 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/state_store.py|security|Derived-mode mismatched/no-scope reads protect swarm_state/progress/correlation_id but preserve all non-_FOSSIL_STATE_KE"
+    ],
+    "incumbentOnly": [
+      "swarm/observability.py|security|Calling build_swarm_state() with its default corr=None (or corr='') now derives an EMPTY no-scope view but unconditional",
+      "swarm/state_store.py|correctness|_FOSSIL_STATE_KEYS omits consolidated_metrics and per_id_partial, which encode the fossil correlation's progress/state (",
+      "swarm/state_store.py|security|Derived-mode get() on mismatched/no-scope reads preserves non-state fossil extras verbatim, including consolidated_metri",
+      "swarm/state_store.py|security|The no-scope fail-closed derivation reuses a predictable sentinel correlation (_NO_SCOPE_CORR, '\\x00swarm-state:no-corre"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-199-c5e9f90cca1f",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

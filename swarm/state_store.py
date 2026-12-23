@@ -158,12 +158,26 @@ _PARITY_KEYS = ("swarm_state", "correlation_id", "progress")
 #: Fossil keys that encode state/provenance for the fossil's correlation.
 #: Derived mode never inherits these from the fossil on a mismatched-corr
 #: or no-scope read (the derived view wins); every other fossil key is a
-#: non-state extra (consolidated_metrics, slice_id, subagent fields, ...)
-#: and is preserved verbatim.
+#: non-state extra (slice_id, subagent fields, ...) and is preserved
+#: verbatim. consolidated_metrics/per_id_partial encode the fossil
+#: correlation's progress/completion and per-subagent state (written by
+#: observability.build_swarm_state), so they are state keys too: dropped
+#: on mismatched/no-scope reads, and recomputed/dropped on matched reads
+#: (see SwarmStateStore.get).
 _FOSSIL_STATE_KEYS = frozenset({
     "version", "correlation_id", "swarm_state", "progress", "updated_at",
     "derived_state", "derived_progress", "state_divergence",
+    "consolidated_metrics", "per_id_partial",
 })
+
+
+def _consolidated_metrics(derived: dict[str, Any]) -> dict[str, Any]:
+    """consolidated_metrics recomputed from a derived view, mirroring
+    observability.build_swarm_state's formula over derived progress."""
+    progress = derived.get("progress") or {}
+    done, total, active = progress.get("done", 0), progress.get("total", 0), progress.get("active", 0)
+    return {"done": done, "total": total, "active": active,
+            "completion": (done / total * 100) if total else 0}
 
 
 def _fossil_extras(fossil: dict[str, Any]) -> dict[str, Any]:
@@ -461,6 +475,14 @@ class SwarmStateStore:
         effective_corr = corr if corr is not None else fossil_corr
         derived = derive_swarm_state(self.root, corr=effective_corr)
         merged = {**fossil, **derived}
+        # Matched-corr merge must not leave fossil progress/state stale:
+        # per_id_partial names a fossil subagent/state the derivation
+        # cannot reproduce, and consolidated_metrics must follow the
+        # derived progress (both are _FOSSIL_STATE_KEYS, dropped above on
+        # mismatched/no-scope reads).
+        merged.pop("per_id_partial", None)
+        if "consolidated_metrics" in fossil:
+            merged["consolidated_metrics"] = _consolidated_metrics(derived)
         if fossil.get("version") is not None:
             merged["version"] = fossil["version"]
         if fossil_corr is not None:

@@ -526,19 +526,26 @@ def test_record_none_correlation_stores_null_distinct_from_empty(tmp_path: Path)
 def test_derived_mismatched_and_noscope_preserve_fossil_extras_not_state(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # F-20: derived get() dropped fossil extras on the mismatched-corr and
-    # no-scope paths. Non-state extras survive verbatim; fossil state,
-    # progress, correlation and provenance (updated_at/version) do not.
+    # F-20/F-30: derived get() dropped fossil extras on the mismatched-corr
+    # and no-scope paths. Non-state extras survive verbatim; fossil state,
+    # progress, correlation, provenance (updated_at/version) and the
+    # progress/state-encoding consolidated_metrics/per_id_partial do not.
+    # On a matched-corr read consolidated_metrics is recomputed from the
+    # derived progress and per_id_partial is dropped, never left stale.
     monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
     root = _fixture_root(tmp_path)
     extras = {
-        "consolidated_metrics": {"done": 1, "total": 2, "active": 1, "completion": 50.0},
         "slice_id": "slice-1",
         "subagent_id": "subagent-t-active-0123456789ab-1",
         "task_slice": "slice-1",
     }
+    stateful_extras = {
+        "consolidated_metrics": {"done": 0, "total": 99, "active": 0, "completion": 0.0},
+        "per_id_partial": {"subagent_id": "subagent-t-active-0123456789ab-1", "state": "FAILED", "partial": True},
+    }
     store = SwarmStateStore(root=root)
-    store.update("FAILED", corr=CORR, progress={"done": 0, "total": 99, "active": 0}, extra=extras)
+    store.update("FAILED", corr=CORR, progress={"done": 0, "total": 99, "active": 0},
+                 extra={**extras, **stateful_extras})
 
     mismatched = store.get(corr="other-corr")
     assert mismatched["swarm_state"] == "EMPTY"
@@ -546,6 +553,8 @@ def test_derived_mismatched_and_noscope_preserve_fossil_extras_not_state(
     assert mismatched["progress"] == {"done": 0, "total": 0, "active": 0}
     assert mismatched["version"] == "1.0"
     assert "updated_at" not in mismatched
+    assert "consolidated_metrics" not in mismatched
+    assert "per_id_partial" not in mismatched
     for key, value in extras.items():
         assert mismatched[key] == value, key
 
@@ -554,15 +563,26 @@ def test_derived_mismatched_and_noscope_preserve_fossil_extras_not_state(
     assert no_scope["correlation_id"] is None
     assert no_scope["progress"] == {"done": 0, "total": 0, "active": 0}
     assert "updated_at" not in no_scope
+    assert "consolidated_metrics" not in no_scope
+    assert "per_id_partial" not in no_scope
     for key, value in extras.items():
         assert no_scope[key] == value, key
 
+    matched = store.get(corr=CORR)
+    assert matched["consolidated_metrics"] == {"done": 1, "total": 2, "active": 1, "completion": 50.0}
+    assert "per_id_partial" not in matched
+    for key, value in extras.items():
+        assert matched[key] == value, key
+
     # No-scope with no corr at all: fossil written under corr=None keeps
     # its extras, still derives EMPTY under the impossible correlation.
-    store.update("FAILED", corr=None, progress={"done": 0, "total": 99, "active": 0}, extra=extras)
+    store.update("FAILED", corr=None, progress={"done": 0, "total": 99, "active": 0},
+                 extra={**extras, **stateful_extras})
     unscoped = store.get()
     assert unscoped["swarm_state"] == "EMPTY"
     assert unscoped["correlation_id"] is None
     assert unscoped["progress"] == {"done": 0, "total": 0, "active": 0}
+    assert "consolidated_metrics" not in unscoped
+    assert "per_id_partial" not in unscoped
     for key, value in extras.items():
         assert unscoped[key] == value, key
