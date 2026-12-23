@@ -775,36 +775,17 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
     // depth 4, history task values and transitions[] rows depth 3. Every
     // check below uses that same counting, so encode, the Rust parser and
     // the Python decoder accept/reject boundary rows identically.
-    for row in request.tasks {
-        object_of(row, "tasks")?;
-        reject_duplicate_keys_at(row, 2)?;
-    }
-    for entry in &request.verdicts {
-        for row in entry.rows {
-            object_of(row, "verdicts rows")?;
-            reject_duplicate_keys_at(row, 4)?;
-        }
-    }
-    if let Some(history) = &request.history {
-        if let Some(task) = history.task {
-            let mut seen = std::collections::HashSet::new();
-            for (key, _) in task {
-                if !seen.insert(key.as_str()) {
-                    return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
-                }
-            }
-            for (_, value) in task {
-                reject_duplicate_keys_at(value, 3)?;
-            }
-        }
-        for row in history.transitions {
-            object_of(row, "history.transitions")?;
-            reject_duplicate_keys_at(row, 3)?;
-        }
-    }
+    // Order mirrors ``decode_request`` so encode reports the same first
+    // fault as decode for a combined-fault typed request: verdicts (each
+    // entry's rows, then its duplicate task id), then the opposite-mode
+    // field, then the mode's own rows.
     {
         let mut seen = std::collections::HashSet::new();
         for entry in &request.verdicts {
+            for row in entry.rows {
+                object_of(row, "verdicts rows")?;
+                reject_duplicate_keys_at(row, 4)?;
+            }
             if !seen.insert(entry.task_id) {
                 return Err(SeamError::new(
                     ErrorCode::Input,
@@ -822,6 +803,33 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
             return Err(bad_field("history"))
         }
         _ => {}
+    }
+    match request.mode {
+        OrchStatusMode::List => {
+            for row in request.tasks {
+                object_of(row, "tasks")?;
+                reject_duplicate_keys_at(row, 2)?;
+            }
+        }
+        OrchStatusMode::History => {
+            if let Some(history) = &request.history {
+                if let Some(task) = history.task {
+                    let mut seen = std::collections::HashSet::new();
+                    for (key, _) in task {
+                        if !seen.insert(key.as_str()) {
+                            return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
+                        }
+                    }
+                    for (_, value) in task {
+                        reject_duplicate_keys_at(value, 3)?;
+                    }
+                }
+                for row in history.transitions {
+                    object_of(row, "history.transitions")?;
+                    reject_duplicate_keys_at(row, 3)?;
+                }
+            }
+        }
     }
     {
         let mut seen = std::collections::HashSet::new();
@@ -991,13 +999,19 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
         out.push_str("{}");
     } else {
         out.push('{');
-        for (index, ((lane, walls), ((_, flags), (_, ints)))) in request
-            .event_walls
-            .iter()
-            .zip(&request.event_walls_is_int)
-            .zip(&request.event_walls_int)
-            .enumerate()
-        {
+        // Indexed access, not ``zip``: a length/lane mismatch is invalid
+        // JSON here too, never a silently truncated rendering.
+        for (index, (lane, walls)) in request.event_walls.iter().enumerate() {
+            let flags = request
+                .event_walls_is_int
+                .get(index)
+                .map(|(_, flags)| flags)
+                .ok_or_else(|| SeamError::new(ErrorCode::Input, "invalid JSON"))?;
+            let ints = request
+                .event_walls_int
+                .get(index)
+                .map(|(_, ints)| ints)
+                .ok_or_else(|| SeamError::new(ErrorCode::Input, "invalid JSON"))?;
             if index > 0 {
                 out.push(',');
             }
@@ -1009,18 +1023,21 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
                 out.push_str("[]");
             } else {
                 out.push('[');
-                for (j, ((wall, was_int), original)) in walls
-                    .iter()
-                    .zip(flags.iter())
-                    .zip(ints.iter())
-                    .enumerate()
-                {
+                for (j, wall) in walls.iter().enumerate() {
+                    let was_int = flags
+                        .get(j)
+                        .copied()
+                        .ok_or_else(|| SeamError::new(ErrorCode::Input, "invalid JSON"))?;
+                    let original = ints
+                        .get(j)
+                        .copied()
+                        .ok_or_else(|| SeamError::new(ErrorCode::Input, "invalid JSON"))?;
                     if j > 0 {
                         out.push(',');
                     }
                     out.push('\n');
                     push_indent(&mut out, 3);
-                    out.push_str(&wall_text_int(*wall, *was_int, *original)?);
+                    out.push_str(&wall_text_int(*wall, was_int, original)?);
                 }
                 out.push('\n');
                 push_indent(&mut out, 2);
@@ -1925,9 +1942,10 @@ mod tests {
             task: None,
             transitions: &[],
         });
+        // Opposite-field check comes before the tasks rows, as in decode.
         assert_eq!(
             message(encode_request(&typed).err().ok_or("expected an error")?),
-            "E-INPUT: request field tasks is missing or has the wrong type"
+            "E-INPUT: request field history is missing or has the wrong type"
         );
         let inf_rows: &'static [Json] =
             Box::leak(vec![Json::Obj(cols(&[("n", Json::Float(f64::NAN))]))].into_boxed_slice());

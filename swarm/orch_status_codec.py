@@ -723,16 +723,61 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
     )
 
 
+def _has_nested_non_dict_mapping(row: dict[str, Any], depth: int) -> bool:
+    """True if a descendant of the (already converted) top row is a
+    non-dict ``Mapping``.
+
+    Decode converts only the top row (``dict(row)``) and then rejects a
+    nested non-dict mapping in ``_check_row_values`` as invalid JSON, so
+    encode reports the same fault at row-validation time instead of
+    deferring it to the finite walk. Depth-aware pruning mirrors
+    ``_has_non_string_key``.
+    """
+    try:
+        stack: list[tuple[Any, int]] = [(child, depth + 1) for child in row.values()]
+    except Exception:
+        return True
+    seen: set[tuple[int, int]] = set()
+    while stack:
+        item, item_depth = stack.pop()
+        if item_depth > _MAX_DEPTH:
+            return True
+        if isinstance(item, Mapping):
+            if not isinstance(item, dict):
+                return True
+            marker = (id(item), item_depth)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            try:
+                stack.extend((child, item_depth + 1) for child in item.values())
+            except Exception:
+                return True
+        elif isinstance(item, (list, tuple)):
+            marker = (id(item), item_depth)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            try:
+                stack.extend((child, item_depth + 1) for child in item)
+            except Exception:
+                return True
+    return False
+
+
 def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
-    # Validation mirrors Rust ``encode_request`` phase for phase: row
-    # object-ness (and the Python analogue of duplicate keys, a non-string
-    # key anywhere in a row) for tasks, verdict rows and history, then
-    # duplicate verdict task ids, then the mode/opposite-field checks, then
-    # duplicate event-wall lanes, then finite checks at the Rust wire
-    # depths. The typed Rust fields need no scalar checks; the Python
-    # scalar/container type checks stand where the guest's field reads do.
+    # Validation order mirrors ``decode_request`` (and Rust
+    # ``decode_request``), so the first fault encode reports is the fault
+    # decode would report for the same combined-fault input: scalar field
+    # types in header order, then verdicts (each entry's rows, then its
+    # duplicate task id), then the mode value, then the opposite-mode
+    # field, then the mode's own rows. Duplicate event-wall lanes and the
+    # finite checks keep the Rust ``encode_request`` positions after the
+    # mode rows. The typed Rust fields need no scalar checks; the Python
+    # scalar/container checks stand where the guest's field reads do.
     if not isinstance(request, OrchStatusRequest):
         raise _bad_field("request")
+
     def _rows(rows: Any, name: str, depth: int) -> tuple[dict[str, Any], ...]:
         if not isinstance(rows, (list, tuple)):
             raise _bad_field(name)
@@ -742,43 +787,12 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
                 raise _bad_field(name)
             if _has_non_string_key(row, depth):
                 raise _input("invalid JSON")
-            out.append(row if isinstance(row, dict) else dict(row))
+            converted = row if isinstance(row, dict) else dict(row)
+            if _has_nested_non_dict_mapping(converted, depth):
+                raise _input("invalid JSON")
+            out.append(converted)
         return tuple(out)
 
-    tasks_value = _rows(request.tasks, "tasks", 2)
-    if not isinstance(request.verdicts, (list, tuple)):
-        raise _bad_field("verdicts")
-    verdicts_validated: list[tuple[str, tuple[dict[str, Any], ...]]] = []
-    for entry in request.verdicts:
-        if not isinstance(entry, VerdictEntry):
-            raise _bad_field("verdicts")
-        if not isinstance(entry.task_id, str):
-            raise _bad_field("task_id")
-        verdicts_validated.append((entry.task_id, _rows(entry.rows, "verdicts rows", 4)))
-    history_value: Any = None
-    history_task: dict[str, Any] | None = None
-    transitions_value: tuple[dict[str, Any], ...] = ()
-    if request.history is not None:
-        if not isinstance(request.history, HistoryRequest):
-            raise _bad_field("history")
-        if not isinstance(request.history.task_id, str):
-            raise _bad_field("history.task_id")
-        task_row = request.history.task
-        if task_row is not None:
-            if not isinstance(task_row, Mapping):
-                raise _bad_field("history.task")
-            if _has_non_string_key(task_row, 2):
-                raise _input("invalid JSON")
-            task_row = task_row if isinstance(task_row, dict) else dict(task_row)
-        history_task = task_row
-        transitions_value = _rows(request.history.transitions, "history.transitions", 3)
-        history_value = {
-            "task_id": request.history.task_id,
-            "task": task_row,
-            "transitions": transitions_value,
-        }
-    # Scalar type checks stand after the row phase (Rust encode phase 1),
-    # so a bad scalar plus a bad row reports the row first, as the guest does.
     if not isinstance(request.mode, str):
         raise _bad_field("mode")
     if not isinstance(request.agent, str):
@@ -793,23 +807,12 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         raise _bad_field("swarm_dir")
     if not _is_int(request.events):
         raise _bad_field("events")
+    if not (_I64_MIN <= request.events <= _I64_MAX):
+        raise _input("invalid JSON")
     if not _is_number(request.now_wall):
         raise _bad_field("now_wall")
-    seen_task_ids: set[str] = set()
-    for task_id, _rows_value in verdicts_validated:
-        if task_id in seen_task_ids:
-            raise _input("request field verdicts has a duplicate task entry")
-        seen_task_ids.add(task_id)
-    if request.mode == "list":
-        if request.history is not None:
-            raise _bad_field("history")
-    elif request.mode == "history":
-        if tasks_value:
-            raise _bad_field("tasks")
-        if request.history is None:
-            raise _bad_field("history")
-    else:
-        raise _input('request field mode must be "list" or "history"')
+    if _is_int(request.now_wall) and not (_I64_MIN <= request.now_wall <= _I64_MAX):
+        raise _input("invalid JSON")
     if not isinstance(request.event_walls, (list, tuple)):
         raise _bad_field("event_walls")
     event_walls_validated: list[tuple[str, tuple[int | float, ...]]] = []
@@ -823,7 +826,59 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
             or not all(_is_number(wall) for wall in walls)
         ):
             raise _bad_field("event_walls")
+        if any(_is_int(wall) and not (_I64_MIN <= wall <= _I64_MAX) for wall in walls):
+            raise _input("invalid JSON")
         event_walls_validated.append((lane, tuple(walls)))
+
+    if not isinstance(request.verdicts, (list, tuple)):
+        raise _bad_field("verdicts")
+    verdicts_validated: list[tuple[str, tuple[dict[str, Any], ...]]] = []
+    seen_task_ids: set[str] = set()
+    for entry in request.verdicts:
+        if not isinstance(entry, VerdictEntry):
+            raise _bad_field("verdicts")
+        if not isinstance(entry.task_id, str):
+            raise _bad_field("task_id")
+        rows_value = _rows(entry.rows, "verdicts rows", 4)
+        if entry.task_id in seen_task_ids:
+            raise _input("request field verdicts has a duplicate task entry")
+        seen_task_ids.add(entry.task_id)
+        verdicts_validated.append((entry.task_id, rows_value))
+
+    if request.mode not in ("list", "history"):
+        raise _input('request field mode must be "list" or "history"')
+
+    tasks_value: tuple[dict[str, Any], ...] = ()
+    history_value: Any = None
+    history_task: dict[str, Any] | None = None
+    transitions_value: tuple[dict[str, Any], ...] = ()
+    if request.mode == "list":
+        if request.history is not None:
+            raise _bad_field("history")
+        tasks_value = _rows(request.tasks, "tasks", 2)
+    else:
+        if not isinstance(request.tasks, (list, tuple)) or request.tasks:
+            raise _bad_field("tasks")
+        if request.history is None or not isinstance(request.history, HistoryRequest):
+            raise _bad_field("history")
+        if not isinstance(request.history.task_id, str):
+            raise _bad_field("history.task_id")
+        task_row = request.history.task
+        if task_row is not None:
+            if not isinstance(task_row, Mapping):
+                raise _bad_field("history.task")
+            if _has_non_string_key(task_row, 2):
+                raise _input("invalid JSON")
+            task_row = task_row if isinstance(task_row, dict) else dict(task_row)
+            if _has_nested_non_dict_mapping(task_row, 2):
+                raise _input("invalid JSON")
+        history_task = task_row
+        transitions_value = _rows(request.history.transitions, "history.transitions", 3)
+        history_value = {
+            "task_id": request.history.task_id,
+            "task": task_row,
+            "transitions": transitions_value,
+        }
     seen_lanes: set[str] = set()
     for lane, _walls in event_walls_validated:
         if lane in seen_lanes:
@@ -860,6 +915,14 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         _finite_at(history_task, 2)
     for row in transitions_value:
         _finite_at(row, 3)
+    # Build the lane map explicitly so a duplicate lane can never be
+    # silently dropped by a dict comprehension, even if the duplicate
+    # check above is bypassed or reordered later.
+    event_walls_obj: dict[str, list[Any]] = {}
+    for lane, walls in event_walls_validated:
+        if lane in event_walls_obj:
+            raise _input("invalid JSON")
+        event_walls_obj[lane] = list(walls)
     return {
         "mode": request.mode,
         "agent": request.agent,
@@ -875,7 +938,7 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         ],
         "history": history_value,
         "now_wall": request.now_wall,
-        "event_walls": {lane: list(walls) for lane, walls in event_walls_validated},
+        "event_walls": event_walls_obj,
     }
 
 

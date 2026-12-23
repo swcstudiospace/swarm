@@ -762,17 +762,19 @@ def test_encode_rejects_malformed_containers_as_bad_fields():
 
 def test_encode_validation_order_and_nonfinite_message_match_rust():
     list_base = decode_request(LIST_REQUEST)
-    # Row object-ness beats a bad scalar (events as a string): Rust encode
-    # phase 1 reports the row, so Python must too.
+    # First-fault order mirrors decode: scalar field types (in header
+    # order) beat row faults, so a bad scalar plus a bad row reports the
+    # scalar, as decode does.
     bad_scalar_row = OrchStatusRequest(
         **{**list_base.__dict__, "events": "3", "tasks": (1,)}
     )
     with pytest.raises(OrchStatusCodecError) as excinfo:
         encode_request(bad_scalar_row)
-    assert str(excinfo.value) == "E-INPUT: request field tasks is missing or has the wrong type"
+    assert str(excinfo.value) == "E-INPUT: request field events is missing or has the wrong type"
     # A shared subtree first visited deep (pruned) must not mask a
-    # non-string key on its shallow revisit: phase 1 invalid JSON beats
-    # the later duplicate-verdict-id check.
+    # non-string key on its shallow revisit: a verdict entry's rows are
+    # checked before its duplicate task id, so invalid JSON beats the
+    # duplicate check for that entry.
     shared: dict = {1: "x"}
     deep_chain: object = shared
     for _ in range(130):
@@ -781,15 +783,18 @@ def test_encode_validation_order_and_nonfinite_message_match_rust():
     bad_dag = OrchStatusRequest(
         **{
             **list_base.__dict__,
-            "tasks": (dag_row,),
-            "verdicts": list_base.verdicts * 2,
+            "verdicts": (
+                VerdictEntry(task_id="T-A", rows=()),
+                VerdictEntry(task_id="T-A", rows=(dag_row,)),
+            ),
         }
     )
     with pytest.raises(OrchStatusCodecError) as excinfo:
         encode_request(bad_dag)
     assert str(excinfo.value) == "E-INPUT: invalid JSON"
-    # Row object-ness (Rust encode phase 1) beats the list-mode history
-    # opposite-field check, and verdict rows beat duplicate verdict ids.
+    # The list-mode history opposite-field check beats both the tasks
+    # rows and any faults inside the history contents, and verdict rows
+    # beat duplicate verdict ids.
     bad = OrchStatusRequest(
         **{
             **list_base.__dict__,
@@ -799,7 +804,7 @@ def test_encode_validation_order_and_nonfinite_message_match_rust():
     )
     with pytest.raises(OrchStatusCodecError) as excinfo:
         encode_request(bad)
-    assert str(excinfo.value) == "E-INPUT: request field tasks is missing or has the wrong type"
+    assert str(excinfo.value) == "E-INPUT: request field history is missing or has the wrong type"
     bad = OrchStatusRequest(
         **{
             **list_base.__dict__,
@@ -828,6 +833,62 @@ def test_encode_validation_order_and_nonfinite_message_match_rust():
     with pytest.raises(OrchStatusCodecError) as excinfo:
         encode_request(bad)
     assert str(excinfo.value) == "E-INPUT: invalid JSON"
+
+
+def test_encode_first_fault_matches_decode_for_combined_faults():
+    from types import MappingProxyType
+
+    list_base = decode_request(LIST_REQUEST)
+    history_base = decode_request(HISTORY_REQUEST)
+    cases = [
+        # List mode reports the opposite-mode history field before any
+        # fault inside its contents (a non-object transition here).
+        (
+            OrchStatusRequest(
+                **{
+                    **list_base.__dict__,
+                    "history": HistoryRequest(task_id="T-A", task=None, transitions=(1,)),
+                }
+            ),
+            "E-INPUT: request field history is missing or has the wrong type",
+        ),
+        # Scalar header fields beat history contents, as in decode.
+        (
+            OrchStatusRequest(
+                **{
+                    **history_base.__dict__,
+                    "agent": 123,
+                    "history": HistoryRequest(task_id="T-A", task="x", transitions=()),
+                }
+            ),
+            "E-INPUT: request field agent is missing or has the wrong type",
+        ),
+        # An unknown mode is rejected before the mode's own rows.
+        (
+            OrchStatusRequest(**{**list_base.__dict__, "mode": "bogus", "tasks": (1,)}),
+            'E-INPUT: request field mode must be "list" or "history"',
+        ),
+        (
+            OrchStatusRequest(**{**list_base.__dict__, "events": 2**63}),
+            "E-INPUT: invalid JSON",
+        ),
+        (
+            OrchStatusRequest(
+                **{**list_base.__dict__, "tasks": ({"n": [MappingProxyType({"a": 1})]},)}
+            ),
+            "E-INPUT: invalid JSON",
+        ),
+    ]
+    for bad, message in cases:
+        with pytest.raises(OrchStatusCodecError) as excinfo:
+            encode_request(bad)
+        assert str(excinfo.value) == message
+    # A top-level MappingProxy row is converted shallowly, like decode,
+    # and round-trips; only nested non-dict mappings are rejected.
+    proxied = OrchStatusRequest(
+        **{**list_base.__dict__, "tasks": (MappingProxyType({"task_id": "T-A"}),)}
+    )
+    assert decode_request(encode_request(proxied)).tasks == ({"task_id": "T-A"},)
 
 
 def test_encode_history_task_depth_boundary_matches_guest():
