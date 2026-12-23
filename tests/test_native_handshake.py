@@ -96,21 +96,30 @@ def test_load_native_checks_the_handshake_after_import(monkeypatch: pytest.Monke
         loader.load_native()
 
 
-def test_handshake_wraps_exceptions_and_propagates_base_exceptions() -> None:
-    from swarm._native_loader import NativeVersionMismatchError, check_native_version
+def test_handshake_propagates_getter_exceptions_unchanged() -> None:
+    # F-11: a native bug in native_api_version() is not a version mismatch;
+    # wrapping it as NativeVersionMismatchError (an ImportError) would let
+    # `except ImportError` fallbacks silently downgrade it to pure Python.
+    from swarm._native_loader import check_native_version
 
     class Exploding:
         def __getattr__(self, name: str) -> object:
             raise RuntimeError("boom")
 
-    with pytest.raises(NativeVersionMismatchError):
+    with pytest.raises(RuntimeError, match="boom"):
         check_native_version(Exploding())  # type: ignore[arg-type]
 
     def raise_runtime() -> str:
         raise RuntimeError("boom")
 
-    with pytest.raises(NativeVersionMismatchError):
+    with pytest.raises(RuntimeError, match="boom"):
         check_native_version(SimpleNamespace(native_api_version=raise_runtime))
+
+    def raise_type() -> str:
+        raise TypeError("bad type")
+
+    with pytest.raises(TypeError, match="bad type"):
+        check_native_version(SimpleNamespace(native_api_version=raise_type))
 
     def raise_interrupt() -> str:
         raise KeyboardInterrupt
@@ -180,6 +189,31 @@ def test_rust_registration_requires_add_function_call(tmp_path: Path, monkeypatc
     assert gen._rust_registers_native_api_version() is False  # cfg-disabled
     lib_rs.write_text(
         "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {\n"
+        "    #[cfg(false)]\n\n    m.add_function(wrap_pyfunction!(native_api_version, m)?)?;\n    Ok(())\n}\n",
+        encoding="utf-8",
+    )
+    assert gen._rust_registers_native_api_version() is False  # cfg-disabled, blank-line gap
+    lib_rs.write_text(
+        "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {\n"
+        "    if cfg!(unix) { return Ok(()); }\n    m.add_function(wrap_pyfunction!(native_api_version, m)?)?;\n    Ok(())\n}\n",
+        encoding="utf-8",
+    )
+    assert gen._rust_registers_native_api_version() is False  # conditional return guard
+    lib_rs.write_text(
+        "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {\n"
+        "    let _x = if false { 1 } else { 2 };\n    m.add_function(wrap_pyfunction!(native_api_version, m)?)?;\n    Ok(())\n}\n",
+        encoding="utf-8",
+    )
+    assert gen._rust_registers_native_api_version() is True  # branch does not guard registration
+    lib_rs.write_text(
+        "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {\n"
+        "    m.add_function(wrap_pyfunction!(native_api_version, m)?)?;\n    Ok(())\n}\n"
+        "#[cfg(false)]\nfn _native(m: &Bound<'_, PyModule>) -> PyResult<()> { Ok(()) }\n",
+        encoding="utf-8",
+    )
+    assert gen._rust_registers_native_api_version() is False  # duplicate _native definition: fail closed
+    lib_rs.write_text(
+        "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {\n"
         "    m.add_function(wrap_pyfunction!(native_api_version, m)?)?;\n    Ok(())\n}\n",
         encoding="utf-8",
     )
@@ -203,26 +237,49 @@ def test_main_check_succeeds_without_runtime_but_regenerate_succeeds(
     assert gen.main([]) == 0
 
 
-def test_load_runtime_module_prefers_normal_import(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_load_runtime_module_prefers_normal_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    # F-16: _load_runtime_module uses only importlib.import_module("swarm._native");
+    # it never reads STUB_PATH or execs a .so beside the stub. Pin the exact
+    # normal-import call so a regression to stub-relative loading fails here.
     gen = _load_generator()
     sentinel = SimpleNamespace()
-    monkeypatch.setattr(gen, "STUB_PATH", tmp_path / "_native.pyi")
-    (tmp_path / "_native.bogus.so").write_bytes(b"not a real extension")
-    monkeypatch.setattr(gen.importlib, "import_module", lambda _name: sentinel)
+    calls: list[str] = []
+
+    def _import(name: str) -> SimpleNamespace:
+        calls.append(name)
+        return sentinel
+
+    monkeypatch.setattr(gen.importlib, "import_module", _import)
     assert gen._load_runtime_module() is sentinel
+    assert calls == ["swarm._native"]
 
 
-def test_load_runtime_module_returns_none_on_import_failure_despite_so_beside_stub(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_load_runtime_module_returns_none_only_when_genuinely_absent(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from importlib.machinery import EXTENSION_SUFFIXES
-
     gen = _load_generator()
-    monkeypatch.setattr(gen, "STUB_PATH", tmp_path / "_native.pyi")
-    (tmp_path / f"_native{EXTENSION_SUFFIXES[0]}").write_bytes(b"not a real extension")
 
-    def _fail(_name: str) -> None:
-        raise ImportError("no module named 'swarm._native'")
+    def _absent(_name: str) -> None:
+        raise ModuleNotFoundError("No module named 'swarm._native'", name="swarm._native")
 
-    monkeypatch.setattr(gen.importlib, "import_module", _fail)
+    monkeypatch.setattr(gen.importlib, "import_module", _absent)
     assert gen._load_runtime_module() is None
+
+
+def test_load_runtime_module_propagates_broken_extension(monkeypatch: pytest.MonkeyPatch) -> None:
+    # F-12: a broken (not absent) extension must fail closed, not look absent.
+    gen = _load_generator()
+
+    def _runtime_fail(_name: str) -> None:
+        raise RuntimeError("init boom")
+
+    monkeypatch.setattr(gen.importlib, "import_module", _runtime_fail)
+    with pytest.raises(RuntimeError, match="init boom"):
+        gen._load_runtime_module()
+
+    def _symbol_fail(_name: str) -> None:
+        raise ImportError("undefined symbol: PyInit__native")
+
+    monkeypatch.setattr(gen.importlib, "import_module", _symbol_fail)
+    with pytest.raises(ImportError, match="undefined symbol"):
+        gen._load_runtime_module()

@@ -42,8 +42,8 @@ NATIVE_API_VERSION = "native/1"
 class NativeVersionMismatchError(ImportError, RuntimeError):
     """The extension imported but its ``native_api_version()`` is not the expected module version.
 
-    Carries ``expected`` and ``actual`` (``None`` when the getter is missing,
-    not callable, or raised); the message names both so a stale binary is
+    Carries ``expected`` and ``actual`` (``None`` when the getter is missing
+    or not callable); the message names both so a stale binary is
     diagnosable from the error alone. Subclasses ``ImportError`` (and
     ``RuntimeError``) so existing pure-Python fallbacks that catch
     ``ImportError`` from ``load_native()``/``import swarm._native`` (e.g.
@@ -70,19 +70,19 @@ def check_native_version(module: ModuleType, expected: str = NATIVE_API_VERSION)
 
     The check is the whole handshake: no-op (returns the version) when the
     extension's ``native_api_version()`` equals ``expected``, loud typed
-    failure otherwise — including a missing/non-callable getter or a getter
-    that raises. It never selects an artifact, so the debug ``.so`` default
+    failure otherwise — including a missing/non-callable getter. An
+    exception raised by the getter itself (or by attribute access on
+    ``module``) is a native bug, not a version mismatch: it propagates
+    unchanged (``RuntimeError``, ``TypeError``, ...) instead of being
+    wrapped as ``NativeVersionMismatchError`` (an ``ImportError``), which
+    ``except ImportError`` pure-Python fallbacks would silently downgrade.
+    It never selects an artifact, so the debug ``.so`` default
     import (HITL-12) is unchanged.
     """
-    try:
-        getter = getattr(module, "native_api_version", None)
-        if not callable(getter):
-            raise NativeVersionMismatchError(expected, None)
-        actual = getter()
-    except NativeVersionMismatchError:
-        raise
-    except Exception as exc:
-        raise NativeVersionMismatchError(expected, f"<native_api_version raised {type(exc).__name__}: {exc}>") from exc
+    getter = getattr(module, "native_api_version", None)
+    if not callable(getter):
+        raise NativeVersionMismatchError(expected, None)
+    actual = getter()
     if actual != expected:
         raise NativeVersionMismatchError(expected, actual)
     return str(actual)
@@ -93,11 +93,12 @@ def load_native() -> ModuleType:
 
     After a successful import the module version handshake runs outside the
     ImportError wrap below, so a stale or pre-handshake binary — wrong,
-    missing, non-callable, or raising ``native_api_version`` — raises
+    missing, or non-callable ``native_api_version`` — raises
     ``NativeVersionMismatchError`` (an ``ImportError`` subclass) instead of
     the generic install hint. Existing ``except ImportError`` fallbacks
     therefore degrade to pure Python as they did for a missing extension;
-    direct callers can catch the typed error. There is no legacy-binary
+    direct callers can catch the typed error. A getter that itself raises
+    propagates its original exception unchanged. There is no legacy-binary
     bypass.
     """
     try:

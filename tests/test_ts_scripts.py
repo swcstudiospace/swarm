@@ -39,10 +39,26 @@ def test_ts_dry_run_json(tmp_path, monkeypatch):
 
 
 def test_orch_scorecard_v2_twin_and_python_target_exist():
+    import re
+
     py = ROOT / "scripts" / "orch_scorecard_v2.py"
     assert py.exists(), f"missing python passthrough target: {py}"
-    twin = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
+    twin_path = ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts"
+    twin = twin_path.read_text(encoding="utf-8")
     assert 'passthrough("orch_scorecard_v2")' in twin
+    # F-15: verify the dynamic import actually resolves, passthrough.ts
+    # exports the called function, and the twin propagates its exit code.
+    m = re.search(r'import\(\s*["\']([^"\']+)["\']\s*\)', twin)
+    assert m, "twin must dynamically import passthrough"
+    spec = m.group(1)
+    assert spec.startswith("."), f"passthrough import must be relative, got {spec!r}"
+    resolved = (twin_path.parent / spec).resolve()
+    assert resolved.exists(), f"passthrough import {spec!r} does not resolve: {resolved}"
+    assert re.search(r"export\s+(?:function|const)\s+passthrough\b", resolved.read_text(encoding="utf-8"))
+    assert re.search(r"typeof\s+passthrough\s*!==\s*\"function\"", twin)
+    assert re.search(r"process\.exit\(Number\.isInteger\(code\)\s*\?", twin)
+    # passthrough resolves scripts/<stem>.py under the repo root
+    assert re.search(r"`\$\{stem\}\.py`", resolved.read_text(encoding="utf-8"))
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")

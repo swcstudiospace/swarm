@@ -367,17 +367,28 @@ def check_stub(path: Path = STUB_PATH) -> list[str]:
 
 
 def _load_runtime_module() -> ModuleType | None:
-    """Load the built extension for ``dir()`` probing, or None when unavailable.
+    """Load the built extension for ``dir()`` probing, or None when not installed.
 
     Uses only the normal ``swarm._native`` import (which runs the package
-    import and ``_native_loader`` version handshake); any failure is
-    treated as unavailable — a ``swarm/_native*.so`` beside the stub is
-    never exec'd directly, so a stale or planted binary that
-    ``load_native`` would refuse is not executed here either."""
+    import and ``_native_loader`` version handshake); a ``swarm/_native*.so``
+    beside the stub is never exec'd directly. Only a genuinely absent
+    extension (``ModuleNotFoundError`` for ``swarm._native``, or the loader's
+    exact missing-module install hint raised while importing the package)
+    returns None; a broken extension (``RuntimeError`` from init, undefined
+    symbols, version mismatch) propagates so ``--check`` fails closed
+    instead of silently skipping reconciliation."""
     try:
         return importlib.import_module("swarm._native")
-    except Exception:
-        return None
+    except ModuleNotFoundError as exc:
+        if exc.name == "swarm._native":
+            return None
+        raise
+    except ImportError as exc:
+        if str(exc) == "No module named 'swarm._native'" or str(exc).startswith(
+            "swarm requires its native extension swarm._native"
+        ):
+            return None
+        raise
 
 
 def probe_runtime_names() -> frozenset[str] | None:
@@ -489,9 +500,10 @@ def _rust_registers_native_api_version() -> bool:
     except OSError:
         return False
     stripped = _strip_rust_comments_and_strings(text)
-    fn = re.search(r"\bfn\s+_native\s*\(", stripped)
-    if fn is None:
-        return False
+    fn_matches = list(re.finditer(r"\bfn\s+_native\s*\(", stripped))
+    if len(fn_matches) != 1:
+        return False  # missing, or duplicate/shadowing module-init definitions: fail closed
+    fn = fn_matches[0]
     open_brace = stripped.find("{", fn.end())
     if open_brace < 0:
         return False
@@ -515,8 +527,35 @@ def _rust_registers_native_api_version() -> bool:
         if prefix.count("{") - prefix.count("}") != 0:
             continue  # nested in a block (if false, loop, closure, inner fn, ...)
         tail = prefix.rsplit(";", 1)[-1]
-        if "#[cfg" in tail.replace(" ", ""):
-            continue  # conditionally compiled out
+        if "#[cfg" in tail.replace(" ", "") or "#[cfg_attr" in tail.replace(" ", ""):
+            continue  # conditionally compiled out (incl. blank-line gaps after the attr)
+        # Conditional early exit in a preceding statement (`if cfg!(...) { return .. }`,
+        # `if x { panic!(..) }`, bare block) makes the registration conditional;
+        # macro-wrapped exits (`bail!`, `return_or!`, ...) fail closed too. Returns
+        # inside closures/inner fns in the header are not outer exits.
+        _exit = r"\breturn\b|\b(?:panic|unreachable|todo|unimplemented|abort)!\s*\("
+        _conditional_exit = False
+        for _blk in re.finditer(r"\{", prefix):
+            _depth, _end = 0, -1
+            for _i in range(_blk.start(), len(prefix)):
+                if prefix[_i] == "{":
+                    _depth += 1
+                elif prefix[_i] == "}":
+                    _depth -= 1
+                    if _depth == 0:
+                        _end = _i
+                        break
+            if _end < 0 or not re.search(_exit, prefix[_blk.start() : _end]):
+                continue
+            _hdr_start = max(prefix.rfind(";", 0, _blk.start()), prefix.rfind("}", 0, _blk.start())) + 1
+            _hdr = prefix[_hdr_start : _blk.start()]
+            if re.search(r"\bfn\b|\|\||\|[^|]*\|", _hdr):
+                continue  # closure/inner-fn return, not an outer early exit
+            if not _hdr.strip() or re.search(r"\b(?:if|else|match|while|for|loop)\b|cfg!|=\s*$", _hdr):
+                _conditional_exit = True
+                break
+        if _conditional_exit or re.search(r"\b\w*(?:return|panic|abort|exit|bail|fail)\w*\s*!", "".join(c for c in prefix if c not in "{}")):
+            continue
         # Flatten depth-0 text (drop nested-block contents) and reject code
         # made unreachable by an earlier unconditional return/panic.
         flat: list[str] = []
