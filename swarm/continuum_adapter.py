@@ -67,6 +67,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -76,6 +77,12 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 BRIDGE = HERE / "continuum_bridge.mjs"
+
+# F-1/F-3/F-4: executables resolve only via this trusted PATH, and the
+# bridge child env is built allowlist-style (PATH/HOME/tokens only), so
+# invoker PATH/NODE_OPTIONS/LD_PRELOAD/PYTHONPATH cannot hijack node.
+_TRUSTED_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+_NODE = shutil.which("node", path=_TRUSTED_PATH) or "/usr/bin/node"
 CONTRACT_JSON = HERE / "gspl_continuum_contract.json"
 OWNER_PHASE = "swarm-phase-store"
 OWNER_TASK = "swarm-taskstore"
@@ -590,17 +597,12 @@ def _swarm_dir() -> Path:
 
 
 def _trusted_land_db() -> Path:
-    """Canonical store for LAND/episode binding (F-2): paths.swarm_dir()
-    computed WITHOUT invoker-controlled env (SWARM_CONTINUUM_TRUSTED_STORE
-    and SWARM_DIR are both ignored: a drive_event caller must not repoint
-    episode binding at a planted DB by setting env for this process)."""
-    # F-5: never mutate os.environ (concurrent threads observe SWARM_DIR);
-    # resolve with env_val=None so invoker SWARM_DIR is ignored outright.
-    try:
-        from .paths import _resolve
-        return _resolve(None, str(HERE.parent)) / "tasks.db"
-    except Exception:
-        return HERE.parent / ".swarm" / "tasks.db"
+    """Canonical store for LAND/episode binding (F-2): a fixed path
+    beside this package's repo root. No env, cwd, or `git` subprocess
+    (paths._resolve shells out to a PATH-resolved git) is consulted, so
+    a drive_event caller cannot repoint episode binding at a planted
+    DB by setting env or cwd for this process."""
+    return HERE.parent / ".swarm" / "tasks.db"
 
 
 def _outbox_path(outbox_dir: Path | None = None) -> Path:
@@ -646,54 +648,26 @@ def _bridge(args: list[str], timeout: int = 60) -> tuple[int, dict, str]:
         if v:
             return v
         return ""  # F-1/F-6: env caller token only; never read expected-secret token files
-    env.pop("CONTINUUM_BRIDGE_TOKEN", None)
-    # F-2: never forward invoker-controlled expected-secret LOCATIONS;
-    # the bridge pins them to the operator's passwd home. Strip every
-    # location override so a caller cannot point the expected files at
-    # files it wrote (HOME is likewise reset to the passwd home).
-    env.pop("SWARM_DIR", None)  # F-2: bridge/local-check never follow invoker SWARM_DIR; canonical store is pinned via _trusted_land_db
-    env.pop("SWARM_CONTINUUM_TRUSTED_STORE", None)  # F-2: invoker must not pin the bridge/local-check store to a planted DB
-    # F-1: never forward invoker-controlled executable/credential-path env;
-    # the bridge pins bendsql/python/publisher/pass/token-file/ledger DB.
-    for _n in ("CONTINUUM_BENDSQL", "CONTINUUM_PYTHON", "CONTINUUM_PUBLISH_PY",
-               "CONTINUUM_PASS_FILE", "CONTINUUM_NATS_TOKEN_FILE",
-               "CONTINUUM_NATS_CONF", "CONTINUUM_NATS_URL",
-               "CONTINUUM_LEDGER_DB"):
-        env.pop(_n, None)
-    env.pop("CONTINUUM_BRIDGE_TEST_SECRETS", None)
-    env.pop("CONTINUUM_SECRETS_DIR", None)
-    for _n in ("CONTINUUM_BRIDGE_TOKEN_FILE",
-               "CONTINUUM_PHASE_VERIFIER_TOKEN_FILE",
-               "CONTINUUM_TASK_VERDICT_TOKEN_FILE",
-               "CONTINUUM_RULING_TOKEN_FILE",
-               "CONTINUUM_OWNER_TOKEN_FILE"):
-        env.pop(_n, None)
+    # F-1: allowlist env by construction — PATH/HOME above plus the
+    # caller/owner tokens below. Invoker PATH, NODE_OPTIONS, LD_*,
+    # PYTHONPATH, SWARM_DIR, CONTINUUM_* locations and per-tool tokens
+    # never reach the privileged bridge (or its bendsql/python children,
+    # which additionally pin absolute executables).
+    env = {"PATH": _TRUSTED_PATH}
     try:
         import pwd as _pwd
         env["HOME"] = _pwd.getpwuid(os.getuid()).pw_dir
     except Exception:
         pass
-    for _n in _TOOL_TOKEN_ENVS:
-        env.pop(_n, None)
     caller = _caller_token("CONTINUUM_BRIDGE_CALLER_TOKEN", "CONTINUUM_BRIDGE_TOKEN")
     if caller:
         env["CONTINUUM_BRIDGE_CALLER_TOKEN"] = caller
-    else:
-        env.pop("CONTINUUM_BRIDGE_CALLER_TOKEN", None)
-    # F-1/F-2: never forward per-tool verifier/verdict caller tokens —
-    # the adapter must not be able to seed its own LAND evidence.
-    for _src_name, _caller_name in _TOOL_TOKEN_ENVS.items():
-        env.pop(_src_name, None)
-        env.pop(_caller_name, None)
-    # F-6: forward only the per-owner caller token (adapter is the owner).
     _owner_tok = os.environ.get("CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN") or ""
     if _owner_tok:
         env["CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN"] = _owner_tok
-    else:
-        env.pop("CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN", None)
     try:
         proc = subprocess.run(
-            ["node", str(BRIDGE), *args],
+            [_NODE, str(BRIDGE), *args],
             capture_output=True, text=True, timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError) as exc:  # node missing, timeout, ...
         raise BridgeError(f"bridge invocation failed: {exc}") from exc

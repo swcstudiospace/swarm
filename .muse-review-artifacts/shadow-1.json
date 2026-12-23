@@ -1,19 +1,19 @@
 {
-  "briefHash": "ea7a2e46b0260881ffdea1b553078ded644f2ef9d29b3f0d2cd595c6fd4aee98",
+  "briefHash": "cefceacd0d59a652291ad48c6567107d1414fdf43dcb937016d1433ed2219564",
   "verdict": {
-    "briefHash": "ea7a2e46b0260881ffdea1b553078ded644f2ef9d29b3f0d2cd595c6fd4aee98",
+    "briefHash": "cefceacd0d59a652291ad48c6567107d1414fdf43dcb937016d1433ed2219564",
     "repo": "swcstudiospace/swarm",
     "pr": 225,
-    "headSha": "61ed2508b715d370c307ead460f333ca66dd815b",
+    "headSha": "629334a22cc1856d7b995552cb3f984e839d651f",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 0.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 3,
-      "openMinors": 4,
+      "openMinors": 3,
       "openNits": 0,
-      "minorDeduction": 2,
+      "minorDeduction": 1.5,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "61ed2508b715d370c307ead460f333ca66dd815b",
+        "headSha": "629334a22cc1856d7b995552cb3f984e839d651f",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "Privileged bridge executable/preload hijack via unsanitized PATH/NODE_OPTIONS/LD_PRELOAD/PYTHONPATH: swarm/continuum_adapter.py _bridge() copies os.environ and only pops listed CONTINUUM_* token/point",
-        "body": "Privileged bridge executable/preload hijack via unsanitized PATH/NODE_OPTIONS/LD_PRELOAD/PYTHONPATH: swarm/continuum_adapter.py _bridge() copies os.environ and only pops listed CONTINUUM_* token/pointer names (plus SWARM_DIR/SWARM_CONTINUUM_TRUSTED_STORE) and resets HOME, leaving PATH, NODE_OPTIONS, LD_PRELOAD and PYTHONPATH intact for the 'node' subprocess; swarm/continuum_bridge.mjs childEnv() likewise only deletes TOKEN_ENV_NAMES/PINNED_ENV_NAMES/SWARM_DIR, while BENDSQL='bendsql' and PY='python3' are resolved through that inherited PATH. An attacker who can influence a mirroring process's environment (the same capability the diff's F-1/F-2 hardening assumes) sets PATH=/tmp/evil:... or NODE_OPTIONS=--require=/tmp/evil.js and gets arbitrary code executed as the bridge/swarm uid, bypassing the CONTINUUM_BENDSQL/CONTINUUM_PYTHON pins: the fake bendsql receives BENDSQL_DSN with the Databend password, the fake python3/local-check can read ~/.continuum/*.token and databend-omega.pass and forge {'ok':true} or SQL/JetStream results, enabling forged LAND/GATE_APPROVE/RESUME transitions.",
+        "title": "Privileged executable/loader hijack remains in swarm/continuum_adapter.py _bridge(), swarm/continuum_bridge.mjs childEnv()/sql()/publish()/localEpisodeOk(), and swarm/continuum_reconcile.py sql_rows()",
+        "body": "Privileged executable/loader hijack remains in swarm/continuum_adapter.py _bridge(), swarm/continuum_bridge.mjs childEnv()/sql()/publish()/localEpisodeOk(), and swarm/continuum_reconcile.py sql_rows(): _bridge() copies os.environ (only popping listed CONTINUUM_* names and resetting HOME) and spawns bare 'node'; the bridge pins only bare BENDSQL='bendsql' and PY='python3' and childEnv() only deletes TOKEN_ENV_NAMES/PINNED_ENV_NAMES/SWARM_DIR; reconcile filters only CONTINUUM_*/SWARM_DIR/SWARM_CONTINUUM_TRUSTED_STORE and also uses bare 'bendsql'. PATH, LD_PRELOAD/LD_LIBRARY_PATH, NODE_OPTIONS and PYTHONPATH are never stripped, so an env-influencing attacker sets PATH=/tmp/evil:... or NODE_OPTIONS=--require=/tmp/evil.js / LD_PRELOAD=/tmp/evil.so / PYTHONPATH=/tmp/evil and gets code execution in the node/python/bendsql children, with the fake bendsql receiving BENDSQL_DSN containing the Databend password and fake python3 able to forge continuum_local_check.py {'ok':true} output, bypassing the CONTINUUM_BENDSQL/CONTINUUM_PYTHON pinning.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "61ed2508b715d370c307ead460f333ca66dd815b",
+        "headSha": "629334a22cc1856d7b995552cb3f984e839d651f",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "Phase/task outbox replay backlog checks are bypassable by omission and self-referential timestamps, then queued fields are trusted: _reread_phase_row/_reread_task_row only equality-check queued eviden",
-        "body": "Phase/task outbox replay backlog checks are bypassable by omission and self-referential timestamps, then queued fields are trusted: _reread_phase_row/_reread_task_row only equality-check queued evidence/holds/notes/etc. when the current stage/state equals the queued stage/state, and _replay() uses dict(queued_to)/dict(queued_after) as the mirror target when stages differ. For phases, require_full does not require updated_at and _phase_transition_occurred() returns true for any historical from->to/correlation row when queued updated_at is falsy; for tasks, _task_transition_occurred() only requires a logged pair whose ts falls between the before/after updated_at values supplied in the (forgeable) outbox entry itself. A writer to continuum-outbox.jsonl can append a full-presence backlog entry naming any historical transition, omit or widen timestamps, and copy the current row's gate_approval/verifier evidence into queued fields; replay grafts that current evidence onto the forged stage, the bridge local-episode check re-reads the current row and passes, and a single-use approval is consumed out of episode or a wrong GATE/HOLD/approval event is driven.",
+        "title": "Legitimate GATE_APPROVE/RESUME approval resolution is dead on first use: adapter._receipt_resolves() calls bridge 'receipt' with node but no event type, and bridge receipt mode sets apprType='' when e",
+        "body": "Legitimate GATE_APPROVE/RESUME approval resolution is dead on first use: adapter._receipt_resolves() calls bridge 'receipt' with node but no event type, and bridge receipt mode sets apprType='' when evTypeArg is empty and the receipt is not yet consumed by the node's last ledger row, so approval_resolves is always false (Boolean(apprType && resolveApprovalForNode(...))). _phase_approval_markers/_task_approval_markers therefore never resolve a marker, _mirror_phase/_mirror_task refuse GATE_APPROVE/RESUME retryably forever, drive_event() refuses them, and local_episode_ok() returns false causing bridge step() to refuse them locally as well; only crash-replay of an already-consumed receipt can pass.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,12 +59,12 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "61ed2508b715d370c307ead460f333ca66dd815b",
+        "headSha": "629334a22cc1856d7b995552cb3f984e839d651f",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "SWARM_CONTINUUM_TRUSTED_STORE is still trusted by the adapter/replay/reconcile paths: _trusted_land_db() returns the env-selected path, _replay_store_candidates() makes it the sole replay candidate, a",
-        "body": "SWARM_CONTINUUM_TRUSTED_STORE is still trusted by the adapter/replay/reconcile paths: _trusted_land_db() returns the env-selected path, _replay_store_candidates() makes it the sole replay candidate, and _drive_land_bound()/local_episode_ok() plus swarm/continuum_reconcile.py _trusted_db() honor it, even though _bridge()/bridge childEnv() strip it for the bridge/local-check subprocess. An env-influencing attacker who can write the agent-writable swarm dir points it at a planted sqlite store and adds a forged outbox entry; replay and direct-drive binding self-validate against the planted DB (and reconcile run under the same env trusts the same store, hiding divergence). The bridge's canonical local check mitigates LAND/GATE_APPROVE/RESUME/REPROPOSE/ACTIVATE steps, but adapter-side replay decisions and events with no bridge local check (GATE/HOLD/BLOCK) still act on the planted store.",
+        "title": "Outbox backlog replay for earlier episodes is unreachable in _replay(): _reread_phase_row()/_reread_task_row() with require_full=True unconditionally require queued verdict/holds/awaiting/debt/evidenc",
+        "body": "Outbox backlog replay for earlier episodes is unreachable in _replay(): _reread_phase_row()/_reread_task_row() with require_full=True unconditionally require queued verdict/holds/awaiting/debt/evidence/updated_at (phase) and attempt/rework_loops/notes_json/created_at/updated_at (task) to equal the CURRENT committed row, so once the row advances past the queued episode its updated_at/evidence differ and replay is refused (non-retryable, dropped by flush_outbox()), contradicting the backlog branch that mirrors dict(queued_to)/dict(queued_after) when stages differ; the backlog test masks this by using the same 'now' timestamp for current and queued rows.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -76,16 +76,16 @@
         "id": "F-4",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "61ed2508b715d370c307ead460f333ca66dd815b",
+        "headSha": "629334a22cc1856d7b995552cb3f984e839d651f",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/continuum_bridge.mjs"
+          "path": "swarm/continuum_adapter.py"
         },
-        "title": "The F-1/F-2 env-stripping in adapter._bridge() and bridge childEnv() removes CONTINUUM_BENDSQL/CONTINUUM_PYTHON/etc. but leaves PATH intact, while the bridge pins only bare names BENDSQL='bendsql' and",
-        "body": "The F-1/F-2 env-stripping in adapter._bridge() and bridge childEnv() removes CONTINUUM_BENDSQL/CONTINUUM_PYTHON/etc. but leaves PATH intact, while the bridge pins only bare names BENDSQL='bendsql' and PY='python3' and the adapter spawns bare 'node'. Executable selection therefore remains invoker-controlled via PATH, bypassing the pinning fix.\n\nChain: 1) Attacker who can influence only the environment of a mirroring swarm process (the F-1 threat model: task/CLI env, no code execution yet) writes /tmp/evil/bendsql and /tmp/evil/python3 and sets PATH=/tmp/evil:$PATH SWARM_CONTINUUM_MIRROR=1. 2) adapter._bridge() copies os.environ, strips token/executable-pointer names and resets HOME, but forwards PATH; subprocess.run(['node', BRIDGE,...]) and bridge execFileSync('bendsql'/'python3') resolve through that PATH. 3) The bridge's sql() puts BENDSQL_DSN containing the real Databend omega password (read from the pinned pass file) into the fake bendsql's environment; the fake python3 selected for continuum_publish.py/continuum_local_check.py runs arbitrary code as the swarm uid and can read ~/.continuum/*.token and databend-omega.pass directly. 4) With the stolen DSN/tokens (or forged bendsql query results answering receipt/ledger SELECTs) the attacker inserts forged continuum_receipts and drives or directly writes LAND/GATE_APPROVE transitions, poisoning continuum_transitions/continuum_snapshots and JetStream as continuum truth.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: bridge const BENDSQL='bendsql' and PY='python3' are bare PATH-resolved names, sql() injects BENDSQL_DSN into that child's env, and neither _bridge() nor childEnv() strips PATH\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Executable pinning is by bare name only (adapter spawns 'node'; bridge uses BENDSQL='bendsql' and PY='python3'; reconcile uses BENDSQL='bendsql') and neither _bridge(), bridge childEnv(), nor reconcil",
+        "body": "Executable pinning is by bare name only (adapter spawns 'node'; bridge uses BENDSQL='bendsql' and PY='python3'; reconcile uses BENDSQL='bendsql') and neither _bridge(), bridge childEnv(), nor reconcile sql_rows() strips or pins PATH. CONTINUUM_* pinning therefore does not stop PATH hijack, and the same planted PATH compromises the mirroring path, the bridge evidence path, and the independent verifier at once.\n\nChain: 1) Attacker with env influence on a mirroring/reconcile process (no code execution yet) writes /tmp/evil/node, /tmp/evil/bendsql, /tmp/evil/python3 and sets PATH=/tmp/evil:$PATH SWARM_CONTINUUM_MIRROR=1. 2) _bridge() forwards PATH to subprocess.run(['node',BRIDGE]) and sets CONTINUUM_BRIDGE_CALLER_TOKEN and CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN in that env; the fake node exfiltrates both tokens, or forges bridge JSON ({exists:true,state:active}, receipt approval_resolves/resolves payloads) so every adapter pre-check passes. 3) The real bridge's sql() resolves bendsql through the same PATH and injects BENDSQL_DSN containing the real Databend password; the fake bendsql exfiltrates the DSN (direct omega_prime Databend access, writing forged continuum_receipts/transitions/snapshots with attacker-chosen caller/tool columns) and the fake python3 answers continuum_local_check.py with unconditional {\"ok\":true}. 4) Running reconcile under the same PATH, sql_rows() execs the fake bendsql for every SELECT in snapshot_history/ledger/receipts_ok, so the verifier compares attacker-consistent history/ledger/receipt answers and reports all_match over the poisoned ledger.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: bridge constants BENDSQL='bendsql'/PY='python3' and reconcile BENDSQL='bendsql' are bare PATH-resolved names, sql()/sql_rows() inject BENDSQL_DSN into that child's env, and no deletion list in _bridge()/childEnv()/reconcile contains PATH\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -97,16 +97,16 @@
         "id": "F-5",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "61ed2508b715d370c307ead460f333ca66dd815b",
+        "headSha": "629334a22cc1856d7b995552cb3f984e839d651f",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/continuum_bridge.mjs"
         },
-        "title": "Neither adapter._bridge() nor bridge childEnv() strips dynamic-loader/interpreter injection variables (LD_PRELOAD/LD_LIBRARY_PATH, NODE_OPTIONS, PYTHONPATH) inherited by the privileged node bridge and",
-        "body": "Neither adapter._bridge() nor bridge childEnv() strips dynamic-loader/interpreter injection variables (LD_PRELOAD/LD_LIBRARY_PATH, NODE_OPTIONS, PYTHONPATH) inherited by the privileged node bridge and its bendsql/python children. The bridge process holds caller/owner tokens in memory, reads expected secrets from pinned files, computes the Databend DSN, and spawns local_check/publisher children - loader injection gives env-only attackers code execution inside that trusted process.\n\nChain: 1) Env-influencing attacker writes /tmp/evil.so (or a JS/python payload) and sets LD_PRELOAD=/tmp/evil.so or NODE_OPTIONS=--require=/tmp/evil.js or PYTHONPATH=/tmp/evil (with sitecustomize) for a mirroring process. 2) _bridge() forwards the full environment minus its deletion list to node; the loader/preload or NODE_OPTIONS executes attacker code in the bridge at startup, and PYTHONPATH executes in the python3 local-check/publisher children the bridge spawns via childEnv(), which also does not delete these names. 3) Code in the bridge can read process.env captured tokens before deletion, the file-backed expected secrets, and DSN, or simply forge bendsql answers; code in local_check can print {\"ok\":true} unconditionally. 4) The attacker then reads ~/.continuum/*.token/databend-omega.pass as the swarm uid, seeds verifier receipts with the per-tool tokens via seed-receipt, passes resolveEvidence/resolveApprovalForNode plus the forged local-episode ok, and lands forged episodes (ledger/snapshot/JetStream poisoned) that reconcile also accepts.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: childEnv() deletes only TOKEN_ENV_NAMES, PINNED_ENV_NAMES and SWARM_DIR, and _bridge()'s deletion list contains no LD_*, NODE_OPTIONS or PYTHONPATH entries, while localEpisodeOk() trusts the python child's JSON output\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Dynamic-loader/interpreter injection variables are never stripped: _bridge() forwards LD_PRELOAD/LD_LIBRARY_PATH, NODE_OPTIONS and PYTHONPATH to the privileged node bridge, childEnv() forwards them to",
+        "body": "Dynamic-loader/interpreter injection variables are never stripped: _bridge() forwards LD_PRELOAD/LD_LIBRARY_PATH, NODE_OPTIONS and PYTHONPATH to the privileged node bridge, childEnv() forwards them to bendsql/python3/publisher/local-check children, and reconcile sql_rows() filters only CONTINUUM_*/SWARM_DIR/SWARM_CONTINUUM_TRUSTED_STORE. Env-only influence thus becomes code execution inside the process that holds caller/owner tokens in memory, reads pinned secret files, and computes the Databend DSN.\n\nChain: 1) Attacker writes /tmp/evil.so or /tmp/evil.js and sets LD_PRELOAD=/tmp/evil.so or NODE_OPTIONS=--require=/tmp/evil.js (or PYTHONPATH=/tmp/evil with sitecustomize.py) for a mirroring process. 2) _bridge() forwards these to node; the loader/--require payload runs in the bridge at startup before token deletion, reads process.env caller/owner tokens and the pinned ~/.continuum/*.token and databend-omega.pass files as the swarm uid, and can monkeypatch child_process/module loading so bendsql answers forge receipt/state rows; PYTHONPATH sitecustomize runs in the python3 local-check/publisher children and prints {\"ok\":true} unconditionally. 3) With the stolen per-tool tokens the payload-driven invoker seeds template-correct swarm-phase-verifier/swarm-task-gate-verdicts receipts via the real bridge seed-receipt mode, citing a digest read from the pinned tasks.db, then drives LAND/GATE_APPROVE whose resolveEvidence/resolveApprovalForNode and local-episode checks now pass against genuinely seeded receipts and the forged local-check. 4) Forged episodes are ledgered, snapshotted and published to JetStream, and reconcile (real tools, clean env) accepts them because receipts, ledger history and the locally edited/committed row are mutually consistent.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: childEnv() deletes only TOKEN_ENV_NAMES/PINNED_ENV_NAMES/SWARM_DIR and _bridge()'s deletion list contains no LD_*, NODE_OPTIONS or PYTHONPATH entries, while localEpisodeOk() trusts the python child's JSON output\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -118,37 +118,16 @@
         "id": "F-6",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "61ed2508b715d370c307ead460f333ca66dd815b",
+        "headSha": "629334a22cc1856d7b995552cb3f984e839d651f",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/continuum_reconcile.py"
+          "path": "swarm/continuum_publish.py"
         },
-        "title": "swarm/continuum_reconcile.py was left unpinned while the bridge was pinned: BENDSQL, PASS_FILE, DB and NATS settings are taken from CONTINUUM_* environment, and sql_rows() runs the env-selected bendsq",
-        "body": "swarm/continuum_reconcile.py was left unpinned while the bridge was pinned: BENDSQL, PASS_FILE, DB and NATS settings are taken from CONTINUUM_* environment, and sql_rows() runs the env-selected bendsql with BENDSQL_DSN built from the env-selected pass file (default ~/.continuum/databend-omega.pass) in a full copy of os.environ. Reconcile is exactly the integrity checker meant to detect a poisoned ledger, so compromising its input poisons both ledger and verdict.\n\nChain: 1) Attacker influencing the environment of a scheduled/operator reconcile run sets CONTINUUM_BENDSQL=/tmp/evil-bendsql (PASS_FILE left default). 2) sql_rows() reads the real Databend password and execs the attacker binary with BENDSQL_DSN=databend://omega_prime:<real-pw>@127.0.0.1:18000/... in its environment. 3) The fake bendsql exfiltrates the DSN and gains direct omega_plane Databend access, bypassing every bridge control (per-tool seed tokens, APPROVAL_TOOLS seed ban, caller checks are just DB columns it can now write): it INSERTs forged continuum_receipts with caller='swarm-phase-verifier'/'human-approval' as needed and forged continuum_transitions/continuum_snapshots rows. 4) The same reconcile run then validates those self-forged rows: receipts_ok() and history/ledger/flow comparisons read attacker-consistent data (or the fake bendsql's SELECT answers) and report all_match, hiding the poisoning from operators.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: reconcile module-level CONTINUUM_BENDSQL/CONTINUUM_PASS_FILE/CONTINUUM_LEDGER_DB env reads and sql_rows() subprocess env={**os.environ,'BENDSQL_DSN':dsn}, unlike the bridge PINNED_ENV_NAMES/childEnv pinning\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "61ed2508b715d370c307ead460f333ca66dd815b",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/continuum_adapter.py"
-        },
-        "title": "Residual planted-store replay chain for non-episode-checked events: _replay_store_candidates() still makes SWARM_CONTINUUM_TRUSTED_STORE the sole trusted candidate for _replay() in the adapter process",
-        "body": "Residual planted-store replay chain for non-episode-checked events: _replay_store_candidates() still makes SWARM_CONTINUUM_TRUSTED_STORE the sole trusted candidate for _replay() in the adapter process, _phase_transition_occurred() accepts any logged row when the queued to_row omits updated_at (not in require_full keys), and the bridge's localEpisodeOk gate applies only to LAND/GATE_APPROVE/RESUME/REPROPOSE/ACTIVATE - not GATE/HOLD/BLOCK. Reconcile honors the same env store, so it validates the forged kernel state against the same planted DB.\n\nChain: 1) Attacker with env influence on a flush/replay process plus write access to the swarm dir plants /tmp/atk/tasks.db (phase_state row at human_needed/gaps_found for an existing kernel-active node, plus a phase_transitions log row) and sets SWARM_CONTINUUM_TRUSTED_STORE=/tmp/atk/tasks.db; appends a forged continuum-outbox.jsonl phase_transition entry whose to_row carries all require_full keys but omits updated_at. 2) _replay_store_candidates() trusts only the planted DB; _reread_phase_row(require_full=True) passes against it (stage matches, fields equal the planted row); _phase_transition_occurred() returns true on the planted log row because 'not to_row.updated_at' short-circuits the ts binding. 3) _mirror_phase() drives GATE (or HOLD/BLOCK) through the bridge with adapter-supplied caller/owner tokens; step-mode has no resolve gate for GATE/HOLD/BLOCK and localEpisodeOk is not invoked for them (and would use the canonical store stripped of the env var, which is never consulted), so the forged transition is ledgered, snapshotted and published to JetStream. 4) Reconcile run under the same env: _trusted_db() returns the planted DB, local_episode_ok() compares kernel gated/held against the planted human_needed/gaps_found row and passes, receipts_ok() needs no receipt for GATE/HOLD, so the divergence from the real committed store is reported as all_match while the real node is stranded gated/held in kernel truth.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: bridge step() local-episode check list excludes GATE/HOLD/BLOCK, reconcile._trusted_db() honors SWARM_CONTINUUM_TRUSTED_STORE identically to _replay_store_candidates(), and _phase_transition_occurred()'s updated_at-omission short-circuit\" is not driver-verifiable and does not lift the ceiling",
+        "title": "PYTHONPATH is inherited by every python3 child the bridge spawns and by reconcile itself, while continuum_publish.py and continuum_reconcile.flow_counts() do a bare function-level 'import nats'. A PYT",
+        "body": "PYTHONPATH is inherited by every python3 child the bridge spawns and by reconcile itself, while continuum_publish.py and continuum_reconcile.flow_counts() do a bare function-level 'import nats'. A PYTHONPATH module shadowing nats therefore receives the NATS token as the token= kwarg in both the publisher and the verifier, and controls the flow view reconcile compares against history/ledger.\n\nChain: 1) Attacker sets PYTHONPATH=/tmp/evil containing nats.py implementing async connect(token=...) returning a fake JetStream (stream_info/get_msg/publish). 2) Bridge publish() spawns python3 continuum_publish.py via childEnv() (PYTHONPATH intact); _token() reads the pinned /etc/omega-plane-nats/nats-server.conf token and passes it to the fake nats.connect, exfiltrating it, and fake publish acks let the bridge persist snapshots for transitions never published. 3) With the stolen token the attacker publishes forged continuum.machine.<node> messages directly to CONTINUUM_MACHINES, poisoning the flow truth independently of the ledger. 4) Reconcile run under the same PYTHONPATH imports the same fake nats in flow_counts(), which returns stream_info/get_msg counts matching the forged ledger, so history==ledger==flow is reported all_match while real JetStream subscribers receive attacker-authored transitions.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: continuum_publish.py pins the conf path/URL but passes token=_token() to a bare 'import nats', and continuum_reconcile.flow_counts() likewise does 'import nats' with no PYTHONPATH sanitisation in either process\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -166,7 +145,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 2 confidence 0.85"
+        "detail": "score 1 confidence 0.88"
       },
       {
         "stage": "claude",
@@ -176,7 +155,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "4 trio findings"
+        "detail": "3 trio findings"
       },
       {
         "stage": "sca",
@@ -191,7 +170,7 @@
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -295,17 +274,17 @@
         }
       ]
     },
-    "synthesisAt": 1798054847222,
-    "signature": "c71b78fe51a257283f7f69097cad726fe39196114332c87ab6235f2733151ac7"
+    "synthesisAt": 1798055159242,
+    "signature": "3d10c948575278a1bbaadaf17a4076bb56c27acb9efed5d1a26d76b588545374"
   },
   "panelScore": {
-    "score": 0,
+    "score": 0.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 3,
-    "openMinors": 4,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -317,7 +296,7 @@
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 4,
-    "openMinors": 6,
+    "openMinors": 9,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -342,31 +321,33 @@
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/continuum_adapter.py|security|Residual planted-store replay chain for non-episode-checked events: _replay_store_candidates() still makes SWARM_CONTINU",
-      "swarm/continuum_bridge.mjs|security|Neither adapter._bridge() nor bridge childEnv() strips dynamic-loader/interpreter injection variables (LD_PRELOAD/LD_LIB",
-      "swarm/continuum_bridge.mjs|security|The F-1/F-2 env-stripping in adapter._bridge() and bridge childEnv() removes CONTINUUM_BENDSQL/CONTINUUM_PYTHON/etc. but",
-      "swarm/continuum_reconcile.py|security|swarm/continuum_reconcile.py was left unpinned while the bridge was pinned: BENDSQL, PASS_FILE, DB and NATS settings are",
-      "|correctness|Phase/task outbox replay backlog checks are bypassable by omission and self-referential timestamps, then queued fields a",
-      "|correctness|Privileged bridge executable/preload hijack via unsanitized PATH/NODE_OPTIONS/LD_PRELOAD/PYTHONPATH: swarm/continuum_ada",
-      "|correctness|SWARM_CONTINUUM_TRUSTED_STORE is still trusted by the adapter/replay/reconcile paths: _trusted_land_db() returns the env"
+      "swarm/continuum_adapter.py|security|Executable pinning is by bare name only (adapter spawns 'node'; bridge uses BENDSQL='bendsql' and PY='python3'; reconcil",
+      "swarm/continuum_bridge.mjs|security|Dynamic-loader/interpreter injection variables are never stripped: _bridge() forwards LD_PRELOAD/LD_LIBRARY_PATH, NODE_O",
+      "swarm/continuum_publish.py|security|PYTHONPATH is inherited by every python3 child the bridge spawns and by reconcile itself, while continuum_publish.py and",
+      "|correctness|Legitimate GATE_APPROVE/RESUME approval resolution is dead on first use: adapter._receipt_resolves() calls bridge 'recei",
+      "|correctness|Outbox backlog replay for earlier episodes is unreachable in _replay(): _reread_phase_row()/_reread_task_row() with requ",
+      "|correctness|Privileged executable/loader hijack remains in swarm/continuum_adapter.py _bridge(), swarm/continuum_bridge.mjs childEnv"
     ],
     "incumbentOnly": [
-      "swarm/continuum_adapter.py|security|Replay episode binding is bypassable by omission/mismatch: _phase_transition_occurred returns True when queued to_row om",
-      "swarm/continuum_adapter.py|security|_trusted_land_db() and _replay_store_candidates() honour invoker-controlled SWARM_CONTINUUM_TRUSTED_STORE, and _reread_*",
-      "swarm/continuum_bridge.mjs|correctness|Bridge receipt mode derives approval timing with a GATE_APPROVE default when no event type is supplied (apprType fallbac",
-      "swarm/continuum_bridge.mjs|security|Executable pinning is by relative name only and PATH is never stripped: adapter._bridge() copies os.environ (including P",
-      "swarm/continuum_publish.py|security|continuum_publish.py honours CONTINUUM_NATS_TOKEN_FILE/CONTINUUM_NATS_CONF/CONTINUUM_NATS_URL from the environment to se",
-      "swarm/continuum_reconcile.py|correctness|receipts_ok() in reconcile repeats bridge checks but the phase template/debt check only triggers when tmpl.group(4)=='pa",
-      "swarm/continuum_reconcile.py|security|continuum_reconcile.py reads CONTINUUM_BENDSQL/CONTINUUM_PASS_FILE/CONTINUUM_LEDGER_DB/CONTINUUM_NATS_URL/CONTINUUM_NATS",
-      "swarm/continuum_reconcile.py|security|continuum_reconcile.py, the independent verifier meant to certify kernel/local agreement, takes CONTINUUM_BENDSQL, CONTI",
-      "swarm/taskstore.py|correctness|TaskStore._mirror_or_defer deferral is keyed only on global _tx_depth under _tx_lock, not on the calling thread owning t",
-      "tests/test_continuum_adapter.py|test-quality|Executed-bridge tests pass only when the real operator ~/.continuum token files already contain the fixture values (oper"
+      "swarm/continuum_adapter.py|correctness|flush_outbox replay expiry: entries without queued_at or unparseable queued_at never expire (pass), and expiry check use",
+      "swarm/continuum_adapter.py|security|Interpreter/loader preload variables that neither _bridge() nor childEnv() strips (NODE_OPTIONS, LD_PRELOAD/LD_LIBRARY_P",
+      "swarm/continuum_adapter.py|security|PATH/NODE_OPTIONS/LD_PRELOAD/PYTHONPATH hijack remains: _bridge() copies os.environ, only pops listed CONTINUUM_*/SWARM_",
+      "swarm/continuum_adapter.py|security|_replay_store_candidates still trusts _trusted_land_db() which is HAND? Actually _trusted_land_db resolves via paths._re",
+      "swarm/continuum_bridge.mjs|correctness|_phase_receipt detail includes json.dumps(debt) unsanitised into receipt detail expected by bridge template regex 'verdi",
+      "swarm/continuum_bridge.mjs|security|Bridge step local-episode gate applies only to LAND/GATE_APPROVE/RESUME/REPROPOSE/ACTIVATE, not GATE/HOLD/BLOCK/GATE_REJ",
+      "swarm/continuum_bridge.mjs|security|Shared inherited PATH/loader environment compromises the writer, the local-episode verifier, and the independent reconci",
+      "swarm/continuum_bridge.mjs|security|continuum_publish.py is invoked by bridge via PY='python3' PATH-resolved and childEnv retains PYTHONPATH/LD_PRELOAD; pub",
+      "swarm/continuum_reconcile.py|security|continuum_reconcile.py sql_rows() still executes bare 'bendsql' via PATH and filters only CONTINUUM_*/SWARM_DIR/SWARM_CO",
+      "swarm/phase_state_store.py|correctness|PhaseStateStore.transition logging phase_transitions is best-effort try/except pass and not in same transaction as put_p",
+      "swarm/taskstore.py|correctness|TaskStore._mirror_or_defer owner check is racy/incorrect: transaction() sets _tx_owner only on outermost entry under _tx",
+      "swarm/taskstore.py|security|TaskStore's owner-keyed mirror deferral creates a phantom-mirror path: a non-owner thread mirrors immediately inside ano",
+      "tests/test_continuum_adapter.py|test-quality|Test-quality/hermeticity: test_bridge_executed_step_refusal... takes operator_token_files (which patches adapter.BRIDGE "
     ]
   },
   "perLens": [
@@ -393,7 +374,7 @@
     },
     {
       "lens": "security",
-      "raised": 4,
+      "raised": 3,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -407,7 +388,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-225-61ed2508b715",
+    "runId": "ci-swcstudiospace/swarm-225-629334a22cc1",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
