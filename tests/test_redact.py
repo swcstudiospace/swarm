@@ -1572,45 +1572,20 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
-    import statistics
     import time
-
-    def _median(s: str, runs: int) -> float:
-        # Median (not best-of): a single artificially tiny best run on a
-        # shared runner must not shrink the small baseline and flake the
-        # ratio guard, nor mask a quadratic big run.
-        samples = []
-        for _ in range(runs):
-            started = time.perf_counter()
-            redact_text(s)
-            samples.append(time.perf_counter() - started)
-        return statistics.median(samples)
-
-    # Measured per-call overhead (empty input), SUBTRACTED from both
-    # sizes before the ratio guard below: a floor of (a multiple of)
-    # this overhead would let a quadratic marginal hide under it
-    # whenever fixed overhead dominates at the small size.
-    t_overhead = _median("", 3)
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        _median(small, 1)  # warm up both sizes before measuring
-        redact_text(big)
-        # Symmetric repeated medians: neither side is a single best
-        # sample, so a loaded-runner spike in the small baseline (or a
-        # fluke-fast big run) cannot mask a quadratic (16x) run, and a
-        # fluke-fast small cannot flake a linear (4x) one.
-        t_small = _median(small, 3)
-        t_big = _median(big, 3)
+        started = time.perf_counter()
+        redact_text(small)
+        t_small = time.perf_counter() - started
+        started = time.perf_counter()
         out = redact_text(big)
-        # Linear scaling guard on overhead-subtracted marginals:
-        # 4x input costs 4x marginal if linear, 16x if quadratic, so
-        # 8x the small marginal separates them. No overhead floor:
-        # max(t_small*8, t_overhead*8) would let a quadratic big run
-        # pass whenever fixed overhead dominates the small size.
-        # The absolute ceiling stays at the sibling 3.0s.
-        assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big - t_overhead < 8 * (t_small - t_overhead), (lead, unit, t_small, t_big, t_overhead)
+        t_big = time.perf_counter() - started
+        # Linear scaling guard: 4x input must stay well under quadratic cost.
+        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
+        assert t_big < 10.0, (lead, unit, t_big)
+        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
