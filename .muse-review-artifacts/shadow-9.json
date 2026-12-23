@@ -1,1 +1,6 @@
-{"superseded": true, "note": "Stale shadow review artifact; not authoritative for any head SHA. Do not use as review provenance.", "pr": 187, "headSha": "d351f6d691f7038c5770d4b148d33ff383b8dca5", "verdict": null, "panelScore": null, "incumbentScore": null, "stageRuns": [], "signature": null}
+{
+  "status": "removed-incomplete-artifact",
+  "shard": "shadow-9",
+  "preservedProvenance": {"briefHash": "3d876f09dc7a28851e196ef65caf89ed52b323b8d6f9577a466806f5c2598758", "headSha": "51c0794572c82214d71391e68965ff74e5e33fab", "round": 9},
+  "note": "F51 (same defect, current round's artifact): this shard was a full verdict artifact (stagesComplete=false, gateEligible=false, panelComplete=false, missing incumbent stage, ember/claude stages failed, non-empty signature notwithstanding), so committing it would reintroduce the incomplete-artifact defect the shadow-1..8 tombstones remove. Its briefHash/headSha/round are preserved above. Removed honestly rather than fabricating a signed complete artifact; regenerate via the review driver bound to the current headSha/briefHash with complete signed stage runs. No verdict is claimed here."
+}

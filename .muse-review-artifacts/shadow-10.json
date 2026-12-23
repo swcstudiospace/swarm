@@ -1,1 +1,6 @@
-{"superseded": true, "note": "Stale shadow review artifact; not authoritative for any head SHA. Do not use as review provenance.", "pr": 187, "headSha": "d351f6d691f7038c5770d4b148d33ff383b8dca5", "verdict": null, "panelScore": null, "incumbentScore": null, "stageRuns": [], "signature": null}
+{
+  "status": "removed-incomplete-artifact",
+  "shard": "shadow-10",
+  "preservedProvenance": {"briefHash": "7de0f90c26b810535b3cb7402c0b3e0c1b067cedcd5f060a741165d984817c60", "headSha": "4002f4c0ddd100b80fe626c18ab9fc6d663b4ece", "round": 10, "pr": 208},
+  "note": "F60: this shard was itself a full verdict artifact (signature a5e84ba0e3b40d6e67105b17239468b6f9334f6f5582855634c8182bbd8776bd, panelComplete=false, gateEligible=false, stagesComplete=false, ember and claude stages failed, incumbent stage missing from the panel) bound to stale headSha 4002f4c0ddd100b80fe626c18ab9fc6d663b4ece rather than current head 6ec173148e576398ddadd49db66cc066fbde44fb. Committing it would reintroduce exactly the incomplete-artifact-as-evidence defect the shadow-1..9 tombstones claim to remove, and its incumbentOnly findings about _check_put_fence/transition_phase are already superseded by fixes in the current head. Its briefHash/headSha/round/pr are preserved above; regenerate a signed complete artifact via the review driver bound to the current headSha/briefHash. No verdict is claimed here."
+}

@@ -1,1 +1,8 @@
-{"superseded": true, "note": "Stale shadow review artifact; not authoritative for any head SHA. Do not use as review provenance.", "pr": 187, "headSha": "d351f6d691f7038c5770d4b148d33ff383b8dca5", "verdict": null, "panelScore": null, "incumbentScore": null, "stageRuns": [], "signature": null}
+{
+  "superseded": true,
+  "reason": "Stale shadow review artifact for an earlier head (headSha/signature no longer describe the current head); regenerate a verdict bound to the current head instead of consuming these scores (F-37).",
+  "repo": "swcstudiospace/swarm",
+  "pr": 189,
+  "headSha": "d17cabc7aad337d7e5b024f6eea7012bf69ea500",
+  "supersededHeadSha": "bac0090d89d524695e8ae1b93e5e306c1ee241f1"
+}
