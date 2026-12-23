@@ -112,7 +112,7 @@ def test_envelope_walk_every_transition_of_every_table():
                 ev = loop_contract.build_transition_event(
                     table=table_id, entity_kind="probe", entity_id="walk", frm=frm, to=to,
                     evidence=_attested(),
-                    gate_ref=loop_contract.mint_gate_attestation("quality", "waive", "walk") if to == "waived-by-gate" else None)
+                    gate_ref=loop_contract.mint_gate_attestation("quality", "waive", "walk", from_state=frm) if to == "waived-by-gate" else None)
                 loop_contract.validate_event(ev, doc)
                 walked += 1
         elif entry["kind"] == "state-pairs":

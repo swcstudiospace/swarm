@@ -80,6 +80,11 @@ def transition(step_state_from: str, to: str, *, gate_ref: Any = None, entity_id
         raise SwarmError(ErrorCode.E_INPUT, f"workbook step: unknown state {step_state_from!r}")
     if to not in STEP_STATES:
         raise SwarmError(ErrorCode.E_INPUT, f"workbook step: unknown state {to!r}")
+    if to == "waived-by-gate" and not entity_id:
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"workbook step {step_state_from} -> waived-by-gate requires a gate ref: a signed gate-verdict attestation bound to entity_id",
+        )
     if to == "waived-by-gate":
         # Same attestation as the real emit path (F-22 seam agreement):
         # a signed gate-verdict mapping, never a bare/formatted string.
@@ -304,6 +309,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
             "gate_ref": entry.get("gate_ref"),
             "digest": entry_digest,
             "guards": [str(g) for g in entry.get("guards", []) or []],
+            "attempt": entry.get("attempt"),
         }
     # Order: expected (plan-time) step order first, then anything else in merged order.
     keys = list(merged)
@@ -345,7 +351,11 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                     )
         from . import loop_contract as _lc_ev
 
-        if not _lc_ev.evidence_attested(entry.get("evidence"), entity_id=key):
+        _ev_wb, _ev_step = _lc_ev._entity_gate_binding(key)
+        if not _lc_ev.evidence_attested(entry.get("evidence"), entity_id=key,
+                                         workbook_digest=entry.get("digest") or digest or _ev_wb,
+                                         step_id=entry.get("step_id") or _ev_step,
+                                         attempt=entry.get("attempt")):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"workbook step {entry.get('step_id')} requires evidence for state {state}",

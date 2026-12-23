@@ -15,16 +15,8 @@ from swarm.workbook import (
     validate_workbook_steps,
 )
 
-class _LazyGate(dict):
-    """Signed gate attestation minted on first use (signing key is per-test)."""
-
-    def get(self, key, default=None):
-        if not dict.get(self, "envelope"):
-            dict.update(self, loop_contract.mint_gate_attestation("quality", "waive"))
-        return dict.get(self, key, default)
-
-
-GATE = _LazyGate()
+def _gate(frm):
+    return loop_contract.mint_gate_attestation("quality", "waive", "ent-1", from_state=frm)
 
 LEGAL = {
     ("pending", "active"), ("pending", "started"),
@@ -68,10 +60,10 @@ def test_terminals_have_no_outgoing_but_waive():
 def test_whole_table_legality(frm, to):
     """Every pair is either legal (returns its target) or refused — nothing else."""
     if (frm, to) in LEGAL:
-        assert transition(frm, to, gate_ref=GATE) == to
+        assert transition(frm, to, gate_ref=_gate(frm), entity_id="ent-1") == to
     else:
         with pytest.raises(SwarmError):
-            transition(frm, to, gate_ref=GATE)
+            transition(frm, to, gate_ref=_gate(frm), entity_id="ent-1")
 
 
 def test_table_matches_implementation():
@@ -87,12 +79,12 @@ def test_table_matches_implementation():
 def test_alias_equivalence_outgoing(to):
     """started behaves as active everywhere it leaves."""
     if (("active", to)) in LEGAL:
-        assert transition("started", to, gate_ref=GATE) == to
-        assert transition("active", to, gate_ref=GATE) == to
+        assert transition("started", to, gate_ref=_gate("started"), entity_id="ent-1") == to
+        assert transition("active", to, gate_ref=_gate("active"), entity_id="ent-1") == to
     else:
         for frm in ("active", "started"):
             with pytest.raises(SwarmError) as excinfo:
-                transition(frm, to, gate_ref=GATE)
+                transition(frm, to, gate_ref=_gate(frm), entity_id="ent-1")
             assert excinfo.value.code == ErrorCode.E_CONTRACT
 
 
@@ -101,10 +93,10 @@ def test_alias_equivalence_incoming(frm):
     """check-failed rework accepts started exactly where it accepts active."""
     for to in ("active", "started"):
         if (frm, to) in LEGAL:
-            assert transition(frm, to, gate_ref=GATE) == to
+            assert transition(frm, to, gate_ref=_gate(frm), entity_id="ent-1") == to
         else:
             with pytest.raises(SwarmError):
-                transition(frm, to, gate_ref=GATE)
+                transition(frm, to, gate_ref=_gate(frm), entity_id="ent-1")
 
 
 @pytest.mark.parametrize("frm", list(STEP_STATES))

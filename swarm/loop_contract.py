@@ -790,7 +790,7 @@ def _bounded_file_digest(path: Any) -> str | None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_EVIDENCE_BYTES:
             return None
-        cache_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        cache_key = (os.path.realpath(str(path)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
         cached = _EVIDENCE_DIGEST_CACHE.get(cache_key)
         if cached is not None:
             return cached
@@ -825,7 +825,8 @@ def _file_digest_matches(path: Any, dig: Any) -> bool:
 
 
 def mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None,
-                              verifier_digest: Any = None) -> dict[str, Any]:
+                              verifier_digest: Any = None, workbook_digest: Any = None,
+                              attempt: Any = None) -> dict[str, Any]:
     """Owner-side mint: signed evidence envelope binding entity/step to
     the file's sha256. Signing refuses without a configured signing key."""
     from . import envelope
@@ -840,15 +841,23 @@ def mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None,
             raise SwarmError(ErrorCode.E_INPUT,
                              f"evidence path {path!r} is not a regular file within {MAX_EVIDENCE_BYTES} bytes; refusing to mint")
         dig = dig_or_none
-    payload: dict[str, Any] = {"entity_id": str(entity_id), "step_id": str(step_id or entity_id),
+    _wb_derived, _step_derived = _entity_gate_binding(entity_id)
+    _wb = str(workbook_digest) if workbook_digest is not None else _wb_derived
+    _step = str(step_id) if step_id is not None else (_step_derived or str(entity_id))
+    payload: dict[str, Any] = {"entity_id": str(entity_id), "step_id": _step,
                                "path": str(path), "verifier_digest": dig}
+    if _wb:
+        payload["workbook_digest"] = _wb
+    if attempt is not None:
+        payload["attempt"] = attempt
     env = envelope.build_envelope(source="swarm.evidence", target="swarm.workbook",
                                   msg_type="evidence.attested", payload=payload)
     envelope.sign_envelope(env, audit=False)
     return {"path": str(path), "verifier_digest": dig, "envelope": env}
 
 
-def evidence_attested(evidence: Any, entity_id: Any = None) -> bool:
+def evidence_attested(evidence: Any, entity_id: Any = None, *,
+                      workbook_digest: Any = None, step_id: Any = None, attempt: Any = None) -> bool:
     """Requires ``entity_id``: a signed evidence envelope bound to that
     entity/step whose (bounded) file digest matches — an
     attacker-supplied {path, sha256(file)} reusing a known file, or
@@ -862,21 +871,34 @@ def evidence_attested(evidence: Any, entity_id: Any = None) -> bool:
         if env is None or env.get("source") != "swarm.evidence":
             return False
         payload = env.get("payload") if isinstance(env.get("payload"), dict) else {}
-        bound = payload.get("entity_id") or payload.get("step_id")
-        if bound != entity_id and payload.get("step_id") != entity_id:
-            # step_key is "<digest>:<step_id>"; accept a step-bound mint.
-            if not (isinstance(entity_id, str) and payload.get("step_id")
-                    and entity_id.endswith(":" + str(payload.get("step_id")))):
-                return False
-        if not _file_digest_matches(evidence.get("path") or evidence.get("file") or payload.get("path"),
-                                    payload.get("verifier_digest")):
+        _dwb, _dstep = _entity_gate_binding(entity_id)
+        _exp_wb = str(workbook_digest) if workbook_digest is not None else _dwb
+        _exp_step = str(step_id) if step_id is not None else _dstep
+        _exact = str(payload.get("entity_id") or "") == str(entity_id)
+        _bound_form = bool(_exp_wb and _exp_step and payload.get("workbook_digest") is not None
+                           and str(payload.get("workbook_digest")) == _exp_wb
+                           and payload.get("step_id") is not None and str(payload.get("step_id")) == _exp_step)
+        if not (_exact or _bound_form):
+            return False
+        if _exp_wb is not None and str(payload.get("workbook_digest") or "") != _exp_wb:
+            return False
+        if _exp_step is not None and payload.get("step_id") is not None and str(payload.get("step_id")) != _exp_step:
+            return False
+        if _exp_step is not None and not _exact and str(payload.get("step_id") or "") != _exp_step:
+            return False
+        if attempt is not None and (payload.get("attempt") is None or str(payload.get("attempt")) != str(attempt)):
+            return False
+        if evidence.get("verifier_digest") and payload.get("verifier_digest") and str(evidence.get("verifier_digest")).removeprefix("sha256:").lower() != str(payload.get("verifier_digest")).removeprefix("sha256:").lower():
             return False
         try:
             from . import envelope
 
-            return envelope.verify_envelope(env)
+            if not envelope.verify_envelope(env):
+                return False
         except Exception:  # noqa: BLE001
             return False
+        return _file_digest_matches(evidence.get("path") or evidence.get("file") or payload.get("path"),
+                                    payload.get("verifier_digest"))
     return False  # entity_id is required (checked above); no content-only path
 
 
@@ -890,19 +912,21 @@ def mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
     from . import envelope
 
     payload: dict[str, Any] = {"gate": gate, "verdict": verdict}
+    _dwb, _dstep = _entity_gate_binding(entity_id)
+    _wb = str(workbook_digest) if workbook_digest is not None else _dwb
+    _step = str(step_id) if step_id is not None else (_dstep or (str(entity_id) if entity_id is not None else None))
     if entity_id is not None:
         payload["task_id"] = str(entity_id)
         payload["entity_id"] = str(entity_id)
-    if workbook_digest is not None:
-        payload["workbook_digest"] = str(workbook_digest)
-    if step_id is not None:
-        payload["step_id"] = str(step_id)
+    if _wb:
+        payload["workbook_digest"] = _wb
+    if _step is not None:
+        payload["step_id"] = _step
     if from_state is not None:
         payload["from_state"] = str(from_state)
     if attempt is not None:
         payload["attempt"] = attempt
-    if issued_at is not None:
-        payload["issued_at"] = issued_at
+    payload["issued_at"] = issued_at if issued_at is not None else time.time()
     env = envelope.build_envelope(source="swarm.gate", target="swarm.workbook",
                                   msg_type="gate.verdict", payload=payload)
     envelope.sign_envelope(env, audit=False)
@@ -920,21 +944,12 @@ def _entity_gate_binding(entity_id: Any) -> tuple[str | None, str | None]:
 def _gate_fresh(env: dict[str, Any], payload: dict[str, Any], now: float | None,
                 max_age_s: float | None) -> bool:
     now = time.time() if now is None else float(now)
-    issued: float | None = None
-    if isinstance(payload.get("issued_at"), (int, float)) and not isinstance(payload.get("issued_at"), bool):
-        issued = float(payload["issued_at"])
-    else:
-        raw = str(env.get("ts") or "")
-        try:
-            parsed = _dt.datetime.strptime(raw.split(".")[0].rstrip("Z"), "%Y-%m-%dT%H:%M:%S")
-            issued = parsed.replace(tzinfo=_dt.timezone.utc).timestamp()
-        except (ValueError, TypeError):
-            return False
-    if issued is None:
+    if not (isinstance(payload.get("issued_at"), (int, float)) and not isinstance(payload.get("issued_at"), bool)):
         return False
+    issued = float(payload["issued_at"])
     limit = float(max_age_s) if max_age_s is not None else float(env.get("ttl_s") or 300)
     age = now - issued
-    return -60.0 <= age <= limit
+    return 0.0 <= age <= limit
 
 
 def gate_attested(gate_ref: Any, entity_id: Any = None, *,
@@ -965,22 +980,24 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
         return False
     if gate_ref.get("verdict") and gate_ref.get("verdict") != payload.get("verdict"):
         return False
-    if entity_id is not None:
-        bound = payload.get("entity_id") or payload.get("task_id") or payload.get("step_id")
-        if bound != entity_id and not (isinstance(entity_id, str) and payload.get("step_id")
-                                       and entity_id.endswith(":" + str(payload.get("step_id")))):
-            return False
-    if workbook_digest and payload.get("workbook_digest") is not None and str(payload.get("workbook_digest")) != str(workbook_digest):
+    if not entity_id:
         return False
-    if step_id:
-        _step_ok = (str(payload.get("step_id") or "") == str(step_id)
-                    or str(payload.get("entity_id") or payload.get("task_id") or "") == str(step_id)
-                    or (entity_id is not None and bound == entity_id))
-        if not _step_ok:
-            return False
-    if from_state is not None and payload.get("from_state") is not None and str(payload.get("from_state")) != str(from_state):
+    _dwb, _dstep = _entity_gate_binding(entity_id)
+    _exp_wb = str(workbook_digest) if workbook_digest is not None else _dwb
+    _exp_step = str(step_id) if step_id is not None else _dstep
+    _exact = str(payload.get("entity_id") or payload.get("task_id") or "") == str(entity_id)
+    _bound_form = bool(_exp_wb and _exp_step and payload.get("workbook_digest") is not None
+                       and str(payload.get("workbook_digest")) == _exp_wb
+                       and payload.get("step_id") is not None and str(payload.get("step_id")) == _exp_step)
+    if not (_exact or _bound_form):
         return False
-    if attempt is not None and payload.get("attempt") is not None and str(payload.get("attempt")) != str(attempt):
+    if _exp_wb is not None and str(payload.get("workbook_digest") or "") != _exp_wb:
+        return False
+    if _exp_step is not None and str(payload.get("step_id") or "") != _exp_step:
+        return False
+    if from_state is not None and (payload.get("from_state") is None or str(payload.get("from_state")) != str(from_state)):
+        return False
+    if attempt is not None and (payload.get("attempt") is None or str(payload.get("attempt")) != str(attempt)):
         return False
     try:
         from . import envelope
@@ -1013,13 +1030,22 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
         raise SwarmError(ErrorCode.E_CONTRACT, f"not a {CONTRACT_NAME} transition event: {ev.get('contract')!r}/{ev.get('kind')!r}")
     entry = table_entry(str(ev["table"]), registry)
     fresh_entry = extract_tables().get(str(ev["table"]))
-    if fresh_entry is None or entry != fresh_entry:
-        raise SwarmError(
-            ErrorCode.E_CONTRACT,
-            f"registry table {ev['table']} drifted from code; refusing to validate "
-            "against an unverified registry (stripped/altered edge_guards included)",
-            table=str(ev["table"]),
-        )
+    if fresh_entry is None:
+        raise SwarmError(ErrorCode.E_CONTRACT, f"unknown table {ev['table']}", table=str(ev["table"]))
+    if registry is None:
+        if entry != fresh_entry:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"registry table {ev['table']} drifted from code; refusing to validate",
+                             table=str(ev["table"]))
+    else:
+        # Caller-supplied registry is honoured (pin/states/transitions), but
+        # guards/edge_guards tampering still fails closed.
+        if registry.get("guards") is not None and registry.get("guards") != GUARD_CATALOGUE:
+            raise SwarmError(ErrorCode.E_CONTRACT, "registry guards drifted from GUARD_CATALOGUE", table=str(ev["table"]))
+        if _edge_guard_records(entry) != _edge_guard_records(fresh_entry):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"registry table {ev['table']} edge_guards drifted from code; refusing to validate against an unverified registry",
+                             table=str(ev["table"]))
     if ev["table_version"] != entry["version"] or ev["table_digest"] != entry["digest"]:
         raise SwarmError(
             ErrorCode.E_CONTRACT,
@@ -1069,7 +1095,8 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
         # state shortcut must never pass a guarded edge (e.g. ->evidence-
         # attached) whose target is outside the spec's states list.
         _ent = ev.get("entity") if isinstance(ev.get("entity"), dict) else {}
-        if not evidence_attested(ev.get("evidence"), entity_id=_ent.get("id")):
+        _ewb, _estep = _entity_gate_binding(_ent.get("id"))
+        if not evidence_attested(ev.get("evidence"), entity_id=_ent.get("id"), workbook_digest=_ewb, step_id=_estep, attempt=ev.get("attempt")):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"loop transition {frm!r} -> {to!r} in {ev['table']} requires "

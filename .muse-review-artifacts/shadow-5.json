@@ -1,0 +1,338 @@
+{
+  "briefHash": "99f9f3aeca33e144d80178ad5c6d32633303c6790593f375d17477e4caaa00a4",
+  "verdict": {
+    "briefHash": "99f9f3aeca33e144d80178ad5c6d32633303c6790593f375d17477e4caaa00a4",
+    "repo": "swcstudiospace/swarm",
+    "pr": 187,
+    "headSha": "ff9ed72523e7edbca386a434c3247b0d8c2cef25",
+    "round": 5,
+    "score": {
+      "score": 3.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 3,
+      "openNits": 0,
+      "minorDeduction": 1.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "ff9ed72523e7edbca386a434c3247b0d8c2cef25",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "gate_attested() only enforces workbook_digest, from_state and attempt when the signed payload happens to carry them: mismatches are rejected only if payload.get(...) is not None, and entity binding is",
+        "body": "gate_attested() only enforces workbook_digest, from_state and attempt when the signed payload happens to carry them: mismatches are rejected only if payload.get(...) is not None, and entity binding is skipped entirely when entity_id is None. workbook.transition() defaults entity_id/step_id/workbook_digest/attempt to None and calls gate_attested() with no bindings, so a generic signed waive envelope minted without those fields (as in mint_gate_attestation(\"quality\", \"waive\")) waives any step/from-state/workbook through the seam, even though validate_workbook_steps supplies bindings on its stricter path.\n\nChain: 1. Attacker obtains one legitimate signed gate waive envelope minted without workbook_digest/from_state/attempt (e.g. for their own step, or an unbound mint). 2. A victim step later reaches check-failed/active. 3. Attacker presents the envelope via workbook.transition(\"check-failed\", \"waived-by-gate\", gate_ref=envelope) with entity/workbook/step bindings omitted. 4. gate_attested skips entity binding (entity_id is None) and skips workbook_digest/step_id/from_state/attempt checks because the payload omits those fields; only known-gate, verdict==waive, freshness and signature are checked and pass. 5. transition() returns waived-by-gate and downstream trusting the seam outcome advances the failed step although no gate waived this entity, workbook, from-state or attempt.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: workbook.transition() passes entity_id=None by default while validate_workbook_steps passes entity_id+workbook_digest+step_id+from_state+attempt, and gate_attested() guards each of those comparisons with payload.get(...) is not None\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 5
+        },
+        "roundRaised": 5,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "ff9ed72523e7edbca386a434c3247b0d8c2cef25",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "evidence_attested() accepts a step_suffix binding instead of full entity binding: when payload entity_id mismatches, it passes if entity_id.endswith(':' + payload step_id). The signed evidence payload",
+        "body": "evidence_attested() accepts a step_suffix binding instead of full entity binding: when payload entity_id mismatches, it passes if entity_id.endswith(':' + payload step_id). The signed evidence payload contains no workbook digest, task binding beyond that suffix, check attempt or freshness, and workbook step keys are the predictable '<workbook-digest>:<step_id>' form, so step_id-only envelopes are replayable to any workbook sharing the step_id.\n\nChain: 1. Attacker legitimately obtains a signed evidence envelope for their own step s1 (payload step_id='s1', path to an attacker-readable file whose digest matches). 2. Attacker submits a victim workbook step s1 as check-passed/evidence-attached, copying that envelope and keeping the attacker file in place. 3. validate_workbook_steps and validate_event call evidence_attested(evidence, entity_id='<victimDigest>:s1'); full entity mismatch is overridden by the endswith(':s1') suffix check, _file_digest_matches passes, and verify_envelope passes for the original payload. 4. emit_transition sinks check-passed/evidence-attached for the victim step. 5. Downstream trusting check-passed advances the victim step although no evidence was produced for that workbook/entity/attempt.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: evidence_attested() explicitly accepts entity_id.endswith(':'+step_id) as a step-bound mint alternative, mint_evidence_attestation() payload has no workbook_digest field, and workbook keys are constructed as '<digest>:<step_id>'\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 5
+        },
+        "roundRaised": 5,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "ff9ed72523e7edbca386a434c3247b0d8c2cef25",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "_bounded_file_digest() caches sha256 results in a process-global dict keyed only by (st_dev, st_ino, st_size, st_mtime_ns), omitting ctime and any content/version counter. An in-place same-size overwr",
+        "body": "_bounded_file_digest() caches sha256 results in a process-global dict keyed only by (st_dev, st_ino, st_size, st_mtime_ns), omitting ctime and any content/version counter. An in-place same-size overwrite that restores mtime_ns (os.utime ns=) therefore hits the cached digest of the previous content. evidence_attested() then compares the cached digest against the signed payload and verify_envelope() passes, although the file currently at the attested path no longer hashes to the signed digest.\n\nChain: 1. Attacker controls the evidence file at a path in the workspace and obtains a signed evidence envelope for its benign content bound to the target step. 2. Attacker triggers validate_workbook_steps pre-check, priming _EVIDENCE_DIGEST_CACHE with (dev, ino, size, mtime_ns) -> benign digest. 3. Attacker overwrites the same path in place (same inode) with same-size replacement content and restores the recorded mtime_ns/atime via os.utime(ns=...); ctime changes but is not part of the cache key. 4. emit_transition -> validate_event -> evidence_attested re-reads via _bounded_file_digest, hits the stale cache entry, returns the benign digest, _file_digest_matches and verify_envelope pass. 5. check-passed/evidence-attached is sunk as attested although the evidence file's current content never matched the signed digest.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: _EVIDENCE_DIGEST_CACHE is a module-global keyed by (dev, ino, size, mtime_ns) with no ctime, and the workbook path invokes evidence_attested twice (validate_workbook_steps pre-check, then emit_transition validate_event) sharing that cache\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 5
+        },
+        "roundRaised": 5,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 12 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798044047745,
+    "signature": "93a748ee867a546c915e107d86c9c1886b40937ccff4df2e7ec56bf2fcad71a2"
+  },
+  "panelScore": {
+    "score": 3.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 1,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 8,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (16 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/loop_contract.py|security|_bounded_file_digest() caches sha256 results in a process-global dict keyed only by (st_dev, st_ino, st_size, st_mtime_n",
+      "swarm/loop_contract.py|security|evidence_attested() accepts a step_suffix binding instead of full entity binding: when payload entity_id mismatches, it ",
+      "swarm/workbook.py|security|gate_attested() only enforces workbook_digest, from_state and attempt when the signed payload happens to carry them: mis"
+    ],
+    "incumbentOnly": [
+      "swarm/loop_contract.py|correctness|validate_event now requires entry == fresh_entry from extract_tables(), ignoring the caller-supplied registry entirely; ",
+      "swarm/loop_contract.py|security|_bounded_file_digest caches by (dev,ino,size,mtime_ns) but evidence_attested checks the file digest before verify_envelo",
+      "swarm/loop_contract.py|security|_bounded_file_digest caches digests process-wide by (st_dev, st_ino, st_size, st_mtime_ns), and the workbook path valida",
+      "swarm/loop_contract.py|security|_gate_fresh casts env ttl_s with float(env.get('ttl_s') or 300) before envelope.verify_envelope is ever reached in gate_",
+      "swarm/loop_contract.py|security|_load_wait_kind_key trusts any pre-existing >=16-byte hex key read from SWARM_WAIT_KIND_KEY_FILE or <swarm_dir>/wait-kin",
+      "swarm/loop_contract.py|security|evidence_attested accepts a step-bound mint by step_id suffix (entity_id.endswith(':'+step_id)) with no workbook_digest,",
+      "swarm/loop_contract.py|security|evidence_attested accepts step-bound envelopes by suffix match: payload step_id 's1' satisfies any entity_id ending ':s1",
+      "swarm/loop_contract.py|security|gate_attested only enforces workbook_digest/from_state/attempt when the signed payload carries them ('when given'); vali",
+      "swarm/workbook.py|security|gate_attested entity binding has the same step_id-suffix fallback and, in workbook.transition, entity_id defaults to Non",
+      "tests/test_workbook.py|correctness|Workbook SYNTHETIC step test in test_workbook.py uses unsigned {path,verifier_digest} evidence for check-passed; product"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-187-ff9ed72523e7",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

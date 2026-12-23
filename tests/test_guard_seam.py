@@ -106,8 +106,8 @@ def test_waived_seam_and_enforcement_agree_on_the_outcome():
     assert excinfo.value.code == ErrorCode.E_CONTRACT
     with pytest.raises(SwarmError):
         workbook.transition("active", "waived-by-gate", gate_ref="gate-1")
-    assert workbook.transition("active", "waived-by-gate",
-                               gate_ref=loop_contract.mint_gate_attestation("quality", "waive")) == "waived-by-gate"
+    assert workbook.transition("active", "waived-by-gate", entity_id="ent-1",
+                               gate_ref=loop_contract.mint_gate_attestation("quality", "waive", "ent-1", from_state="active")) == "waived-by-gate"
 
 
 def test_real_emit_and_validate_refuse_waive_without_gate_ref():
@@ -130,7 +130,7 @@ def test_real_emit_and_validate_refuse_waive_without_gate_ref():
         with pytest.raises(SwarmError) as excinfo:
             loop_contract.validate_event(ev)
         assert excinfo.value.code == ErrorCode.E_CONTRACT
-        _gate = loop_contract.mint_gate_attestation("quality", "waive", "s1")
+        _gate = loop_contract.mint_gate_attestation("quality", "waive", "s1", from_state="active")
         gated = loop_contract.emit_transition(
             table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
             frm="active", to="waived-by-gate", gate_ref=_gate)
