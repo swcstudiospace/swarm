@@ -737,8 +737,12 @@ def _receipt_resolves(marker: str, correlation_id: str = "",
         return False
     if not (code == 0 and payload.get("approval_resolves") is True):
         return False
-    if payload.get("consumed") is True and not node:
-        return False  # F-3: single-use across episodes/invocations
+    if payload.get("consumed") is True:
+        # F-4: fail closed on single-use even when a node is supplied;
+        # only a crash-replay consumed solely by THIS node may pass,
+        # and the bridge's node-scoped approval check enforces timing.
+        if not node or set(payload.get("consumed_nodes") or []) != {node}:
+            return False
     return payload.get("correlation") == correlation_id
 
 
@@ -1009,16 +1013,17 @@ def _reread_phase_row(store_path: Any, queued_to_row: dict) -> dict | None:
         if r is None:
             return None
         cur = PhaseStateStore._row_to_dict(r)
-        if cur.get("stage") != queued_to_row.get("stage"):
-            return None
         q_corr = queued_to_row.get("correlation_id")
         if q_corr and cur.get("correlation_id") != q_corr:
             return None
-        # F-4: queued to_row must equal the committed row on the fields
-        # the mirror consumes, not merely agree on stage.
-        for _k in ("verdict", "holds", "awaiting", "debt", "evidence"):
-            if _k in queued_to_row and queued_to_row.get(_k) != cur.get(_k):
-                return None
+        # F-6: a backlog entry may be behind the current row (later
+        # transitions already committed); _replay then mirrors the
+        # queued episode. Only when current IS the queued episode must
+        # queued fields equal the committed row (F-4).
+        if cur.get("stage") == queued_to_row.get("stage"):
+            for _k in ("verdict", "holds", "awaiting", "debt", "evidence"):
+                if _k in queued_to_row and queued_to_row.get(_k) != cur.get(_k):
+                    return None
         return cur
     except Exception:
         return None
@@ -1038,14 +1043,14 @@ def _reread_task_row(store_path: Any, queued_after: dict) -> dict | None:
             cur = store.get(queued_after.get("task_id") or "")
         finally:
             store.conn.close()
-        if cur.get("state") != queued_after.get("state"):
-            return None
         q_corr = queued_after.get("correlation_id")
         if q_corr and cur.get("correlation_id") != q_corr:
             return None
-        for _k in ("attempt", "rework_loops", "notes_json", "created_at", "updated_at"):
-            if _k in queued_after and queued_after.get(_k) != cur.get(_k):
-                return None
+        # F-6: see phase re-read; field equality only for the queued episode.
+        if cur.get("state") == queued_after.get("state"):
+            for _k in ("attempt", "rework_loops", "notes_json", "created_at", "updated_at"):
+                if _k in queued_after and queued_after.get(_k) != cur.get(_k):
+                    return None
         return cur
     except Exception:
         return None
@@ -1058,18 +1063,42 @@ def _canonical_store(outbox_dir: Path | None = None) -> Path:
 
 def _replay_store_candidates(entry: dict,
                              outbox_dir: Path | None = None) -> list[Path]:
-    """Stores to re-read on replay (F-4): the queued entry's store_path
-    first (written by the adapter from the live store at queue time, so
-    phase stores / custom-named TaskStore DBs resolve), then the
-    canonical tasks.db. Re-reads are read-only and must match the
-    queued row, so an absent/forged path simply fails closed."""
-    # F-3: never honour the queued entry's store_path and never probe
-    # candidate DB names beside the outbox: a forged JSONL entry plus a
-    # forged DB beside the outbox would otherwise satisfy replay
-    # verification against that same forged DB. Replay verifies ONLY
-    # against the canonical store beside the outbox home (tasks.db is
-    # the single state_store file for phases and tasks alike).
-    return [_canonical_store(outbox_dir)]
+    """Trusted stores to re-read on replay (F-2).
+
+    A queued entry's store_path is NEVER honoured on its own word, and
+    no DB beside the (writable) outbox dir is trusted: a forged JSONL
+    entry plus a planted tasks.db there would self-consistently pass
+    verification and drive receipt-free kernel events. Replay verifies
+    only against operator-configured stores outside the outbox home:
+    $SWARM_CONTINUUM_TRUSTED_STORE when set, else the configured swarm
+    dir's tasks.db ($SWARM_DIR / paths.swarm_dir()). A queued
+    store_path counts only if it resolves to one of those trusted
+    candidates. Candidates inside a non-swarm-dir outbox home are
+    dropped (that dir is exactly what an attacker can write).
+    """
+    raw: list[Path] = []
+    env_store = os.environ.get("SWARM_CONTINUUM_TRUSTED_STORE") or ""
+    if env_store:
+        raw.append(Path(env_store).expanduser())
+    raw.append(_swarm_dir() / "tasks.db")
+    ob = Path(outbox_dir) if outbox_dir else _swarm_dir()
+    try:
+        ob_res = ob.resolve()
+        sw_res = _swarm_dir().resolve()
+    except Exception:
+        return raw
+    out: list[Path] = []
+    for cand in raw:
+        try:
+            cr = cand.resolve()
+        except Exception:
+            cr = cand
+        inside_ob = cr == ob_res or ob_res in cr.parents
+        if inside_ob and not (ob_res == sw_res and cr == sw_res / "tasks.db"):
+            continue
+        if cr not in out:
+            out.append(cr)
+    return out
 
 
 def _task_transition_occurred(store_path: Any, before: dict, after: dict) -> bool:
@@ -1081,12 +1110,14 @@ def _task_transition_occurred(store_path: Any, before: dict, after: dict) -> boo
             return False
         conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
         try:
+            # F-6: any logged occurrence, not only the latest, so a
+            # queued backlog of several transitions can replay in order.
             row = conn.execute(
-                "SELECT from_state, to_state FROM transitions WHERE task_id=? ORDER BY id DESC LIMIT 1",
-                (after.get("task_id") or "",)).fetchone()
+                "SELECT 1 FROM transitions WHERE task_id=? AND from_state=? AND to_state=? LIMIT 1",
+                (after.get("task_id") or "", before.get("state"), after.get("state"))).fetchone()
         finally:
             conn.close()
-        return bool(row) and row[0] == before.get("state") and row[1] == after.get("state")
+        return bool(row)
     except Exception:
         return False
 
@@ -1101,11 +1132,13 @@ def _phase_transition_occurred(store_path: Any, from_row: dict, to_row: dict) ->
             try:
                 has = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phase_transitions'").fetchone()
                 if has:
+                    # F-6: any logged occurrence, not only the latest.
                     row = conn.execute(
-                        "SELECT from_stage, to_stage FROM phase_transitions WHERE phase_id=? ORDER BY id DESC LIMIT 1",
-                        (to_row.get("phase_id") or "",)).fetchone()
+                        "SELECT 1 FROM phase_transitions WHERE phase_id=? AND from_stage=? AND to_stage=? LIMIT 1",
+                        (to_row.get("phase_id") or "", from_row.get("stage"),
+                         to_row.get("stage"))).fetchone()
                     if row:
-                        return row[0] == from_row.get("stage") and row[1] == to_row.get("stage")
+                        return True
             finally:
                 conn.close()
     except Exception:
@@ -1139,17 +1172,22 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
             if current is not None:
                 store_path = candidate
                 break
-        if current is None or not _phase_transition_occurred(store_path, from_row, current):
+        if current is None or not _phase_transition_occurred(store_path, from_row, queued_to):
             return {"mirrored": False, "refused": True,
                     "why": "outbox phase entry does not match committed "
                            "phase_state / logged transition on re-read (F-4)"}
         # F-5: bind replay to the ORIGINALLY QUEUED evidence episode,
         # never fields edited into the re-read row afterwards.
+        # F-6: when the committed row is already past this entry (a
+        # backlog), mirror the queued episode, not the final state.
+        # F-5(outbox): consumed-approval tracking/logs use the replay
+        # outbox home, not the default swarm dir.
+        target = current if current.get("stage") == queued_to.get("stage") else queued_to
         ev = queued_to.get("evidence") or {}
-        return _mirror_phase(from_row, current,
+        return _mirror_phase(from_row, target,
                              evidence_digest=ev.get("verifier_digest"),
                              ruling_ref=ev.get("ruling_ref"),
-                             outbox_dir=None, _replay=True,
+                             outbox_dir=outbox_dir, _replay=True,
                              store_path=store_path)
     if op == "task_transition":
         before, queued_after = entry.get("before"), entry.get("after")
@@ -1163,14 +1201,16 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
             if current is not None:
                 store_path = candidate
                 break
-        if current is None or not _task_transition_occurred(store_path, before, current):
+        if current is None or not _task_transition_occurred(store_path, before, queued_after):
             return {"mirrored": False, "refused": True,
                     "why": "outbox task entry does not match committed "
                            "task row / logged transition on re-read (F-4)"}
+        # F-6/F-5(outbox): as for phases above.
+        target = current if current.get("state") == queued_after.get("state") else queued_after
         reason = entry.get("reason", "")
-        return _mirror_task(before, current,
+        return _mirror_task(before, target,
                             reason=reason if isinstance(reason, str) else "",
-                            store=None, outbox_dir=None, _replay=True,
+                            store=None, outbox_dir=outbox_dir, _replay=True,
                             store_path=store_path)
     return {"mirrored": False, "error": f"unknown outbox op {op!r}"}
 
@@ -1382,7 +1422,10 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
             result = _bridge_step(node, title, OWNER_PHASE, event)
             driven.append({"event": event["type"], "result": result})
             if result.get("refused"):
+                # F-4: a step refusal on an approval-bearing event is a
+                # retryable gate refusal, never a burned (dropped) entry.
                 return {"mirrored": False, "refused": True,
+                        **({"retryable": True} if approval_marker else {}),
                         "why": result.get("why", ""),
                         "node_id": node, "driven": driven}
             if approval_marker:
@@ -1754,6 +1797,7 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
             driven.append({"event": event["type"], "result": result})
             if result.get("refused"):
                 return {"mirrored": False, "refused": True,
+                        **({"retryable": True} if task_marker else {}),
                         "why": result.get("why", ""),
                         "node_id": node, "driven": driven}
             state = _state_after_step(result, node) or state

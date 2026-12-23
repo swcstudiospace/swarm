@@ -551,7 +551,7 @@ def test_gate_approve_and_resume_require_approval_evidence(
     # bare tokens do not.
     monkeypatch.setattr(
         adapter, "_receipt_resolves",
-        lambda ref, corr="", subj="": ref == "ledger://receipts/rcpt-gate-1")
+        lambda ref, corr="", subj="", node="": ref == "ledger://receipts/rcpt-gate-1")
     frm = row("human_needed", awaiting={"kind": "user_ruling",
                                         "detail": "pick"})
     bare = row("verification")  # no approval/ruling evidence anywhere
@@ -596,7 +596,7 @@ def test_bridge_token_not_consumed_and_forwarded_both_names(monkeypatch):
 
 def test_receipt_resolves_binds_correlation(monkeypatch):
     def fake_bridge(args, timeout=60):
-        assert args[2:] == ["corr-1", "9.1"]
+        assert args[2:] == ["corr-1", "9.1", ""]
         return 0, {"approval_resolves": True, "correlation": "corr-OTHER"}, ""
     monkeypatch.setattr(adapter, "_bridge", fake_bridge)
     assert adapter._receipt_resolves(
@@ -627,7 +627,7 @@ def test_phase_land_seeds_verifier_receipt_first(monkeypatch):
     digest = "a" * 64
     # F-3: adapter never seeds; a pre-existing verifier receipt must resolve.
     monkeypatch.setattr(adapter, "_phase_land_receipt",
-                        lambda rid, corr: {"resolves": True, "tool": "swarm-phase-verifier",
+                        lambda rid, corr, node="": {"resolves": True, "tool": "swarm-phase-verifier",
                                            "caller": "swarm-phase-verifier", "correlation": corr,
                                            "detail": f"digest {digest}"})
     to = row("passed", evidence={"verifier_digest": digest})
@@ -694,21 +694,26 @@ def test_bridge_subject_is_delimited_and_tool_tokens_fail_closed():
     assert "per-tool token for '${tool}' not configured (fail closed)" in bridge
 
 
-def test_replay_candidates_validate_queued_path(tmp_path):
+def test_replay_candidates_validate_queued_path(tmp_path, monkeypatch):
     home = tmp_path / "home"; home.mkdir()
     custom = home / "custom-phases.db"; custom.write_text("x")
     outside = tmp_path / "outside.db"; outside.write_text("x")
-    # F-3: a queued store_path inside the outbox home is tried first
-    # (it is the live store's own DB); one outside the home is forged
-    # JSONL and never honoured. Canonical tasks.db follows either way.
+    # F-2: replay trusts only operator-configured stores outside the
+    # outbox home — never the queued store_path, never a DB beside the
+    # outbox an attacker can plant. With the trusted-store env set it
+    # is the sole candidate; without it, only the configured swarm
+    # dir's tasks.db.
+    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(outside))
     got = adapter._replay_store_candidates(
         {"store_path": str(custom)}, home)
-    assert got[0] == custom.resolve()
-    assert adapter._canonical_store(home) in got
+    assert outside.resolve() in got
+    assert custom.resolve() not in got
+    monkeypatch.delenv("SWARM_CONTINUUM_TRUSTED_STORE")
+    monkeypatch.setenv("SWARM_DIR", str(home))
     got = adapter._replay_store_candidates(
-        {"store_path": str(outside)}, home)
-    assert custom.resolve() not in got and outside.resolve() not in got
-    assert got == [adapter._canonical_store(home)]
+        {"store_path": str(custom)}, tmp_path / "elsewhere")
+    assert got == [(home / "tasks.db").resolve()]
+    assert custom.resolve() not in got
 
 
 def test_envelope_missing_timestamps_rejected_when_since(monkeypatch):
@@ -769,7 +774,7 @@ def test_reworked_zero_or_negative_verdicts_since_has_no_evidence():
 
 def test_approval_marker_falls_through_after_consumption(monkeypatch):
     monkeypatch.setattr(adapter, "_resolved_approval_marker",
-                        lambda v, c="", s="": v if v in (
+                        lambda v, c="", s="", n="": v if v in (
                             "ledger://receipts/r1", "ledger://receipts/r2") else "")
     to = row("verification", evidence={"ruling_ref": "ledger://receipts/r1",
                                        "gate_approval": "ledger://receipts/r2"})
@@ -798,7 +803,7 @@ def test_bridge_and_reconciler_bind_tool_to_node_kind_and_hyphen_delim():
 def test_prior_episode_approval_ref_never_recounts(monkeypatch):
     monkeypatch.setattr(
         adapter, "_resolved_approval_marker",
-        lambda v, c="", s="": v if isinstance(v, str)
+        lambda v, c="", s="", n="": v if isinstance(v, str)
         and v.startswith("ledger://receipts/") else "")
     frm = row("human_needed",
               evidence={"gate_approval": "ledger://receipts/r1"})
@@ -887,7 +892,7 @@ def test_bridge_executed_step_refusal_receipt_binding_and_seed_token(
         "    print('rcpt-1\\thuman-approval\\tapproved\\t' + d +"
         " '\\twrapper\\tcorr-1\\t2026-01-01T00:00:00Z')\n"
         "elif 'continuum_graphs' in q:\n"
-        "    print('x\\to')\n"
+        "    print('x\\tswarm-phase-store')\n"
         "else:\n"
         "    print('')\n")
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
@@ -961,3 +966,158 @@ def test_bridge_executed_step_refusal_receipt_binding_and_seed_token(
                         "swarm-phase-verifier", "passed", "detail",
                         "corr-1"], capture_output=True, text=True, env=env)
     assert r.returncode != 0 and "per-tool token" in (r.stderr + r.stdout)
+
+
+# --- Round-4 review findings (F-2/F-3/F-5/F-6/F-7/F-8) -----------------------
+
+def test_replay_backlog_earlier_transition_replays_with_outbox_dir(
+        tmp_path, monkeypatch):
+    import sqlite3
+    trusted = tmp_path / "trusted"; trusted.mkdir()
+    db = trusted / "tasks.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE phase_state (phase_id TEXT PRIMARY KEY, "
+        "stage TEXT NOT NULL, verdict TEXT NOT NULL, "
+        "holds_json TEXT NOT NULL DEFAULT '[]', awaiting_json TEXT, "
+        "debt_json TEXT NOT NULL DEFAULT '[]', "
+        "evidence_json TEXT NOT NULL DEFAULT '{}', "
+        "updated_at TEXT NOT NULL, correlation_id TEXT NOT NULL)")
+    conn.execute(
+        "INSERT INTO phase_state VALUES ('9.1', 'verification', '', "
+        "'[]', NULL, '[]', '{}', 'now', 'corr-1')")
+    conn.execute(
+        "CREATE TABLE phase_transitions (id INTEGER PRIMARY KEY "
+        "AUTOINCREMENT, phase_id TEXT, from_stage TEXT, to_stage TEXT, "
+        "correlation_id TEXT, ts TEXT)")
+    conn.execute(
+        "INSERT INTO phase_transitions (phase_id, from_stage, to_stage,"
+        " correlation_id, ts) VALUES ('9.1', 'executing',"
+        " 'human_needed', 'corr-1', 't1'), ('9.1', 'human_needed',"
+        " 'verification', 'corr-1', 't2')")
+    conn.commit(); conn.close()
+    # F-2: trusted store is operator-configured, outside the outbox home.
+    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(db))
+    captured = {}
+
+    def fake_mirror(frm, to, **kw):
+        captured.update(frm=frm, to=to, kw=kw)
+        return {"mirrored": True}
+    monkeypatch.setattr(adapter, "_mirror_phase", fake_mirror)
+    outbox = tmp_path / "outbox"
+    entry = {"op": "phase_transition", "from_row": row("executing"),
+             "to_row": row("human_needed")}
+    result = adapter._replay(entry, outbox)
+    # F-6: an earlier backlog entry replays (not refused/dropped) and
+    # mirrors its own queued episode, not the final committed state.
+    assert result["mirrored"] is True
+    assert captured["to"].get("stage") == "human_needed"
+    # F-5: the replay outbox home is propagated to the mirror.
+    assert captured["kw"].get("outbox_dir") == outbox
+
+
+def test_replay_ignores_planted_db_beside_outbox(tmp_path, monkeypatch):
+    import sqlite3
+    home = tmp_path / "outbox-home"; home.mkdir()
+    # Attacker plants a self-consistent tasks.db beside the outbox.
+    db = home / "tasks.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE phase_state (phase_id TEXT PRIMARY KEY, "
+        "stage TEXT NOT NULL, verdict TEXT NOT NULL, "
+        "holds_json TEXT NOT NULL DEFAULT '[]', awaiting_json TEXT, "
+        "debt_json TEXT NOT NULL DEFAULT '[]', "
+        "evidence_json TEXT NOT NULL DEFAULT '{}', "
+        "updated_at TEXT NOT NULL, correlation_id TEXT NOT NULL)")
+    conn.execute(
+        "INSERT INTO phase_state VALUES ('9.1', 'verification', '', "
+        "'[]', NULL, '[]', '{}', 'now', 'corr-1')")
+    conn.execute(
+        "CREATE TABLE phase_transitions (id INTEGER PRIMARY KEY "
+        "AUTOINCREMENT, phase_id TEXT, from_stage TEXT, to_stage TEXT, "
+        "correlation_id TEXT, ts TEXT)")
+    conn.execute(
+        "INSERT INTO phase_transitions (phase_id, from_stage, to_stage,"
+        " correlation_id, ts) VALUES ('9.1', 'discussing',"
+        " 'verification', 'corr-1', 't1')")
+    conn.commit(); conn.close()
+    # No trusted store configured outside the outbox home: fail closed.
+    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE",
+                       str(tmp_path / "nowhere" / "tasks.db"))
+    entry = {"op": "phase_transition", "from_row": row("discussing"),
+             "to_row": row("verification")}
+    assert adapter._replay(entry, home)["refused"] is True
+
+
+def test_receipts_ok_missing_gate_ts_and_reused_approval_fail(monkeypatch):
+    from swarm import continuum_reconcile as rec
+    node = "swarm-phases-corr-002d-1/phase-9-002e-1"
+    ledger = [["1", "GATE", "", ""],
+              ["2", "GATE_APPROVE", "ledger://receipts/r1",
+               "2026-01-01T00:00:00Z"]]
+    state = {"global": [["swarm-phases-corr-002d-1/phase-9-002e-1", "2"]]}
+
+    def fake(q):
+        if "WHERE evidence_ref" in q:
+            return list(state["global"])
+        if "FROM continuum_transitions" in q:
+            return [list(r) for r in ledger]
+        if "continuum_receipts" in q:
+            return [["human-approval", "approved", "phase 9.1 ruling",
+                     "corr-1", "2026-01-02T00:00:00Z"]]
+        return []
+    monkeypatch.setattr(rec, "sql_rows", fake)
+    # F-7: gating row exists but its timestamp is missing: fail closed.
+    assert rec.receipts_ok(node) is False
+    ledger[0][3] = "2026-01-01T00:00:00Z"
+    assert rec.receipts_ok(node) is True
+    # F-7: same approval ref consumed in two ledger rows: fail closed.
+    state["global"] = [[node, "2"], [node, "3"]]
+    assert rec.receipts_ok(node) is False
+
+
+def test_bridge_resolve_evidence_binds_episode_fields():
+    bridge = (Path(adapter.__file__).parent
+              / "continuum_bridge.mjs").read_text()
+    # F-3: phase template + task binding/digest recomputation.
+    assert "swarm phase verifier digest" in bridge
+    assert "verdicts_since" in bridge and "rework_loops" in bridge
+    assert "createHash('sha256')" in bridge
+    # F-8: quoted-TSV parser, not naive split.
+    assert "parseTsvRows" in bridge
+    assert "out.split('\\n').map((l) => l.split('\\t'))" not in bridge
+    # F-4: node-scoped receipt mode uses the timed/consumed check.
+    assert "resolveApprovalForNode(refFull, nodeArg" in bridge
+
+
+@pytest.mark.skipif(shutil.which("node") is None,
+                    reason="needs node (xstate not required)")
+def test_bridge_sqlrows_parses_quoted_tab_newline_quote(tmp_path):
+    import os, stat, sys
+    stub = tmp_path / "bendsql"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "q = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "if 'continuum_receipts' in q:\n"
+        "    print('rcpt-1\\thuman-approval\\tapproved\\t'\n"
+        "          '\"phase 9.1\\tline1\\nline2 \"\"q\"\"\"\\twrapper'\n"
+        "          '\\tcorr-1\\t2026-01-01T00:00:00Z')\n"
+        "else:\n"
+        "    print('')\n")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    secrets = tmp_path / "secrets"; secrets.mkdir()
+    (secrets / "bridge.token").write_text("tok")
+    env = {**os.environ, "CONTINUUM_BENDSQL": str(stub),
+           "CONTINUUM_PASS_FILE": str(tmp_path / "pass"),
+           "CONTINUUM_SECRETS_DIR": str(secrets),
+           "CONTINUUM_BRIDGE_CALLER_TOKEN": "tok",
+           "HOME": str(tmp_path)}
+    (tmp_path / "pass").write_text("pw")
+    bridge = Path(adapter.__file__).parent / "continuum_bridge.mjs"
+    r = subprocess.run(["node", str(bridge), "receipt", "rcpt-1",
+                        "corr-1", "9.1"], capture_output=True, text=True,
+                       env=env)
+    payload = json.loads(r.stdout)
+    assert payload["detail"] == 'phase 9.1\tline1\nline2 "q"', r.stdout
+    assert payload["approval_resolves"] is True

@@ -35,6 +35,7 @@
  *   CONTINUUM_LEDGER_DB      (kanbanos_bridge)
  */
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -137,9 +138,34 @@ function sql(q) {
     env: childEnv({ BENDSQL_DSN: DSN }),
   });
 }
+// F-8: bendsql CSV-quotes fields containing tab/newline/quote (the
+// same quoting restoreActor special-cased for snapshot JSON): a quoted
+// field may span lines and "" is a literal quote. Parse properly
+// instead of naively splitting on newline then tab.
+function parseTsvRows(text) {
+  const rows = [];
+  let row = [], field = '', inQ = false, fieldStart = true;
+  const pushField = () => { row.push(field); field = ''; fieldStart = true; };
+  const pushRow = () => { pushField(); rows.push(row); row = []; };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQ) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { field += '"'; i++; }
+        else inQ = false;
+      } else field += ch;
+    } else if (ch === '"' && fieldStart) { inQ = true; fieldStart = false; }
+    else if (ch === '\t') pushField();
+    else if (ch === '\n') pushRow();
+    else if (ch === '\r') { /* strip CR of CRLF */ }
+    else { field += ch; fieldStart = false; }
+  }
+  if (field.length || row.length) pushRow();
+  return rows;
+}
 function sqlRows(q) {
-  const out = sql(q).trim();
-  return out ? out.split('\n').map((l) => l.split('\t')) : [];
+  const out = sql(q);
+  return out.trim() ? parseTsvRows(out.replace(/\n$/, '')) : [];
 }
 function publish(subject, obj, msgId) {
   const dir = mkdtempSync(join(tmpdir(), 'swarm-continuum-pub-'));
@@ -351,12 +377,46 @@ function resolveEvidence(ref, nodeId = '', ev = null) {
       if (!containsDelimitedToken(detail, subjectRaw)
           && !containsDelimitedToken(detail, subjectSan)) return null;
       if (tool === 'swarm-phase-verifier') {
-        // F-1: id suffix must be exactly the first-32 of a 64-hex digest
-        // cited in THIS receipt's detail (the committed verifier digest),
-        // with nothing else claiming the suffix.
+        // F-1/F-3: id must be exactly rcpt-swarm-<corr>-<subject>-<first32
+        // of the digest> where detail is the adapter's exact verifier
+        // template naming THIS subject, THIS correlation and the digest
+        // — not any internally consistent 64-hex a caller cites.
         const digests = String(detail ?? '').match(/[0-9a-f]{64}/g) ?? [];
         if (id.length !== expectedPrefix.length + 32
             || !digests.some((d) => id === expectedPrefix + d.slice(0, 32))) return null;
+        const tmpl = /^swarm phase verifier digest ([0-9a-f]{64}) \(64-hex\); phase (.+?); correlation (.+?); verdict (\S+)(?:;.*)?$/.exec(String(detail ?? ''));
+        if (!tmpl) return null;
+        if (tmpl[2] !== subjectRaw && tmpl[2] !== subjectSan) return null;
+        if (tmpl[3] !== correlation) return null;
+        if (id !== expectedPrefix + tmpl[1].slice(0, 32)) return null;
+      }
+      if (tool === 'swarm-task-gate-verdicts') {
+        // F-3: bind to the current episode exactly as the adapter's
+        // _task_receipt_with_digests mints it: detail must name subject
+        // and correlation, carry the transition/verdicts_since/attempt/
+        // rework binding, cite the envelope digests, and the receipt id
+        // suffix must recompute from those digests+binding. A genuine
+        // receipt minted for a different episode/digest set fails.
+        const det = String(detail ?? '');
+        if (!containsDelimitedToken(det, subjectRaw)
+            && !containsDelimitedToken(det, subjectSan)) return null;
+        if (!containsDelimitedToken(det, correlation)) return null;
+        const bindM = det.match(/transition ([^;]+); verdicts_since ([^;]+); attempt ([^;]+); rework_loops (\S+)/);
+        if (!bindM) return null;
+        const binding = `transition ${bindM[1]}; verdicts_since ${bindM[2]}; attempt ${bindM[3]}; rework_loops ${bindM[4]}`;
+        let seed = null;
+        const appM = det.match(/envelope digests: ([0-9a-f]{64}(?:, [0-9a-f]{64})*)/);
+        if (det.startsWith('signed gate verdict envelopes')) {
+          if (!appM) return null;
+          seed = `${appM[1].split(', ').join(',')};${binding}`;
+        } else {
+          const doneM = det.match(/verdict envelope digests: ([0-9a-f]{64}(?:, [0-9a-f]{64})*)/);
+          if (!doneM) return null;
+          const resM = det.match(/; recorded result digest ([0-9a-f]{64})/);
+          seed = `verdict envelope digests: ${doneM[1]};${binding}` + (resM ? `;recorded result digest ${resM[1]}` : '');
+        }
+        const short = createHash('sha256').update(seed).digest('hex').slice(0, 32);
+        if (id !== expectedPrefix + short) return null;
       }
     }
   }
@@ -655,7 +715,7 @@ if (mode === 'ensure-schema') {
   if (apprEv && !evTypeArg) { /* derived above */ }
   else if (nodeArg && evTypeArg && evTypeArg !== 'LAND') apprEv = { type: evTypeArg, approvalRef: refFull };
   const consumedNodes = id ? sqlRows(`SELECT node_id FROM continuum_transitions WHERE evidence_ref = ${lit(refFull)}`).map((r) => r[0]) : [];
-  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(refFull, nodeArg, landEv)), approval_resolves: Boolean(nodeArg && apprEv ? resolveApprovalForNode(refFull, nodeArg, apprEv) : resolveApproval(refFull, expectedCorrelation, expectedSubject)), tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '', correlation: row?.correlation ?? '', detail: row?.detail ?? '', ts: row?.ts ?? '', consumed: Boolean(consumedNodes.length), consumed_nodes: consumedNodes }));
+  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(refFull, nodeArg, landEv)), approval_resolves: Boolean(nodeArg ? (resolveApprovalForNode(refFull, nodeArg, { type: 'GATE_APPROVE', approvalRef: refFull }) || resolveApprovalForNode(refFull, nodeArg, { type: 'RESUME', approvalRef: refFull })) : resolveApproval(refFull, expectedCorrelation, expectedSubject)), tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '', correlation: row?.correlation ?? '', detail: row?.detail ?? '', ts: row?.ts ?? '', consumed: Boolean(consumedNodes.length), consumed_nodes: consumedNodes }));
 } else if (mode === 'state') {
   assertCallerToken();
   const nodeId = process.argv[3];

@@ -51,7 +51,14 @@ def sql_rows(query: str) -> list[list[str]]:
         [BENDSQL, f"--query=SET ROLE omega_plane; USE {DB}; {query}"],
         capture_output=True, text=True, check=True,
         env={**os.environ, "BENDSQL_DSN": dsn}).stdout.strip()
-    return [line.split("\t") for line in out.split("\n")] if out else []
+    if not out:
+        return []
+    # F-8: bendsql CSV-quotes fields containing tab/newline/quote;
+    # parse quoted TSV (quoted fields may span lines, "" = literal ").
+    import csv
+    import io
+    return list(csv.reader(io.StringIO(out), delimiter="\t",
+                           quotechar='"', doublequote=True))
 
 
 def _lit(value: str) -> str:
@@ -226,14 +233,26 @@ def receipts_ok(node_id: str) -> bool:
             return False
         gating = ("GATE",) if r[1] == "GATE_APPROVE" else ("BLOCK", "HOLD", "GATE_REJECT")
         gate_at = ""
+        gate_found = False
         for prior in reversed(ledger_rows[:idx]):
             if len(prior) > 1 and prior[1] in gating:
                 gate_at = prior[3] if len(prior) > 3 else ""
+                gate_found = True
                 break
-        if gate_at:
+        # F-7: fail closed exactly like resolveApprovalForNode: when a
+        # gating row exists, a missing receipt or gate timestamp (or an
+        # unparseable one, or receipt before the gate) refuses.
+        if gate_found:
             rt, gt = _parse_ts(a_ts), _parse_ts(gate_at)
-            if rt is None or gt is None or rt < gt:
+            if not a_ts or not gate_at or rt is None or gt is None or rt < gt:
                 return False
+        # F-7: single-use across rows and nodes: the same approval ref
+        # may appear in exactly one ledger row in the whole plane.
+        global_rows = sql_rows(
+            f"SELECT node_id, seq FROM continuum_transitions "
+            f"WHERE evidence_ref = {_lit(ref)}")
+        if len(global_rows) != 1:
+            return False
     return True
 
 
