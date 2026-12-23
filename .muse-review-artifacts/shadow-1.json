@@ -1,16 +1,16 @@
 {
-  "briefHash": "07e158f4386d77cf755f76f2c1eadcf569e8dca23a21ebbe00e81fd3309ddea9",
+  "briefHash": "cf4d56a614c90caadf73b22526f44f19c27fed88611273c07b77bb598387bd20",
   "verdict": {
-    "briefHash": "07e158f4386d77cf755f76f2c1eadcf569e8dca23a21ebbe00e81fd3309ddea9",
+    "briefHash": "cf4d56a614c90caadf73b22526f44f19c27fed88611273c07b77bb598387bd20",
     "repo": "swcstudiospace/swarm",
     "pr": 225,
-    "headSha": "74679e7a009a404f3b1fd4b668d66bf3d09d0848",
+    "headSha": "9d225563d4dea9d0fdefe09821c6030801738697",
     "round": 1,
     "score": {
-      "score": 3,
+      "score": 0,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
+      "openMajors": 7,
       "openMinors": 4,
       "openNits": 0,
       "minorDeduction": 2,
@@ -25,16 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "74679e7a009a404f3b1fd4b668d66bf3d09d0848",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/continuum_adapter.py"
-        },
-        "title": "The LAND evidence guard is tautological: the adapter creates the receipt it later relies on, from caller-controlled row data, and the bridge only checks that a receipt row exists. For phases any non-e",
-        "body": "The LAND evidence guard is tautological: the adapter creates the receipt it later relies on, from caller-controlled row data, and the bridge only checks that a receipt row exists. For phases any non-empty verifier_digest string is cited (no 64-hex or verifier-authenticity check, and passed_with_recorded_debt merely appends text claiming accepted_by='user'); for tasks DONE, notes_json.result supplied with the task is hashed and cited, and APPROVED only requires some envelope_json row to exist, hashed without signature verification.\n\nChain: 1. Attacker-controlled agent sets a phase row to passed with an arbitrary digest string, sets passed_with_recorded_debt with fabricated debt, or transitions a task to DONE with arbitrary notes_json.result. 2. _phase_receipt/_task_receipt builds receipt detail solely from that row and calls seed_receipt, inserting a continuum_receipts row under the omega_plane role. 3. continuum_bridge.mjs resolveEvidence() accepts the LAND because that self-seeded row exists; it does not verify the named tool produced it or that the digest/result matches independent evidence. 4. LAND is inserted into continuum_transitions, snapshot persisted, and published to JetStream, so downstream ledger/flow consumers see a legitimately landed node indistinguishable from a verified one, and reconcile passes.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"continuum_bridge.mjs resolveEvidence only SELECTs receipt existence, while continuum_adapter.py seed_receipt/_phase_receipt/_task_receipt create that same receipt from the transition row being mirrored; the XState hasEvidence guard only checks a non-empty string\" is not driver-verifiable and does not lift the ceiling",
+        "headSha": "9d225563d4dea9d0fdefe09821c6030801738697",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/continuum_adapter.py _mirror_phase/_phase_receipt: LAND is seeded from any non-empty caller- or replay-supplied verifier_digest with no 64-hex or verifier-authenticity check, and passed_with_rec",
+        "body": "swarm/continuum_adapter.py _mirror_phase/_phase_receipt: LAND is seeded from any non-empty caller- or replay-supplied verifier_digest with no 64-hex or verifier-authenticity check, and passed_with_recorded_debt unconditionally appends accepted_by='user' to the receipt detail; continuum_bridge.mjs resolveEvidence() only checks that the self-seeded receipt row exists, so a forged passed row lands as verified history.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -46,16 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "74679e7a009a404f3b1fd4b668d66bf3d09d0848",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/continuum_adapter.py"
-        },
-        "title": "The drive-toward planners auto-approve gates and auto-resume holds en route to a target state without inspecting any approval or ruling evidence in the from/to rows. GATE_APPROVE is emitted for gated-",
-        "body": "The drive-toward planners auto-approve gates and auto-resume holds en route to a target state without inspecting any approval or ruling evidence in the from/to rows. GATE_APPROVE is emitted for gated->active and gated->landed, and RESUME for held->landed/active, with fabricated notes such as 'human decision recorded' or 'gate resolved before landing'. For phases a ruling receipt is seeded only when ruling_ref is present, but RESUME is still driven when it is absent.\n\nChain: 1. Node is gated (human_needed/ESCALATED awaiting a human) or held (blocked_hold/conflict_hold/BLOCKED). 2. A transition toward verification/active/passed/DONE is mirrored (including via a replayed outbox entry, see separate finding). 3. next_phase_event/next_task_event returns GATE_APPROVE or RESUME instead of refusing for missing approval/ruling evidence. 4. The phase machine has no guard requiring a note, ruling ref, or approver on GATE_APPROVE/RESUME (only hasEvidence on LAND and holdOriginIsGated on RESUME routing), so continuum_bridge.mjs mirrors them into the ledger and flow. 5. The continuum record now shows a human gate approval / authorized hold exit that never occurred, laundering a bypassed gate into the trusted history.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"swarm/continuum/phase-state.machine.mjs guards are only hasEvidence and holdOriginIsGated; GATE_APPROVE and RESUME transitions carry no evidence guard, and the planner code branches on kernel state and target stage only\" is not driver-verifiable and does not lift the ceiling",
+        "headSha": "9d225563d4dea9d0fdefe09821c6030801738697",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/continuum_adapter.py _task_receipt: DONE is seeded by hashing caller-controlled notes_json.result and APPROVED only requires envelope_json rows to exist (hashed, no signature or verifier check),",
+        "body": "swarm/continuum_adapter.py _task_receipt: DONE is seeded by hashing caller-controlled notes_json.result and APPROVED only requires envelope_json rows to exist (hashed, no signature or verifier check), so task LAND evidence is likewise self-attested.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -67,16 +59,12 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "74679e7a009a404f3b1fd4b668d66bf3d09d0848",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/continuum_adapter.py"
-        },
-        "title": "Outbox replay trusts queued JSONL verbatim and never revalidates it against the local PhaseStateStore or TaskStore. flush_outbox/_replay feeds stored from_row/to_row/before/after dicts straight back i",
-        "body": "Outbox replay trusts queued JSONL verbatim and never revalidates it against the local PhaseStateStore or TaskStore. flush_outbox/_replay feeds stored from_row/to_row/before/after dicts straight back into _mirror_phase/_mirror_task, which re-seeds receipts (seedReceipt is DELETE+INSERT) and drives events. Anyone able to append a line to continuum-outbox.jsonl in the swarm directory (the same writable tree agents work in) can therefore manufacture ledger history without any local transition ever occurring or passing local guards such as the 64-hex verifier_digest or ruling_ref requirements.\n\nChain: 1. Attacker appends a crafted phase_transition entry (to_row stage=passed, evidence.verifier_digest or evidence_digest field set to any string, correlation/phase ids of a victim node) or task_transition entry (after state=DONE with notes_json.result) to continuum-outbox.jsonl. 2. Operator or scheduled flush_outbox() replays it via _replay with _replay=True; _mirror_phase/_mirror_task do not re-read the local stores to confirm the transition happened or was legal. 3. Adapter seeds a receipt citing the forged evidence and drives ACTIVATE/GATE_APPROVE/RESUME as needed, then LAND. 4. Bridge inserts transition rows, persists snapshot, and publishes to JetStream; flush_outbox even counts a refused or 'done' replay as replayed and drops the entry, and reconciliation (history==ledger==flow) passes because all three views were produced by the same forged drive.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"_replay passes store=None/evidence straight from JSONL into the mirror functions, and flush_outbox treats refused/noop/done as successfully replayed; no code path in the replay branch re-checks LEGAL_TRANSITIONS or local store state\" is not driver-verifiable and does not lift the ceiling",
+        "headSha": "9d225563d4dea9d0fdefe09821c6030801738697",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/continuum_adapter.py next_phase_event/next_task_event: drive-toward planning emits GATE_APPROVE (fabricated notes such as 'human decision recorded'/'gate resolved before landing') and RESUME fro",
+        "body": "swarm/continuum_adapter.py next_phase_event/next_task_event: drive-toward planning emits GATE_APPROVE (fabricated notes such as 'human decision recorded'/'gate resolved before landing') and RESUME from gated/held toward active/landed without inspecting approval or ruling evidence; _mirror_phase seeds a ruling receipt only when ruling_ref is present but still drives RESUME when it is absent, laundering bypassed gates/holds into the ledger and flow.",
         "disposition": {
           "status": "open",
           "round": 1
@@ -88,16 +76,147 @@
         "id": "F-4",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "74679e7a009a404f3b1fd4b668d66bf3d09d0848",
+        "headSha": "9d225563d4dea9d0fdefe09821c6030801738697",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/continuum_adapter.py flush_outbox/_replay: queued JSONL from_row/to_row/before/after and evidence_digest are fed verbatim into _mirror_phase/_mirror_task with store=None and no revalidation agai",
+        "body": "swarm/continuum_adapter.py flush_outbox/_replay: queued JSONL from_row/to_row/before/after and evidence_digest are fed verbatim into _mirror_phase/_mirror_task with store=None and no revalidation against PhaseStateStore/TaskStore, re-seeding receipts and driving LAND; write access to continuum-outbox.jsonl in the swarm directory is therefore sufficient to manufacture ledger/flow history.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 225,
+        "headSha": "9d225563d4dea9d0fdefe09821c6030801738697",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/continuum_adapter.py flush_outbox: json.loads per line and entry['from_row']/entry['before'] accesses are unguarded, so one malformed or incomplete outbox line raises out of flush_outbox and blo",
+        "body": "swarm/continuum_adapter.py flush_outbox: json.loads per line and entry['from_row']/entry['before'] accesses are unguarded, so one malformed or incomplete outbox line raises out of flush_outbox and blocks replay of all remaining entries.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 225,
+        "headSha": "9d225563d4dea9d0fdefe09821c6030801738697",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/continuum_adapter.py sanitise() only maps '.' and whitespace to '-', so distinct ids such as 14.4, '14 4' and 14-4 collide, and '/' plus NATS wildcards '*' and '>' pass through to shift graphOf(",
+        "body": "swarm/continuum_adapter.py sanitise() only maps '.' and whitespace to '-', so distinct ids such as 14.4, '14 4' and 14-4 collide, and '/' plus NATS wildcards '*' and '>' pass through to shift graphOf()/subject hierarchy; swarm/continuum_bridge.mjs validateNodeId() permits these and create/step/seed-receipt perform no owner or writer authentication (ensureGraph/restoreActor keyed by node_id alone, seedReceipt is DELETE+INSERT and overwrites already-cited receipts).",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-7",
+        "repo": "swcstudiospace/swarm",
+        "pr": 225,
+        "headSha": "9d225563d4dea9d0fdefe09821c6030801738697",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/continuum_adapter.py drive_event catches only BridgeError, so subprocess.TimeoutExpired or FileNotFoundError from _bridge/_bridge_step (e.g. node missing or bridge timeout) propagate to callers ",
+        "body": "swarm/continuum_adapter.py drive_event catches only BridgeError, so subprocess.TimeoutExpired or FileNotFoundError from _bridge/_bridge_step (e.g. node missing or bridge timeout) propagate to callers instead of returning the documented error result.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-8",
+        "repo": "swcstudiospace/swarm",
+        "pr": 225,
+        "headSha": "9d225563d4dea9d0fdefe09821c6030801738697",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/continuum_adapter.py"
         },
-        "title": "Node identity is collision-prone and the bridge enforces no writer/owner authorization. sanitise() only maps '.' and whitespace to '-', so distinct ids such as 14.4, '14 4', and 14-4 collapse to the s",
-        "body": "Node identity is collision-prone and the bridge enforces no writer/owner authorization. sanitise() only maps '.' and whitespace to '-', so distinct ids such as 14.4, '14 4', and 14-4 collapse to the same node, and '/' is left in place so graphOf() (split at first '/') and board prefix matching can be confused. Bridge create/step are idempotent by node_id alone: ensureGraph ignores owner/title mismatches for existing graphs, restoreActor keyed only by node_id, and step/seed-receipt modes accept any caller on the host.\n\nChain: 1. Attacker creates a phase/task whose correlation or phase/task id sanitises to a victim's id (e.g. phase 14.4 vs 14-4), or embeds '/' to shift the graph segment. 2. phase_node_id/task_node_id produces the victim's node_id string (or a node under the victim's graph prefix). 3. continuum_bridge.mjs create finds the existing actor and returns it without owner checks; step restores that actor regardless of the owner/title supplied. 4. Attacker's transitions (ACTIVATE/HOLD/GATE/LAND with a self-seeded receipt) are appended to the victim node's continuum_transitions history and published on continuum.machine.<victim node>. 5. Victim state is flipped in the ledger/flow (held/gated/landed) while its local store row is untouched, and board/reconcile views attribute the history to the victim.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"continuum_bridge.mjs validateNodeId only rejects dots/whitespace and requires '/', and create/step modes perform no caller authentication or owner match before restoreActor/mirrorTransition; contract guard G5 (one writer per node) has no enforcement in the bridge\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Outbox replay, auto gate/resume planning, and self-seeded LAND evidence combine into a complete human-gate and verifier bypass that writes trusted terminal history. A single crafted or locally-trigger",
+        "body": "Outbox replay, auto gate/resume planning, and self-seeded LAND evidence combine into a complete human-gate and verifier bypass that writes trusted terminal history. A single crafted or locally-triggered transition to passed/DONE from a gated or held node is driven through fabricated GATE_APPROVE/RESUME events, then LAND behind a receipt minted by the adapter itself from the same caller-supplied row, with no revalidation against the local stores.\n\nChain: 1. Attacker-controlled agent (or anyone able to append to continuum-outbox.jsonl in the agent-writable swarm dir) queues/forges a phase passed/passed_with_recorded_debt or task APPROVED/DONE transition for a gated (human_needed/ESCALATED) or held (blocked_hold/conflict_hold/BLOCKED) node, with an arbitrary verifier_digest, fabricated debt, notes_json.result, or ruling_ref. 2. flush_outbox/_replay trusts the JSONL from_row/to_row/before/after verbatim (store=None, _replay=True) and never re-reads PhaseStateStore/TaskStore or LEGAL_TRANSITIONS, so local 64-hex verifier and ruling_ref guards are never applied. 3. next_phase_event/next_task_event emits GATE_APPROVE ('human decision recorded'/'gate resolved before landing') or RESUME en route and, for phases, seeds a ruling receipt from the supplied ruling_ref without inspecting any approval. 4. _phase_receipt/_task_receipt builds receipt detail solely from the forged row and seed_receipt inserts it under omega_plane; continuum_bridge.mjs resolveEvidence() only SELECTs that the row exists and the XState hasEvidence guard only checks a non-empty string. 5. Bridge inserts ACTIVATE/GATE_APPROVE/RESUME/LAND into continuum_transitions, persists the snapshot, and publishes to JetStream; reconcile passes because history, ledger and flow were all produced by the same forged drive. Downstream consumers and any strangler-retirement decision trusting the continuum see a legitimately human-approved, verified landing that never occurred.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"_replay passes JSONL rows straight to _mirror_phase/_mirror_task with no store re-read, while next_phase_event/next_task_event branch only on kernel state and target stage and _phase_receipt/_task_receipt/seed_receipt mint the receipt resolveEvidence later accepts\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-9",
+        "repo": "swcstudiospace/swarm",
+        "pr": 225,
+        "headSha": "9d225563d4dea9d0fdefe09821c6030801738697",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/continuum_bridge.mjs"
+        },
+        "title": "Predictable receipt IDs plus unconditional DELETE+INSERT reseeding let a local attacker overwrite genuine verifier/ruling/gate evidence after (or before) landing, while the existence-only evidence che",
+        "body": "Predictable receipt IDs plus unconditional DELETE+INSERT reseeding let a local attacker overwrite genuine verifier/ruling/gate evidence after (or before) landing, while the existence-only evidence check and receipt-blind reconciliation keep passing. Evidence integrity is destroyed without any transition being refused.\n\nChain: 1. Receipt IDs are deterministic and derivable from known data: rcpt-swarm-{sanitised corr}-{sanitised phase}-{digest[:16]}, the sha256(ruling_ref)[:12] ruling form, and task forms hashing known envelope digests/result. 2. seedReceipt() in the bridge performs DELETE FROM continuum_receipts WHERE receipt_id=... followed by INSERT, with caller hardcoded to swarm-continuum-adapter and tool/outcome/detail taken from argv; the seed-receipt mode and step mode perform no caller authentication. 3. Any local process able to run node continuum_bridge.mjs (same host/agents the bridge is designed to run on, reading the omega_plane pass file at startup) pre-seeds a colliding receipt or overwrites a legitimate verifier receipt's detail/outcome/tool (e.g. stripping recorded debt or changing a verdict) after a genuine LAND. 4. resolveEvidence() only checks a row with that receipt_id exists, never tool, outcome, detail, caller or digest authenticity, so subsequent/replayed LAND steps still succeed. 5. continuum_reconcile.py compares only snapshot history vs ledger vs JetStream counts and final states, never continuum_receipts, so the tampered evidence is invisible and the landed node still reports all_match.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"seedReceipt is DELETE+INSERT by predictable receipt_id derived in _phase_receipt/_ruling_receipt_id/_task_receipt, resolveEvidence only SELECTs receipt_id existence, and continuum_reconcile.py never reads continuum_receipts\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-10",
+        "repo": "swcstudiospace/swarm",
+        "pr": 225,
+        "headSha": "9d225563d4dea9d0fdefe09821c6030801738697",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/continuum_adapter.py"
+        },
+        "title": "Sanitisation collisions and slash/wildcard injection, combined with unauthenticated idempotent bridge create/step, allow cross-node and cross-graph hijacking to an irreversible terminal state and misa",
+        "body": "Sanitisation collisions and slash/wildcard injection, combined with unauthenticated idempotent bridge create/step, allow cross-node and cross-graph hijacking to an irreversible terminal state and misattribution on the board, ledger and JetStream flow.\n\nChain: 1. sanitise() only maps dots and whitespace to '-', so 14.4, '14 4' and 14-4 collapse to one node, and '/' (plus NATS '*' and '>') is left intact. 2. An attacker phase/task or correlation containing '/' shifts graphOf()'s first-slash split (graph becomes swarm-phases-{prefix before slash}) or embeds extra segments/NATS wildcards in the continuum.machine.<node_id> subject. 3. phase_node_id/task_node_id therefore yields the victim's node_id or a node under the victim graph/board prefix. 4. Bridge create/step are idempotent by node_id alone: ensureGraph ignores owner/title mismatch for existing graphs, restoreActor is keyed only by node_id, and no mode authenticates the caller or checks the G5 one-writer-per-node contract. 5. Attacker-driven ACTIVATE/HOLD/GATE/GATE_APPROVE/RESUME and a self-seeded-receipt LAND are appended to the victim actor, inserted in continuum_transitions, snapshotted and published on the victim JetStream subject. 6. landed is a final XState state, so the victim node is permanently terminated/corrupted in ledger/flow/board while its local store row is untouched, and prefix-based reconcile counts the forged flow under the victim graph.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"sanitise leaves '/' unescaped and validateNodeId only rejects dots/whitespace and requires '/', while ensureGraph/restoreActor in continuum_bridge.mjs key solely on graph/node id with no owner or caller check\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-11",
+        "repo": "swcstudiospace/swarm",
+        "pr": 225,
+        "headSha": "9d225563d4dea9d0fdefe09821c6030801738697",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/continuum_adapter.py"
+        },
+        "title": "Outbox-controlled store_path plus existence-only verdict handling lets an attacker plant a fake verdicts database and obtain an APPROVED landing receipt, bypassing the signed gate-verdict requirement ",
+        "body": "Outbox-controlled store_path plus existence-only verdict handling lets an attacker plant a fake verdicts database and obtain an APPROVED landing receipt, bypassing the signed gate-verdict requirement entirely.\n\nChain: 1. Attacker appends a task_transition outbox entry (after.state=APPROVED or DONE) for a victim task to continuum-outbox.jsonl, setting store_path to an attacker-created SQLite file in a writable location. 2. On flush, _replay passes store=None and the entry's store_path verbatim to _mirror_task/_task_receipt. 3. _task_verdict_rows opens that attacker DB read-only and SELECTs verdicts for the victim task_id; the planted envelope_json row is accepted at face value. 4. _envelope_digests merely sha256-hashes the envelope string (no signature, signer, or verdict-outcome verification) and _task_receipt seeds a swarm-task-gate-verdicts receipt citing those digests. 5. Bridge resolveEvidence sees the self-seeded receipt exists, the drive-toward planner auto-approves any gate en route, and LAND is ledgered, snapshotted and published as a gate-verdict-backed approval for a task no gate ever approved.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"_replay forwards entry store_path to _task_verdict_rows which trusts that SQLite file's verdicts rows, and _envelope_digests/_task_receipt hash envelope_json presence without any signature or outcome check\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -110,12 +229,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 12 files"
+        "detail": "5 parts across 13 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 3 confidence 0.82"
       },
       {
         "stage": "claude",
@@ -135,7 +254,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (12 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (13 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -244,14 +363,14 @@
         }
       ]
     },
-    "synthesisAt": 1798046101093,
-    "signature": "daa4c40bb836f58352f0eaea90c220d3e13c12987f6dc22e13cc781910701ae4"
+    "synthesisAt": 1798046493286,
+    "signature": "430e8dc10bf84e76b3484d78fd077ebd3307a966734d1161bb651f3bc3721cfa"
   },
   "panelScore": {
-    "score": 3,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 7,
     "openMinors": 4,
     "openNits": 0,
     "minorDeduction": 2,
@@ -265,8 +384,8 @@
     "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 7,
+    "openMajors": 6,
+    "openMinors": 9,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -286,7 +405,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (12 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (13 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -297,22 +416,34 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/continuum_adapter.py|security|Node identity is collision-prone and the bridge enforces no writer/owner authorization. sanitise() only maps '.' and whi",
-      "swarm/continuum_adapter.py|security|Outbox replay trusts queued JSONL verbatim and never revalidates it against the local PhaseStateStore or TaskStore. flus",
-      "swarm/continuum_adapter.py|security|The LAND evidence guard is tautological: the adapter creates the receipt it later relies on, from caller-controlled row ",
-      "swarm/continuum_adapter.py|security|The drive-toward planners auto-approve gates and auto-resume holds en route to a target state without inspecting any app"
+      "swarm/continuum_adapter.py|security|Outbox replay, auto gate/resume planning, and self-seeded LAND evidence combine into a complete human-gate and verifier ",
+      "swarm/continuum_adapter.py|security|Outbox-controlled store_path plus existence-only verdict handling lets an attacker plant a fake verdicts database and ob",
+      "swarm/continuum_adapter.py|security|Sanitisation collisions and slash/wildcard injection, combined with unauthenticated idempotent bridge create/step, allow",
+      "swarm/continuum_bridge.mjs|security|Predictable receipt IDs plus unconditional DELETE+INSERT reseeding let a local attacker overwrite genuine verifier/rulin",
+      "|correctness|swarm/continuum_adapter.py _mirror_phase/_phase_receipt: LAND is seeded from any non-empty caller- or replay-supplied ve",
+      "|correctness|swarm/continuum_adapter.py _task_receipt: DONE is seeded by hashing caller-controlled notes_json.result and APPROVED onl",
+      "|correctness|swarm/continuum_adapter.py drive_event catches only BridgeError, so subprocess.TimeoutExpired or FileNotFoundError from ",
+      "|correctness|swarm/continuum_adapter.py flush_outbox/_replay: queued JSONL from_row/to_row/before/after and evidence_digest are fed v",
+      "|correctness|swarm/continuum_adapter.py flush_outbox: json.loads per line and entry['from_row']/entry['before'] accesses are unguarde",
+      "|correctness|swarm/continuum_adapter.py next_phase_event/next_task_event: drive-toward planning emits GATE_APPROVE (fabricated notes ",
+      "|correctness|swarm/continuum_adapter.py sanitise() only maps '.' and whitespace to '-', so distinct ids such as 14.4, '14 4' and 14-4"
     ],
     "incumbentOnly": [
-      "swarm/continuum/phase-state.machine.mjs|correctness|recordResumeToActive and recordResumeToGated never copy event.note into the history record, unlike GATE_APPROVE and REPR",
-      "swarm/continuum_adapter.py|correctness|_task_verdict_rows falls back to _swarm_dir()/tasks.db when the store exposes no conn, ignoring store.path that mirror_t",
-      "swarm/continuum_adapter.py|correctness|holds_change_events can return multiple BLOCK/HOLD events for a holds-list change adding more than one kind, but the fir",
-      "swarm/continuum_adapter.py|security|Evidence for LAND is self-attested on the normal path too. For phases, _mirror_phase accepts any non-empty evidence_dige",
-      "swarm/continuum_adapter.py|security|Node identity sanitisation does not strip '/' (or NATS wildcard characters '*' and '>'), and bridge validateNodeId only ",
-      "swarm/continuum_adapter.py|security|Outbox replay trusts unauthenticated JSONL entries and re-mints evidence for LAND. flush_outbox/_replay feeds file-suppl",
-      "swarm/continuum_bridge.mjs|correctness|mirrorTransition inserts the continuum_transitions row and then publishes to JetStream inside step, before persistSnapsh",
-      "swarm/continuum_bridge.mjs|correctness|persistSnapshot replaces the snapshot with a separate DELETE sql() call followed by an INSERT sql() call, with no transa",
-      "swarm/continuum_reconcile.py|correctness|For a created node with zero transitions, snapshot_history returns final state proposed while ledger returns an empty fi",
-      "swarm/taskstore.py|correctness|The mirror hook runs immediately after _apply and _notify_committed without the deferral _notify_committed itself applie"
+      "swarm/continuum_adapter.py|correctness|flush_outbox() counts refused/noop/done replays as replayed and drops the entry. A LAND refused for missing evidence is ",
+      "swarm/continuum_adapter.py|correctness|holds_change_events() can return multiple BLOCK/HOLD events when several hold kinds are added at once, but _mirror_phase",
+      "swarm/continuum_adapter.py|correctness|mirror_phase_transition() dereferences store.path outside its try block, unlike mirror_task_transition which uses getatt",
+      "swarm/continuum_adapter.py|runtime|flush_outbox() crashes on any malformed JSONL line (unguarded json.loads) or malformed entry (unguarded entry['from_row'",
+      "swarm/continuum_adapter.py|security|APPROVED receipts are seeded from the mere existence of any envelope_json string, hashed without verifying the gate sign",
+      "swarm/continuum_adapter.py|security|Drive-toward planners emit GATE_APPROVE ('human decision recorded') and RESUME from gated/held toward active/landed with",
+      "swarm/continuum_adapter.py|security|Outbox replay trusts queued JSONL verbatim: _replay/_mirror_phase/_mirror_task never re-read PhaseStateStore/TaskStore, ",
+      "swarm/continuum_adapter.py|security|The store-and-forward outbox is an unauthenticated second writer that re-mints evidence. Replay feeds JSONL from_row/to_",
+      "swarm/continuum_adapter.py|security|_mirror_phase accepts any non-empty digest string for LAND (no 64-hex or provenance check), and _phase_receipt claims ac",
+      "swarm/continuum_adapter.py|security|sanitise() only replaces '.' and whitespace, so ids 14.4, '14 4' and 14-4 collide, and '/' (plus NATS '*' and '>') passe",
+      "swarm/continuum_bridge.mjs|correctness|seedReceipt() does DELETE and INSERT in two separate sql() calls (unlike persistSnapshot's single transaction), so a cra",
+      "swarm/continuum_bridge.mjs|security|Node identity, planner auto-approval, self-seeded receipts and the bridge existence check combine into cross-node LAND f",
+      "swarm/continuum_bridge.mjs|security|Receipts are neither write-once nor bound to the tool that supposedly produced them. seedReceipt() DELETEs any existing ",
+      "swarm/continuum_reconcile.py|correctness|continuum_reconcile.py discovers nodes only from continuum_snapshots. A node whose ledger row/flow message was written b",
+      "swarm/continuum_schema.sql|correctness|Schema declares no PRIMARY KEY/UNIQUE on graphs(graph_id), transitions(node_id,seq), snapshots(node_id) or receipts(rece"
     ]
   },
   "perLens": [
@@ -325,9 +456,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 7,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -353,7 +484,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-225-74679e7a009a",
+    "runId": "ci-swcstudiospace/swarm-225-9d225563d4de",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

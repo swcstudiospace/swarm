@@ -135,9 +135,17 @@ def main(argv: list[str]) -> int:
         rows = sql_rows(
             f"SELECT node_id FROM continuum_snapshots "
             f"WHERE graph_id = {_lit(graph)} ORDER BY node_id")
+        # Discover nodes from every view, not snapshots alone: a node
+        # whose snapshot persist crashed after ledger/flow writes is
+        # invisible to snapshot-only discovery yet must not reconcile.
+        ledger_rows = sql_rows(
+            f"SELECT DISTINCT node_id FROM continuum_transitions "
+            f"WHERE graph_id = {_lit(graph)} ORDER BY node_id")
+        node_ids = {r[0] for r in rows} | {r[0] for r in ledger_rows}
+        node_ids |= {n for n in flow if n.startswith(f"{graph}/")}
         nodes = {}
         g_hist = g_led = g_flow = 0
-        for (node_id,) in rows:
+        for node_id in sorted(node_ids):
             hist, snap_state = snapshot_history(node_id)
             led, last_state = ledger(node_id)
             fl = flow.get(node_id, 0)

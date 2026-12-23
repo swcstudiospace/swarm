@@ -83,8 +83,10 @@ const now = () => new Date().toISOString();
 const graphOf = (nodeId) => nodeId.split('/')[0];
 
 function validateNodeId(nodeId) {
-  if (!nodeId || /[\s.]/.test(nodeId) || !nodeId.includes('/')) {
-    throw new Error(`invalid node_id '${nodeId}': must be '<graph>/<node>' with no dots or whitespace`);
+  // Exactly two non-empty segments: no extra '/', dots, whitespace,
+  // or NATS wildcards ('*', '>') that could confuse one node for another.
+  if (!nodeId || !/^[^/\s.*>]+$/ .test(nodeId.split('/')[0] ?? '') || nodeId.split('/').length !== 2 || !/^[^/\s.*>]+$/.test(nodeId.split('/')[1] ?? '')) {
+    throw new Error(`invalid node_id '${nodeId}': must be exactly '<graph>/<node>' with non-empty segments and no dots, whitespace, '/', '*' or '>'`);
   }
 }
 
@@ -117,7 +119,13 @@ function insertLedgerRow(nodeId, seq, rec, note, evidenceRef) {
   const existing = sqlRows(`SELECT seq FROM continuum_transitions WHERE node_id = ${lit(nodeId)} AND seq = ${seq}`);
   if (existing.length) return false;
   const origin = rec.origin ?? '';
-  sql(`INSERT INTO continuum_transitions (node_id, graph_id, seq, from_state, to_state, event, origin_state, evidence_ref, at, note) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${seq}, ${lit(rec.from)}, ${lit(rec.to)}, ${lit(rec.event)}, ${origin ? lit(origin) : 'NULL'}, ${evidenceRef ? lit(evidenceRef) : 'NULL'}, ${lit(rec.at)}, ${lit(note ?? '')})`);
+  try {
+    sql(`INSERT INTO continuum_transitions (node_id, graph_id, seq, from_state, to_state, event, origin_state, evidence_ref, at, note) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${seq}, ${lit(rec.from)}, ${lit(rec.to)}, ${lit(rec.event)}, ${origin ? lit(origin) : 'NULL'}, ${evidenceRef ? lit(evidenceRef) : 'NULL'}, ${lit(rec.at)}, ${lit(note ?? '')})`);
+  } catch (e) {
+    // PK (node_id, seq) race: a concurrent stepper inserted this seq first.
+    if (sqlRows(`SELECT seq FROM continuum_transitions WHERE node_id = ${lit(nodeId)} AND seq = ${seq}`).length) return false;
+    throw e;
+  }
   return true;
 }
 function publishFlow(nodeId, seq, rec) {
@@ -185,13 +193,30 @@ function resolveEvidence(ref) {
   return rows.length ? rows[0][0] : null;
 }
 function seedReceipt(receiptId, tool, outcome, detail, correlation = '') {
-  sql(`DELETE FROM continuum_receipts WHERE receipt_id = ${lit(receiptId)}`);
-  sql(`INSERT INTO continuum_receipts (receipt_id, ts, correlation_id, caller, tool, outcome, detail) VALUES (${lit(receiptId)}, ${lit(now())}, ${lit(correlation)}, 'swarm-continuum-adapter', ${lit(tool)}, ${lit(outcome)}, ${lit(detail)})`);
+  // One sql() call in one transaction: no window where the receipt is
+  // deleted and the replacement not yet inserted (cf. persistSnapshot).
+  sql(`BEGIN TRANSACTION; DELETE FROM continuum_receipts WHERE receipt_id = ${lit(receiptId)}; INSERT INTO continuum_receipts (receipt_id, ts, correlation_id, caller, tool, outcome, detail) VALUES (${lit(receiptId)}, ${lit(now())}, ${lit(correlation)}, 'swarm-continuum-adapter', ${lit(tool)}, ${lit(outcome)}, ${lit(detail)}); COMMIT`);
 }
 function ensureGraph(graphId, title, owner) {
-  const existing = sqlRows(`SELECT graph_id FROM continuum_graphs WHERE graph_id = ${lit(graphId)}`);
-  if (!existing.length) {
+  const existing = sqlRows(`SELECT graph_id, owner FROM continuum_graphs WHERE graph_id = ${lit(graphId)}`);
+  if (existing.length) {
+    const existingOwner = existing[0][1] ?? '';
+    if (owner && existingOwner && existingOwner !== owner) {
+      throw new Error(`owner mismatch for graph '${graphId}': stored '${existingOwner}' != '${owner}'`);
+    }
+    return;
+  }
+  try {
     sql(`INSERT INTO continuum_graphs (graph_id, title, owner, kernel_version, machine_version, created_at) VALUES (${lit(graphId)}, ${lit(title)}, ${lit(owner)}, ${lit(KERNEL_VERSION)}, ${lit(PHASE_MACHINE_VERSION)}, ${lit(now())})`);
+  } catch (e) {
+    if (sqlRows(`SELECT graph_id FROM continuum_graphs WHERE graph_id = ${lit(graphId)}`).length) return;
+    throw e;
+  }
+}
+function assertOwner(actor, owner) {
+  const ctxOwner = actor.getSnapshot().context.owner ?? '';
+  if (owner && ctxOwner && ctxOwner !== owner) {
+    throw new Error(`owner mismatch for node: stored '${ctxOwner}' != '${owner}'`);
   }
 }
 
@@ -216,6 +241,7 @@ if (mode === 'ensure-schema') {
   ensureGraph(graphOf(nodeId), title ?? nodeId, owner ?? '');
   const existing = restoreActor(nodeId);
   if (existing) {
+    assertOwner(existing, owner);
     console.log(JSON.stringify({ node_id: nodeId, state: String(existing.getSnapshot().value), history: existing.getSnapshot().context.history.length, created: false }));
   } else {
     const actor = freshActor(nodeId, title, owner);
@@ -239,6 +265,7 @@ if (mode === 'ensure-schema') {
     process.exit(3);
   }
   const actor = restoreActor(nodeId) ?? freshActor(nodeId, title, owner);
+  assertOwner(actor, owner);
   const replayed = reconcileActor(actor, nodeId);
   const stateBefore = String(actor.getSnapshot().value);
   const lastRow = replayed[replayed.length - 1];

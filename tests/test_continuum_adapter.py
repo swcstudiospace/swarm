@@ -87,10 +87,14 @@ def test_unknown_task_state_refused_loudly():
 
 def test_phase_node_identity_and_sanitising():
     assert adapter.phase_node_id("corr.1 x", "14.4") == \
-        "swarm-phases-corr-1-x/phase-14-4"
+        "swarm-phases-corr-002e-1-0020-x/phase-14-002e-4"
     assert adapter.task_node_id("corr 2", "T.7") == \
-        "swarm-tasks-corr-2/task-T-7"
-    assert adapter.sanitise("a.b c\td") == "a-b-c-d"
+        "swarm-tasks-corr-0020-2/task-T-002e-7"
+    assert adapter.sanitise("a.b c\td") == "a-002e-b-0020-c-0009-d"
+    # Injective: formerly-colliding ids and NATS wildcards stay distinct.
+    parts = {"14.4", "14 4", "14-4", "14/4", "14*4", "14>4", "14\t4"}
+    assert len({adapter.sanitise(p) for p in parts}) == len(parts)
+    assert adapter.sanitise("14/4") == "14-002f-4"
 
 
 # --- phase planner -------------------------------------------------------------
@@ -300,7 +304,15 @@ def test_holds_additions_replanned_after_first_hold(monkeypatch):
                                  {"kind": "conflict_hold"}])
     result = adapter._mirror_phase(frm, to)
     assert result["mirrored"] is True
-    assert stepped == [{"type": "BLOCK", "reason": "hold added: blocked_hold"}]
+    # Both simultaneous holds recorded in the single BLOCK event.
+    assert stepped == [{"type": "BLOCK",
+                        "reason": "hold added: blocked_hold, conflict_hold"}]
+    assert adapter.holds_change_events(
+        "active", row("executing"),
+        row("executing", holds=[{"kind": "paused_user_choice"},
+                                {"kind": "blocked_hold"}])) == \
+        [{"type": "BLOCK",
+          "reason": "hold added: blocked_hold, paused_user_choice"}]
 
 
 def test_task_verdict_rows_uses_store_path_and_creates_nothing(tmp_path, monkeypatch):
@@ -336,3 +348,111 @@ def test_persist_snapshot_is_one_transaction():
     bridge = (Path(adapter.__file__).parent / "continuum_bridge.mjs").read_text()
     assert "BEGIN TRANSACTION; DELETE FROM continuum_snapshots" in bridge
     assert bridge.count("DELETE FROM continuum_snapshots") == 1
+    # seedReceipt likewise: one transaction, exactly one receipts DELETE.
+    assert "BEGIN TRANSACTION; DELETE FROM continuum_receipts" in bridge
+    assert bridge.count("DELETE FROM continuum_receipts") == 1
+    # Node id: exactly two segments, no wildcards/dots/extra slash.
+    assert "nodeId.split('/').length !== 2" in bridge
+    assert "[^/\\s.*>]" in bridge
+    assert "assertOwner(actor, owner)" in bridge
+
+
+def test_schema_declares_uniqueness_keys():
+    schema = (Path(adapter.__file__).parent
+              / "continuum_schema.sql").read_text()
+    assert "graph_id        VARCHAR NOT NULL PRIMARY KEY" in schema
+    assert "PRIMARY KEY (node_id, seq)" in schema
+    assert "node_id       VARCHAR NOT NULL PRIMARY KEY" in schema
+    assert "receipt_id     VARCHAR NOT NULL PRIMARY KEY" in schema
+
+
+def test_reconcile_discovers_nodes_from_all_views():
+    rec = (Path(adapter.__file__).parent
+           / "continuum_reconcile.py").read_text()
+    assert "SELECT DISTINCT node_id FROM continuum_transitions" in rec
+    assert "for n in flow if n.startswith" in rec
+
+
+def test_digest_and_debt_evidence_checks():
+    assert adapter._valid_digest("a" * 64)
+    assert not adapter._valid_digest("not-a-digest")
+    assert not adapter._valid_digest(None)
+    assert adapter._debt_accepted(
+        {"debt": [{"accepted_by": "user"}]})
+    assert not adapter._debt_accepted({"debt": []})
+    assert not adapter._debt_accepted(
+        {"debt": [{"accepted_by": "agent"}]})
+    # Unverifiable envelopes are not LAND evidence.
+    assert adapter._envelope_digests(
+        [{"task_id": "T1", "envelope_json": "not-json"},
+         {"task_id": "T1", "envelope_json": "{}"},
+         {"task_id": "T1", "envelope_json": None}]) == []
+
+
+def test_mirror_phase_transition_never_raises_without_store_path(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.delenv("SWARM_CONTINUUM_MIRROR", raising=False)
+    result = adapter.mirror_phase_transition(
+        SimpleNamespace(), row("undiscussed"), row("discussing"))
+    assert result == {"mirrored": False, "disabled": True}
+
+
+def test_flush_outbox_survives_malformed_and_preserves_appended(
+        tmp_path, monkeypatch):
+    path = tmp_path / "continuum-outbox.jsonl"
+    good = {"op": "phase_transition", "from_row": {}, "to_row": {}}
+    path.write_text("{bad json\n" + json.dumps(good) + "\n",
+                    encoding="utf-8")
+
+    def fake_replay(entry):
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"op": "late"}) + "\n")
+        return {"mirrored": True}
+
+    monkeypatch.setattr(adapter, "_replay", fake_replay)
+    result = adapter.flush_outbox(tmp_path)
+    assert result["replayed"] == 1
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert "{bad json" in lines  # malformed kept, did not abort flush
+    assert any(json.loads(l).get("op") == "late" for l in lines
+               if l.startswith("{") and "bad" not in l)
+
+
+def test_flush_outbox_retains_retryable_refusals(tmp_path, monkeypatch):
+    path = tmp_path / "continuum-outbox.jsonl"
+    entry = {"op": "phase_transition", "from_row": {}, "to_row": {}}
+    path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        adapter, "_replay",
+        lambda e: {"mirrored": False, "refused": True, "retryable": True,
+                   "why": "LAND refused: no valid verifier_digest"})
+    result = adapter.flush_outbox(tmp_path)
+    assert result == {"replayed": 0, "remaining": 1}
+    assert json.loads(path.read_text().strip()) == entry
+    # Malformed entries are refused, not raised, by _replay itself.
+    assert adapter._replay({"op": "phase_transition"})["refused"] is True
+    assert adapter._replay({"op": "task_transition",
+                            "before": {}})["refused"] is True
+
+
+def test_gate_approve_and_resume_require_approval_evidence(
+        monkeypatch):
+    monkeypatch.setenv("SWARM_CONTINUUM_MIRROR", "1")
+    monkeypatch.setattr(adapter, "node_state",
+                        lambda node: {"exists": True, "state": "gated"})
+    stepped = []
+    monkeypatch.setattr(
+        adapter, "_bridge_step",
+        lambda node, t, o, ev: stepped.append(ev) or {"mirrored": True})
+    monkeypatch.setattr(adapter, "seed_receipt", lambda *a, **k: {})
+    frm = row("human_needed", awaiting={"kind": "user_ruling",
+                                        "detail": "pick"})
+    bare = row("verification")  # no approval/ruling evidence anywhere
+    result = adapter._mirror_phase(frm, bare)
+    assert result["refused"] is True and result["retryable"] is True
+    assert stepped == []  # GATE_APPROVE never driven on bare exit
+    approved = row("verification",
+                   evidence={"gate_approval": "user accepted"})
+    result = adapter._mirror_phase(frm, approved)
+    assert result["mirrored"] is True
+    assert [e["type"] for e in stepped] == ["GATE_APPROVE"]

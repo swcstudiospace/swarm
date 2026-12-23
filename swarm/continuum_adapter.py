@@ -159,8 +159,16 @@ def task_kernel_state_for(state: str) -> str:
 # --- node identity ---------------------------------------------------------
 
 def sanitise(part: str) -> str:
-    """Node ids carry no dots or whitespace (flow taxonomy)."""
-    return re.sub(r"[.\s]", "-", str(part))
+    """Injective node-id encoding (flow taxonomy).
+
+    Alphanumerics pass through; every other character (including '-',
+    '.', whitespace, '/', NATS '*' and '>') is encoded as -<4-hex>-,
+    so distinct parts (14.4 / '14 4' / 14-4 / '14/4') never collide.
+    """
+    out = []
+    for ch in str(part):
+        out.append(ch if ch.isalnum() and ch.isascii() else f"-{ord(ch):04x}-")
+    return "".join(out) or "-0000-"
 
 
 def phase_node_id(correlation_id: str, phase_id: str) -> str:
@@ -171,6 +179,51 @@ def phase_node_id(correlation_id: str, phase_id: str) -> str:
 def task_node_id(correlation_id: str, task_id: str) -> str:
     return (f"swarm-tasks-{sanitise(correlation_id)}"
             f"/task-{sanitise(task_id)}")
+
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _valid_digest(value: Any) -> bool:
+    """A verifier digest is evidence only as exactly 64 lowercase hex."""
+    return isinstance(value, str) and bool(_HEX64_RE.match(value))
+
+
+def _debt_accepted(row: dict) -> bool:
+    """passed_with_recorded_debt needs non-empty debt, every entry
+    accepted_by='user' (the PhaseStateStore guard, re-checked here so
+    the mirror never claims user acceptance it did not inspect)."""
+    debt = row.get("debt") or []
+    return bool(debt) and all(
+        isinstance(d, dict) and d.get("accepted_by") == "user" for d in debt)
+
+
+def _evidence_of(row: dict) -> dict:
+    ev = row.get("evidence")
+    return ev if isinstance(ev, dict) else {}
+
+
+def _phase_approval_marker(from_row: dict, to_row: dict,
+                           ruling_ref: str | None) -> str:
+    """Approval/ruling evidence carried by the committed row itself."""
+    ev = _evidence_of(to_row)
+    for key in ("ruling_ref", "gate_approval", "approval_ref",
+                "approved_by", "human_approval"):
+        if ev.get(key):
+            return str(ev[key])
+    return ruling_ref or ""
+
+
+def _task_approval_marker(before: dict, after: dict) -> str:
+    """Approval/ruling evidence carried by the committed task row."""
+    for source in (after.get("notes_json") or {}, after, before):
+        if not isinstance(source, dict):
+            continue
+        for key in ("ruling_ref", "gate_approval", "approval_ref",
+                    "approved_by", "human_approval"):
+            if source.get(key):
+                return str(source[key])
+    return ""
 
 
 # --- pure event planning -----------------------------------------------------
@@ -379,11 +432,13 @@ def holds_change_events(kernel_state: str, from_row: dict,
     before_kinds, after_kinds = kinds(from_row), kinds(to_row)
     new_kinds = after_kinds - before_kinds
     events: list[dict] = []
-    if kernel_state in ("active", "gated"):
-        for kind in sorted(new_kinds & set(BLOCK_HOLD_KINDS)):
-            events.append({"type": "BLOCK", "reason": f"hold added: {kind}"})
-        for kind in sorted(new_kinds - set(BLOCK_HOLD_KINDS)):
-            events.append({"type": "HOLD", "reason": f"hold added: {kind}"})
+    if kernel_state in ("active", "gated") and new_kinds:
+        # One event records ALL simultaneously added holds: after the
+        # first BLOCK/HOLD the node is held and the machine refuses a
+        # second, so per-kind events would silently drop the rest.
+        joined = ", ".join(sorted(new_kinds))
+        ev_type = "BLOCK" if new_kinds & set(BLOCK_HOLD_KINDS) else "HOLD"
+        events.append({"type": ev_type, "reason": f"hold added: {joined}"})
     if before_kinds and not after_kinds and kernel_state == "held":
         events.append({"type": "RESUME"})
     return events
@@ -536,44 +591,155 @@ def _outboxed(entry: dict, exc: Exception,
 def flush_outbox(outbox_dir: Path | None = None) -> dict:
     """Replay queued mirrors in order; keep the ones that still fail.
 
-    A replay the machine refuses counts as replayed: the refusal means
-    the node's history already carries the transition (or can never
-    carry it), so the entry has done its work.
+    Malformed lines never abort the flush (kept verbatim in remaining,
+    later entries still replay). A refusal flagged retryable (LAND
+    missing evidence, gate/resume missing approval) is retained for a
+    later replay once evidence exists; other refusals/noops are done.
+    Lines appended during replay are preserved, not overwritten.
     """
     path = _outbox_path(outbox_dir)
     if not path.exists():
         return {"replayed": 0, "remaining": 0}
-    entries = [json.loads(line) for line in
-               path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    remaining: list[dict] = []
+    initial_lines = path.read_text(encoding="utf-8").splitlines()
+    remaining_objs: list[dict] = []
+    remaining_raw: list[str] = []
     replayed = 0
-    for entry in entries:
-        result = _replay(entry)
-        if result.get("mirrored") or result.get("refused") \
-                or result.get("noop") or result.get("done"):
+    for line in initial_lines:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            remaining_raw.append(line)
+            continue
+        if not isinstance(entry, dict):
+            remaining_raw.append(line)
+            continue
+        try:
+            result = _replay(entry)
+        except Exception as exc:  # one bad entry never strands the rest
+            result = {"mirrored": False, "error": str(exc)}
+        if result.get("mirrored") or result.get("noop") \
+                or result.get("done"):
+            replayed += 1
+        elif result.get("refused") and not result.get("retryable"):
             replayed += 1
         else:
-            remaining.append(entry)
-    if remaining:
-        path.write_text("".join(json.dumps(e) + "\n" for e in remaining),
+            remaining_objs.append(entry)
+    try:
+        current_lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        current_lines = []
+    appended = (current_lines[len(initial_lines):]
+                if len(current_lines) > len(initial_lines) else [])
+    out_lines = [json.dumps(e) for e in remaining_objs] \
+        + remaining_raw + appended
+    if out_lines:
+        path.write_text("".join(l + "\n" for l in out_lines),
                         encoding="utf-8")
     else:
         path.unlink(missing_ok=True)
-    return {"replayed": replayed, "remaining": len(remaining)}
+    return {"replayed": replayed, "remaining": len(out_lines)}
+
+
+def _reread_phase_row(store_path: Any, queued_to_row: dict) -> dict | None:
+    """Committed phase_state row for a queued entry, read-only.
+
+    Replay never trusts queued JSONL: the row must exist, match the
+    queued phase/correlation, and still be at the queued stage.
+    """
+    try:
+        if not store_path:
+            return None
+        db = Path(store_path)
+        if not db.exists():
+            return None
+        from .phase_state_store import PhaseStateStore
+        conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            r = conn.execute(
+                "SELECT * FROM phase_state WHERE phase_id=?",
+                (queued_to_row.get("phase_id") or "",)).fetchone()
+        finally:
+            conn.close()
+        if r is None:
+            return None
+        cur = PhaseStateStore._row_to_dict(r)
+        if cur.get("stage") != queued_to_row.get("stage"):
+            return None
+        q_corr = queued_to_row.get("correlation_id")
+        if q_corr and cur.get("correlation_id") != q_corr:
+            return None
+        return cur
+    except Exception:
+        return None
+
+
+def _reread_task_row(store_path: Any, queued_after: dict) -> dict | None:
+    """Committed task row for a queued entry, read-only (see phase)."""
+    try:
+        if not store_path:
+            return None
+        db = Path(store_path)
+        if not db.exists():
+            return None
+        from .taskstore import TaskStore
+        store = TaskStore(db, read_only=True)
+        try:
+            cur = store.get(queued_after.get("task_id") or "")
+        finally:
+            store.conn.close()
+        if cur.get("state") != queued_after.get("state"):
+            return None
+        q_corr = queued_after.get("correlation_id")
+        if q_corr and cur.get("correlation_id") != q_corr:
+            return None
+        return cur
+    except Exception:
+        return None
 
 
 def _replay(entry: dict) -> dict:
+    if not isinstance(entry, dict):
+        return {"mirrored": False, "refused": True,
+                "why": "malformed outbox entry (not an object)"}
     op = entry.get("op")
     if op == "phase_transition":
-        return _mirror_phase(entry["from_row"], entry["to_row"],
-                             evidence_digest=entry.get("evidence_digest"),
-                             ruling_ref=entry.get("ruling_ref"),
-                             outbox_dir=None, _replay=True)
+        from_row, queued_to = entry.get("from_row"), entry.get("to_row")
+        if not isinstance(from_row, dict) or not isinstance(queued_to, dict):
+            return {"mirrored": False, "refused": True,
+                    "why": "malformed phase outbox entry"}
+        store_path = entry.get("store_path") or (
+            str(_outbox_path(None).parent / "tasks.db"))
+        current = _reread_phase_row(store_path, queued_to)
+        if current is None:
+            return {"mirrored": False, "refused": True,
+                    "why": "outbox phase entry does not match committed "
+                           "phase_state on re-read"}
+        ev = current.get("evidence") or {}
+        return _mirror_phase(from_row, current,
+                             evidence_digest=ev.get("verifier_digest"),
+                             ruling_ref=ev.get("ruling_ref"),
+                             outbox_dir=None, _replay=True,
+                             store_path=store_path)
     if op == "task_transition":
-        return _mirror_task(entry["before"], entry["after"],
-                            reason=entry.get("reason", ""), store=None,
-                            outbox_dir=None, _replay=True,
-                            store_path=entry.get("store_path") or None)
+        before, queued_after = entry.get("before"), entry.get("after")
+        if not isinstance(before, dict) or not isinstance(queued_after, dict):
+            return {"mirrored": False, "refused": True,
+                    "why": "malformed task outbox entry"}
+        store_path = entry.get("store_path") or None
+        current = _reread_task_row(store_path, queued_after) \
+            if store_path else None
+        if current is None:
+            return {"mirrored": False, "refused": True,
+                    "why": "outbox task entry does not match committed "
+                           "task row on re-read"}
+        reason = entry.get("reason", "")
+        return _mirror_task(before, current,
+                            reason=reason if isinstance(reason, str) else "",
+                            store=None, outbox_dir=None, _replay=True,
+                            store_path=store_path)
     return {"mirrored": False, "error": f"unknown outbox op {op!r}"}
 
 
@@ -588,8 +754,12 @@ def _phase_receipt(to_row: dict, digest: str) -> tuple[str, str]:
               f"correlation {to_row.get('correlation_id')}; "
               f"verdict {to_row.get('stage')}")
     if to_row.get("stage") == "passed_with_recorded_debt":
+        # Only reached after _debt_accepted() verified every entry.
+        accepted = sorted({str(d.get("accepted_by"))
+                           for d in (to_row.get("debt") or [])
+                           if isinstance(d, dict)})
         detail += (f"; recorded debt {json.dumps(to_row.get('debt') or [])} "
-                   f"with accepted_by='user'")
+                   f"accepted_by={','.join(accepted)}")
     return receipt_id, detail
 
 
@@ -604,7 +774,8 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                   evidence_digest: str | None = None,
                   ruling_ref: str | None = None,
                   outbox_dir: Path | None = None,
-                  _replay: bool = False) -> dict:
+                  _replay: bool = False,
+                  store_path: Any = None) -> dict:
     if not _mirroring_enabled():
         return {"mirrored": False, "disabled": True}
     try:
@@ -636,6 +807,15 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                 if not events:
                     break
                 event = events[0]
+                if event["type"] == "RESUME" and not \
+                        _phase_approval_marker(from_row, to_row, ruling_ref):
+                    why = ("RESUME refused: no approval/ruling evidence "
+                           "in committed row")
+                    _adapter_log({"kind": "gate_refusal", "node_id": node,
+                                  "why": why}, outbox_dir)
+                    return {"mirrored": False, "refused": True,
+                            "retryable": True, "why": why,
+                            "node_id": node, "driven": driven}
                 result = _bridge_step(node, title, OWNER_PHASE, event)
                 driven.append({"event": event["type"], "result": result})
                 if result.get("refused"):
@@ -679,12 +859,22 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
             if step.get("land"):
                 digest = evidence_digest or \
                     (to_row.get("evidence") or {}).get("verifier_digest")
-                if not digest:
-                    why = ("LAND refused: no verifier_digest evidence "
-                           "for the passed verdict")
+                if not _valid_digest(digest):
+                    why = ("LAND refused: no valid verifier_digest "
+                           "(64-hex) evidence for the passed verdict")
                     _adapter_log({"kind": "land_refusal", "node_id": node,
                                   "why": why}, outbox_dir)
-                    return {"mirrored": False, "refused": True, "why": why,
+                    return {"mirrored": False, "refused": True,
+                            "retryable": True, "why": why,
+                            "node_id": node, "driven": driven}
+                if to_row.get("stage") == "passed_with_recorded_debt" \
+                        and not _debt_accepted(to_row):
+                    why = ("LAND refused: passed_with_recorded_debt debt[] "
+                           "missing or not accepted_by='user'")
+                    _adapter_log({"kind": "land_refusal", "node_id": node,
+                                  "why": why}, outbox_dir)
+                    return {"mirrored": False, "refused": True,
+                            "retryable": True, "why": why,
                             "node_id": node, "driven": driven}
                 receipt_id, detail = _phase_receipt(to_row, str(digest))
                 seeded = seed_receipt(receipt_id, "swarm-phase-verifier",
@@ -703,6 +893,16 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                             "node_id": node, "driven": driven}
                 return {"mirrored": True, "node_id": node, "driven": driven}
             event = step["event"]
+            if event["type"] in ("GATE_APPROVE", "RESUME") and not (
+                    ruling_note
+                    or _phase_approval_marker(from_row, to_row, ruling_ref)):
+                why = (f"{event['type']} refused: no approval/ruling "
+                       f"evidence in committed row")
+                _adapter_log({"kind": "gate_refusal", "node_id": node,
+                              "why": why}, outbox_dir)
+                return {"mirrored": False, "refused": True,
+                        "retryable": True, "why": why,
+                        "node_id": node, "driven": driven}
             if event["type"] == "RESUME" and ruling_note:
                 event = {**event, "note": ruling_note}
             result = _bridge_step(node, title, OWNER_PHASE, event)
@@ -720,7 +920,10 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
         return _outboxed({"op": "phase_transition", "from_row": from_row,
                           "to_row": to_row,
                           "evidence_digest": evidence_digest,
-                          "ruling_ref": ruling_ref}, exc, outbox_dir)
+                          "ruling_ref": ruling_ref,
+                          "store_path": str(store_path or (
+                              Path(outbox_dir) / "tasks.db"
+                              if outbox_dir else ""))}, exc, outbox_dir)
 
 
 def mirror_phase_transition(store: Any, from_row: dict, to_row: dict, *,
@@ -731,11 +934,13 @@ def mirror_phase_transition(store: Any, from_row: dict, to_row: dict, *,
     `store` is the PhaseStateStore (its db directory is the outbox
     home). Never raises.
     """
-    outbox_dir = Path(store.path).parent if store is not None else None
     try:
+        store_path = getattr(store, "path", None) if store is not None else None
+        outbox_dir = Path(store_path).parent if store_path else None
         return _mirror_phase(from_row, to_row,
                              evidence_digest=evidence_digest,
-                             ruling_ref=ruling_ref, outbox_dir=outbox_dir)
+                             ruling_ref=ruling_ref, outbox_dir=outbox_dir,
+                             store_path=store_path)
     except Exception as exc:  # the hook must never break the transition
         return {"mirrored": False, "error": str(exc)}
 
@@ -779,12 +984,31 @@ def _task_verdict_rows(store: Any, task_id: str,
 
 
 def _envelope_digests(rows: list[dict]) -> list[str]:
+    """Digests of VERIFIED signed gate verdicts only (F12).
+
+    An envelope counts only if gates.validate_verdict verifies its
+    signature, it names the row's task, and its verdict is pass/waive.
+    Mere presence of an envelope_json string is not evidence.
+    """
     digests = []
     for row in rows:
         env = row.get("envelope_json")
-        if env:
-            digests.append(
-                hashlib.sha256(str(env).encode("utf-8")).hexdigest())
+        if not env:
+            continue
+        try:
+            from .gates import validate_verdict
+            parsed = json.loads(env) if isinstance(env, str) else env
+            payload = validate_verdict(parsed)
+        except Exception:
+            continue
+        if row.get("task_id") and payload.get("task_id") != row.get("task_id"):
+            continue
+        if payload.get("verdict") not in ("pass", "waive"):
+            continue
+        if row.get("sig") and parsed.get("sig") != row.get("sig"):
+            continue
+        digests.append(
+            hashlib.sha256(str(env).encode("utf-8")).hexdigest())
     return digests
 
 
@@ -866,7 +1090,8 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                            f"no resolvable verdict/result evidence")
                     _adapter_log({"kind": "land_refusal", "node_id": node,
                                   "why": why}, outbox_dir)
-                    return {"mirrored": False, "refused": True, "why": why,
+                    return {"mirrored": False, "refused": True,
+                            "retryable": True, "why": why,
                             "node_id": node, "driven": driven}
                 receipt_id, detail = receipt
                 seeded = seed_receipt(
@@ -885,6 +1110,15 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                             "node_id": node, "driven": driven}
                 return {"mirrored": True, "node_id": node, "driven": driven}
             event = step["event"]
+            if event["type"] in ("GATE_APPROVE", "RESUME") and not \
+                    _task_approval_marker(before, after):
+                why = (f"{event['type']} refused: no approval/ruling "
+                       f"evidence in committed task row")
+                _adapter_log({"kind": "gate_refusal", "node_id": node,
+                              "why": why}, outbox_dir)
+                return {"mirrored": False, "refused": True,
+                        "retryable": True, "why": why,
+                        "node_id": node, "driven": driven}
             result = _bridge_step(node, title, OWNER_TASK, event)
             driven.append({"event": event["type"], "result": result})
             if result.get("refused"):
