@@ -75,6 +75,73 @@ def test_list_and_history_against_fixture():
     assert transport.history(PriorGraphHistoryRequest("absent")).shapes == ()
 
 
+def test_forged_shape_raising_str_exception_is_typed_e_contract():
+    from swarm.graph_library import _validate_shape_strict
+
+    class _RaisingStrError(ValueError):
+        def __str__(self):
+            raise RuntimeError("str-boom")
+
+    class _StatefulPairs:
+        def __init__(self):
+            self.calls = 0
+
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            self.calls += 1
+            if self.calls > 1:
+                raise _RaisingStrError("x")
+            return iter((("req", 1),))
+
+    shape = GraphShape(source="x", size=1, archetypes=_StatefulPairs(), wave_sizes=(), depth=0, outcome={"status": "unknown"})
+    with pytest.raises(PriorGraphRecordError):
+        _validate_shape_strict(shape, "test")
+
+
+def test_raising_strip_and_eq_history_sources_are_typed_e_input():
+    class _RaisingStripStr(str):
+        def strip(self, *args, **kwargs):
+            raise RuntimeError("strip-boom")
+
+    class _RaisingEqStr(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            raise RuntimeError("eq-boom")
+
+    with pytest.raises(PriorGraphInputError):
+        PriorGraphHistoryRequest(_RaisingStripStr("structural"))
+    forged = object.__new__(PriorGraphHistoryRequest)
+    object.__setattr__(forged, "source", _RaisingStripStr("structural"))
+    with pytest.raises(PriorGraphInputError):
+        _fixture().history(forged)
+    forged_eq = object.__new__(PriorGraphHistoryRequest)
+    object.__setattr__(forged_eq, "source", _RaisingEqStr("structural"))
+    with pytest.raises(PriorGraphInputError):
+        _fixture().history(forged_eq)
+
+
+def test_client_history_raising_eq_against_plain_shape_source_is_e_contract():
+    class _EqRaisesForPlainStr(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            if type(other) is str:
+                raise RuntimeError("eq-plain")
+            return super().__eq__(other)
+
+    shape = _shape("structural", ["req.spec"])
+
+    class _Transport:
+        def history(self, request):
+            return PriorGraphHistoryResponse(source=_EqRaisesForPlainStr("structural"), shapes=(shape,))
+
+    with pytest.raises(PriorGraphRecordError):
+        PriorGraphClient(_Transport()).history(PriorGraphHistoryRequest(_EqRaisesForPlainStr("structural")))
+
+
 def test_empty_fixture_none_found_names_missing_surface():
     result = PriorGraphClient(FixturePriorGraphTransport([])).find_nearest({"req": 1}, "s")
     assert result.found is False

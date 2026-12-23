@@ -48,6 +48,20 @@ def test_orch_scorecard_v2_twin_and_python_target_exist():
 def test_orch_scorecard_v2_twin_passthrough_target_text_unconditional():
     twin = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
     assert 'passthrough("orch_scorecard_v2")' in twin
+    # Dynamic import inside try/catch: a missing/broken passthrough module
+    # must fail closed with E-DEP JSON + exit 2, not a raw loader stack.
+    assert 'await import("./passthrough.ts")' in twin
+    assert 'from "./passthrough.ts"' not in twin
+
+
+@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
+def test_orch_scorecard_v2_twin_missing_passthrough_fails_closed(tmp_path):
+    probe = tmp_path / "orch_scorecard_v2.ts"
+    probe.write_text((ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8"), encoding="utf-8")
+    r = subprocess.run([BUN, str(probe)], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 2, r.stdout + r.stderr
+    data = json.loads(r.stderr.strip().splitlines()[-1])
+    assert data["error"]["code"] == "E-DEP"
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")

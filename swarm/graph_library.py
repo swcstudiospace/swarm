@@ -781,7 +781,7 @@ def _validate_shape_strict(shape: Any, operation: str) -> GraphShape:
         record = shape_to_record(sanitized)
     except (TypeError, ValueError, AttributeError) as exc:
         raise PriorGraphRecordError(
-            f"{operation}: transport returned malformed GraphShape: {exc}"
+            f"{operation}: transport returned malformed GraphShape: {type(exc).__name__}"
         ) from exc
     try:
         return record_to_shape(record)
@@ -835,7 +835,11 @@ class PriorGraphHistoryRequest:
     source: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.source, str) or not self.source.strip():
+        try:
+            valid = isinstance(self.source, str) and bool(self.source.strip())
+        except Exception as exc:
+            raise PriorGraphInputError("history: source must be a non-empty string") from exc
+        if not valid:
             raise PriorGraphInputError("history: source must be a non-empty string")
 
 
@@ -901,7 +905,11 @@ def _check_list_request(request: Any) -> PriorGraphListRequest:
 def _check_history_request(request: Any) -> PriorGraphHistoryRequest:
     if not isinstance(request, PriorGraphHistoryRequest):
         raise PriorGraphInputError(f"history: request must be PriorGraphHistoryRequest, got {type(request).__name__}")
-    if not isinstance(request.source, str) or not request.source.strip():
+    try:
+        valid = isinstance(request.source, str) and bool(request.source.strip())
+    except Exception as exc:
+        raise PriorGraphInputError("history: source must be a non-empty string") from exc
+    if not valid:
         raise PriorGraphInputError("history: source must be a non-empty string")
     return request
 
@@ -1113,10 +1121,12 @@ class FixturePriorGraphTransport:
 
     def history(self, request: PriorGraphHistoryRequest) -> PriorGraphHistoryResponse:
         _check_history_request(request)
-        return PriorGraphHistoryResponse(
-            source=request.source,
-            shapes=tuple(s for s in self._shapes if s.source == request.source),
-        )
+        try:
+            requested = request.source
+            shapes = tuple(s for s in self._shapes if s.source == requested)
+        except Exception as exc:
+            raise PriorGraphInputError("history: source must be a non-empty string") from exc
+        return PriorGraphHistoryResponse(source=requested, shapes=shapes)
 
     def similarity(self, request: PriorGraphSimilarityRequest) -> PriorGraphSimilarityResponse:
         # Score only from the snapshot taken by the single validated
@@ -1298,7 +1308,13 @@ class PriorGraphClient:
         # one more is refused loudly by _materialize (never truncated).
         shapes = self._checked_shapes(getattr(response, "shapes", None), "history", None)
         for shape in shapes:
-            if shape.source != requested_source:
+            try:
+                mismatch = shape.source != requested_source
+            except Exception as exc:
+                raise PriorGraphRecordError(
+                    f"history: transport returned shape for source {_safe_repr(shape.source)} for request source {_safe_repr(requested_source)}"
+                ) from exc
+            if mismatch:
                 raise PriorGraphRecordError(
                     f"history: transport returned shape for source {_safe_repr(shape.source)} for request source {_safe_repr(requested_source)}"
                 )
