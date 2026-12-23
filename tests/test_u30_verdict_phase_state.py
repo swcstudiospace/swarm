@@ -474,15 +474,15 @@ def test_raw_put_cannot_exit_hold_without_ruling_or_run_while_held(store):
                                "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
     assert ei.value.code is ErrorCode.E_POLICY
     assert store.get_phase_state("9")["evidence"]["ruling_ref"] == "ruling-1"
-    store.put_phase_state({"phase_id": "10", "stage": "planned", "verdict": "not_run",
-                           "correlation_id": "seed",
-                           "holds": [{"kind": "held", "reason": "wait"}]})
+    # F48: holds are seeded via transition_phase, not a fresh raw put.
+    store.transition_phase("10", "blocked_hold", correlation_id="seed",
+                           holds=[{"kind": "held", "reason": "wait"}])
     with pytest.raises(SwarmError) as ei:
         store.put_phase_state({"phase_id": "10", "stage": "executing", "verdict": "not_run",
                                "correlation_id": "c1",
                                "holds": [{"kind": "held", "reason": "wait"}]})
     assert ei.value.code is ErrorCode.E_POLICY
-    assert store.get_phase_state("10")["stage"] == "planned"
+    assert store.get_phase_state("10")["stage"] == "blocked_hold"
 
 
 def test_fresh_alias_stage_and_digest_plant_and_same_stage_hold_removal_fenced(store):
@@ -714,16 +714,36 @@ def test_f35_same_stage_put_cannot_deduplicate_stored_holds(store):
 
 
 def test_f44_f45_planted_payload_not_inherited_into_passed(store):
-    # F45 coverage: forged debt/awaiting on a fresh row is refused, and
-    # holds/extra evidence permitted pre-verdict are not inherited.
+    # F48 coverage: forged debt/awaiting/holds on a fresh row is refused.
+    for payload in ({"debt": DEBT}, {"awaiting": AWAITING},
+                    {"holds": [{"kind": "held", "reason": "forged"}]}):
+        state = {"phase_id": "9", "stage": "verification",
+                 "verdict": "unverified", "correlation_id": "seed"}
+        state.update(payload)
+        with pytest.raises(SwarmError) as ei:
+            store.put_phase_state(state)
+        assert ei.value.code is ErrorCode.E_POLICY
+    store.put_phase_state({"phase_id": "9", "stage": "verification",
+                           "verdict": "unverified", "correlation_id": "seed"})
+    # F48: same-stage and stage-change raw puts cannot plant/change
+    # debt/awaiting/holds on the pre-verdict row either.
+    for payload in ({"debt": DEBT}, {"awaiting": AWAITING},
+                    {"holds": [{"kind": "held", "reason": "forged"}]}):
+        state = {"phase_id": "9", "stage": "verification",
+                 "verdict": "unverified", "correlation_id": "seed"}
+        state.update(payload)
+        with pytest.raises(SwarmError) as ei:
+            store.put_phase_state(state)
+        assert ei.value.code is ErrorCode.E_POLICY
     with pytest.raises(SwarmError) as ei:
-        store.put_phase_state({"phase_id": "9", "stage": "verification",
+        store.put_phase_state({"phase_id": "9", "stage": "executing",
                                "verdict": "unverified", "correlation_id": "seed",
-                               "debt": DEBT, "awaiting": AWAITING})
+                               "debt": DEBT})
     assert ei.value.code is ErrorCode.E_POLICY
+    # Unit-state evidence may be updated pre-verdict, but it is never
+    # inherited into the verdict row.
     store.put_phase_state({"phase_id": "9", "stage": "verification",
                            "verdict": "unverified", "correlation_id": "seed",
-                           "holds": [{"kind": "held", "reason": "forged"}],
                            "evidence": {"units": {"T-1": "DONE"}}})
     got = store.apply_verdict("9", PhaseVerdict.PASSED, correlation_id="c1",
                               evidence_digest=DIGEST)
