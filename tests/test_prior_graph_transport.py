@@ -431,3 +431,66 @@ def test_find_template_full_shape_tie_break():
     for shapes in ([wave_b, wave_a], [wave_a, wave_b]):
         result = find_template({"req": 1}, "s", shapes)
         assert result.shape is not None and result.shape.wave_sizes == (1,)
+
+
+def test_huge_or_malformed_size_band_rejected_typed_e_input():
+    huge = 10**5000
+    for band in (huge, -1, (0, huge), (5, 4), (True, True), (1.5, 2), (0, 10**9 + 1)):
+        with pytest.raises(PriorGraphInputError) as excinfo:
+            PriorGraphSimilarityRequest({"req": 1}, band)
+        assert excinfo.value.code == ErrorCode.E_INPUT
+        assert len(str(excinfo.value)) < 500
+    PriorGraphSimilarityRequest({"req": 1}, 10**9)
+    PriorGraphSimilarityRequest({"req": 1}, (0, 10**9))
+    forged = object.__new__(PriorGraphSimilarityRequest)
+    object.__setattr__(forged, "archetype_mix", {"req": 1})
+    object.__setattr__(forged, "size_band", huge)
+    object.__setattr__(forged, "limit", None)
+    with pytest.raises(PriorGraphInputError):
+        _fixture().similarity(forged)
+    with pytest.raises(PriorGraphInputError):
+        PriorGraphClient(_fixture()).similarity(forged)
+
+
+def test_exact_scoring_order_beyond_float_precision():
+    from swarm.graph_library import find_template
+
+    large_src = GraphShape(source="a-src", size=4, archetypes=(("req", 0),), wave_sizes=(4,), depth=1)
+    small_src = GraphShape(source="b-src", size=4, archetypes=(("req", 1),), wave_sizes=(4,), depth=1)
+    for shapes in ([large_src, small_src], [small_src, large_src]):
+        result = find_template({"req": 2**60 + 1}, "s", shapes)
+        assert result.shape is not None and result.shape.source == "b-src"
+    a_large = GraphShape(source="a-src", size=1, archetypes=(("req", 1),), wave_sizes=(1,), depth=1)
+    b_small = GraphShape(source="b-src", size=2, archetypes=(("req", 1),), wave_sizes=(2,), depth=1)
+    band = (10**9 - 100, 10**9)
+    client = PriorGraphClient(FixturePriorGraphTransport([a_large, b_small]))
+    ranked = client.similarity(PriorGraphSimilarityRequest({"req": 10**9}, band)).ranked
+    assert [hit.shape.source for hit in ranked] == ["b-src", "a-src"]
+    nearest = client.find_nearest({"req": 10**9}, band)
+    assert nearest.shape is not None and nearest.shape.source == "b-src"
+
+
+def test_mutated_counter_after_construction_rejected():
+    from collections import Counter
+
+    request = PriorGraphSimilarityRequest({"req": 1}, "s")
+    request.archetype_mix["req"] = 99
+    with pytest.raises(PriorGraphInputError):
+        _fixture().similarity(request)
+    with pytest.raises(PriorGraphInputError):
+        PriorGraphClient(_fixture()).similarity(request)
+    shape = _shape("ok", ["req.spec"])  # 0.6 for {"req": 1}/"s", 98.6 for {"req": 99}
+
+    class MutInPlace:
+        def similarity(self, request):
+            request.archetype_mix["req"] = 99
+            return PriorGraphSimilarityResponse(ranked=(PriorGraphSimilarity(shape=shape, score=98.6),))
+
+    with pytest.raises(PriorGraphRecordError):
+        PriorGraphClient(MutInPlace()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s"))
+    forged = object.__new__(PriorGraphSimilarityRequest)
+    object.__setattr__(forged, "archetype_mix", Counter({"req": 1}))
+    object.__setattr__(forged, "size_band", "s")
+    object.__setattr__(forged, "limit", None)
+    with pytest.raises(PriorGraphRecordError):
+        PriorGraphClient(MutInPlace()).similarity(forged)

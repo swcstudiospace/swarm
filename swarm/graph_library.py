@@ -24,6 +24,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Protocol
 
@@ -67,6 +68,25 @@ def _band_range(size_band: str | tuple[int, int] | int) -> tuple[int, int]:
         return SIZE_BANDS[size_band]
     except KeyError:
         raise ValueError(f"unknown size band: {_safe_repr(size_band)}") from None
+
+
+def _strict_band_range(size_band: Any) -> tuple[int, int]:
+    """Bounded band for the strict seam: ints are counts at most _MAX_COUNT."""
+    if isinstance(size_band, bool):
+        raise ValueError(f"invalid size band: {_safe_repr(size_band)}")
+    if isinstance(size_band, int):
+        lo = hi = size_band
+    elif isinstance(size_band, tuple):
+        if len(size_band) != 2 or any(isinstance(v, bool) or not isinstance(v, int) for v in size_band):
+            raise ValueError(f"invalid size band: {_safe_repr(size_band)}")
+        lo, hi = size_band
+    elif isinstance(size_band, str):
+        return _band_range(size_band)
+    else:
+        raise ValueError(f"invalid size band: {_safe_repr(size_band)}")
+    if not 0 <= lo <= hi <= _MAX_COUNT:
+        raise ValueError(f"invalid size band: {_safe_repr(size_band)}")
+    return (lo, hi)
 
 
 def archetype_of(task: Mapping[str, Any]) -> str:
@@ -266,44 +286,45 @@ class TemplateResult:
 
     found: bool
     shape: GraphShape | None = None
-    score: float | None = None
+    score: float | Fraction | None = None
     detail: Mapping[str, object] = field(default_factory=dict)
 
 
-def _outcome_bonus(shape: GraphShape) -> float:
-    """Prefer shapes with known good outcomes; unknown stays neutral (0.0).
+def _outcome_bonus(shape: GraphShape) -> Fraction:
+    """Prefer shapes with known good outcomes; unknown stays neutral (0).
 
     Never invents outcomes: only explicit numeric counters on the shape are
-    honoured, anything else scores no bonus and no penalty.
+    honoured, anything else scores no bonus and no penalty. Exact Fraction
+    arithmetic keeps ordering free of float rounding/overflow.
     """
     outcome = shape.outcome
     if not isinstance(outcome, Mapping) or outcome.get("status") == "unknown":
-        return 0.0
+        return Fraction(0)
     try:
         passed_raw: object = outcome.get("passed", 0) or 0
         failed_raw: object = outcome.get("failed", 0) or 0
-        passed = float(passed_raw) if isinstance(passed_raw, (int, float)) else 0.0
-        failed = float(failed_raw) if isinstance(failed_raw, (int, float)) else 0.0
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
+        passed = Fraction(passed_raw) if isinstance(passed_raw, (int, float)) else Fraction(0)
+        failed = Fraction(failed_raw) if isinstance(failed_raw, (int, float)) else Fraction(0)
+    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
+        return Fraction(0)
     total = passed + failed
     if total <= 0:
-        return 0.0
+        return Fraction(0)
     return -(passed / total)  # better record -> lower (better) score
 
 
-def _score(mix: Counter[str], lo: int, hi: int, shape: GraphShape) -> float:
-    target = (lo + hi) / 2
+def _score(mix: Counter[str], lo: int, hi: int, shape: GraphShape) -> Fraction:
+    target = Fraction(lo + hi, 2)
     arche_keys = set(mix) | set(shape.archetype_mix)
     arche_distance = sum(abs(mix.get(k, 0) - shape.archetype_mix.get(k, 0)) for k in arche_keys)
     if lo <= shape.size <= hi:
-        size_distance = 0.0
+        size_distance = Fraction(0)
     else:
-        size_distance = float(min(abs(shape.size - lo), abs(shape.size - hi)))
+        size_distance = Fraction(min(abs(shape.size - lo), abs(shape.size - hi)))
         # Scale size distance against the band target so one task more or
         # less does not outweigh a whole archetype mismatch.
-        size_distance /= max(target, 1.0)
-    return arche_distance + size_distance + _outcome_bonus(shape)
+        size_distance /= max(target, Fraction(1))
+    return Fraction(arche_distance) + size_distance + _outcome_bonus(shape)
 
 
 def find_template(
@@ -788,10 +809,15 @@ class PriorGraphSimilarityRequest:
         # Snapshot the normalized Counter: the request is frozen, so a
         # caller mutating the original list/dict afterwards must not
         # change the mix transports later re-read from this request.
-        object.__setattr__(self, "archetype_mix", _normalize_mix(self.archetype_mix))
+        # _validated_mix is an immutable copy: mutating the exposed
+        # Counter afterwards is detected against it, not re-deriving a
+        # fresh snapshot from the mutated Counter.
+        normalized = _normalize_mix(self.archetype_mix)
+        object.__setattr__(self, "archetype_mix", Counter(normalized))
+        object.__setattr__(self, "_validated_mix", tuple(sorted(normalized.items())))
         try:
-            _band_range(self.size_band)
-        except (ValueError, TypeError, KeyError) as exc:
+            _strict_band_range(self.size_band)
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
             raise PriorGraphInputError(f"similarity: invalid size_band {_safe_repr(self.size_band)}: {exc}") from exc
 
 
@@ -839,17 +865,39 @@ def _check_history_request(request: Any) -> PriorGraphHistoryRequest:
     return request
 
 
+def _stored_mix(request: Any) -> Counter[str] | None:
+    stored = getattr(request, "_validated_mix", None)
+    if isinstance(stored, tuple):
+        try:
+            return Counter(dict(stored))
+        except Exception:
+            return None
+    return None
+
+
 def _check_similarity_request(request: Any) -> PriorGraphSimilarityRequest:
     if not isinstance(request, PriorGraphSimilarityRequest):
         raise PriorGraphInputError(f"similarity: request must be PriorGraphSimilarityRequest, got {type(request).__name__}")
     _check_limit(request.limit, "similarity")
     if not isinstance(request.archetype_mix, (Mapping, Counter, list, tuple)):
         raise PriorGraphInputError(f"similarity: archetype_mix must be a mapping or sequence, got {type(request.archetype_mix).__name__}")
-    _normalize_mix(request.archetype_mix)
+    normalized = _normalize_mix(request.archetype_mix)
     try:
-        _band_range(request.size_band)
-    except (ValueError, TypeError, KeyError) as exc:
+        _strict_band_range(request.size_band)
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise PriorGraphInputError(f"similarity: invalid size_band {_safe_repr(request.size_band)}: {exc}") from exc
+    stored = _stored_mix(request)
+    if stored is not None:
+        if normalized != stored:
+            raise PriorGraphInputError("similarity: archetype_mix was mutated after construction")
+    else:
+        # Forged request (no __post_init__ snapshot): freeze the mix just
+        # validated so a later re-read/mutation cannot substitute another.
+        try:
+            object.__setattr__(request, "_validated_mix", tuple(sorted(normalized.items())))
+            object.__setattr__(request, "archetype_mix", Counter(normalized))
+        except Exception:
+            pass
     return request
 
 
@@ -859,9 +907,13 @@ def _snapshot_similarity(request: PriorGraphSimilarityRequest) -> tuple[Counter[
     Taken before the untrusted transport runs: it can rewrite the frozen
     request via object.__setattr__ (or mutate the Counter in place), so the
     client must neither re-read those fields afterwards nor let a tampered
-    value surface as a bare input error.
+    value surface as a bare input error. The mix comes from the immutable
+    validated snapshot when present, never re-derived from the mutable
+    Counter a caller/transport may have mutated since _check.
     """
-    return Counter(_normalize_mix(request.archetype_mix)), _band_range(request.size_band), request.limit
+    stored = _stored_mix(request)
+    mix = stored if stored is not None else Counter(_normalize_mix(request.archetype_mix))
+    return mix, _strict_band_range(request.size_band), request.limit
 
 
 def _ensure_similarity_unmutated(
@@ -994,24 +1046,26 @@ class PriorGraphClient:
             validated_shape = _validate_shape_strict(hit.shape, "similarity")
             if (
                 isinstance(hit.score, bool)
-                or not isinstance(hit.score, (int, float))
+                or not isinstance(hit.score, (int, float, Fraction))
                 or (isinstance(hit.score, float) and not math.isfinite(hit.score))
             ):
                 raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(hit.score)}")
             if hit.score < 0:
                 raise PriorGraphRecordError(f"similarity: hit score must be non-negative, got {_safe_repr(hit.score)}")
             try:
-                score = float(hit.score)
-            except (OverflowError, ValueError) as exc:
+                hit_score = Fraction(hit.score)
+            except (OverflowError, ValueError, TypeError) as exc:
                 raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(hit.score)}") from exc
-            if not math.isfinite(score):
-                raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(hit.score)}")
             expected = _score(mix, lo, hi, validated_shape)
-            if not math.isclose(score, expected, rel_tol=1e-6, abs_tol=1e-9):
+            tolerance = max(
+                Fraction(1, 1_000_000) * max(abs(hit_score), abs(expected)),
+                Fraction(1, 1_000_000_000),
+            )
+            if abs(hit_score - expected) > tolerance:
                 raise PriorGraphRecordError(
-                    f"similarity: hit score {_safe_repr(score)} does not match recomputed score {_safe_repr(expected)} for source {_safe_repr(validated_shape.source)}"
+                    f"similarity: hit score {_safe_repr(hit.score)} does not match recomputed score {_safe_repr(expected)} for source {_safe_repr(validated_shape.source)}"
                 )
-            ranked.append(PriorGraphSimilarity(shape=validated_shape, score=float(expected)))
+            ranked.append(PriorGraphSimilarity(shape=validated_shape, score=expected))
         keys = [(hit.score, _shape_sort_key(hit.shape)) for hit in ranked]
         if keys != sorted(keys):
             raise PriorGraphRecordError(
