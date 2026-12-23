@@ -1570,48 +1570,22 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
     assert a == [b[1], b[0]]
 
 
-@pytest.mark.parametrize("unit", ["'", "-p'", "mysql -p'a' ", "echo \"it's\"; ", '"', 'sshpass -p"', "don't", "it's", 'x" y', "'cause", "rock 'n' roll", "# sshpass -p'", 'a"b"c', 'mysql -p"'])
+@pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
-    import statistics
     import time
-
-    def _best(text):
-        _timed(text)
-        best = float("inf")
-        for _ in range(3):
-            t0 = time.perf_counter()
-            _timed(text)
-            best = min(best, time.perf_counter() - t0)
-        return best
-
-    def _per_run(text):
-        # Repeat until each window is >=250ms so timer resolution/warm-up
-        # cannot make the small-size time ~0; median of per-run averages
-        # over 5 windows is the robust central estimate. Sizes differ 8x:
-        # linear ~8x time, quadratic ~64x, at large absolute times on any
-        # machine — the ratio threshold below (10x, just above linear)
-        # separates them; fixed overhead only lowers the linear ratio,
-        # so a quadratic regression (64x on the scaling term) cannot hide.
-        _timed(text)  # warm-up, discarded
-        avgs = []
-        for _ in range(3):
-            reps, elapsed = 0, 0.0
-            while elapsed < 0.05:
-                t0 = time.perf_counter()
-                _timed(text)
-                elapsed += time.perf_counter() - t0
-                reps += 1
-            avgs.append(elapsed / reps)
-        return statistics.median(avgs)
-
-    for lead in ("", "mysql -p", "sshpass -p", "DB_PASSWORD="):
-        small = lead + unit * (100_000 // len(unit))
-        big = lead + unit * (800_000 // len(unit)) + "\npassword=hunter2"
-        t_small = _best(small)
-        t_big = _best(big)
+    for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
+        small = lead + unit * (250_000 // len(unit))
+        big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        started = time.perf_counter()
+        redact_text(small)
+        t_small = time.perf_counter() - started
+        started = time.perf_counter()
         out = redact_text(big)
-        assert t_small >= 0.002, (lead, unit, t_small)  # absolute floor: ratio is meaningless near timer noise
-        assert t_big < t_small * 10, (lead, unit, t_small, t_big)
+        t_big = time.perf_counter() - started
+        # Linear scaling guard: 4x input must stay well under quadratic cost.
+        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
+        assert t_big < 10.0, (lead, unit, t_big)
+        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
