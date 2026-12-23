@@ -45,8 +45,21 @@ def test_orch_scorecard_v2_twin_and_python_target_exist():
     assert 'passthrough("orch_scorecard_v2")' in twin
 
 
-@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
 def test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed(tmp_path):
+    # Bun-independent fail-closed checks: an unknown stem resolves to a missing
+    # scripts/<stem>.py, so python3 exits nonzero and passthrough must surface
+    # that (2), never 0; spawn errors also return 2. Without bun these source
+    # invariants are the coverage; with bun the live probe below runs too.
+    passthrough_src = (ROOT / "scripts" / "ts" / "passthrough.ts").read_text(encoding="utf-8")
+    assert 'spawnSync("python3", [py, ...argv]' in passthrough_src
+    assert "return r.status ?? 2" in passthrough_src
+    assert 'message: String(r.error) } }));\n    return 2;' in passthrough_src
+    twin_src = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
+    assert 'passthrough("orch_scorecard_v2")' in twin_src
+    assert "Number.isInteger(code) ? code : 2" in twin_src
+    assert not (ROOT / "scripts" / "no_such_stem_xyz.py").exists()
+    if not HAS_BUN:
+        return
     twin_run = subprocess.run(
         [BUN, str(ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts"), "--dry-run", "--json"],
         cwd=ROOT, capture_output=True, text=True, env={**os.environ, "SWARM_DIR": str(tmp_path / ".swarm")},
