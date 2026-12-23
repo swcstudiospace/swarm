@@ -112,6 +112,16 @@ fn caller_project_names() -> Result<Vec<String>, String> {
 /// The identity is operator configuration, never a value the NIF caller can
 /// mint for itself at this layer, so a victim project name outside the
 /// allowlist fails with E-POLICY before any project is created or opened.
+fn authorize_caller(requested: &str) -> Result<(), String> {
+    let requested = validate_project_name(requested)?;
+    let names = caller_project_names()?;
+    if names.iter().any(|name| name == "*") || names.contains(&requested) {
+        Ok(())
+    } else {
+        Err("E-POLICY: cross-project access denied (caller identity does not include requested project)".to_string())
+    }
+}
+
 /// Authorizes access to the global (cross-project) telemetry aggregates.
 ///
 /// The histograms carry no project dimension, so they cannot be filtered to
@@ -124,16 +134,6 @@ fn authorize_global_telemetry() -> Result<(), String> {
         Ok(())
     } else {
         Err("E-POLICY: global telemetry snapshot requires wildcard caller identity (cross-project aggregates)".to_string())
-    }
-}
-
-fn authorize_caller(requested: &str) -> Result<(), String> {
-    let requested = validate_project_name(requested)?;
-    let names = caller_project_names()?;
-    if names.iter().any(|name| name == "*") || names.contains(&requested) {
-        Ok(())
-    } else {
-        Err("E-POLICY: cross-project access denied (caller identity does not include requested project)".to_string())
     }
 }
 
