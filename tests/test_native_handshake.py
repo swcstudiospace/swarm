@@ -124,15 +124,20 @@ def test_load_native_legacy_missing_getter_is_refused_loudly(
 ) -> None:
     import swarm._native_loader as loader
 
-    # F-1/F-2: no legacy bypass, and the error is not an ImportError, so
-    # `except ImportError` pure-Python fallbacks cannot swallow it.
-    assert not issubclass(loader.NativeVersionMismatchError, ImportError)
+    # F-4: no legacy bypass for direct callers, but the error IS an
+    # ImportError (and RuntimeError), so existing `except ImportError`
+    # pure-Python fallbacks degrade on a stale/pre-handshake binary
+    # instead of propagating a RuntimeError.
+    assert issubclass(loader.NativeVersionMismatchError, ImportError)
+    assert issubclass(loader.NativeVersionMismatchError, RuntimeError)
     legacy = SimpleNamespace()
     monkeypatch.setattr(loader.importlib, "import_module", lambda _name: legacy)
     with pytest.raises(loader.NativeVersionMismatchError) as caught:
         loader.load_native()
     assert caught.value.actual is None
     assert loader.NATIVE_API_VERSION in str(caught.value)
+    with pytest.raises(ImportError):
+        loader.load_native()
 
 
 def test_rust_registration_requires_add_function_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

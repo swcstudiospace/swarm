@@ -276,6 +276,22 @@ def test_a_stale_extension_without_claim_table_falls_back_with_one_warning(
     assert len(messages) == 1 and "no ClaimTable" in messages[0]
 
 
+@pytest.mark.parametrize("version", [None, "native/0"])
+def test_a_stale_version_extension_falls_back_with_one_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, rust: None, version: str | None
+) -> None:
+    stale = types.ModuleType(NATIVE)  # pre-handshake (no getter) or wrong version
+    if version is not None:
+        stale.native_api_version = lambda: version  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, NATIVE, stale)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        tables = [make_claim_table(), make_claim_table()]
+    assert [type(t) for t in tables] == [ClaimTable, ClaimTable]
+    messages = warnings_of(caplog)
+    assert len(messages) == 1 and "swarm._native is unavailable" in messages[0]
+    assert "native_api_version" in messages[0]
+
+
 def test_a_native_constructor_failure_falls_back_with_one_warning(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, rust: None
 ) -> None:
