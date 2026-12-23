@@ -914,3 +914,37 @@ def test_fresh_deadline_retry_presents_same_idempotency_key():
     assert recv.receive(_envelope(payload={"lane": "a"}, deadline=NOW + 60.0))["status"] == "completed"
     assert recv.receive(_envelope(payload={"lane": "a"}, deadline=NOW + 120.0))["status"] == "completed"
     assert keys[0] == keys[1]  # stable logical key across deadlines (F-70)
+
+
+def test_durable_replay_store_setitem_upserts_and_mapping_ops(tmp_path):
+    path = tmp_path / "replay.sqlite3"
+    store = fd.DurableReplayStore(path)
+    try:
+        store["sig-a"] = 100.0
+        assert store["sig-a"] == 100.0 and "sig-a" in store and len(store) == 1
+        store["sig-a"] = 200.0  # assignment must update, not silently no-op via claim()
+        assert store["sig-a"] == 200.0
+        assert store.claim("sig-a", 300.0) is False  # receiver admission stays insert-only
+        assert store["sig-a"] == 200.0
+        assert store.pop("sig-a") == 200.0 and "sig-a" not in store
+        assert store.pop("sig-a", None) is None
+        store["sig-b"] = 50.0
+        del store["sig-b"]
+        with pytest.raises(KeyError):
+            del store["sig-b"]
+        with pytest.raises(KeyError):
+            store["sig-b"]
+    finally:
+        store.close()
+    reopened = fd.DurableReplayStore(path)  # prior state visible across instances
+    try:
+        store2_sig = "sig-c"
+        reopened[store2_sig] = 123.0
+        assert reopened.items() == [(store2_sig, 123.0)]
+    finally:
+        reopened.close()
+    again = fd.DurableReplayStore(path)
+    try:
+        assert again["sig-c"] == 123.0
+    finally:
+        again.close()

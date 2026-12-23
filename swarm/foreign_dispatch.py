@@ -932,46 +932,131 @@ class DurableReplayStore:
 
     def __contains__(self, signature: object) -> bool:
         with self._lock:
-            return self._conn.execute(
-                "SELECT 1 FROM foreign_replay WHERE signature = ?", (str(signature),)).fetchone() is not None
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                found = self._conn.execute(
+                    "SELECT 1 FROM foreign_replay WHERE signature = ?", (str(signature),)).fetchone() is not None
+                self._conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+        return found
 
     def __getitem__(self, signature: str) -> float:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT deadline FROM foreign_replay WHERE signature = ?", (signature,)).fetchone()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT deadline FROM foreign_replay WHERE signature = ?", (signature,)).fetchone()
+                self._conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
         if row is None:
             raise KeyError(signature)
         return float(row[0])
 
     def __setitem__(self, signature: str, deadline: float) -> None:
-        self.claim(signature, float(deadline))
+        # Mapping assignment must not silently no-op on an existing key
+        # (claim() returns False there): upsert atomically instead, so
+        # the new deadline is the one retained. Receiver admission uses
+        # claim() directly, preserving insert-only single-use there.
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "INSERT INTO foreign_replay (signature, deadline) VALUES (?, ?) "
+                    "ON CONFLICT(signature) DO UPDATE SET deadline = excluded.deadline",
+                    (signature, float(deadline)))
+                self._conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
 
     def __delitem__(self, signature: str) -> None:
         with self._lock:
-            cur = self._conn.execute("DELETE FROM foreign_replay WHERE signature = ?", (signature,))
-        if cur.rowcount == 0:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute("DELETE FROM foreign_replay WHERE signature = ?", (signature,))
+                deleted = cur.rowcount
+                self._conn.execute("COMMIT" if deleted else "ROLLBACK")
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+        if deleted == 0:
             raise KeyError(signature)
 
     def pop(self, signature: str, default: Any = None) -> Any:
-        try:
-            value = self[signature]
-        except KeyError:
-            return default
-        del self[signature]
-        return value
+        # Single BEGIN IMMEDIATE transaction: get+delete must not race
+        # another process's claim/prune between __getitem__ and __delitem__.
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT deadline FROM foreign_replay WHERE signature = ?", (signature,)).fetchone()
+                if row is not None:
+                    self._conn.execute("DELETE FROM foreign_replay WHERE signature = ?", (signature,))
+                self._conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+        return float(row[0]) if row is not None else default
 
     def __iter__(self):
         with self._lock:
-            rows = self._conn.execute("SELECT signature FROM foreign_replay").fetchall()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute("SELECT signature FROM foreign_replay").fetchall()
+                self._conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
         return iter([r[0] for r in rows])
 
     def __len__(self) -> int:
         with self._lock:
-            return int(self._conn.execute("SELECT COUNT(*) FROM foreign_replay").fetchone()[0])
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                count = int(self._conn.execute("SELECT COUNT(*) FROM foreign_replay").fetchone()[0])
+                self._conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+        return count
 
     def items(self):
         with self._lock:
-            rows = self._conn.execute("SELECT signature, deadline FROM foreign_replay").fetchall()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute("SELECT signature, deadline FROM foreign_replay").fetchall()
+                self._conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
         return list(rows)
 
     def close(self) -> None:
