@@ -51,7 +51,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev
       # The parity, graph, engine-selection and envelope tests run the Rust legs: they need the
       # native extension importable and the gsd_engine binary present, like the scheduler job builds.
       # Without them those tests fail (pre-existing main red); the full suite cannot go green.
@@ -118,7 +118,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev
           protoc --version
       # cargo metadata --offline (the key tests) needs every crate in the lockfile, including those for other targets, so fetch them all first.
       - name: cargo registry (locked)
@@ -238,7 +238,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev
           protoc --version
       - name: rustfmt
         run: cargo fmt --all --check
@@ -261,7 +261,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev
           protoc --version
       - name: parity gate (Python and Rust legs, fault tests, budget record)
         run: scripts/ci_parity_rust.sh parity-out
@@ -291,7 +291,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev
           protoc --version
       # The packages go into a venv beside the interpreter (see the `test` job).
       - name: Python environment
@@ -378,7 +378,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev
       - uses: erlef/setup-beam@v1
         with:
           otp-version: "25"

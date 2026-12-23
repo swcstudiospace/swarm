@@ -37,7 +37,7 @@ jobs:
       - name: protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev
           protoc --version
       - name: cargo registry (locked)
         run: cargo fetch --locked
