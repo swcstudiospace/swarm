@@ -340,6 +340,9 @@ MAX_PAYLOAD_INT_BITS = 4096
 #: keys must not expand the pre-auth canonical message without bound.
 MAX_PAYLOAD_TOTAL_CHARS = 1_000_000
 MAX_CANONICAL_RECEIVE_BYTES = 8_000_000
+#: Bound on source/operation identity strings, checked before any
+#: encode/strip copy of caller-supplied values in the receive path.
+MAX_RECEIVE_IDENTITY_CHARS = 256
 
 #: Receiver-imposed deadline horizon: a (signed) deadline further than this
 #: many seconds beyond the receiver's clock is refused.
@@ -493,7 +496,11 @@ def _secret_bytes(secret: Any) -> bytes:
     if isinstance(secret, bytes) and secret:
         return secret
     if isinstance(secret, str) and secret:
-        return secret.encode("utf-8")
+        try:
+            return secret.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise SwarmError(ErrorCode.E_INPUT,
+                             "ForeignReceiver: per-source secret must be UTF-8 encodable") from exc
     raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: per-source secret must be a non-empty str or bytes")
 
 
@@ -557,9 +564,9 @@ def receive_signature(secret: str | bytes, source: str, operation: str, payload:
     The signed bytes are :func:`_canonical_receive_message` — see its
     docstring for the pinned int-vs-float-vs-ISO deadline form.
     """
-    if not isinstance(source, str) or not source.strip():
+    if not isinstance(source, str) or len(source) > MAX_RECEIVE_IDENTITY_CHARS or not source.strip():
         raise ForeignEnvelopeError(f"foreign dispatch source must be a non-empty string, got {source!r}")
-    if not isinstance(operation, str) or not operation.strip():
+    if not isinstance(operation, str) or len(operation) > MAX_RECEIVE_IDENTITY_CHARS or not operation.strip():
         raise ForeignEnvelopeError(f"foreign dispatch operation must be a non-empty string, got {operation!r}")
     if not isinstance(payload, Mapping):
         raise ForeignEnvelopeError("foreign dispatch payload must be a mapping")
@@ -597,6 +604,12 @@ def _check_payload_bounds(value: Any) -> None:
         elif isinstance(item, list):
             stack.extend((sub, depth + 1) for sub in list(item))
         elif isinstance(item, int) and not isinstance(item, bool):
+            # Bit-length BEFORE any str() conversion: an int beyond
+            # int_max_str_digits would raise a raw ValueError from str(),
+            # and merely-huge ints force an expensive decimal conversion.
+            if item.bit_length() > MAX_PAYLOAD_INT_BITS:
+                raise ForeignEnvelopeError(
+                    f"foreign dispatch payload integer exceeds {MAX_PAYLOAD_INT_BITS} bits")
             chars += len(str(item))
         elif isinstance(item, float):
             chars += 32
@@ -621,11 +634,21 @@ def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, An
             f"foreign dispatch envelope fields must be exactly {sorted(RECEIVE_FIELDS)}, "
             f"got {sorted(str(f) for f in fields)}")
     source = envelope["source"]
-    if not isinstance(source, str) or not source.strip():
+    if not isinstance(source, str):
+        raise ForeignEnvelopeError(f"foreign dispatch source must be a non-empty string, got {source!r}")
+    if len(source) > MAX_RECEIVE_IDENTITY_CHARS:
+        raise ForeignEnvelopeError(
+            f"foreign dispatch source exceeds {MAX_RECEIVE_IDENTITY_CHARS} characters ({len(source)})")
+    if not source.strip():
         raise ForeignEnvelopeError(f"foreign dispatch source must be a non-empty string, got {source!r}")
     _require_utf8_encodable(source, "source")
     operation = envelope["operation"]
-    if not isinstance(operation, str) or not operation.strip():
+    if not isinstance(operation, str):
+        raise ForeignEnvelopeError(f"foreign dispatch operation must be a non-empty string, got {operation!r}")
+    if len(operation) > MAX_RECEIVE_IDENTITY_CHARS:
+        raise ForeignEnvelopeError(
+            f"foreign dispatch operation exceeds {MAX_RECEIVE_IDENTITY_CHARS} characters ({len(operation)})")
+    if not operation.strip():
         raise ForeignEnvelopeError(f"foreign dispatch operation must be a non-empty string, got {operation!r}")
     _require_utf8_encodable(operation, "operation")
     signature = envelope["signature"]
@@ -718,6 +741,11 @@ class ForeignReceiver:
         self._active_worker: threading.Thread | None = None
         self._active_detached = False
         self._worker_lock = threading.Lock()
+        # Single-use replay store: signature -> deadline (entries pruned at
+        # admission once their deadline has passed; only authenticated
+        # envelopes are ever inserted, so size is bounded by valid sends
+        # within the deadline horizon).
+        self._seen_signatures: dict[str, float] = {}
 
     def _now(self) -> float:
         try:
@@ -758,13 +786,25 @@ class ForeignReceiver:
         except ForeignEnvelopeError:
             raise ForeignAuthError(
                 f"foreign dispatch refused: envelope is not authenticated for source {source!r}") from None
-        _check_payload_bounds(raw_payload)
+        # Pre-auth payload-bounds/freeze/canonical failures collapse to the
+        # generic auth refusal (as deadline parsing above): an unauthenticated
+        # peer must not learn whether (source, operation) was allowlisted, nor
+        # distinguish payload violations, from the error code.
+        try:
+            _check_payload_bounds(raw_payload)
+        except ForeignEnvelopeError:
+            raise ForeignAuthError(
+                f"foreign dispatch refused: envelope is not authenticated for source {source!r}") from None
         try:
             payload = _freeze_json_like(raw_payload, "payload")
         except RecursionError as exc:  # defence in depth; the depth bound precludes this
             raise ForeignEnvelopeError("foreign dispatch payload exceeds maximum depth") from exc
-        expected = hmac.new(secret, _canonical_receive_message(source, operation, payload, deadline),
-                            hashlib.sha256).hexdigest()
+        try:
+            expected = hmac.new(secret, _canonical_receive_message(source, operation, payload, deadline),
+                                hashlib.sha256).hexdigest()
+        except ForeignEnvelopeError:
+            raise ForeignAuthError(
+                f"foreign dispatch refused: envelope is not authenticated for source {source!r}") from None
         if not hmac.compare_digest(expected, signature):
             raise ForeignAuthError(
                 f"foreign dispatch refused: envelope is not authenticated for source {source!r}")
@@ -787,6 +827,14 @@ class ForeignReceiver:
                     outcome["result"] = self._capability(operation, copy.deepcopy(payload))
             except BaseException as exc:  # noqa: BLE001 - re-raised/mapped on the caller thread below
                 outcome["error"] = exc
+            finally:
+                # Completion timestamp sampled by the worker itself, so a
+                # just-in-time completion is judged by when it finished,
+                # not by a later caller-side clock read.
+                try:
+                    outcome["finished_at"] = self._now()
+                except Exception:  # noqa: BLE001 - caller falls back to its own clock read
+                    pass
 
         worker = threading.Thread(target=_run, daemon=True, name="foreign-dispatch-capability")
         # Atomic admission: check, reserve, and start under ONE lock hold.
@@ -795,17 +843,33 @@ class ForeignReceiver:
         # finishing dispatch cannot race the next admission. A timed-out
         # (detached) zombie blocks only while alive; once dead it is
         # overwritten here.
+        # Explicit availability decision: a hung capability (2-arg ones get
+        # no cancel event at all) blocks ALL sources until its worker
+        # actually exits or this receiver is discarded; there is no
+        # abandon-after-grace recovery, because an abandoned worker could
+        # race a later dispatch. Operators needing recovery restart with a
+        # fresh receiver.
         with self._worker_lock:
             active = self._active_worker
             if active is not None and (active.is_alive() or not self._active_detached):
                 raise SwarmError(ErrorCode.E_CAPACITY,
                                  "ForeignReceiver: a previous capability is still running; "
                                  "refusing a concurrent dispatch that could race it")
+            # Replay protection, checked+reserved atomically at admission:
+            # prune expired signatures, refuse a seen one, else consume it.
+            for seen_sig, seen_deadline in list(self._seen_signatures.items()):
+                if seen_deadline < now:
+                    del self._seen_signatures[seen_sig]
+            if signature in self._seen_signatures:
+                raise ForeignAuthError(
+                    f"foreign dispatch refused: envelope is not authenticated for source {source!r}")
+            self._seen_signatures[signature] = float(deadline)
             self._active_worker = worker
             self._active_detached = False
             try:
                 worker.start()
             except RuntimeError as exc:
+                self._seen_signatures.pop(signature, None)
                 if self._active_worker is worker:
                     self._active_worker = None
                     self._active_detached = False
@@ -819,14 +883,22 @@ class ForeignReceiver:
             checked = self._now()
             if checked > deadline:
                 cancel.set()
+                # Join-based recheck: a worker that finished at/before the
+                # deadline but after the is_alive() check above must not be
+                # discarded/live-locked as detached on that stale read.
+                worker.join(timeout=0.05)
+                if not worker.is_alive():
+                    break
                 with self._worker_lock:
                     if self._active_worker is worker:
                         self._active_detached = True
                 raise ForeignTimeoutError(
                     f"foreign dispatch deadline expired for ({source!r}, {operation!r}): "
                     f"capability did not return before deadline {deadline!r} (now {checked!r})")
-        finished = self._now()
         with self._worker_lock:
+            finished = outcome.get("finished_at")
+            if finished is None:
+                finished = self._now()
             if self._active_worker is worker:
                 self._active_worker = None
                 self._active_detached = False

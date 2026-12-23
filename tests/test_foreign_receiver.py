@@ -306,19 +306,22 @@ def test_deeply_nested_payload_refused_e_contract_not_recursion():
     for _ in range(200):
         cur["n"] = {}
         cur = cur["n"]
-    with pytest.raises(fd.ForeignEnvelopeError) as ei:
+    # Payload-bounds failures collapse to the generic pre-auth refusal.
+    with pytest.raises(fd.ForeignAuthError):
         _receiver(cap).receive(_envelope(payload=payload))
-    _assert_code(ei, ErrorCode.E_CONTRACT)
     assert cap.calls == []
 
 
 def test_wide_and_huge_int_payloads_refused_e_contract():
     cap = FixtureCapability()
     wide = {"items": [0] * (fd.MAX_PAYLOAD_ELEMENTS + 1)}
-    with pytest.raises(fd.ForeignEnvelopeError):
+    with pytest.raises(fd.ForeignAuthError):
         _receiver(cap).receive(_envelope(payload=wide))
-    with pytest.raises(fd.ForeignEnvelopeError):
+    with pytest.raises(fd.ForeignAuthError):
         _receiver(cap).receive(_envelope(payload={"big": 1 << (fd.MAX_PAYLOAD_INT_BITS + 1)}))
+    # An int beyond int_max_str_digits must not crash str() in the pre-scan.
+    with pytest.raises(fd.ForeignEnvelopeError):
+        fd._check_payload_bounds({"big": 10 ** 5000})
     assert cap.calls == []
 
 
@@ -512,7 +515,11 @@ def test_deadline_canonicalisation_int_float_iso_equivalent():
     assert recv.receive(env)["status"] == "completed"
     env2 = _envelope(deadline=int(NOW) + 60)
     env2["signature"] = sig_float
-    assert recv.receive(env2)["status"] == "completed"
+    # Same canonical signature: single-use replay protection refuses a
+    # second dispatch on this receiver; a fresh receiver accepts it.
+    with pytest.raises(fd.ForeignAuthError):
+        recv.receive(env2)
+    assert _receiver(cap).receive(env2)["status"] == "completed"
     assert len(cap.calls) == 2
 
 
@@ -549,7 +556,7 @@ def test_aliased_huge_string_payload_refused_by_aggregate_budget():
     cap = FixtureCapability()
     shared = "x" * 100_000
     env = _envelope(payload={f"k{i}": shared for i in range(9_999)})
-    with pytest.raises(fd.ForeignEnvelopeError):
+    with pytest.raises(fd.ForeignAuthError):
         _receiver(cap).receive(env)
     assert cap.calls == []
 
