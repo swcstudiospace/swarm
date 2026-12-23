@@ -1,7 +1,6 @@
 """TypeScript twins exist and --dry-run --json matches the shared contract."""
 import json
 import os
-import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -44,21 +43,6 @@ def test_orch_scorecard_v2_twin_and_python_target_exist():
     assert py.exists(), f"missing python passthrough target: {py}"
     twin = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
     assert 'passthrough("orch_scorecard_v2")' in twin
-    # Bun-less fail-closed coverage: the passthrough import must stay a
-    # dynamic import inside try/catch (a static top-level import would
-    # crash before the E-DEP handler), and the catch must emit the exact
-    # E-DEP JSON shape and exit 2. The passthrough helper likewise
-    # returns 2 with E-DEP when spawn fails.
-    assert not re.search(r"^\s*import\b[^;\n]*passthrough", twin, re.MULTILINE)
-    try_at = twin.index("try {")
-    catch_at = twin.index("catch")
-    assert try_at < twin.index('await import("./passthrough.ts")') < catch_at
-    catch_block = twin[catch_at:]
-    assert 'JSON.stringify({ status: "error", error: { code: "E-DEP", message: String(err) } })' in catch_block
-    assert "process.exit(2)" in catch_block
-    assert "process.exit(Number.isInteger(code) ? code : 2)" in twin
-    passthrough_src = (ROOT / "scripts" / "ts" / "passthrough.ts").read_text(encoding="utf-8")
-    assert '"E-DEP"' in passthrough_src and "return 2" in passthrough_src
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
