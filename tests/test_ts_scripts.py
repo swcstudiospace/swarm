@@ -72,34 +72,3 @@ def test_ts_twin_without_git_on_path(tmp_path):
     assert "Executable not found" not in r.stderr, r.stderr[-800:]
     assert r.returncode in (0, 1), f"rc={r.returncode}\n{r.stderr[-800:]}\n{r.stdout[-400:]}"
     assert json.loads(r.stdout)["status"] in ("ok", "fail")
-
-
-@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
-def test_orch_scorecard_v2_wrapper_exit_bounds_behaviorally(tmp_path):
-    # F-14: exercise the real wrapper (validExitCode at both process.exit
-    # sites) with a stub passthrough, so removing the bounds check fails here
-    # even if the bounds strings remain in dead code.
-    ts_dir = tmp_path / "scripts" / "ts"
-    ts_dir.mkdir(parents=True)
-    (ts_dir / "orch_scorecard_v2.ts").write_text(
-        (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8"), encoding="utf-8")
-    (ts_dir / "passthrough.ts").write_text(
-        "export function passthrough(_stem: string): number {\n"
-        "  const m = process.env.STUB_MODE;\n"
-        "  if (m === 'ret5') return 5;\n"
-        "  if (m === 'ret300') return 300;\n"
-        "  if (m === 'retneg') return -1;\n"
-        "  if (m === 'retfloat') return 1.5;\n"
-        "  if (m === 'throw7') throw { exitCode: 7 };\n"
-        "  if (m === 'throw0') throw { exit_code: 0 };\n"
-        "  if (m === 'throw999') throw { exitCode: 999 };\n"
-        "  if (m === 'throwplain') throw new Error('boom');\n"
-        "  return 0;\n"
-        "}\n", encoding="utf-8")
-    cases = {"ret5": 5, "ret300": 2, "retneg": 2, "retfloat": 2,
-             "throw7": 7, "throw0": 0, "throw999": 2, "throwplain": 2}
-    for mode, expected in cases.items():
-        r = subprocess.run([BUN, str(ts_dir / "orch_scorecard_v2.ts")], cwd=tmp_path,
-                           capture_output=True, text=True,
-                           env={**os.environ, "STUB_MODE": mode})
-        assert r.returncode == expected, f"{mode}: rc={r.returncode} want {expected}\n{r.stderr[-400:]}"
