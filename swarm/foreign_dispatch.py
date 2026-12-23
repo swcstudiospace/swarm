@@ -365,6 +365,17 @@ MAX_ABANDONED_WORKERS = 1
 PREAUTH_BURST_TOKENS = 16
 PREAUTH_REFILL_PER_S = 4.0
 
+#: Cap on retained replay-store entries. Only authenticated envelopes are
+#: inserted, but a holder of a valid secret could flood distinct valid
+#: envelopes (each retained until its deadline, up to the horizon above):
+#: at the cap, admission is refused fail-closed (E-CAPACITY) instead of
+#: growing without bound or evicting a live entry (which would reopen
+#: replay). Expired entries are pruned at admission, freeing capacity.
+#: The full-store prune scan is amortized (see ``ForeignReceiver``): it
+#: runs only once the earliest retained deadline has passed, or at
+#: capacity, never an O(n) scan on every admission.
+MAX_REPLAY_ENTRIES = 10_000
+
 
 class ForeignReceiveError(SwarmError):
     """Base for typed foreign-receiver refusals (taxonomy codes pinned per subclass)."""
@@ -798,6 +809,7 @@ class ForeignReceiver:
         abandon_grace_s: float = 0.5,
         replay_store: Any = None,
         max_abandoned_workers: int = MAX_ABANDONED_WORKERS,
+        max_replay_entries: int | None = None,
     ) -> None:
         if not isinstance(allowed, Mapping):
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: allowed must map source to operations")
@@ -831,6 +843,10 @@ class ForeignReceiver:
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: abandon_grace_s must be a non-negative finite number")
         if isinstance(max_abandoned_workers, bool) or not isinstance(max_abandoned_workers, int) or max_abandoned_workers < 0:
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: max_abandoned_workers must be a non-negative int")
+        if max_replay_entries is None:
+            max_replay_entries = MAX_REPLAY_ENTRIES
+        if isinstance(max_replay_entries, bool) or not isinstance(max_replay_entries, int) or max_replay_entries <= 0:
+            raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: max_replay_entries must be a positive int")
         if secrets is None or not isinstance(secrets, Mapping):
             raise SwarmError(ErrorCode.E_INPUT,
                              "ForeignReceiver: per-source secrets are required (unauthenticated dispatch is refused)")
@@ -870,14 +886,23 @@ class ForeignReceiver:
         self._max_abandoned_workers = max_abandoned_workers
         self._abandon_grace_s = float(abandon_grace_s)
         self._worker_lock = threading.Lock()
-        # Single-use replay store: signature -> deadline (entries pruned at
-        # admission once their deadline has passed; only authenticated
-        # envelopes are ever inserted, so size is bounded by valid sends
-        # within the deadline horizon).
+        # Single-use replay store: signature -> deadline. Only authenticated
+        # envelopes are inserted; retention is capped at
+        # ``max_replay_entries`` (fail-closed E-CAPACITY at the cap, never
+        # evicting a live entry) and expired entries are pruned in an
+        # amortized scan (see the admission block in ``receive``).
         # Replay store: required (validated above) — same mapping object
         # across instances/restarts, or a captured envelope replayed to a
         # fresh receiver would re-execute.
         self._seen_signatures: Any = replay_store
+        self._max_replay_entries = max_replay_entries
+        # Earliest retained deadline known to this instance; the full prune
+        # scan runs only once `now` reaches it (or at capacity). 0.0 forces
+        # one scan on first admission. Entries inserted by other instances
+        # sharing the store with an earlier deadline only linger past their
+        # deadline until this instance's next scan — memory delay, never a
+        # replay opening (membership still blocks them).
+        self._replay_next_prune_at = 0.0
         self._preauth_tokens = float(PREAUTH_BURST_TOKENS)
         self._preauth_last_refill = time.monotonic()
         self._preauth_lock = threading.Lock()
@@ -1019,15 +1044,38 @@ class ForeignReceiver:
         # denial a single validly signed hang can cause.
         with self._worker_lock:
             self._abandoned_workers = {t for t in self._abandoned_workers if t.is_alive()}
-            # Replay check FIRST: refusing a seen signature must not
-            # mutate abandon accounting (adding the still-active worker
-            # to _abandoned_workers and then raising would double-count
-            # it on the next admission and brick the receiver).
-            for seen_sig, seen_deadline in list(self._seen_signatures.items()):
-                if seen_deadline < now:
-                    del self._seen_signatures[seen_sig]
+            # Replay check FIRST (O(1) membership): refusing a seen
+            # signature must not mutate abandon accounting (adding the
+            # still-active worker to _abandoned_workers and then raising
+            # would double-count it on the next admission and brick the
+            # receiver), nor trigger a store scan.
             if signature in self._seen_signatures:
                 raise ForeignAuthError(_refusal)
+            # Amortized prune + bounded retention: the full expired-entry
+            # scan runs only once the earliest retained deadline has passed
+            # or the store is at capacity — never O(n) per admission, which
+            # a valid-secret flood of far-deadline entries could weaponise.
+            # At capacity after pruning, refuse fail-closed (E-CAPACITY):
+            # never evict a live entry (that would reopen replay) and never
+            # grow the shared store without bound. The refused signature is
+            # not consumed; it may be retried once expired entries prune.
+            if len(self._seen_signatures) >= self._max_replay_entries or now >= self._replay_next_prune_at:
+                next_deadline = math.inf
+                for seen_sig, seen_deadline in list(self._seen_signatures.items()):
+                    try:
+                        expired = seen_deadline < now
+                    except TypeError:
+                        continue
+                    if expired:
+                        del self._seen_signatures[seen_sig]
+                    elif isinstance(seen_deadline, (int, float)) and not isinstance(seen_deadline, bool) \
+                            and seen_deadline < next_deadline:
+                        next_deadline = float(seen_deadline)
+                self._replay_next_prune_at = next_deadline
+            if len(self._seen_signatures) >= self._max_replay_entries:
+                raise SwarmError(ErrorCode.E_CAPACITY,
+                                 "ForeignReceiver: replay store capacity exhausted; "
+                                 "refusing a concurrent dispatch that could race it")
             active = self._active_worker
             if active is not None and (active.is_alive() or not self._active_detached):
                 abandoned = (
@@ -1051,6 +1099,8 @@ class ForeignReceiver:
             # BaseException): popped only on worker-start failure below
             # (capability never ran). Blocks verbatim replay.
             self._seen_signatures[signature] = float(deadline)
+            if float(deadline) < self._replay_next_prune_at:
+                self._replay_next_prune_at = float(deadline)
             self._active_worker = worker
             self._active_detached = False
             self._active_detached_at = None

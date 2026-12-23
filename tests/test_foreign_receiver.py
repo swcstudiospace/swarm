@@ -776,3 +776,44 @@ def test_bad_signature_burst_degrades_to_cheap_refusals(monkeypatch):
             recv.receive(dict(env))
     assert freezes["n"] < 40
     assert cap.calls == []
+
+
+# ---- Round-7 finding (F-61) ------------------------------------------------
+
+def test_replay_store_prune_scan_is_amortized_not_per_admission():
+    class CountingStore(dict):
+        scans = 0
+
+        def items(self):  # noqa: D102 - counts full-store prune scans
+            self.scans += 1
+            return super().items()
+
+    store = CountingStore()
+    cap = FixtureCapability()
+    recv = _make(cap, replay_store=store)
+    assert recv.receive(_envelope(payload={"lane": "a"}))["status"] == "completed"
+    store.scans = 0
+    # Earliest retained deadline (NOW+60) not yet reached: no full scan.
+    assert recv.receive(_envelope(payload={"lane": "b"}))["status"] == "completed"
+    assert store.scans == 0
+    assert len(cap.calls) == 2
+
+
+def test_replay_store_capacity_refuses_fail_closed_and_prune_frees_capacity():
+    now = [NOW]
+    store: dict = {}
+    cap = FixtureCapability()
+    recv = _make(cap, replay_store=store, clock=lambda: now[0], max_replay_entries=2)
+    first = _envelope(payload={"lane": "a"}, deadline=NOW + 60.0)
+    assert recv.receive(first)["status"] == "completed"
+    assert recv.receive(_envelope(payload={"lane": "b"}, deadline=NOW + 60.0))["status"] == "completed"
+    third = _envelope(payload={"lane": "c"}, deadline=NOW + 3600.0)
+    with pytest.raises(SwarmError) as ei:
+        recv.receive(third)
+    _assert_code(ei, ErrorCode.E_CAPACITY)
+    assert len(cap.calls) == 2 and len(store) == 2  # not consumed, nothing evicted
+    with pytest.raises(fd.ForeignAuthError):
+        recv.receive(first)  # live entry still blocks replay
+    now[0] = NOW + 120.0  # retained deadlines pass: prune frees capacity
+    assert recv.receive(third)["status"] == "completed"
+    assert len(cap.calls) == 3
