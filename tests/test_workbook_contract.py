@@ -66,7 +66,7 @@ def reference_evaluate(guards_doc: dict, name: str, context: dict) -> dict:
 
 CORPUS = [
     ("workbook.evidence-required", {"state": "check-passed", "evidence": None}, "fail"),
-    ("workbook.evidence-required", {"state": "check-passed", "evidence": "run.log"}, "pass"),
+    ("workbook.evidence-required", {"state": "check-passed", "evidence": {"verifier_digest": "ab" * 32}}, "pass"),
     ("workbook.evidence-required", {"state": "evidence-attached", "evidence": "x"}, "pass"),
     ("workbook.evidence-required", {"state": "started", "evidence": None}, "pass"),
     ("workbook.evidence-required", {"state": "check-failed", "evidence": None}, "pass"),
@@ -146,7 +146,7 @@ def test_cited_guard_is_enforced_when_the_step_is_recorded():
         validate_workbook_steps(bogus, {}, digest="d" * 8)
     assert "unknown guard" in str(ei.value)
 
-    ok = [{"step_id": "s1", "state": "check-passed", "evidence": "proof",
+    ok = [{"step_id": "s1", "state": "check-passed", "evidence": {"verifier_digest": "ab" * 32},
            "guards": ["workbook.evidence-required", "workbook.sequential-order"]}]
     merged = validate_workbook_steps(ok, {}, digest="d" * 8)
     assert merged["d" * 8 + ":s1"]["guards"] == [

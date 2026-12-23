@@ -322,7 +322,9 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                         f"workbook step {entry.get('step_id')} cannot be {state}: prior step "
                         f"{prior_id} is not check-passed/evidence-attached",
                     )
-        if not entry.get("evidence"):
+        from . import loop_contract as _lc_ev
+
+        if not _lc_ev.evidence_attested(entry.get("evidence")):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"workbook step {entry.get('step_id')} requires evidence for state {state}",
@@ -364,19 +366,16 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
         key = step_key(str(entry.get("digest") or digest or "") or None, str(entry["step_id"]))
         new_state = str(entry.get("state") or "")
         if before_states.get(key) != new_state:
-            # Emission is telemetry only (validation above already ran):
-            # never let a fail-closed emit crash validate_workbook_steps.
-            try:
-                loop_contract.emit_transition(
-                    table="swarm.workbook", entity_kind="workbook-step", entity_id=key,
-                    frm=before_states.get(key), to=new_state,
-                    evidence=entry.get("evidence"),
-                    gate_ref=entry.get("gate_ref") if isinstance(entry.get("gate_ref"), str) else None,
-                    guards=("workbook.evidence-required", "workbook.sequential-order")
-                    if new_state in PASS_STATES else (),
-                )
-            except SwarmError:
-                pass
+            # Fail-closed: a SwarmError from emit_transition surfaces and
+            # the merged state is not returned as accepted.
+            loop_contract.emit_transition(
+                table="swarm.workbook", entity_kind="workbook-step", entity_id=key,
+                frm=before_states.get(key), to=new_state,
+                evidence=entry.get("evidence"),
+                gate_ref=entry.get("gate_ref") if isinstance(entry.get("gate_ref"), str) else None,
+                guards=("workbook.evidence-required", "workbook.sequential-order")
+                if new_state in PASS_STATES else (),
+            )
     return merged
 
 

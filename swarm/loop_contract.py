@@ -446,9 +446,14 @@ def table_entry(table_id: str, registry: dict[str, Any] | None = None) -> dict[s
                          f"unknown loop-contract table {table_id!r}; known: {sorted(TABLE_IDS)}",
                          table=table_id)
     reg = registry if registry is not None else load_registry()
-    entry = (reg.get("tables") or {}).get(table_id)
+    if not isinstance(reg, dict):
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"loop-contract registry must be a mapping, got {type(reg).__name__}",
+                         table=table_id)
+    tables = reg.get("tables") if isinstance(reg.get("tables"), dict) else {}
+    entry = tables.get(table_id)
     if not isinstance(entry, dict):
-        raise SwarmError(ErrorCode.E_CONTRACT, f"unknown loop-contract table {table_id!r}; known: {sorted(reg.get('tables') or {})}",
+        raise SwarmError(ErrorCode.E_CONTRACT, f"unknown loop-contract table {table_id!r}; known: {sorted(tables)}",
                          table=table_id)
     return cast("dict[str, Any]", entry)
 
@@ -457,6 +462,13 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
     """Fail closed (SwarmError E_CONTRACT) when the registry document
     disagrees with the live tables or its mapping names unknown states."""
     reg = registry if registry is not None else load_registry()
+    if not isinstance(reg, dict):
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"loop-contract registry must be a mapping, got {type(reg).__name__}")
+    tables = reg.get("tables")
+    if not isinstance(tables, dict):
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"loop-contract registry tables must be a mapping, got {type(tables).__name__}")
     fresh = extract_tables()
     if reg.get("guards") != GUARD_CATALOGUE:
         raise SwarmError(ErrorCode.E_CONTRACT,
@@ -467,7 +479,7 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
         tid: {(r["from"], r["to"], r["event"]) for r in _normalised_edges(fresh_entry)}
         for tid, fresh_entry in fresh.items()
     }
-    for table_id, on_disk in (reg.get("tables") or {}).items():
+    for table_id, on_disk in tables.items():
         if table_id not in fresh:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              f"registry names unknown table {table_id!r}; known: {sorted(fresh)} "
@@ -496,7 +508,16 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                                  "regenerate with scripts/_gen_loop_contract_registry.py",
                                  table=table_id)
     for table_id, entry in fresh.items():
-        on_disk = (reg.get("tables") or {}).get(table_id)
+        on_disk = tables.get(table_id)
+        if on_disk is not None and not isinstance(on_disk, dict):
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"registry table {table_id} drifted from code: registry entry is "
+                f"{type(on_disk).__name__}, not a mapping (version=None, digest=None) != "
+                f"code (version={entry['version']}, digest={entry['digest']}); "
+                "regenerate with scripts/_gen_loop_contract_registry.py",
+                table=table_id,
+            )
         if on_disk is None:
             raise SwarmError(ErrorCode.E_CONTRACT, f"registry is missing table {table_id}", table=table_id)
         # Exact entry equality, not just the digest/version *fields*:
@@ -512,11 +533,17 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                 table=table_id,
             )
     mapping = reg.get("mapping") or {}
+    if not isinstance(mapping, dict):
+        raise SwarmError(ErrorCode.E_CONTRACT, "registry mapping must be a mapping", table="mapping")
     rows = mapping.get("rows") or {}
+    if not isinstance(rows, dict):
+        raise SwarmError(ErrorCode.E_CONTRACT, "registry mapping rows must be a mapping", table="mapping")
     task_states = set(fresh["swarm.taskstore"]["states"])
     run_states = set(fresh["swarm.lifecycle"]["states"])
     stage_states = set(fresh["swarm.workflow"]["states"])
     for task, row in rows.items():
+        if not isinstance(row, dict):
+            raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row {task} is not a mapping", table="mapping")
         if task not in task_states:
             raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row names unknown task state {task!r}", table="mapping")
         if row.get("run") not in run_states:
@@ -636,6 +663,68 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
     return ev
 
 
+_KNOWN_GATES = frozenset({"review", "quality", "security", "release"})
+
+
+def _digest64(value: Any) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", value.strip()))
+
+
+def evidence_attested(evidence: Any) -> bool:
+    """Authoritative evidence check: a bare caller string is not evidence.
+
+    Accepted: a mapping with a 64-hex digest (``verifier_digest``/``digest``/
+    ``sha256``) whose ``path``/``file``, when given, exists and hashes to it;
+    a bare 64-hex digest string; or a string path to an existing file."""
+    if isinstance(evidence, dict):
+        dig = next((evidence.get(k) for k in ("verifier_digest", "digest", "sha256") if evidence.get(k)), None)
+        path = evidence.get("path") or evidence.get("file")
+        if path:
+            p = Path(str(path))
+            if not p.is_file():
+                return False
+            if dig is None:
+                return True
+            return _digest64(dig) and hashlib.sha256(p.read_bytes()).hexdigest() == str(dig).removeprefix("sha256:").lower()
+        return _digest64(dig) if dig else False
+    if isinstance(evidence, str):
+        s = evidence.strip()
+        return _digest64(s) or (bool(s) and Path(s).is_file())
+    return False
+
+
+def _gate_attested(gate_ref: Any) -> bool:
+    """Known-gate lookup, not token substring: ``<gate>:<64-hex approval digest>``
+    (optionally ``gate:``-prefixed), or a mapping naming a known gate with a
+    64-hex verdict digest and a pass/waive verdict. Bare names such as
+    ``quality``/``fake-quality-gate``/``not-review`` are not attestations."""
+    if isinstance(gate_ref, dict):
+        return (gate_ref.get("gate") in _KNOWN_GATES
+                and _digest64(gate_ref.get("verdict_digest") or gate_ref.get("digest"))
+                and gate_ref.get("verdict") in ("pass", "waive"))
+    if not isinstance(gate_ref, str):
+        return False
+    return bool(re.fullmatch(r"(?:gate:)?(?:review|quality|security|release):(?:sha256:)?[0-9a-f]{64}",
+                             gate_ref.strip().lower()))
+
+
+def wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any) -> str:
+    """Entity-bound digest a wait-kind event must carry as evidence, computed
+    by the caller that owns the run state (telemetry) from its stored
+    ``wait_kind`` — after ``lifecycle.next_state`` has already validated
+    that kind against the lifecycle table."""
+    return hashlib.sha256(json.dumps(
+        {"entity_id": entity_id, "event": event, "wait_kind": wait_kind},
+        sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _wait_attested(ev: dict[str, Any], required: str) -> bool:
+    proof = ev.get("evidence")
+    entity = ev.get("entity") if isinstance(ev.get("entity"), dict) else {}
+    return (isinstance(proof, dict) and proof.get("wait_kind") == required
+            and proof.get("digest") == wait_kind_proof(entity.get("id"), ev.get("event"), required))
+
+
 def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     """Fail closed (SwarmError E_CONTRACT) when ``ev`` is not a legal
     F1 transition event under the registry: required fields, known
@@ -711,9 +800,11 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
                 table=str(ev["table"]), guard=edge_guard,
             )
     elif edge_guard == "lifecycle.wait-kind":
-        required_wait_kind = {"deps_satisfied": "dependency",
-                              "input_received": "input"}.get(ev.get("event"))
-        if required_wait_kind is None or ev.get("wait_kind") != required_wait_kind:
+        from .lifecycle import _WAIT_KIND_REQUIRED
+
+        required_wait_kind = _WAIT_KIND_REQUIRED.get(ev.get("event"))
+        if (required_wait_kind is None or ev.get("wait_kind") != required_wait_kind
+                or not _wait_attested(ev, required_wait_kind)):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"loop transition {frm!r} -> {to!r} (event={ev.get('event')!r}) in {ev['table']} "
@@ -723,16 +814,11 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
             )
     if edge_guard == "workbook.waived-requires-gate-ref":
         gate_ref = ev.get("gate_ref")
-        # Lookup, not mere presence: the ref must name a known gate
-        # (union of taskstore.GATES_BY_RISK; kept local to avoid an
-        # import cycle). A fabricated string naming no known gate
-        # is not gate authorization.
-        tokens = set(re.split(r"[^a-z]+", gate_ref.strip().lower())) if isinstance(gate_ref, str) else set()
-        if not (tokens & frozenset({"review", "quality", "security", "release"})):
+        if not _gate_attested(gate_ref):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
-                f"loop transition {frm!r} -> {to!r} in {ev['table']} requires a gate ref "
-                f"naming a known gate (review/quality/security/release), got {gate_ref!r} "
+                f"loop transition {frm!r} -> {to!r} in {ev['table']} requires a gate ref attesting a "
+                f"known gate (review/quality/security/release) with a 64-hex approval digest, got {gate_ref!r} "
                 f"(guard {edge_guard!r})",
                 table=str(ev["table"]), guard=edge_guard,
             )
@@ -766,7 +852,10 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                                     correlation_id=correlation_id, guards=guards,
                                     ledger_key=_ledger_key(root, state_dir), gate_ref=gate_ref,
                                     evidence=evidence, wait_kind=wait_kind)
-    except Exception:  # noqa: BLE001 - build/sink failures fail open by contract
+    except SwarmError:
+        _dropped += 1
+        raise  # fail-closed: build/table_entry contract errors surface like validate errors
+    except Exception:  # noqa: BLE001 - non-contract build failures fail open by contract
         _dropped += 1
         return None
     try:
@@ -821,10 +910,10 @@ def evaluate_guard(name: str, context: dict[str, Any],
         if state not in spec["states"]:
             return {"guard": name, "verdict": "pass",
                     "reason": f"state {state} does not require evidence"}
-        if context.get("evidence"):
-            return {"guard": name, "verdict": "pass", "reason": "evidence present"}
+        if evidence_attested(context.get("evidence")):
+            return {"guard": name, "verdict": "pass", "reason": "evidence attested (digest/existing file)"}
         return {"guard": name, "verdict": "fail",
-                "reason": f"state {state} requires evidence"}
+                "reason": f"state {state} requires digest-attested or existing-file evidence"}
     if rule == "sequential-order":
         state = context.get("state")
         if state not in spec["pass_states"]:

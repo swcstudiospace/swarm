@@ -17,6 +17,10 @@ from swarm.taskstore import TaskStore
 from swarm.workbook import validate_workbook_steps
 
 
+def _wait_ev(entity_id, event, kind):
+    return {"wait_kind": kind, "digest": loop_contract.wait_kind_proof(entity_id, event, kind)} if kind else None
+
+
 @pytest.fixture(autouse=True)
 def _capture_sink():
     captured: list[dict] = []
@@ -95,8 +99,8 @@ def test_envelope_walk_every_transition_of_every_table():
             for frm, to in pairs:
                 ev = loop_contract.build_transition_event(
                     table=table_id, entity_kind="probe", entity_id="walk", frm=frm, to=to,
-                    evidence="probe-evidence",
-                    gate_ref="quality" if to == "waived-by-gate" else None)
+                    evidence={"verifier_digest": "ab" * 32},
+                    gate_ref="quality:" + "ab" * 32 if to == "waived-by-gate" else None)
                 loop_contract.validate_event(ev, doc)
                 walked += 1
         elif entry["kind"] == "state-pairs":
@@ -111,7 +115,10 @@ def test_envelope_walk_every_transition_of_every_table():
                     table=table_id, entity_kind="probe", entity_id="walk",
                     frm=row["from"], to=row["to"], event=row["event"],
                     wait_kind={"deps_satisfied": "dependency",
-                               "input_received": "input"}.get(row["event"]))
+                               "input_received": "input"}.get(row["event"]),
+                    evidence=_wait_ev("walk", row["event"],
+                                      {"deps_satisfied": "dependency",
+                                       "input_received": "input"}.get(row["event"])))
                 loop_contract.validate_event(ev, doc)
                 walked += 1
     assert walked > 100  # the four tables together carry well over 100 edges

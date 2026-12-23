@@ -42,7 +42,8 @@ def _both_layers(name: str, ctx: dict) -> dict:
 # --- spec'd guards: agree/refuse identically across layers --------------------
 
 def test_workbook_evidence_required_agree_and_refuse_identically():
-    agree = _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": "run.log"})
+    agree = _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": {"verifier_digest": "ab" * 32}})
+    assert _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": "run.log"})["verdict"] == "fail"
     assert agree["verdict"] == "pass"
     refuse = _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": None})
     assert refuse["verdict"] == "fail"
@@ -119,8 +120,8 @@ def test_real_emit_and_validate_refuse_waive_without_gate_ref():
         assert excinfo.value.code == ErrorCode.E_CONTRACT
         gated = loop_contract.emit_transition(
             table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
-            frm="active", to="waived-by-gate", gate_ref="quality")
-        assert gated is not None and gated["gate_ref"] == "quality" and len(captured) == 1
+            frm="active", to="waived-by-gate", gate_ref="quality:" + "ab" * 32)
+        assert gated is not None and gated["gate_ref"] == "quality:" + "ab" * 32 and len(captured) == 1
         loop_contract.validate_event(gated)
     finally:
         loop_contract.set_sink(None)
@@ -142,7 +143,7 @@ def test_real_validate_refuses_evidence_and_wait_kind_guards():
         loop_contract.validate_event(spoofed)
     with_ev = loop_contract.build_transition_event(
         table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
-        frm="active", to="check-passed", evidence="run.log")
+        frm="active", to="check-passed", evidence={"verifier_digest": "ab" * 32})
     loop_contract.validate_event(with_ev)
     no_kind = loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="r1",
@@ -160,9 +161,11 @@ def test_real_validate_refuses_evidence_and_wait_kind_guards():
         frm="waiting", to="queued")
     with pytest.raises(SwarmError):
         loop_contract.validate_event(eventless)
+    wk = "dependency"
     loop_contract.validate_event(loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="r1",
-        frm="waiting", to="queued", event="deps_satisfied", wait_kind="dependency"))
+        frm="waiting", to="queued", event="deps_satisfied", wait_kind=wk,
+        evidence={"wait_kind": wk, "digest": loop_contract.wait_kind_proof("r1", "deps_satisfied", wk)}))
 
 
 def test_greedy_walk_truncated_at_cap_and_skipped_blocked_edges():
@@ -383,7 +386,7 @@ def test_validate_event_rejects_stripped_edge_guards_and_fabricated_gate():
     crafted["tables"]["swarm.workbook"]["edge_guards"] = []
     ev = loop_contract.build_transition_event(
         table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
-        frm="active", to="waived-by-gate", gate_ref="quality")
+        frm="active", to="waived-by-gate", gate_ref="quality:" + "ab" * 32)
     with pytest.raises(SwarmError):
         loop_contract.validate_event(ev, crafted)
     fabricated = loop_contract.build_transition_event(
