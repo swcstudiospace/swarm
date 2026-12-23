@@ -986,7 +986,14 @@ class PhaseStateStore:
                     from .loop_contract import _require_mint_authority as _rma
 
                     _rma()
-                    _owner_ok = True
+                    # F-74: token==signing-key equality alone is
+                    # self-attestable by any library caller setting both
+                    # env vars; like _mint_evidence_attestation, also
+                    # require a real (non-public-dev) configured key.
+                    from . import envelope as _env
+
+                    _owner_ok = (_env.signing_config_error() is None
+                                 and _env.real_key_configured())
                 except SwarmError:
                     _owner_ok = False
             if not _owner_ok:

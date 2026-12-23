@@ -58,6 +58,19 @@ def test_wait_kind_mint_requires_owner_authority_without_signing_key(monkeypatch
         loop_contract._mint_wait_kind_proof("walk", "deps_satisfied", "dependency", episode=1, attempt=0)
 
 
+def test_unchecked_wait_kind_helpers_require_mint_authority(monkeypatch):
+    # F-73: the formerly unchecked helpers must not load the shared key
+    # or compute a proof digest without owner mint authority.
+    monkeypatch.delenv("SWARM_SIGNING_KEY", raising=False)
+    monkeypatch.delenv("SWARM_ATTESTATION_MINT_TOKEN", raising=False)
+    with pytest.raises(SwarmError):
+        loop_contract._load_wait_kind_key_unchecked()
+    with pytest.raises(SwarmError):
+        loop_contract._wait_kind_digest_unchecked(
+            "walk", "deps_satisfied", "dependency",
+            issued_at=1.0, nonce="n", episode=1, attempt=0)
+
+
 def test_omitted_attempt_attests_nothing(monkeypatch):
     # F-35/F-48/F-52: an omitted attempt must not default to attempt 0.
     # Mint authority is bound to the configured signing key; with no

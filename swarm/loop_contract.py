@@ -795,6 +795,10 @@ def _load_wait_kind_key() -> bytes:
 
 
 def _load_wait_kind_key_unchecked() -> bytes:
+    # F-73: even the verifier-internal loader is mint-authority gated at
+    # this module surface; a caller without owner authority cannot load
+    # the shared key through any importable helper.
+    _require_mint_authority()
     global _WAIT_KIND_KEY
     if _WAIT_KIND_KEY is not None:
         return _WAIT_KIND_KEY
@@ -930,6 +934,8 @@ def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
 def _wait_kind_digest_unchecked(entity_id: Any, event: Any, wait_kind: Any, *,
                       issued_at: Any = None, nonce: Any = None,
                       episode: Any = None, attempt: Any = None) -> str:
+    # F-73: gated at this module surface too (see loader).
+    _require_mint_authority()
     key = _load_wait_kind_key_unchecked()
     body: dict[str, Any] = {"entity_id": entity_id, "event": event, "wait_kind": wait_kind}
     if issued_at is not None:
