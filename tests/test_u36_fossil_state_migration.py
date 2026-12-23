@@ -386,22 +386,17 @@ def test_record_empty_and_none_id_are_rejected(tmp_path: Path) -> None:
     triggers = TriggerStore(tmp_path / "trigger-tasks.db")
     with warnings.catch_warnings():
         warnings.simplefilter("always")
-        with pytest.raises(ValueError):
-            triggers.record("")
-        with pytest.raises(ValueError):
-            triggers.record(id="")
-        with pytest.raises(ValueError):
-            triggers.record(trigger_id="")
-        with pytest.raises(TypeError):
-            triggers.record(None)
-        with pytest.raises(TypeError):
-            triggers.record(id=None)
-        with pytest.raises(TypeError):
-            triggers.record(trigger_id=None)
+        # seen_trigger stays strict...
         with pytest.raises(ValueError):
             triggers.seen_trigger("")
         with pytest.raises(TypeError):
             triggers.seen_trigger(None)
+        # ...but deprecated record() keeps legacy nullable delegation
+        # (F-63): '' dedups as one row, None binds NULL and refires.
+        assert triggers.record("") is False
+        assert triggers.record("") is True
+        assert triggers.record(None) is False
+        assert triggers.record(None) is False
         assert triggers.record("tid-ok") is False
     assert triggers.seen_trigger("tid-ok") is True
 
@@ -470,14 +465,16 @@ def test_parity_report_empty_corr_is_incomparable_global_vs_scoped_fossil(
     assert got["correlation_id"] == ""
     assert got["progress"] == {"done": 0, "total": 0, "active": 0}
     assert "updated_at" not in got
-    # A fossil itself written under corr='' is the comparable '' scope.
+    # A fossil written under corr='' is still no-scope (F-60): parity
+    # stays incomparable and get() fail-closed EMPTY with corr None.
     data = json.loads(SwarmStateStore(root=root).claude_path.read_text())
     data["correlation_id"] = ""
     SwarmStateStore(root=root).claude_path.write_text(json.dumps(data))
-    assert parity_report(root, corr="")["comparable"] is True
-    assert parity_report(root)["comparable"] is True
+    assert parity_report(root, corr="")["comparable"] is False
+    assert parity_report(root)["comparable"] is False
     assert SwarmStateStore(root=root).get()["swarm_state"] == "EMPTY"
-    assert SwarmStateStore(root=root).get()["correlation_id"] == ""
+    assert SwarmStateStore(root=root).get()["correlation_id"] is None
+    assert SwarmStateStore(root=root).get()["progress"]["total"] == 0
 
 
 def test_derive_strictly_excludes_keyless_null_and_mismatched_rows(
@@ -586,31 +583,39 @@ def test_derived_mismatched_and_noscope_drop_identity_extras_not_state(
     for key, value in extras.items():
         assert matched[key] == value, key
 
-    # No corr with a corr=None fossil: matched global scope, so identity
-    # extras belong to this view; metrics recomputed, per_id_partial dropped.
+    # No corr with a corr=None fossil: no-scope fail-closed (F-62) --
+    # bare EMPTY, no fossil extras/metrics leak onto it.
     store.update("FAILED", corr=None, progress={"done": 0, "total": 99, "active": 0},
                  extra={**extras, **stateful_extras})
     unscoped = store.get()
     assert unscoped["swarm_state"] == "EMPTY"
     assert unscoped["correlation_id"] is None
     assert unscoped["progress"] == {"done": 0, "total": 0, "active": 0}
-    assert unscoped["consolidated_metrics"] == {"done": 0, "total": 0, "active": 0, "completion": 0}
+    assert "consolidated_metrics" not in unscoped
     assert "per_id_partial" not in unscoped
-    for key, value in extras.items():
-        assert unscoped[key] == value, key
+    for key in extras:
+        assert key not in unscoped, key
 
 
 def test_build_swarm_state_no_scope_error_partial_carries_subagent_id(tmp_path: Path) -> None:
-    # F-54: no-scope branch must read subagent_id from extra['per_id_partial'].
+    # F-59/F-60: corr='' is no-scope like None: '' rows never aggregate,
+    # so the view is EMPTY with total 0 and no fabricated error_partial
+    # (agg was always None; store.update owns that derivation on FAILED).
     ts = TaskStore(root=tmp_path)
     try:
         ts.create(task_id="t-fail", correlation_id="", capability="code.backend")
         ts.update("t-fail", state="FAILED")
+        ts.create(task_id="t-done-empty", correlation_id="", capability="code.backend")
+        ts.update("t-done-empty", state="DONE")
     finally:
         ts.close()
+    from swarm.state_store import derive_swarm_state
+    assert derive_swarm_state(tmp_path, corr="")["swarm_state"] == "EMPTY"
+    assert derive_swarm_state(tmp_path, corr="")["progress"]["total"] == 0
     built = build_swarm_state(corr="", root=tmp_path, subagent_id="subagent-t-fail-0123456789ab-1")
-    assert built["swarm_state"] == "ERROR"
-    assert built["error_partial"]["subagent_id"] == "subagent-t-fail-0123456789ab-1"
+    assert built["swarm_state"] == "EMPTY"
+    assert built["progress"]["total"] == 0
+    assert "error_partial" not in built and "per_id_partial" not in built
 
 
 def test_derived_matched_get_drops_stale_state_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -642,6 +647,10 @@ def test_legacy_no_corr_get_does_not_leak_fossil_corr(monkeypatch: pytest.Monkey
     assert got["progress"] == {"done": 0, "total": 0, "active": 0}
     assert "note" not in got
     assert store.get(corr=CORR)["swarm_state"] == "FAILED"
-    # A fossil written under corr=None is the no-corr caller's own scope.
+    # corr=None fossil: no-scope get() is fail-closed EMPTY (F-61/F-62),
+    # never the no-corr fossil verbatim (incl. missing/corrupt {} case).
     store.update("RUNNING", corr=None, extra={"omp_status": "active"})
-    assert store.get()["omp_status"] == "active"
+    got_none = store.get()
+    assert got_none["swarm_state"] == "EMPTY" and "omp_status" not in got_none
+    store.claude_path.write_text("not json")
+    assert store.get()["swarm_state"] == "EMPTY"

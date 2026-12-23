@@ -1587,17 +1587,16 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
                 redact_text(text)
                 best = min(best, time.perf_counter() - started)
             return best
-        redact_text(small)  # warm up
+        redact_text(small)  # warm up both sizes, equal run counts:
+        redact_text(big)    # best-of-N bias must not differ by size.
         t_small = _best(small, 3)
-        t_big = _best(big, 2)
+        t_big = _best(big, 3)
         out = redact_text(big)
         # Linear scaling guard: 8x input (250k -> 2M) costs ~8x linear but
-        # ~64x quadratic. No additive slack: a fixed +seconds term dominates
-        # a fast runner's small-input time and masks quadratic behaviour.
-        # The 16x ratio bound leaves 2x noise headroom over linear while
-        # still rejecting quadratic growth; ratio (not absolute seconds)
-        # keeps shared/loaded runners from flaking it.
-        assert t_big < 10.0, (lead, unit, t_big)
+        # ~64x quadratic. No additive slack / absolute cap: a fixed term
+        # masks quadratic behaviour, and an absolute bound flakes on slow
+        # shared runners. The 16x ratio bound leaves 2x noise headroom
+        # over linear while still rejecting quadratic growth.
         assert t_big < max(t_small, 1e-3) * 16, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
