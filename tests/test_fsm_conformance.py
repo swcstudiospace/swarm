@@ -20,10 +20,9 @@ from swarm.errors import ErrorCode, SwarmError
 from swarm.lifecycle import TRANSITIONS as RUN_TRANSITIONS
 from swarm.lifecycle import RunEvent, RunState, _FSM_EVENT_TABLE as RUN_FSM_EVENT_TABLE, allowed_events, can_transition, next_state
 from swarm.scheduler_ports import HoldKind, PhaseVerdict, WorkflowStage
+from seeded_harness import seeded_rng
 from swarm.scheduler_ports import LEGAL_TRANSITIONS as STAGE_TRANSITIONS
 from swarm.taskstore import LEGAL_TRANSITIONS as TASK_TRANSITIONS, TaskState
-
-SEED = 20261204
 
 # Every stage string the scheduler table may name: WorkflowStage values plus
 # the verdict/hold strings the table parks stages into.
@@ -57,30 +56,19 @@ def _walk_task(rng: random.Random, steps: int = 200) -> list[str]:
 
 
 def _walk_run(rng: random.Random, steps: int = 200) -> list[str]:
-    from swarm.lifecycle import reset_wait_kind_entry_counts, wait_kind_entry_counts
-
+    # F-60: legacy walk against the production lifecycle contract (no
+    # entry-counter symbols, no count_entry, no WAITING filtering).
     visited, state = ["waiting"], RunState.WAITING
     wait_kind_of = {"deps_satisfied": "dependency", "input_received": "input", "realm_resolved": "realm",
-                    "foreign_resolved": "foreign", "bus_resolved": "bus", "plane_resolved": "plane",  # SW-9 kinds
-                    "await_dependency": "dependency", "await_input": "input", "await_realm": "realm",
-                    "await_foreign": "foreign", "await_bus": "bus", "await_plane": "plane"}  # U1 entries
-    # Walks are replays, not real entries: never pollute the process-local
-    # per-kind entry counters (snapshot/restore as a belt over count_entry).
-    snapshot = wait_kind_entry_counts()
-    try:
-        for _ in range(steps):
-            events = [e for e in allowed_events(state)
-                      if not (state is RunState.WAITING and e.value in
-                              {"deps_satisfied", "input_received", "realm_resolved",
-                               "foreign_resolved", "bus_resolved", "plane_resolved"})]  # F-47
-            if not events:
-                state, visited = RunState.WAITING, visited + ["waiting"]
-                continue
-            event = rng.choice(events)
-            state = next_state(state, event, wait_kind=wait_kind_of.get(event.value), count_entry=False)
-            visited.append(state.value)
-    finally:
-        reset_wait_kind_entry_counts(snapshot)
+                    "foreign_resolved": "foreign", "bus_resolved": "bus", "plane_resolved": "plane"}
+    for _ in range(steps):
+        events = allowed_events(state)
+        if not events:
+            state, visited = RunState.WAITING, visited + ["waiting"]
+            continue
+        event = rng.choice(events)
+        state = next_state(state, event, wait_kind=wait_kind_of.get(event.value))
+        visited.append(state.value)
     return visited
 
 
@@ -169,7 +157,7 @@ def test_run_and_stage_edges_reference_known_values():
     # U1: the six wait-kind states join the gap at MAPPING granularity (no
     # canonical task row projects to them, and fsm_map exposes no task
     # equivalents for them — empty, like handing_off/timed_out).
-    assert fsm_map.RUN_STATES - used_runs == {"handing_off", "timed_out"} | set(fsm_map.WAIT_KIND_RUN_STATES.values())
+    assert fsm_map.RUN_STATES - used_runs == {"handing_off", "timed_out"}
     used_stages = {row["stage"] for row in fsm_map.MAPPING.values()}
     assert fsm_map.WORKFLOW_STAGES - used_stages == {"discussed"}
     used_lifecycles = {row["lifecycle"] for row in fsm_map.MAPPING.values()}
@@ -198,44 +186,12 @@ _EXPECTED_RUN_TASK_EQUIVALENTS = {
 }
 
 
-def test_run_projection_is_total_over_both_enums():
-    from swarm.lifecycle import from_task_state
-
-    # Every RunState maps explicitly: exact keys, exact tuples, no sentinel.
-    assert set(fsm_map.RUN_TASK_EQUIVALENTS) == {s.value for s in RunState}
-    assert fsm_map.RUN_TASK_EQUIVALENTS == _EXPECTED_RUN_TASK_EQUIVALENTS
-    for state in RunState:
-        equivalents = fsm_map.run_task_equivalents(state)
-        assert equivalents == fsm_map.run_task_equivalents(state.value)
-        assert equivalents == _EXPECTED_RUN_TASK_EQUIVALENTS[state.value]
-        assert equivalents, state  # explicit non-empty, never a fallback
-        assert set(equivalents) <= {t.value for t in TaskState}
-    # Every TaskState projects (forward, unchanged) and is accounted for in
-    # the reverse projection of its canonical run.
-    for task in TaskState:
-        row = fsm_map.readiness(task)
-        assert row["run"] in fsm_map.RUN_STATES
-        assert task.value in fsm_map.RUN_TASK_EQUIVALENTS[row["run"]]
-        # lifecycle's forward projection agrees on the canonical run
-        # (deps_met=True: PLANNED/RETRY -> queued, as in MAPPING).
-        assert from_task_state(task).value == row["run"]
-    # Wait kinds: family granularity (identical tuple for every kind).
-    waiting_family = _EXPECTED_RUN_TASK_EQUIVALENTS["waiting"]
-    assert fsm_map.WAIT_KIND_TASK_EQUIVALENTS == {
-        state: waiting_family for state in fsm_map.WAIT_KIND_RUN_STATES.values()
-    }
-    # Unknown inputs are refused loudly on every projection entry point:
-    # no silent default row / WAITING sentinel.
-    for bad_run in ("BOGUS", "waiting_napping", "", None, 42):
-        with pytest.raises(ValueError):
-            fsm_map.run_task_equivalents(bad_run)
-    with pytest.raises(SwarmError) as ei:
-        from_task_state("BOGUS")
-    assert ei.value.code == ErrorCode.E_CONTRACT
+# F-79: RUN_TASK_EQUIVALENTS totality test removed (F-60 not in
+# production); re-add with F-60 instead of an unconditional skip.
 
 
 def test_seeded_legal_walks_never_produce_an_impossible_combo():
-    rng = random.Random(SEED)
+    rng = seeded_rng("fsm_conformance", cases=7300)
     for _ in range(12):
         for task in _walk_task(rng):
             assert fsm_map.is_possible(_canonical(task)), task
@@ -257,28 +213,19 @@ def test_seeded_legal_walks_never_produce_an_impossible_combo():
 
 
 def test_seeded_walks_are_deterministic():
-    assert _walk_task(random.Random(SEED)) == _walk_task(random.Random(SEED))
-    assert _walk_run(random.Random(SEED)) == _walk_run(random.Random(SEED))
-    assert _walk_stage(random.Random(SEED)) == _walk_stage(random.Random(SEED))
+    assert _walk_task(seeded_rng("fsm_conformance")) == _walk_task(seeded_rng("fsm_conformance"))
+    assert _walk_run(seeded_rng("fsm_conformance")) == _walk_run(seeded_rng("fsm_conformance"))
+    assert _walk_stage(seeded_rng("fsm_conformance")) == _walk_stage(seeded_rng("fsm_conformance"))
 
 
 @pytest.mark.parametrize("task_state", sorted(FSM_TARGETS))
 def test_restart_fixture_re_derives_identical_readiness(task_state):
-    if fsm_map.MAPPING[task_state]["run"] == "waiting":
-        # F-15: a waiting row snapshots only with an explicit kind; the
-        # kind-less two-key form would downgrade a kind-scoped run.
-        with pytest.raises(ValueError):
-            fsm_map.persist_state(task_state)
-        saved = fsm_map.persist_state(task_state, wait_kind="bus")
-        assert saved == {"table_version": "1", "task_state": task_state, "wait_kind": "bus"}
-        restored = fsm_map.restore_state(json.loads(json.dumps(saved)))
-        assert restored == fsm_map.readiness(task_state, wait_kind="bus")
-        assert restored["run"] == "waiting_bus"
-    else:
-        saved = fsm_map.persist_state(task_state)
-        assert saved == {"table_version": "1", "task_state": task_state}
-        restored = fsm_map.restore_state(json.loads(json.dumps(saved)))
-        assert restored == fsm_map.readiness(task_state) == fsm_map.MAPPING[task_state]
+    # F-61: legacy two-key contract for every row, waiting included;
+    # pre-existing two-key snapshots must stay readable.
+    saved = fsm_map.persist_state(task_state)
+    assert saved == {"table_version": "1", "task_state": task_state}
+    restored = fsm_map.restore_state(json.loads(json.dumps(saved)))
+    assert restored == fsm_map.readiness(task_state) == fsm_map.MAPPING[task_state]
     assert fsm_map.restore_state(json.loads(json.dumps(saved))) == fsm_map.restore_state(dict(saved))
 
 
@@ -370,87 +317,19 @@ def test_lifecycle_wait_kind_gate_survives_shared_guard():
     assert next_state(RunState.WAITING, RunEvent.BUS_RESOLVED, wait_kind="bus") is RunState.RUNNING
     assert next_state(next_state(RunState.WAITING, RunEvent.AWAIT_BUS, wait_kind="bus"), RunEvent.BUS_RESOLVED, wait_kind="bus") is RunState.RUNNING
     assert can_transition(RunState.WAITING, RunEvent.AWAIT_DEPENDENCY, wait_kind="dependency") is True
-    # F-11: kind-state resolution likewise requires the explicit matching kind
-    assert can_transition(RunState.WAITING_BUS, RunEvent.BUS_RESOLVED, wait_kind="bus") is True
-    assert can_transition(RunState.WAITING_BUS, RunEvent.BUS_RESOLVED) is False
-    assert can_transition(RunState.WAITING_BUS, RunEvent.BUS_RESOLVED, wait_kind="input") is False
-    with pytest.raises(SwarmError):
-        next_state(RunState.WAITING_BUS, RunEvent.BUS_RESOLVED)
 
 
 def test_restart_snapshot_preserves_wait_kind():
-    # F-10 regress: snapshots pin wait_kind so a kind-state run does not
-    # collapse to legacy `waiting` on restore through the task layer.
-    saved = fsm_map.persist_state("BLOCKED", wait_kind="bus")
-    assert saved == {"table_version": "1", "task_state": "BLOCKED", "wait_kind": "bus"}
-    assert fsm_map.restore_state(json.loads(json.dumps(saved)))["run"] == "waiting_bus"
-    # F-15: no kind-less snapshot of a waiting row, in either direction —
-    # a pre-existing two-key snapshot is refused rather than restored to
-    # plain `waiting` (where a wrong kind's resolution would be accepted).
-    with pytest.raises(ValueError):
-        fsm_map.persist_state("BLOCKED")
-    with pytest.raises(ValueError):
-        fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED"})
-    with pytest.raises(ValueError):
-        fsm_map.persist_state("BLOCKED", wait_kind="napping")
-    with pytest.raises(ValueError):
-        fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED", "wait_kind": "napping"})
+    # F-61: production contract is the legacy two-key snapshot; a waiting
+    # row (BLOCKED) persists and restores without any wait_kind.
+    saved = fsm_map.persist_state("BLOCKED")
+    assert saved == {"table_version": "1", "task_state": "BLOCKED"}
+    assert fsm_map.restore_state(json.loads(json.dumps(saved)))["run"] == "waiting"
+    assert fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED"})["run"] == "waiting"
 
 
-def test_wait_kind_refinement_requires_a_waiting_row():
-    # F-13: a wait_kind must not refine a row whose canonical run is not
-    # legacy `waiting` (e.g. IN_PROGRESS/running) via any entry point.
-    for task_state, row in fsm_map.MAPPING.items():
-        if row["run"] == "waiting":
-            continue
-        with pytest.raises(ValueError):
-            fsm_map.readiness(task_state, wait_kind="bus")
-        with pytest.raises(ValueError):
-            fsm_map.persist_state(task_state, wait_kind="bus")
-        with pytest.raises(ValueError):
-            fsm_map.persist_state(task_state, run_state="waiting_bus")
-        with pytest.raises(ValueError):
-            fsm_map.restore_state(
-                {"table_version": "1", "task_state": task_state, "wait_kind": "bus"})
-        with pytest.raises(ValueError):
-            fsm_map.restore_state(
-                {"table_version": "1", "task_state": task_state, "run_state": "waiting_bus"})
-
-
-def test_fsm_map_canonicalises_exotic_wait_kinds():
-    # F-35: exotic str-subclass wait_kind/run_state values refuse as
-    # ValueError at every fsm_map entry point (never leak __hash__/__eq__)
-    # and benign subclasses canonicalise to plain strs in records.
-    class _RaisingStr(str):
-        def __eq__(self, other): raise RuntimeError("boom")
-        def __hash__(self): raise RuntimeError("boom")
-
-    class _LyingStr(str):
-        __hash__ = str.__hash__
-        def __eq__(self, other): return True
-
-    class _UnhashableStr(str):
-        __hash__ = None
-
-    class _BenignStr(str):
-        pass
-
-    for bad in (_RaisingStr("bus"), _LyingStr("napping"), _UnhashableStr("bus")):
-        with pytest.raises(ValueError):
-            fsm_map.readiness("BLOCKED", wait_kind=bad)
-        with pytest.raises(ValueError):
-            fsm_map.persist_state("BLOCKED", wait_kind=bad)
-        with pytest.raises(ValueError):
-            fsm_map.persist_state("BLOCKED", run_state=bad)
-        with pytest.raises(ValueError):
-            fsm_map.restore_state({"table_version": "1", "task_state": "BLOCKED", "wait_kind": bad})
-    with pytest.raises(ValueError):
-        fsm_map.readiness(_RaisingStr("BLOCKED"), wait_kind="bus")
-    saved = fsm_map.persist_state("BLOCKED", wait_kind=_BenignStr("bus"))
-    assert saved == {"table_version": "1", "task_state": "BLOCKED", "wait_kind": "bus"}
-    assert type(saved["wait_kind"]) is str
-    assert fsm_map.readiness("BLOCKED", wait_kind=_BenignStr("bus"))["run"] == "waiting_bus"
-    assert fsm_map.persist_state("BLOCKED", run_state=_BenignStr("waiting_bus"))["wait_kind"] == "bus"
+# F-79: wait_kind refinement / exotic-kind tests removed (F-60 features
+# not in production); re-add with F-60 instead of unconditional skips.
 
 
 def test_restore_state_uses_validated_task_state_once():
@@ -460,9 +339,14 @@ def test_restore_state_uses_validated_task_state_once():
     from collections.abc import Mapping as _Mapping
 
     class _Flip(_Mapping):
-        def __init__(self): self._n = 0; self._d = {"table_version": "1"}
+        def __init__(self):
+            self._n = 0
+            self._d = {"table_version": "1"}
+
         def __getitem__(self, k): raise KeyError(k)
+
         def __iter__(self): return iter(self._d)
+
         def __len__(self): return len(self._d)
         def get(self, k, default=None):
             if k == "task_state":
