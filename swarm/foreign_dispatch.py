@@ -349,10 +349,9 @@ MAX_RECEIVE_IDENTITY_CHARS = 256
 #: many seconds beyond the receiver's clock is refused.
 MAX_DEADLINE_HORIZON_S = float(MAX_TTL_S)
 
-#: Cap on still-live timed-out workers that may be abandoned (slot
-#: overwritten) once ``abandon_grace_s`` has elapsed since detachment
-#: (see ``receive``). Beyond the cap, admission is refused fail-closed
-#: until an abandoned worker exits.
+#: Retained for constructor compatibility only: a still-live worker
+#: is NEVER abandoned/overwritten (see ``receive``), so this cap no
+#: longer gates admission.
 MAX_ABANDONED_WORKERS = 1
 
 #: Pre-authentication work budget, PER CALLER when the transport
@@ -364,9 +363,9 @@ MAX_ABANDONED_WORKERS = 1
 #: known pair with a bad signature and drain that pair's bucket, and
 #: the cheap-refusal degradation would then refuse valid envelopes
 #: for the targeted pair (starvation within the pair). Instead,
-#: with no caller identity the known-pair verification always runs
-#: (its work is bounded per call) and its result is never refused
-#: for bucket exhaustion; with a caller identity the bucket is keyed
+#: with no caller identity the known-pair verification is charged
+#: to one shared global bucket (bounded total work per call-rate;
+#: admitted dispatches refund); with a caller identity the bucket is keyed
 #: by that caller (transport-authenticated peer), so one caller's
 #: flood cannot starve a different caller, and a caller's own
 #: bucket refills over time. Unknown/malformed envelopes run the
@@ -1181,7 +1180,6 @@ class ForeignReceiver:
         self._active_detached = False
         self._active_detached_at: float | None = None
         self._active_detached_monotonic: float | None = None
-        self._abandoned_workers: set[threading.Thread] = set()
         # Logical idempotency keys of timed-out dispatches whose result was
         # discarded while the worker may still commit: key -> expiry (receiver clock).
         self._timed_out_keys: dict[str, float] = {}
@@ -1257,7 +1255,12 @@ class ForeignReceiver:
             expected = hmac.new(secret, message, hashlib.sha256).hexdigest()
         except Exception:  # noqa: BLE001 - dummy work
             expected = hmac.new(secret, b"foreign-dispatch-refusal", hashlib.sha256).hexdigest()
-        hmac.compare_digest(expected, signature if isinstance(signature, str) else expected)
+        try:
+            hmac.compare_digest(expected, signature if isinstance(signature, str) else expected)
+        except TypeError:
+            # Non-ASCII str signatures are rejected by compare_digest;
+            # dummy work must never raise TypeError instead of refusing.
+            hmac.compare_digest(expected, expected)
 
     def _now(self) -> float:
         try:
@@ -1278,11 +1281,14 @@ class ForeignReceiver:
         Refusals are typed and pre-dispatch (the capability is untouched).
         The capability runs on a daemon worker bounded by the deadline:
         on timeout cancel is set and ``E-TIMEOUT`` is raised promptly.
-        A timed-out still-live worker blocks admission only until
-        ``abandon_grace_s`` after detachment; then it is moved to the
-        abandoned set (capped by ``max_abandoned_workers``) and its slot
-        overwritten, so a permanently hanging capability cannot brick
-        the receiver. For capabilities that cannot receive an
+        A timed-out still-live worker blocks admission until it
+        exits: it is never abandoned/overwritten while alive
+        (``abandon_grace_s``/``max_abandoned_workers`` are retained
+        for compatibility and do not admit concurrent dispatches),
+        because a concurrent dispatch would race the zombie against
+        the same capability/external state. A permanently hanging
+        capability therefore blocks the receiver until it exits.
+        For capabilities that cannot receive an
         idempotency key (<4 args), a fresh-deadline retry of the same
         logical dispatch after a discarded timeout is refused
         ``E-CAPACITY`` until the retained key expires (see
@@ -1327,16 +1333,18 @@ class ForeignReceiver:
                 dummy = hmac.new(_DUMMY_SECRET, b"foreign-dispatch-refusal", hashlib.sha256).digest()
                 hmac.compare_digest(dummy, dummy)
             raise ForeignAuthError(_refusal)
-        if _caller_key is not None:
-            # Per-caller only: this caller's flood degrades its own calls;
-            # a different (valid) caller is unaffected. No caller -> always
-            # verify (bounded work), so a bad-signature flood claiming this
-            # pair cannot starve valid envelopes for the pair.
-            if not self._consume_preauth_token(_caller_key):
-                dummy = hmac.new(secret, b"foreign-dispatch-refusal", hashlib.sha256).digest()
-                hmac.compare_digest(dummy, dummy)
-                raise ForeignAuthError(_refusal)
-            _token_charged = True
+        # Charge the per-caller bucket, or the shared global bucket
+        # when no caller identity is supplied: without a charge here
+        # an unauthenticated peer naming a valid pair could force
+        # unlimited maximum-bound verification work per call. A
+        # different caller is unaffected by one caller's flood; an
+        # anonymous flood can degrade anonymous calls (fail-closed)
+        # until tokens refill, and admitted dispatches refund.
+        if not self._consume_preauth_token(_bucket_key):
+            dummy = hmac.new(secret, b"foreign-dispatch-refusal", hashlib.sha256).digest()
+            hmac.compare_digest(dummy, dummy)
+            raise ForeignAuthError(_refusal)
+        _token_charged = True
         try:
             deadline = _deadline_epoch(raw_deadline)
             _check_payload_bounds(raw_payload)
@@ -1398,17 +1406,12 @@ class ForeignReceiver:
         # (detached) zombie blocks only while alive; once dead it is
         # overwritten here.
         # A hung capability (2-arg ones get no cancel event) blocks all
-        # sources, but only until abandon_grace_s after it was detached on
-        # timeout; after that its slot is abandoned and overwritten (the
-        # zombie keeps only its own deepcopy/outcome). This bounds the
-        # denial a single validly signed hang can cause.
+        # sources until it exits; it is never overwritten while alive,
+        # so no concurrent dispatch can race its side effects.
         with _GLOBAL_REPLAY_LOCK, self._worker_lock:
-            self._abandoned_workers = {t for t in self._abandoned_workers if t.is_alive()}
             # Replay check FIRST (O(1) membership): refusing a seen
-            # signature must not mutate abandon accounting (adding the
-            # still-active worker to _abandoned_workers and then raising
-            # would double-count it on the next admission and brick the
-            # receiver), nor trigger a store scan.
+            # signature must not mutate worker accounting nor trigger
+            # a store scan.
             if signature in self._seen_signatures:
                 raise ForeignAuthError(_refusal)
             # Amortized prune + bounded retention: the full expired-entry
@@ -1441,6 +1444,14 @@ class ForeignReceiver:
                 raise SwarmError(ErrorCode.E_CAPACITY,
                                  "ForeignReceiver: replay store capacity exhausted; "
                                  "refusing a concurrent dispatch that could race it")
+            # A still-live worker is never abandoned/overwritten: refuse
+            # BEFORE claim() so a claim refusal/exception mutates no
+            # worker accounting and consumes no signature.
+            _active = self._active_worker
+            if _active is not None and (_active.is_alive() or not self._active_detached):
+                raise SwarmError(ErrorCode.E_CAPACITY,
+                                 "ForeignReceiver: a previous capability is still running; "
+                                 "refusing a concurrent dispatch that could race it")
             # F-79: <4-arg capabilities cannot dedup a discarded-timeout
             # retry themselves, so refuse the same logical dispatch here.
             _logical_key = _idempotency_key_for(source, operation, payload)
@@ -1451,22 +1462,7 @@ class ForeignReceiver:
                     raise SwarmError(ErrorCode.E_CAPACITY,
                                      "ForeignReceiver: identical dispatch already timed out with a discarded "
                                      "result; refusing a fresh-deadline retry that could duplicate its side effects")
-            active = self._active_worker
-            if active is not None and (active.is_alive() or not self._active_detached):
-                _abandon = False
-                if active.is_alive() and self._active_detached:
-                    _det_mono = self._active_detached_monotonic
-                    _elapsed = (time.monotonic() - _det_mono) if _det_mono is not None else (
-                        now - self._active_detached_at if self._active_detached_at is not None else 0.0)
-                    if _elapsed >= self._abandon_grace_s:
-                        self._abandoned_workers = {t for t in self._abandoned_workers if t.is_alive()}
-                        if len(self._abandoned_workers) < self._max_abandoned_workers:
-                            self._abandoned_workers.add(active)
-                            _abandon = True
-                if not _abandon:
-                    raise SwarmError(ErrorCode.E_CAPACITY,
-                                     "ForeignReceiver: a previous capability is still running; "
-                                     "refusing a concurrent dispatch that could race it")
+            # (Live-worker refusal above runs before claim().)
             # Consume signature atomically at admission: durable stores use
             # atomic claim (cross-process), mappings use setitem under lock.
             _claim = getattr(self._seen_signatures, "claim", None)

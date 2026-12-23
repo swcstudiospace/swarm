@@ -35,6 +35,7 @@ def _make(capability, *, allowed=None, clock=None, **kw) -> fd.ForeignReceiver:
     allowed = {"realm-host": {"lane.attach", "checkpoint.pair"}} if allowed is None else allowed
     secrets = kw.pop("secrets", {src: SECRET for src in allowed})
     kw.setdefault("replay_store", {})
+    kw.setdefault("allow_ephemeral_replay_store", True)
     return fd.ForeignReceiver(allowed=allowed, capability=capability, secrets=secrets,
                              clock=(lambda: NOW) if clock is None else clock, **kw)
 
@@ -864,9 +865,9 @@ def test_preauth_flood_of_one_pair_does_not_starve_other_pair():
     bad["signature"] = "0" * 64
     for _ in range(20):
         with pytest.raises(fd.ForeignAuthError):
-            recv.receive(dict(bad))
-    # lane.attach bucket drained, checkpoint.pair bucket untouched (F-68).
-    assert recv.receive(_envelope(operation="checkpoint.pair"))["status"] == "completed"
+            recv.receive(dict(bad), caller="flood-caller")
+    # Flooding caller's bucket drained; a different caller is untouched.
+    assert recv.receive(_envelope(operation="checkpoint.pair"), caller="good-caller")["status"] == "completed"
 
 
 def test_concurrent_shared_store_same_envelope_executes_once():
@@ -948,3 +949,71 @@ def test_durable_replay_store_setitem_upserts_and_mapping_ops(tmp_path):
         assert again["sig-c"] == 123.0
     finally:
         again.close()
+
+
+def test_non_ascii_signature_refused_auth_not_typeerror():
+    cap = FixtureCapability()
+    recv = _receiver(cap)
+    env = _envelope()
+    env["signature"] = "é" * 64
+    with pytest.raises(fd.ForeignAuthError):
+        recv.receive(env)
+    malformed = {"source": "realm-host", "signature": "é" * 64}
+    with pytest.raises(fd.ForeignAuthError):
+        recv.receive(malformed)
+    assert cap.calls == []
+
+
+def test_claim_capacity_refusal_leaves_signature_and_receiver_recoverable():
+    class FlakyStore(dict):
+        fail_next = False
+
+        def claim(self, signature, deadline, max_entries=None):
+            if self.fail_next:
+                self.fail_next = False
+                raise SwarmError(ErrorCode.E_CAPACITY, "cross-process claim at capacity")
+            if signature in self:
+                return False
+            self[signature] = float(deadline)
+            return True
+
+    release = threading.Event()
+    entered = threading.Event()
+    calls = {"n": 0}
+    lock = threading.Lock()
+
+    def stubborn(op, payload, cancel):
+        with lock:
+            calls["n"] += 1
+            first = calls["n"] == 1
+        if first:
+            entered.set()
+            release.wait(5.0)
+        return {"ok": True}
+
+    store = FlakyStore()
+    recv = _make(stubborn, allowed={"realm-host": {"lane.attach"}}, clock=time.time, replay_store=store)
+    try:
+        with pytest.raises(fd.ForeignTimeoutError):
+            recv.receive(_envelope(deadline=time.time() + 0.05))
+        assert entered.wait(1.0)
+        fresh = _envelope(payload={"lane": "fresh"}, deadline=time.time() + 30.0)
+        with pytest.raises(SwarmError) as ei:  # live zombie: refused before claim
+            recv.receive(fresh)
+        _assert_code(ei.value, ErrorCode.E_CAPACITY)
+        assert not store.fail_next  # live-worker refusal precedes claim()
+        release.set()
+        store.fail_next = True  # next real claim fails cross-process style
+        for _ in range(100):
+            try:
+                recv.receive(fresh)
+                break
+            except SwarmError as exc:
+                if exc.code != ErrorCode.E_CAPACITY:
+                    raise
+                time.sleep(0.02)
+        else:
+            raise AssertionError("receiver never recovered after claim capacity refusal")
+        assert fresh["signature"] in store
+    finally:
+        release.set()
