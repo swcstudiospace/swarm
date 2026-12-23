@@ -363,9 +363,10 @@ MAX_ABANDONED_WORKERS = 4
 #: known pair with a bad signature and drain that pair's bucket, and
 #: the cheap-refusal degradation would then refuse valid envelopes
 #: for the targeted pair (starvation within the pair). Instead,
-#: with no caller identity the known-pair verification is charged
-#: to one shared global bucket (bounded total work per call-rate;
-#: admitted dispatches refund); with a caller identity the bucket is keyed
+#: with no caller identity known-pair verification is never gated
+#: by a bucket (a per-pair bucket is accounting only, so a bad-
+#: signature flood cannot starve legitimate anonymous envelopes
+#: for that pair); with a caller identity the bucket is keyed
 #: by that caller (transport-authenticated peer), so one caller's
 #: flood cannot starve a different caller, and a caller's own
 #: bucket refills over time. Unknown/malformed envelopes run the
@@ -1111,31 +1112,41 @@ class ForeignReceiver:
         frozen: dict[str, frozenset[str]] = {}
         for source, operations in allowed.items():
             if not isinstance(source, str) or not source.strip():
-                raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: allowlist source must be a non-empty string, got {source!r}")
+                raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: allowlist source must be a non-empty string, got {_safe_desc(source)}")
             stripped_source = source.strip()
             if stripped_source in frozen:
                 # Two keys differing only by surrounding whitespace would
                 # silently overwrite each other in the frozen allowlist.
                 raise SwarmError(ErrorCode.E_INPUT,
-                                 f"ForeignReceiver: duplicate allowlist source after stripping whitespace: {source!r}")
+                                 f"ForeignReceiver: duplicate allowlist source after stripping whitespace: {_safe_desc(source)}")
             if isinstance(operations, (str, bytes)) or not isinstance(operations, Collection):
-                raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: operations for {source!r} must be a collection of strings, got {operations!r}")
+                raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: operations for {_safe_desc(source)} must be a collection of strings, got {_safe_desc(operations)}")
             ops: set[str] = set()
             for operation in operations:
                 if not isinstance(operation, str) or not operation.strip():
-                    raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: allowlisted operation must be a non-empty string, got {operation!r}")
+                    raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: allowlisted operation must be a non-empty string, got {_safe_desc(operation)}")
                 ops.add(operation.strip())
             frozen[stripped_source] = frozenset(ops)
         if not callable(capability):
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: capability must be callable")
         if clock is not None and not callable(clock):
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: clock must be callable")
-        if isinstance(max_deadline_s, bool) or not isinstance(max_deadline_s, (int, float)) \
-                or not math.isfinite(float(max_deadline_s)) or float(max_deadline_s) <= 0:
-            raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: max_deadline_s must be a positive finite number, got {max_deadline_s!r}")
-        if isinstance(abandon_grace_s, bool) or not isinstance(abandon_grace_s, (int, float)) \
-                or not math.isfinite(float(abandon_grace_s)) or float(abandon_grace_s) < 0:
-            raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: abandon_grace_s must be a non-negative finite number")
+
+        def _finite_float(value: Any) -> float | None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            try:
+                converted = float(value)
+            except OverflowError:
+                return None
+            return converted if math.isfinite(converted) else None
+
+        _max_deadline_f = _finite_float(max_deadline_s)
+        if _max_deadline_f is None or _max_deadline_f <= 0:
+            raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: max_deadline_s must be a positive finite number, got {_safe_desc(max_deadline_s)}")
+        _abandon_grace_f = _finite_float(abandon_grace_s)
+        if _abandon_grace_f is None or _abandon_grace_f < 0:
+            raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: abandon_grace_s must be a non-negative finite number, got {_safe_desc(abandon_grace_s)}")
         if isinstance(max_abandoned_workers, bool) or not isinstance(max_abandoned_workers, int) or max_abandoned_workers < 0:
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: max_abandoned_workers must be a non-negative int")
         if max_replay_entries is None:
@@ -1148,11 +1159,11 @@ class ForeignReceiver:
         frozen_secrets: dict[str, bytes] = {}
         for source, secret in secrets.items():
             if not isinstance(source, str) or not source.strip():
-                raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: secret source must be a non-empty string, got {source!r}")
+                raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: secret source must be a non-empty string, got {_safe_desc(source)}")
             stripped_source = source.strip()
             if stripped_source in frozen_secrets:
                 raise SwarmError(ErrorCode.E_INPUT,
-                                 f"ForeignReceiver: duplicate secret source after stripping whitespace: {source!r}")
+                                 f"ForeignReceiver: duplicate secret source after stripping whitespace: {_safe_desc(source)}")
             frozen_secrets[stripped_source] = _secret_bytes(secret)
         if set(frozen_secrets) != set(frozen):
             raise SwarmError(ErrorCode.E_INPUT,
@@ -1189,8 +1200,7 @@ class ForeignReceiver:
         self._active_detached_monotonic: float | None = None
         # Logical idempotency keys of timed-out dispatches whose result was
         # discarded while the worker may still commit: key -> expiry (receiver clock).
-        # For <4-arg capabilities (no key reaches the capability) the entry
-        # never expires: at-most-once refusal of that logical dispatch.
+        # Entries expire at deadline+max_deadline_s and are pruned at admission.
         self._timed_out_keys: dict[str, float] = {}
         self._timed_out_workers: dict[str, threading.Thread] = {}
         self._abandoned_workers: list[threading.Thread] = []
@@ -1379,9 +1389,13 @@ class ForeignReceiver:
         _bucket_key = _caller_key or ("pair", hashlib.sha256(
             f"{source}\x00{operation}".encode("utf-8")).hexdigest()[:32])
         _token_charged, _bucket_key = self._consume_preauth_token(_bucket_key)
-        if not _token_charged:
-            # Bucket empty: cheap generic refusal (no bounds/freeze/HMAC
-            # work) so a flooder cannot force unlimited verification cost.
+        if not _token_charged and _caller_key is not None:
+            # Caller bucket empty: cheap generic refusal (no bounds/freeze/
+            # HMAC work) so a flooding transport-authenticated caller cannot
+            # force unlimited verification cost. Anonymous (caller=None)
+            # calls are NEVER gated here: the per-pair bucket is accounting
+            # only, otherwise a bad-signature flood would starve legitimate
+            # anonymous envelopes for that pair indefinitely.
             raise ForeignAuthError(_refusal)
         try:
             deadline = _deadline_epoch(raw_deadline)
@@ -1511,6 +1525,8 @@ class ForeignReceiver:
             _logical_key = _idempotency_key_for(source, operation, payload)
             for _k in [k for k, w in self._timed_out_workers.items() if not w.is_alive()]:
                 del self._timed_out_workers[_k]
+            for _k in [k for k, exp in self._timed_out_keys.items() if exp <= now]:
+                del self._timed_out_keys[_k]
             if _logical_key in self._timed_out_workers:
                 raise SwarmError(ErrorCode.E_CAPACITY,
                                  "ForeignReceiver: identical dispatch already timed out and its worker "
@@ -1612,8 +1628,7 @@ class ForeignReceiver:
                     try:
                         _tk = _idempotency_key_for(source, operation, payload)
                         self._timed_out_workers[_tk] = worker
-                        self._timed_out_keys[_tk] = (math.inf if not self._accepts_idempotency
-                                                     else float(deadline) + self._max_deadline_s)
+                        self._timed_out_keys[_tk] = float(deadline) + self._max_deadline_s
                     except Exception:  # noqa: BLE001
                         pass
                 if self._active_worker is worker:
@@ -1640,8 +1655,7 @@ class ForeignReceiver:
             with self._worker_lock:
                 _tk = _idempotency_key_for(source, operation, payload)
                 self._timed_out_workers[_tk] = worker
-                self._timed_out_keys[_tk] = (math.inf if not self._accepts_idempotency
-                                             else float(deadline) + self._max_deadline_s)
+                self._timed_out_keys[_tk] = float(deadline) + self._max_deadline_s
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise exc
             if isinstance(exc, SwarmError):

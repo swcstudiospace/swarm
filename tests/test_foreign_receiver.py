@@ -791,6 +791,61 @@ def test_bad_signature_burst_degrades_to_cheap_refusals(monkeypatch):
     assert cap.calls == []
 
 
+def test_anonymous_bad_signature_flood_does_not_starve_legit_envelope():
+    cap = FixtureCapability()
+    recv = _receiver(cap)
+    bad = _envelope()
+    bad["signature"] = "0" * 64
+    for _ in range(40):
+        with pytest.raises(fd.ForeignAuthError):
+            recv.receive(dict(bad))  # caller=None: per-pair bucket must not gate
+    assert recv.receive(_envelope())["status"] == "completed"
+    assert len(cap.calls) == 1
+
+
+def test_constructor_huge_int_inputs_raise_e_input_not_overflow_or_valueerror():
+    cap = FixtureCapability()
+    huge = 10 ** 5000
+    base = {"allowed": {"realm-host": {"lane.attach"}}, "capability": cap,
+            "secrets": {"realm-host": SECRET}, "clock": lambda: NOW,
+            "replay_store": {}, "allow_ephemeral_replay_store": True}
+    for override in (
+        {"max_deadline_s": huge},
+        {"abandon_grace_s": huge},
+        {"allowed": {huge: {"lane.attach"}}},
+        {"allowed": {"realm-host": huge}},
+        {"allowed": {"realm-host": {huge}}},
+    ):
+        with pytest.raises(SwarmError) as ei:
+            fd.ForeignReceiver(**{**base, **override})
+        _assert_code(ei, ErrorCode.E_INPUT)
+
+
+def test_timed_out_keys_expire_and_are_pruned_at_admission():
+    now = [NOW]
+    calls = {"n": 0}
+
+    def fault_once(op, payload):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("fault")
+        return {"ok": True}
+
+    recv = _make(fault_once, allowed={"realm-host": {"lane.attach"}},
+                 clock=lambda: now[0], max_deadline_s=10.0)
+    with pytest.raises(SwarmError) as ei:
+        recv.receive(_envelope(payload={"lane": "a"}, deadline=NOW + 5.0))
+    _assert_code(ei, ErrorCode.E_INTERNAL)
+    assert len(recv._timed_out_keys) == 1
+    # Before expiry (NOW+5+10) a fresh-deadline retry is refused.
+    with pytest.raises(SwarmError) as ei:
+        recv.receive(_envelope(payload={"lane": "a"}, deadline=NOW + 6.0))
+    _assert_code(ei, ErrorCode.E_CAPACITY)
+    now[0] = NOW + 20.0  # past stored expiry: pruned, retry admitted
+    assert recv.receive(_envelope(payload={"lane": "a"}, deadline=now[0] + 5.0))["status"] == "completed"
+    assert recv._timed_out_keys == {}
+
+
 # ---- Round-7 finding (F-61) ------------------------------------------------
 
 def test_replay_store_prune_scan_is_amortized_not_per_admission():

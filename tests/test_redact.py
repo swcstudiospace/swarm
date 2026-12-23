@@ -1575,13 +1575,24 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        # Warm up both sizes, then best-of-N: single-run timings are
-        # dominated by first-run/JIT/cache effects. No additive slack:
-        # it would hide early quadratic growth for the 250k case.
+        # Warm up both sizes, then interleaved symmetric best-of-5:
+        # equal run counts and interleaving remove count/load-drift bias
+        # between the two sizes on loaded or very fast runners.
         _best_seconds(small, 1)
         _best_seconds(big, 1)
-        t_small = _best_seconds(small, 5)
-        t_big = _best_seconds(big, 3)
+
+        def _timed(text):
+            import time as _time
+
+            started = _time.perf_counter()
+            redact_text(text)
+            return _time.perf_counter() - started
+
+        small_times, big_times = [], []
+        for _ in range(5):
+            small_times.append(_timed(small))
+            big_times.append(_timed(big))
+        t_small, t_big = min(small_times), min(big_times)
         out = redact_text(big)
         assert t_big < 10.0, (lead, unit, t_big)
         # Additive slack: a near-zero best t_small under load must not
