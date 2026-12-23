@@ -278,11 +278,14 @@ def test_enabled_mirror_keeps_the_password_off_argv_and_quotes_literals(monkeypa
         (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n")
         (tmp_path / name).chmod(0o755)
     (tmp_path / "pass").write_text("pw-only-in-env")
+    secrets = tmp_path / "secrets"; secrets.mkdir()
+    (secrets / "bridge.token").write_text("test-token")
     for key, value in {
         "SWARM_CONTINUUM_MIRROR": "1",
         "CONTINUUM_BENDSQL": str(tmp_path / "bendsql"),
         "CONTINUUM_PYTHON": str(tmp_path / "python"),
         "CONTINUUM_PASS_FILE": str(tmp_path / "pass"),
+        "CONTINUUM_SECRETS_DIR": str(secrets),
         "CONTINUUM_BRIDGE_TOKEN": "test-token",
     }.items():
         monkeypatch.setenv(key, value)
@@ -577,7 +580,8 @@ def test_bridge_token_not_consumed_and_forwarded_both_names(monkeypatch):
     monkeypatch.setattr(adapter.subprocess, "run", fake_run)
     adapter._bridge(["state", "g/n"])
     adapter._bridge(["state", "g/n"])
-    assert seen[0]["CONTINUUM_BRIDGE_TOKEN"] == "tok-1"
+    # F-1: adapter presents caller token only; expected name never set.
+    assert "CONTINUUM_BRIDGE_TOKEN" not in seen[0]
     assert seen[0]["CONTINUUM_BRIDGE_CALLER_TOKEN"] == "tok-1"
     assert seen[1]["CONTINUUM_BRIDGE_CALLER_TOKEN"] == "tok-1"
     assert adapter.__dict__.get("os") is None or True
@@ -615,14 +619,17 @@ def test_phase_land_seeds_verifier_receipt_first(monkeypatch):
         return {"mirrored": True, "state": "landed"}
     monkeypatch.setattr(adapter, "seed_receipt", fake_seed)
     monkeypatch.setattr(adapter, "_bridge_step", fake_step)
-    monkeypatch.setattr(adapter, "_land_receipt_resolves", lambda rid: True)
     digest = "a" * 64
+    # F-3: adapter never seeds; a pre-existing verifier receipt must resolve.
+    monkeypatch.setattr(adapter, "_phase_land_receipt",
+                        lambda rid, corr: {"resolves": True, "tool": "swarm-phase-verifier",
+                                           "caller": "swarm-phase-verifier", "correlation": corr,
+                                           "detail": f"digest {digest}"})
     to = row("passed", evidence={"verifier_digest": digest})
     result = adapter._mirror_phase(row("verification"), to,
                                    evidence_digest=digest)
     assert result["mirrored"] is True
-    assert seeded and seeded[0][1] == "swarm-phase-verifier"
-    assert seeded[0][3] == "corr-1"
+    assert seeded == []
     assert stepped[0]["type"] == "LAND"
 
 
@@ -686,9 +693,10 @@ def test_replay_candidates_validate_queued_path(tmp_path):
     home = tmp_path / "home"; home.mkdir()
     custom = home / "custom-phases.db"; custom.write_text("x")
     outside = tmp_path / "outside.db"; outside.write_text("x")
+    # F-4: queued store_path never honoured, even inside the home.
     got = adapter._replay_store_candidates(
         {"store_path": str(custom)}, home)
-    assert got[0] == custom.resolve()
+    assert got == [adapter._canonical_store(home)]
     got = adapter._replay_store_candidates(
         {"store_path": str(outside)}, home)
     assert custom.resolve() not in got and outside.resolve() not in got
@@ -720,3 +728,35 @@ def test_reworked_task_without_verdicts_since_has_no_evidence():
 def test_root_lockfile_pins_xstate():
     lock = json.loads((REPO / "package-lock.json").read_text())
     assert lock["packages"]["node_modules/xstate"]["version"] == "5.33.5"
+
+
+def test_reworked_zero_or_negative_verdicts_since_has_no_evidence():
+    for since in (0, 0.0, -5):
+        after = trow("DONE", attempt=2, rework_loops=1,
+                     notes_json={"result": {}, "verdicts_since": since})
+        assert adapter._task_receipt(after, None, None, trow("IN_PROGRESS")) is None
+
+
+def test_approval_marker_falls_through_after_consumption(monkeypatch):
+    monkeypatch.setattr(adapter, "_resolved_approval_marker",
+                        lambda v, c="", s="": v if v in (
+                            "ledger://receipts/r1", "ledger://receipts/r2") else "")
+    to = row("verification", evidence={"ruling_ref": "ledger://receipts/r1",
+                                       "gate_approval": "ledger://receipts/r2"})
+    assert adapter._phase_approval_marker(row("x"), to, None) == "ledger://receipts/r1"
+    assert adapter._phase_approval_marker(
+        row("x"), to, None, exclude={"ledger://receipts/r1"}) == "ledger://receipts/r2"
+    after = trow("IN_PROGRESS", notes_json={"ruling_ref": "ledger://receipts/r1",
+                                            "gate_approval": "ledger://receipts/r2"})
+    assert adapter._task_approval_marker(trow("ESCALATED"), after,
+                                         exclude={"ledger://receipts/r1"}) == "ledger://receipts/r2"
+
+
+def test_bridge_and_reconciler_bind_tool_to_node_kind_and_hyphen_delim():
+    bridge = (Path(adapter.__file__).parent / "continuum_bridge.mjs").read_text()
+    assert "tool !== 'swarm-phase-verifier'" in bridge
+    assert "tool !== 'swarm-task-gate-verdicts'" in bridge
+    assert "[^A-Za-z0-9._]" in bridge and "[^A-Za-z0-9._-]" not in bridge
+    assert "readSecretFile" in bridge and "process.env.CONTINUUM_BRIDGE_TOKEN;" not in bridge
+    rec = (Path(adapter.__file__).parent / "continuum_reconcile.py").read_text()
+    assert "_TOOL_CALLERS" in rec and "swarm-task-gate-verdicts" in rec

@@ -108,6 +108,12 @@ class PhaseStateStore:
                   updated_at TEXT NOT NULL, correlation_id TEXT NOT NULL
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS phase_transitions (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, phase_id TEXT NOT NULL,
+                  from_stage TEXT, to_stage TEXT, correlation_id TEXT, ts TEXT NOT NULL
+                )
+            """)
             conn.commit()
         finally:
             conn.close()
@@ -232,6 +238,18 @@ class PhaseStateStore:
             nxt["evidence"] = ev
         nxt["updated_at"] = _now()
         result = self.put_phase_state(nxt)
+        # F-4: log the episode so outbox replay can verify before->after.
+        try:
+            _c = self._conn()
+            try:
+                _c.execute("CREATE TABLE IF NOT EXISTS phase_transitions (id INTEGER PRIMARY KEY AUTOINCREMENT, phase_id TEXT NOT NULL, from_stage TEXT, to_stage TEXT, correlation_id TEXT, ts TEXT NOT NULL)")
+                _c.execute("INSERT INTO phase_transitions (phase_id, from_stage, to_stage, correlation_id, ts) VALUES (?,?,?,?,?)",
+                           (phase_id, from_state, to_stage, correlation_id, nxt["updated_at"]))
+                _c.commit()
+            finally:
+                _c.close()
+        except Exception:
+            pass
         from . import loop_contract
 
         guards = []

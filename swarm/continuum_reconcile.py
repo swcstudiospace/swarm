@@ -100,10 +100,24 @@ _ALLOWED_TOOLS = {"swarm-phase-verifier", "swarm-task-gate-verdicts", "swarm-rul
 _ALLOWED_OUTCOMES = {"passed", "pass", "ok", "approved", "done", "ruling"}
 
 
+def _sanitise(part: str) -> str:
+    out = []
+    for ch in str(part or ""):
+        out.append(ch if (ch.isalnum() and ch.isascii()) else f"-{ord(ch):04x}-")
+    return "".join(out) or "-0000-"
+
+
+_TOOL_CALLERS = {"swarm-phase-verifier": "swarm-phase-verifier",
+                 "swarm-task-gate-verdicts": "swarm-task-gate-verdicts",
+                 "swarm-ruling": "swarm-ruling"}
+
+
 def receipts_ok(node_id: str) -> bool:
-    """Every LAND ledger row's evidence_ref must resolve to a real
-    receipt with an allowed tool/outcome (F-10); nodes with no LAND
-    are trivially ok."""
+    """Every LAND ref must resolve exactly as bridge resolveEvidence
+    requires (F-8): tool bound to node kind, caller == tool, correlation
+    bound to graph, and the per-tool 64-hex/detail rule. A ruling receipt
+    never LANDs a swarm node."""
+    graph = node_id.split("/")[0] if node_id else ""
     rows = sql_rows(
         f"SELECT DISTINCT evidence_ref FROM continuum_transitions "
         f"WHERE node_id = {_lit(node_id)} AND event = 'LAND'")
@@ -112,18 +126,33 @@ def receipts_ok(node_id: str) -> bool:
             return False
         rid = ref[len("ledger://receipts/"):]
         found = sql_rows(
-            f"SELECT tool, outcome, detail FROM continuum_receipts "
+            f"SELECT tool, outcome, detail, caller, correlation_id FROM continuum_receipts "
             f"WHERE receipt_id = {_lit(rid)}")
-        if not found or found[0][0] not in _ALLOWED_TOOLS \
-                or found[0][1] not in _ALLOWED_OUTCOMES:
+        if not found:
             return False
-        # F-4: a phase-verifier receipt must cite the 64-hex digest its
-        # id binds (same rule as the bridge's resolveEvidence).
-        if found[0][0] == "swarm-phase-verifier":
-            import re as _re
-            dm = _re.search(r"([0-9a-f]{64})", found[0][2] if len(found[0]) > 2 else "")
+        tool, outcome = found[0][0], found[0][1]
+        detail = found[0][2] if len(found[0]) > 2 else ""
+        caller = found[0][3] if len(found[0]) > 3 else ""
+        correlation = found[0][4] if len(found[0]) > 4 else ""
+        if tool not in _ALLOWED_TOOLS or outcome not in _ALLOWED_OUTCOMES:
+            return False
+        if graph.startswith("swarm-phases-") and tool != "swarm-phase-verifier":
+            return False
+        if graph.startswith("swarm-tasks-") and tool != "swarm-task-gate-verdicts":
+            return False
+        if (graph.startswith("swarm-phases-") or graph.startswith("swarm-tasks-")) and tool == "swarm-ruling":
+            return False
+        if _TOOL_CALLERS.get(tool) and caller != _TOOL_CALLERS[tool]:
+            return False
+        for prefix in ("swarm-phases-", "swarm-tasks-"):
+            if graph.startswith(prefix) and _sanitise(correlation) != graph[len(prefix):]:
+                return False
+        if tool == "swarm-phase-verifier":
+            dm = re.search(r"([0-9a-f]{64})", detail or "")
             if not dm or not rid.endswith(dm.group(1)[:32]):
                 return False
+        if tool == "swarm-task-gate-verdicts" and not re.search(r"[0-9a-f]{64}", detail or ""):
+            return False
     return True
 
 

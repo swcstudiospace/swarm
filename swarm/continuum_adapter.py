@@ -245,34 +245,54 @@ def _resolved_approval_marker(value: Any, correlation_id: str = "",
     return v if _receipt_resolves(v, correlation_id, subject) else ""
 
 
-def _phase_approval_marker(from_row: dict, to_row: dict,
-                           ruling_ref: str | None) -> str:
-    """Approval evidence carried by the committed row itself: a
-    ledger receipt ref that resolves for this phase/correlation."""
+def _phase_approval_markers(from_row: dict, to_row: dict,
+                            ruling_ref: str | None) -> list[str]:
+    """All distinct resolving approval markers on the row, in key order (F-6)."""
     ev = _evidence_of(to_row)
     corr = to_row.get("correlation_id") or from_row.get("correlation_id") or ""
     subject = str(to_row.get("phase_id") or from_row.get("phase_id") or "")
+    out: list[str] = []
     for key in ("ruling_ref", "gate_approval", "approval_ref",
                 "approved_by", "human_approval"):
         marker = _resolved_approval_marker(ev.get(key), str(corr), subject)
-        if marker:
+        if marker and marker not in out:
+            out.append(marker)
+    marker = _resolved_approval_marker(ruling_ref, str(corr), subject)
+    if marker and marker not in out:
+        out.append(marker)
+    return out
+
+
+def _phase_approval_marker(from_row: dict, to_row: dict,
+                           ruling_ref: str | None, *, exclude=frozenset()) -> str:
+    """First resolving approval marker not in `exclude` (F-6 fall-through)."""
+    for marker in _phase_approval_markers(from_row, to_row, ruling_ref):
+        if marker not in exclude:
             return marker
-    return _resolved_approval_marker(ruling_ref, str(corr), subject)
+    return ""
 
 
-def _task_approval_marker(before: dict, after: dict) -> str:
-    """Approval evidence carried by the committed task row: a ledger
-    receipt ref that resolves for this task/correlation."""
+def _task_approval_markers(before: dict, after: dict) -> list[str]:
+    """All distinct resolving approval markers on the task row, in order (F-6)."""
     corr = str(after.get("correlation_id") or before.get("correlation_id") or "")
     subject = str(after.get("task_id") or before.get("task_id") or "")
+    out: list[str] = []
     for source in (after.get("notes_json") or {}, after):
         if not isinstance(source, dict):
             continue
         for key in ("ruling_ref", "gate_approval", "approval_ref",
                     "approved_by", "human_approval"):
             marker = _resolved_approval_marker(source.get(key), corr, subject)
-            if marker:
-                return marker
+            if marker and marker not in out:
+                out.append(marker)
+    return out
+
+
+def _task_approval_marker(before: dict, after: dict, *, exclude=frozenset()) -> str:
+    """First resolving marker not in `exclude` (F-6 fall-through)."""
+    for marker in _task_approval_markers(before, after):
+        if marker not in exclude:
+            return marker
     return ""
 
 
@@ -553,21 +573,30 @@ def _bridge(args: list[str], timeout: int = 60) -> tuple[int, dict, str]:
     # Never pop os.environ: this process is long-lived and one mirror
     # drive makes many bridge calls; consuming the token on the first
     # call starved every later create/step/seed in the same process.
-    token = os.environ.get("CONTINUUM_BRIDGE_TOKEN")
-    # The bridge expects the shared secret under CONTINUUM_BRIDGE_TOKEN
-    # and compares it with the presented CONTINUUM_BRIDGE_CALLER_TOKEN,
-    # so forward both names (same value) in the child env only. The
-    # bridge strips both names before spawning bendsql/python children.
+    # F-1: the bridge reads EXPECTED secrets only from operator token
+    # files; this adapter (inside the trusted swarm process) presents
+    # caller tokens only. Never set CONTINUUM_BRIDGE_TOKEN (the expected
+    # name) in the child env -- a direct invoker could do the same.
+    def _caller_token(caller_name: str, legacy_name: str) -> str:
+        v = os.environ.get(caller_name) or os.environ.get(legacy_name) or ""
+        if v:
+            return v
+        try:
+            from pathlib import Path as _P
+            f = _P(os.environ.get("CONTINUUM_SECRETS_DIR") or (_P.home() / ".continuum")) / "bridge.token"
+            return f.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
     env.pop("CONTINUUM_BRIDGE_TOKEN", None)
-    if token:  # bridge write modes fail closed without it (F-7)
-        env["CONTINUUM_BRIDGE_TOKEN"] = token
-        env["CONTINUUM_BRIDGE_CALLER_TOKEN"] = token
+    for _n in _TOOL_TOKEN_ENVS:
+        env.pop(_n, None)
+    caller = _caller_token("CONTINUUM_BRIDGE_CALLER_TOKEN", "CONTINUUM_BRIDGE_TOKEN")
+    if caller:
+        env["CONTINUUM_BRIDGE_CALLER_TOKEN"] = caller
     else:
         env.pop("CONTINUUM_BRIDGE_CALLER_TOKEN", None)
-    # Per-tool seed tokens (when configured): forward to the bridge
-    # under caller names; the bridge strips them before any child.
     for source, caller_name in _TOOL_TOKEN_ENVS.items():
-        value = os.environ.get(source)
+        value = os.environ.get(caller_name) or os.environ.get(source)
         if value:
             env[caller_name] = value
         else:
@@ -671,6 +700,24 @@ def _land_receipt_resolves(receipt_id: str) -> bool:
     except Exception:
         return False
     return code == 0 and payload.get("resolves") is True
+
+
+def _phase_land_receipt(receipt_id: str, corr: str) -> dict | None:
+    """Pre-existing independent phase-verifier receipt payload (F-3):
+    resolves, is tool/caller swarm-phase-verifier, bound to corr."""
+    if not receipt_id:
+        return None
+    try:
+        code, payload, _err = _bridge(["receipt", receipt_id])
+    except Exception:
+        return None
+    if code != 0 or not isinstance(payload, dict) or payload.get("resolves") is not True:
+        return None
+    if payload.get("tool") != "swarm-phase-verifier" or payload.get("caller") != "swarm-phase-verifier":
+        return None
+    if corr and payload.get("correlation") != corr:
+        return None
+    return payload
 
 
 def _state_from_payload(payload: Any) -> dict | None:
@@ -872,6 +919,11 @@ def _reread_phase_row(store_path: Any, queued_to_row: dict) -> dict | None:
         q_corr = queued_to_row.get("correlation_id")
         if q_corr and cur.get("correlation_id") != q_corr:
             return None
+        # F-4: queued to_row must equal the committed row on the fields
+        # the mirror consumes, not merely agree on stage.
+        for _k in ("verdict", "holds", "awaiting", "debt", "evidence"):
+            if _k in queued_to_row and queued_to_row.get(_k) != cur.get(_k):
+                return None
         return cur
     except Exception:
         return None
@@ -896,6 +948,9 @@ def _reread_task_row(store_path: Any, queued_after: dict) -> dict | None:
         q_corr = queued_after.get("correlation_id")
         if q_corr and cur.get("correlation_id") != q_corr:
             return None
+        for _k in ("attempt", "rework_loops"):
+            if _k in queued_after and queued_after.get(_k) != cur.get(_k):
+                return None
         return cur
     except Exception:
         return None
@@ -913,27 +968,59 @@ def _replay_store_candidates(entry: dict,
     phase stores / custom-named TaskStore DBs resolve), then the
     canonical tasks.db. Re-reads are read-only and must match the
     queued row, so an absent/forged path simply fails closed."""
-    # F-3/F-6: a queued store_path is caller-writable JSONL, so it is
-    # honoured only when validated -- resolved inside the outbox home
-    # (mirror_* derives that home from the live store's own directory,
-    # so legitimate phase/custom TaskStore DBs sit there) and an
-    # existing file. Anything else is ignored; the canonical store
-    # derived from outbox_dir is always a candidate.
-    canonical = _canonical_store(outbox_dir)
-    candidates: list[Path] = []
-    queued = entry.get("store_path") if isinstance(entry, dict) else None
-    if queued:
+    # F-4: queued store_path is caller-writable JSONL and is NEVER
+    # honoured -- a forged DB inside the swarm home must not supply
+    # verdict rows/notes. Only the canonical store beside the outbox
+    # (the live store's own tasks.db) is trusted on replay.
+    return [_canonical_store(outbox_dir)]
+
+
+def _task_transition_occurred(store_path: Any, before: dict, after: dict) -> bool:
+    """F-4: the queued before->after must be the task's latest logged
+    transition in the canonical store's transitions table."""
+    try:
+        db = Path(store_path)
+        if not db.exists():
+            return False
+        conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
         try:
-            q = Path(queued).resolve()
-            home = _outbox_path(outbox_dir).parent.resolve()
-            if q.is_file() and (q.parent == home
-                                or home in q.parents):
-                candidates.append(q)
-        except Exception:
-            pass
-    if canonical not in candidates:
-        candidates.append(canonical)
-    return candidates
+            row = conn.execute(
+                "SELECT from_state, to_state FROM transitions WHERE task_id=? ORDER BY id DESC LIMIT 1",
+                (after.get("task_id") or "",)).fetchone()
+        finally:
+            conn.close()
+        return bool(row) and row[0] == before.get("state") and row[1] == after.get("state")
+    except Exception:
+        return False
+
+
+def _phase_transition_occurred(store_path: Any, from_row: dict, to_row: dict) -> bool:
+    """F-4: queued from->to must match the latest phase_transitions
+    history row when present; otherwise fall back to a legal pair."""
+    try:
+        db = Path(store_path)
+        if db.exists():
+            conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
+            try:
+                has = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phase_transitions'").fetchone()
+                if has:
+                    row = conn.execute(
+                        "SELECT from_stage, to_stage FROM phase_transitions WHERE phase_id=? ORDER BY id DESC LIMIT 1",
+                        (to_row.get("phase_id") or "",)).fetchone()
+                    if row:
+                        return row[0] == from_row.get("stage") and row[1] == to_row.get("stage")
+            finally:
+                conn.close()
+    except Exception:
+        pass
+    frm, to = from_row.get("stage", ""), to_row.get("stage", "")
+    if frm == to:
+        return True  # holds-list change at unchanged stage
+    try:
+        from .scheduler_ports import LEGAL_TRANSITIONS
+        return (frm, to) in set(LEGAL_TRANSITIONS)
+    except Exception:
+        return False
 
 
 def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
@@ -953,10 +1040,10 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
             if current is not None:
                 store_path = candidate
                 break
-        if current is None:
+        if current is None or not _phase_transition_occurred(store_path, from_row, current):
             return {"mirrored": False, "refused": True,
                     "why": "outbox phase entry does not match committed "
-                           "phase_state on re-read"}
+                           "phase_state / logged transition on re-read (F-4)"}
         ev = current.get("evidence") or {}
         return _mirror_phase(from_row, current,
                              evidence_digest=ev.get("verifier_digest"),
@@ -975,10 +1062,10 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
             if current is not None:
                 store_path = candidate
                 break
-        if current is None:
+        if current is None or not _task_transition_occurred(store_path, before, current):
             return {"mirrored": False, "refused": True,
                     "why": "outbox task entry does not match committed "
-                           "task row on re-read"}
+                           "task row / logged transition on re-read (F-4)"}
         reason = entry.get("reason", "")
         return _mirror_task(before, current,
                             reason=reason if isinstance(reason, str) else "",
@@ -1103,11 +1190,10 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                         "why": step.get("why", ""), "node_id": node,
                         "driven": driven}
             if step.get("land"):
-                digest = evidence_digest or \
-                    (to_row.get("evidence") or {}).get("verifier_digest")
+                # F-3: bind ONLY to the committed row's digest; a caller
+                # argument alone never manufactures verifier evidence.
                 committed = (to_row.get("evidence") or {}).get("verifier_digest")
-                if committed and digest != committed:
-                    digest = committed  # bind to committed row, not caller arg (F-5)
+                digest = committed
                 if not _valid_digest(digest):
                     why = ("LAND refused: no valid verifier_digest "
                            "(64-hex) evidence for the passed verdict")
@@ -1125,25 +1211,32 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                     return {"mirrored": False, "refused": True,
                             "retryable": True, "why": why,
                             "node_id": node, "driven": driven}
-                receipt_id, detail = _phase_receipt(to_row, str(digest))
-                # Contract G1: the adapter seeds the verifier receipt
-                # citing the committed digest BEFORE the LAND (bridge
-                # enforces per-tool caller auth and rejects approval
-                # tools), then verifies it resolves before driving LAND.
-                seeded = seed_receipt(
-                    receipt_id, "swarm-phase-verifier", "passed", detail,
-                    correlation=str(to_row.get("correlation_id") or ""))
-                driven.append({"seed_receipt": receipt_id, "result": seeded})
-                if not _land_receipt_resolves(receipt_id):
-                    why = ("LAND refused: seeded phase-verifier receipt "
-                           "for verifier_digest does not resolve")
+                receipt_id, _detail = _phase_receipt(to_row, str(digest))
+                # F-3: NO self-seeding. The receipt must already exist,
+                # minted by the independent phase verifier, citing this
+                # digest and bound to this correlation; we only verify.
+                _corr = str(to_row.get("correlation_id") or "")
+                land_receipt = _phase_land_receipt(receipt_id, _corr)
+                if land_receipt is None or str(digest) not in str(land_receipt.get("detail") or ""):
+                    why = ("LAND refused: no pre-existing independent "
+                           "phase-verifier receipt for verifier_digest")
                     _adapter_log({"kind": "land_refusal", "node_id": node,
                                   "why": why}, outbox_dir)
                     return {"mirrored": False, "refused": True,
                             "retryable": True, "why": why,
                             "node_id": node, "driven": driven}
+                if to_row.get("stage") == "passed_with_recorded_debt":
+                    _norm = re.sub(r"[\s\"']", "", str(land_receipt.get("detail") or "")).lower()
+                    if "accepted_by=user" not in _norm:
+                        why = ("LAND refused: verifier receipt does not cite "
+                               "debt accepted_by=user")
+                        _adapter_log({"kind": "land_refusal", "node_id": node,
+                                      "why": why}, outbox_dir)
+                        return {"mirrored": False, "refused": True,
+                                "retryable": True, "why": why,
+                                "node_id": node, "driven": driven}
                 driven.append({"evidence_receipt": receipt_id,
-                               "detail": detail})
+                               "detail": str(land_receipt.get("detail") or "")})
                 event = {"type": "LAND",
                          "evidenceRef": f"ledger://receipts/{receipt_id}"}
                 result = _bridge_step(node, title, OWNER_PHASE, event)
@@ -1156,8 +1249,13 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
             event = step["event"]
             approval_marker = ""
             if event["type"] in ("GATE_APPROVE", "RESUME"):
-                approval_marker = ruling_note or _phase_approval_marker(
-                    from_row, to_row, ruling_ref)
+                # F-6: fall through to the next distinct marker once one
+                # is consumed instead of re-selecting it and refusing.
+                approval_marker = _phase_approval_marker(
+                    from_row, to_row, ruling_ref, exclude=consumed_approvals)
+                if approval_marker and ruling_note and approval_marker != ruling_note \
+                        and ruling_note not in consumed_approvals:
+                    approval_marker = ruling_note
                 if not approval_marker \
                         or approval_marker in consumed_approvals:
                     why = (f"{event['type']} refused: no unconsumed "
@@ -1251,7 +1349,7 @@ def _task_verdict_rows(store: Any, task_id: str,
 
 
 def _envelope_digests(rows: list[dict], correlation_id: str = "",
-                      since: float = 0.0,
+                      since: float | None = None,
                       required_gates: Any = ()) -> list[str]:
     """Digests of VERIFIED signed gate verdicts only (F12).
 
@@ -1286,8 +1384,9 @@ def _envelope_digests(rows: list[dict], correlation_id: str = "",
             continue
         if payload.get("verdict") not in ("pass", "waive"):
             continue
-        if since:
-            # F-6: missing/unparseable timestamps never pass a cut-off.
+        if since is not None:
+            # F-5/F-6: a present cut-off (including 0/negative) applies;
+            # missing/unparseable timestamps never pass it.
             try:
                 if float(payload.get("issued_at")) < since:  # type: ignore[arg-type]
                     continue
@@ -1340,6 +1439,11 @@ def _task_receipt_with_digests(after: dict, store: Any,
     except (TypeError, ValueError):
         since = 0.0
         have_since = False
+    # F-5: verdicts_since=0/negative is present-but-invalid, not a cut-off
+    # that passes everything; treat as no valid cut-off (reworked refuses).
+    if have_since and since <= 0:
+        have_since = False
+        since = 0.0
     if _task_reworked(after, before) and not have_since:
         return None  # F-6: no cut-off on a reworked task = no evidence
     required: list[str] = []
@@ -1349,7 +1453,7 @@ def _task_receipt_with_digests(after: dict, store: Any,
     except Exception:
         required = list((notes.get("gates") or []))
     rows = _task_verdict_rows(store, task_id, store_path)
-    digests = _envelope_digests(rows, corr, since, required)
+    digests = _envelope_digests(rows, corr, since if have_since else None, required)
     result = notes.get("result")
     binding = (f"transition {(before or {}).get('state', '')}->"
                f"{after.get('state', '')}; verdicts_since {since}; "
@@ -1484,7 +1588,8 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
             event = step["event"]
             task_marker = ""
             if event["type"] in ("GATE_APPROVE", "RESUME"):
-                task_marker = _task_approval_marker(before, after)
+                task_marker = _task_approval_marker(
+                    before, after, exclude=consumed_task_approvals)
                 if not task_marker \
                         or task_marker in consumed_task_approvals:
                     why = (f"{event['type']} refused: no unconsumed "

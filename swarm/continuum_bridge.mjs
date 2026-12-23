@@ -46,16 +46,21 @@ import { fileURLToPath } from 'node:url';
 // Token handling: capture the caller token, then strip both token names
 // from this process's environment so no child (bendsql/python publisher)
 // or /proc/<pid>/environ reader inherits the shared secret.
-const BRIDGE_TOKEN = process.env.CONTINUUM_BRIDGE_TOKEN;
+// F-1: expected secrets are read ONLY from operator-owned token files
+// (~/.continuum/*.token, or *_TOKEN_FILE overrides), never from the
+// invoker-supplied environment. A direct invoker can set every env pair
+// to equal strings; it cannot read the expected-secret files unless it
+// already holds the verifier/adapter credentials. Caller presentation
+// still arrives via CONTINUUM_BRIDGE_CALLER_* env (adapter forwards).
+function readSecretFile(p) { try { return readFileSync(p, 'utf8').trim(); } catch { return ''; } }
+const SECRETS_DIR = process.env.CONTINUUM_SECRETS_DIR || `${process.env.HOME}/.continuum`;
+const BRIDGE_TOKEN = readSecretFile(process.env.CONTINUUM_BRIDGE_TOKEN_FILE || `${SECRETS_DIR}/bridge.token`);
 const CALLER_TOKEN = process.env.CONTINUUM_BRIDGE_CALLER_TOKEN;
-// Per-tool seed tokens: when CONTINUUM_<TOOL>_TOKEN is configured for
-// the bridge, only a caller presenting that tool's token (forwarded by
-// the adapter as CONTINUUM_BRIDGE_CALLER_<TOOL>_TOKEN) may seed that
-// tool's receipts. Captured here and stripped from the environment.
+// Per-tool seed tokens, likewise file-backed expected secrets.
 const TOOL_SEED_TOKENS = {
-  'swarm-phase-verifier': process.env.CONTINUUM_PHASE_VERIFIER_TOKEN,
-  'swarm-task-gate-verdicts': process.env.CONTINUUM_TASK_VERDICT_TOKEN,
-  'swarm-ruling': process.env.CONTINUUM_RULING_TOKEN,
+  'swarm-phase-verifier': readSecretFile(process.env.CONTINUUM_PHASE_VERIFIER_TOKEN_FILE || `${SECRETS_DIR}/phase-verifier.token`),
+  'swarm-task-gate-verdicts': readSecretFile(process.env.CONTINUUM_TASK_VERDICT_TOKEN_FILE || `${SECRETS_DIR}/task-verdict.token`),
+  'swarm-ruling': readSecretFile(process.env.CONTINUUM_RULING_TOKEN_FILE || `${SECRETS_DIR}/ruling.token`),
 };
 const TOOL_CALLER_TOKENS = {
   'swarm-phase-verifier': process.env.CONTINUUM_BRIDGE_CALLER_PHASE_VERIFIER_TOKEN,
@@ -292,6 +297,13 @@ function resolveEvidence(ref, nodeId = '') {
   if (!rows.length) return null;
   const [id, tool, outcome, detail, caller, correlation] = rows[0];
   if (!RECEIPT_TOOLS.has(tool) || !RECEIPT_OUTCOMES.has(outcome)) return null;
+  // F-2: bind evidence tool to node kind; swarm-ruling never LANDs a swarm node.
+  {
+    const g = graphOf(nodeId ?? '');
+    if (g.startsWith('swarm-phases-') && tool !== 'swarm-phase-verifier') return null;
+    if (g.startsWith('swarm-tasks-') && tool !== 'swarm-task-gate-verdicts') return null;
+    if ((g.startsWith('swarm-phases-') || g.startsWith('swarm-tasks-')) && tool === 'swarm-ruling') return null;
+  }
   if (TOOL_CALLERS[tool] && (caller ?? '') !== TOOL_CALLERS[tool]) return null;
   if (tool === 'swarm-phase-verifier') {
     const dm = /([0-9a-f]{64})/.exec(detail ?? '');
@@ -323,7 +335,9 @@ function containsDelimitedToken(text, needle) {
   // inside '9.10'/'19.1', nor 'T1' inside 'T10'.
   if (!needle) return false;
   const esc = String(needle).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(?:^|[^A-Za-z0-9._-])${esc}(?![A-Za-z0-9._-])`).test(String(text ?? ''));
+  // F-7: '-' is a delimiter (sanitised ids are hyphen-joined), so a
+  // subject inside rcpt-...-<sanitised>-<digest> or 'phase-9.1' matches.
+  return new RegExp(`(?:^|[^A-Za-z0-9._])${esc}(?![A-Za-z0-9._])`).test(String(text ?? ''));
 }
 function resolveApproval(ref, expectedCorrelation = '', expectedSubject = '') {
   const row = receiptRow(ref);
