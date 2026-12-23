@@ -405,6 +405,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                 frm=before_states.get(key), to=new_state,
                 evidence=entry.get("evidence"),
                 gate_ref=entry.get("gate_ref"),
+                attempt=entry.get("attempt"),
                 guards=("workbook.evidence-required", "workbook.sequential-order")
                 if new_state in PASS_STATES else (),
             )

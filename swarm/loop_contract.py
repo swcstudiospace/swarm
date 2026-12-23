@@ -652,7 +652,8 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
                            ledger_key: str | None = None,
                            gate_ref: str | None = None,
                            evidence: Any = None,
-                           wait_kind: str | None = None) -> dict[str, Any]:
+                           wait_kind: str | None = None,
+                           attempt: Any = None) -> dict[str, Any]:
     """Build one F1 transition event. ``frm=None`` is an entry event
     (creation, not a transition — the fsm.py convention). The event
     pins the table's ``(version, digest)`` from the registry so a
@@ -683,6 +684,8 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
         ev["evidence"] = evidence
     if wait_kind is not None:
         ev["wait_kind"] = wait_kind
+    if attempt is not None:
+        ev["attempt"] = attempt
     return ev
 
 
@@ -765,8 +768,12 @@ def _load_wait_kind_key() -> bytes:
 
 def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any) -> str:
     key = _load_wait_kind_key()
-    msg = json.dumps({"entity_id": entity_id, "event": event, "wait_kind": wait_kind},
-                     sort_keys=True).encode("utf-8")
+    try:
+        msg = json.dumps({"entity_id": entity_id, "event": event, "wait_kind": wait_kind},
+                         sort_keys=True).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"wait-kind proof inputs are not JSON-serializable: {exc}") from exc
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
@@ -784,13 +791,13 @@ def _bounded_file_digest(path: Any) -> str | None:
         return None
     try:
         fd = os.open(str(path), os.O_RDONLY)
-    except OSError:
+    except (OSError, ValueError, TypeError):
         return None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_EVIDENCE_BYTES:
             return None
-        cache_key = (os.path.realpath(str(path)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        cache_key = (os.path.realpath(str(path)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
         cached = _EVIDENCE_DIGEST_CACHE.get(cache_key)
         if cached is not None:
             return cached
@@ -809,7 +816,7 @@ def _bounded_file_digest(path: Any) -> str | None:
             _EVIDENCE_DIGEST_CACHE.clear()
         _EVIDENCE_DIGEST_CACHE[cache_key] = digest
         return digest
-    except OSError:
+    except (OSError, ValueError, TypeError):
         return None
     finally:
         os.close(fd)
@@ -886,7 +893,7 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
             return False
         if _exp_step is not None and not _exact and str(payload.get("step_id") or "") != _exp_step:
             return False
-        if attempt is not None and (payload.get("attempt") is None or str(payload.get("attempt")) != str(attempt)):
+        if str(payload.get("attempt")) != str(attempt):
             return False
         if evidence.get("verifier_digest") and payload.get("verifier_digest") and str(evidence.get("verifier_digest")).removeprefix("sha256:").lower() != str(payload.get("verifier_digest")).removeprefix("sha256:").lower():
             return False
@@ -943,12 +950,17 @@ def _entity_gate_binding(entity_id: Any) -> tuple[str | None, str | None]:
 
 def _gate_fresh(env: dict[str, Any], payload: dict[str, Any], now: float | None,
                 max_age_s: float | None) -> bool:
-    now = time.time() if now is None else float(now)
+    if isinstance(now, bool) or isinstance(max_age_s, bool):
+        return False
     if not (isinstance(payload.get("issued_at"), (int, float)) and not isinstance(payload.get("issued_at"), bool)):
         return False
-    issued = float(payload["issued_at"])
-    limit = float(max_age_s) if max_age_s is not None else float(env.get("ttl_s") or 300)
-    age = now - issued
+    try:
+        now_f = time.time() if now is None else float(now)
+        issued = float(payload["issued_at"])
+        limit = float(max_age_s) if max_age_s is not None else float(env.get("ttl_s") or 300)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    age = now_f - issued
     return 0.0 <= age <= limit
 
 
@@ -972,7 +984,7 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
         return False
     gate = gate_ref.get("gate") or payload.get("gate")
     verdict = gate_ref.get("verdict") or payload.get("verdict")
-    if gate not in _KNOWN_GATES or verdict != "waive":
+    if not isinstance(gate, str) or gate not in _KNOWN_GATES or verdict != "waive":
         return False
     if not _gate_fresh(env, payload, now, max_age_s):
         return False
@@ -997,7 +1009,7 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
         return False
     if from_state is not None and (payload.get("from_state") is None or str(payload.get("from_state")) != str(from_state)):
         return False
-    if attempt is not None and (payload.get("attempt") is None or str(payload.get("attempt")) != str(attempt)):
+    if str(payload.get("attempt")) != str(attempt):
         return False
     try:
         from . import envelope
@@ -1010,10 +1022,14 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
 def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     proof = ev.get("evidence")
     entity = ev.get("entity") if isinstance(ev.get("entity"), dict) else {}
-    expected = _wait_kind_digest(entity.get("id"), ev.get("event"), required)
+    try:
+        expected = _wait_kind_digest(entity.get("id"), ev.get("event"), required)
+    except Exception:  # noqa: BLE001 - unserializable attacker fields attest nothing
+        return False
+    digest = proof.get("digest") if isinstance(proof, dict) else None
     return (isinstance(proof, dict) and proof.get("wait_kind") == required and bool(expected)
-            and isinstance(proof.get("digest"), str)
-            and hmac.compare_digest(str(proof.get("digest")), expected))
+            and isinstance(digest, str)
+            and hmac.compare_digest(digest.encode("utf-8"), expected.encode("ascii")))
 
 
 def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
@@ -1055,11 +1071,11 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
         )
     states = set(entry["states"])
     frm, to = ev.get("from"), ev.get("to")
-    if to not in states:
+    if not isinstance(to, str) or to not in states:
         raise SwarmError(ErrorCode.E_CONTRACT, f"loop event names unknown 'to' state {to!r} for {ev['table']}", table=str(ev["table"]))
     if frm is None:
         return  # entry event: creation, not a transition
-    if frm not in states:
+    if not isinstance(frm, str) or frm not in states:
         raise SwarmError(ErrorCode.E_CONTRACT, f"loop event names unknown 'from' state {frm!r} for {ev['table']}", table=str(ev["table"]))
     kind = entry["kind"]
     transitions = entry["transitions"]
@@ -1139,6 +1155,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                     gate_ref: str | None = None,
                     evidence: Any = None,
                     wait_kind: str | None = None,
+                    attempt: Any = None,
                     root: str | Path | None = None, state_dir: str | Path | None = None) -> dict[str, Any] | None:
     """Build, validate and emit one F1 transition event. Sink/registry
     build failures are fail-open (counted, ``None`` returned), but a
@@ -1159,7 +1176,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                                     frm=frm, to=to, event=event, graph_id=graph_id,
                                     correlation_id=correlation_id, guards=guards,
                                     ledger_key=_ledger_key(root, state_dir), gate_ref=gate_ref,
-                                    evidence=evidence, wait_kind=wait_kind)
+                                    evidence=evidence, wait_kind=wait_kind, attempt=attempt)
     except SwarmError:
         _dropped += 1
         raise  # fail-closed: build/table_entry contract errors surface like validate errors
@@ -1171,9 +1188,10 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
     except SwarmError:
         _dropped += 1
         raise  # fail-closed: the specific contract/guard error surfaces
-    except Exception:  # noqa: BLE001 - unexpected validation faults fail open
+    except Exception as exc:  # noqa: BLE001 - validation faults fail closed, never silently dropped
         _dropped += 1
-        return None
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
     _RING.append(ev)
     try:
         if _sink is None:
@@ -1219,7 +1237,8 @@ def evaluate_guard(name: str, context: dict[str, Any],
             return {"guard": name, "verdict": "pass",
                     "reason": f"state {state} does not require evidence"}
         if evidence_attested(context.get("evidence"),
-                             entity_id=context.get("entity_id") or context.get("step_key")):
+                             entity_id=context.get("entity_id") or context.get("step_key"),
+                             attempt=context.get("attempt")):
             return {"guard": name, "verdict": "pass", "reason": "evidence attested (digest/existing file)"}
         return {"guard": name, "verdict": "fail",
                 "reason": f"state {state} requires digest-attested or existing-file evidence"}

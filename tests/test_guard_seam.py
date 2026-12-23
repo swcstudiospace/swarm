@@ -463,3 +463,56 @@ def test_validate_registry_rejects_non_dict_guards():
     crafted["guards"] = ["quality"]
     with pytest.raises(SwarmError):
         loop_contract.validate_registry(crafted)
+
+
+def test_f56_f57_f58_fail_closed_and_attempt_bound(tmp_path):
+    import copy
+    import os
+
+    # F-56: forged ttl_s / non-ASCII digest / NUL path attest nothing, never leak.
+    forged_gate = loop_contract.mint_gate_attestation("quality", "waive", "s1", from_state="active")
+    forged_gate = copy.deepcopy(forged_gate)
+    forged_gate["envelope"]["ttl_s"] = "not-a-number"
+    assert loop_contract.gate_attested(forged_gate, entity_id="s1", from_state="active") is False
+    bad_wait = loop_contract.build_transition_event(
+        table="swarm.lifecycle", entity_kind="run", entity_id="r1",
+        frm="waiting", to="queued", event="deps_satisfied", wait_kind="dependency",
+        evidence={"wait_kind": "dependency", "digest": "é" * 64})
+    with pytest.raises(SwarmError):
+        loop_contract.validate_event(bad_wait)
+    nul_evidence = copy.deepcopy(_attested("s1"))
+    nul_evidence["path"] = "x\x00y"
+    assert loop_contract.evidence_attested(nul_evidence, entity_id="s1") is False
+    captured: list[dict] = []
+    loop_contract.set_sink(captured.append)
+    try:
+        with pytest.raises(SwarmError):
+            loop_contract.emit_transition(
+                table="swarm.lifecycle", entity_kind="run", entity_id="r1",
+                frm="waiting", to="queued", event="deps_satisfied", wait_kind="dependency",
+                evidence={"wait_kind": "dependency", "digest": "é" * 64})
+    finally:
+        loop_contract.set_sink(None)
+    assert captured == []
+    # F-57: same-size overwrite with restored mtime must not hit the stale cache.
+    p = tmp_path / "ev.txt"
+    p.write_bytes(b"aaaa")
+    attested = loop_contract.mint_evidence_attestation("s1", p, step_id="s1")
+    assert loop_contract.evidence_attested(attested, entity_id="s1") is True
+    st = p.stat()
+    p.write_bytes(b"bbbb")
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert loop_contract.evidence_attested(attested, entity_id="s1") is False
+    # F-58: an attempt-1 envelope does not replay without/with a different attempt.
+    ev1 = loop_contract.mint_evidence_attestation("s1", Path(__file__), step_id="s1", attempt=1)
+    with pytest.raises(SwarmError):
+        loop_contract.validate_event(loop_contract.build_transition_event(
+            table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+            frm="active", to="check-passed", evidence=ev1))
+    loop_contract.validate_event(loop_contract.build_transition_event(
+        table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+        frm="active", to="check-passed", evidence=ev1, attempt=1))
+    with pytest.raises(SwarmError):
+        loop_contract.validate_event(loop_contract.build_transition_event(
+            table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
+            frm="active", to="check-passed", evidence=ev1, attempt=2))
