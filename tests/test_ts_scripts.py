@@ -47,12 +47,25 @@ def test_orch_scorecard_v2_twin_and_python_target_exist():
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
 def test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed(tmp_path):
+    env = {**os.environ, "SWARM_DIR": str(tmp_path / ".swarm")}
+    # F-17/F-16: args must actually be forwarded to the Python target — run the
+    # Python script directly with the same argv and require identical JSON
+    # (status, projects from --workspace, summary, agent/script envelope).
+    args = ["--dry-run", "--json", "--workspace", "alpha=/tmp/alpha-ws"]
     twin_run = subprocess.run(
-        [BUN, str(ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts"), "--dry-run", "--json"],
-        cwd=ROOT, capture_output=True, text=True, env={**os.environ, "SWARM_DIR": str(tmp_path / ".swarm")},
+        [BUN, str(ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts"), *args],
+        cwd=ROOT, capture_output=True, text=True, env=env,
     )
     assert twin_run.returncode == 0, f"rc={twin_run.returncode}\n{twin_run.stderr[-800:]}\n{twin_run.stdout[-400:]}"
-    assert json.loads(twin_run.stdout)["status"] == "ok"
+    twin_data = json.loads(twin_run.stdout)
+    py_run = subprocess.run(
+        ["python3", str(ROOT / "scripts" / "orch_scorecard_v2.py"), *args],
+        cwd=ROOT, capture_output=True, text=True, env=env,
+    )
+    assert py_run.returncode == 0, f"python rc={py_run.returncode}\n{py_run.stderr[-800:]}\n{py_run.stdout[-400:]}"
+    assert twin_data == json.loads(py_run.stdout), (twin_data, py_run.stdout)
+    assert twin_data["status"] == "ok" and twin_data["projects"] == ["alpha"]
+    assert "dry-run" in twin_data["summary"]
     probe = tmp_path / "probe.ts"
     passthrough_uri = (ROOT / "scripts" / "ts" / "passthrough.ts").as_uri()
     probe.write_text(
@@ -62,6 +75,12 @@ def test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed(tmp_pat
     )
     r = subprocess.run([BUN, str(probe)], cwd=ROOT, capture_output=True, text=True)
     assert r.returncode == 2, r.stdout + r.stderr
+    # F-16: exit 2 must come from the Python target lookup for this exact stem
+    # (python3 reports it cannot open scripts/no_such_stem_xyz.py), not an
+    # unrelated import/stub failure.
+    combined = r.stdout + r.stderr
+    assert "no_such_stem_xyz" in combined, combined
+    assert "can't open file" in combined or "No such file" in combined, combined
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")

@@ -1,10 +1,10 @@
 {
-  "briefHash": "e5d41817d9e164a8d3ecfbb9b7ab19d3b54a79358b9ab5799cb58249e4fa8333",
+  "briefHash": "2032777062e3cbf7d153cea6f3ad4aad432b0d1f0319796be80dc915632cb020",
   "verdict": {
-    "briefHash": "e5d41817d9e164a8d3ecfbb9b7ab19d3b54a79358b9ab5799cb58249e4fa8333",
+    "briefHash": "2032777062e3cbf7d153cea6f3ad4aad432b0d1f0319796be80dc915632cb020",
     "repo": "swcstudiospace/swarm",
     "pr": 197,
-    "headSha": "348bf7fa6da308084bcbe85b11d74c5b3c133208",
+    "headSha": "58c3425cf06508964df2d0aa855b167817dfdbbd",
     "round": 3,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "5 parts across 10 files"
+        "detail": "5 parts across 12 files"
       },
       {
         "stage": "ember",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1798057033493,
-    "signature": "db87c0d00f2a574b37c3ccf1bfaf4b6b4c56fc8d5e0a56e8b74d61d8439003b4"
+    "synthesisAt": 1798058379639,
+    "signature": "8cdfe67c5d7caf5affebdbc83d90cebcaf1fda9b60990a87f565a0ee0e0842a3"
   },
   "panelScore": {
     "score": 4,
@@ -181,13 +181,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0.5,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 3,
+    "openMajors": 4,
+    "openMinors": 10,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,24 +205,32 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (11 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-nif/src/lib.rs|correctness|A timed call whose body panics is never recorded: `body()` unwinds past `telemetry::record(...)` to the `tagged` catch, ",
-      "crates/gsd-nif/src/lib.rs|correctness|Telemetry recording happens inside `tagged` after the body has succeeded: if `record` panics on LazyLock first-use poiso",
-      "crates/gsd-nif/src/lib.rs|runtime|`version` runs on the Normal scheduler via `timed(Operation::Version, SchedulerClass::Normal, ...)`, but the first `reco",
-      "crates/gsd-nif/src/telemetry.rs|security|Cold-start LazyLock initialization in the telemetry path runs on the Normal BEAM scheduler via version(), contradicting ",
-      "tests/test_redact.py|test-quality|The linear-time guard tests `t_big < 3.0` on the best of only 2 runs and `t_big / max(t_small,1e-3) < 8` where `t_small`",
-      "tests/test_ts_scripts.py|test-quality|The twin/passthrough Python-target existence check runs unconditionally, but the actual bun execution parts are under `@"
+      "crates/gsd-nif/src/telemetry.rs|correctness|histogram_snapshot() drops contended cells, so telemetry_snapshot() can return a partial array omitting live series. Con",
+      "crates/gsd-nif/src/telemetry.rs|correctness|read_consistent() checks Instant::now() >= deadline before every attempt, and histogram_snapshot() breaks early when the",
+      "crates/gsd-nif/src/telemetry.rs|test-quality|The snapshot test retries up to 2000 times with 1ms sleeps to find a series, masking the production drop-on-contention b",
+      "crates/gsd-nif/src/telemetry.rs|test-quality|concurrent_snapshot_never_torn only asserts invariants on series that histogram_snapshot() chose to return; dropped seri",
+      "crates/gsd-nif/src/telemetry.rs|test-quality|label_cardinality_is_bounded_by_closed_enums retries histogram_snapshot() for up to ~2s until 36 series appear. This hid",
+      "crates/gsd-nif/src/telemetry.rs|test-quality|measured_instrumentation_overhead_within_budget creates a separate Instant, calls record() directly, and asserts every c",
+      "crates/gsd-nif/src/telemetry.rs|test-quality|record_and_snapshot_consistent computes bucket_delta by summing (after-before) per bucket and asserting the total is 2. ",
+      "crates/gsd-nif/src/telemetry.rs|test-quality|sum_saturates_instead_of_wrapping stores u64::MAX directly into sum_ns without the seqlock, then calls record(). A concu",
+      "elixir/swarm_control/lib/swarm_control/projects.ex|correctness|The Elixir wildcard gate reads GSD_NIF_CALLER_PROJECTS from the BEAM process environment, while the authoritative NIF-si",
+      "elixir/swarm_control/lib/swarm_control/projects.ex|correctness|numeric_measurement/2 returns 0 for any non-numeric or missing sample value, silently fabricating a zero latency measure",
+      "elixir/swarm_control/test/telemetry_snapshot_test.exs|test-quality|TelemetrySandbox test asserts the wildcard path returns {:ok, samples} with a list, but does not assert that the samples",
+      "tests/test_redact.py|test-quality|The timing guard t_big < t_small * 8 + 0.05 is flaky in the opposite direction: on a loaded runner t_small can be inflat",
+      "tests/test_ts_scripts.py|test-quality|The twin test sends --dry-run --json to orch_scorecard_v2.ts but asserts only returncode 0 and status==ok. It does not c",
+      "tests/test_ts_scripts.py|test-quality|test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed asserts only that the unknown-stem probe exits with"
     ]
   },
   "perLens": [
@@ -263,7 +271,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-197-348bf7fa6da3",
+    "runId": "ci-swcstudiospace/swarm-197-58c3425cf065",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

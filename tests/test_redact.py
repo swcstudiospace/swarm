@@ -1577,15 +1577,21 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         tail = "\npassword=hunter2"
         small = lead + unit * (250_000 // len(unit)) + tail
         big = lead + unit * (1_000_000 // len(unit)) + tail
-        started = time.perf_counter()
-        redact_text(small)
-        t_small = time.perf_counter() - started
-        started = time.perf_counter()
-        out = redact_text(big)
-        t_big = time.perf_counter() - started
-        # Linear scaling guard: the same-shaped 4x input must stay well under
-        # quadratic (16x) cost. The 50ms slack only absorbs timer jitter; at
-        # t_small=0.02s it allows 0.21s, so a quadratic 0.32s still fails.
+
+        def best(text, runs):
+            # Min-of-N (F-15): a single run lets jitter inflate t_small and
+            # mask super-linear scaling, or deflate it and false-fail.
+            return min(
+                (lambda: (lambda t0: (redact_text(text), time.perf_counter() - t0)[1])(time.perf_counter()))()
+                for _ in range(runs)
+            )
+
+        best(small, 1)  # warm up
+        t_small = best(small, 3)
+        out = redact_text(big)  # correctness on the big input
+        t_big = best(big, 3)
+        # Linear scaling guard on min-of-N times: the same-shaped 4x input
+        # must stay well under quadratic (16x) cost.
         assert t_big < 3.0, (lead, unit, t_big)
         assert t_big < t_small * 8 + 0.05, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)

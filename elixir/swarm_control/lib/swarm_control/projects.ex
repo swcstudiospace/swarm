@@ -142,35 +142,41 @@ defmodule SwarmControl.Projects do
   @spec telemetry_snapshot() :: {:ok, list()} | {:error, error()}
   def telemetry_snapshot do
     with_native(fn ->
-      if wildcard_caller?() do
-        case Native.telemetry_snapshot() |> decode_json() do
-          {:ok, samples} when is_list(samples) ->
-            Enum.each(samples, fn sample ->
-              :telemetry.execute(
-                [:swarm_control, :nif, :telemetry_snapshot],
-                # :telemetry measurements must be numeric (F-4); the bucket
-                # list travels as metadata instead of a measurement.
-                %{
-                  count: numeric_measurement(sample, "count"),
-                  sum_ns: numeric_measurement(sample, "sum_ns"),
-                  max_ns: numeric_measurement(sample, "max_ns")
-                },
-                %{
-                  operation: sample["operation"],
-                  scheduler: sample["scheduler"],
-                  buckets: sample["buckets"] || []
-                }
-              )
-            end)
+      # F-12: no Elixir-side wildcard gate — the NIF-side check is the single
+      # authoritative policy. Duplicating it here from a second environment
+      # source could diverge from the Rust check; propagate its E-POLICY.
+      case Native.telemetry_snapshot() |> decode_json() do
+        {:ok, samples} when is_list(samples) ->
+          # F-13: validate every sample before emitting anything; a malformed
+          # native reply is an E-CONTRACT error, never a fabricated 0.
+          case validate_samples(samples) do
+            :ok ->
+              Enum.each(samples, fn sample ->
+                :telemetry.execute(
+                  [:swarm_control, :nif, :telemetry_snapshot],
+                  # :telemetry measurements must be numeric; the bucket list
+                  # travels as metadata instead of a measurement.
+                  %{
+                    count: sample["count"],
+                    sum_ns: sample["sum_ns"],
+                    max_ns: sample["max_ns"]
+                  },
+                  %{
+                    operation: sample["operation"],
+                    scheduler: sample["scheduler"],
+                    buckets: sample["buckets"]
+                  }
+                )
+              end)
 
-            {:ok, samples}
+              {:ok, samples}
 
-          other ->
-            other
-        end
-      else
-        {:error,
-         "E-POLICY: global telemetry snapshot requires wildcard caller identity (cross-project aggregates)"}
+            {:error, _message} = error ->
+              error
+          end
+
+        other ->
+          other
       end
     end)
   end
@@ -210,26 +216,23 @@ defmodule SwarmControl.Projects do
 
   def retry_after_ms(_message), do: 0
 
-  # Global telemetry aggregates carry no project dimension and cannot be
-  # filtered to the caller's projects, so only a wildcard (`*`) caller
-  # identity may read them (mirrors the NIF-side check, which remains
-  # authoritative).
-  defp wildcard_caller? do
-    "GSD_NIF_CALLER_PROJECTS"
-    |> System.get_env("")
-    |> String.split(",")
-    |> Enum.map(&String.trim/1)
-    |> Enum.member?("*")
-  end
+  # F-13: every sample must carry the native JSON keys with numeric counters
+  # and a numeric bucket list; anything else is a contract violation.
+  defp validate_samples(samples) do
+    valid? =
+      Enum.all?(samples, fn sample ->
+        is_map(sample) and is_binary(sample["operation"]) and is_binary(sample["scheduler"]) and
+          is_integer(sample["count"]) and sample["count"] >= 0 and
+          is_integer(sample["sum_ns"]) and sample["sum_ns"] >= 0 and
+          is_integer(sample["max_ns"]) and sample["max_ns"] >= 0 and
+          is_list(sample["buckets"]) and
+          Enum.all?(sample["buckets"], &is_integer/1)
+      end)
 
-  defp numeric_measurement(sample, key) when is_map(sample) do
-    case sample[key] do
-      value when is_number(value) -> value
-      _other -> 0
-    end
+    if valid?,
+      do: :ok,
+      else: {:error, "E-CONTRACT: malformed telemetry sample in native reply"}
   end
-
-  defp numeric_measurement(_sample, _key), do: 0
 
   defp with_native(fun) do
     case NativeLifecycle.status() do

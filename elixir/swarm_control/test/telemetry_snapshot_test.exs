@@ -40,13 +40,31 @@ defmodule SwarmControl.TelemetrySnapshotTest do
     attach_telemetry()
 
     assert {:ok, samples} = Projects.telemetry_snapshot()
-    assert is_list(samples)
+    # F-14: the full bounded set (36 series) with the native JSON keys, each
+    # sample carrying a 10-bucket list — an empty/unexpected list fails here.
+    assert length(samples) == 36
+
+    for sample <- samples do
+      assert is_map(sample)
+      assert Map.keys(sample) |> Enum.sort() == ["buckets", "count", "max_ns", "operation", "scheduler", "sum_ns"]
+      assert is_binary(sample["operation"])
+      assert is_binary(sample["scheduler"])
+      assert is_integer(sample["count"]) and is_integer(sample["sum_ns"]) and is_integer(sample["max_ns"])
+      assert is_list(sample["buckets"]) and length(sample["buckets"]) == 10
+      assert Enum.sum(sample["buckets"]) == sample["count"]
+    end
+
+    assert Enum.any?(samples, &(&1["operation"] == "version" and &1["scheduler"] == "normal")),
+           "version/normal series must be present"
 
     assert_receive {:telemetry, @event, measurements, metadata}
     assert Enum.all?(measurements, fn {_key, value} -> is_number(value) end)
     refute Map.has_key?(measurements, :buckets)
     assert is_list(metadata.buckets)
+    assert length(metadata.buckets) == 10
     assert is_binary(metadata.operation)
     assert is_binary(metadata.scheduler)
+    assert Map.keys(measurements) |> Enum.sort() == [:count, :max_ns, :sum_ns]
+    assert_receive {:telemetry, @event, _, _}, 0
   end
 end

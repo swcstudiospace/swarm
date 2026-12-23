@@ -398,8 +398,9 @@ pub fn remove_project(project_name: &str) -> Result<bool, String> {
 }
 
 /// Returns the bounded-cardinality NIF latency histograms as a JSON array
-/// (`operation`, `scheduler`, `count`, `sum_ns`, `max_ns`, `buckets` per
-/// series). This is the production emission route for [`histogram_snapshot`]:
+/// (always all 36 series; `operation`, `scheduler`, `count`, `sum_ns`,
+/// `max_ns`, `buckets` per series). This is the production emission route
+/// for [`histogram_snapshot`]:
 /// the Elixir side (`SwarmControl.Projects.telemetry_snapshot/0`) decodes it
 /// and emits each series to `:telemetry`. Runs on a dirty scheduler because
 /// snapshot reads may retry under concurrent writes; it is not itself timed
