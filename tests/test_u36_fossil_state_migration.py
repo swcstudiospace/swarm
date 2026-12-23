@@ -480,3 +480,48 @@ def test_record_none_correlation_stores_null_distinct_from_empty(tmp_path: Path)
     assert rows["tid-none"] is None
     assert rows["tid-absent"] is None
     assert rows["tid-empty"] == ""
+
+
+def test_derived_mismatched_and_noscope_preserve_fossil_extras_not_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F-20: derived get() dropped fossil extras on the mismatched-corr and
+    # no-scope paths. Non-state extras survive verbatim; fossil state,
+    # progress, correlation and provenance (updated_at/version) do not.
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
+    root = _fixture_root(tmp_path)
+    extras = {
+        "consolidated_metrics": {"done": 1, "total": 2, "active": 1, "completion": 50.0},
+        "slice_id": "slice-1",
+        "subagent_id": "subagent-t-active-0123456789ab-1",
+        "task_slice": "slice-1",
+    }
+    store = SwarmStateStore(root=root)
+    store.update("FAILED", corr=CORR, progress={"done": 0, "total": 99, "active": 0}, extra=extras)
+
+    mismatched = store.get(corr="other-corr")
+    assert mismatched["swarm_state"] == "EMPTY"
+    assert mismatched["correlation_id"] == "other-corr"
+    assert mismatched["progress"] == {"done": 0, "total": 0, "active": 0}
+    assert mismatched["version"] == "1.0"
+    assert "updated_at" not in mismatched
+    for key, value in extras.items():
+        assert mismatched[key] == value, key
+
+    no_scope = store.get(corr="")
+    assert no_scope["swarm_state"] == "EMPTY"
+    assert no_scope["correlation_id"] is None
+    assert no_scope["progress"] == {"done": 0, "total": 0, "active": 0}
+    assert "updated_at" not in no_scope
+    for key, value in extras.items():
+        assert no_scope[key] == value, key
+
+    # No-scope with no corr at all: fossil written under corr=None keeps
+    # its extras, still derives EMPTY under the impossible correlation.
+    store.update("FAILED", corr=None, progress={"done": 0, "total": 99, "active": 0}, extra=extras)
+    unscoped = store.get()
+    assert unscoped["swarm_state"] == "EMPTY"
+    assert unscoped["correlation_id"] is None
+    assert unscoped["progress"] == {"done": 0, "total": 0, "active": 0}
+    for key, value in extras.items():
+        assert unscoped[key] == value, key

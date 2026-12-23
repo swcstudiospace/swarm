@@ -152,6 +152,20 @@ def derive_swarm_state(root: str | Path | None = None, *, corr: str | None = Non
 
 _PARITY_KEYS = ("swarm_state", "correlation_id", "progress")
 
+#: Fossil keys that encode state/provenance for the fossil's correlation.
+#: Derived mode never inherits these from the fossil on a mismatched-corr
+#: or no-scope read (the derived view wins); every other fossil key is a
+#: non-state extra (consolidated_metrics, slice_id, subagent fields, ...)
+#: and is preserved verbatim.
+_FOSSIL_STATE_KEYS = frozenset({
+    "version", "correlation_id", "swarm_state", "progress", "updated_at",
+    "derived_state", "derived_progress", "state_divergence",
+})
+
+
+def _fossil_extras(fossil: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in fossil.items() if k not in _FOSSIL_STATE_KEYS}
+
 
 def parity_report(root: str | Path | None = None, *, corr: str | None = None) -> dict[str, Any]:
     """Exact legacy-vs-derived diff over the parity keys (U36 G2 proof).
@@ -393,7 +407,10 @@ class SwarmStateStore:
         """Public read API. Legacy mode returns the fossil file exactly as
         before (rollback); derived mode overlays the TaskStore-derived view
         (swarm_state/progress win; fossil extras, version and updated_at are
-        preserved). With no corr the derivation is scoped to the fossil's own
+        preserved). On a mismatched-corr or no-scope read the derived
+        state/progress/correlation still win and fossil state/provenance
+        keys never leak, but non-state fossil extras are preserved.
+        With no corr the derivation is scoped to the fossil's own
         correlation_id, never silently global over unrelated correlations;
         with no fossil correlation either, it reports EMPTY/ERROR for no scope.
         When the Task Store is unreadable (derived ERROR with no rows) or
@@ -407,20 +424,24 @@ class SwarmStateStore:
             # Rollback contract: legacy returns the fossil exactly as
             # before, whatever corr was asked for.
             return fossil
+        extras = _fossil_extras(fossil)
         if corr == "":
-            # No-scope, never global: bare fail-closed derivation.
-            return derive_swarm_state(self.root, corr="")
+            # No-scope, never global: fail-closed derivation. Non-state
+            # fossil extras are preserved; state/provenance keys are not.
+            return {**extras, **derive_swarm_state(self.root, corr="")}
         if corr is not None and fossil_corr != corr:
             # Fossil is a single global projection for fossil_corr only; a
-            # different corr must not inherit its extras/version/state.
-            return derive_swarm_state(self.root, corr=corr)
+            # different corr must not inherit its state, but non-state
+            # extras (slice_id, subagent fields, ...) are not state and
+            # are preserved.
+            return {**extras, **derive_swarm_state(self.root, corr=corr)}
         if corr is None and fossil_corr is None:
             # No scope to derive under (fresh/lost/corrupt fossil, or a
             # fossil written under corr=''): derive under an impossible
             # correlation (EMPTY/ERROR), never global.
             derived = derive_swarm_state(self.root, corr=_NO_SCOPE_CORR)
             derived["correlation_id"] = None
-            return derived
+            return {**extras, **derived}
         effective_corr = corr if corr is not None else fossil_corr
         derived = derive_swarm_state(self.root, corr=effective_corr)
         merged = {**fossil, **derived}

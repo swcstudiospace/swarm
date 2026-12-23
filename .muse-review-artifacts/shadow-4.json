@@ -1,0 +1,308 @@
+{
+  "briefHash": "75f0c529579fef39c8ee2c06ccc6da021373118e5f4eef8b6d5c8e6eea232979",
+  "verdict": {
+    "briefHash": "75f0c529579fef39c8ee2c06ccc6da021373118e5f4eef8b6d5c8e6eea232979",
+    "repo": "swcstudiospace/swarm",
+    "pr": 199,
+    "headSha": "346d4353db6035971456a746bd15a6d11f7e3909",
+    "round": 4,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 199,
+        "headSha": "346d4353db6035971456a746bd15a6d11f7e3909",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/observability.py"
+        },
+        "title": "build_swarm_state/derive_swarm_state still aggregate globally when corr is None (the default), bypassing SwarmStateStore.get()'s no-scope protection and persisting the global aggregate to the fossil.",
+        "body": "build_swarm_state/derive_swarm_state still aggregate globally when corr is None (the default), bypassing SwarmStateStore.get()'s no-scope protection and persisting the global aggregate to the fossil.\n\nChain: 1. A caller with a missing/unset correlation calls build_swarm_state() (corr=None by default) or derive_swarm_state(corr=None). 2. derive_swarm_state computes scope=None for corr=None, so it calls ts.list() over every correlation in the shared Task Store instead of the _NO_SCOPE_CORR fail-closed derivation used for corr='' and by get(corr=None) with no fossil correlation. 3. If unrelated correlations are predominantly DONE, the result is COMPLETED with global done/total/active counts, disclosing aggregate state across correlations. 4. build_swarm_state then persists that result via store.update(corr=None) into the single global swarm-state.json fossil, so legacy-mode get() (the default) returns the poisoned global view verbatim to later readers gating on swarm_state. 5. parity_report(corr=None) with a corr=None fossil likewise derives globally and can report parity ok, certifying the global view as comparable.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: SwarmStateStore.get() lines guard corr=None-with-no-fossil and corr='' to the impossible-correlation EMPTY/ERROR derivation, while observability.build_swarm_state calls derive_swarm_state(root, corr=corr) directly with corr defaulting to None\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 199,
+        "headSha": "346d4353db6035971456a746bd15a6d11f7e3909",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/state_store.py"
+        },
+        "title": "TriggerStore.record() explicitly delegates trigger_id=None (and ''), defeating seen_trigger deduplication: NULL ids never match, so every call fires; empty ids coalesce distinct triggers into one.",
+        "body": "TriggerStore.record() explicitly delegates trigger_id=None (and ''), defeating seen_trigger deduplication: NULL ids never match, so every call fires; empty ids coalesce distinct triggers into one.\n\nChain: 1. A trigger source propagates a missing trigger id as explicit None (record() sentinel logic distinguishes absent from explicit None and only absent raises TypeError) or as ''. 2. record(None) warns and delegates to seen_trigger(None), which binds SQL NULL: the SELECT for id=NULL matches no existing row (NULL equality), so it inserts a fresh row and returns False (fire) on every call. 3. Downstream spawn/execution therefore repeats indefinitely for the same logical trigger, exhausting resources and defeating the idempotency guard. 4. Symmetrically, record('') check-sets a single shared empty-id row, so the first empty-id trigger suppresses all later distinct empty-id triggers (lost firings/DoS).",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: record() docstring states explicit trigger_id=None delegates and binds SQL NULL, and tests/test_u36_fossil_state_migration.py codifies '' as a valid delegating trigger id (test_record_empty_string_id_delegates_consistently) while seen_trigger relies on SQL equality for its check-set\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 7 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798043137317,
+    "signature": "fb92257dec523b6a31b12240493ca1c30e814afe8ced3d31de05c7c2c3bd57ee"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (9 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/observability.py|security|build_swarm_state/derive_swarm_state still aggregate globally when corr is None (the default), bypassing SwarmStateStore",
+      "swarm/state_store.py|security|TriggerStore.record() explicitly delegates trigger_id=None (and ''), defeating seen_trigger deduplication: NULL ids neve"
+    ],
+    "incumbentOnly": [
+      "swarm/state_store.py|correctness|Derivation is correct under the stated no-scope policy, but get() in derived mode silently drops fossil extras (e.g. con",
+      "tests/test_redact.py|test-quality|The linear-scaling guard can pass a quadratic implementation at small scales: t_big < t_small*8 + 0.05 is dominated by t"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-199-346d4353db60",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

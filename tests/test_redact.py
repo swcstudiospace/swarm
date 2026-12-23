@@ -1573,28 +1573,46 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
+
+    def _per_pass(text: str, runs: int) -> tuple[float, str]:
+        # CPU time (immune to a busy host's neighbours) of one pass,
+        # measured as the best of `runs` batches. A batch repeats the
+        # scan until it spans >= 20 ms of CPU time, so a few-ms pass is
+        # never compared as a jitter-dominated single shot: dividing
+        # the batch by its repetitions gives a per-pass baseline whose
+        # noise is small next to the 2x headroom between the linear
+        # ratio (4x input -> 4x time) and the bound (8x). No additive
+        # slack: at this scale +0.05 s would dominate a few-ms t_small
+        # and let a quadratic scan (16x) pass.
+        reps = 1
+        while reps < (1 << 20):
+            started = time.process_time()
+            for _ in range(reps):
+                redact_text(text)
+            if time.process_time() - started >= 0.02:
+                break
+            reps *= 2
+        best = float("inf")
+        out = ""
+        for _ in range(runs):
+            started = time.process_time()
+            for _ in range(reps):
+                out = redact_text(text)
+            best = min(best, (time.process_time() - started) / reps)
+        return best, out
+
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (500_000 // len(unit))
         big = lead + unit * (2_000_000 // len(unit)) + "\npassword=hunter2"
         redact_text(small)  # untimed warm-up: never inflate the t_small baseline
-        t_small = float("inf")
-        for _ in range(3):  # best-of-3: single-shot times are jitter-dominated
-            started = time.perf_counter()
-            redact_text(small)
-            t_small = min(t_small, time.perf_counter() - started)
-        t_big = float("inf")
-        out = ""
-        for _ in range(2):
-            started = time.perf_counter()
-            out = redact_text(big)
-            t_big = min(t_big, time.perf_counter() - started)
-        # Linear scaling guard: 4x input must stay well under quadratic cost.
-        # Best-of-N removes scheduling jitter; the absolute floor absorbs
-        # timer noise when t_small is only a few ms (where a pure ratio is
-        # flaky), while staying far below the seconds a quadratic 1 MB scan
-        # costs and below the 10 s ceiling.
-        assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 0.05, (lead, unit, t_small, t_big)
+        t_small, _ = _per_pass(small, runs=3)
+        t_big, out = _per_pass(big, runs=2)
+        # Pure ratio guard (see _per_pass): 4x input must cost < 8x, far
+        # under the 16x a quadratic scan costs. The absolute ceiling is
+        # the same 3 s CPU bound the other 1 MB linear scans use.
+        assert t_small > 0, (lead, unit, t_small)
+        assert t_big < 3.0, (lead, unit, t_big)
+        assert t_big < t_small * 8, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
