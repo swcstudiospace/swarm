@@ -1,16 +1,16 @@
 {
-  "briefHash": "9f23d6ef2658c84691f3afb29ef7e60de769c011b1717c2c0e833b1df8fe7988",
+  "briefHash": "df22eed431d975ef77a876ace190e8d4f3f79048546d8e52d9400193ba7b61c0",
   "verdict": {
-    "briefHash": "9f23d6ef2658c84691f3afb29ef7e60de769c011b1717c2c0e833b1df8fe7988",
+    "briefHash": "df22eed431d975ef77a876ace190e8d4f3f79048546d8e52d9400193ba7b61c0",
     "repo": "swcstudiospace/swarm",
     "pr": 188,
-    "headSha": "cccbde63ee77891b7b7160813d5aa425c8997389",
+    "headSha": "74640ca46d40ffea7529a24eca8a2663ff1b3c5d",
     "round": 4,
     "score": {
-      "score": 1.5,
+      "score": 2.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
+      "openMajors": 2,
       "openMinors": 1,
       "openNits": 0,
       "minorDeduction": 0.5,
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 188,
-        "headSha": "cccbde63ee77891b7b7160813d5aa425c8997389",
+        "headSha": "74640ca46d40ffea7529a24eca8a2663ff1b3c5d",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/workbook.py _contains_control_characters only rejects ord < 0x20 or == 0x7F, so U+0085, U+2028, U+2029 and other C1/bidi controls in step id/acceptance pass verify_workbook, validate_step_depend",
-        "body": "swarm/workbook.py _contains_control_characters only rejects ord < 0x20 or == 0x7F, so U+0085, U+2028, U+2029 and other C1/bidi controls in step id/acceptance pass verify_workbook, validate_step_dependencies and render_brief and are interpolated raw, allowing forged Step lines for splitlines()/Unicode-line-splitting consumers.",
+        "title": "swarm/workbook.py: backfill_depends_on_file and find_dependency_prose_candidates derive their trust boundary from the target's own parent/grandparent/directory, so a symlinked ancestor at or above tha",
+        "body": "swarm/workbook.py: backfill_depends_on_file and find_dependency_prose_candidates derive their trust boundary from the target's own parent/grandparent/directory, so a symlinked ancestor at or above that boundary is followed: for root/linkdir -> /outside, root/linkdir/sub/wb.json and root/linkdir/sub/secret.md resolve/pin outside-vs-outside, backfill overwrites /outside/sub/wb.json and prose returns outside lines (codified in test_backfill_and_explicit_prose_traverse_deep_symlinked_ancestor_as_named), contradicting the docstrings that escaping symlinks are refused and symlinked directories are never followed.",
         "disposition": {
           "status": "open",
           "round": 4
@@ -42,12 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 188,
-        "headSha": "cccbde63ee77891b7b7160813d5aa425c8997389",
+        "headSha": "74640ca46d40ffea7529a24eca8a2663ff1b3c5d",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/workbook.py backfill_depends_on_file and find_dependency_prose_candidates set the symlink boundary at the filesystem anchor, refusing or skipping legitimate paths under a symlinked system ancest",
-        "body": "swarm/workbook.py backfill_depends_on_file and find_dependency_prose_candidates set the symlink boundary at the filesystem anchor, refusing or skipping legitimate paths under a symlinked system ancestor above the caller-named directory (e.g. symlinked /var or /tmp), contradicting the _any_symlinked_prefix/_open_pinned_directory documentation that ancestors above the named root are traversed as named.",
+        "title": "swarm/workbook.py: find_dependency_prose_candidates silently drops legitimate matching lines containing a tab or other C0 whitespace because _contains_control_characters treats ord<0x20 as a control a",
+        "body": "swarm/workbook.py: find_dependency_prose_candidates silently drops legitimate matching lines containing a tab or other C0 whitespace because _contains_control_characters treats ord<0x20 as a control and matching stripped lines containing controls are skipped, so a TSV/internal-tab matching line is omitted instead of returned as one candidate per matching line.",
         "disposition": {
           "status": "open",
           "round": 4
@@ -59,33 +59,16 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 188,
-        "headSha": "cccbde63ee77891b7b7160813d5aa425c8997389",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/workbook.py render_brief only checks depends_on entries when depends_on is a list/tuple; a directly constructed step with depends_on as a string is silently rendered as a list of characters and ",
-        "body": "swarm/workbook.py render_brief only checks depends_on entries when depends_on is a list/tuple; a directly constructed step with depends_on as a string is silently rendered as a list of characters and depends_on=123/None raises TypeError from list(step.depends_on) instead of SwarmError.",
-        "disposition": {
-          "status": "open",
-          "round": 4
-        },
-        "roundRaised": 4,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "cccbde63ee77891b7b7160813d5aa425c8997389",
+        "headSha": "74640ca46d40ffea7529a24eca8a2663ff1b3c5d",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/workbook.py"
         },
-        "title": "_contains_control_characters rejects only ord<0x20 and 0x7F, so U+2028, U+2029 and U+0085 pass verify_workbook, validate_step_dependencies and render_brief's re-check, yet step.id and step.acceptance ",
-        "body": "_contains_control_characters rejects only ord<0x20 and 0x7F, so U+2028, U+2029 and U+0085 pass verify_workbook, validate_step_dependencies and render_brief's re-check, yet step.id and step.acceptance are raw-interpolated into render_brief output after the per-step tools/policy checks. A downstream splitlines-style consumer therefore sees forged Step lines that were never in the verified WorkbookStep tuple and never passed tool/guard checks.\n\nChain: 1) Attacker supplies a workbook whose genuine step otherwise validates, but whose id or acceptance embeds U+2028 (or U+2029/U+0085) followed by a forged 'Step ...' line naming attacker-chosen tools/checks with no guards. 2) verify_workbook/validate_step_dependencies and render_brief all apply only the ord<0x20/0x7F predicate, so the separator passes every validation layer. 3) render_brief performs its tools_ok check on the genuine step, then interpolates id and acceptance raw, emitting the embedded separator verbatim. 4) A downstream consumer splitting on Unicode line boundaries (e.g. Python splitlines()) or an agent treating U+2028/U+2029 as a line break sees an additional Step line indistinguishable from a genuine policy-checked step, and may follow the forged tool/prerequisite despite it never existing in the verified step tuple.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: render_brief re-checks id/acceptance with the same _contains_control_characters predicate (only <0x20/0x7F) and then raw-interpolates both after the tools_ok check\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Both backfill_depends_on_file and find_dependency_prose_candidates derive their trust boundary from the target path itself rather than a caller-enumerated root, and follow symlinks at or above that bo",
+        "body": "Both backfill_depends_on_file and find_dependency_prose_candidates derive their trust boundary from the target path itself rather than a caller-enumerated root, and follow symlinks at or above that boundary. A symlink planted two or more levels above the target file therefore defeats containment for both the read and the write at once: all downstream pinned-inode, resolved-path and identity checks compare the already-redirected outside location against itself and pass.\n\nChain: 1) Attacker plants root/linkdir -> /outside in a tree the victim automation enumerates, with /outside/sub/wb.json missing depends_on and /outside/sub/secret.md containing a depends-on line; linkdir sits two levels above the target files. 2) Victim passes the discovered paths root/linkdir/sub/wb.json and root/linkdir/sub/secret.md (or the directory root/linkdir/sub) to the helpers. 3) Backfill sets its boundary to the target parent root/linkdir/sub, checks only components strictly below it, and _open_pinned_directory follows linkdir above the boundary; the pinned parent inode is the outside directory inode, allowed_root resolves to /outside/sub, so containment, identity and the dirfd-pinned rename all compare outside-vs-outside and pass, and os.rename overwrites the outside workbook. 4) The prose scan for an explicit file sets stop_at to its containing directory and likewise follows linkdir above it, pinning only components below inside /outside; the regular-file, st_nlink and size fstat checks pass on the outside file and its matching line is returned as an in-tree candidate. 5) Result: out-of-root workbook overwrite plus out-of-root text disclosure in a single workflow, although every individual symlink, containment and identity check passes; note the same target directly under linkdir is refused, so protection depends only on symlink depth.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: test_backfill_and_explicit_prose_traverse_deep_symlinked_ancestor_as_named codifies following a planted linkdir symlink above the named parent for both helpers and updating the outside file, and _open_pinned_directory follows components strictly above stop_at while both helpers derive stop_at from the target parent or named directory itself\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 4
@@ -103,7 +86,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 4 confidence 0.76"
+        "detail": "score 3 confidence 0.72"
       },
       {
         "stage": "claude",
@@ -232,14 +215,14 @@
         }
       ]
     },
-    "synthesisAt": 1798057023249,
-    "signature": "54d4b243c5515c1c217a42fa973aeaf142fb0646f21dab1d54deb5f08d85d983"
+    "synthesisAt": 1798058829379,
+    "signature": "9d8be134c309587b9995942aae930022222f779a6b68a36324585c174b4d0e01"
   },
   "panelScore": {
-    "score": 1.5,
+    "score": 2.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
+    "openMajors": 2,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
@@ -250,12 +233,12 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 5,
-    "openNits": 1,
+    "openMajors": 4,
+    "openMinors": 4,
+    "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
@@ -285,19 +268,19 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/workbook.py|security|_contains_control_characters rejects only ord<0x20 and 0x7F, so U+2028, U+2029 and U+0085 pass verify_workbook, validate",
-      "|correctness|swarm/workbook.py _contains_control_characters only rejects ord < 0x20 or == 0x7F, so U+0085, U+2028, U+2029 and other C",
-      "|correctness|swarm/workbook.py backfill_depends_on_file and find_dependency_prose_candidates set the symlink boundary at the filesyst",
-      "|correctness|swarm/workbook.py render_brief only checks depends_on entries when depends_on is a list/tuple; a directly constructed st"
+      "swarm/workbook.py|security|Both backfill_depends_on_file and find_dependency_prose_candidates derive their trust boundary from the target path itse",
+      "|correctness|swarm/workbook.py: backfill_depends_on_file and find_dependency_prose_candidates derive their trust boundary from the ta",
+      "|correctness|swarm/workbook.py: find_dependency_prose_candidates silently drops legitimate matching lines containing a tab or other C"
     ],
     "incumbentOnly": [
-      "swarm/workbook.py|correctness|In backfill_depends_on_file the finally cleanup for the temp file calls os.unlink(tmp_name, dir_fd=dir_fd if dir_fd is n",
-      "swarm/workbook.py|correctness|_rename_exchange uses libc.syscall without setting argtypes/restype; on some platforms variadic syscall truncation can c",
-      "swarm/workbook.py|correctness|verify_workbook coerced_str_list accepts tuple values from JSON? JSON loads gives list only, but the check isinstance(va",
-      "swarm/workbook.py|security|Control-character validation only rejects C0/DEL (ord < 0x20 or == 0x7F) in step ids, acceptance, tools/skills/checks/gu",
-      "swarm/workbook.py|security|_contains_control_characters only rejects ord<0x20 or 0x7F, so U+2028/U+2029/U+0085 and C1 controls (0x80-0x9F) pass ver",
-      "swarm/workbook.py|security|_open_pinned_directory follows symlinks strictly above stop_at: when stop_at is the filesystem anchor (as used by backfi",
-      "swarm/workbook.py|security|find_dependency_prose_candidates directory walk collects files via os.walk followlinks=False but does not re-check symli"
+      ".muse-review-artifacts/shadow-3.json|correctness|Shadow review artifacts for rounds 3-11 committed under .muse-review-artifacts/ contain stale verdicts with open majors/",
+      "swarm/workbook.py|security|Non-exchange fallback in backfill_depends_on_file calls os.replace after a dirfd stat identity check with no post-replac",
+      "swarm/workbook.py|security|Residual containment escape shared by backfill_depends_on_file and find_dependency_prose_candidates for explicitly passe",
+      "swarm/workbook.py|security|_open_pinned_directory opens anchor '/' without O_NOFOLLOW and follows components strictly above stop_at; _open_no_symli",
+      "swarm/workbook.py|security|backfill_depends_on_file and explicit-file prose scan derive their trusted boundary from the target's parent/grandparent",
+      "swarm/workbook.py|security|find_dependency_prose_candidates collects files via os.walk(followlinks=False) without re-checking that walked files rem",
+      "swarm/workbook.py|security|find_dependency_prose_candidates directory branch still trusts symlinked ancestors at/above the named root: stop_at is s",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time weakens absolute 3s bound: retains t_big<3.0 but adds ratio assert th"
     ]
   },
   "perLens": [
@@ -310,7 +293,7 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 2,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -338,7 +321,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-188-cccbde63ee77",
+    "runId": "ci-swcstudiospace/swarm-188-74640ca46d40",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

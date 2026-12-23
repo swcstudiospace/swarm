@@ -372,10 +372,9 @@ def test_non_string_id_refused_and_scalar_legacy_fields_fail_loud():
                 _load([{"id": "a", field_name: bad}])
 
 
-def test_backfill_and_explicit_prose_traverse_deep_symlinked_ancestor_as_named(tmp_path):
-    # Ancestors above the caller-named directory are traversed as named
-    # (e.g. a symlinked system /tmp above the named root); the named
-    # directory itself is pinned by inode identity.
+def test_backfill_and_explicit_prose_refuse_deep_symlinked_ancestor(tmp_path):
+    # No ancestor is trusted as named: a symlinked component anywhere in
+    # the path (here above the containing directory) refuses/skips.
     outside = tmp_path / "outside"
     outside.mkdir()
     secret = outside / "sub" / "wb.json"
@@ -389,10 +388,11 @@ def test_backfill_and_explicit_prose_traverse_deep_symlinked_ancestor_as_named(t
         (root / "linkdir").symlink_to(outside, target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("symlinks unavailable")
-    assert backfill_depends_on_file(root / "linkdir" / "sub" / "wb.json") is True
-    assert json.loads(secret.read_bytes())["steps"][0]["depends_on"] == []
-    assert [c["path"] for c in find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"])] == [str(root / "linkdir" / "sub" / "secret.md")]
-    assert find_dependency_prose_candidates([root / "linkdir" / "sub"]) != []
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(root / "linkdir" / "sub" / "wb.json")
+    assert secret.read_bytes() == original
+    assert find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"]) == []
+    assert find_dependency_prose_candidates([root / "linkdir" / "sub"]) == []
 
 
 def test_backfill_refuses_hardlink_to_outside_file(tmp_path):

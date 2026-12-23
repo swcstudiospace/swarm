@@ -482,25 +482,13 @@ def _any_symlinked_prefix(path: Path, stop_at: Path | None = None) -> bool:
 
     Checked on the unresolved path: resolving first would collapse a
     symlinked directory component into its target and hide the escape.
-    When ``stop_at`` is given, only components strictly below it are
-    checked: ancestors at or above the caller-named root (e.g. a
-    symlinked system ``/tmp`` above the directory the caller named)
-    are not an escape from that root and are ignored.
+    Every component is checked, including ``stop_at`` itself and its
+    ancestors: a boundary derived from the target path alone cannot
+    distinguish a planted symlinked ancestor from a benign one, so no
+    component is trusted as named. ``stop_at`` is accepted for call-site
+    compatibility and ignored.
     """
     absolute = Path(os.path.abspath(path))
-    if stop_at is not None:
-        stop = Path(os.path.abspath(stop_at))
-        try:
-            relative = absolute.relative_to(stop)
-        except ValueError:
-            relative = Path(*absolute.parts[1:])
-            stop = Path(absolute.anchor)
-        prefix = stop
-        for part in relative.parts:
-            prefix = prefix / part
-            if prefix.is_symlink():
-                return True
-        return False
     prefix = Path(absolute.anchor)
     for part in absolute.parts[1:]:
         prefix = prefix / part
@@ -510,31 +498,29 @@ def _any_symlinked_prefix(path: Path, stop_at: Path | None = None) -> bool:
 
 
 def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
-    """Open ``source`` by dirfd chain from ``stop_at``, refusing symlinks below it.
+    """Open ``source`` by dirfd chain from ``stop_at``, refusing symlinks anywhere.
 
-    Each directory component below ``stop_at`` is opened relative to the
-    previous directory fd with ``O_NOFOLLOW|O_DIRECTORY`` and the final
-    file with ``O_NOFOLLOW``, so swapping an intermediate directory for
-    a symlink after any pathname check cannot redirect the read: the
-    opened directory inodes are pinned and a swapped-in symlink fails
-    with ``ELOOP``. Components at or above ``stop_at`` are the
-    caller-named root's own ancestors and are traversed as named.
+    ``stop_at`` is pinned first with every component ``O_NOFOLLOW``
+    (see ``_open_pinned_directory``), then each directory component
+    below it is opened relative to the previous directory fd with
+    ``O_NOFOLLOW|O_DIRECTORY`` and the final file with ``O_NOFOLLOW``,
+    so swapping an intermediate directory for a symlink after any
+    pathname check cannot redirect the read: the opened directory
+    inodes are pinned and a swapped-in symlink fails with ``ELOOP``.
+    No component at or above ``stop_at`` is followed either.
     Returns the file fd, or ``None`` when traversal/open fails.
     """
     absolute = Path(os.path.abspath(source))
     stop = Path(os.path.abspath(stop_at))
     try:
-        _pre_fd = _open_pinned_directory(stop, stop_at=stop)
+        _pre_fd = _open_pinned_directory(stop)
         try:
             _pre_identity = _fstat_identity(_pre_fd)
         finally:
             os.close(_pre_fd)
     except OSError:
         return None
-    # Only components strictly below stop_at are refused: ancestors at
-    # or above stop_at are the caller-named root's own and are traversed
-    # as named (e.g. a symlinked system /tmp above the named root).
-    if _any_symlinked_prefix(absolute, stop_at=stop):
+    if _any_symlinked_prefix(absolute):
         return None
     try:
         relative = absolute.relative_to(stop)
@@ -550,10 +536,7 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
     dir_fds: list[int] = []
     file_fd = -1
     try:
-        # Pin stop_at component-by-component, following symlinks at or
-        # above it (traversed as named) and refusing them below it via
-        # the O_NOFOLLOW loop below.
-        current_fd = _open_pinned_directory(stop, stop_at=stop)
+        current_fd = _open_pinned_directory(stop)
         dir_fds.append(current_fd)
         if _fstat_identity(current_fd) != _pre_identity:
             raise OSError("stop_at changed during traversal")
@@ -585,30 +568,23 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
 
 
 def _open_pinned_directory(path: Path, stop_at: Path | None = None) -> int:
-    """Open a directory by dirfd chain from the anchor.
+    """Open a directory by dirfd chain from the anchor, NOFOLLOW throughout.
 
-    Components strictly below ``stop_at`` are opened with ``O_NOFOLLOW``
-    (a swap to a symlink after earlier pathname checks fails closed);
-    components at or above ``stop_at`` are traversed as named, so a
-    symlinked system ancestor above the caller-named root is followed.
-    Without ``stop_at`` every component is NOFOLLOW. Raises OSError on
-    failure; caller owns the fd.
+    Every component, including the anchor and ``stop_at`` itself and its
+    ancestors, is opened with ``O_NOFOLLOW``: a symlink planted at or
+    above the named root fails closed instead of being pinned as the
+    trusted root. ``stop_at`` is accepted for call-site compatibility
+    and ignored. Raises OSError on failure; caller owns the fd.
     """
     absolute = Path(os.path.abspath(path))
-    stop = Path(os.path.abspath(stop_at)) if stop_at is not None else None
     nofollow = _nofollow_flag()
     base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     fds: list[int] = []
     try:
-        current_fd = os.open(absolute.anchor, base_flags)
+        current_fd = os.open(absolute.anchor, base_flags | nofollow)
         fds.append(current_fd)
-        prefix = Path(absolute.anchor)
         for part in absolute.parts[1:]:
-            prefix = prefix / part
-            # Follow only strictly above stop; stop itself and below NOFOLLOW.
-            follow = stop is not None and prefix in stop.parents
-            flags = base_flags if follow else base_flags | nofollow
-            next_fd = os.open(part, flags, dir_fd=current_fd)
+            next_fd = os.open(part, base_flags | nofollow, dir_fd=current_fd)
             fds.append(next_fd)
             current_fd = next_fd
         result = current_fd
@@ -1080,15 +1056,63 @@ def backfill_depends_on_file(path: Any) -> bool:
             os.unlink(tmp_name, dir_fd=dir_fd)
             tmp_name = None
         else:
-            # Atomic fallback (e.g. non-Linux, unknown arch, or a
-            # filesystem without RENAME_EXCHANGE): os.replace via dirfds
-            # is an atomic rename on the same filesystem. The destination
-            # identity was re-checked immediately above.
+            # Fallback (non-Linux / no RENAME_EXCHANGE): preserve the
+            # original inode under a hardlink backup, replace, then
+            # verify the destination identity/content post-replace; on
+            # any mismatch restore the backup (preserving whatever is
+            # displaced aside) and fail, mirroring the exchange path.
+            _new_bytes = new_text.encode("utf-8")
+            _tmp_info = os.stat(tmp_name, dir_fd=dir_fd, follow_symlinks=False)
+            _tmp_identity = (_tmp_info.st_dev, _tmp_info.st_ino)
+            _backup_name: str | None = None
+            for _attempt in range(100):
+                _candidate = f"{write_target.name}.{secrets.token_hex(16)}.bak"
+                try:
+                    os.link(write_target.name, _candidate, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+                except FileExistsError:
+                    continue
+                _backup_name = _candidate
+                break
+            if _backup_name is None:
+                raise OSError("could not preserve original file for backfill")
+            _bak_info = os.stat(_backup_name, dir_fd=dir_fd, follow_symlinks=False)
+            if not stat.S_ISREG(_bak_info.st_mode) or (_bak_info.st_dev, _bak_info.st_ino, _bak_info.st_size, _bak_info.st_mtime_ns) != identity:
+                os.unlink(_backup_name, dir_fd=dir_fd)
+                raise SwarmError(ErrorCode.E_INPUT, f"cannot backfill workbook {target}: changed before replace")
             try:
                 os.replace(tmp_name, write_target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             except NotImplementedError as exc:
+                try:
+                    os.unlink(_backup_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
                 raise OSError("atomic replace unavailable on this platform") from exc
             tmp_name = None
+            _verified = False
+            try:
+                _dst_fd = os.open(write_target.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
+                try:
+                    _dst_info = os.fstat(_dst_fd)
+                    if stat.S_ISREG(_dst_info.st_mode) and (_dst_info.st_dev, _dst_info.st_ino) == _tmp_identity and _dst_info.st_size == len(_new_bytes):
+                        _verified = os.read(_dst_fd, len(_new_bytes) + 1) == _new_bytes
+                finally:
+                    os.close(_dst_fd)
+            except OSError:
+                _verified = False
+            if not _verified:
+                _displaced = f"{write_target.name}.{secrets.token_hex(16)}.displaced"
+                try:
+                    os.rename(write_target.name, _displaced, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                except OSError:
+                    _displaced = None
+                try:
+                    os.rename(_backup_name, write_target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                except OSError:
+                    raise SwarmError(ErrorCode.E_INPUT, f"cannot backfill workbook {target}: changed before replace; failed to restore original file, previous content preserved at {_backup_name}")
+                _backup_name = None
+                raise SwarmError(ErrorCode.E_INPUT, f"cannot backfill workbook {target}: changed before replace" + (f"; displaced content preserved at {_displaced}" if _displaced else ""))
+            os.unlink(_backup_name, dir_fd=dir_fd)
+            _backup_name = None
         try:
             os.fsync(dir_fd)
         except OSError:
