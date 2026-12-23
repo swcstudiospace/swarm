@@ -1576,16 +1576,28 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        # Min-of-N timings (warm-up + best-of) so timer jitter and a
-        # near-zero t_small on a fast machine cannot flake or license a
-        # blow-up; the ratio uses a floor like the comment-scan scaling
-        # test below, alongside the stable absolute ceiling.
-        _best_seconds(small, 1)  # warm up before measuring
-        t_small = _best_seconds(small, 3)
-        t_big = _best_seconds(big, 2)
+        # Mean-of-runs on unfloored timings (after a warm-up): a floored
+        # denominator makes the ratio arbitrary when t_small is near zero
+        # on a fast machine, and best-of selection can mask a blow-up whose
+        # slowest runs breach the ceiling. Every big run must also pass.
+        import statistics
+
+        def _runs(text: str, n: int) -> list[float]:
+            times = []
+            for _ in range(n):
+                started = time.perf_counter()
+                redact_text(text)
+                times.append(time.perf_counter() - started)
+            return times
+
+        _runs(small, 1)  # warm up before measuring
+        small_runs = _runs(small, 3)
+        big_runs = _runs(big, 2)
+        t_small = statistics.mean(small_runs)
+        t_big = statistics.mean(big_runs)
         out = redact_text(big)
-        assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big / max(t_small, 1e-3) < 9, (lead, unit, t_small, t_big)
+        assert max(big_runs) < 3.0, (lead, unit, big_runs)
+        assert t_big / t_small < 9, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

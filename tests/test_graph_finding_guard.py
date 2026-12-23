@@ -162,6 +162,38 @@ def test_verified_findings_anchor_through_hitl_client_seam():
     assert request.idempotency_key == f"graph-finding:GQ-1:{signed['sig']}"
 
 
+def test_fabricated_record_against_empty_store_is_not_anchored():
+    """F-40: hash-valid fabricated outcome bound to a real-but-empty store proves nothing."""
+    from swarm.graph_finding_guard import _record_anchors_finding
+    from swarm.hitl_ledger_store import _attestation, _record_hash
+
+    signed = sign_finding(_finding(), key=_KEY)
+    sig = signed["sig"]
+    fid = "GQ-1"
+    idem = f"graph-finding:{fid}:{sig}"
+    payload = {"kind": "answer", "idempotency_key": idem, "item_id": f"graph-finding:{fid}",
+               "answer": f"sig:{sig}", "approver": "alice"}
+    att = _attestation(_LEDGER_KEY, "alice", payload)
+    body = {"seq": 1, "prev_hash": "0" * 64, **payload, "attestation": att}
+    outcome = {**payload, "seq": 1, "prev_hash": "0" * 64,
+               "hash": _record_hash(body, _LEDGER_KEY), "attestation": att}
+    client = _FakeHitlClient()  # real store, nothing persisted
+    assert _record_anchors_finding(outcome, fid=fid, sig=sig, approver="alice",
+                                   idempotency_key=idem, ledger_key=_LEDGER_KEY,
+                                   client=client) is False
+
+
+def test_preexisting_empty_ledger_file_is_bootstrapped(tmp_path):
+    """F-42: an empty file pre-created with no sidecars initializes on first use."""
+    from swarm.hitl_ledger_store import HitlLedgerStore
+
+    path = tmp_path / "ledger.jsonl"
+    path.touch()
+    store = HitlLedgerStore(path, signing_key=_LEDGER_KEY, authorized_approvers={"alice"})
+    assert store.get_answer("graph-finding:GQ-1") is None
+    assert store._anchor_path.is_file()
+
+
 def test_anchor_requires_verified_signed_finding_and_approver():
     client = _FakeHitlClient()
     with pytest.raises(GraphFindingGuardError) as excinfo:

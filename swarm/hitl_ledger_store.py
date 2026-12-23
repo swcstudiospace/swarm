@@ -578,10 +578,11 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(f"{self.path}: empty chain but genesis marker present and "
                 "head anchor missing (rollback to genesis?)")
         else:
-            # A pre-existing ledger file with neither sidecar was rolled back to genesis
-            # (a genuinely new file is bootstrapped with both in _locked before any read).
-            raise HitlStoreCorruptError(f"{self.path}: empty chain but head anchor and genesis "
-                "marker both missing (rollback to genesis?)")
+            # Empty chain with neither sidecar: a genuinely new ledger, or one
+            # pre-created empty by deployment/backup tooling (e.g. `touch`) with
+            # no sidecars. Bootstrap it instead of permanently refusing first
+            # use; surviving sidecars (handled above) still block rollback.
+            self._bootstrap_locked()
 
     def _fsync_dir_locked(self) -> None:
         dir_fd = os.open(str(self.path.parent), os.O_RDONLY)

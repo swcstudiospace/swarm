@@ -364,15 +364,15 @@ def _record_anchors_finding(
         persisted = store.get_answer(item_id_expected)
     except Exception:
         return False
-        if persisted is None:
-            return False
-        def pfield(name: str) -> Any:
-            return _outcome_field(persisted, name)
-        if (pfield("answer") != f"sig:{sig}" or pfield("idempotency_key") != idempotency_key
-                or pfield("seq") != seq or pfield("hash") != rec_hash
-                or pfield("prev_hash") != prev_hash
-                or str(pfield("approver")).strip() != approver.strip()):
-            return False
+    if persisted is None:
+        return False
+    def pfield(name: str) -> Any:
+        return _outcome_field(persisted, name)
+    if (pfield("answer") != f"sig:{sig}" or pfield("idempotency_key") != idempotency_key
+            or pfield("seq") != seq or pfield("hash") != rec_hash
+            or pfield("prev_hash") != prev_hash
+            or str(pfield("approver")).strip() != approver.strip()):
+        return False
     return True
 
 
