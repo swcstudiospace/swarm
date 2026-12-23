@@ -1576,12 +1576,15 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        _timed(small)  # warm up before measuring
+        t_small = min(_timed(small) for _ in range(3))
         t_big = min(_timed(big) for _ in range(2))
         out = redact_text(big)
-        # Absolute ceiling only: a quadratic scan of 1 MB takes minutes, so
-        # t_big < 3.0 catches it. No small/big ratio bound: best-of timings
-        # on loaded runners make the ratio flaky without strengthening this.
-        assert t_big < 3.0, (lead, unit, t_big)
+        # Scaling check, not a wall-clock cap: 4x the input must not cost
+        # 16x the time (quadratic). Best-of timings keep the ratio
+        # load-insensitive, unlike an absolute ceiling a loaded runner
+        # can spuriously exceed for a linear scan.
+        assert t_big / max(t_small, 1e-3) < 9, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

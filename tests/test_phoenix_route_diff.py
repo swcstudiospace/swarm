@@ -166,13 +166,13 @@ def phoenix_routes() -> set[tuple[str, str]]:
         # never register. The quoted path itself is read back from `raw`
         # only at the offset the masked verb/scope was found at.
         code = _code_only(raw, literal_state)
-        # Fail loudly on a mid-line route macro (after `;` or a `do`/`end`
-        # on the same line, e.g. `scope "/api" do get "/x", ... end`): the
-        # anchored registrations below would silently under-count it.
-        _bounds = [m.end() for m in re.finditer(r";|\bdo\s*:|\belse\s*:|->|\b(?:do|end)\b", code)]
+        # Fail loudly on a route/scope macro preceded by anything but
+        # whitespace on its line (`;`, a `do`/`end`, `(scope ...`/`(get ...`,
+        # ...): the anchored registrations below would silently
+        # under-count it (e.g. `(scope "/evil" do` never recording the
+        # prefix, so the following verb inventories unprefixed).
         for _m in re.finditer(rf"\b(scope|{_ROUTE_MACROS}|{'|'.join(_UNPARSED_ROUTE_MACROS)})\b", code):
-            _prev = [b for b in _bounds if b <= _m.start()]
-            if _prev:
+            if code[: _m.start()].strip():
                 raise AssertionError(f"unparsed mid-line Phoenix route/scope macro (put it on its own line so it can be inventoried): {raw.strip()}")
         tokens = [
             t.group(1)
@@ -248,17 +248,18 @@ def phoenix_routes() -> set[tuple[str, str]]:
         if extra.resolve() in _known:
             continue
         extra_state: dict = {}
-        for raw in extra.read_text().splitlines():
-            if re.search(r"\buse\s+(?:Phoenix\s*\.\s*(?:Router|Endpoint)|Plug\s*\.\s*Router)\b", _code_only(raw, extra_state)):
-                raise AssertionError(f"unparsed Phoenix router/endpoint module {extra} serves routes outside router.ex/endpoint.ex: {raw.strip()}")
+        extra_code = "\n".join(_code_only(raw, extra_state) for raw in extra.read_text().splitlines())
+        if (use_m := re.search(r"\buse\s*\(?\s*(?:Phoenix\s*\.\s*(?:Router|Endpoint)|Plug\s*\.\s*Router)\b", extra_code)):
+            raise AssertionError(f"unparsed Phoenix router/endpoint module {extra} serves routes outside router.ex/endpoint.ex: {use_m.group(0).strip()!r}")
     endpoint_state: dict = {}
-    for raw in ENDPOINT.read_text().splitlines():
-        code = _code_only(raw, endpoint_state)
+    endpoint_lines = ENDPOINT.read_text().splitlines()
+    endpoint_code = "\n".join(_code_only(raw, endpoint_state) for raw in endpoint_lines)
+    for raw, code in zip(endpoint_lines, endpoint_code.splitlines()):
         if re.search(r'\bsocket\s+""', code):
             routes.add(("WS", _canon(_extract_quoted(raw))))
-        for plug in re.finditer(r"\bplug\s*\(?\s*([A-Z][\w.]*|:\w+)", code):
-            if plug.group(1) not in ("Plug.RequestId", "SwarmControl.Router"):
-                raise AssertionError(f"unparsed plug {plug.group(1)!r} in endpoint.ex serves routes outside router.ex: {raw.strip()}")
+    for plug in re.finditer(r"\bplug\s*\(?\s*([A-Z][\w.]*|:\w+)", endpoint_code):
+        if plug.group(1) not in ("Plug.RequestId", "SwarmControl.Router"):
+            raise AssertionError(f"unparsed plug {plug.group(1)!r} in endpoint.ex serves routes outside router.ex: {plug.group(0).strip()!r}")
     return routes
 
 
@@ -346,6 +347,51 @@ def _balanced_args(text: str, open_paren: int) -> str:
     raise AssertionError("unbalanced parentheses in a Rust .route(...) call")
 
 
+def _cfg_parse(tokens: list[str], i: int) -> tuple[bool | None, int]:
+    # Three-valued cfg evaluation with test=False (production): other
+    # atoms (unix, feature=..., ...) are unknown (None).
+    if i >= len(tokens):
+        return None, i
+    tok = tokens[i]
+    if tok in ("all", "any", "not") and i + 1 < len(tokens) and tokens[i + 1] == "(":
+        vals: list[bool | None] = []
+        j = i + 2
+        while j < len(tokens) and tokens[j] != ")":
+            if tokens[j] == ",":
+                j += 1
+                continue
+            val, j = _cfg_parse(tokens, j)
+            vals.append(val)
+        j = min(j + 1, len(tokens))  # consume `)`
+        if tok == "not":
+            return (None if not vals or vals[0] is None else not vals[0]), j
+        if tok == "all":
+            return (False if any(v is False for v in vals) else True if all(v is True for v in vals) else None), j
+        return (True if any(v is True for v in vals) else False if all(v is False for v in vals) else None), j
+    if tok == "(":
+        val, j = _cfg_parse(tokens, i + 1)
+        return val, min(j + 1, len(tokens)) if j < len(tokens) and tokens[j] == ")" else j
+    j = i + 1
+    if j < len(tokens) and tokens[j] == "=":
+        j += 1
+        if j < len(tokens) and tokens[j] not in "(),":
+            j += 1
+    return (False if tok == "test" else None), j
+
+
+def _cfg_provably_false(expr: str) -> bool:
+    # True only when the cfg expression is false under test=False
+    # regardless of unknown atoms: `any(not(test), test)` (always true)
+    # and `any(test, unix)` (production on unix) stay, `all(test, unix)`
+    # excises. Unparseable expressions stay (fail closed: inventoried).
+    tokens = re.findall(r"[A-Za-z_]\w*|[(),=]", expr)
+    try:
+        val, _ = _cfg_parse(tokens, 0)
+    except (IndexError, RecursionError):
+        return False
+    return val is False
+
+
 def _rust_production(text: str, text_masked: str) -> tuple[str, str]:
     # Blank each #[cfg(test)] item and bare `mod tests {}` block (brace-
     # matched on masked text, so braces in literals/comments cannot skew
@@ -353,10 +399,19 @@ def _rust_production(text: str, text_masked: str) -> tuple[str, str]:
     # after a closed early test module is production again, unlike a
     # truncate-at-first boundary. A cfg(test) fn/impl/struct excises
     # only that item; a `;`-terminated item excises through its `;`.
-    starts = [
-        m.start()
-        for m in re.finditer(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b|any\s*\([^)]*\btest\b)", text_masked)
-    ]
+    starts = []
+    for m in re.finditer(r"#\[\s*cfg\s*\(", text_masked):
+        depth, expr_end = 0, None
+        for j in range(m.end() - 1, len(text_masked)):
+            if text_masked[j] == "(":
+                depth += 1
+            elif text_masked[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    expr_end = j
+                    break
+        if expr_end is not None and _cfg_provably_false(text_masked[m.end() : expr_end]):
+            starts.append(m.start())
     starts += [m.start() for m in re.finditer(r"\bmod\s+tests\s*\{", text_masked)]
     prod, masked, spans = list(text), list(text_masked), []
     for start in sorted(starts):
@@ -597,3 +652,47 @@ def test_endpoint_unknown_plug_raises(monkeypatch, tmp_path):
         assert "plug" in str(e)
     else:
         raise AssertionError("unknown endpoint plug was not rejected")
+
+
+def test_phoenix_parenthesized_scope_and_verb_raise(monkeypatch, tmp_path):
+    for router_text in ('defmodule X do\n  (scope "/evil" do\n    get "/health", C, :x\n  end\nend\n', 'defmodule X do\n  (get "/evil", C, :x)\nend\n'):
+        _patched_routes(monkeypatch, tmp_path, router_text, "defmodule E do\n  plug SwarmControl.Router\nend\n")
+        try:
+            phoenix_routes()
+        except AssertionError as e:
+            assert "mid-line" in str(e)
+        else:
+            raise AssertionError("parenthesized Phoenix route/scope was not rejected")
+
+
+def test_endpoint_multiline_plug_raises(monkeypatch, tmp_path):
+    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', "defmodule E do\n  plug(\n    ExtraRouter\n  )\n  plug SwarmControl.Router\nend\n")
+    try:
+        phoenix_routes()
+    except AssertionError as e:
+        assert "plug" in str(e)
+    else:
+        raise AssertionError("multi-line endpoint plug was not rejected")
+
+
+def test_extra_module_use_paren_plug_router_raises(monkeypatch, tmp_path):
+    import sys
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    lib = tmp_path / "elixir/swarm_control/lib"
+    lib.mkdir(parents=True)
+    (lib / "extra.ex").write_text("defmodule Evil do\n  use(\n    Plug.Router\n  )\nend\n")
+    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', "defmodule E do\n  plug SwarmControl.Router\nend\n")
+    try:
+        phoenix_routes()
+    except AssertionError as e:
+        assert "outside router.ex" in str(e)
+    else:
+        raise AssertionError("use(Plug.Router) extra module was not rejected")
+
+
+def test_rust_production_keeps_cfg_true_when_not_test():
+    src = '#[cfg(any(not(test), test))] fn add_extra(r: Router) -> Router { r.route("/admin", post(h)) }\n#[cfg(any(test, unix))] fn a() { .route("/keep", get(h)); }\n#[cfg(all(test, unix))] fn b() { .route("/drop", get(h)); }\n#[cfg(not(test))] fn c() { .route("/keep2", get(h)); }'
+    prod, masked = _rust_production(src, _rust_masked(src))
+    assert "/admin" in prod and "/keep" in prod and "/keep2" in prod
+    assert "/drop" not in prod
+    assert masked.count(".route") == 3
