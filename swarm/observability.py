@@ -71,21 +71,12 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
     extra: dict[str, Any] = {"consolidated_metrics": consolidated, "slice_id": slice_id}
     if subagent_id and state in ("FAILED", "ERROR"):
         extra["per_id_partial"] = {"subagent_id": subagent_id, "state": state, "partial": True}
-    if corr is None or corr == "":
-        # No-scope fail-closed view: never persist it to the single fossil,
-        # where it would clobber a real correlation's projection (a later
-        # legacy-mode get(corr=<real>) would read this view verbatim).
-        # Same shape SwarmStateStore.update() persists (extra spread,
-        # version/correlation/state/timestamp/progress); no fabricated
-        # error_partial here (store.update owns that derivation, and the
-        # no-scope derived state is always EMPTY so it cannot arise).
-        data = {**extra, "version": "1.0", "correlation_id": corr, "swarm_state": state,
-                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "progress": progress}
-    else:
-        try:
-            data = store.update(state, corr=corr, progress=progress, extra=extra)
-        except Exception:
-            data = {"swarm_state": state, "progress": progress}
+    # Historical contract (F-68): always persist via update(), incl.
+    # no-scope (corr=None/'') views, so legacy no-arg readers see them.
+    try:
+        data = store.update(state, corr=corr, progress=progress, extra=extra)
+    except Exception:
+        data = {"swarm_state": state, "progress": progress}
     # gsd append extended
     try:
         store.append_gsd_line(f"{corr or 'no-corr'} {state} {done}/{total}", root=root, state=state)

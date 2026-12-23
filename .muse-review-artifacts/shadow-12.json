@@ -1,0 +1,325 @@
+{
+  "briefHash": "b4f63127a993be667e77538f41ec4dc766f68943ce70591702c17634dbe5f2f2",
+  "verdict": {
+    "briefHash": "b4f63127a993be667e77538f41ec4dc766f68943ce70591702c17634dbe5f2f2",
+    "repo": "swcstudiospace/swarm",
+    "pr": 199,
+    "headSha": "bf6cbe15d46c1b44a5106bc905e3057e14c4a86c",
+    "round": 12,
+    "score": {
+      "score": 2.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 2,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 199,
+        "headSha": "bf6cbe15d46c1b44a5106bc905e3057e14c4a86c",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/state_store.py TriggerStore.record(): the legacy None/'' path bypasses seen_trigger's strict validation; trigger_id=None binds SQL NULL so SELECT WHERE id=NULL never matches, every call inserts ",
+        "body": "swarm/state_store.py TriggerStore.record(): the legacy None/'' path bypasses seen_trigger's strict validation; trigger_id=None binds SQL NULL so SELECT WHERE id=NULL never matches, every call inserts a new row and returns False (dedup defeated, unbounded NULL rows/refires), and '' coalesces distinct empty-id triggers into a single row suppressing later ones.",
+        "disposition": {
+          "status": "open",
+          "round": 12
+        },
+        "roundRaised": 12,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 199,
+        "headSha": "bf6cbe15d46c1b44a5106bc905e3057e14c4a86c",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/state_store.py SwarmStateStore.get(): in default legacy mode the pre-change no-arg get() call now returns derive_swarm_state(corr=None) EMPTY/zero instead of the fossil verbatim as before, break",
+        "body": "swarm/state_store.py SwarmStateStore.get(): in default legacy mode the pre-change no-arg get() call now returns derive_swarm_state(corr=None) EMPTY/zero instead of the fossil verbatim as before, breaking existing no-corr callers; only get(corr=<fossil correlation>) in legacy mode, or derived mode resolving to the fossil correlation, preserves the previous fossil read.",
+        "disposition": {
+          "status": "open",
+          "round": 12
+        },
+        "roundRaised": 12,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 199,
+        "headSha": "bf6cbe15d46c1b44a5106bc905e3057e14c4a86c",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/state_store.py"
+        },
+        "title": "TriggerStore.record() legacy nullable delegation bypasses the new strict seen_trigger() validation, defeating trigger deduplication for deprecated external/script/hook callers that still use record().",
+        "body": "TriggerStore.record() legacy nullable delegation bypasses the new strict seen_trigger() validation, defeating trigger deduplication for deprecated external/script/hook callers that still use record().\n\nChain: 1. seen_trigger() now rejects trigger_id=None (TypeError) and '' (ValueError) because NULL never matches WHERE id=NULL and '' coalesces distinct triggers. 2. record() distinguishes absent from explicit None/'', warns, then explicitly bypasses seen_trigger for None/'' and binds the raw value in its own check-set. 3. For None, SELECT WHERE id=NULL matches no row, so every call inserts a fresh row and returns False (fire) for the same logical trigger with a missing id. 4. Downstream spawn/execution gating on False refires indefinitely, exhausting resources; symmetrically '' check-sets one shared row so the first empty-id trigger suppresses later distinct empty-id triggers, causing lost firings.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: seen_trigger docstring/code raises for None/'' while record docstring and test_record_empty_and_none_id_are_rejected codify record(None) always returning False and record('') deduping as one shared row via the bypass branch.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 12
+        },
+        "roundRaised": 12,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 14 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 4 confidence 0.65"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798057513590,
+    "signature": "1e607e5fcb412ed86aed4d8e91f4031bf9259109d617978e2b016197b7ba58cd"
+  },
+  "panelScore": {
+    "score": 2.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 1.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (17 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/state_store.py|security|TriggerStore.record() legacy nullable delegation bypasses the new strict seen_trigger() validation, defeating trigger de",
+      "|correctness|swarm/state_store.py SwarmStateStore.get(): in default legacy mode the pre-change no-arg get() call now returns derive_s",
+      "|correctness|swarm/state_store.py TriggerStore.record(): the legacy None/'' path bypasses seen_trigger's strict validation; trigger_i"
+    ],
+    "incumbentOnly": [
+      "swarm/state_store.py|correctness|Legacy-mode (default) SwarmStateStore.get(corr=None/'') now returns derive_swarm_state EMPTY instead of the fossil verba",
+      "swarm/state_store.py|security|Derived-mode matched/no-corr get() still merges the entire fossil ({**fossil, **derived}) and preserves arbitrary generi",
+      "swarm/state_store.py|security|TriggerStore.record() explicitly delegates trigger_id=None and '' to a bypass seen_trigger path (docstring/code lines ~3",
+      "swarm/state_store.py|security|TriggerStore.record() legacy nullable delegation bypasses the strict seen_trigger() validation added in the same change:",
+      "tests/test_redact.py|test-quality|tests/test_redact.py linear-time guard uses best-of-3 min timings with t_big < max(t_small,1e-3)*16 for 8x input. Min-of"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-199-bf6cbe15d46c",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

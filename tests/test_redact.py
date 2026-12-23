@@ -1576,28 +1576,34 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (2_000_000 // len(unit)) + "\npassword=hunter2"
-        # Warm up, then best-of-N (min) timings: a single-shot t_small can be
-        # jitter-inflated (masking quadratic ~64x growth under the bound) or
-        # jitter-deflated (flake-failing a linear scan). The 1ms floor on
-        # the denominator calibrates a sub-ms t_small on fast runners.
-        def _best(text: str, runs: int) -> float:
-            best = float("inf")
-            for _ in range(runs):
+        # Per-size calibration (F-70): warm up each size, repeat calls in
+        # a batch until the batch alone takes >=50ms (well above timer
+        # noise/floor for either size), then take the median per-call time
+        # over 3 equal batches. No min-of-N, no 1ms floor on a raw ratio.
+        def _median_per_call(text: str) -> float:
+            import statistics
+            redact_text(text)  # warm up this size
+            reps = 1
+            while reps < 64:
                 started = time.perf_counter()
-                redact_text(text)
-                best = min(best, time.perf_counter() - started)
-            return best
-        redact_text(small)  # warm up both sizes, equal run counts:
-        redact_text(big)    # best-of-N bias must not differ by size.
-        t_small = _best(small, 3)
-        t_big = _best(big, 3)
+                for _ in range(reps):
+                    redact_text(text)
+                if time.perf_counter() - started >= 0.05:
+                    break
+                reps *= 2
+            samples = []
+            for _ in range(3):
+                started = time.perf_counter()
+                for _ in range(reps):
+                    redact_text(text)
+                samples.append((time.perf_counter() - started) / reps)
+            return statistics.median(samples)
+        t_small = _median_per_call(small)
+        t_big = _median_per_call(big)
         out = redact_text(big)
-        # Linear scaling guard: 8x input (250k -> 2M) costs ~8x linear but
-        # ~64x quadratic. No additive slack / absolute cap: a fixed term
-        # masks quadratic behaviour, and an absolute bound flakes on slow
-        # shared runners. The 16x ratio bound leaves 2x noise headroom
-        # over linear while still rejecting quadratic growth.
-        assert t_big < max(t_small, 1e-3) * 16, (lead, unit, t_small, t_big)
+        # 8x input: ~8x linear vs ~64x quadratic; bound 24 leaves 3x
+        # headroom over linear while rejecting quadratic growth.
+        assert t_big < t_small * 24, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

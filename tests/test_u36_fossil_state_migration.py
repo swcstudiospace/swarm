@@ -391,12 +391,12 @@ def test_record_empty_and_none_id_are_rejected(tmp_path: Path) -> None:
             triggers.seen_trigger("")
         with pytest.raises(TypeError):
             triggers.seen_trigger(None)
-        # ...but deprecated record() keeps legacy nullable delegation
-        # (F-63): '' dedups as one row, None binds NULL and refires.
-        assert triggers.record("") is False
-        assert triggers.record("") is True
-        assert triggers.record(None) is False
-        assert triggers.record(None) is False
+        # record() delegates strict validation to seen_trigger (F-67):
+        # '' raises ValueError, None raises TypeError, nothing recorded.
+        with pytest.raises(ValueError):
+            triggers.record("")
+        with pytest.raises(TypeError):
+            triggers.record(None)
         assert triggers.record("tid-ok") is False
     assert triggers.seen_trigger("tid-ok") is True
 
@@ -580,8 +580,11 @@ def test_derived_mismatched_and_noscope_drop_identity_extras_not_state(
     matched = store.get(corr=CORR)
     assert matched["consolidated_metrics"] == {"done": 1, "total": 2, "active": 1, "completion": 50.0}
     assert "per_id_partial" not in matched
-    for key, value in extras.items():
-        assert matched[key] == value, key
+    assert "note" not in matched  # F-69: arbitrary generic extras dropped
+    for key in ("slice_id", "subagent_id", "task_slice"):
+        assert matched[key] == extras[key], key
+    implicit = store.get()
+    assert implicit["correlation_id"] == CORR and "note" not in implicit and "slice_id" not in implicit
 
     # No corr with a corr=None fossil: no-scope fail-closed (F-62) --
     # bare EMPTY, no fossil extras/metrics leak onto it.
@@ -636,21 +639,16 @@ def test_derived_matched_get_drops_stale_state_keys(monkeypatch: pytest.MonkeyPa
 
 
 def test_legacy_no_corr_get_does_not_leak_fossil_corr(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    # F-56: legacy get(corr=None) must not return another correlation's fossil.
+    # F-68 historical contract: legacy get() returns the fossil verbatim.
     monkeypatch.setenv("SWARM_STATE_SOURCE", "legacy")
     root = _fixture_root(tmp_path)
     store = SwarmStateStore(root=root)
     store.update("FAILED", corr=CORR, progress={"done": 0, "total": 99, "active": 0}, extra={"note": "secret"})
     got = store.get()
-    assert got["correlation_id"] is None
-    assert got["swarm_state"] == "EMPTY"
-    assert got["progress"] == {"done": 0, "total": 0, "active": 0}
-    assert "note" not in got
+    assert got["correlation_id"] == CORR and got["swarm_state"] == "FAILED" and got["note"] == "secret"
     assert store.get(corr=CORR)["swarm_state"] == "FAILED"
-    # corr=None fossil: no-scope get() is fail-closed EMPTY (F-61/F-62),
-    # never the no-corr fossil verbatim (incl. missing/corrupt {} case).
     store.update("RUNNING", corr=None, extra={"omp_status": "active"})
     got_none = store.get()
-    assert got_none["swarm_state"] == "EMPTY" and "omp_status" not in got_none
+    assert got_none["swarm_state"] == "RUNNING" and got_none["omp_status"] == "active"
     store.claude_path.write_text("not json")
-    assert store.get()["swarm_state"] == "EMPTY"
+    assert store.get() == {}

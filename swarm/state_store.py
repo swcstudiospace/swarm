@@ -296,9 +296,9 @@ class TriggerStore:
 
         Accepts the historical keyword spellings (``corr=``, ``id=``) via
         ``**kw`` and delegates the atomic check-set to seen_trigger.
-        Legacy nullable ids are preserved (``None`` binds NULL and
-        refires, ``''`` dedups as one row) unlike strict seen_trigger;
-        a duplicate value via an alias raises TypeError.
+        ``trigger_id=None`` raises TypeError and ``''`` raises ValueError,
+        exactly like seen_trigger (F-67: no bypass path); a duplicate
+        value via an alias raises TypeError.
         Absent ``brief_hash`` resolves to None, exactly like seen_trigger.
         """
         # Validate before warn(): under warnings-as-errors the
@@ -321,16 +321,18 @@ class TriggerStore:
                 trigger_id = tid_kw
         if trigger_id is _ABSENT:
             raise TypeError("record() missing required argument: 'trigger_id'")
-        # Legacy compat (F-63): record() historically delegated nullable
-        # ids (None binds SQL NULL and never matches; '' dedups as one
-        # row). seen_trigger() is the strict API; record() must not newly
-        # crash callers that passed None/'' and relied on that binding.
         if kw:
             raise TypeError(f"record() got an unexpected keyword argument '{next(iter(kw))}'")
         if correlation_id is not _ABSENT and corr_kw is not _missing:
             raise TypeError("record() got multiple values for argument 'correlation_id'")
         if correlation_id is _ABSENT:
             correlation_id = corr_kw if corr_kw is not _missing else None
+        # Validate before warn() so warnings-as-errors cannot mask the
+        # strict seen_trigger rejection (F-67: no None/'' bypass).
+        if trigger_id is None:
+            raise TypeError("trigger_id must be a non-empty string, not None")
+        if trigger_id == "":
+            raise ValueError("trigger_id must be a non-empty string")
         # Like SwarmStateStore.update(): a warnings-as-errors filter must
         # not abort the (still-supported) delegation/dedup record.
         try:
@@ -341,20 +343,6 @@ class TriggerStore:
         except DeprecationWarning:
             pass
         brief = None if brief_hash is _ABSENT else brief_hash
-        if trigger_id is None or trigger_id == "":
-            # Legacy nullable delegation bypassing seen_trigger's strict
-            # validation: None never matches WHERE id=NULL (refires),
-            # '' dedups as the single empty-id row, as before.
-            conn = sqlite3.connect(self.path)
-            try:
-                with _tx(conn):
-                    if conn.execute("SELECT 1 FROM trigger_firings WHERE id = ?", (trigger_id,)).fetchone():
-                        return True
-                    conn.execute("INSERT INTO trigger_firings (id, ts, correlation_id, brief_hash) VALUES (?, ?, ?, ?)",
-                                 (trigger_id, time.time(), correlation_id, brief))
-                return False
-            finally:
-                conn.close()
         return self.seen_trigger(trigger_id, correlation_id=correlation_id, brief_hash=brief)
 
     def forget(self, trigger_id: str) -> None:
@@ -480,14 +468,10 @@ class SwarmStateStore:
         fossil = self._read_fossil()
         fossil_corr = fossil.get("correlation_id")
         if state_source() != "derived":
-            if corr is None or corr == "":
-                # No-scope fail-closed in both modes: never return the
-                # fossil verbatim (a missing/corrupt fossil reads {} and
-                # a no-corr fossil may carry a real correlation's extras
-                # written via update(corr=None)); the derived EMPTY view
-                # is this caller's scope.
-                return derive_swarm_state(self.root, corr=corr)
-            if fossil_corr == corr:
+            # Historical contract (F-68): legacy no-arg reads return the
+            # fossil verbatim, incl. a corr=None/'' fossil written via
+            # update(corr=None/''); only a named mismatched corr derives.
+            if corr is None or fossil_corr == corr:
                 return fossil
             return derive_swarm_state(self.root, corr=corr)
         if corr == "":
@@ -500,15 +484,15 @@ class SwarmStateStore:
             # no fossil extras/state leak onto it.
             return derive_swarm_state(self.root, corr=None)
         derived = derive_swarm_state(self.root, corr=effective_corr)
-        merged = {**fossil, **derived}
-        # Matched-corr merge must not leave fossil progress/state stale:
-        # per_id_partial names a fossil subagent/state the derivation
-        # cannot reproduce, and consolidated_metrics must follow the
-        # derived progress (both are _FOSSIL_STATE_KEYS, dropped above on
-        # mismatched/no-scope reads).
-        for _stale in ("per_id_partial", "error_partial", "error_agg",
-                         "derived_state", "derived_progress", "state_divergence"):
-            merged.pop(_stale, None)
+        if corr is None:
+            # Implicit no-corr read resolving to the fossil's corr (F-69):
+            # bare derived view, no fossil extras of any kind leak onto it.
+            return derived
+        # Explicit matched-corr merge (F-69): only allowlisted provenance/
+        # identity keys survive; arbitrary generic fossil extras (note/
+        # custom payloads) and all state keys are dropped, metrics recomputed.
+        merged = {k: fossil[k] for k in ("version", "updated_at", "slice_id", "subagent_id", "task_slice") if k in fossil}
+        merged.update(derived)
         merged["consolidated_metrics"] = _consolidated_metrics(derived)
         if fossil.get("version") is not None:
             merged["version"] = fossil["version"]
