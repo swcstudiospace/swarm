@@ -244,11 +244,13 @@ def _resolve_finding_proof(proof: Any, fid: str, sig: str) -> str | None:
         try:
             params = inspect.signature(proof).parameters
         except (TypeError, ValueError):
-            return proof(fid, sig)  # type: ignore[operator]
+            result = proof(fid, sig)
+            return result if isinstance(result, str) else None
         positional = [p for p in params.values()
                       if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
                                     inspect.Parameter.POSITIONAL_OR_KEYWORD)]
-        return proof(fid, sig) if len(positional) >= 2 else proof(fid)  # type: ignore[operator]
+        result = proof(fid, sig) if len(positional) >= 2 else proof(fid)
+        return result if isinstance(result, str) else None
     return proof if isinstance(proof, str) else None
 
 

@@ -1004,7 +1004,7 @@ class HitlLedgerStore:
                 f"approver {approver!r} is not in the configured authorized-approver allowlist")
         if approver_proof is not None:
             try:
-                approver_proof.encode("utf-8")  # type: ignore[attr-defined]
+                approver_proof.encode("utf-8")
             except UnicodeEncodeError as exc:
                 raise HitlStoreError(ErrorCode.E_POLICY,
                     "approver proof cannot be encoded as UTF-8") from exc
