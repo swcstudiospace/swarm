@@ -181,8 +181,13 @@ def test_rust_registration_requires_add_function_call(tmp_path: Path, monkeypatc
     assert gen._rust_registers_native_api_version() is True
 
 
-def test_main_check_succeeds_without_runtime_but_regenerate_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_main_check_succeeds_without_runtime_but_regenerate_succeeds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     gen = _load_generator()
+    stub_path = tmp_path / "_native.pyi"
+    stub_path.write_text(gen.render_stub(), encoding="utf-8")
+    monkeypatch.setattr(gen, "STUB_PATH", stub_path)
     monkeypatch.setattr(gen, "probe_runtime_names", lambda: None)
     assert gen.main([]) == 0
     assert gen.main(["--check"]) == 0
