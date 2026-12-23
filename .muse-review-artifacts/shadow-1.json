@@ -1,116 +1,33 @@
 {
-  "briefHash": "753bced9e597c4a96fa937b4dc58f4a9bf2a3eb6d594bf17775a89d6d104b227",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "753bced9e597c4a96fa937b4dc58f4a9bf2a3eb6d594bf17775a89d6d104b227",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 218,
-    "headSha": "76d298a3df6d83836c3ad3b9cf96d6aec769de10",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 3,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 4,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 2,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 218,
-        "headSha": "76d298a3df6d83836c3ad3b9cf96d6aec769de10",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/loop_contract.py"
-        },
-        "title": "Unauthenticated pre-apply, apply-before-sink suppression, and the global 512-entry FIFO eviction combine to give an in-process attacker on/off control over audit visibility for a committed transition.",
-        "body": "Unauthenticated pre-apply, apply-before-sink suppression, and the global 512-entry FIFO eviction combine to give an in-process attacker on/off control over audit visibility for a committed transition.\n\nChain: 1) Attacker observes or predicts the victim ledger's next seq (per-ledger cursor exposed on returned/recent events) and copies public registry fields (table_digest, legal from/to edge, entity, guards, correlation/graph ids). 2) Attacker calls the exported apply_transition_event with that future record first; validate_event checks only shape and registry legality, so it is stored as applied. 3) The legitimate SyncQueue/TrackerSync write commits, then emit_transition finds the duplicate and returns the event as handled without firing the sink, concealing the transition. 4) Attacker floods >512 distinct valid events in their own ledger; the single global _APPLIED cap evicts the victim entry and the 512-maxlen _RING drops its record. 5) Attacker replays the same record via apply_transition_event: now a first-apply again, it is re-appended to the ring, counters increment, and audit consumers see an attacker-timed resurrection of a transition that was previously suppressed. Pre-apply alone could only suppress and eviction alone could only duplicate stale records; together the attacker chooses whether, when, and how often a destructive/terminal transition (delivered, discarded, redriven, synced) appears in the audit trail.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: emit_transition's duplicate branch returns without firing the sink only while the key survives in the 512-entry _APPLIED OrderedDict, and SyncQueue._emit/TrackerSync emission run only after the underlying write commits\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 218,
-        "headSha": "76d298a3df6d83836c3ad3b9cf96d6aec769de10",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/loop_contract.py"
-        },
-        "title": "Because transition_dedupe_key hashes caller-supplied graph_id, correlation_id, phase_id and guards verbatim, and validate_event does not bind those fields to the ledger/entity, the same logical transi",
-        "body": "Because transition_dedupe_key hashes caller-supplied graph_id, correlation_id, phase_id and guards verbatim, and validate_event does not bind those fields to the ledger/entity, the same logical transition can be replayed under unlimited distinct identities, also flipping orphan/correlated classification.\n\nChain: 1) Attacker obtains a legitimate applied record from a returned envelope, sink payload, or recent_events(). 2) Attacker replays the identical ledger/entity/from/to/event/seq but alters graph_id, correlation_id, phase_id, or guards; validate_event accepts any string phase_id and does not authenticate or bind graph/correlation ids. 3) The altered field changes transition_dedupe_key, so apply_transition_event treats the replay as a new first-apply: snapshot stored, ring appended, applied counter incremented. 4) Removing graph_id reclassifies a correlated GoT transition as an orphan in transition_metrics(), or inventing one makes an orphan appear correlated, misleading monitors that trust the orphan/correlated split. 5) Repeated variants flood the 512-entry cache/ring, evicting the genuine record so only attacker variants remain visible. Neither seq predictability nor field inclusion alone yields this: identical replays are suppressed, but identity-field mutation under the same seq defeats idempotence indefinitely.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _DEDUPE_FIELDS includes graph_id, phase_id, correlation_id, guards and seq, while validate_event only type-checks phase_id and checks registry legality of from/to\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 218,
-        "headSha": "76d298a3df6d83836c3ad3b9cf96d6aec769de10",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/tracker_sync.py"
-        },
-        "title": "TrackerSync._commit_records adopts the caller's records dict by reference with no copy, and the tracker-sync table permits every non-self edge, so post-save in-memory mutation forges the next transiti",
-        "body": "TrackerSync._commit_records adopts the caller's records dict by reference with no copy, and the tracker-sync table permits every non-self edge, so post-save in-memory mutation forges the next transition's frm and the fence still passes.\n\nChain: 1) A caller/agent holding the records dict (or engine._records) reference lets _commit_records adopt it (self._records = records), persist via _save(), and emit envelopes. 2) The holder mutates a SyncRecord.state in place after persistence; durable JSON and emitted history show the old state, in-memory state now shows a forged state (unlike loop_contract, which snapshots events with copy.deepcopy). 3) On the next sync()/commit, previous.state is the forged value; validation checks forged->new against TRANSITIONS, which for swarm.tracker-sync contains every non-self edge between known states, so any forged frm passes fail-closed checks. 4) emit_transition then produces a validate_event-clean envelope (e.g. synced->synced-adjacent or conflict->synced) for a transition path that never occurred in the persisted store, while the real persisted path (e.g. skipped_unavailable/blocked) is concealed from ledger consumers.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: TRANSITIONS is built as all SyncState pairs except self, and _commit_records rolls back only the reference on _save failure, not object mutation after adoption\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 218,
-        "headSha": "76d298a3df6d83836c3ad3b9cf96d6aec769de10",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/sync_queue.py"
-        },
-        "title": "The new SyncQueue discard early-return for non-pending entries combines with the globally settable sink and apply-before-sink marking to make a selectively dropped discarded/redriven emission permanen",
-        "body": "The new SyncQueue discard early-return for non-pending entries combines with the globally settable sink and apply-before-sink marking to make a selectively dropped discarded/redriven emission permanently unrecoverable in-process.\n\nChain: 1) Any in-process agent calls set_sink with a selective sink that throws only for a target transition (e.g. to=discarded for a victim dlq id), or transiently breaks the ledger path. 2) Victim calls discard(approved_by='user'); the DB transaction commits entry_state=discarded, then _emit runs. 3) emit_transition calls apply_transition_event before the sink, marks the record applied and counts it, then the sink throws and the emission is merely counted as dropped. 4) A retry of discard now sees pre_state != pending_redrive and returns early with no emission by design, and the retained dedupe entry would suppress any emit replay anyway. 5) The discard (or DLQ redrive/dead-letter pair, whose deskewed second emission can be dropped the same way) is terminal in the DB but permanently absent from the ledger/sink for the process life, with no startup re-emission path. Sink failure alone is recoverable in principle; combined with discard's no-transition early-return it is not.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: discard() returns {entry_state: pre_state} without emitting when pre_state != pending_redrive, and emit_transition marks applied via apply_transition_event before invoking _sink/_default_sink\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 10 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
@@ -125,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "4 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -135,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -244,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1797965238907,
-    "signature": "ff53a07335237e4994c1403fba00431cabd6fff4b50090af239a837448bf738c"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 3,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 4,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 2,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 6,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -286,30 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "swarm/loop_contract.py|security|Because transition_dedupe_key hashes caller-supplied graph_id, correlation_id, phase_id and guards verbatim, and validat",
-      "swarm/loop_contract.py|security|Unauthenticated pre-apply, apply-before-sink suppression, and the global 512-entry FIFO eviction combine to give an in-p",
-      "swarm/sync_queue.py|security|The new SyncQueue discard early-return for non-pending entries combines with the globally settable sink and apply-before",
-      "swarm/tracker_sync.py|security|TrackerSync._commit_records adopts the caller's records dict by reference with no copy, and the tracker-sync table permi"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "swarm/loop_contract.py|correctness|emit_transition marks dedupe via apply_transition_event before the sink/default sink runs. If the sink then fails (count",
-      "swarm/loop_contract.py|security|Global sink replacement combined with apply-before-sink and post-commit SyncQueue/TrackerSync writes permanently suppres",
-      "swarm/loop_contract.py|security|Post-commit emission combined with unauthenticated pre-apply and the bounded dedupe cache lets an attacker commit-concea",
-      "swarm/loop_contract.py|security|apply dedupe is a single global 512-entry FIFO (_APPLIED eviction at >512). Flooding >512 distinct events (including fro",
-      "swarm/loop_contract.py|security|transition_dedupe_key includes caller-supplied seq and apply_transition_event validates only shape/registry legality wit",
-      "swarm/sync_queue.py|correctness|discard() now returns the pre-existing entry_state without updating when pre_state != 'pending_redrive', changing the pr",
-      "swarm/tracker_sync.py|security|The complete-graph swarm.tracker-sync table nullifies edge-legality as a defence for unauthenticated apply, enabling for"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -336,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 4,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -350,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-218-76d298a3df6d",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
