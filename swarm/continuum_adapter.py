@@ -203,26 +203,44 @@ def _evidence_of(row: dict) -> dict:
     return ev if isinstance(ev, dict) else {}
 
 
+_APPROVAL_RE = re.compile(
+    r"^(ledger://receipts/[A-Za-z0-9][A-Za-z0-9._-]*"
+    r"|[A-Za-z0-9][A-Za-z0-9._:-]{7,})$")
+_APPROVAL_BLOCKLIST = frozenset(
+    {"approved", "approve", "approval", "human", "user", "yes", "true"})
+
+
+def _valid_approval_marker(value: Any) -> bool:
+    """An approval marker counts only as a ledger receipt ref or a
+    token-shaped ruling/approval reference (>=8 chars, no free text).
+    Bare words ('yes', 'user accepted') from a caller-controlled row
+    never manufacture human approval (F-3)."""
+    if not isinstance(value, str):
+        return False
+    v = value.strip()
+    return bool(_APPROVAL_RE.match(v)) and v.lower() not in _APPROVAL_BLOCKLIST
+
+
 def _phase_approval_marker(from_row: dict, to_row: dict,
                            ruling_ref: str | None) -> str:
     """Approval/ruling evidence carried by the committed row itself."""
     ev = _evidence_of(to_row)
     for key in ("ruling_ref", "gate_approval", "approval_ref",
                 "approved_by", "human_approval"):
-        if ev.get(key):
-            return str(ev[key])
-    return ruling_ref or ""
+        if _valid_approval_marker(ev.get(key)):
+            return str(ev[key]).strip()
+    return ruling_ref.strip() if _valid_approval_marker(ruling_ref) else ""
 
 
 def _task_approval_marker(before: dict, after: dict) -> str:
     """Approval/ruling evidence carried by the committed task row."""
-    for source in (after.get("notes_json") or {}, after, before):
+    for source in (after.get("notes_json") or {}, after):
         if not isinstance(source, dict):
             continue
         for key in ("ruling_ref", "gate_approval", "approval_ref",
                     "approved_by", "human_approval"):
-            if source.get(key):
-                return str(source[key])
+            if _valid_approval_marker(source.get(key)):
+                return str(source[key]).strip()
     return ""
 
 
@@ -485,9 +503,16 @@ class BridgeError(RuntimeError):
 
 
 def _bridge(args: list[str], timeout: int = 60) -> tuple[int, dict, str]:
-    proc = subprocess.run(
-        ["node", str(BRIDGE), *args],
-        capture_output=True, text=True, timeout=timeout)
+    env = dict(os.environ)
+    token = os.environ.get("CONTINUUM_BRIDGE_TOKEN")
+    if token:  # bridge verifies this when configured (F-1); absent = unconfigured plane
+        env["CONTINUUM_BRIDGE_CALLER_TOKEN"] = token
+    try:
+        proc = subprocess.run(
+            ["node", str(BRIDGE), *args],
+            capture_output=True, text=True, timeout=timeout, env=env)
+    except (OSError, subprocess.SubprocessError) as exc:  # node missing, timeout, ...
+        raise BridgeError(f"bridge invocation failed: {exc}") from exc
     out = proc.stdout.strip()
     try:
         payload = json.loads(out) if out else {}
@@ -562,7 +587,7 @@ def drive_event(node_id: str, title: str, owner: str,
         return {"mirrored": False, "disabled": True}
     try:
         result = _bridge_step(node_id, title or node_id, owner, event_dict)
-    except BridgeError as exc:
+    except Exception as exc:  # never-raise: node missing/timeout/OSError/JSON (F-6)
         return {"mirrored": False, "error": str(exc)}
     if result.get("refused"):
         return {"refused": True, "why": result.get("why", "")}
@@ -571,11 +596,33 @@ def drive_event(node_id: str, title: str, owner: str,
 
 # --- outbox -------------------------------------------------------------------
 
+def _outbox_lock(path: Path):
+    """Exclusive advisory lock serialising append vs flush rewrite (F-7)."""
+    import contextlib
+    try:
+        import fcntl
+    except ImportError:  # non-POSIX: lock is a no-op, atomic replace still applies
+        return contextlib.nullcontext()
+    lock_path = path.with_suffix(".lock")
+
+    class _Lock:
+        def __enter__(self):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._fh = lock_path.open("a+", encoding="utf-8")
+            fcntl.flock(self._fh, fcntl.LOCK_EX)
+            return self
+
+        def __exit__(self, *a):
+            fcntl.flock(self._fh, fcntl.LOCK_UN)
+            self._fh.close()
+    return _Lock()
+
+
 def _append_outbox(entry: dict, outbox_dir: Path | None) -> bool:
     try:
         path = _outbox_path(outbox_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
+        with _outbox_lock(path), path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({**entry, "queued_at": _now()}) + "\n")
         return True
     except OSError:
@@ -616,7 +663,7 @@ def flush_outbox(outbox_dir: Path | None = None) -> dict:
             remaining_raw.append(line)
             continue
         try:
-            result = _replay(entry)
+            result = _replay(entry, outbox_dir)
         except Exception as exc:  # one bad entry never strands the rest
             result = {"mirrored": False, "error": str(exc)}
         if result.get("mirrored") or result.get("noop") \
@@ -626,19 +673,40 @@ def flush_outbox(outbox_dir: Path | None = None) -> dict:
             replayed += 1
         else:
             remaining_objs.append(entry)
-    try:
-        current_lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        current_lines = []
-    appended = (current_lines[len(initial_lines):]
-                if len(current_lines) > len(initial_lines) else [])
-    out_lines = [json.dumps(e) for e in remaining_objs] \
-        + remaining_raw + appended
-    if out_lines:
-        path.write_text("".join(l + "\n" for l in out_lines),
-                        encoding="utf-8")
-    else:
-        path.unlink(missing_ok=True)
+    # Atomic rewrite under the outbox lock (F-7): appends during replay are
+    # re-read inside the lock (never counted by prefix position), and the
+    # replacement is a temp file + os.replace, so a crash cannot truncate.
+    with _outbox_lock(path):
+        try:
+            current_lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            current_lines = list(initial_lines)
+        known = list(initial_lines)
+        appended = []
+        for line in current_lines:
+            if line in known:
+                known.remove(line)
+            else:
+                appended.append(line)
+        out_lines = [json.dumps(e) for e in remaining_objs] \
+            + remaining_raw + appended
+        if out_lines:
+            fd, tmp = tempfile.mkstemp(dir=str(path.parent),
+                                       prefix=".continuum-outbox-")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write("".join(l + "\n" for l in out_lines))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        else:
+            path.unlink(missing_ok=True)
     return {"replayed": replayed, "remaining": len(out_lines)}
 
 
@@ -700,7 +768,14 @@ def _reread_task_row(store_path: Any, queued_after: dict) -> dict | None:
         return None
 
 
-def _replay(entry: dict) -> dict:
+def _canonical_store(outbox_dir: Path | None = None) -> Path:
+    """Canonical store for replay (F-2/F-8): derived from the outbox home
+    (the store's own directory), never from the queued store_path, which
+    an attacker/writer-controlled entry could point at a forged SQLite."""
+    return _outbox_path(outbox_dir).parent / "tasks.db"
+
+
+def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
     if not isinstance(entry, dict):
         return {"mirrored": False, "refused": True,
                 "why": "malformed outbox entry (not an object)"}
@@ -710,8 +785,7 @@ def _replay(entry: dict) -> dict:
         if not isinstance(from_row, dict) or not isinstance(queued_to, dict):
             return {"mirrored": False, "refused": True,
                     "why": "malformed phase outbox entry"}
-        store_path = entry.get("store_path") or (
-            str(_outbox_path(None).parent / "tasks.db"))
+        store_path = _canonical_store(outbox_dir)
         current = _reread_phase_row(store_path, queued_to)
         if current is None:
             return {"mirrored": False, "refused": True,
@@ -728,9 +802,8 @@ def _replay(entry: dict) -> dict:
         if not isinstance(before, dict) or not isinstance(queued_after, dict):
             return {"mirrored": False, "refused": True,
                     "why": "malformed task outbox entry"}
-        store_path = entry.get("store_path") or None
-        current = _reread_task_row(store_path, queued_after) \
-            if store_path else None
+        store_path = _canonical_store(outbox_dir)
+        current = _reread_task_row(store_path, queued_after)
         if current is None:
             return {"mirrored": False, "refused": True,
                     "why": "outbox task entry does not match committed "
@@ -833,7 +906,8 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
         # the ruling receipt BEFORE the RESUME; its ledger:// ref is
         # recorded in the RESUME transition's note.
         ruling_note = ""
-        if from_row.get("stage") in HOLD_STAGES and ruling_ref:
+        if from_row.get("stage") in HOLD_STAGES and \
+                _valid_approval_marker(ruling_ref):
             receipt_id = _ruling_receipt_id(to_row, ruling_ref)
             seeded = seed_receipt(
                 receipt_id, "swarm-ruling", "ruling",
@@ -859,6 +933,9 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
             if step.get("land"):
                 digest = evidence_digest or \
                     (to_row.get("evidence") or {}).get("verifier_digest")
+                committed = (to_row.get("evidence") or {}).get("verifier_digest")
+                if committed and digest != committed:
+                    digest = committed  # bind to committed row, not caller arg (F-5)
                 if not _valid_digest(digest):
                     why = ("LAND refused: no valid verifier_digest "
                            "(64-hex) evidence for the passed verdict")
@@ -922,8 +999,7 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                           "evidence_digest": evidence_digest,
                           "ruling_ref": ruling_ref,
                           "store_path": str(store_path or (
-                              Path(outbox_dir) / "tasks.db"
-                              if outbox_dir else ""))}, exc, outbox_dir)
+                              _canonical_store(outbox_dir)))}, exc, outbox_dir)
 
 
 def mirror_phase_transition(store: Any, from_row: dict, to_row: dict, *,
@@ -1031,16 +1107,16 @@ def _task_receipt(after: dict, store: Any,
                   f"(correlation {corr}); envelope digests: "
                   f"{', '.join(digests)}")
         return f"rcpt-swarm-{sanitise(corr)}-{sanitise(task_id)}-{short}", detail
-    # DONE: recorded result and/or verdicts.
-    parts = []
+    # DONE: verified signed gate verdicts are required (F-4). Hashing a
+    # caller-controlled result does not authenticate it, so a result-only
+    # row can never LAND; the result digest is cited only alongside them.
+    if not digests:
+        return None
+    parts = [f"verdict envelope digests: {', '.join(digests)}"]
     if result:
         result_digest = hashlib.sha256(
             json.dumps(result, sort_keys=True).encode("utf-8")).hexdigest()
         parts.append(f"recorded result digest {result_digest}")
-    if digests:
-        parts.append(f"verdict envelope digests: {', '.join(digests)}")
-    if not parts:
-        return None
     seed = ";".join(parts)
     short = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
     detail = f"task {task_id} (correlation {corr}) completion evidence: {seed}"

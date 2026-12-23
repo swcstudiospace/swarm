@@ -466,10 +466,15 @@ class TaskStore:
                     self._mirror_pending.clear()
                     self.conn.rollback()
                     raise
+                # Swap pending mirrors out BEFORE notifying (F-12): a notify
+                # failure must neither lose nor leak them into the next tx.
+                to_mirror, self._mirror_pending = self._mirror_pending, []
                 if self._live_dirty:
                     self._live_dirty = False
-                    self._notify_committed()
-                to_mirror, self._mirror_pending = self._mirror_pending, []
+                    try:
+                        self._notify_committed()
+                    except Exception:
+                        _LOG.debug("post-commit notify failed", exc_info=True)
         for before, after, reason in to_mirror:  # lock released, tx committed
             self._run_continuum_mirror(before, after, reason)
 

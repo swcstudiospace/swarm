@@ -87,10 +87,37 @@ def ledger(node_id: str) -> tuple[int, str]:
 
 def states_match(snap_state: str, last_state: str) -> bool:
     """Final-state agreement. A node with zero transitions has snapshot
-    state 'proposed' and no ledger row (last_state ''), which agree."""
+    state 'proposed' and no ledger row (last_state ''), which agree.
+    A missing snapshot ('') never matches anything (F-10)."""
+    if not snap_state:
+        return False
     if snap_state == last_state:
         return True
     return not last_state and snap_state == "proposed"
+
+
+_ALLOWED_TOOLS = {"swarm-phase-verifier", "swarm-task-gate-verdicts", "swarm-ruling"}
+_ALLOWED_OUTCOMES = {"passed", "pass", "ok", "approved", "done", "ruling"}
+
+
+def receipts_ok(node_id: str) -> bool:
+    """Every LAND ledger row's evidence_ref must resolve to a real
+    receipt with an allowed tool/outcome (F-10); nodes with no LAND
+    are trivially ok."""
+    rows = sql_rows(
+        f"SELECT DISTINCT evidence_ref FROM continuum_transitions "
+        f"WHERE node_id = {_lit(node_id)} AND event = 'LAND'")
+    for (ref,) in rows:
+        if not ref or not ref.startswith("ledger://receipts/"):
+            return False
+        rid = ref[len("ledger://receipts/"):]
+        found = sql_rows(
+            f"SELECT tool, outcome FROM continuum_receipts "
+            f"WHERE receipt_id = {_lit(rid)}")
+        if not found or found[0][0] not in _ALLOWED_TOOLS \
+                or found[0][1] not in _ALLOWED_OUTCOMES:
+            return False
+    return True
 
 
 def _token() -> str:
@@ -149,12 +176,14 @@ def main(argv: list[str]) -> int:
             hist, snap_state = snapshot_history(node_id)
             led, last_state = ledger(node_id)
             fl = flow.get(node_id, 0)
-            match = hist == led == fl and states_match(snap_state, last_state)
+            rcpts = receipts_ok(node_id)
+            match = hist == led == fl and states_match(snap_state, last_state) and rcpts
             report["all_match"] = report["all_match"] and match
             nodes[node_id] = {
                 "history": hist, "ledger": led, "flow": fl,
                 "final_state_snapshot": snap_state,
-                "final_state_ledger": last_state, "match": match}
+                "final_state_ledger": last_state, "receipts_ok": rcpts,
+                "match": match}
             g_hist += hist
             g_led += led
             g_flow += fl

@@ -82,13 +82,31 @@ const lit = (s) => `'${String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "''"
 const now = () => new Date().toISOString();
 const graphOf = (nodeId) => nodeId.split('/')[0];
 
+const SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
 function validateNodeId(nodeId) {
-  // Exactly two non-empty segments: no extra '/', dots, whitespace,
-  // or NATS wildcards ('*', '>') that could confuse one node for another.
-  if (!nodeId || !/^[^/\s.*>]+$/ .test(nodeId.split('/')[0] ?? '') || nodeId.split('/').length !== 2 || !/^[^/\s.*>]+$/.test(nodeId.split('/')[1] ?? '')) {
-    throw new Error(`invalid node_id '${nodeId}': must be exactly '<graph>/<node>' with non-empty segments and no dots, whitespace, '/', '*' or '>'`);
+  // Allowlist per segment (F-9): alphanumerics, '_' and '-' only -- no dots,
+  // whitespace, '/', NATS wildcards ('*', '>', '?'), SQL/LIKE metachars.
+  const parts = String(nodeId ?? '').split('/');
+  if (parts.length !== 2 || !SEGMENT_RE.test(parts[0]) || !SEGMENT_RE.test(parts[1])) {
+    throw new Error(`invalid node_id '${nodeId}': must be exactly '<graph>/<node>' with [A-Za-z0-9_-] segments`);
   }
 }
+function validatePrefix(prefix) {
+  if (!/^[A-Za-z0-9_/-]*$/.test(prefix ?? '')) {
+    throw new Error(`invalid board prefix '${prefix}': only [A-Za-z0-9_/-] allowed`);
+  }
+}
+const likeEscape = (s) => String(s).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+function assertCallerToken() {
+  // F-1: when CONTINUUM_BRIDGE_TOKEN is configured, write modes require the
+  // matching caller token (adapter forwards it via env, never argv).
+  const expected = process.env.CONTINUUM_BRIDGE_TOKEN;
+  if (expected && process.env.CONTINUUM_BRIDGE_CALLER_TOKEN !== expected) {
+    throw new Error('bridge caller not authorised: missing/invalid CONTINUUM_BRIDGE_CALLER_TOKEN');
+  }
+}
+const RECEIPT_TOOLS = new Set(['swarm-phase-verifier', 'swarm-task-gate-verdicts', 'swarm-ruling']);
+const RECEIPT_OUTCOMES = new Set(['passed', 'pass', 'ok', 'approved', 'done', 'ruling']);
 
 // ---- mirror machinery (SPEC §6, as the reference driver) ----
 // Idempotency: ledger insert is skipped when the seq row already exists,
@@ -122,8 +140,10 @@ function insertLedgerRow(nodeId, seq, rec, note, evidenceRef) {
   try {
     sql(`INSERT INTO continuum_transitions (node_id, graph_id, seq, from_state, to_state, event, origin_state, evidence_ref, at, note) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${seq}, ${lit(rec.from)}, ${lit(rec.to)}, ${lit(rec.event)}, ${origin ? lit(origin) : 'NULL'}, ${evidenceRef ? lit(evidenceRef) : 'NULL'}, ${lit(rec.at)}, ${lit(note ?? '')})`);
   } catch (e) {
-    // PK (node_id, seq) race: a concurrent stepper inserted this seq first.
-    if (sqlRows(`SELECT seq FROM continuum_transitions WHERE node_id = ${lit(nodeId)} AND seq = ${seq}`).length) return false;
+    // Only a PK (node_id, seq) duplicate is an idempotent replay (F-11);
+    // any other insertion error propagates, never silently swallowed.
+    if (/duplicate|primary key|unique|constraint/i.test(String(e?.stderr ?? e?.message ?? e))
+        && sqlRows(`SELECT seq FROM continuum_transitions WHERE node_id = ${lit(nodeId)} AND seq = ${seq}`).length) return false;
     throw e;
   }
   return true;
@@ -189,13 +209,32 @@ function resolveEvidence(ref) {
   if (!ref) return null;
   const m = /^ledger:\/\/receipts\/(.+)$/.exec(ref);
   if (!m) return null;
-  const rows = sqlRows(`SELECT receipt_id FROM continuum_receipts WHERE receipt_id = ${lit(m[1])}`);
-  return rows.length ? rows[0][0] : null;
+  // F-5: existence alone is not authenticity -- tool/outcome must be an
+  // adapter verifier, and a phase-verifier receipt must cite the 64-hex
+  // digest its id binds (digest[:16]).
+  const rows = sqlRows(`SELECT receipt_id, tool, outcome, detail FROM continuum_receipts WHERE receipt_id = ${lit(m[1])}`);
+  if (!rows.length) return null;
+  const [id, tool, outcome, detail] = rows[0];
+  if (!RECEIPT_TOOLS.has(tool) || !RECEIPT_OUTCOMES.has(outcome)) return null;
+  if (tool === 'swarm-phase-verifier') {
+    const dm = /([0-9a-f]{64})/.exec(detail ?? '');
+    if (!dm || !id.endsWith(dm[1].slice(0, 16))) return null;
+  }
+  return id;
 }
 function seedReceipt(receiptId, tool, outcome, detail, correlation = '') {
-  // One sql() call in one transaction: no window where the receipt is
-  // deleted and the replacement not yet inserted (cf. persistSnapshot).
-  sql(`BEGIN TRANSACTION; DELETE FROM continuum_receipts WHERE receipt_id = ${lit(receiptId)}; INSERT INTO continuum_receipts (receipt_id, ts, correlation_id, caller, tool, outcome, detail) VALUES (${lit(receiptId)}, ${lit(now())}, ${lit(correlation)}, 'swarm-continuum-adapter', ${lit(tool)}, ${lit(outcome)}, ${lit(detail)}); COMMIT`);
+  if (!RECEIPT_TOOLS.has(tool)) throw new Error(`seed-receipt: tool '${tool}' not allowed`);
+  if (!RECEIPT_OUTCOMES.has(outcome)) throw new Error(`seed-receipt: outcome '${outcome}' not allowed`);
+  if (!receiptId || !detail) throw new Error('seed-receipt: receipt_id and detail required');
+  // Insert-only (F-1/F-11): never DELETE+replace an existing receipt; an
+  // identical replay is a no-op, a conflicting one is refused.
+  const existing = sqlRows(`SELECT tool, outcome, detail FROM continuum_receipts WHERE receipt_id = ${lit(receiptId)}`);
+  if (existing.length) {
+    const [t, o, d] = existing[0];
+    if (t === tool && o === outcome && d === detail) return;
+    throw new Error(`seed-receipt: receipt '${receiptId}' already exists with different contents`);
+  }
+  sql(`INSERT INTO continuum_receipts (receipt_id, ts, correlation_id, caller, tool, outcome, detail) VALUES (${lit(receiptId)}, ${lit(now())}, ${lit(correlation)}, 'swarm-continuum-adapter', ${lit(tool)}, ${lit(outcome)}, ${lit(detail)})`);
 }
 function ensureGraph(graphId, title, owner) {
   const existing = sqlRows(`SELECT graph_id, owner FROM continuum_graphs WHERE graph_id = ${lit(graphId)}`);
@@ -214,10 +253,13 @@ function ensureGraph(graphId, title, owner) {
   }
 }
 function assertOwner(actor, owner) {
+  // F-1: owner is mandatory on write modes; empty owner never matches.
+  if (!owner) throw new Error('owner required for create/step');
   const ctxOwner = actor.getSnapshot().context.owner ?? '';
-  if (owner && ctxOwner && ctxOwner !== owner) {
+  if (ctxOwner && ctxOwner !== owner) {
     throw new Error(`owner mismatch for node: stored '${ctxOwner}' != '${owner}'`);
   }
+  if (!ctxOwner) throw new Error(`owner mismatch for node: stored owner empty != '${owner}'`);
 }
 
 const mode = process.argv[2];
@@ -231,13 +273,16 @@ if (mode === 'ensure-schema') {
   out.results.push({ applied: stmts.length, continuum_tables: tables });
   console.log(JSON.stringify(out, null, 1));
 } else if (mode === 'seed-receipt') {
+  assertCallerToken();
   const [, , , id, tool, outcome, detail, correlation] = process.argv;
   seedReceipt(id, tool, outcome, detail, correlation ?? '');
   out.results.push({ receipt: id, resolves: Boolean(resolveEvidence(`ledger://receipts/${id}`)) });
   console.log(JSON.stringify(out, null, 1));
 } else if (mode === 'create') {
+  assertCallerToken();
   const [, , , nodeId, title, owner] = process.argv;
   validateNodeId(nodeId);
+  if (!owner) throw new Error('owner required for create');
   ensureGraph(graphOf(nodeId), title ?? nodeId, owner ?? '');
   const existing = restoreActor(nodeId);
   if (existing) {
@@ -254,8 +299,10 @@ if (mode === 'ensure-schema') {
     }
   }
 } else if (mode === 'step') {
+  assertCallerToken();
   const [, , , nodeId, title, owner, eventFile] = process.argv;
   validateNodeId(nodeId);
+  if (!owner) throw new Error('owner required for step');
   ensureGraph(graphOf(nodeId), title ?? nodeId, owner ?? '');
   const ev = { ...JSON.parse(readFileSync(eventFile, 'utf8')) };
   ev.at = ev.at ?? now();
@@ -286,6 +333,7 @@ if (mode === 'ensure-schema') {
   }
 } else if (mode === 'state') {
   const nodeId = process.argv[3];
+  validateNodeId(nodeId);
   const rows = sqlRows(`SELECT state, gate_question, hold_reason, hold_origin, kernel_version, saved_at FROM continuum_snapshots WHERE node_id = ${lit(nodeId)}`);
   if (!rows.length) {
     console.log(JSON.stringify({ exists: false, node_id: nodeId }));
@@ -296,7 +344,8 @@ if (mode === 'ensure-schema') {
   }
 } else if (mode === 'board') {
   const prefix = process.argv[3] ?? '';
-  const board = sqlRows(`SELECT node_id, state, gate_question, hold_reason, hold_origin FROM continuum_snapshots WHERE node_id LIKE ${lit(`${prefix}%`)} AND state IN ('held', 'gated') ORDER BY node_id`);
+  validatePrefix(prefix);
+  const board = sqlRows(`SELECT node_id, state, gate_question, hold_reason, hold_origin FROM continuum_snapshots WHERE node_id LIKE ${lit(`${likeEscape(prefix)}%`)} ESCAPE '\\' AND state IN ('held', 'gated') ORDER BY node_id`);
   out.results = board.map(([node_id, state, gate_question, hold_reason, hold_origin]) => ({ node_id, state, gate_question, hold_reason, hold_origin }));
   console.log(JSON.stringify(out, null, 1));
 } else {

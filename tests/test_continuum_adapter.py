@@ -279,12 +279,12 @@ def test_enabled_mirror_keeps_the_password_off_argv_and_quotes_literals(monkeypa
         "CONTINUUM_PASS_FILE": str(tmp_path / "pass"),
     }.items():
         monkeypatch.setenv(key, value)
-    result = adapter.drive_event("g/o'brien\\", "t", "o", {"type": "ACTIVATE"})
+    result = adapter.drive_event("g/obrien", "t'x\\", "o", {"type": "ACTIVATE"})
     assert result["mirrored"] is True and result["state"] == "active"
     argv = argv_log.read_text()
     assert "pw-only-in-env" not in argv
     # The quote is doubled and the trailing backslash escaped, so the literal stays closed.
-    assert "'g/o''brien\\\\'" in argv
+    assert "'t''x\\\\'" in argv
 
 
 # --- regression: Round-1 review findings -----------------------------------
@@ -337,6 +337,43 @@ def test_reconcile_zero_transition_proposed_matches():
     assert rec.states_match("proposed", "")
     assert rec.states_match("held", "held")
     assert not rec.states_match("active", "")
+    assert not rec.states_match("", "")  # missing snapshot never matches (F-10)
+
+
+def test_approval_marker_requires_token_format():
+    assert not adapter._valid_approval_marker("user accepted")
+    assert not adapter._valid_approval_marker("yes")
+    assert not adapter._valid_approval_marker("approved")
+    assert not adapter._valid_approval_marker(None)
+    assert adapter._valid_approval_marker("ledger://receipts/rcpt-1")
+    assert adapter._valid_approval_marker("ruling-2026-001")
+
+
+def test_done_without_verified_verdicts_cannot_land():
+    after = trow("DONE", notes_json={"result": {"arbitrary": "self-attested"}})
+    assert adapter._task_receipt(after, None) is None
+
+
+def test_drive_event_never_raises_on_bridge_oserror(monkeypatch):
+    monkeypatch.setenv("SWARM_CONTINUUM_MIRROR", "1")
+
+    def boom(*a, **k):
+        raise FileNotFoundError("node missing")
+
+    monkeypatch.setattr(adapter, "_bridge_step", boom)
+    result = adapter.drive_event("g/n", "t", "o", {"type": "ACTIVATE"})
+    assert result["mirrored"] is False and "error" in result
+
+
+def test_replay_ignores_forged_store_path(tmp_path, monkeypatch):
+    forged = tmp_path / "forged.db"
+    entry = {"op": "phase_transition",
+             "from_row": row("discussing"),
+             "to_row": row("verification"),
+             "store_path": str(forged)}
+    result = adapter._replay(entry, tmp_path)
+    assert result["refused"] is True  # canonical tmp_path/tasks.db absent
+    assert not forged.exists()
 
 
 def test_resume_actions_record_note():
@@ -348,13 +385,15 @@ def test_persist_snapshot_is_one_transaction():
     bridge = (Path(adapter.__file__).parent / "continuum_bridge.mjs").read_text()
     assert "BEGIN TRANSACTION; DELETE FROM continuum_snapshots" in bridge
     assert bridge.count("DELETE FROM continuum_snapshots") == 1
-    # seedReceipt likewise: one transaction, exactly one receipts DELETE.
-    assert "BEGIN TRANSACTION; DELETE FROM continuum_receipts" in bridge
-    assert bridge.count("DELETE FROM continuum_receipts") == 1
-    # Node id: exactly two segments, no wildcards/dots/extra slash.
-    assert "nodeId.split('/').length !== 2" in bridge
-    assert "[^/\\s.*>]" in bridge
+    # seedReceipt is insert-only: no DELETE/replace of an existing receipt.
+    assert "DELETE FROM continuum_receipts" not in bridge
+    assert "RECEIPT_TOOLS.has(tool)" in bridge
+    # Node id: allowlist segments, state/board validated, LIKE escaped.
+    assert "SEGMENT_RE.test" in bridge
+    assert "validateNodeId(nodeId)" in bridge
+    assert "likeEscape(prefix)" in bridge
     assert "assertOwner(actor, owner)" in bridge
+    assert "assertCallerToken()" in bridge
 
 
 def test_schema_declares_uniqueness_keys():
@@ -452,7 +491,7 @@ def test_gate_approve_and_resume_require_approval_evidence(
     assert result["refused"] is True and result["retryable"] is True
     assert stepped == []  # GATE_APPROVE never driven on bare exit
     approved = row("verification",
-                   evidence={"gate_approval": "user accepted"})
+                   evidence={"gate_approval": "ledger://receipts/rcpt-gate-1"})
     result = adapter._mirror_phase(frm, approved)
     assert result["mirrored"] is True
     assert [e["type"] for e in stepped] == ["GATE_APPROVE"]
