@@ -187,7 +187,10 @@ defmodule SwarmControl.ProjectController do
           run_hitl_answer(conn, root, args)
 
         _other ->
-          error(conn, "E-DEP: HITL queue answering is not configured (no ledger store path or swarm root)")
+          error(
+            conn,
+            "E-DEP: HITL queue answering is not configured (no ledger store path or swarm root)"
+          )
       end
     else
       {:error, message} -> bad_request(conn, message)
@@ -209,17 +212,17 @@ defmodule SwarmControl.ProjectController do
   def list_tasks(conn, params) do
     case {task_store_path(), swarm_root()} do
       {store, root} when is_binary(store) and is_binary(root) ->
-        case query_args(params, ["correlation_id", "state", "limit", "offset"]) do
-          {:ok, extra} ->
-            args = ["-m", "swarm.task_read", "--store=" <> store] ++ extra
-            run_task_read(conn, root, args, ["tasks", "total", "limit", "offset"])
+        args =
+          ["-m", "swarm.task_read", "--store", store] ++
+            query_args(params, ["correlation_id", "state", "limit", "offset"])
 
-          {:error, message} ->
-            error(conn, message)
-        end
+        run_task_read(conn, root, args, ["tasks", "total", "limit", "offset"])
 
       _other ->
-        error(conn, "E-DEP: Task Store reads are not configured (no task store path or swarm root)")
+        error(
+          conn,
+          "E-DEP: Task Store reads are not configured (no task store path or swarm root)"
+        )
     end
   end
 
@@ -233,151 +236,49 @@ defmodule SwarmControl.ProjectController do
   def task_history(conn, %{"task_id" => task_id}) do
     case {task_store_path(), swarm_root()} do
       {store, root} when is_binary(store) and is_binary(root) ->
-        args = ["-m", "swarm.task_read", "--store=" <> store, "--task-id=" <> task_id]
+        args = ["-m", "swarm.task_read", "--store", store, "--task-id", task_id]
         run_task_read(conn, root, args, ["task_id", "history"])
 
       _other ->
-        error(conn, "E-DEP: Task Store reads are not configured (no task store path or swarm root)")
+        error(
+          conn,
+          "E-DEP: Task Store reads are not configured (no task store path or swarm root)"
+        )
     end
   end
 
   defp query_args(params, keys) do
-    Enum.reduce_while(keys, {:ok, []}, fn key, {:ok, acc} ->
+    Enum.flat_map(keys, fn key ->
       case Map.fetch(params, key) do
-        :error ->
-          {:cont, {:ok, acc}}
-
-        {:ok, value} when is_binary(value) ->
-          {:cont, {:ok, acc ++ ["--" <> String.replace(key, "_", "-") <> "=" <> value]}}
-
-        {:ok, _other} ->
-          {:halt, {:error, "E-INPUT: #{key} must be a single scalar value"}}
+        {:ok, value} when is_binary(value) -> ["--" <> String.replace(key, "_", "-"), value]
+        _other -> []
       end
     end)
   end
 
   defp run_task_read(conn, root, args, required_keys) do
-    case run_task_read_helper(root, args) do
-      {:ok, output, status} ->
-        payload =
-          case Jason.decode(String.trim(output)) do
-            {:ok, %{} = decoded} -> decoded
-            _other -> nil
-          end
+    case System.cmd("python3", args, cd: root, stderr_to_stdout: false) do
+      {output, _exit_status} ->
+        case Jason.decode(String.trim(output)) do
+          {:ok, %{"error" => message}} when is_binary(message) ->
+            error(conn, message)
 
-        cond do
-          # Typed errors only on the helper's typed-error exit (1). Any other
-          # status is a crash (503), and an "error" key on a 0 exit is
-          # malformed, never a success or a forwarded client error.
-          status == 1 and is_map(payload) and is_binary(payload["error"]) ->
-            error(conn, helper_error_message(payload["error"]))
+          {:ok, payload} when is_map(payload) ->
+            if Enum.all?(required_keys, &Map.has_key?(payload, &1)) do
+              json(conn, payload)
+            else
+              error(conn, "E-DEP: malformed Task Store read response")
+            end
 
-          status == 0 and is_map(payload) and not Map.has_key?(payload, "error") and
-              Enum.all?(required_keys, &Map.has_key?(payload, &1)) ->
-            json(conn, payload)
-
-          true ->
-            error(conn, "E-DEP: Task Store read helper failed")
+          _other ->
+            error(conn, "E-DEP: malformed Task Store read response")
         end
-
-      {:error, :timeout} ->
-        error(conn, "E-DEP: Task Store read helper timed out")
-
-      {:error, _reason} ->
-        error(conn, "E-DEP: Task Store read helper unavailable")
     end
   rescue
-    _exc -> error(conn, "E-DEP: Task Store read helper unavailable")
+    exc -> error(conn, "E-DEP: Task Store read helper unavailable: #{Exception.message(exc)}")
   catch
-    _kind, _reason -> error(conn, "E-DEP: Task Store read helper unavailable")
-  end
-
-  # Never forward helper detail verbatim (it may embed internal paths or
-  # validation internals): keep only the code class, with a generic message.
-  defp helper_error_message(message) do
-    if String.starts_with?(message, "E-INPUT") do
-      "E-INPUT: invalid task read parameters"
-    else
-      "E-DEP: Task Store read helper failed"
-    end
-  end
-
-  defp run_task_read_helper(root, args) do
-    case System.find_executable("python3") do
-      nil ->
-        {:error, :enoent}
-
-      exe ->
-        port =
-          Port.open({:spawn_executable, exe}, [:binary, :exit_status, {:cd, root}, {:args, args}])
-
-        os_pid = Port.info(port)[:os_pid]
-        deadline = System.monotonic_time(:millisecond) + task_read_timeout_ms()
-        collect_task_read_port(port, os_pid, deadline, "")
-    end
-  end
-
-  defp collect_task_read_port(port, os_pid, deadline, acc) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    if remaining <= 0 do
-      kill_task_read_port(port, os_pid)
-    else
-      receive do
-        {^port, {:data, data}} ->
-          collect_task_read_port(port, os_pid, deadline, acc <> data)
-
-        {^port, {:exit_status, status}} ->
-          {:ok, acc, status}
-      after
-        remaining -> kill_task_read_port(port, os_pid)
-      end
-    end
-  end
-
-  defp kill_task_read_port(port, os_pid) do
-    if is_integer(os_pid), do: System.cmd("kill", ["-KILL", Integer.to_string(os_pid)])
-    drain_task_read_port(port, 1_000)
-    {:error, :timeout}
-  rescue
-    _exc -> {:error, :timeout}
-  end
-
-  defp drain_task_read_port(port, timeout_ms) do
-    receive do
-      {^port, {:exit_status, _status}} ->
-        :ok
-
-      {^port, {:data, _data}} ->
-        drain_task_read_port(port, timeout_ms)
-    after
-      timeout_ms ->
-        try do
-          if Port.info(port), do: Port.close(port)
-        rescue
-          ArgumentError -> :ok
-        end
-    end
-  end
-
-  defp task_read_timeout_ms do
-    configured =
-      Application.get_env(:swarm_control, :task_read_timeout_ms) ||
-        System.get_env("SWARM_TASK_READ_TIMEOUT_MS")
-
-    case configured do
-      ms when is_integer(ms) and ms > 0 ->
-        ms
-
-      value when is_binary(value) ->
-        case Integer.parse(value) do
-          {ms, ""} when ms > 0 -> ms
-          _other -> 10_000
-        end
-
-      _other ->
-        10_000
-    end
+    kind, reason ->
+      error(conn, "E-DEP: Task Store read helper unavailable: #{kind}: #{inspect(reason)}")
   end
 
   defp run_hitl_answer(conn, root, args) do
@@ -397,7 +298,8 @@ defmodule SwarmControl.ProjectController do
   rescue
     exc -> error(conn, "E-DEP: HITL answer helper unavailable: #{Exception.message(exc)}")
   catch
-    kind, reason -> error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}")
+    kind, reason ->
+      error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}")
   end
 
   defp task_store_path do
@@ -536,8 +438,19 @@ defmodule SwarmControl.ProjectController do
     end
   end
 
+  @doc """
+  Polls one message ticket's result — the deprecated polling endpoint
+  (U11, HITL-11). It is KEPT behind the deprecation window: every hit
+  increments `SwarmControl.PollingHits` (see `polling_hits/2` for the
+  removal-proof query) and the response carries `Deprecation: true`.
+  Streaming consumers should subscribe to the `loop:transitions`
+  channel instead; this endpoint is removed only at zero hits over
+  the window or on HITL confirmation.
+  """
   @spec get_result(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def get_result(conn, _params) do
+    SwarmControl.PollingHits.hit()
+    conn = put_resp_header(conn, "deprecation", "true")
     project = path_param(conn, "project")
     thread_id = path_param(conn, "thread")
     msg_id = path_param(conn, "msg_id")
@@ -571,6 +484,18 @@ defmodule SwarmControl.ProjectController do
       {:error, message} ->
         error(conn, message)
     end
+  end
+
+  @doc """
+  HITL-11 removal proof for the deprecated polling endpoint: returns
+  the `SwarmControl.PollingHits` snapshot — the hit count for
+  `get_result`, its route, and the removal rule. Zero hits over the
+  deprecation window (or HITL confirmation) is the precondition for
+  removing `get_result`; this query itself stays.
+  """
+  @spec polling_hits(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def polling_hits(conn, _params) do
+    json(conn, SwarmControl.PollingHits.snapshot())
   end
 
   @spec circuit_status(Plug.Conn.t(), map()) :: Plug.Conn.t()
