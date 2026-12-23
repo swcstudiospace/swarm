@@ -1,95 +1,33 @@
 {
-  "briefHash": "770e4b592c0fc3dfd86cb57cfbfa6a0f41ad518363c904ff907a58c0c7e54690",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "770e4b592c0fc3dfd86cb57cfbfa6a0f41ad518363c904ff907a58c0c7e54690",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 220,
-    "headSha": "f32f0f99884c187f3b09264aa16771feb2863107",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 3.5,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 3,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1.5,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 220,
-        "headSha": "f32f0f99884c187f3b09264aa16771feb2863107",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "tests/test_phoenix_route_diff.py"
-        },
-        "title": "phoenix_routes() registers a route only when the masked line starts with a verb macro (re.match rf\"\\s*({_ROUTE_MACROS})\\b\") and only raises for unparsed macros (line-start match for resources/forward/",
-        "body": "phoenix_routes() registers a route only when the masked line starts with a verb macro (re.match rf\"\\s*({_ROUTE_MACROS})\\b\") and only raises for unparsed macros (line-start match for resources/forward/match). A route placed mid-line, e.g. after ';' or on the same line as 'scope \"/api\" do get \"/evil\", ... end', matches neither anchored check, nets do/end depth to zero, and never changes the pinned 23-route set, so the shared/allowlist tests pass while the deployed Phoenix router serves the unclassified route.\n\nChain: 1. Contributor adds a mid-line Phoenix route (after ';', or scope-do-get on one line) reachable in production. 2. Token scan processes do/end on that line (scope pushed then popped) before the line-start verb check, which fails to match because code does not start with the verb. 3. The line-start unparsed-macro check also fails to match, so no AssertionError is raised. 4. phoenix_routes() returns the original 23 routes; pinned-count, SHARED and allowlist tests pass unchanged. 5. The production Phoenix endpoint serves the hidden, unclassified route, defeating the route-diff gate.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: verb detection and unparsed-macro detection are both re.match line-start anchored on masked code, while scope detection and endpoint socket detection use unanchored re.search on the same lines, showing mid-line constructs are handled for scopes/sockets but not for route registration\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 220,
-        "headSha": "f32f0f99884c187f3b09264aa16771feb2863107",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "tests/test_phoenix_route_diff.py"
-        },
-        "title": "rust_routes() truncates the inventory at prod_end = min(starts), the first #[cfg(test)] or 'mod tests {' found in masked lib.rs, and never scans the remainder of the file. Production Rust code after a",
-        "body": "rust_routes() truncates the inventory at prod_end = min(starts), the first #[cfg(test)] or 'mod tests {' found in masked lib.rs, and never scans the remainder of the file. Production Rust code after a closed test module is not test code, so a hidden .route(...) placed after an early closed empty '#[cfg(test)] mod tests {}' is excluded from the inventory while still compiled and served in production; the 18 inventoried routes placed before the marker keep the pinned counts and allowlists passing.\n\nChain: 1. Contributor keeps the 18 inventoried .route(...) registrations, then inserts a closed empty '#[cfg(test)] mod tests {}' in lib.rs. 2. Contributor adds .route(\"/admin\", post(handler)) after that closed module, outside any test module, so it is production code. 3. rust_routes() sets prod_end at the first test boundary in masked text and scans only full[:prod_end], missing the post-boundary route and not raising. 4. len(rust)==18 and SHARED/allowlist assertions pass. 5. The deployed axum server registers and serves the hidden post-boundary route that was never classified.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: prod_end is min(starts) over the whole masked file with no resumption scanning after the test module's closing brace, and the docstring assumes everything from the first #[cfg(test)] onward is test-only (/slow, /hang)\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 220,
-        "headSha": "f32f0f99884c187f3b09264aa16771feb2863107",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "tests/test_phoenix_route_diff.py"
-        },
-        "title": "rust_routes() only reads RUST_LIB (crates/gsd-server/src/lib.rs) and bans .nest/.merge/.route_service/.fallback*/.routes and ::route only as literals in that one masked file. Extra routes defined with",
-        "body": "rust_routes() only reads RUST_LIB (crates/gsd-server/src/lib.rs) and bans .nest/.merge/.route_service/.fallback*/.routes and ::route only as literals in that one masked file. Extra routes defined with .route(...) in a separate Rust module and composed into the served router in that module (e.g. a helper pub fn that does router.merge(extra_routes())), with lib.rs merely calling the helper/wrapping the inventoried router, contain no banned literal in lib.rs and are never parsed, so inventory counts pass while production serves the unlisted routes.\n\nChain: 1. Contributor adds crates/gsd-server/src/extra.rs defining Router::new().route(\"/admin\", post(handler)) and a compose helper that merges it into the main router. 2. In lib.rs the contributor keeps the 18 inventoried .route(...) calls and replaces/wraps the final serve value with a call to the helper; lib.rs contains no .merge(, .nest( or ::route( literal. 3. rust_routes() reads only lib.rs, applies its banned-macro list only to lib.rs masked text, and never opens extra.rs. 4. len(rust)==18 and SHARED/allowlist tests pass unchanged. 5. The production server, built via the helper, serves the hidden extra routes bypassing the enumerated route-diff gate.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: RUST_LIB is a single fixed lib.rs path and the banned-macro tuple is applied via re.search on masked lib.rs text only, with no directory walk of crates/gsd-server/src and no ban on calling a router-composing helper defined elsewhere\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 7 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
@@ -104,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "3 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -114,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -223,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1798042523215,
-    "signature": "9a68895349929d4c6b67ba97d093ae3a13b3831b9af515b9dd8a4fc25c525eb3"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 3.5,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 3,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1.5,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 6,
-    "openNits": 3,
-    "minorDeduction": 2,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -265,31 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "tests/test_phoenix_route_diff.py|security|phoenix_routes() registers a route only when the masked line starts with a verb macro (re.match rf\"\\s*({_ROUTE_MACROS})\\",
-      "tests/test_phoenix_route_diff.py|security|rust_routes() only reads RUST_LIB (crates/gsd-server/src/lib.rs) and bans .nest/.merge/.route_service/.fallback*/.routes",
-      "tests/test_phoenix_route_diff.py|security|rust_routes() truncates the inventory at prod_end = min(starts), the first #[cfg(test)] or 'mod tests {' found in masked"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "elixir/swarm_control/test/nif_lifecycle_test.exs|pattern-consistency|handle_event/4 is a public function on the test module (required for telemetry capture via &__MODULE__.handle_event/4). ",
-      "elixir/swarm_control/test/nif_lifecycle_test.exs|test-quality|Crash test starts its probe Supervisor with Supervisor.start_link/2 linked to the test pid and only stops it in on_exit ",
-      "elixir/swarm_control/test/nif_lifecycle_test.exs|test-quality|safe_projects_version/0 rescues only ErlangError and UndefinedFunctionError; its case has a fallback flunk for other sha",
-      "scripts/ts/orch_scorecard_v2.ts|runtime|process.exit(Number.isInteger(code) ? code : 2) inside try: if passthrough returns a non-integer, exit code masks to 2 (",
-      "tests/test_phoenix_route_diff.py|security|Phoenix inventory in tests/test_phoenix_route_diff.py registers a verb only when the masked line starts with the verb ma",
-      "tests/test_phoenix_route_diff.py|security|Rust inventory in tests/test_phoenix_route_diff.py only scans crates/gsd-server/src/lib.rs, truncates the file at the fi",
-      "tests/test_phoenix_route_diff.py|security|phoenix_routes() registers a route only when the verb macro matches ^\\s* at line start on masked code, and raises for un",
-      "tests/test_phoenix_route_diff.py|security|rust_routes() only scans crates/gsd-server/src/lib.rs production text, so .route(...) registrations in any other Rust mo",
-      "tests/test_redact.py|test-quality|Timing guard changed to best-of-single-run ratio t_big < t_small*8+1.0 with t_small from a single 250k run: on a loaded "
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -316,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -330,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-220-f32f0f99884c",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

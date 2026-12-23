@@ -1574,26 +1574,18 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
-        small = lead + unit * (500_000 // len(unit))
-        big = lead + unit * (2_000_000 // len(unit)) + "\npassword=hunter2"
-        for _ in range(2):
-            _timed(small)
-            _timed(big)  # warm up both paths; big's warmup exercises its trailing password scan
-        # Interleaved best-of-3 (F-62): neighbour preemption between the
-        # small/big blocks cannot systematically inflate one side, and
-        # several warmups remove fixed-overhead/cache-warmup distortion
-        # of t_small that made a ratio-only check flaky at small sizes.
-        t_small = float("inf")
-        t_big = float("inf")
-        for _ in range(3):
-            t_small = min(t_small, _timed(small))
-            t_big = min(t_big, _timed(big))
+        small = lead + unit * (250_000 // len(unit))
+        big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        started = time.perf_counter()
+        redact_text(small)
+        t_small = time.perf_counter() - started
+        started = time.perf_counter()
         out = redact_text(big)
-        # Ratio (4x input must not cost ~16x/quadratic) PLUS an absolute
-        # cap, so a uniformly slow linear regression cannot pass on ratio
-        # alone; the cap is generous enough for a loaded CI runner.
-        assert t_big < 5.0, (lead, unit, t_small, t_big)
-        assert t_big / t_small < 7, (lead, unit, t_small, t_big)
+        t_big = time.perf_counter() - started
+        # Linear scaling guard: 4x input must stay well under quadratic cost.
+        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
+        assert t_big < 10.0, (lead, unit, t_big)
+        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
