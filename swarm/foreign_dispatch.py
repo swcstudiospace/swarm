@@ -348,22 +348,41 @@ MAX_RECEIVE_IDENTITY_CHARS = 256
 #: many seconds beyond the receiver's clock is refused.
 MAX_DEADLINE_HORIZON_S = float(MAX_TTL_S)
 
-#: Cap on live abandoned (timed-out, grace-expired) worker threads.
-#: Repeated hangs cannot accumulate unbounded daemon threads/deepcopies.
+#: Retained for constructor compatibility. A timed-out worker is
+#: NEVER abandoned/overwritten while still alive (see ``receive``):
+#: admitting a new dispatch concurrently with the zombie could race
+#: its side effects, so this cap no longer admits anything.
 MAX_ABANDONED_WORKERS = 1
 
-#: Pre-authentication work budget for known (allowlisted) pairs: the
-#: bounds scan + freeze + canonicalise + HMAC needed to verify a
-#: signature is the expensive part of ``receive`` and runs before
-#: authentication succeeds, so unauthenticated callers claiming a
-#: known pair could otherwise force it per call at maximum payload
-#: size. Failed attempts burn tokens from a small burst bucket
-#: (refilled over time); verified attempts refund theirs, so a burst
-#: of bad-signature envelopes degrades to cheap generic refusals
-#: instead of saturating the host CPU. Unknown pairs never enter the
-#: expensive path at all (see ``receive``).
+#: Pre-authentication work budget, PER claimed (source, operation)
+#: pair: the bounds scan + freeze + canonicalise + HMAC needed to
+#: verify a signature is the expensive part of ``receive`` and runs
+#: before authentication succeeds, so unauthenticated callers could
+#: otherwise force it per call at maximum payload size. Attempts burn
+#: a token from that pair's own small burst bucket (refilled over
+#: time); only a dispatch that is actually ADMITTED refunds its
+#: token, so bursts of bad-signature, expired, replayed, or
+#: capacity-refused envelopes degrade to cheap generic refusals
+#: instead of saturating the host CPU. Per-pair buckets isolate
+#: pairs: flooding one guessed pair cannot starve valid envelopes
+#: for other pairs. Unknown/malformed pairs run the same dummy
+#: verification work under their own claimed-pair bucket (see
+#: ``receive``), so pair validity is not revealed by skipping work.
 PREAUTH_BURST_TOKENS = 16
 PREAUTH_REFILL_PER_S = 4.0
+#: Cap on distinct per-pair pre-auth buckets; pairs beyond the cap
+#: collapse onto one shared bucket so rotating invented identities
+#: cannot grow the table without bound.
+MAX_PREAUTH_BUCKETS = 1024
+_DUMMY_SECRET = b"\x00" * 32
+_MALFORMED_PREAUTH_KEY = ("", "")
+_SHARED_UNKNOWN_PREAUTH_KEY = ("", "unknown")
+
+#: Serialises replay-store check/prune/insert across ALL receiver
+#: instances sharing a store in this process. A per-instance lock
+#: cannot provide the cross-instance single-use guarantee: two
+#: instances could both pass the seen-check before either inserts.
+_GLOBAL_REPLAY_LOCK = threading.Lock()
 
 #: Cap on retained replay-store entries. Only authenticated envelopes are
 #: inserted, but a holder of a valid secret could flood distinct valid
@@ -729,6 +748,46 @@ def _check_payload_bounds(value: Any) -> None:
                 f"foreign dispatch payload exceeds {MAX_PAYLOAD_TOTAL_CHARS} aggregate characters")
 
 
+def _idempotency_key_for(source: str, operation: str, payload: Any) -> str:
+    """Stable idempotency key for one logical dispatch.
+
+    Derived from (source, operation, frozen payload) ONLY — not the
+    envelope signature — so a legitimate retry signed with a fresh
+    deadline presents the SAME key as the timed-out attempt, and a
+    capability honouring the key can deduplicate its side effect.
+    (A verbatim retry of a captured envelope stays refused by the
+    replay store; it never reaches the capability.)
+    """
+    encoded = json.dumps(
+        {"source": source, "operation": operation, "payload": payload},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _best_effort_fields(envelope: Any) -> tuple[str, str, Any, Any, str]:
+    """Best-effort field extraction for dummy (timing-uniform) work on
+    a malformed envelope. Never raises; unusable fields fall back to
+    inert stand-ins so the dummy pipeline mirrors the real one."""
+    if not isinstance(envelope, Mapping):
+        return "unknown", "unknown", {}, 0, ""
+
+    def _get(key: str) -> Any:
+        try:
+            return envelope.get(key)
+        except Exception:  # noqa: BLE001 - hostile mapping: dummy work only
+            return None
+
+    source, operation = _get("source"), _get("operation")
+    payload, deadline, signature = _get("payload"), _get("deadline"), _get("signature")
+    return (
+        source if isinstance(source, str) and len(source) <= MAX_RECEIVE_IDENTITY_CHARS else "unknown",
+        operation if isinstance(operation, str) and len(operation) <= MAX_RECEIVE_IDENTITY_CHARS else "unknown",
+        payload if isinstance(payload, Mapping) else {},
+        deadline,
+        signature if isinstance(signature, str) else "",
+    )
+
+
 def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, Any], Any, str]:
     """Cheap shape validation only (fail-closed); payload NOT yet frozen
     and deadline NOT yet normalised: deadline parsing is deferred to
@@ -903,25 +962,59 @@ class ForeignReceiver:
         # deadline until this instance's next scan — memory delay, never a
         # replay opening (membership still blocks them).
         self._replay_next_prune_at = 0.0
-        self._preauth_tokens = float(PREAUTH_BURST_TOKENS)
-        self._preauth_last_refill = time.monotonic()
+        # Per-pair pre-auth buckets: (source, operation) -> [tokens, last_refill].
+        self._preauth_buckets: dict[tuple[str, str], list[float]] = {}
         self._preauth_lock = threading.Lock()
 
-    def _consume_preauth_token(self) -> bool:
+    def _consume_preauth_token(self, key: tuple[str, str]) -> bool:
         with self._preauth_lock:
+            bucket = self._preauth_buckets.get(key)
+            if bucket is None:
+                if len(self._preauth_buckets) >= MAX_PREAUTH_BUCKETS:
+                    key = _SHARED_UNKNOWN_PREAUTH_KEY
+                    bucket = self._preauth_buckets.get(key)
+                if bucket is None:
+                    bucket = [float(PREAUTH_BURST_TOKENS), time.monotonic()]
+                    self._preauth_buckets[key] = bucket
             now_t = time.monotonic()
-            elapsed = max(0.0, now_t - self._preauth_last_refill)
-            self._preauth_last_refill = now_t
-            self._preauth_tokens = min(float(PREAUTH_BURST_TOKENS),
-                                        self._preauth_tokens + elapsed * PREAUTH_REFILL_PER_S)
-            if self._preauth_tokens < 1.0:
+            elapsed = max(0.0, now_t - bucket[1])
+            bucket[1] = now_t
+            bucket[0] = min(float(PREAUTH_BURST_TOKENS),
+                            bucket[0] + elapsed * PREAUTH_REFILL_PER_S)
+            if bucket[0] < 1.0:
                 return False
-            self._preauth_tokens -= 1.0
+            bucket[0] -= 1.0
             return True
 
-    def _refund_preauth_token(self) -> None:
+    def _refund_preauth_token(self, key: tuple[str, str]) -> None:
         with self._preauth_lock:
-            self._preauth_tokens = min(float(PREAUTH_BURST_TOKENS), self._preauth_tokens + 1.0)
+            bucket = self._preauth_buckets.get(key)
+            if bucket is not None:
+                bucket[0] = min(float(PREAUTH_BURST_TOKENS), bucket[0] + 1.0)
+
+    @staticmethod
+    def _run_dummy_verification(secret: bytes, source: str, operation: str,
+                                payload: Any, raw_deadline: Any, signature: str) -> None:
+        """Full bounds+freeze+canonical+HMAC work under a dummy/real
+        secret, discarding the verdict. Mirrors the known-pair
+        pipeline so unknown/malformed refusals cost the same work as
+        a known pair with a token (no pre-auth timing oracle for pair
+        validity); every failure is swallowed into the same work."""
+        try:
+            deadline = _deadline_epoch(raw_deadline)
+        except Exception:  # noqa: BLE001 - dummy work: fall back and continue
+            deadline = 0
+        try:
+            _check_payload_bounds(payload if isinstance(payload, Mapping) else {})
+            frozen = _freeze_json_like(payload if isinstance(payload, Mapping) else {}, "payload")
+        except Exception:  # noqa: BLE001 - dummy work: same pipeline, inert payload
+            frozen = {}
+        try:
+            message = _canonical_receive_message(source, operation, frozen, deadline)
+            expected = hmac.new(secret, message, hashlib.sha256).hexdigest()
+        except Exception:  # noqa: BLE001 - dummy work
+            expected = hmac.new(secret, b"foreign-dispatch-refusal", hashlib.sha256).hexdigest()
+        hmac.compare_digest(expected, signature if isinstance(signature, str) else expected)
 
     def _now(self) -> float:
         try:
@@ -943,13 +1036,13 @@ class ForeignReceiver:
         cancellation event handed to a three-parameter capability is set
         and ``E-TIMEOUT`` is raised promptly (a Python thread cannot be
         force-killed, so an uncooperative capability may keep running).
-        Further ``receive`` calls are refused ``E-CAPACITY`` while a
-        timed-out worker is alive and within ``abandon_grace_s`` of being
-        detached; after that grace the slot is abandoned (bounded by
-        ``max_abandoned_workers``) and the next dispatch may run
-        CONCURRENTLY with the abandoned zombie, which may still commit
-        side effects — the single-slot guarantee therefore does not hold
-        for a capability that never received, or ignores, cancellation.
+        A timed-out worker is NEVER overwritten while still alive:
+        further ``receive`` calls are refused ``E-CAPACITY`` until it
+        exits, so the next dispatch can never run concurrently with a
+        zombie that may still commit side effects (``abandon_grace_s``
+        / ``max_abandoned_workers`` are retained for compatibility and
+        no longer admit past a live worker). A capability that never
+        exits therefore blocks further dispatches fail-closed.
         ``BaseException`` faults from the capability are
         captured and propagated/mapped on the caller thread, never
         silently converted to a completed result.
@@ -965,23 +1058,34 @@ class ForeignReceiver:
         try:
             source, operation, raw_payload, raw_deadline, signature = _validate_receive_envelope(envelope)
         except ForeignEnvelopeError:
-            # Bounded dummy HMAC so malformed-for-known is not timing-
-            # distinguishable from valid-shaped unknown-source (which
-            # does full freeze+HMAC below). Residual timing differences
-            # (early shape failures vs full work) are bounded/documented.
-            dummy = hmac.new(b"\x00" * 32, b"foreign-dispatch-refusal", hashlib.sha256).digest()
-            hmac.compare_digest(dummy, dummy)
+            # Malformed shape: run the SAME dummy bounds/freeze/
+            # canonical/HMAC pipeline (best-effort fields) under a
+            # shared malformed-pair bucket, so malformed refusals are
+            # not timing-distinguishable from a known pair with a
+            # token. Bucket exhausted -> bounded dummy HMAC only.
+            if self._consume_preauth_token(_MALFORMED_PREAUTH_KEY):
+                d_source, d_operation, d_payload, d_deadline, d_signature = _best_effort_fields(envelope)
+                self._run_dummy_verification(_DUMMY_SECRET, d_source, d_operation,
+                                             d_payload, d_deadline, d_signature)
+            else:
+                dummy = hmac.new(_DUMMY_SECRET, b"foreign-dispatch-refusal", hashlib.sha256).digest()
+                hmac.compare_digest(dummy, dummy)
             raise ForeignAuthError(_refusal) from None
         secret = self._secrets.get(source)
         known_pair = secret is not None and operation in self._allowed.get(source, frozenset())
+        pair_key = (source, operation)
         if not known_pair:
-            # Unknown/non-allowlisted pair: refuse cheaply with only a
-            # bounded dummy HMAC — never run deadline/bounds/freeze/
-            # canonical work for an unauthenticated caller.
-            dummy = hmac.new(b"\x00" * 32, b"foreign-dispatch-refusal", hashlib.sha256).digest()
-            hmac.compare_digest(dummy, dummy)
+            # Unknown/non-allowlisted pair: run the same dummy
+            # verification pipeline under that claimed pair's own
+            # bucket, so elapsed time does not reveal pair validity.
+            if self._consume_preauth_token(pair_key):
+                self._run_dummy_verification(_DUMMY_SECRET, source, operation,
+                                             raw_payload, raw_deadline, signature)
+            else:
+                dummy = hmac.new(_DUMMY_SECRET, b"foreign-dispatch-refusal", hashlib.sha256).digest()
+                hmac.compare_digest(dummy, dummy)
             raise ForeignAuthError(_refusal)
-        if not self._consume_preauth_token():
+        if not self._consume_preauth_token(pair_key):
             dummy = hmac.new(secret, b"foreign-dispatch-refusal", hashlib.sha256).digest()
             hmac.compare_digest(dummy, dummy)
             raise ForeignAuthError(_refusal)
@@ -997,7 +1101,10 @@ class ForeignReceiver:
             raise ForeignAuthError(_refusal) from None
         if not hmac.compare_digest(expected, signature):
             raise ForeignAuthError(_refusal)
-        self._refund_preauth_token()
+        # No refund here: the token is refunded only on actual
+        # admission (below), so resubmitting a validly signed but
+        # expired/replayed/capacity-refused envelope burns tokens
+        # and degrades to cheap refusals instead of looping forever.
         now = self._now()
         if now > deadline:
             raise ForeignTimeoutError(
@@ -1009,12 +1116,17 @@ class ForeignReceiver:
         cancel = threading.Event()
         outcome: dict[str, Any] = {}
 
+        # Stable across a fresh-deadline retry (not the signature), so a
+        # 4-arg capability honouring it can dedup a post-timeout retry.
+        # <4-arg capabilities receive no key and cannot dedup: a retry
+        # after a timed-out zombie exits may re-execute for them.
+        idempotency_key = (_idempotency_key_for(source, operation, payload)
+                           if self._accepts_idempotency else "")
+
         def _run() -> None:
             try:
                 if self._accepts_idempotency:
-                    # 4th arg: idempotency key (the envelope signature) so a
-                    # retry after timeout can be deduplicated by the capability.
-                    outcome["result"] = self._capability(operation, copy.deepcopy(payload), cancel, signature)
+                    outcome["result"] = self._capability(operation, copy.deepcopy(payload), cancel, idempotency_key)
                 elif self._accepts_cancel:
                     outcome["result"] = self._capability(operation, copy.deepcopy(payload), cancel)
                 else:
@@ -1042,7 +1154,7 @@ class ForeignReceiver:
         # timeout; after that its slot is abandoned and overwritten (the
         # zombie keeps only its own deepcopy/outcome). This bounds the
         # denial a single validly signed hang can cause.
-        with self._worker_lock:
+        with _GLOBAL_REPLAY_LOCK, self._worker_lock:
             self._abandoned_workers = {t for t in self._abandoned_workers if t.is_alive()}
             # Replay check FIRST (O(1) membership): refusing a seen
             # signature must not mutate abandon accounting (adding the
@@ -1061,13 +1173,18 @@ class ForeignReceiver:
             # not consumed; it may be retried once expired entries prune.
             if len(self._seen_signatures) >= self._max_replay_entries or now >= self._replay_next_prune_at:
                 next_deadline = math.inf
-                for seen_sig, seen_deadline in list(self._seen_signatures.items()):
+                try:
+                    _seen_items = list(self._seen_signatures.items())
+                except RuntimeError:
+                    raise SwarmError(ErrorCode.E_CAPACITY,
+                                     "ForeignReceiver: replay store changed during admission; refusing") from None
+                for seen_sig, seen_deadline in _seen_items:
                     try:
                         expired = seen_deadline < now
                     except TypeError:
                         continue
                     if expired:
-                        del self._seen_signatures[seen_sig]
+                        self._seen_signatures.pop(seen_sig, None)
                     elif isinstance(seen_deadline, (int, float)) and not isinstance(seen_deadline, bool) \
                             and seen_deadline < next_deadline:
                         next_deadline = float(seen_deadline)
@@ -1078,21 +1195,12 @@ class ForeignReceiver:
                                  "refusing a concurrent dispatch that could race it")
             active = self._active_worker
             if active is not None and (active.is_alive() or not self._active_detached):
-                abandoned = (
-                    active.is_alive() and self._active_detached
-                    and self._active_detached_at is not None
-                    and now >= self._active_detached_at + self._abandon_grace_s)
-                if not abandoned:
-                    raise SwarmError(ErrorCode.E_CAPACITY,
-                                     "ForeignReceiver: a previous capability is still running; "
-                                     "refusing a concurrent dispatch that could race it")
-                # Cap live abandoned zombies: repeated hangs must not
-                # accumulate unbounded threads/deepcopies.
-                if len(self._abandoned_workers) + 1 > self._max_abandoned_workers:
-                    raise SwarmError(ErrorCode.E_CAPACITY,
-                                     "ForeignReceiver: abandoned worker capacity exhausted; "
-                                     "refusing a concurrent dispatch that could race it")
-                self._abandoned_workers.add(active)
+                # Never abandon-overwrite a live (incl. timed-out) worker:
+                # concurrent admission would race the zombie's side
+                # effects. Refuse until it exits (fail-closed).
+                raise SwarmError(ErrorCode.E_CAPACITY,
+                                 "ForeignReceiver: a previous capability is still running; "
+                                 "refusing a concurrent dispatch that could race it")
             # Consume the signature atomically at admission (seen-check
             # already done above, before any abandon mutation). Retained
             # until its deadline on EVERY path (success, error, timeout,
@@ -1113,6 +1221,7 @@ class ForeignReceiver:
                     self._active_detached = False
                     self._active_detached_at = None
                 raise SwarmError(ErrorCode.E_INTERNAL, f"ForeignReceiver: could not start capability worker: {exc}") from exc
+            self._refund_preauth_token(pair_key)
         try:
             remaining = deadline - now
             slice_s = min(max(remaining, 0.001), 0.05)

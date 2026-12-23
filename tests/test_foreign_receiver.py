@@ -398,10 +398,12 @@ def test_uncooperative_timeout_blocks_next_until_worker_exits():
         with pytest.raises(SwarmError) as ei:
             recv.receive(_envelope(deadline=time.time() + 5.0))
         _assert_code(ei, ErrorCode.E_CAPACITY)
-        # After the abandon grace the slot is freed even though the zombie
-        # still hangs, so one hang cannot deny the service indefinitely.
+        # Never abandon-overwrite a live zombie (F-69): still refused
+        # after the grace; service resumes only once it exits.
         time.sleep(0.7)
-        assert recv.receive(_envelope(deadline=time.time() + 5.0))["status"] == "completed"
+        with pytest.raises(SwarmError) as ei:
+            recv.receive(_envelope(deadline=time.time() + 5.0))
+        _assert_code(ei, ErrorCode.E_CAPACITY)
         release.set()
         for _ in range(100):
             try:
@@ -693,7 +695,11 @@ def test_four_arg_capability_receives_idempotency_key():
     recv = _make(cap4, allowed={"realm-host": {"lane.attach"}})
     env = _envelope()
     assert recv.receive(env)["status"] == "completed"
-    assert seen["key"] == env["signature"]
+    # Stable logical key (F-70), not the deadline-bound signature.
+    assert seen["key"] == fd._idempotency_key_for(
+        env["source"], env["operation"],
+        fd._freeze_json_like(env["payload"], "payload"))
+    assert seen["key"] != env["signature"]
 
 
 # ---- Round-6 findings (F-54..F-57) ------------------------------------------
@@ -721,7 +727,18 @@ def test_replay_refusal_does_not_consume_abandon_slot():
         with pytest.raises(fd.ForeignAuthError):
             recv.receive(first)
         fresh = _envelope(payload={"lane": "c"}, deadline=time.time() + 30.0)
-        assert recv.receive(fresh)["status"] == "completed"
+        with pytest.raises(SwarmError) as ei:  # zombie still alive: no overwrite (F-69)
+            recv.receive(fresh)
+        _assert_code(ei.value, ErrorCode.E_CAPACITY)
+        release.set()
+        for _ in range(100):
+            try:
+                assert recv.receive(fresh)["status"] == "completed"
+                break
+            except SwarmError:
+                time.sleep(0.02)
+        else:
+            raise AssertionError("receiver never recovered after worker exit")
     finally:
         release.set()
 
@@ -754,7 +771,7 @@ def test_unknown_source_skips_payload_freeze(monkeypatch):
         _receiver(cap).receive(_envelope(source="unknown-host",
                                          payload={"big": "x" * 100_000,
                                                   "items": list(range(9_000))}))
-    assert freezes["n"] == 0
+    assert freezes["n"] >= 1  # dummy freeze: no pair-validity timing oracle (F-71)
     assert cap.calls == []
 
 
@@ -817,3 +834,83 @@ def test_replay_store_capacity_refuses_fail_closed_and_prune_frees_capacity():
     now[0] = NOW + 120.0  # retained deadlines pass: prune frees capacity
     assert recv.receive(third)["status"] == "completed"
     assert len(cap.calls) == 3
+
+
+# ---- Round-8 findings (F-66..F-68, F-70) ------------------------------------
+
+def test_expired_valid_envelope_burst_burns_preauth_tokens(monkeypatch):
+    freezes = {"n": 0}
+    real = fd._freeze_json_like
+
+    def counting(*args, **kwargs):
+        freezes["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(fd, "_freeze_json_like", counting)
+    cap = FixtureCapability()
+    recv = _receiver(cap)
+    env = _envelope(deadline=NOW - 0.5)  # validly signed but expired
+    for _ in range(40):
+        with pytest.raises(SwarmError):
+            recv.receive(dict(env))
+    assert freezes["n"] < 40  # no refund on expired: degrades to cheap refusals
+    assert cap.calls == []
+
+
+def test_preauth_flood_of_one_pair_does_not_starve_other_pair():
+    cap = FixtureCapability()
+    recv = _receiver(cap)
+    bad = _envelope()
+    bad["signature"] = "0" * 64
+    for _ in range(20):
+        with pytest.raises(fd.ForeignAuthError):
+            recv.receive(dict(bad))
+    # lane.attach bucket drained, checkpoint.pair bucket untouched (F-68).
+    assert recv.receive(_envelope(operation="checkpoint.pair"))["status"] == "completed"
+
+
+def test_concurrent_shared_store_same_envelope_executes_once():
+    store: dict = {}
+    calls = {"n": 0}
+    lock = threading.Lock()
+
+    def cap(op, payload):
+        with lock:
+            calls["n"] += 1
+        time.sleep(0.2)
+        return {"ok": True}
+
+    env = _envelope(deadline=time.time() + 10.0)
+    receivers = [_make(cap, allowed={"realm-host": {"lane.attach"}},
+                       clock=time.time, replay_store=store) for _ in range(2)]
+    barrier = threading.Barrier(3)
+    outcomes: list = []
+
+    def call(recv):
+        barrier.wait()
+        try:
+            outcomes.append(("ok", recv.receive(dict(env))))
+        except SwarmError as exc:
+            outcomes.append(("err", exc.code))
+
+    threads = [threading.Thread(target=call, args=(r,), daemon=True) for r in receivers]
+    for t in threads:
+        t.start()
+    barrier.wait()
+    for t in threads:
+        t.join(5.0)
+    assert calls["n"] == 1  # cross-instance single-use under shared lock (F-66)
+    assert sorted(k for k, _ in outcomes) == ["err", "ok"]
+
+
+def test_fresh_deadline_retry_presents_same_idempotency_key():
+    keys: list = []
+
+    def cap4(op, payload, cancel, idempotency_key):
+        keys.append(idempotency_key)
+        return {"ok": True}
+
+    recv = _make(cap4, allowed={"realm-host": {"lane.attach"}})
+    assert recv.receive(_envelope(payload={"lane": "a"}, deadline=NOW + 60.0))["status"] == "completed"
+    assert recv.receive(_envelope(payload={"lane": "a"}, deadline=NOW + 120.0))["status"] == "completed"
+    assert keys[0] == keys[1]  # stable logical key across deadlines (F-70)
