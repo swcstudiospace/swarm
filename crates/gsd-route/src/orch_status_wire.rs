@@ -573,7 +573,7 @@ fn ensure_finite_at(root: &Json, depth: usize) -> Result<(), SeamError> {
     let mut stack: Vec<(&Json, usize)> = vec![(root, depth)];
     while let Some((value, depth)) = stack.pop() {
         if depth > MAX_JSON_DEPTH {
-            return Err(nonfinite_error());
+            return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
         }
         match value {
             Json::Float(number) if !number.is_finite() => return Err(nonfinite_error()),
@@ -663,10 +663,12 @@ fn write_fields_obj(fields: &[(String, Json)], level: usize, out: &mut String) {
 /// row float is non-finite, since that would render non-JSON `NaN`/`Infinity` tokens.
 pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamError> {
     for row in request.tasks {
+        object_of(row, "tasks")?;
         reject_duplicate_keys(row)?;
     }
     for entry in &request.verdicts {
         for row in entry.rows {
+            object_of(row, "verdicts rows")?;
             reject_duplicate_keys(row)?;
         }
     }
@@ -683,6 +685,7 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
             }
         }
         for row in history.transitions {
+            object_of(row, "history.transitions")?;
             reject_duplicate_keys(row)?;
         }
     }
@@ -1509,6 +1512,54 @@ mod tests {
         assert_eq!(
             message(encode_request(&histored).err().ok_or("expected an error")?),
             "E-INPUT: request field history is missing or has the wrong type"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn encode_rejects_non_object_rows_and_reports_depth_as_invalid_json() -> TestResult {
+        let bad_rows: &'static [Json] = Box::leak(vec![Json::Int(1)].into_boxed_slice());
+        let mut typed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
+            .map_err(message)?;
+        typed.tasks = bad_rows;
+        assert_eq!(
+            message(encode_request(&typed).err().ok_or("expected an error")?),
+            "E-INPUT: request field tasks is missing or has the wrong type"
+        );
+        typed.tasks = &[];
+        typed.verdicts = vec![VerdictEntry {
+            task_id: "T-A",
+            rows: bad_rows,
+        }];
+        assert_eq!(
+            message(encode_request(&typed).err().ok_or("expected an error")?),
+            "E-INPUT: request field verdicts rows is missing or has the wrong type"
+        );
+        let good_history = Json::Obj(cols(&[
+            ("task_id", jstr("T-A")),
+            ("task", Json::Null),
+            ("transitions", Json::Arr(Vec::new())),
+        ]));
+        let mut histored =
+            decode_request(&request("history", Vec::new(), Vec::new(), good_history))
+                .map_err(message)?;
+        if let Some(history) = &mut histored.history {
+            history.transitions = bad_rows;
+        }
+        assert_eq!(
+            message(encode_request(&histored).err().ok_or("expected an error")?),
+            "E-INPUT: request field history.transitions is missing or has the wrong type"
+        );
+        let mut deep = Json::Int(1);
+        for _ in 0..1000 {
+            deep = Json::Arr(vec![deep]);
+        }
+        let row = Json::Obj(cols(&[("n", deep)]));
+        let deep_req = request("list", vec![row], Vec::new(), Json::Null);
+        let deep_typed = decode_request(&deep_req).map_err(message)?;
+        assert_eq!(
+            message(encode_request(&deep_typed).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
         );
         Ok(())
     }

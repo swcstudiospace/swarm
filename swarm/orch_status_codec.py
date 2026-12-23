@@ -353,6 +353,8 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
             raise _bad_field("tasks")
         if request.history is None:
             raise _bad_field("history")
+    else:
+        raise _input('request field mode must be "list" or "history"')
     seen_lanes: set[str] = set()
     for lane, walls in request.event_walls:
         if lane in seen_lanes:

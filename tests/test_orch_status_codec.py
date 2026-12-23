@@ -219,6 +219,14 @@ def test_encode_rejects_mode_opposite_field_combos():
         assert str(excinfo.value) == message
 
 
+def test_encode_rejects_unknown_mode():
+    base = decode_request(LIST_REQUEST)
+    bad = OrchStatusRequest(**{**base.__dict__, "mode": "bogus"})
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_request(bad)
+    assert str(excinfo.value) == 'E-INPUT: request field mode must be "list" or "history"'
+
+
 @pytest.mark.parametrize(
     ("reply", "message"),
     [
