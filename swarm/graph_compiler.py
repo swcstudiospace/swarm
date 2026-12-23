@@ -213,12 +213,13 @@ def _digest_v1(view: list[dict[str, Any]]) -> str:
     corpus citations recorded under v1 still recompute for verifiers
     that never look at ``compiler_version``: the legacy digest hashed
     the top-level list ``[{"id": ..., "depends_on": ...}, ...]`` (not
-    a ``{"nodes": [...]}`` mapping), in view order, with deps in view
-    order — ``_native_view`` has already ``str()``-coerced ids/deps,
-    so they are hashed as-is here.
+    a ``{"nodes": [...]}`` mapping), in view order, with deps
+    ``sorted()`` exactly as the old ``_digest`` did
+    (``sorted(t["depends_on"])``) — ``_native_view`` has already
+    ``str()``-coerced ids/deps, so they are hashed as-is here.
     """
     return _canon_digest([
-        {"id": task["id"], "depends_on": list(task["depends_on"])}
+        {"id": task["id"], "depends_on": sorted(task["depends_on"])}
         for task in view
     ])
 

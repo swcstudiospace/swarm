@@ -1586,10 +1586,10 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
             samples.append(time.perf_counter() - started)
         return statistics.median(samples)
 
-    # Measured per-call overhead (empty input), used as the ratio
-    # guard's floor instead of an arbitrary constant: at sub-ms
-    # scales the floor is this overhead, never a bound large enough
-    # to mask a fast quadratic run.
+    # Measured per-call overhead (empty input), SUBTRACTED from both
+    # sizes before the ratio guard below: a floor of (a multiple of)
+    # this overhead would let a quadratic marginal hide under it
+    # whenever fixed overhead dominates at the small size.
     t_overhead = _median("", 3)
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
@@ -1603,11 +1603,14 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         t_small = _median(small, 3)
         t_big = _median(big, 3)
         out = redact_text(big)
-        # Linear scaling guard: 4x input must stay well under quadratic
-        # (16x) cost; the floor is 8x the measured empty-input
-        # overhead; the absolute ceiling stays at the sibling 3.0s.
+        # Linear scaling guard on overhead-subtracted marginals:
+        # 4x input costs 4x marginal if linear, 16x if quadratic, so
+        # 8x the small marginal separates them. No overhead floor:
+        # max(t_small*8, t_overhead*8) would let a quadratic big run
+        # pass whenever fixed overhead dominates the small size.
+        # The absolute ceiling stays at the sibling 3.0s.
         assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big < max(t_small * 8, t_overhead * 8), (lead, unit, t_small, t_big, t_overhead)
+        assert t_big - t_overhead < 8 * (t_small - t_overhead), (lead, unit, t_small, t_big, t_overhead)
         assert "hunter2" not in out, (lead, unit)
 
 

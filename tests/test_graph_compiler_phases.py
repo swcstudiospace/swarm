@@ -142,11 +142,13 @@ def test_digest_binds_phases_graph_id_origin_and_coerced_ids():
         [{"id": "1", "depends_on": []}], sort_keys=True, separators=(",", ":")
     ).encode("utf-8")).hexdigest()
     assert base["digest"] == v1 == _digest_v1([{"id": "1", "depends_on": []}])
-    # Legacy order is preserved (no sorting): deps in view order digest as-is.
+    # Legacy v1 sorted deps (the old ``_digest`` used
+    # ``sorted(t["depends_on"])``): an out-of-order dep list digests
+    # sorted, so existing citations still recompute.
     ordered = compile_graph([{"id": "a"}, {"id": "c"}, {"id": "b", "depends_on": ["c", "a"]}])
     legacy = hashlib.sha256(json.dumps(
         [{"id": "a", "depends_on": []}, {"id": "c", "depends_on": []},
-         {"id": "b", "depends_on": ["c", "a"]}], sort_keys=True, separators=(",", ":")
+         {"id": "b", "depends_on": ["a", "c"]}], sort_keys=True, separators=(",", ":")
     ).encode("utf-8")).hexdigest()
     assert ordered["digest"] == legacy
     assert base["digest"] == compile_graph([{"id": 1}], origin="ultrathink")["digest"]
