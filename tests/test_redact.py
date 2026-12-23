@@ -1574,8 +1574,11 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
-        small = lead + unit * (250_000 // len(unit))
-        big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        # 1 MB vs 4 MB: fixed overhead/timer jitter is negligible at
+        # these sizes, so the ratio separates linear (~4x) from
+        # quadratic (~16x) without best-of-5-on-250KB noise or retries.
+        small = lead + unit * (1_000_000 // len(unit))
+        big = lead + unit * (4_000_000 // len(unit)) + "\npassword=hunter2"
         def _best(text, runs):
             best = float("inf")
             for _ in range(runs):
@@ -1584,19 +1587,11 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
                 best = min(best, time.perf_counter() - started)
             return best
         _best(small, 1)  # warm-up run so first-call costs do not skew best-of
-        t_small = _best(small, 5)
-        t_big = _best(big, 5)
-        # Retry once on ratio failure only: a single loaded-runner jitter
-        # spike must not fail a linear scan; a quadratic scan fails both.
-        if t_big >= t_small * 12:
-            t_small = _best(small, 5)
-            t_big = _best(big, 5)
+        t_small = _best(small, 3)
+        t_big = _best(big, 3)
         out = redact_text(big)
-        # Generous-margin ratio guard (linear ~4x for 4x input; quadratic
-        # ~16x). Absolute ceiling is a catastrophe bound only, not a
-        # load-sensitive 10s assertion.
-        assert t_big < 60.0, (lead, unit, t_big)
-        assert t_big < t_small * 12, (lead, unit, t_small, t_big)
+        assert t_big < 10.0, (lead, unit, t_big)
+        assert t_big < t_small * 8 + 0.05, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

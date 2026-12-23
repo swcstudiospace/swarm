@@ -348,6 +348,10 @@ MAX_RECEIVE_IDENTITY_CHARS = 256
 #: many seconds beyond the receiver's clock is refused.
 MAX_DEADLINE_HORIZON_S = float(MAX_TTL_S)
 
+#: Cap on live abandoned (timed-out, grace-expired) worker threads.
+#: Repeated hangs cannot accumulate unbounded daemon threads/deepcopies.
+MAX_ABANDONED_WORKERS = 1
+
 
 class ForeignReceiveError(SwarmError):
     """Base for typed foreign-receiver refusals (taxonomy codes pinned per subclass)."""
@@ -558,36 +562,48 @@ def _canonical_receive_message(source: str, operation: str, payload: Any, deadli
     return encoded
 
 
-def _accepts_cancel_argument(capability: Callable[..., Any]) -> bool:
-    """Whether ``capability`` can be called with a third positional argument.
+def _positional_arity(capability: Callable[..., Any]) -> tuple[int, bool]:
+    """(explicit positional count before any ``*args``, has_varargs).
 
-    Determined by *binding* three positional placeholders against the
-    callable's signature, not by counting declared parameters: this
-    handles callable class instances (signature follows ``__call__``),
-    ``functools.partial`` objects (signature already reflects bound
-    arguments), three-argument callables whose third parameter has a
-    default, and ``*args`` callables. Callables whose signature cannot
-    be introspected fall back to the two-argument form.
+    ``*args`` is ambiguous past its first slot: a varargs callable
+    expecting exactly (op, payload, cancel) must not receive a 4th
+    idempotency argument that shifts its semantics, so varargs counts
+    for cancel (3 args) but never for idempotency (4 args).
     """
     try:
         signature = inspect.signature(capability)
     except (TypeError, ValueError):
-        return False
-    try:
-        signature.bind(None, None, None)
-    except TypeError:
-        return False
-    return True
+        return 0, False
+    explicit = 0
+    for param in signature.parameters.values():
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            return explicit, True
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            explicit += 1
+        elif param.kind is inspect.Parameter.VAR_KEYWORD:
+            break
+    return explicit, False
+
+
+def _accepts_cancel_argument(capability: Callable[..., Any]) -> bool:
+    """Whether ``capability`` can be called with a third positional argument.
+
+    Handles callable instances and ``functools.partial`` (signature
+    already reflects bound arguments), defaults, and ``*args``.
+    Unintrospectable callables fall back to the two-argument form.
+    """
+    explicit, has_varargs = _positional_arity(capability)
+    return explicit >= 3 or has_varargs
 
 
 def _accepts_idempotency_argument(capability: Callable[..., Any]) -> bool:
-    """Whether ``capability`` can take a 4th positional idempotency key."""
-    try:
-        signature = inspect.signature(capability)
-        signature.bind(None, None, None, None)
-    except (TypeError, ValueError):
-        return False
-    return True
+    """Whether ``capability`` has an explicit 4th positional parameter.
+
+    Varargs alone do NOT count: passing a 4th key to a ``*args``
+    callable expecting exactly 3 arguments would shift its meaning.
+    """
+    explicit, has_varargs = _positional_arity(capability)
+    return explicit >= 4 and not has_varargs
 
 
 def receive_signature(secret: str | bytes, source: str, operation: str, payload: Any, deadline: Any) -> str:
@@ -639,17 +655,40 @@ def _check_payload_bounds(value: Any) -> None:
         if isinstance(item, str):
             chars += len(item)
         elif isinstance(item, Mapping):
-            for key, sub in item.items():
+            # Lazy iteration (no list() copy): _push caps elements per
+            # item, so a growing/generator mapping aborts at the cap
+            # instead of materialising unboundedly.
+            try:
+                pairs = iter(item.items())
+            except Exception as exc:
+                raise ForeignEnvelopeError(
+                    "foreign dispatch payload mapping is not iterable") from exc
+            for key, sub in pairs:
                 if isinstance(key, str):
                     chars += len(key)
-                    if chars > MAX_PAYLOAD_TOTAL_CHARS:
+                elif isinstance(key, bool) or key is None:
+                    chars += 4
+                elif isinstance(key, int):
+                    if key.bit_length() > MAX_PAYLOAD_INT_BITS:
                         raise ForeignEnvelopeError(
-                            f"foreign dispatch payload exceeds {MAX_PAYLOAD_TOTAL_CHARS} aggregate characters")
+                            f"foreign dispatch payload integer exceeds {MAX_PAYLOAD_INT_BITS} bits")
+                    chars += len(str(key))
+                elif isinstance(key, float):
+                    chars += 32
+                else:
+                    chars += 32
+                if chars > MAX_PAYLOAD_TOTAL_CHARS:
+                    raise ForeignEnvelopeError(
+                        f"foreign dispatch payload exceeds {MAX_PAYLOAD_TOTAL_CHARS} aggregate characters")
                 _push(sub, depth + 1)
-        elif isinstance(item, list):
+        elif isinstance(item, (list, tuple)):
+            # Tuples are counted here (bounded) then fail-closed in
+            # _freeze_json_like as not JSON-like.
             for sub in item:
                 _push(sub, depth + 1)
-        elif isinstance(item, int) and not isinstance(item, bool):
+        elif isinstance(item, bool) or item is None:
+            chars += 4
+        elif isinstance(item, int):
             # Bit-length BEFORE any str() conversion: an int beyond
             # int_max_str_digits would raise a raw ValueError from str(),
             # and merely-huge ints force an expensive decimal conversion.
@@ -658,6 +697,8 @@ def _check_payload_bounds(value: Any) -> None:
                     f"foreign dispatch payload integer exceeds {MAX_PAYLOAD_INT_BITS} bits")
             chars += len(str(item))
         elif isinstance(item, float):
+            chars += 32
+        else:
             chars += 32
         if chars > MAX_PAYLOAD_TOTAL_CHARS:
             raise ForeignEnvelopeError(
@@ -674,7 +715,14 @@ def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, An
     """
     if not isinstance(envelope, Mapping):
         raise ForeignEnvelopeError("foreign dispatch envelope is not a mapping")
-    fields = set(envelope.keys())
+    # Bounded key scan: a valid envelope has exactly len(RECEIVE_FIELDS)
+    # keys, so stop at one past that instead of materialising a set of
+    # an attacker-controlled mapping with millions of keys (pre-auth).
+    fields: set[Any] = set()
+    for field in envelope.keys():
+        fields.add(field)
+        if len(fields) > len(RECEIVE_FIELDS):
+            break
     if fields != RECEIVE_FIELDS:
         raise ForeignEnvelopeError(
             f"foreign dispatch envelope fields must be exactly {sorted(RECEIVE_FIELDS)}, "
@@ -736,6 +784,7 @@ class ForeignReceiver:
         max_deadline_s: float = MAX_DEADLINE_HORIZON_S,
         abandon_grace_s: float = 0.5,
         replay_store: Any = None,
+        max_abandoned_workers: int = MAX_ABANDONED_WORKERS,
     ) -> None:
         if not isinstance(allowed, Mapping):
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: allowed must map source to operations")
@@ -767,6 +816,8 @@ class ForeignReceiver:
         if isinstance(abandon_grace_s, bool) or not isinstance(abandon_grace_s, (int, float)) \
                 or not math.isfinite(float(abandon_grace_s)) or float(abandon_grace_s) < 0:
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: abandon_grace_s must be a non-negative finite number")
+        if isinstance(max_abandoned_workers, bool) or not isinstance(max_abandoned_workers, int) or max_abandoned_workers < 0:
+            raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: max_abandoned_workers must be a non-negative int")
         if secrets is None or not isinstance(secrets, Mapping):
             raise SwarmError(ErrorCode.E_INPUT,
                              "ForeignReceiver: per-source secrets are required (unauthenticated dispatch is refused)")
@@ -793,6 +844,8 @@ class ForeignReceiver:
         self._active_worker: threading.Thread | None = None
         self._active_detached = False
         self._active_detached_at: float | None = None
+        self._abandoned_workers: set[threading.Thread] = set()
+        self._max_abandoned_workers = max_abandoned_workers
         self._abandon_grace_s = float(abandon_grace_s)
         self._worker_lock = threading.Lock()
         # Single-use replay store: signature -> deadline (entries pruned at
@@ -842,6 +895,12 @@ class ForeignReceiver:
         try:
             source, operation, raw_payload, raw_deadline, signature = _validate_receive_envelope(envelope)
         except ForeignEnvelopeError:
+            # Bounded dummy HMAC so malformed-for-known is not timing-
+            # distinguishable from valid-shaped unknown-source (which
+            # does full freeze+HMAC below). Residual timing differences
+            # (early shape failures vs full work) are bounded/documented.
+            dummy = hmac.new(b"\x00" * 32, b"foreign-dispatch-refusal", hashlib.sha256).digest()
+            hmac.compare_digest(dummy, dummy)
             raise ForeignAuthError(_refusal) from None
         secret = self._secrets.get(source)
         known_pair = secret is not None and operation in self._allowed.get(source, frozenset())
@@ -903,6 +962,7 @@ class ForeignReceiver:
         # zombie keeps only its own deepcopy/outcome). This bounds the
         # denial a single validly signed hang can cause.
         with self._worker_lock:
+            self._abandoned_workers = {t for t in self._abandoned_workers if t.is_alive()}
             active = self._active_worker
             if active is not None and (active.is_alive() or not self._active_detached):
                 abandoned = (
@@ -913,14 +973,24 @@ class ForeignReceiver:
                     raise SwarmError(ErrorCode.E_CAPACITY,
                                      "ForeignReceiver: a previous capability is still running; "
                                      "refusing a concurrent dispatch that could race it")
+                # Cap live abandoned zombies: repeated hangs must not
+                # accumulate unbounded threads/deepcopies.
+                if len(self._abandoned_workers) + 1 > self._max_abandoned_workers:
+                    raise SwarmError(ErrorCode.E_CAPACITY,
+                                     "ForeignReceiver: abandoned worker capacity exhausted; "
+                                     "refusing a concurrent dispatch that could race it")
+                self._abandoned_workers.add(active)
             # Replay protection, checked+reserved atomically at admission:
             # prune expired signatures, refuse a seen one, else consume it.
+            # The signature is retained until its deadline on EVERY path
+            # (success, error, timeout, BaseException): popped only on
+            # worker-start failure below (capability never ran). This
+            # makes single-use consistent and blocks verbatim replay.
             for seen_sig, seen_deadline in list(self._seen_signatures.items()):
                 if seen_deadline < now:
                     del self._seen_signatures[seen_sig]
             if signature in self._seen_signatures:
-                raise ForeignAuthError(
-                    f"foreign dispatch refused: envelope is not authenticated for source {source!r}")
+                raise ForeignAuthError(_refusal)
             self._seen_signatures[signature] = float(deadline)
             self._active_worker = worker
             self._active_detached = False
@@ -964,9 +1034,9 @@ class ForeignReceiver:
                                     self._active_detached_at = self._now()
                                 except Exception:  # noqa: BLE001
                                     self._active_detached_at = float(checked)
-                                # Release the signature so a retry (same
-                                # idempotency key) is not permanently blocked.
-                                self._seen_signatures.pop(signature, None)
+                                # Signature retained until deadline: a
+                                # timed-out zombie may still side-effect,
+                                # so verbatim replay must stay refused.
                     if finished_at_boundary:
                         break
                     raise ForeignTimeoutError(
@@ -984,8 +1054,6 @@ class ForeignReceiver:
                         self._active_detached_at = None
             if finished > deadline:
                 cancel.set()
-                with self._worker_lock:
-                    self._seen_signatures.pop(signature, None)
                 raise ForeignTimeoutError(
                     f"foreign dispatch deadline expired for ({source!r}, {operation!r}): "
                     f"capability returned after deadline {deadline!r} (now {finished!r}); result discarded")
@@ -993,10 +1061,9 @@ class ForeignReceiver:
             # finally-style cleanup: a clock failure in the join loop or the
             # fallback above must not brick admission. Detach a still-live
             # worker (abandonable after grace / overwritable once dead);
-            # clear a dead one.
+            # clear a dead one. Signature retained (capability may have run).
             with self._worker_lock:
                 if self._active_worker is worker:
-                    self._seen_signatures.pop(signature, None)
                     if worker.is_alive():
                         self._active_detached = True
                         if self._active_detached_at is None:
@@ -1010,8 +1077,8 @@ class ForeignReceiver:
                         self._active_detached_at = None
             raise
         if "error" in outcome:
-            with self._worker_lock:
-                self._seen_signatures.pop(signature, None)
+            # Signature retained until deadline (single-use on all paths):
+            # a faulting capability may have partially side-effected.
             exc = outcome["error"]
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise exc
