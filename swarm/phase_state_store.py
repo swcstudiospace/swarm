@@ -347,6 +347,17 @@ class PhaseStateStore:
                         "raw put cannot plant evidence.verifier_digest; "
                         "verifier evidence is owned by apply_verdict",
                         field="evidence")
+                # F23: ruling provenance likewise cannot be planted by a
+                # same-stage raw put on a pre-verdict row, where it would
+                # be inherited into a later verdict row.
+                _planted_ruling = _new_ev.get("ruling_ref")
+                if _planted_ruling and _planted_ruling != _stored_ev.get("ruling_ref"):
+                    raise SwarmError(
+                        ErrorCode.E_POLICY,
+                        "raw put cannot plant evidence.ruling_ref; "
+                        "ruling evidence is owned by apply_verdict/"
+                        "transition_phase",
+                        field="ruling_ref")
                 # F11: a same-stage raw put cannot drop a stored hold
                 # (additions are fine); otherwise a later put/transition
                 # to executing would no longer see the hold at all.
@@ -378,12 +389,27 @@ class PhaseStateStore:
                             "raw put cannot rewrite evidence.ruling_ref "
                             "of a hold row at the same stage",
                             field="ruling_ref")
+                    # F24: provenance (correlation_id) and the rest of the
+                    # evidence of a hold-parked row are likewise not
+                    # free-form at the same stage.
+                    if state.get("correlation_id") != existing.get("correlation_id"):
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot rewrite correlation_id of a "
+                            "hold row at the same stage",
+                            field="correlation_id")
+                    if _new_ev != _stored_ev:
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot rewrite evidence of a hold "
+                            "row at the same stage",
+                            field="evidence")
             # F3: an unchanged stage/verdict raw put must not rewrite the
             # guard evidence that justified a verdict-parked row. The
             # guard-justifying fields (digest, ruling, awaiting, debt)
             # must match the stored row exactly; anything else in
             # evidence (e.g. unit states on a pre-verdict row) is free.
-            if mapped is not None and existing["stage"] == mapped and state is not None:
+            if mapped is not None and _existing_stage == mapped and state is not None:
                 new_ev = state.get("evidence") or {}
                 stored_ev = existing.get("evidence") or {}
                 for key, field in (("verifier_digest", "evidence"),
@@ -458,6 +484,18 @@ class PhaseStateStore:
                 "raw put cannot plant evidence.verifier_digest; "
                 "verifier evidence is owned by apply_verdict",
                 field="evidence")
+        # F23 (stage-change): a ruling_ref may only be introduced by a
+        # raw put when leaving a hold stage (required there, below);
+        # planting one on any other stage change would let invented
+        # ruling provenance be inherited into a later verdict row.
+        _planted_ruling2 = _new_ev2.get("ruling_ref")
+        if _existing_stage not in _HOLD_STAGES and _planted_ruling2 \
+                and _planted_ruling2 != (existing.get("evidence") or {}).get("ruling_ref"):
+            raise SwarmError(
+                ErrorCode.E_POLICY,
+                "raw put cannot plant evidence.ruling_ref; "
+                "ruling evidence is owned by apply_verdict/transition_phase",
+                field="ruling_ref")
         # F1/F11: a legal-table edge out of a hold still needs a ruling, and
         # a held phase is never runnable — the same guards
         # apply_verdict/transition_phase enforce, checked here so a raw
@@ -541,6 +579,13 @@ class PhaseStateStore:
                             "raw put cannot plant evidence.verifier_digest; "
                             "verifier evidence is owned by apply_verdict",
                             field="evidence")
+                    if (state.get("evidence") or {}).get("ruling_ref"):
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot plant evidence.ruling_ref; "
+                            "ruling evidence is owned by apply_verdict/"
+                            "transition_phase",
+                            field="ruling_ref")
                 self._check_guards(verdict, state)
                 # F1: preserve any unflushed outbox payload — a raw put
                 # carries no new transition event of its own, so erasing
@@ -869,7 +914,10 @@ class PhaseStateStore:
             with _tx(conn):
                 existing, pending = self._read_conn(conn, phase_id)
                 current = existing if existing is not None else self._default_state(phase_id)
-                from_state = current["stage"]
+                # F25: canonicalise a legacy alias-seated stage so the
+                # legal-edge and hold checks see the same stage as
+                # apply_verdict/_check_put_fence.
+                from_state = _canonical_stage(current["stage"])
                 if (from_state, to_stage) not in LEGAL_TRANSITIONS:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"illegal transition {from_state} -> {to_stage}", field="to_stage")

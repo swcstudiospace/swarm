@@ -581,3 +581,78 @@ def test_flush_duplicate_pending_payloads_removed_positionally(store, monkeypatc
     assert len(emitted) == 3
     assert store._flush_pending("9") is None
     assert len(emitted) == 3
+
+
+def _seat_legacy_alias_row(store, phase_id="9"):
+    from swarm.state_store import _tx
+
+    conn = store._conn()
+    try:
+        with _tx(conn):
+            conn.execute("UPDATE phase_state SET stage='passed_with_debt', "
+                         "verdict='passed_with_debt' WHERE phase_id=?", (phase_id,))
+    finally:
+        conn.close()
+
+
+def test_f22_legacy_alias_row_same_stage_put_cannot_forge_provenance(store):
+    store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    store.apply_verdict("9", PhaseVerdict.PASSED_WITH_DEBT, correlation_id="c1",
+                        evidence_digest=DIGEST, debt=DEBT)
+    _seat_legacy_alias_row(store)
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "passed_with_debt",
+                               "verdict": "passed_with_debt", "correlation_id": "foreign",
+                               "evidence": {"verifier_digest": DIGEST}, "debt": DEBT})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert ei.value.details.get("field") == "correlation_id"
+    assert store.get_phase_state("9")["correlation_id"] == "c1"
+
+
+def test_f23_raw_put_cannot_plant_ruling_ref_on_preverdict_row(store):
+    store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "verification",
+                               "verdict": "unverified", "correlation_id": "seed",
+                               "evidence": {"ruling_ref": "invented-ruling"}})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert ei.value.details.get("field") == "ruling_ref"
+    with pytest.raises(SwarmError) as ei:  # fresh row likewise
+        store.put_phase_state({"phase_id": "10", "stage": "verification",
+                               "verdict": "unverified", "correlation_id": "seed",
+                               "evidence": {"ruling_ref": "invented-ruling"}})
+    assert ei.value.code is ErrorCode.E_POLICY
+
+
+def test_f24_same_stage_put_cannot_rewrite_hold_correlation_or_evidence(store):
+    store.put_phase_state({"phase_id": "9", "stage": "blocked_hold", "verdict": "gaps_found",
+                           "correlation_id": "seed",
+                           "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "blocked_hold",
+                               "verdict": "gaps_found", "correlation_id": "foreign",
+                               "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert ei.value.details.get("field") == "correlation_id"
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "blocked_hold",
+                               "verdict": "gaps_found", "correlation_id": "seed",
+                               "holds": [{"kind": "blocked_hold", "reason": "B2"}],
+                               "evidence": {"units": {"T-1": "DONE"}}})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert ei.value.details.get("field") == "evidence"
+    assert store.get_phase_state("9")["correlation_id"] == "seed"
+
+
+def test_f25_transition_own_path_canonicalizes_legacy_alias_stage(store):
+    store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    store.apply_verdict("9", PhaseVerdict.PASSED_WITH_DEBT, correlation_id="c1",
+                        evidence_digest=DIGEST, debt=DEBT)
+    _seat_legacy_alias_row(store)
+    with pytest.raises(SwarmError) as ei:
+        store.transition_phase("9", "verification", correlation_id="c1")
+    assert ei.value.code is ErrorCode.E_CONTRACT
+    assert "passed_with_recorded_debt -> verification" in str(ei.value)
