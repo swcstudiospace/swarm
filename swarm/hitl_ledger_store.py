@@ -123,6 +123,7 @@ _WEAK_KEYS = frozenset({
     b"dev-insecure-key", b"test", b"secret", b"password", b"changeme",
     b"test-signing-key", b"insecure", b"default", b"example",
     # Formerly shipped public test keys: never deployment signing keys.
+    b"hitl-ledger-test-ephemeral-key",
     b"test-signing-key-0123456789abcdef",
     b"runtime-signing-key-9f27c1a8b4d64e01",
 })
@@ -662,7 +663,8 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(f"{init}: invalid init marker (tampered?)")
         return obj
 
-    def _check_recovery_target_locked(self, seq: int, head: str) -> None:
+    def _check_recovery_target_locked(
+            self, seq: int, head: str, *, allow_init: tuple[int, str] | None = None) -> None:
         # Never legitimise a rollback on a recovery path: if the external anchor
         # or the monotonic .init marker already records a later/different head,
         # restoring to (seq, head) and re-MACing anchors would erase that record.
@@ -674,7 +676,9 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(
                 f"{self.path}: external anchor ahead of recovery target (rollback?)")
         init = self._read_init_locked()
-        if init is not None and (init["seq"] > seq or (init["seq"] == seq and init["head"] != head)):
+        if init is not None and (init["seq"], init["head"]) == allow_init:
+            pass  # the in-flight pending append itself; rolling it back is not erasing a committed record
+        elif init is not None and (init["seq"] > seq or (init["seq"] == seq and init["head"] != head)):
             raise HitlStoreCorruptError(f"{self.path}: init marker ahead of recovery target (rollback?)")
 
     def _genesis_mac(self) -> str:
@@ -833,8 +837,10 @@ class HitlLedgerStore:
         self._write_head_locked(record.seq, record.hash)
 
     def _pending_mac(self, seq: int, head: str, prev_hash: str, start: int) -> str:
+        # Bound to this store's resolved path: a pending marker copied from a
+        # sibling store sharing key+prefix must not authorise an advance here.
         return _record_hash(
-            {"purpose": "hitl-pending", "seq": seq, "head": head,
+            {"purpose": "hitl-pending", "store": str(self.path.resolve()), "seq": seq, "head": head,
              "prev_hash": prev_hash, "start": start}, self._key())
 
     def _clear_pending_locked(self) -> None:
@@ -895,14 +901,16 @@ class HitlLedgerStore:
         if records:
             self._write_anchor_locked(records[-1])
         else:
+            self._write_init_marker_locked(0, _GENESIS)
             self._write_head_locked(0, _GENESIS)
 
     def _recover_without_valid_pending_locked(self, fh: Any) -> None:
         """Repair from chain+anchor alone when the pending marker is torn/invalid.
 
         Only MAC-valid chain bytes are trusted: drop a torn tail past the longest
-        prefix the anchor still matches, or advance a one-behind anchor to a fully
-        landed record. Anything else stays E-CONTRACT (genuine tamper/truncation).
+        prefix the anchor still matches. Never advance a one-behind anchor to a
+        fully landed record here — that needs a MAC-valid pending intent bound
+        to this store. Anything else stays E-CONTRACT (genuine tamper/truncation).
         """
         fh.seek(0)
         data = fh.read()
@@ -950,12 +958,13 @@ class HitlLedgerStore:
                 f"{self.path}: chain corrupt and pending marker invalid (no repair possible)")
         if self._try_check_anchor_locked(records):
             return
-        if records and self._anchor_matches_locked(records[:-1]):
-            self._check_recovery_target_locked(len(records), records[-1].hash)
-            self._write_anchor_locked(records[-1])
-            return
+        # Never advance anchors to records[-1] here: with no MAC-valid pending
+        # intent bound to this store, a one-behind anchor matching records[:-1]
+        # may be a transplanted record chained onto a sibling store's head.
+        # A genuine crashed append left a MAC-valid pending marker instead.
         if not records and self._anchor_matches_locked([]):
             self._check_recovery_target_locked(0, _GENESIS)
+            self._write_init_marker_locked(0, _GENESIS)
             self._write_head_locked(0, _GENESIS)
             return
         raise HitlStoreCorruptError(
@@ -1019,10 +1028,12 @@ class HitlLedgerStore:
                 (records and records[-1].hash == obj["prev_hash"])
                 or (not records and obj["prev_hash"] == _GENESIS)):
             self._check_recovery_target_locked(
-                len(records), records[-1].hash if records else _GENESIS)
+                len(records), records[-1].hash if records else _GENESIS,
+                allow_init=(obj["seq"], obj["head"]))
             if records:
                 self._write_anchor_locked(records[-1])
             else:
+                self._write_init_marker_locked(0, _GENESIS)
                 self._write_head_locked(0, _GENESIS)
         elif self._try_check_anchor_locked(records):
             pass  # stale/replayed marker: chain+anchor already advanced past it
@@ -1192,6 +1203,11 @@ class HitlLedgerStore:
                 if records:
                     self._write_anchor_locked(records[-1])
                 else:
+                    # Init first: _write_anchor_locked already advanced it to
+                    # seq 1, and it must return to genesis even if the head /
+                    # external rewrite below then fails (pending recovery would
+                    # otherwise find init desynchronised from the empty chain).
+                    self._write_init_marker_locked(0, _GENESIS)
                     self._write_head_locked(0, _GENESIS)
             except Exception:
                 restored = False

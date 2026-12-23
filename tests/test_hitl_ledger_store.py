@@ -914,3 +914,65 @@ def test_permissions_tightened_before_flock(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(mod.fcntl, "flock", recording_flock)
     _store(tmp_path).records()
     assert modes_at_flock and all(m == 0o600 for m in modes_at_flock)
+
+
+def test_raw_ephemeral_seed_key_rejected(tmp_path: Path):
+    store = HitlLedgerStore(tmp_path / "hitl.jsonl",
+                            signing_key="hitl-ledger-test-ephemeral-key",
+                            authorized_approvers=_APPROVERS)
+    with pytest.raises(SwarmError) as excinfo:
+        store.records()
+    assert excinfo.value.code is ErrorCode.E_DEP
+
+
+def test_first_append_anchor_failure_rolls_back_to_genesis(tmp_path: Path, monkeypatch):
+    sub = tmp_path / "first"
+    sub.mkdir()
+    store = _store(sub)
+    original = store._write_external_anchor_locked
+
+    def fail_first(seq, head):
+        if seq == 1:
+            raise OSError("simulated external anchor failure on first append")
+        return original(seq, head)
+
+    monkeypatch.setattr(store, "_write_external_anchor_locked", fail_first)
+    with pytest.raises(OSError):
+        store.migrate_ledger(default_ledger())
+    monkeypatch.setattr(store, "_write_external_anchor_locked", original)
+    assert store.records() == ()  # rolled back to genesis, not bricked on init desync
+    assert store.migrate_ledger(default_ledger()) > 0
+    assert len(store.records()) > 0
+
+
+def test_torn_pending_transplanted_sibling_record_not_legitimised(tmp_path: Path):
+    victim_dir, sibling_dir = tmp_path / "victim", tmp_path / "sibling"
+    victim_dir.mkdir(), sibling_dir.mkdir()
+    victim, sibling = _store(victim_dir), _store(sibling_dir)
+    victim.migrate_ledger(default_ledger())
+    sibling.migrate_ledger(default_ledger())
+    sibling.record_answer("HITL-01", "sibling answer", "alice", "sib-key",
+                          approver_proof=_proof("alice"))
+    sib_lines = (sibling_dir / "hitl.jsonl").read_bytes().splitlines(keepends=True)
+    sib_rec = sibling.records()[-1]
+    anchors_before = {
+        p: p.read_bytes() for p in (
+            victim_dir / "hitl.jsonl.head", victim_dir / "hitl.jsonl.init",
+            victim._external_anchor_path)
+    }
+    start = (victim_dir / "hitl.jsonl").stat().st_size
+    with (victim_dir / "hitl.jsonl").open("ab") as fh:
+        fh.write(sib_lines[-1])
+    (victim_dir / "hitl.jsonl.pending").write_bytes(b'{"seq": torn')
+    with pytest.raises(HitlStoreCorruptError):
+        victim.records()
+    assert all(p.read_bytes() == b for p, b in anchors_before.items())
+    # A valid pending marker copied verbatim from the sibling is not bound to
+    # this store either and must not legitimise the transplant.
+    sibling._atomic_write_json_locked(sibling._pending_path, {
+        "seq": sib_rec.seq, "head": sib_rec.hash, "prev_hash": sib_rec.prev_hash, "start": start,
+        "mac": sibling._pending_mac(sib_rec.seq, sib_rec.hash, sib_rec.prev_hash, start)})
+    (victim_dir / "hitl.jsonl.pending").write_bytes((sibling_dir / "hitl.jsonl.pending").read_bytes())
+    with pytest.raises(HitlStoreCorruptError):
+        victim.records()
+    assert all(p.read_bytes() == b for p, b in anchors_before.items())
