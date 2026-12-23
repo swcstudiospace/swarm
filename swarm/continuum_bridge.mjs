@@ -330,14 +330,34 @@ function resolveEvidence(ref, nodeId = '', ev = null) {
   }
   if (TOOL_CALLERS[tool] && (caller ?? '') !== TOOL_CALLERS[tool]) return null;
   if (tool === 'swarm-phase-verifier') {
-    const dm = /([0-9a-f]{64})/.exec(detail ?? '');
-    if (!dm || !id.endsWith(dm[1].slice(0, 32))) return null;
+    const digests = String(detail ?? '').match(/[0-9a-f]{64}/g) ?? [];
+    if (!digests.length || !digests.some((d) => id.endsWith(d.slice(0, 32)))) return null;
   }
   if (tool === 'swarm-task-gate-verdicts' && !/[0-9a-f]{64}/.test(detail ?? '')) return null;
   const graph = graphOf(nodeId ?? '');
   for (const prefix of ['swarm-phases-', 'swarm-tasks-']) {
     if (graph.startsWith(prefix)) {
       if (!correlation || sanitiseJs(correlation) !== graph.slice(prefix.length)) return null;
+      // F-1: bind the receipt to THIS phase/task subject, not merely the
+      // correlation. The adapter-minted id is
+      // rcpt-swarm-<san corr>-<san subject>-<suffix> and the detail cites
+      // the subject; a receipt minted for a different phase/task under
+      // the same correlation never LANDs this node.
+      const nodeSeg = String(nodeId ?? '').split('/')[1] ?? '';
+      const subjectSan = nodeSeg.replace(/^(phase|task)-/, '');
+      const subjectRaw = desanitiseJs(subjectSan);
+      const expectedPrefix = `rcpt-swarm-${graph.slice(prefix.length)}-${subjectSan}-`;
+      if (!subjectSan || !id.startsWith(expectedPrefix)) return null;
+      if (!containsDelimitedToken(detail, subjectRaw)
+          && !containsDelimitedToken(detail, subjectSan)) return null;
+      if (tool === 'swarm-phase-verifier') {
+        // F-1: id suffix must be exactly the first-32 of a 64-hex digest
+        // cited in THIS receipt's detail (the committed verifier digest),
+        // with nothing else claiming the suffix.
+        const digests = String(detail ?? '').match(/[0-9a-f]{64}/g) ?? [];
+        if (id.length !== expectedPrefix.length + 32
+            || !digests.some((d) => id === expectedPrefix + d.slice(0, 32))) return null;
+      }
     }
   }
   // F-1/F-2: LAND evidence is single-use; an already-consumed receipt
@@ -614,8 +634,30 @@ if (mode === 'ensure-schema') {
   const expectedCorrelation = process.argv[4] ?? '';
   const expectedSubject = process.argv[5] ?? '';
   const row = receiptRow(`ledger://receipts/${id}`);
-  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(`ledger://receipts/${id}`)), approval_resolves: Boolean(resolveApproval(`ledger://receipts/${id}`, expectedCorrelation, expectedSubject)), tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '', correlation: row?.correlation ?? '', detail: row?.detail ?? '', ts: row?.ts ?? '', consumed: Boolean(id && sqlRows(`SELECT node_id FROM continuum_transitions WHERE evidence_ref = ${lit(`ledger://receipts/${id}`)}`).length) }));
+  // F-2: optional node/event context ([6]=nodeId, [7]=eventType) so the
+  // adapter's pre-checks honour the same crash-replay exemption as step:
+  // a receipt consumed only by this node's last ledger row matching this
+  // event still resolves, letting step reconcile snapshot vs ledger.
+  const nodeArg = process.argv[6] ?? '';
+  const evTypeArg = process.argv[7] ?? '';
+  const refFull = `ledger://receipts/${id}`;
+  let landEv = evTypeArg === 'LAND' ? { type: 'LAND', evidenceRef: refFull } : null;
+  let apprEv = null;
+  if (nodeArg && !landEv) {
+    try {
+      const rowsL = ledgerRows(nodeArg);
+      const lastL = rowsL[rowsL.length - 1];
+      const t = evTypeArg || (lastL && lastL.evidence_ref === refFull ? lastL.event : '');
+      if (t === 'LAND') landEv = { type: 'LAND', evidenceRef: refFull };
+      else if (t) apprEv = { type: t, approvalRef: refFull };
+    } catch { /* ledger unreachable: fail closed via unbound checks */ }
+  }
+  if (apprEv && !evTypeArg) { /* derived above */ }
+  else if (nodeArg && evTypeArg && evTypeArg !== 'LAND') apprEv = { type: evTypeArg, approvalRef: refFull };
+  const consumedNodes = id ? sqlRows(`SELECT node_id FROM continuum_transitions WHERE evidence_ref = ${lit(refFull)}`).map((r) => r[0]) : [];
+  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(refFull, nodeArg, landEv)), approval_resolves: Boolean(nodeArg && apprEv ? resolveApprovalForNode(refFull, nodeArg, apprEv) : resolveApproval(refFull, expectedCorrelation, expectedSubject)), tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '', correlation: row?.correlation ?? '', detail: row?.detail ?? '', ts: row?.ts ?? '', consumed: Boolean(consumedNodes.length), consumed_nodes: consumedNodes }));
 } else if (mode === 'state') {
+  assertCallerToken();
   const nodeId = process.argv[3];
   validateNodeId(nodeId);
   const rows = sqlRows(`SELECT state, gate_question, hold_reason, hold_origin, kernel_version, saved_at FROM continuum_snapshots WHERE node_id = ${lit(nodeId)}`);
@@ -627,6 +669,7 @@ if (mode === 'ensure-schema') {
     console.log(JSON.stringify({ exists: true, node_id: nodeId, state, gate_question, hold_reason, hold_origin, kernel_version, saved_at, transitions: count, gated_unapproved_repropose: gatedUnapprovedRepropose(nodeId) }));
   }
 } else if (mode === 'board') {
+  assertCallerToken();
   const prefix = process.argv[3] ?? '';
   validatePrefix(prefix);
   const board = sqlRows(`SELECT node_id, state, gate_question, hold_reason, hold_origin FROM continuum_snapshots WHERE node_id LIKE ${lit(`${likeEscape(prefix)}%`)} ESCAPE '\\' AND state IN ('held', 'gated') ORDER BY node_id`);

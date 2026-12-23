@@ -234,7 +234,7 @@ def _valid_approval_marker(value: Any) -> bool:
 
 
 def _resolved_approval_marker(value: Any, correlation_id: str = "",
-                              subject: str = "") -> str:
+                              subject: str = "", node: str = "") -> str:
     """The marker iff it is a ledger ref that resolves to a real
     receipt row bound to this correlation/subject (fail closed when
     the plane cannot be reached). A receipt issued for a different
@@ -242,7 +242,7 @@ def _resolved_approval_marker(value: Any, correlation_id: str = "",
     if not _valid_approval_marker(value):
         return ""
     v = str(value).strip()
-    return v if _receipt_resolves(v, correlation_id, subject) else ""
+    return v if _receipt_resolves(v, correlation_id, subject, node) else ""
 
 
 def _raw_values(sources: Any) -> set[str]:
@@ -265,13 +265,14 @@ def _phase_approval_markers(from_row: dict, to_row: dict,
     prior = _raw_values([_evidence_of(from_row), from_row])
     corr = to_row.get("correlation_id") or from_row.get("correlation_id") or ""
     subject = str(to_row.get("phase_id") or from_row.get("phase_id") or "")
+    node = phase_node_id(str(corr), subject)
     out: list[str] = []
     for key in ("ruling_ref", "gate_approval", "approval_ref",
                 "approved_by", "human_approval"):
-        marker = _resolved_approval_marker(ev.get(key), str(corr), subject)
+        marker = _resolved_approval_marker(ev.get(key), str(corr), subject, node)
         if marker and marker not in out and marker not in prior:
             out.append(marker)
-    marker = _resolved_approval_marker(ruling_ref, str(corr), subject)
+    marker = _resolved_approval_marker(ruling_ref, str(corr), subject, node)
     if marker and marker not in out and marker not in prior:
         out.append(marker)
     return out
@@ -292,6 +293,7 @@ def _task_approval_markers(before: dict, after: dict) -> list[str]:
     prior-episode receipts and never count again (F-1)."""
     corr = str(after.get("correlation_id") or before.get("correlation_id") or "")
     subject = str(after.get("task_id") or before.get("task_id") or "")
+    node = task_node_id(corr, subject)
     prior = _raw_values([before.get("notes_json") or {}, before])
     out: list[str] = []
     for source in (after.get("notes_json") or {}, after):
@@ -299,7 +301,7 @@ def _task_approval_markers(before: dict, after: dict) -> list[str]:
             continue
         for key in ("ruling_ref", "gate_approval", "approval_ref",
                     "approved_by", "human_approval"):
-            marker = _resolved_approval_marker(source.get(key), corr, subject)
+            marker = _resolved_approval_marker(source.get(key), corr, subject, node)
             if marker and marker not in out and marker not in prior:
                 out.append(marker)
     return out
@@ -710,7 +712,7 @@ def node_state(node_id: str) -> dict:
 
 
 def _receipt_resolves(marker: str, correlation_id: str = "",
-                      subject: str = "") -> bool:
+                      subject: str = "", node: str = "") -> bool:
     """True iff the plane reports this receipt resolves as APPROVAL
     evidence bound to `correlation_id`/`subject`: a pre-existing
     human/external ruling receipt for this phase/task, never a receipt
@@ -725,38 +727,44 @@ def _receipt_resolves(marker: str, correlation_id: str = "",
     if not correlation_id:
         return False  # fail closed: unbound receipts never approve (F-1)
     try:
+        # F-2: pass the node so the bridge applies its crash-replay
+        # exemption (consumed only by this node's matching last ledger
+        # row); the blanket consumed rejection below then only applies
+        # to unbound checks, never blocking snapshot-vs-ledger reconcile.
         code, payload, _err = _bridge(
-            ["receipt", m.group(1), correlation_id, subject])
+            ["receipt", m.group(1), correlation_id, subject, node])
     except Exception:
         return False
     if not (code == 0 and payload.get("approval_resolves") is True):
         return False
-    if payload.get("consumed") is True:
+    if payload.get("consumed") is True and not node:
         return False  # F-3: single-use across episodes/invocations
     return payload.get("correlation") == correlation_id
 
 
-def _land_receipt_resolves(receipt_id: str) -> bool:
+def _land_receipt_resolves(receipt_id: str, node: str = "") -> bool:
     """True iff a receipt id resolves as LAND evidence under the bridge
-    verifier rules (F-4). Used for phase LAND, whose receipt must be
-    seeded by an independent verifier writer, never by this adapter
-    from the row it is mirroring. Fail closed on any bridge error."""
+    verifier rules (F-4), bound to `node` when given (F-1/F-2: subject
+    binding plus the crash-replay exemption). Used for phase LAND, whose
+    receipt must be seeded by an independent verifier writer, never by
+    this adapter from the row it is mirroring. Fail closed on error."""
     if not receipt_id:
         return False
     try:
-        code, payload, _err = _bridge(["receipt", receipt_id])
+        code, payload, _err = _bridge(["receipt", receipt_id, "", "", node, "LAND"])
     except Exception:
         return False
     return code == 0 and payload.get("resolves") is True
 
 
-def _phase_land_receipt(receipt_id: str, corr: str) -> dict | None:
+def _phase_land_receipt(receipt_id: str, corr: str, node: str = "") -> dict | None:
     """Pre-existing independent phase-verifier receipt payload (F-3):
-    resolves, is tool/caller swarm-phase-verifier, bound to corr."""
+    resolves (subject/digest-bound to `node`), is tool/caller
+    swarm-phase-verifier, bound to corr."""
     if not receipt_id:
         return None
     try:
-        code, payload, _err = _bridge(["receipt", receipt_id])
+        code, payload, _err = _bridge(["receipt", receipt_id, corr, "", node, "LAND"])
     except Exception:
         return None
     if code != 0 or not isinstance(payload, dict) or payload.get("resolves") is not True:
@@ -814,13 +822,26 @@ def drive_event(node_id: str, title: str, owner: str,
     # the bridge additionally resolves (correlation/subject/episode/single-use)
     # before touching the actor. The generic bridge token alone never suffices.
     _t = event_dict.get("type") if isinstance(event_dict, dict) else None
-    if _t in ("GATE_APPROVE", "RESUME") and not _valid_approval_marker(
-            event_dict.get("approvalRef")):
-        return {"refused": True,
-                "why": f"{_t} refused: approvalRef ledger receipt required"}
-    if _t == "LAND" and not str(event_dict.get("evidenceRef") or "").startswith(
-            "ledger://receipts/"):
-        return {"refused": True, "why": "LAND refused: evidenceRef ledger receipt required"}
+    # F-1: not shape-only -- resolve bound to THIS node's subject/correlation
+    # (the bridge additionally enforces subject/digest binding on step).
+    def _node_corr_subject() -> tuple[str, str]:
+        _g, _, _seg = str(node_id).partition("/")
+        _corr_san = _g[len("swarm-phases-"):] if _g.startswith("swarm-phases-") \
+            else _g[len("swarm-tasks-"):] if _g.startswith("swarm-tasks-") else ""
+        _desan = lambda s: re.sub(r"-([0-9a-f]{4})-",
+                                  lambda m: chr(int(m.group(1), 16)), s or "")
+        _subj_san = re.sub(r"^(phase|task)-", "", _seg)
+        return _desan(_corr_san), _desan(_subj_san)
+    if _t in ("GATE_APPROVE", "RESUME"):
+        _c, _s = _node_corr_subject()
+        if not _receipt_resolves(str(event_dict.get("approvalRef") or ""), _c, _s, node_id):
+            return {"refused": True,
+                    "why": f"{_t} refused: approvalRef ledger receipt required"}
+    if _t == "LAND":
+        _ref = str(event_dict.get("evidenceRef") or "")
+        _rid = _ref[len("ledger://receipts/"):] if _ref.startswith("ledger://receipts/") else ""
+        if not _rid or not _land_receipt_resolves(_rid, node_id):
+            return {"refused": True, "why": "LAND refused: evidenceRef ledger receipt required"}
     if _t == "REPROPOSE":
         _st = node_state(node_id)
         _origin = _st.get("hold_origin") if isinstance(_st, dict) else None
@@ -1042,38 +1063,13 @@ def _replay_store_candidates(entry: dict,
     phase stores / custom-named TaskStore DBs resolve), then the
     canonical tasks.db. Re-reads are read-only and must match the
     queued row, so an absent/forged path simply fails closed."""
-    # F-3: try the queued store_path first when it lives beside the
-    # outbox (the live store's own directory, written at queue time) --
-    # a PhaseStateStore / custom-named TaskStore there is the real DB.
-    # A path outside the outbox home is forged JSONL and never honoured.
-    # Then per-operation canonical names beside the outbox, then tasks.db.
-    # Re-reads are read-only and must match the queued row + logged
-    # transition, so a wrong/forged candidate simply fails over.
-    home = Path(outbox_dir) if outbox_dir is not None else _swarm_dir()
-    try:
-        home_r = home.resolve()
-    except Exception:
-        home_r = home
-    out: list[Path] = []
-    queued = entry.get("store_path") if isinstance(entry, dict) else None
-    if queued:
-        try:
-            qp = Path(queued).resolve()
-            if qp.parent == home_r:
-                out.append(qp)
-        except Exception:
-            pass
-    op = entry.get("op") if isinstance(entry, dict) else None
-    names = ("phase_state.db", "phases.db", "tasks.db") \
-        if op == "phase_transition" else ("tasks.db",)
-    for name in names:
-        cand = home / name
-        if cand not in out:
-            out.append(cand)
-    canon = _canonical_store(outbox_dir)
-    if canon not in out:
-        out.append(canon)
-    return out
+    # F-3: never honour the queued entry's store_path and never probe
+    # candidate DB names beside the outbox: a forged JSONL entry plus a
+    # forged DB beside the outbox would otherwise satisfy replay
+    # verification against that same forged DB. Replay verifies ONLY
+    # against the canonical store beside the outbox home (tasks.db is
+    # the single state_store file for phases and tasks alike).
+    return [_canonical_store(outbox_dir)]
 
 
 def _task_transition_occurred(store_path: Any, before: dict, after: dict) -> bool:
@@ -1330,7 +1326,7 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                 # minted by the independent phase verifier, citing this
                 # digest and bound to this correlation; we only verify.
                 _corr = str(to_row.get("correlation_id") or "")
-                land_receipt = _phase_land_receipt(receipt_id, _corr)
+                land_receipt = _phase_land_receipt(receipt_id, _corr, node)
                 if land_receipt is None or str(digest) not in str(land_receipt.get("detail") or ""):
                     why = ("LAND refused: no pre-existing independent "
                            "phase-verifier receipt for verifier_digest")
@@ -1638,19 +1634,23 @@ def _task_receipt(after: dict, store: Any,
 
 
 def _task_land_receipt_ok(receipt_id: str, digests: list[str],
-                          correlation: str = "") -> bool:
+                          correlation: str = "", node: str = "") -> bool:
     """F-1: a PRE-EXISTING independent task-verdict receipt must
-    resolve, be tool/caller swarm-task-gate-verdicts, bind to this
-    correlation, be unconsumed, and cite the verified digests."""
+    resolve bound to this node (F-2: the bridge's node-scoped check
+    still passes a crash-replay consumed only by this node's matching
+    last ledger row, and rejects consumption elsewhere), be
+    tool/caller swarm-task-gate-verdicts, bind to this correlation,
+    and cite the verified digests."""
     if not receipt_id or not digests:
         return False
     try:
-        code, payload, _err = _bridge(["receipt", receipt_id])
+        code, payload, _err = _bridge(
+            ["receipt", receipt_id, correlation, "", node, "LAND"])
     except Exception:
         return False
     if code != 0 or not isinstance(payload, dict):
         return False
-    if payload.get("resolves") is not True or payload.get("consumed") is True:
+    if payload.get("resolves") is not True:
         return False
     if payload.get("tool") != "swarm-task-gate-verdicts" or payload.get("caller") != "swarm-task-gate-verdicts":
         return False
@@ -1713,7 +1713,7 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                 # F-1: NO self-seeding — receipt must pre-exist, minted
                 # by the independent gate-verdict writer.
                 if not _task_land_receipt_ok(receipt_id, digests,
-                                             str(after.get("correlation_id") or "")):
+                                             str(after.get("correlation_id") or ""), node):
                     why = (f"LAND refused for task {after.get('task_id')}: "
                            f"seeded task-verdict receipt does not resolve "
                            f"with verified envelope digests")

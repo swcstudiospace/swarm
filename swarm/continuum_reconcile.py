@@ -112,16 +112,50 @@ _TOOL_CALLERS = {"swarm-phase-verifier": "swarm-phase-verifier",
                  "swarm-ruling": "swarm-ruling"}
 
 
+def _desanitise(part: str) -> str:
+    return re.sub(r"-([0-9a-f]{4})-",
+                  lambda m: chr(int(m.group(1), 16)), part or "")
+
+
+def _delimited(text: str, needle: str) -> bool:
+    if not needle:
+        return False
+    return bool(re.search(rf"(?:^|[^A-Za-z0-9._]){re.escape(needle)}(?![A-Za-z0-9._])",
+                          text or ""))
+
+
+def _parse_ts(v: str):
+    from datetime import datetime, timezone
+    try:
+        return datetime.fromisoformat((v or "").replace("Z", "+00:00")).astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
 def receipts_ok(node_id: str) -> bool:
     """Every LAND ref must resolve exactly as bridge resolveEvidence
-    requires (F-8): tool bound to node kind, caller == tool, correlation
-    bound to graph, and the per-tool 64-hex/detail rule. A ruling receipt
+    requires (F-8/F-1): tool bound to node kind, caller == tool,
+    correlation AND phase/task subject bound to this node, and the
+    per-tool digest rule (phase: id is exactly rcpt-swarm-<corr>-
+    <subject>-<first32 of a digest cited in detail>; task: detail cites
+    the subject and 64-hex envelope digests). Every approval
+    evidence_ref (GATE_APPROVE/RESUME/REPROPOSE/ACTIVATE) must likewise
+    resolve as a human/external ruling receipt bound to this node and
+    minted at/after the gating transition it resolved. A ruling receipt
     never LANDs a swarm node."""
     graph = node_id.split("/")[0] if node_id else ""
-    rows = sql_rows(
-        f"SELECT DISTINCT evidence_ref FROM continuum_transitions "
-        f"WHERE node_id = {_lit(node_id)} AND event = 'LAND'")
-    for (ref,) in rows:
+    seg = node_id.split("/")[1] if "/" in node_id else ""
+    subject_san = re.sub(r"^(phase|task)-", "", seg)
+    subject_raw = _desanitise(subject_san)
+    prefix = next((p for p in ("swarm-phases-", "swarm-tasks-")
+                   if graph.startswith(p)), None)
+    expected_prefix = f"rcpt-swarm-{graph[len(prefix):]}-{subject_san}-" if prefix else ""
+    ledger_rows = sql_rows(
+        f"SELECT seq, event, evidence_ref, at FROM continuum_transitions "
+        f"WHERE node_id = {_lit(node_id)} ORDER BY seq")
+    land_refs = {(r[2] if len(r) > 2 else "") for r in ledger_rows
+                 if len(r) > 1 and r[1] == "LAND"}
+    for ref in land_refs:
         if not ref or not ref.startswith("ledger://receipts/"):
             return False
         rid = ref[len("ledger://receipts/"):]
@@ -144,15 +178,62 @@ def receipts_ok(node_id: str) -> bool:
             return False
         if _TOOL_CALLERS.get(tool) and caller != _TOOL_CALLERS[tool]:
             return False
-        for prefix in ("swarm-phases-", "swarm-tasks-"):
-            if graph.startswith(prefix) and _sanitise(correlation) != graph[len(prefix):]:
+        if prefix:
+            if _sanitise(correlation) != graph[len(prefix):]:
+                return False
+            if not subject_san or not rid.startswith(expected_prefix):
+                return False
+            if not (_delimited(detail, subject_raw) or _delimited(detail, subject_san)):
                 return False
         if tool == "swarm-phase-verifier":
-            dm = re.search(r"([0-9a-f]{64})", detail or "")
-            if not dm or not rid.endswith(dm.group(1)[:32]):
+            digests = re.findall(r"[0-9a-f]{64}", detail or "")
+            if not digests:
+                return False
+            if prefix and rid not in {expected_prefix + d[:32] for d in digests}:
+                return False
+            if not prefix and not any(rid.endswith(d[:32]) for d in digests):
                 return False
         if tool == "swarm-task-gate-verdicts" and not re.search(r"[0-9a-f]{64}", detail or ""):
             return False
+    # Approval evidence_refs: same binding as bridge resolveApprovalForNode.
+    for idx, r in enumerate(ledger_rows):
+        if len(r) < 3 or r[1] not in ("GATE_APPROVE", "RESUME", "REPROPOSE", "ACTIVATE"):
+            continue
+        ref = r[2]
+        if not ref:
+            continue
+        if not ref.startswith("ledger://receipts/"):
+            return False
+        rid = ref[len("ledger://receipts/"):]
+        found = sql_rows(
+            f"SELECT tool, outcome, detail, correlation_id, ts FROM continuum_receipts "
+            f"WHERE receipt_id = {_lit(rid)}")
+        if not found:
+            return False
+        a_tool, a_outcome = found[0][0], found[0][1]
+        a_detail = found[0][2] if len(found[0]) > 2 else ""
+        a_corr = found[0][3] if len(found[0]) > 3 else ""
+        a_ts = found[0][4] if len(found[0]) > 4 else ""
+        if a_tool not in ("human-approval", "external-ruling") \
+                or a_outcome not in ("approved", "ruling", "ok"):
+            return False
+        if not prefix or _sanitise(a_corr) != graph[len(prefix):]:
+            return False
+        if not (subject_raw and (_delimited(a_detail, subject_raw)
+                                 or _delimited(a_detail, subject_san)
+                                 or _delimited(rid, subject_raw)
+                                 or _delimited(rid, subject_san))):
+            return False
+        gating = ("GATE",) if r[1] == "GATE_APPROVE" else ("BLOCK", "HOLD", "GATE_REJECT")
+        gate_at = ""
+        for prior in reversed(ledger_rows[:idx]):
+            if len(prior) > 1 and prior[1] in gating:
+                gate_at = prior[3] if len(prior) > 3 else ""
+                break
+        if gate_at:
+            rt, gt = _parse_ts(a_ts), _parse_ts(gate_at)
+            if rt is None or gt is None or rt < gt:
+                return False
     return True
 
 

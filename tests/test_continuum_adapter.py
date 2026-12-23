@@ -893,25 +893,39 @@ def test_bridge_executed_step_refusal_receipt_binding_and_seed_token(
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
     secrets = tmp_path / "secrets"; secrets.mkdir()
     (secrets / "bridge.token").write_text("tok")
+    (secrets / "owner-swarm-phase-store.token").write_text("ownertok")
     pass_file = tmp_path / "pass"; pass_file.write_text("pw")
     env = {**os.environ, "CONTINUUM_BENDSQL": str(stub),
            "CONTINUUM_PASS_FILE": str(pass_file),
            "CONTINUUM_SECRETS_DIR": str(secrets),
            "CONTINUUM_BRIDGE_CALLER_TOKEN": "tok",
+           "CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN": "ownertok",
            "HOME": str(tmp_path)}
     for name in ("CONTINUUM_PHASE_VERIFIER_TOKEN",
                  "CONTINUUM_BRIDGE_CALLER_PHASE_VERIFIER_TOKEN"):
         env.pop(name, None)
     bridge = Path(adapter.__file__).parent / "continuum_bridge.mjs"
-    node_id = "swarm-phases-corr-1/phase-9-002e-1"
+    node_id = "swarm-phases-corr-002d-1/phase-9-002e-1"
     # Step GATE_APPROVE with no approvalRef: executed refusal, exit 3,
-    # before any actor/xstate use.
+    # before any actor/xstate use. F-5: use the real per-owner credential
+    # so the refusal comes from resolveApprovalForNode, not swarmOwnerOk.
     ev_file = tmp_path / "ev.json"
     ev_file.write_text(json.dumps({"type": "GATE_APPROVE"}))
-    r = subprocess.run(["node", str(bridge), "step", node_id, "t", "o",
-                        str(ev_file)], capture_output=True, text=True,
-                       env=env)
+    r = subprocess.run(["node", str(bridge), "step", node_id, "t",
+                        "swarm-phase-store", str(ev_file)],
+                       capture_output=True, text=True, env=env)
     assert r.returncode == 3 and json.loads(r.stdout)["refused"] is True
+    assert "approval ref does not resolve for GATE_APPROVE" in r.stdout, r.stdout
+    # With a subject-bound approval receipt the approval check passes and
+    # the refusal is the machine's (proposed refuses GATE_APPROVE) instead.
+    detail_file.write_text("phase 9.1 ruling")
+    ev_file.write_text(json.dumps(
+        {"type": "GATE_APPROVE", "approvalRef": "ledger://receipts/rcpt-1"}))
+    r = subprocess.run(["node", str(bridge), "step", node_id, "t",
+                        "swarm-phase-store", str(ev_file)],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 3 and json.loads(r.stdout)["refused"] is True
+    assert "approval ref does not resolve" not in r.stdout, r.stdout
     # Receipt mode executes delimited-subject + correlation binding:
     # '9.1' must not match inside '9.10', must match '9.1' exactly.
     r = subprocess.run(["node", str(bridge), "receipt", "rcpt-1",
@@ -937,6 +951,11 @@ def test_bridge_executed_step_refusal_receipt_binding_and_seed_token(
                         "corr-1", "9.1"], capture_output=True, text=True,
                        env=bad)
     assert r.returncode != 0 and "not authorised" in (r.stderr + r.stdout)
+    # F-4: state/board likewise fail closed without the caller token.
+    for mode_args in (["state", node_id], ["board", "swarm-phases-"]):
+        r = subprocess.run(["node", str(bridge), *mode_args],
+                           capture_output=True, text=True, env=bad)
+        assert r.returncode != 0 and "not authorised" in (r.stderr + r.stdout), mode_args
     # Seed with generic bridge token only: per-tool token fail-closed.
     r = subprocess.run(["node", str(bridge), "seed-receipt", "rcpt-x",
                         "swarm-phase-verifier", "passed", "detail",
