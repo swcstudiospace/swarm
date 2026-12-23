@@ -135,6 +135,18 @@ def test_duplicate_apply_never_double_counts_orphans():
     assert after["duplicates"] == before["duplicates"] + 1
 
 
+def test_replay_older_than_dedupe_bound_still_dedupes():
+    # F-36: eviction must never forget a key; a replay older than the
+    # former 512 bound still dedupes instead of re-applying.
+    ev = _event("u31-old-replay-1", graph_id="g1")
+    assert loop_contract.apply_transition_event(ev) is True
+    for i in range(600):
+        loop_contract.apply_transition_event(_event(f"u31-filler-{i}"))
+    before = loop_contract.transition_metrics()
+    assert loop_contract.apply_transition_event(dict(ev)) is False
+    assert loop_contract.transition_metrics()["applied"] == before["applied"]
+
+
 def test_metrics_snapshot_is_a_copy():
     snap = loop_contract.transition_metrics()
     snap["orphans"] = -1

@@ -665,8 +665,13 @@ def _record_applied(ev: dict[str, Any]) -> bool:
             return False
         _APPLIED_KEYS.add(key)
         _APPLIED_RING.append(key)
+        # Idempotent apply must never forget a key (F-36): evicting the
+        # oldest keys after _APPLIED_MAX lets a harvested replay older
+        # than the bound re-apply and double-count. The set therefore
+        # retains every key for the process lifetime; only the ring
+        # (recent-events surface) is bounded.
         while len(_APPLIED_RING) > _APPLIED_MAX:
-            _APPLIED_KEYS.discard(_APPLIED_RING.popleft())
+            _APPLIED_RING.popleft()
         _METRICS["applied"] += 1
         if ev.get("graph_id"):
             _METRICS["correlated"] += 1
@@ -938,8 +943,14 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`."""
-    if os.environ.get("SWARM_SIGNING_KEY"):
-        _require_mint_authority()
+    # Same owner gate as evidence/gate minting, unconditionally (F-34):
+    # a worker process started without SWARM_SIGNING_KEY must not mint
+    # from the shared wait-kind key file/env.
+    _require_mint_authority()
+    from . import envelope
+
+    if envelope.signing_config_error() is not None or not envelope.real_key_configured():
+        raise SwarmError(ErrorCode.E_POLICY, "wait-kind proof mint requires a real configured signing key (owner capability); the public dev key never mints")
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode
@@ -1113,6 +1124,11 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
             return False
         if _exp_step is not None and not _exact and str(payload.get("step_id") or "") != _exp_step:
             return False
+        # An omitted attempt attests nothing (F-35, mirroring
+        # _wait_attested): defaulting None to 0 would let a harvested
+        # attempt-0 envelope attest a later-attempt event that omits it.
+        if attempt is None:
+            return False
         attempt = _norm_attempt(attempt)
         if (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0
                 or isinstance(payload.get("attempt"), bool) or not isinstance(payload.get("attempt"), int)
@@ -1245,6 +1261,9 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
     if _exp_step is not None and str(payload.get("step_id") or "") != _exp_step:
         return False
     if payload.get("from_state") is None or (from_state is not None and str(payload.get("from_state")) != str(from_state)):
+        return False
+    # An omitted attempt attests nothing (F-35, mirroring _wait_attested).
+    if attempt is None:
         return False
     attempt = _norm_attempt(attempt)
     if (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0

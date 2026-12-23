@@ -9,6 +9,7 @@ hosted evaluation), it plugs into this same walk.
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,25 @@ def _capture_sink():
     loop_contract.set_sink(captured.append)
     yield captured
     loop_contract.set_sink(None)
+
+
+def test_wait_kind_mint_requires_owner_authority_without_signing_key(monkeypatch):
+    # F-34: unconditional owner gate, even with no SWARM_SIGNING_KEY set.
+    monkeypatch.delenv("SWARM_SIGNING_KEY", raising=False)
+    monkeypatch.delenv("SWARM_ATTESTATION_MINT_TOKEN", raising=False)
+    with pytest.raises(SwarmError):
+        loop_contract._mint_wait_kind_proof("walk", "deps_satisfied", "dependency", episode=1, attempt=0)
+
+
+def test_omitted_attempt_attests_nothing(monkeypatch):
+    # F-35: an omitted attempt must not default to attempt 0.
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", os.environ.get("SWARM_SIGNING_KEY") or "x" * 32)
+    ev = _attested()
+    assert loop_contract.evidence_attested(ev, entity_id="walk", attempt=0) is True
+    assert loop_contract.evidence_attested(ev, entity_id="walk", attempt=None) is False
+    gate = loop_contract._mint_gate_attestation("quality", "waive", "walk", from_state="pending", attempt=0)
+    assert loop_contract.gate_attested(gate, entity_id="walk", from_state="pending", attempt=0) is True
+    assert loop_contract.gate_attested(gate, entity_id="walk", from_state="pending", attempt=None) is False
 
 
 # --- registry ---------------------------------------------------------------

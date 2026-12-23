@@ -9,9 +9,13 @@ genesis prev is 64 zeroes), so a file writer without the key cannot rewrite hist
 verification. Every append also rewrites a MACed sidecar head anchor (``<file>.head``:
 seq + head hash + HMAC over them, replaced atomically under the same lock); truncating the
 tail and rewriting the anchor without the key fails verification on read with
-``E-CONTRACT``, as does an unterminated final line. (An attacker who holds the signing key
-can forge both chain and anchor — that key is the trust root and must stay secret; no
-external monotonic anchor is consulted.) The store fails closed (``E-DEP``) when no signing
+``E-CONTRACT``, as does an unterminated final line. The monotonic high-water
+mark is kept *outside* the ledger directory (``SWARM_HITL_EXTERNAL_ANCHOR_DIR``
+or ``~/.local/state/swarm/hitl-anchors/``, keyed by the ledger path), so
+restoring a snapshot of the in-directory ``.head``/``.genesis`` sidecars
+verbatim cannot roll it back. (An attacker who holds the signing key
+can forge both chain and anchor — that key is the trust root and must stay
+secret.) The store fails closed (``E-DEP``) when no signing
 key of at least 16 bytes — or a known weak/public value — is configured; there is no
 unkeyed mode.
 
@@ -501,6 +505,16 @@ class HitlLedgerStore:
     def _pending_path(self) -> Path:
         return self.path.with_name(self.path.name + ".pending")
 
+    @property
+    def _highwater_path(self) -> Path:
+        # External monotonic anchor (F-33): outside the ledger directory
+        # so restoring a snapshot of in-directory .head/.genesis/.highwater
+        # sidecars verbatim cannot roll the mark back.
+        ext = os.environ.get("SWARM_HITL_EXTERNAL_ANCHOR_DIR") or ""
+        base = Path(ext) if ext else Path.home() / ".local" / "state" / "swarm" / "hitl-anchors"
+        digest = hashlib.sha256(str(self.path.resolve()).encode("utf-8")).hexdigest()
+        return base / f"{digest}.highwater"
+
     def _genesis_mac(self) -> str:
         # Domain-separated from the seq-0 head anchor MAC (same fields, different
         # purpose) so the .genesis contents cannot be copied into .head to make a
@@ -579,12 +593,14 @@ class HitlLedgerStore:
     def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
         genesis_present = self._check_genesis_marker_locked()
         anchor = self._anchor_path
-        # Monotonic high-water (F-22): highest MACed seq ever anchored.
-        # Restoring an old .head verbatim + truncated JSONL leaves seq
-        # below this mark and is rejected even though that anchor is
-        # itself MAC-valid. Missing mark (pre-upgrade stores) reads 0.
+        # Monotonic high-water (F-22/F-33): highest MACed seq ever
+        # anchored, kept outside the ledger directory. Restoring an old
+        # .head (+ any in-directory sidecars) verbatim + truncated JSONL
+        # leaves seq below this mark and is rejected even though that
+        # anchor is itself MAC-valid. Missing mark (copied/pre-upgrade
+        # stores) reads 0.
         _hw_seq = 0
-        _hw_path = Path(f"{anchor}.highwater")
+        _hw_path = self._highwater_path
         if _hw_path.is_file():
             try:
                 _hw_obj = json.loads(_hw_path.read_text(encoding="utf-8"))
@@ -652,6 +668,7 @@ class HitlLedgerStore:
             os.close(dir_fd)
 
     def _atomic_write_json_locked(self, target: Path, payload: dict[str, Any]) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
         data = json.dumps(payload, sort_keys=True) + "\n"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -660,6 +677,12 @@ class HitlLedgerStore:
             os.fsync(fh.fileno())
         os.replace(tmp, target)
         self._fsync_dir_locked()
+        if target.parent != self.path.parent:
+            _dir_fd = os.open(str(target.parent), os.O_RDONLY)
+            try:
+                os.fsync(_dir_fd)
+            finally:
+                os.close(_dir_fd)
 
     def _write_genesis_marker_locked(self) -> None:
         if self._genesis_path.is_file():
@@ -670,8 +693,8 @@ class HitlLedgerStore:
     def _write_head_locked(self, seq: int, head: str) -> None:
         self._atomic_write_json_locked(
             self._anchor_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
-        # Raise (never lower) the monotonic high-water mark (F-22).
-        _hw_path = Path(f"{self._anchor_path}.highwater")
+        # Raise (never lower) the external monotonic high-water mark (F-22/F-33).
+        _hw_path = self._highwater_path
         _cur = -1
         if _hw_path.is_file():
             try:
