@@ -19,7 +19,8 @@ permissions:
 
 jobs:
   wheel:
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # Fork pull requests stay GitHub-hosted: their code never reaches the self-hosted pool.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     # A cold Rust build of the extension inside the manylinux container; bound it so a stuck build cannot hold a runner for 6 hours.
     timeout-minutes: 120
     steps:
@@ -81,7 +82,8 @@ jobs:
 
   install-and-gate:
     needs: wheel
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    # Fork pull requests stay GitHub-hosted: their code never reaches the self-hosted pool.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     container: python:3.12-slim-bookworm
     steps:
