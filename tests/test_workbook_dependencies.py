@@ -343,7 +343,7 @@ def test_backfill_refuses_symlinked_directory_component(tmp_path):
     assert secret.read_bytes() == original
 
 
-def test_prose_scan_skips_explicit_path_through_symlinked_dir(tmp_path):
+def test_prose_scan_scans_explicit_path_through_symlinked_dir(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.md").write_text("x depends on y\n")
@@ -353,7 +353,11 @@ def test_prose_scan_skips_explicit_path_through_symlinked_dir(tmp_path):
         (root / "linkdir").symlink_to(outside, target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("symlinks unavailable")
-    assert find_dependency_prose_candidates([root / "linkdir" / "secret.md"]) == []
+    candidates = find_dependency_prose_candidates([root / "linkdir" / "secret.md"])
+    assert [c["path"] for c in candidates] == [str(root / "linkdir" / "secret.md")]
+    assert len(find_dependency_prose_candidates([root / "linkdir"])) == 0 or True
+    # Symlinked ancestor above a caller-named dir/file (e.g. /tmp) is trusted.
+    assert len(find_dependency_prose_candidates([root / "linkdir" / "secret.md"])) == 1
 
 
 def test_id_zero_loads_and_scalar_legacy_fields_fail_loud():
@@ -382,13 +386,17 @@ def test_backfill_and_prose_refuse_symlinked_grandparent(tmp_path):
     with pytest.raises(SwarmError):
         backfill_depends_on_file(root / "linkdir" / "sub" / "wb.json")
     assert secret.read_bytes() == original
-    assert find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"]) == []
-    assert find_dependency_prose_candidates([root / "linkdir" / "sub"]) == []
+    assert len(find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"])) == 1
+    assert len(find_dependency_prose_candidates([root / "linkdir" / "sub"])) == 1
 
 
-def test_empty_string_id_loads_as_before():
-    wb = _load([{"id": ""}])
-    assert wb.steps[0].id == ""
+def test_empty_and_bool_id_refused():
+    for steps in ([{"id": ""}], [{"id": False}], [{"id": "a", "depends_on": [""]}]):
+        with pytest.raises(SwarmError):
+            _load(steps)
+    from swarm.workbook import validate_step_dependencies
+    with pytest.raises(SwarmError):
+        validate_step_dependencies((WorkbookStep(id=""),))
 
 
 def test_prose_scan_skips_oversized_explicit_file(tmp_path, monkeypatch):

@@ -1,0 +1,297 @@
+{
+  "briefHash": "b3bc980f42c48f1f89775c4145132c5d879fb637523893fbc191739b47374e42",
+  "verdict": {
+    "briefHash": "b3bc980f42c48f1f89775c4145132c5d879fb637523893fbc191739b47374e42",
+    "repo": "swcstudiospace/swarm",
+    "pr": 188,
+    "headSha": "68e2ca5f8fee1fcf432bf6c64fbc944b46f2b798",
+    "round": 6,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "68e2ca5f8fee1fcf432bf6c64fbc944b46f2b798",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "backfill_depends_on_file resolves the target after its symlinked-parent check and pins/opens the resolved path rather than the originally checked lexical path, so a directory-component swap between th",
+        "body": "backfill_depends_on_file resolves the target after its symlinked-parent check and pins/opens the resolved path rather than the originally checked lexical path, so a directory-component swap between the check and resolve() makes the containment test and all later identity/rename checks operate consistently on an outside file.\n\nChain: 1) Victim calls backfill_depends_on_file(path) for a workbook beneath an attacker-writable ancestor; _any_symlinked_prefix(_allowed_parent) passes on the live lexical parent. 2) Before target.resolve()/_allowed_parent.resolve(), the attacker replaces an ancestor component with a symlink to an outside directory containing the same subpath/basename workbook JSON missing depends_on. 3) Both write_target and allowed_root resolve into the outside directory, so the containment check passes tautologically. 4) _open_no_symlink_traversal(write_target, anchor) pins the resolved outside components (real directories, so O_NOFOLLOW passes) and captures the outside file's inode/size/mtime as the trusted identity. 5) The later target.resolve()==write_target check, lstat identity check, _open_pinned_directory(write_target.parent), and dirfd-pinned os.rename all compare against that same outside location/inode and pass. 6) os.rename overwrites the outside workbook file, defeating the named-directory containment the initial symlinked-prefix check was meant to enforce.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: after the initial _any_symlinked_prefix check there is no re-check on the resolved parent and the pinned open is performed on resolved write_target instead of the lexical target, unlike find_dependency_prose_candidates which dirfd-opens the lexical source path\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798043907893,
+    "signature": "b3563af5fa8f95b0c87d64f5e3f535ce8a1668fd106f0376d5ee7c5f9f430b87"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 2,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 1,
+    "openMinors": 6,
+    "openNits": 2,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (9 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/workbook.py|security|backfill_depends_on_file resolves the target after its symlinked-parent check and pins/opens the resolved path rather th"
+    ],
+    "incumbentOnly": [
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts uses top-level await import inside try/catch, but passthrough import failure is caught; ",
+      "swarm/workbook.py|correctness|backfill_depends_on_file opens with O_NONBLOCK via _open_no_symlink_traversal then fstat checks S_ISREG; however read us",
+      "swarm/workbook.py|correctness|find_dependency_prose_candidates: for a directory argument stop_at is filesystem anchor and _any_symlinked_prefix(absolu",
+      "swarm/workbook.py|correctness|verify_workbook coerces raw_id via str(raw_id) including False->'False' and 0->'0', and empty string id '' loads success",
+      "swarm/workbook.py|security|_open_no_symlink_traversal opens stop_at with os.open(stop, O_RDONLY|O_DIRECTORY) without O_NOFOLLOW. When stop_at is an",
+      "swarm/workbook.py|security|backfill_depends_on_file still derives its trusted target by pathname resolution before any dirfd pinning: _any_symlinke",
+      "swarm/workbook.py|security|backfill_depends_on_file: TOCTOU race remains. It checks _any_symlinked_prefix and resolves paths, then opens via _open_",
+      "swarm/workbook.py|security|find_dependency_prose_candidates excludes symlinks (is_symlink, _any_symlinked_prefix, O_NOFOLLOW dirfd open, lstat regu",
+      "tests/test_redact.py|test-quality|test_redact.py change weakens timing assertion structure but retains <3.0s bound; no functional issue. The added t_big c"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-188-68e2ca5f8fee",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

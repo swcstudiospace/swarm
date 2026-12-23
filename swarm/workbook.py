@@ -153,6 +153,11 @@ def validate_step_dependencies(steps: Any) -> None:
     steps = tuple(steps)
     seen: set[str] = set()
     for step in steps:
+        if not isinstance(step.id, str) or not step.id:
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                "workbook step id must be a non-empty string",
+            )
         if step.id in seen:
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
@@ -395,7 +400,11 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
     dir_fds: list[int] = []
     file_fd = -1
     try:
-        current_fd = os.open(stop, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        # Pin stop_at itself component-by-component with O_NOFOLLOW: a
+        # stop_at that is (or contains) a symlink is refused, not silently
+        # followed. Resolved stop paths (prose scan) pass; symlinks below
+        # stop_at are refused by the loop below.
+        current_fd = _open_pinned_directory(stop)
         dir_fds.append(current_fd)
         for part in relative.parts[:-1]:
             next_fd = os.open(part, dir_flags, dir_fd=current_fd)
@@ -458,6 +467,68 @@ def _open_pinned_directory(path: Path) -> int:
                 pass
 
 
+def _fstat_identity(fd: int) -> tuple[int, int]:
+    info = os.fstat(fd)
+    return (info.st_dev, info.st_ino)
+
+
+def _open_directory_relative(start_fd: int, parts: tuple[str, ...]) -> int | None:
+    """Open ``parts`` below an already-pinned directory fd, O_NOFOLLOW per component.
+
+    Returns a new fd the caller owns, or ``None`` on failure. The start fd
+    stays owned by the caller, so a pathname swap above it cannot redirect
+    the traversal.
+    """
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fds: list[int] = []
+    try:
+        current_fd = os.dup(start_fd)
+        fds.append(current_fd)
+        for part in parts:
+            next_fd = os.open(part, dir_flags, dir_fd=current_fd)
+            fds.append(next_fd)
+            current_fd = next_fd
+        result = current_fd
+        fds.remove(result)
+        return result
+    except OSError:
+        return None
+    finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _open_file_relative(start_fd: int, parts: tuple[str, ...]) -> int | None:
+    """Open the final component of ``parts`` below a pinned directory fd, O_NOFOLLOW."""
+    if not parts:
+        return None
+    dir_fd = _open_directory_relative(start_fd, parts[:-1])
+    if dir_fd is None:
+        return None
+    try:
+        return os.open(
+            parts[-1],
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=dir_fd,
+        )
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
 def backfill_depends_on_file(path: Any) -> bool:
     """Add ``"depends_on": []`` to every step lacking the key; return True if changed.
 
@@ -490,6 +561,22 @@ def backfill_depends_on_file(path: Any) -> bool:
             ErrorCode.E_INPUT,
             f"cannot backfill workbook {target}: path traverses a symlinked directory",
         )
+    # Pin the caller-named lexical parent by dirfd chain (O_NOFOLLOW per
+    # component) and capture its inode identity before resolving: a swap
+    # of an intermediate component to a symlink (or another directory)
+    # after this pin makes every later re-pin fail or mismatch, so the
+    # resolved write target can never silently move outside the parent
+    # the caller actually named.
+    try:
+        _pin_fd = _open_pinned_directory(_allowed_parent)
+        try:
+            _pinned_parent_identity = _fstat_identity(_pin_fd)
+        finally:
+            os.close(_pin_fd)
+    except OSError as exc:
+        raise SwarmError(
+            ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
+        ) from exc
     try:
         write_target = target.resolve()
         # Resolve the allowed root only after the symlink check above has
@@ -508,6 +595,17 @@ def backfill_depends_on_file(path: Any) -> bool:
             f"is outside {allowed_root}",
         )
     try:
+        _rel_parts = write_target.relative_to(allowed_root).parts
+    except ValueError as exc:
+        raise SwarmError(
+            ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
+        ) from exc
+    if not _rel_parts:
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            f"cannot backfill workbook {target}: not a regular file",
+        )
+    try:
         if not stat.S_ISREG(write_target.lstat().st_mode):
             raise SwarmError(
                 ErrorCode.E_INPUT,
@@ -519,12 +617,25 @@ def backfill_depends_on_file(path: Any) -> bool:
         ) from exc
     fd = -1
     try:
-        # Open by dirfd chain from the anchor with O_NOFOLLOW per
-        # component: the trusted inode identity must come from this
-        # pinned open, not a pathname open after lexical/resolve checks
-        # (a swapped intermediate symlink would otherwise capture the
-        # outside inode and the later rename would replace it).
-        fd = _open_no_symlink_traversal(write_target, Path(write_target.anchor))
+        # Re-pin the caller-named lexical parent and require the same
+        # inode captured before resolving, then open the resolved target
+        # relative to that pinned fd: a swapped intermediate symlink
+        # fails (O_NOFOLLOW) or mismatches the pinned identity, so the
+        # read can never be redirected to an outside file whose inode
+        # would then be trusted.
+        _parent_fd = _open_pinned_directory(_allowed_parent)
+        try:
+            if _fstat_identity(_parent_fd) != _pinned_parent_identity:
+                raise SwarmError(
+                    ErrorCode.E_INPUT,
+                    f"cannot backfill workbook {target}: changed before replace",
+                )
+            fd = _open_file_relative(_parent_fd, _rel_parts)
+        finally:
+            try:
+                os.close(_parent_fd)
+            except OSError:
+                pass
         if fd is None:
             raise SwarmError(
                 ErrorCode.E_INPUT,
@@ -543,14 +654,35 @@ def backfill_depends_on_file(path: Any) -> bool:
                 f"cannot backfill workbook {target}: exceeds "
                 f"{_WORKBOOK_BACKFILL_MAX_BYTES} bytes",
             )
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            raw = handle.read(min(info.st_size + 1, _WORKBOOK_BACKFILL_MAX_BYTES + 1))
-        if len(raw) != info.st_size:
+        # Read to EOF in a loop: a single read may return short (signal
+        # interruption, sparse/proc-like regular file) without the file
+        # having changed. Growth/truncation during the read is then
+        # detected by re-fstat on the same fd, not by length alone.
+        _chunks: list[bytes] = []
+        _total = 0
+        while True:
+            _chunk = os.read(fd, min(65536, _WORKBOOK_BACKFILL_MAX_BYTES + 1 - _total))
+            if not _chunk:
+                break
+            _chunks.append(_chunk)
+            _total += len(_chunk)
+            if _total > _WORKBOOK_BACKFILL_MAX_BYTES:
+                raise SwarmError(
+                    ErrorCode.E_INPUT,
+                    f"cannot backfill workbook {target}: exceeds "
+                    f"{_WORKBOOK_BACKFILL_MAX_BYTES} bytes",
+                )
+        _after = os.fstat(fd)
+        if (
+            _after.st_dev, _after.st_ino, _after.st_size, _after.st_mtime_ns, _after.st_ctime_ns
+        ) != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns):
             raise SwarmError(
                 ErrorCode.E_INPUT,
                 f"cannot backfill workbook {target}: changed while reading",
             )
+        raw = b"".join(_chunks)
+        os.close(fd)
+        fd = -1
         raw_text = raw.decode("utf-8")
         doc = _loads_strict(raw_text)
     except SwarmError:
@@ -641,7 +773,21 @@ def backfill_depends_on_file(path: Any) -> bool:
         # pins the directory inode, so swapping a path component for a
         # symlink after the identity check cannot redirect the replace
         # outside it, and rename never follows a swapped final symlink.
-        dir_fd = _open_pinned_directory(write_target.parent)
+        _parent_fd = _open_pinned_directory(_allowed_parent)
+        try:
+            if _fstat_identity(_parent_fd) != _pinned_parent_identity:
+                raise SwarmError(
+                    ErrorCode.E_INPUT,
+                    f"cannot backfill workbook {target}: changed before replace",
+                )
+            dir_fd = _open_directory_relative(_parent_fd, _rel_parts[:-1])
+        finally:
+            try:
+                os.close(_parent_fd)
+            except OSError:
+                pass
+        if dir_fd is None or dir_fd == -1:
+            raise OSError("changed before replace")
         tmp_fd = -1
         for _attempt in range(100):
             tmp_name = f"{write_target.name}.{secrets.token_hex(8)}.tmp"
@@ -716,15 +862,19 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
     potentially sensitive content and do not log them verbatim for
     untrusted inputs.
     """
-    files: list[tuple[Path, Path]] = []
+    files: list[tuple[Path, Path, Path]] = []
     for raw in paths:
         candidate = Path(raw)
         if candidate.is_symlink():
             continue
         absolute = Path(os.path.abspath(candidate))
         if candidate.is_dir():
-            stop_at = Path(absolute.anchor)
-            if _any_symlinked_prefix(absolute):
+            # Caller-named root: ancestors above it (e.g. a symlinked
+            # system /tmp) are trusted as named; symlinks below it are
+            # filtered by the walk and refused by the pinned open.
+            try:
+                stop_at = absolute.resolve()
+            except (OSError, RuntimeError):
                 continue
             walked: list[Path] = []
             for root, dirs, names in os.walk(candidate, followlinks=False):
@@ -742,16 +892,31 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
                     except OSError:
                         continue
                     walked.append(p)
-            files.extend((p, stop_at) for p in sorted(walked))
+            for p in sorted(walked):
+                try:
+                    files.append((p, Path(os.path.abspath(p)).resolve(), stop_at))
+                except (OSError, RuntimeError):
+                    continue
         else:
-            files.append((candidate, Path(absolute.anchor)))
+            # Explicitly named file: its parent (resolved) is the trusted
+            # root, so symlinked ancestors above it do not silently
+            # suppress the scan; the final component itself is still
+            # refused if it is a symlink (checked above, O_NOFOLLOW below).
+            try:
+                files.append((
+                    candidate,
+                    absolute.resolve(),
+                    absolute.parent.resolve(),
+                ))
+            except (OSError, RuntimeError):
+                continue
     candidates: list[dict[str, Any]] = []
-    for source, stop_at in files:
+    for source, open_path, stop_at in files:
         # Open by dirfd chain pinned below stop_at (O_NOFOLLOW per
         # component): no pathname check-then-open window remains, so a
         # swapped-in symlinked intermediate directory or file fails
         # closed and is skipped instead of redirecting the read.
-        fd = _open_no_symlink_traversal(source, stop_at)
+        fd = _open_no_symlink_traversal(open_path, stop_at)
         if fd is None:
             continue
         try:
@@ -869,7 +1034,15 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 ErrorCode.E_INPUT, "workbook step needs a non-empty string id"
             )
         raw_id = s.get("id")
-        step_id = "" if raw_id is None else str(raw_id)
+        if (
+            isinstance(raw_id, bool)
+            or not isinstance(raw_id, (str, int))
+            or (isinstance(raw_id, str) and not raw_id)
+        ):
+            raise SwarmError(
+                ErrorCode.E_INPUT, "workbook step needs a non-empty string id"
+            )
+        step_id = raw_id if isinstance(raw_id, str) else str(raw_id)
         acceptance = str(s.get("acceptance") or "")
         parsed_steps.append(
             WorkbookStep(

@@ -4,8 +4,12 @@ try {
     throw new Error("passthrough unavailable");
   }
   const code = passthrough("orch_scorecard_v2");
-  process.exit(Number.isInteger(code) ? code : 2);
-} catch (err) {
-  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: String(err) } }));
+  if (typeof code !== "number" || !Number.isInteger(code) || code < 0 || code > 255) {
+    console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: "passthrough returned invalid exit code" } }));
+    process.exit(2);
+  }
+  process.exit(code);
+} catch {
+  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: "passthrough unavailable" } }));
   process.exit(2);
 }
