@@ -726,7 +726,7 @@ class Telemetry:
 
         # Fail-closed before any mutation: emit/validate first, so a
         # SwarmError leaves run state untouched (ledger and state agree).
-        loop_contract.emit_transition(
+        _emitted = loop_contract.emit_transition(
             table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
             frm=before.value, to=after.value, event=ev.value,
             correlation_id=self.correlation_id,
@@ -740,6 +740,9 @@ class Telemetry:
             episode=getattr(run, "wait_episode", 0),
             root=self.root,
         )
+        if _emitted is None:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "loop transition audit event was dropped; refusing to mutate run state without audit trail")
         run.state = after
         run.state_mono = now
         if after is RunState.WAITING and before is not RunState.WAITING:

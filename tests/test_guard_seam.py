@@ -104,8 +104,10 @@ def test_waived_seam_and_enforcement_agree_on_the_outcome():
     with pytest.raises(SwarmError) as excinfo:
         workbook.transition("active", "waived-by-gate")
     assert excinfo.value.code == ErrorCode.E_CONTRACT
-    # Legacy string gate_ref remains a compatibility path (deprecated).
-    assert workbook.transition("active", "waived-by-gate", gate_ref="gate-1") == "waived-by-gate"
+    # Legacy string gate_ref no longer waives (signed attestation only).
+    with pytest.raises(SwarmError) as _legacy_exc:
+        workbook.transition("active", "waived-by-gate", gate_ref="gate-1")
+    assert _legacy_exc.value.code == ErrorCode.E_CONTRACT
     assert workbook.transition("active", "waived-by-gate", entity_id="ent-1", attempt=0,
                                gate_ref=loop_contract._mint_gate_attestation("quality", "waive", "ent-1", from_state="active", attempt=0)) == "waived-by-gate"
     # Signed envelope without explicit entity/attempt derives them (attempt 0).
@@ -633,6 +635,31 @@ def test_round1_f1_f6_regressions(tmp_path, monkeypatch):
     # F-6: legacy string gate_ref no longer waives via workbook.transition.
     with pytest.raises(SwarmError):
         _wb.transition("active", "waived-by-gate", gate_ref="quality")
+    # F-20: malformed impossible combos -> SwarmError, not bare TypeError/KeyError.
+    crafted2 = copy.deepcopy(loop_contract.load_registry())
+    crafted2["mapping"]["impossible"] = [[[], "waiting", "queued", "x"]]
+    with pytest.raises(SwarmError):
+        loop_contract.validate_registry(crafted2)
+    crafted2["mapping"]["impossible"] = [123]
+    with pytest.raises(SwarmError):
+        loop_contract.validate_registry(crafted2)
+    # F-21: build failure on a guarded emit fails closed, not dropped.
+    def _boom_build(**_kw):
+        raise RuntimeError("build down")
+    monkeypatch.setattr(loop_contract, "build_transition_event", _boom_build)
+    with pytest.raises(SwarmError):
+        loop_contract.emit_transition(table="swarm.workbook", entity_kind="workbook-step",
+                                      entity_id="s1", frm="pending", to="active",
+                                      guards=("workbook.evidence-required",))
+    monkeypatch.undo()
+    # F-23: event=None still describes a legal (from,to) pair (guard enforced via sole matching event).
+    loop_contract.validate_event(loop_contract.build_transition_event(
+        table="swarm.lifecycle", entity_kind="run", entity_id="r1", frm="waiting", to="queued",
+        wait_kind="dependency", attempt=0, episode=1, evidence=proof))
+    # F-22: arbitrary self-set mint token does not match the trusted signing key.
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", "x" * 16)
+    with pytest.raises(SwarmError):
+        loop_contract._require_mint_authority()
     # F-2: unrelated delta with task attempt does not re-attest legacy recorded step.
     recorded = {"d" * 8 + ":s1": {"step_id": "s1", "state": "check-passed", "evidence": "legacy", "digest": "d" * 8, "guards": []}}
     merged = _wb.validate_workbook_steps([{"step_id": "s2", "state": "started"}], recorded, digest="d" * 8, attempt=5)

@@ -573,8 +573,13 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
             raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row {task} names unknown run state {row.get('run')!r}", table="mapping")
         if not isinstance(row.get("stage"), str) or row.get("stage") not in stage_states:
             raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row {task} names unknown stage {row.get('stage')!r}", table="mapping")
-    for combo in mapping.get("impossible") or []:
-        if len(combo) != 4 or combo[0] not in task_states or combo[1] not in run_states or combo[2] not in stage_states:
+    _impossible = mapping.get("impossible") or []
+    if not isinstance(_impossible, (list, tuple)):
+        raise SwarmError(ErrorCode.E_CONTRACT, "registry mapping impossible must be a list", table="mapping")
+    for combo in _impossible:
+        if (not isinstance(combo, (list, tuple)) or len(combo) != 4
+                or not all(isinstance(c, str) for c in combo)
+                or combo[0] not in task_states or combo[1] not in run_states or combo[2] not in stage_states):
             raise SwarmError(ErrorCode.E_CONTRACT, f"impossible combo {combo!r} names an unknown state", table="mapping")
 
 
@@ -853,16 +858,23 @@ def _norm_attempt(attempt: Any) -> Any:
 
 
 def _require_mint_authority() -> None:
-    """Minting is an owner capability, not merely an importable
-    function: only a process environment carrying the attestation
-    owner token (SWARM_ATTESTATION_MINT_TOKEN, verifier/gate/scheduler
-    owner processes only — never worker task processes) may mint.
-    Underscore naming alone restricts nothing; this check does."""
+    """Minting requires owner authority: the process must carry
+    SWARM_ATTESTATION_MINT_TOKEN (>=16 chars, verifier/gate/scheduler
+    owner processes only — never worker task processes), and when a
+    signing key is configured via SWARM_SIGNING_KEY the token must
+    match that trusted secret (constant-time compare); an arbitrary
+    self-set 16-char value does not satisfy the check. Minting also
+    refuses without a configured signing key (see the mint fns)."""
     tok = os.environ.get("SWARM_ATTESTATION_MINT_TOKEN") or ""
     if len(tok) < 16:
         raise SwarmError(ErrorCode.E_POLICY,
                          "attestation mint requires owner authority: "
                          "SWARM_ATTESTATION_MINT_TOKEN is not configured in this process")
+    _signing = os.environ.get("SWARM_SIGNING_KEY") or ""
+    if _signing and not hmac.compare_digest(tok, _signing):
+        raise SwarmError(ErrorCode.E_POLICY,
+                         "attestation mint requires owner authority: "
+                         "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
 
 
 def _bounded_file_digest(path: Any) -> str | None:
@@ -1237,7 +1249,8 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     elif kind == "state-pairs":
         legal = [frm, to] in transitions
     elif kind == "event-transitions":
-        legal = any(r["from"] == frm and r["to"] == to and r["event"] == ev.get("event")
+        legal = any(r["from"] == frm and r["to"] == to
+                    and (ev.get("event") is None or r["event"] == ev.get("event"))
                     for r in transitions)
     else:  # pragma: no cover - registry kinds are closed above
         legal = False
@@ -1253,7 +1266,11 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     # dodge a guarded edge nor borrow another edge's guard. Eventless
     # tables normalise the event to None, so a spoofed event there
     # cannot bypass the guard either.
-    effective_event = ev.get("event") if kind == "event-transitions" else None
+    if kind == "event-transitions" and ev.get("event") is None:
+        _matching = {r["event"] for r in transitions if r["from"] == frm and r["to"] == to}
+        effective_event = _matching.pop() if len(_matching) == 1 else None
+    else:
+        effective_event = ev.get("event") if kind == "event-transitions" else None
     edge_guard = next(
         (r["guard"] for r in _normalised_edges(entry)
          if r["from"] == frm and r["to"] == to and r["event"] == effective_event),
@@ -1275,7 +1292,7 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     elif edge_guard == "lifecycle.wait-kind":
         from .lifecycle import _WAIT_KIND_REQUIRED
 
-        required_wait_kind = _WAIT_KIND_REQUIRED.get(ev.get("event"))
+        required_wait_kind = _WAIT_KIND_REQUIRED.get(effective_event)
         if (required_wait_kind is None or ev.get("wait_kind") != required_wait_kind
                 or not _wait_attested(ev, required_wait_kind)):
             raise SwarmError(
@@ -1330,9 +1347,15 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                                     correlation_id=correlation_id, guards=guards,
                                     ledger_key=_ledger_key(root, state_dir), gate_ref=gate_ref,
                                     evidence=evidence, wait_kind=wait_kind, attempt=attempt, episode=episode)
-    except Exception:  # noqa: BLE001 - build failures are fail-open (legacy contract):
-        _dropped += 1  # emission must never break the caller's transition; counted.
-        return None  # Guarded callers pre-validate (workbook) or rely on validate below.
+    except Exception as exc:  # noqa: BLE001
+        _dropped += 1
+        if guards or table in ("swarm.lifecycle", "swarm.workbook"):
+            # Fail-closed for guarded transitions: a build failure must
+            # not be silently dropped while the caller proceeds as if
+            # the transition were audited (see Telemetry._apply).
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"loop transition event build failed for {table}: {exc}", table=table) from exc
+        return None  # unguarded: fail-open (legacy contract), counted above.
     try:
         validate_event(ev)
     except SwarmError:
