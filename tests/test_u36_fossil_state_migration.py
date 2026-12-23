@@ -395,11 +395,77 @@ def test_derived_get_without_any_corr_is_empty_not_global(
     assert store.get()["swarm_state"] == "EMPTY"
 
 
-def test_parity_report_empty_corr_is_comparable_global(tmp_path: Path) -> None:
-    # F-3: corr='' keeps legacy falsy global scope in parity too, even when
-    # the fossil was written under a real correlation.
+def test_parity_report_empty_corr_is_incomparable_global_vs_scoped_fossil(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F-6/F-8: corr='' is the legacy falsy global scope in derive/get, so
+    # against a fossil written under a real correlation it is a mismatched
+    # scope: parity is incomparable (no spurious global-vs-scoped diff)
+    # and get(corr='') takes the same bare mismatched-corr branch (no
+    # fossil extras/version/updated_at leak), like any other corr.
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
     root = _fixture_root(tmp_path)
     build_swarm_state(corr=CORR, root=root)
     report = parity_report(root, corr="")
-    assert report["comparable"] is True
-    assert report["derived"]["progress"] == {"done": 1, "total": 2, "active": 1}
+    assert report["comparable"] is False
+    assert report["ok"] is False
+    assert report["diff"] == {}
+    got = SwarmStateStore(root=root).get(corr="")
+    assert got["swarm_state"] == "IN_PROGRESS"
+    assert got["correlation_id"] == ""
+    assert got["progress"] == {"done": 1, "total": 2, "active": 1}
+    assert "updated_at" not in got
+
+
+def test_derive_keeps_rows_without_correlation_key_but_drops_explicit_mismatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F-5: TaskStore.list already filters by correlation_id; a list impl
+    # returning rows without the key must not silently degrade to EMPTY,
+    # while an explicitly different correlation is still excluded.
+    from swarm.state_store import derive_swarm_state
+
+    class _Keyless:
+        def __init__(self, root=None, **_kw):
+            pass
+
+        def list(self, correlation_id=None, state=None):
+            return [{"state": "DONE"}]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("swarm.taskstore.TaskStore", _Keyless)
+    out = derive_swarm_state(tmp_path, corr=CORR)
+    assert out["swarm_state"] == "COMPLETED"
+    assert out["progress"] == {"done": 1, "total": 1, "active": 0}
+
+    class _Mismatched(_Keyless):
+        def list(self, correlation_id=None, state=None):
+            return [{"state": "DONE", "correlation_id": "other-corr"}]
+
+    monkeypatch.setattr("swarm.taskstore.TaskStore", _Mismatched)
+    out = derive_swarm_state(tmp_path, corr=CORR)
+    assert out["swarm_state"] == "EMPTY"
+    assert out["progress"]["total"] == 0
+
+
+def test_record_none_correlation_stores_null_distinct_from_empty(tmp_path: Path) -> None:
+    # F-7: seen_trigger binds correlation_id as given: explicit None (via
+    # record, absent or explicit) stores SQL NULL, '' stores ''.
+    import sqlite3
+
+    triggers = TriggerStore(tmp_path / "trigger-tasks.db")
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        assert triggers.record("tid-none", correlation_id=None) is False
+        assert triggers.record("tid-empty", correlation_id="") is False
+        assert triggers.record("tid-absent") is False
+    conn = sqlite3.connect(triggers.path)
+    try:
+        rows = dict(conn.execute("SELECT id, correlation_id FROM trigger_firings"))
+    finally:
+        conn.close()
+    assert rows["tid-none"] is None
+    assert rows["tid-absent"] is None
+    assert rows["tid-empty"] == ""

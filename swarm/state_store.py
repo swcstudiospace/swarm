@@ -104,9 +104,14 @@ def derive_swarm_state(root: str | Path | None = None, *, corr: str | None = Non
             raise
         try:
             if corr:
-                tasks = ts.list(correlation_id=corr)
-                # TaskStore.list treats '' as no filter; enforce the empty scope here.
-                tasks = [t for t in tasks if t.get("correlation_id") == corr]
+                # TaskStore.list contract (taskstore.list/_row): a truthy
+                # correlation_id adds WHERE correlation_id=? and rows are
+                # dict(row), i.e. keyed "correlation_id". Trust that filter;
+                # drop only rows that explicitly carry a different
+                # correlation, never rows lacking the key (other list
+                # implementations), which would silently degrade to EMPTY.
+                listed = ts.list(correlation_id=corr)
+                tasks = [t for t in listed if t.get("correlation_id") in (None, corr)]
             else:
                 tasks = ts.list()
         finally:
@@ -146,10 +151,12 @@ def parity_report(root: str | Path | None = None, *, corr: str | None = None) ->
     `ok` is True iff the fossil view and the derived view agree on every key.
     The fossil file is a single global projection, so it is only comparable
     for the correlation it was written under: with no `corr` the fossil's own
-    correlation scopes the derivation, a non-empty `corr` different from the
-    fossil's makes the report incomparable (`comparable` False, empty diff),
-    and `corr=''` keeps its legacy falsy global scope (as in get/derive)
-    instead of a spurious correlation_id/state diff against unrelated tasks.
+    correlation scopes the derivation, and any supplied `corr` different
+    from the fossil's makes the report incomparable (`comparable` False,
+    empty diff). That includes `corr=''`: it keeps its legacy falsy global
+    scope in derive/get, so against a fossil written under a real
+    correlation it is a mismatched scope (same rule as get()), not a
+    comparable global-vs-scoped diff.
     """
     legacy_full = SwarmStateStore(root=root)._read_fossil()
     fossil_corr = legacy_full.get("correlation_id")
@@ -157,7 +164,7 @@ def parity_report(root: str | Path | None = None, *, corr: str | None = None) ->
     derived_full = derive_swarm_state(root, corr=effective_corr)
     legacy = {k: legacy_full.get(k) for k in _PARITY_KEYS}
     derived = {k: derived_full.get(k) for k in _PARITY_KEYS}
-    if corr and fossil_corr != corr:
+    if corr is not None and fossil_corr != corr:
         return {
             "ok": False,
             "comparable": False,
@@ -205,7 +212,12 @@ class TriggerStore:
             conn.close()
 
     def seen_trigger(self, trigger_id: str, *, correlation_id: str | None = None, brief_hash: str | None = None) -> bool:
-        """Atomic check + set. Returns True if already seen (no fire)."""
+        """Atomic check + set. Returns True if already seen (no fire).
+
+        ``correlation_id=None`` stores SQL NULL and ``''`` stores '';
+        the column is nullable and the insert binds the value as given,
+        so the None/'' distinction is preserved, never coerced.
+        """
         conn = sqlite3.connect(self.path)
         try:
             with _tx(conn):
@@ -383,6 +395,9 @@ class SwarmStateStore:
         if corr is not None and fossil_corr != corr:
             # Fossil is a single global projection for fossil_corr only; a
             # different corr must not inherit its extras/version/state.
+            # corr='' is a supplied (global) scope here, not None: against
+            # a fossil under a real correlation it takes this same bare
+            # branch, matching parity_report's incomparable rule.
             return derive_swarm_state(self.root, corr=corr)
         if corr is None and fossil_corr is None:
             # No scope to derive under (fresh/lost/corrupt fossil): derive
