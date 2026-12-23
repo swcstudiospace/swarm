@@ -580,10 +580,12 @@ def backfill_depends_on_file(path: Any) -> bool:
     # collapse a symlinked directory component (e.g. linkdir -> /outside)
     # into its target, making the resolved file look contained.
     _allowed_parent = Path(os.path.abspath(target)).parent
-    # Only the allowed parent itself (below its parent) is refused when
-    # symlinked; ancestors at/above its parent are traversed as named
-    # (e.g. a symlinked system /tmp above the named directory).
-    _allowed_boundary = _allowed_parent.parent
+    # Refuse a symlinked directory component anywhere in the containing
+    # directory's path (boundary at the anchor): deriving the boundary
+    # from the target's own parent/grandparent would follow a symlink
+    # at or above that boundary (e.g. root/linkdir/sub/wb.json with
+    # linkdir -> /outside), making containment depend on symlink depth.
+    _allowed_boundary = Path(_allowed_parent.anchor)
     if _any_symlinked_prefix(_allowed_parent, stop_at=_allowed_boundary):
         raise SwarmError(
             ErrorCode.E_INPUT,
@@ -684,6 +686,11 @@ def backfill_depends_on_file(path: Any) -> bool:
             raise SwarmError(
                 ErrorCode.E_INPUT,
                 f"cannot backfill workbook {target}: not a regular file",
+            )
+        if info.st_nlink != 1:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"cannot backfill workbook {target}: hardlinked file refused",
             )
         if info.st_size > _WORKBOOK_BACKFILL_MAX_BYTES:
             raise SwarmError(
@@ -936,9 +943,11 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
             for p in sorted(walked):
                 files.append((p, Path(os.path.abspath(p)), stop_at))
         else:
-            # Explicitly named file: refuse a symlinked parent itself;
-            # ancestors at/above the grandparent are traversed as named.
-            _boundary = absolute.parent.parent
+            # Explicitly named file: refuse a symlinked directory
+            # component anywhere in its path (boundary at the anchor);
+            # a grandparent-derived boundary would follow symlinks at
+            # or above it regardless of depth (e.g. linkdir/sub/file).
+            _boundary = Path(absolute.anchor)
             if _any_symlinked_prefix(absolute, stop_at=_boundary):
                 continue
             files.append((candidate, absolute, _boundary))

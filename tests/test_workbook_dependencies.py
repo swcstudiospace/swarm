@@ -372,14 +372,18 @@ def test_non_string_id_refused_and_scalar_legacy_fields_fail_loud():
                 _load([{"id": "a", field_name: bad}])
 
 
-def test_backfill_and_prose_traverse_symlinked_ancestor_above_named_root(tmp_path):
-    # F-36: a symlinked ancestor above the caller-named root (allowed
-    # parent / scanned root) is traversed as named, like a symlinked /tmp.
+def test_backfill_and_explicit_prose_refuse_deep_symlinked_dir(tmp_path):
+    # F-45: a symlinked directory component above the target's parent
+    # (linkdir two levels up) must not be followed by backfill or the
+    # explicit-file prose scan; containment must not depend on depth.
+    # Scanning linkdir/sub as an explicitly named directory root still
+    # traverses the symlink above that named root (F-36).
     outside = tmp_path / "outside"
     outside.mkdir()
     secret = outside / "sub" / "wb.json"
     (outside / "sub").mkdir(parents=True)
-    secret.write_bytes(_wb_bytes([{"id": "a"}]))
+    original = _wb_bytes([{"id": "a"}])
+    secret.write_bytes(original)
     (outside / "sub" / "secret.md").write_text("x depends on y\n")
     root = tmp_path / "root"
     root.mkdir()
@@ -387,10 +391,30 @@ def test_backfill_and_prose_traverse_symlinked_ancestor_above_named_root(tmp_pat
         (root / "linkdir").symlink_to(outside, target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("symlinks unavailable")
-    assert backfill_depends_on_file(root / "linkdir" / "sub" / "wb.json") is True
-    assert json.loads(secret.read_bytes())["steps"][0]["depends_on"] == []
-    assert find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"])
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(root / "linkdir" / "sub" / "wb.json")
+    assert secret.read_bytes() == original
+    assert find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"]) == []
     assert find_dependency_prose_candidates([root / "linkdir" / "sub"])
+
+
+def test_backfill_refuses_hardlink_to_outside_file(tmp_path):
+    # F-46: a hardlink planted in the allowed parent to an outside
+    # workbook passes type checks but has st_nlink > 1; refuse it.
+    outside = tmp_path / "outside.json"
+    original = _wb_bytes([{"id": "a"}])
+    outside.write_bytes(original)
+    root = tmp_path / "root"
+    root.mkdir()
+    planted = root / "wb.json"
+    try:
+        os.link(outside, planted)
+    except (OSError, NotImplementedError):
+        pytest.skip("hardlinks unavailable")
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(planted)
+    assert outside.read_bytes() == original
+    assert planted.read_bytes() == original
 
 
 def test_empty_and_bool_id_refused():
