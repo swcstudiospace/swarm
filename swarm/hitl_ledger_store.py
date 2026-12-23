@@ -699,21 +699,42 @@ class HitlLedgerStore:
             return None
         return self._hwm_last_at(ext)
 
+    @staticmethod
+    def _hwm_truncate_torn_at(hwm: Path, start: int) -> None:
+        try:
+            with open(hwm, "r+b") as fh:
+                fh.truncate(start)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError as exc:
+            raise HitlStoreCorruptError(
+                f"{hwm}: torn high-water suffix at {start} could not be recovered ({exc})") from exc
+
     def _hwm_last_at(self, hwm: Path) -> tuple[int, str, str] | None:
         if not hwm.is_file():
             return None
         try:
-            lines = hwm.read_text(encoding="utf-8").splitlines()
+            data = hwm.read_bytes()
         except OSError as exc:
             raise HitlStoreCorruptError(f"{hwm}: unreadable high-water log ({exc})") from exc
         last: tuple[int, str, str] | None = None
         prev = _GENESIS
-        for line in lines:
-            if not line.strip():
+        segments = data.split(b"\n")
+        offset = 0
+        for idx, raw in enumerate(segments):
+            start = offset
+            offset += len(raw) + 1
+            if not raw.strip():
                 continue
+            # Only an unterminated final line can be a crash-torn append;
+            # every newline-terminated line must verify exactly.
+            terminated = idx < len(segments) - 1
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
+                obj = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                if not terminated:
+                    self._hwm_truncate_torn_at(hwm, start)
+                    return last
                 raise HitlStoreCorruptError(f"{hwm}: invalid high-water line ({exc})") from exc
             if (
                 not isinstance(obj, dict) or set(obj) != {"seq", "head", "prev", "mac"}
@@ -722,33 +743,64 @@ class HitlLedgerStore:
                 or not _is_hex_digest(obj.get("mac"))
                 or not hmac.compare_digest(obj["mac"], self._hwm_mac(obj["seq"], obj["head"], obj["prev"]))
             ):
+                if not terminated:
+                    self._hwm_truncate_torn_at(hwm, start)
+                    return last
                 raise HitlStoreCorruptError(f"{hwm}: invalid high-water entry (tampered?)")
             last = (obj["seq"], obj["head"], obj["mac"])
             prev = obj["mac"]
         return last
 
     def _hwm_append_locked(self, seq: int, head: str) -> None:
+        local_size = self._hwm_path.stat().st_size if self._hwm_path.is_file() else 0
         self._hwm_append_at(self._hwm_path, seq, head)
         try:
             ext = self._external_hwm_path
             ext.parent.mkdir(parents=True, exist_ok=True)
             self._hwm_append_at(ext, seq, head)
         except OSError as exc:
+            # Undo the premature local advance: _append_locked_impl's
+            # rollback re-writes the predecessor anchor, and
+            # _hwm_append_at early-returns for seq <= last, so a local
+            # HWM left at the failed seq/head would brick _check_anchor.
+            try:
+                with open(self._hwm_path, "r+b") as fh:
+                    fh.truncate(local_size)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except OSError:
+                pass
             raise HitlStoreError(ErrorCode.E_DEP,
                 f"{self._external_hwm_path}: external high-water anchor unavailable ({exc}); "
                 "refusing to commit without the external monotonic anchor") from exc
 
     def _hwm_append_at(self, hwm: Path, seq: int, head: str) -> None:
+        # _hwm_last_at first truncates any torn unterminated suffix, so
+        # this append never concatenates onto a partial line.
         last = self._hwm_last_at(hwm)
         if last is not None and seq <= last[0]:
             return
         prev = last[2] if last is not None else _GENESIS
         entry = {"seq": seq, "head": head, "prev": prev,
                  "mac": self._hwm_mac(seq, head, prev)}
-        with open(hwm, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, sort_keys=True) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        payload = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
+        prefix = b""
+        try:
+            if hwm.is_file() and hwm.stat().st_size:
+                with open(hwm, "rb") as fh:
+                    fh.seek(-1, os.SEEK_END)
+                    if fh.read(1) != b"\n":
+                        prefix = b"\n"
+        except OSError:
+            prefix = b""
+        fd = os.open(hwm, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+        try:
+            view = memoryview(prefix + payload)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         try:
             dir_fd = os.open(str(hwm.parent), os.O_RDONLY)
             try:
@@ -977,7 +1029,8 @@ class HitlLedgerStore:
                 # refusal instead of being silently re-bootstrapped as fresh.
                 # Surviving sidecars likewise block bootstrap.
                 if (
-                    fh.tell() == 0
+                    not existed
+                    and fh.tell() == 0
                     and not self._anchor_path.is_file()
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()

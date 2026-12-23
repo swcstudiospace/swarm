@@ -1156,22 +1156,27 @@ class PhaseStateStore:
                 nxt["phase_id"] = phase_id
                 nxt["correlation_id"] = correlation_id
                 nxt["stage"] = to_stage
+                # Guard first, against the stored evidence as-is: a row
+                # whose verdict is already 'passed' legitimately carries
+                # its digest, and the F14 strip below (persistence only)
+                # must not make that guard unsatisfiable.
+                ev = dict(nxt.get("evidence") or {})
+                nxt["evidence"] = ev
+                if ruling_ref:
+                    ev["ruling_ref"] = ruling_ref
+                nxt["updated_at"] = _now()
+                self._check_guards(nxt["verdict"], nxt)
                 # F14: never carry a verifier digest on a non-verdict
                 # transition — strip any inherited/stored one so it
                 # cannot be inherited into a later passed verdict.
-                ev = dict(nxt.get("evidence") or {})
                 ev.pop("verifier_digest", None)
                 # F37: likewise strip an inherited ruling_ref on the
                 # non-verdict path (a ruling supplied here is set below,
                 # hold exits only).
                 ev.pop("ruling_ref", None)
-                nxt["evidence"] = ev
                 if ruling_ref:
-                    ev = dict(nxt.get("evidence") or {})
                     ev["ruling_ref"] = ruling_ref
-                    nxt["evidence"] = ev
-                nxt["updated_at"] = _now()
-                self._check_guards(nxt["verdict"], nxt)
+                nxt["evidence"] = ev
                 guards = []
                 if from_state in ("blocked_hold", "conflict_hold"):
                     guards.append("phase.hold-exit-requires-ruling")
