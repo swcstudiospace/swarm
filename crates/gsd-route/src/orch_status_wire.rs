@@ -85,15 +85,16 @@ fn list_of_named<'a>(
     }
 }
 
-fn has_duplicate_keys(value: &Json) -> bool {
-    // Full iterative traversal at any depth: a programmatically built value
-    // carrying duplicate keys at any depth is the same invalid JSON
-    // the wire parser refuses, so decode must not prune deep branches.
-    // ``decode_request`` additionally rejects deep or non-finite values
-    // via ``reject_deep_or_nonfinite``; ``orch_status_reply`` sees only
-    // parser-bounded values on the wire path.
-    let mut stack: Vec<&Json> = vec![value];
-    while let Some(item) = stack.pop() {
+fn has_duplicate_keys_at(value: &Json, depth: usize) -> bool {
+    // Depth-bounded like ``reject_deep_or_nonfinite``: branches deeper than
+    // MAX_JSON_DEPTH are pruned here and rejected by that check, which
+    // callers run first, so a 100k-deep programmatic value is not walked
+    // twice and encode's ``ensure_finite_at`` still rejects it afterwards.
+    let mut stack: Vec<(&Json, usize)> = vec![(value, depth)];
+    while let Some((item, depth)) = stack.pop() {
+        if depth > MAX_JSON_DEPTH {
+            continue;
+        }
         match item {
             Json::Obj(fields) => {
                 let mut seen = std::collections::HashSet::new();
@@ -101,14 +102,18 @@ fn has_duplicate_keys(value: &Json) -> bool {
                     if !seen.insert(key.as_str()) {
                         return true;
                     }
-                    stack.push(child);
+                    stack.push((child, depth + 1));
                 }
             }
-            Json::Arr(items) => stack.extend(items.iter()),
+            Json::Arr(items) => stack.extend(items.iter().map(|item| (item, depth + 1))),
             _ => {}
         }
     }
     false
+}
+
+fn has_duplicate_keys(value: &Json) -> bool {
+    has_duplicate_keys_at(value, 0)
 }
 
 /// Mirrors Python ``_check_i64`` on the decode path: every node deeper than
@@ -134,8 +139,8 @@ fn reject_deep_or_nonfinite(value: &Json) -> Result<(), SeamError> {
     Ok(())
 }
 
-fn reject_duplicate_keys_at(value: &Json, _depth: usize) -> Result<(), SeamError> {
-    if has_duplicate_keys(value) {
+fn reject_duplicate_keys_at(value: &Json, depth: usize) -> Result<(), SeamError> {
+    if has_duplicate_keys_at(value, depth) {
         return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
     }
     Ok(())
@@ -273,6 +278,7 @@ fn latest_for(verdicts: &Verdicts<'_>, task_id: &str) -> Result<Vec<LatestRow>, 
 /// A row is a JSON object keyed by the Task Store column names. Its `task_id` must pass
 /// [`check_safe_id`] in history mode; an absent task row is an `E-INPUT` `unknown task` error.
 pub fn orch_status_reply(request: &Json) -> Result<Reply, SeamError> {
+    reject_deep_or_nonfinite(request)?;
     reject_duplicate_keys(request)?;
     let fields = object_of(request, "request")?;
     let mode = str_of(fields, "mode")?;
@@ -490,8 +496,8 @@ pub struct OrchStatusRequest<'a> {
 /// in history mode). Semantic checks (safe ids, row columns, unknown task) stay with the
 /// engine; this is the structural typed form of the schema.
 pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError> {
-    reject_duplicate_keys(request)?;
     reject_deep_or_nonfinite(request)?;
+    reject_duplicate_keys(request)?;
     let fields = object_of(request, "request")?;
     let mode = str_of(fields, "mode")?;
     let agent = str_of(fields, "agent")?;
@@ -643,11 +649,10 @@ fn wall_text_int(wall: f64, was_int: bool, int_value: Option<i64>) -> Result<Str
             Ok(number.to_string())
         }
         None if was_int => {
-            if wall.fract() != 0.0
-                || wall < i64::MIN as f64
-                || wall >= 9223372036854775808.0
-                || wall.abs() >= 9007199254740992.0
-            {
+            // Sole bound: abs < 2^53 makes the cast below exact and in
+            // range (2^53 << i64::MAX), so no wider i64 checks are needed.
+            // NaN/inf fail fract/abs here too.
+            if wall.fract() != 0.0 || wall.abs() >= 9007199254740992.0 {
                 return Err(inconsistent());
             }
             Ok((wall as i64).to_string())
@@ -799,6 +804,22 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
             ensure_finite_at(row, 3)?;
         }
     }
+    // Parallel int vectors must match event_walls exactly (lanes in order,
+    // per-lane lengths), validated before anything is written so the render
+    // loop below can zip them directly instead of re-looking-up by index.
+    if request.event_walls_is_int.len() != request.event_walls.len()
+        || request.event_walls_int.len() != request.event_walls.len()
+        || request
+            .event_walls
+            .iter()
+            .zip(&request.event_walls_is_int)
+            .zip(&request.event_walls_int)
+            .any(|(((lane, walls), (flag_lane, flags)), (int_lane, ints))| {
+                lane != flag_lane || lane != int_lane || flags.len() != walls.len() || ints.len() != walls.len()
+            })
+    {
+        return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
+    }
     let mut out = String::from("{");
     let mut first = true;
     field_sep(&mut out, &mut first, 1);
@@ -894,28 +915,18 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
         request.now_wall_int,
     )?);
     field_sep(&mut out, &mut first, 1);
-    // The parallel int vectors must match event_walls exactly (lanes in
-    // order, per-lane lengths): a missing/mismatched entry would silently
-    // downgrade an int wall to its float form, losing values above 2^53.
-    if request.event_walls_is_int.len() != request.event_walls.len()
-        || request.event_walls_int.len() != request.event_walls.len()
-        || request
-            .event_walls
-            .iter()
-            .zip(&request.event_walls_is_int)
-            .zip(&request.event_walls_int)
-            .any(|(((lane, walls), (flag_lane, flags)), (int_lane, ints))| {
-                lane != flag_lane || lane != int_lane || flags.len() != walls.len() || ints.len() != walls.len()
-            })
-    {
-        return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
-    }
     out.push_str("\"event_walls\": ");
     if request.event_walls.is_empty() {
         out.push_str("{}");
     } else {
         out.push('{');
-        for (index, (lane, walls)) in request.event_walls.iter().enumerate() {
+        for (index, ((lane, walls), ((_, flags), (_, ints)))) in request
+            .event_walls
+            .iter()
+            .zip(&request.event_walls_is_int)
+            .zip(&request.event_walls_int)
+            .enumerate()
+        {
             if index > 0 {
                 out.push(',');
             }
@@ -927,27 +938,18 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
                 out.push_str("[]");
             } else {
                 out.push('[');
-                for (j, wall) in walls.iter().enumerate() {
+                for (j, ((wall, was_int), original)) in walls
+                    .iter()
+                    .zip(flags.iter())
+                    .zip(ints.iter())
+                    .enumerate()
+                {
                     if j > 0 {
                         out.push(',');
                     }
                     out.push('\n');
                     push_indent(&mut out, 3);
-                    let was_int = request
-                        .event_walls_is_int
-                        .get(index)
-                        .filter(|(seen, _)| seen == lane)
-                        .and_then(|(_, flags)| flags.get(j))
-                        .copied()
-                        .unwrap_or(false);
-                    let original = request
-                        .event_walls_int
-                        .get(index)
-                        .filter(|(seen, _)| seen == lane)
-                        .and_then(|(_, values)| values.get(j))
-                        .copied()
-                        .flatten();
-                    out.push_str(&wall_text_int(*wall, was_int, original)?);
+                    out.push_str(&wall_text_int(*wall, *was_int, *original)?);
                 }
                 out.push('\n');
                 push_indent(&mut out, 2);

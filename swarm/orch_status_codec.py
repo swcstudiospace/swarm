@@ -133,6 +133,7 @@ def _check_i64(value: Any) -> Any:
     them here as invalid JSON too.
     """
     stack: list[tuple[Any, int]] = [(value, 0)]
+    seen: set[tuple[int, int]] = set()
     while stack:
         item, depth = stack.pop()
         # Same counting as Rust Parser::value / ensure_finite_at: every node
@@ -147,13 +148,34 @@ def _check_i64(value: Any) -> Any:
             if not math.isfinite(item):
                 raise OverflowError(item)
         elif isinstance(item, Mapping):
-            # JSON objects have string keys; json.dumps would silently coerce
-            # e.g. {1: "x"} to {"1": "x"}, which the Rust guest never emits.
-            if any(not isinstance(key, str) for key in item):
-                raise OverflowError("non-string key")
-            stack.extend((child, depth + 1) for child in item.values())
+            # Prune per (container, depth), not per path: a shared DAG child
+            # repeated at one level is checked once, while a cycle revisits
+            # at ever-greater depths and still hits _TooDeep above.
+            marker = (id(item), depth)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            try:
+                # JSON objects have string keys; json.dumps would silently
+                # coerce e.g. {1: "x"} to {"1": "x"}, which the guest never emits.
+                if any(not isinstance(key, str) for key in item):
+                    raise OverflowError("non-string key")
+                children = list(item.values())
+            except OverflowError:
+                raise
+            except Exception:
+                raise OverflowError("unreadable mapping") from None
+            stack.extend((child, depth + 1) for child in children)
         elif isinstance(item, (list, tuple)):
-            stack.extend((child, depth + 1) for child in item)
+            marker = (id(item), depth)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            try:
+                children = list(item)
+            except Exception:
+                raise OverflowError("unreadable sequence") from None
+            stack.extend((child, depth + 1) for child in children)
     return value
 
 
@@ -176,14 +198,22 @@ def _has_non_string_key(value: Any) -> bool:
             if id(item) in seen:
                 continue
             seen.add(id(item))
-            if any(not isinstance(key, str) for key in item):
+            try:
+                if any(not isinstance(key, str) for key in item):
+                    return True
+                children = list(item.values())
+            except Exception:
                 return True
-            stack.extend((child, depth + 1) for child in item.values())
+            stack.extend((child, depth + 1) for child in children)
         elif isinstance(item, (list, tuple)):
             if id(item) in seen:
                 continue
             seen.add(id(item))
-            stack.extend((child, depth + 1) for child in item)
+            try:
+                children = list(item)
+            except Exception:
+                return True
+            stack.extend((child, depth + 1) for child in children)
     return False
 
 
@@ -195,6 +225,7 @@ def _check_finite_at(value: Any, depth: int) -> None:
     distinct non-finite message instead.
     """
     stack: list[tuple[Any, int]] = [(value, depth)]
+    seen: set[tuple[int, int]] = set()
     while stack:
         item, item_depth = stack.pop()
         if item_depth > _MAX_DEPTH:
@@ -206,11 +237,29 @@ def _check_finite_at(value: Any, depth: int) -> None:
             if not math.isfinite(item):
                 raise _NonFinite()
         elif isinstance(item, Mapping):
-            if any(not isinstance(key, str) for key in item):
-                raise OverflowError("non-string key")
-            stack.extend((child, item_depth + 1) for child in item.values())
+            marker = (id(item), item_depth)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            try:
+                if any(not isinstance(key, str) for key in item):
+                    raise OverflowError("non-string key")
+                children = list(item.values())
+            except OverflowError:
+                raise
+            except Exception:
+                raise OverflowError("unreadable mapping") from None
+            stack.extend((child, item_depth + 1) for child in children)
         elif isinstance(item, (list, tuple)):
-            stack.extend((child, item_depth + 1) for child in item)
+            marker = (id(item), item_depth)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            try:
+                children = list(item)
+            except Exception:
+                raise OverflowError("unreadable sequence") from None
+            stack.extend((child, item_depth + 1) for child in children)
 
 
 def _loads(data: bytes | str, *, code: str, utf8_message: str, json_message: str) -> Any:
@@ -563,7 +612,15 @@ def encode_request(request: OrchStatusRequest) -> bytes:
     the i64 range, a non-string mapping key or excessive depth anywhere is
     ``invalid JSON``.
     """
-    value = _request_value(request)
+    try:
+        value = _request_value(request)
+    except OrchStatusCodecError:
+        raise
+    except Exception:
+        # A hostile Mapping/sequence in a row can raise arbitrary errors
+        # from its iteration/conversion hooks; the documented contract is
+        # OrchStatusCodecError, never the caller's raw exception.
+        raise _input("invalid JSON") from None
     try:
         _check_i64(value)
     except (OverflowError, RecursionError, _TooDeep):

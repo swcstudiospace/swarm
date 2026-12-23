@@ -19,6 +19,19 @@ def test_every_py_script_has_ts_twin():
     assert py <= ts, f"missing ts twins: {sorted(py - ts)}"
 
 
+def test_orch_scorecard_v2_source_fixed_e_dep_static():
+    # Runs without bun: the dynamic-import-inside-try + fixed E-DEP shape is
+    # what keeps missing/broken passthrough from leaking the runtime error.
+    src = (ROOT / "scripts/ts/orch_scorecard_v2.ts").read_text()
+    try_at = src.index("try {")
+    import_at = src.index('await import("./passthrough.ts")')
+    catch_at = src.index("} catch {")
+    assert try_at < import_at < catch_at
+    assert "fail();" in src[catch_at:]
+    assert '"E-DEP"' in src and '"passthrough failed"' in src
+    assert "String(err" not in src and "String(error" not in src
+
+
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
 def test_ts_dry_run_json(tmp_path, monkeypatch):
     env = {**os.environ, "SWARM_DIR": str(tmp_path / ".swarm")}

@@ -206,6 +206,39 @@ def test_encode_rejects_cyclic_rows():
         assert str(excinfo.value) == "E-INPUT: invalid JSON"
 
 
+def test_shared_dag_and_hostile_mapping_are_bounded():
+    from collections.abc import Mapping as _Mapping
+
+    # Per-node (not per-path) pruning: this DAG would expand exponentially
+    # per-path; decode validates without expanding it.
+    dag: object = [1]
+    for _ in range(60):
+        dag = [dag, dag]
+    request = decode_request({**LIST_REQUEST, "unknown": dag})
+    assert request.mode == "list"
+
+    class Hostile(_Mapping):
+        def __getitem__(self, key):
+            raise RuntimeError("boom")
+
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+        def __len__(self):
+            return 0
+
+    base = decode_request(LIST_REQUEST)
+    for bad in (
+        OrchStatusRequest(**{**base.__dict__, "tasks": (Hostile(),)}),
+    ):
+        with pytest.raises(OrchStatusCodecError) as excinfo:
+            encode_request(bad)
+        assert str(excinfo.value) == "E-INPUT: invalid JSON"
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        decode_request({**LIST_REQUEST, "unknown": Hostile()})
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"
+
+
 def test_encode_rejects_non_json_row_values():
     from types import MappingProxyType
 
