@@ -9,38 +9,20 @@ genesis prev is 64 zeroes), so a file writer without the key cannot rewrite hist
 verification. Every append also rewrites a MACed sidecar head anchor (``<file>.head``:
 seq + head hash + HMAC over them, replaced atomically under the same lock); truncating the
 tail and rewriting the anchor without the key fails verification on read with
-``E-CONTRACT``, as does an unterminated final line. A MACed ``<file>.init`` marker planted
-at bootstrap is never removed, so deleting the JSONL plus ``.head``/``.genesis``/``.pending``
-is detected as rollback rather than first use. Every head advance also rewrites a MACed
-external monotonic anchor outside the store directory (``external_anchor_path``, else
-``SWARM_HITL_EXTERNAL_ANCHOR_DIR``, else ``$XDG_STATE_HOME/swarm/hitl-anchors/`` keyed by
-the resolved store path and bound to the store parent's dev+inode), so deleting the JSONL
-plus all sidecars including ``.init``, or restoring seq-0 sidecars beside an emptied JSONL,
-is detected as rollback instead of bootstrapping a fresh-history store. Once any local
-sidecar or record exists, a missing or stale (parent-recreated) external anchor fails
-closed with ``E-CONTRACT`` rather than being ignored, and a lagging external anchor is
-never silently repaired on a plain read — pending-append recovery likewise never
-advances a lagging anchor; it fails closed unless every anchor already records the
-recovery target. (An attacker
-who holds the signing key can forge chain and anchors — that key is the trust root and
-must stay secret.) The store fails closed (``E-DEP``) when no signing
+``E-CONTRACT``, as does an unterminated final line. (An attacker who holds the signing key
+can forge both chain and anchor — that key is the trust root and must stay secret; no
+external monotonic anchor is consulted.) The store fails closed (``E-DEP``) when no signing
 key of at least 16 bytes — or a known weak/public value — is configured; there is no
 unkeyed mode.
 
 Answers additionally require a *known* item (an item record must already exist, so an
 answer-only/empty store cannot pre-approve a future item) and an approver from the
 configured allowlist (constructor ``authorized_approvers`` or ``SWARM_HITL_APPROVERS``)
-who proves identity with a credential: ``approver_proof`` must be a payload-bound,
-expiring ``approval_token(signing_key, approver, payload=...)`` over the exact
-``{kind, idempotency_key, item_id, answer, approver, store}`` being recorded, where
-``store`` is this store's resolved path (an HMAC only a holder of the signing key
-— or of a proof issued by one for that payload and store — can produce), so a proof
-issued for one store cannot be replayed against another store sharing the key.
-A bare static ``approval_token(signing_key, approver)`` is never accepted: observing one
-legitimate proof cannot be replayed for a different item, answer, or ledger, and an
-expired proof is rejected. Knowing an allowlisted name alone never authorizes a write,
-and every record carries a content-bound ``attestation`` recomputed directly from the
-signing key on read, so API-forged and file-forged records fail verification.
+who proves identity with a credential: ``approver_proof`` must equal
+``approval_token(signing_key, approver)`` (an HMAC only a holder of the signing key — or
+of a token issued by one — can produce). Knowing an allowlisted name alone never
+authorizes a write, and every record carries a content-bound ``attestation`` recomputed
+from that credential on read, so API-forged and file-forged records fail verification.
 
 Exactly-one semantics: :meth:`HitlLedgerStore.record_answer` checks the approver allowlist
 (``E-POLICY``) and the reserved ``migrate:`` key prefix *before* any idempotent-replay or
@@ -58,10 +40,8 @@ key (exactly one answer per item); item/gates records must carry the content-der
 ``_validate_record``). A MAC-valid record that violates these is ``E-CONTRACT`` corruption.
 
 Migration is authenticated like answering: ``migrate_ledger``/``migrate_from_json`` require a
-``migrator`` (alias ``approver``) in the same allowlist plus a valid per-call, payload-bound
-expiring ``migrator_proof`` over ``{store, ledger_digest}`` for the exact ledger content being
-migrated and this store's resolved path (a constructor-bound
-``migrator_proof`` is never accepted as a credential, and neither is a bare static token), else
+``migrator`` (alias ``approver``) in the same allowlist plus a valid migrator proof
+(``migrator_proof`` argument, else the constructor-bound ``migrator_proof``), else
 ``E-POLICY`` and no append. Item/gates records persist that ``migrator`` identity and its
 attestation, and a migrated ANSWERED snapshot reports it as the decision approver.
 
@@ -82,11 +62,7 @@ import hashlib
 import hmac
 import json
 import os
-import secrets
-import stat as _stat
-import tempfile
 import threading
-import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -103,9 +79,10 @@ from .hitl_ledger import HitlItem, HitlLedger, HitlOption, _as_dict, load_ledger
 
 __all__ = [
     "AnswerRequest",
+    "answer_approval_token",
     "approval_token",
-    "approver_token",
-    "migrator_token",
+    "ledger_content_digest",
+    "migrate_approval_token",
     "DeferredSubstrateTransport",
     "HitlDecision",
     "HitlLedgerClient",
@@ -128,29 +105,11 @@ _WEAK_KEYS = frozenset({
     b"dev-insecure-key", b"test", b"secret", b"password", b"changeme",
     b"test-signing-key", b"insecure", b"default", b"example",
     # Formerly shipped public test keys: never deployment signing keys.
-    b"hitl-ledger-test-ephemeral-key",
     b"test-signing-key-0123456789abcdef",
     b"runtime-signing-key-9f27c1a8b4d64e01",
 })
 _WEAK_KEY_PREFIXES = (b"test-signing-key", b"dev-insecure-key", b"runtime-signing-key")
-# Public deterministic derivations once shipped in tests: their sha256 hexdigests are
-# weak deployment keys even though they look like high-entropy secrets.
-_WEAK_KEY_SEEDS = (
-    b"hitl-ledger-test-ephemeral-key",
-    b"runtime-signing-key-9f27c1a8b4d64e01",
-    b"test-signing-key-0123456789abcdef",
-)
-_WEAK_KEY_DIGESTS = frozenset(hashlib.sha256(seed).hexdigest().encode("ascii") for seed in _WEAK_KEY_SEEDS)
 _HEXDIGITS = frozenset("0123456789abcdefABCDEF")
-
-_PROCESS_LOCKS: dict[str, threading.RLock] = {}
-_PROCESS_LOCKS_GUARD = threading.Lock()
-
-
-def _process_lock_for(path: Path) -> threading.RLock:
-    key = str(path.resolve())
-    with _PROCESS_LOCKS_GUARD:
-        return _PROCESS_LOCKS.setdefault(key, threading.RLock())
 
 
 def _is_hex_digest(value: Any) -> TypeGuard[str]:
@@ -244,113 +203,89 @@ def _record_hash(payload: dict[str, Any], key: bytes) -> str:
     return hmac.new(key, _canonical(payload), hashlib.sha256).hexdigest()
 
 
-_APPROVER_PURPOSE = "hitl-approval-token"
-_MIGRATOR_PURPOSE = "hitl-migrator-token"
+def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = "hitl-approval-token",
+                   item_id: str | None = None, answer: str | None = None,
+                   idempotency_key: str | None = None, payload_digest: str | None = None) -> str:
+    """Credential an authorized approver/migrator presents with each write.
 
-
-_PROOF_TTL_SECONDS = 3600
-
-
-def approval_token(
-    signing_key: str | bytes, approver: str, purpose: str = _APPROVER_PURPOSE,
-    *, payload: Any = None, expires_at: int | None = None,
-) -> str:
-    """Credential an authorized approver presents with each answer write.
-
-    Domain-separated by ``purpose``: an approver token never satisfies a migrator
-    proof (and vice versa). When ``payload`` is given (the exact answer or ledger
-    content digest being authorized) the token is ``"<exp>:<hmac>"`` bound to that
-    payload and expiring at ``expires_at`` (default one hour): an observed proof
-    cannot be replayed for a different item, answer, or ledger. A payload is
-    required: bare static tokens (which look like proofs but bind nothing) are
-    no longer minted (F-49).
+    Derived by HMAC from the store signing key, so only a holder of that key (or of a
+    token issued by one) can produce it; knowing the approver's name is not enough.
+    The unbound form (approver + purpose only) is legacy minting input for the
+    graph-finding guard's transform; verifiers in this store require the bound
+    forms below, so an observed token cannot be replayed for another item,
+    answer, idempotency key, ledger, or purpose.
     """
-    key = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
-    # Match HitlLedgerStore._key(): strip + lowercase, so a proof minted with the
-    # same mixed-case/padded key the store was given verifies (F-40).
-    key = key.strip().lower()
-    if payload is None and expires_at is None:
-        raise ValueError(
-            "approval_token requires a payload-bound proof: bare static tokens are no longer minted")
-    exp = int(time.time()) + _PROOF_TTL_SECONDS if expires_at is None else int(expires_at)
-    mac = _record_hash(
-        {"approver": approver.strip(), "purpose": purpose, "payload": payload, "exp": exp}, key)
-    return f"{exp}:{mac}"
+    if isinstance(signing_key, str):
+        try:
+            key = signing_key.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("signing key cannot be encoded as UTF-8") from exc
+    else:
+        key = signing_key
+    payload: dict[str, Any] = {"approver": approver.strip(), "purpose": purpose}
+    if item_id is not None:
+        payload["item_id"] = item_id.strip()
+    if answer is not None:
+        payload["answer"] = answer.strip()
+    if idempotency_key is not None:
+        payload["idempotency_key"] = idempotency_key.strip()
+    if payload_digest is not None:
+        payload["payload_digest"] = payload_digest.strip()
+    return _record_hash(payload, key.strip())
 
 
-def approver_token(
-    signing_key: str | bytes, approver: str, *, payload: Any = None, expires_at: int | None = None,
-) -> str:
-    """Approver-purpose proof accepted by ``record_answer`` (see :func:`approval_token`)."""
-    return approval_token(signing_key, approver, purpose=_APPROVER_PURPOSE,
-                          payload=payload, expires_at=expires_at)
+def answer_approval_token(signing_key: str | bytes, approver: str, *, item_id: str,
+                          answer: str, idempotency_key: str) -> str:
+    """Single-use approval proof bound to one item/answer/idempotency key."""
+    return approval_token(signing_key, approver, purpose="hitl-answer-token",
+                            item_id=item_id, answer=answer, idempotency_key=idempotency_key)
 
 
-def migrator_token(
-    signing_key: str | bytes, migrator: str, *, payload: Any = None, expires_at: int | None = None,
-) -> str:
-    """Migrator-purpose proof accepted only by ``migrate_ledger``/``migrate_from_json``."""
-    return approval_token(signing_key, migrator, purpose=_MIGRATOR_PURPOSE,
-                          payload=payload, expires_at=expires_at)
+def migrate_approval_token(signing_key: str | bytes, migrator: str, *, ledger_digest: str) -> str:
+    """Single-purpose migration proof bound to one exact ledger's content digest."""
+    return approval_token(signing_key, migrator, purpose="hitl-migrate-token",
+                            payload_digest=ledger_digest)
 
 
-def _attestation(
-    key: bytes, actor: str, payload: dict[str, Any], purpose: str = _APPROVER_PURPOSE,
-) -> str:
-    # Bound directly to the signing key and this record's payload: whoever merely
-    # observed a presented proof (or a past record) cannot mint one for new content.
-    return _record_hash({"purpose": purpose, "approver": actor, "payload": payload}, key)
+def ledger_content_digest(ledger: HitlLedger) -> str:
+    """Digest of the exact snapshots + gate map a migration proof binds to."""
+    snapshot = {"items": [_as_dict(item) for item in ledger.items],
+                "phase_blockers": {p: list(v) for p, v in ledger.phase_blockers.items()}}
+    return _content_digest(snapshot)
 
 
-def _verify_bound_proof(
-    provided: str | None, key: bytes, actor: str, purpose: str, payload: Any,
-) -> bool:
+def _attestation(key: bytes, actor: str, payload: dict[str, Any]) -> str:
+    token = _record_hash({"approver": actor, "purpose": "hitl-approval-token"}, key)
+    return hmac.new(token.encode("utf-8"), _canonical(payload), hashlib.sha256).hexdigest()
+
+
+def _proof_matches(provided: str | None, expected: str) -> bool:
     if not provided:
         return False
     try:
-        exp_text, sep, mac = provided.strip().partition(":")
-        exp = int(exp_text)
-        if not sep or exp <= 0 or exp <= int(time.time()) or not _is_hex_digest(mac):
-            return False
-        expected = _record_hash(
-            {"approver": actor.strip(), "purpose": purpose, "payload": payload, "exp": exp}, key)
-        return hmac.compare_digest(mac.encode("utf-8"), expected.encode("utf-8"))
-    except (TypeError, UnicodeEncodeError, ValueError):
+        return hmac.compare_digest(provided.strip().encode("utf-8"), expected.encode("utf-8"))
+    except (TypeError, AttributeError, UnicodeEncodeError):
         return False
-
-
-def _ledger_content_digest(ledger: HitlLedger) -> str:
-    snapshots = [_as_dict(item) for item in ledger.items]
-    gates = {p: list(v) for p, v in ledger.phase_blockers.items()}
-    return _content_digest({"items": snapshots, "phase_blockers": gates})
 
 
 def _check_attestation(
     obj: dict[str, Any], at: str, signing_key: bytes | None, actor: str, payload: dict[str, Any],
-    purpose: str = _APPROVER_PURPOSE,
 ) -> None:
     if signing_key is None:
         return
     att = obj.get("attestation")
-    if not _is_hex_digest(att) or not hmac.compare_digest(
-            att, _attestation(signing_key, actor, payload, purpose)):
+    if not _is_hex_digest(att) or not hmac.compare_digest(att, _attestation(signing_key, actor, payload)):
         raise HitlStoreCorruptError(f"{at}: attestation mismatch (record not credential-bound)")
 
 
 def _content_digest(payload: Any) -> str:
-    # Full 256-bit digest: migrator proofs and migrate: idempotency keys bind
-    # exact content, so a 64-bit truncation (birthday ~2^32) must not suffice.
-    return hashlib.sha256(_canonical(payload)).hexdigest()
+    return hashlib.sha256(_canonical(payload)).hexdigest()[:16]
 
 
 def _parse(
     data: bytes, where: str, key: bytes,
     authorized_approvers: frozenset[str] | None = None,
-    store: str | None = None,
 ) -> list[HitlRecord]:
-    # Attestations are bound to the store's resolved path (F-27); callers pass
-    # `where` as the store path, so derive it when not given explicitly.
-    store_id = store if store is not None else str(Path(where).resolve())
     if not data:
         return []
     if not data.endswith(b"\n"):
@@ -377,13 +312,18 @@ def _parse(
         if not _is_hex_digest(obj.get("hash")) or not hmac.compare_digest(obj["hash"], expected_hash):
             raise HitlStoreCorruptError(f"{at}: hash mismatch (record was tampered with)")
         try:
-            record = _validate_record(obj, at, authorized_approvers, key, store=store_id)
+            record = _validate_record(obj, at, authorized_approvers, key)
         except UnicodeEncodeError as exc:
             raise HitlStoreCorruptError(
                 f"{at}: record contains characters that cannot be encoded as UTF-8") from exc
         # Read-time write invariants (F3/F7/F10): a MAC-valid record must still obey policy.
         if record.kind == "item":
             known_items.add(record.item_id or "")
+        elif record.kind == "gates" and record.phase_blockers is not None:
+            unknown = sorted({x for v in record.phase_blockers.values() for x in v
+                              if not isinstance(x, str) or not x.strip() or x not in known_items})
+            if unknown:
+                raise HitlStoreCorruptError(f"{at}: gates reference unknown item(s) {unknown!r}")
         elif record.kind == "answer":
             if record.item_id not in known_items:
                 raise HitlStoreCorruptError(f"{at}: answer for unknown item {record.item_id!r}")
@@ -404,7 +344,7 @@ def _parse(
 
 def _validate_record(
     obj: dict[str, Any], at: str, authorized_approvers: frozenset[str] | None = None,
-    signing_key: bytes | None = None, store: str | None = None,
+    signing_key: bytes | None = None,
 ) -> HitlRecord:
     kind = obj.get("kind")
     extra = {
@@ -424,6 +364,8 @@ def _validate_record(
             raise HitlStoreCorruptError(f"{at}: {name} must be a 64-char hex digest")
     if not isinstance(obj["idempotency_key"], str) or not obj["idempotency_key"]:
         raise HitlStoreCorruptError(f"{at}: idempotency_key must be a non-empty string")
+    if obj["idempotency_key"] != obj["idempotency_key"].strip():
+        raise HitlStoreCorruptError(f"{at}: idempotency_key must be a stripped string")
     base: dict[str, Any] = {
         "seq": seq,
         "prev_hash": obj["prev_hash"],
@@ -462,18 +404,16 @@ def _validate_record(
             raise HitlStoreCorruptError(f"{at}: migrator must be a non-empty stripped string")
         if authorized_approvers is not None and migrator not in authorized_approvers:
             raise HitlStoreCorruptError(f"{at}: migrator {migrator!r} is not authorized")
-        _item_att: dict[str, Any] = {
+        _check_attestation(obj, at, signing_key, migrator, {
             "kind": "item", "idempotency_key": obj["idempotency_key"],
             "item_id": obj["item_id"], "item": item, "migrator": migrator,
-        }
-        if store is not None:
-            _item_att["store"] = store
-        _check_attestation(obj, at, signing_key, migrator, _item_att, purpose=_MIGRATOR_PURPOSE)
+        })
         return HitlRecord(**base, item_id=obj["item_id"], item=item, approver=migrator)
     if kind == "gates":
         gates = obj["phase_blockers"]
         if not isinstance(gates, dict) or not all(
-            isinstance(k, str) and k and isinstance(v, list) and all(isinstance(x, str) for x in v)
+            isinstance(k, str) and k and isinstance(v, list)
+            and all(isinstance(x, str) and x.strip() and x == x.strip() for x in v)
             for k, v in gates.items()
         ):
             raise HitlStoreCorruptError(f"{at}: phase_blockers must map phase -> list of item ids")
@@ -486,29 +426,23 @@ def _validate_record(
             raise HitlStoreCorruptError(f"{at}: migrator must be a non-empty stripped string")
         if authorized_approvers is not None and migrator not in authorized_approvers:
             raise HitlStoreCorruptError(f"{at}: migrator {migrator!r} is not authorized")
-        _gates_att: dict[str, Any] = {
+        _check_attestation(obj, at, signing_key, migrator, {
             "kind": "gates", "idempotency_key": obj["idempotency_key"],
             "phase_blockers": normalized, "migrator": migrator,
-        }
-        if store is not None:
-            _gates_att["store"] = store
-        _check_attestation(obj, at, signing_key, migrator, _gates_att, purpose=_MIGRATOR_PURPOSE)
+        })
         return HitlRecord(**base, phase_blockers=normalized, approver=migrator)
     for name in ("item_id", "answer", "approver"):
         value = obj[name]
         if not isinstance(value, str) or not value.strip() or value != value.strip():
             raise HitlStoreCorruptError(f"{at}: {name} must be a non-empty stripped string")
-    if obj["idempotency_key"].startswith("migrate:"):
+    if obj["idempotency_key"].strip().lower().startswith("migrate:"):
         raise HitlStoreCorruptError(f"{at}: answer record must not use a reserved migrate: key")
     if authorized_approvers is not None and obj["approver"] not in authorized_approvers:
         raise HitlStoreCorruptError(f"{at}: approver {obj['approver']!r} is not authorized")
-    _answer_att: dict[str, Any] = {
+    _check_attestation(obj, at, signing_key, obj["approver"], {
         "kind": "answer", "idempotency_key": obj["idempotency_key"],
         "item_id": obj["item_id"], "answer": obj["answer"], "approver": obj["approver"],
-    }
-    if store is not None:
-        _answer_att["store"] = store
-    _check_attestation(obj, at, signing_key, obj["approver"], _answer_att)
+    })
     return HitlRecord(
         **base, item_id=obj["item_id"], answer=obj["answer"], approver=obj["approver"],
     )
@@ -537,13 +471,9 @@ class HitlLedgerStore:
         authorized_approvers: Iterable[str] | None = None,
         migrator: str | None = None,
         migrator_proof: str | None = None,
-        external_anchor_path: str | Path | None = None,
     ) -> None:
         self.path = Path(path)
-        self._explicit_external_anchor_path = (
-            Path(external_anchor_path) if external_anchor_path is not None else None)
-        # Per-path process lock: serializes same-process instances even without flock.
-        self._lock = _process_lock_for(self.path)
+        self._lock = threading.RLock()
         if isinstance(signing_key, str):
             try:
                 self._explicit_key: bytes | None = signing_key.encode("utf-8")
@@ -557,6 +487,7 @@ class HitlLedgerStore:
         )
         self._explicit_migrator = migrator.strip() if migrator is not None else None
         self._explicit_migrator_proof = migrator_proof.strip() if migrator_proof is not None else None
+        self._local = threading.local()
 
     @property
     def _anchor_path(self) -> Path:
@@ -570,234 +501,56 @@ class HitlLedgerStore:
     def _pending_path(self) -> Path:
         return self.path.with_name(self.path.name + ".pending")
 
-    @property
-    def _init_path(self) -> Path:
-        return self.path.with_name(self.path.name + ".init")
-
-    @property
-    def _generation_path(self) -> Path:
-        return self.path.with_name(self.path.name + ".gen")
-
-    @property
-    def _external_anchor_path(self) -> Path:
-        if self._explicit_external_anchor_path is not None:
-            return self._explicit_external_anchor_path
-        digest = hashlib.sha256(str(self.path.resolve()).encode("utf-8", "surrogatepass")).hexdigest()
-        env_dir = os.environ.get("SWARM_HITL_EXTERNAL_ANCHOR_DIR")
-        if env_dir:
-            return Path(env_dir) / f"{digest}.json"
-        state_home = os.environ.get("XDG_STATE_HOME")
-        base = Path(state_home) if state_home else Path.home() / ".local" / "state"
-        return base / "swarm" / "hitl-anchors" / f"{digest}.json"
-
-    def _parent_identity(self) -> tuple[int, int]:
-        st = os.stat(self.path.parent)
-        return (st.st_dev, st.st_ino)
-
-    def _store_identity(self) -> str:
-        return str(self.path.resolve())
-
-    def _external_mac(self, payload: dict[str, Any]) -> str:
-        # Bound to the incarnation generation (F-17): restoring a captured .gen
-        # over a fresh bootstrap's generation invalidates every anchor MAC.
-        return _record_hash(
-            {"purpose": "hitl-external-anchor", "gen": self._generation_locked(), **payload},
-            self._key())
-
-    def _read_external_anchor_raw_locked(self) -> dict[str, Any] | None:
-        anchor = self._external_anchor_path
-        if not anchor.is_file():
-            return None
-        try:
-            obj = json.loads(anchor.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise HitlStoreCorruptError(f"{anchor}: unreadable external anchor ({exc})") from exc
-        mac = obj.get("mac") if isinstance(obj, dict) else None
-        if (
-            not isinstance(obj, dict)
-            or set(obj) != {"store", "parent_dev", "parent_ino", "seq", "head", "mac"}
-            or not isinstance(obj.get("store"), str)
-            or type(obj.get("parent_dev")) is not int or type(obj.get("parent_ino")) is not int
-            or type(obj.get("seq")) is not int or obj["seq"] < 0
-            or not _is_hex_digest(obj.get("head"))
-            or not _is_hex_digest(mac)
-        ):
-            raise HitlStoreCorruptError(f"{anchor}: invalid external anchor (tampered?)")
-        payload = {k: obj[k] for k in ("store", "parent_dev", "parent_ino", "seq", "head")}
-        try:
-            expected_mac = self._external_mac(payload)
-        except UnicodeEncodeError as exc:
-            raise HitlStoreCorruptError(f"{anchor}: invalid external anchor (tampered?)") from exc
-        if not hmac.compare_digest(mac, expected_mac):
-            raise HitlStoreCorruptError(f"{anchor}: invalid external anchor (tampered?)")
-        return obj
-
-    def _external_anchor_is_current(self, obj: dict[str, Any]) -> bool:
-        if obj["store"] != self._store_identity():
-            return False
-        try:
-            current_parent = self._parent_identity()
-        except OSError:
-            return False
-        return (obj["parent_dev"], obj["parent_ino"]) == current_parent
-
-    def _read_external_anchor_locked(self) -> dict[str, Any] | None:
-        obj = self._read_external_anchor_raw_locked()
-        if obj is None or not self._external_anchor_is_current(obj):
-            return None  # missing, or stale (other store / parent recreated)
-        return obj
-
-    def _has_local_sidecar_locked(self) -> bool:
-        return (self._init_path.is_file() or self._anchor_path.is_file()
-                or self._genesis_path.is_file() or self._generation_path.is_file())
-
-    def _check_external_anchor_locked(self, records: list[HitlRecord]) -> None:
-        # Fail closed: once any record or local sidecar exists this store is not a
-        # fresh incarnation, so a missing/stale external anchor (deleted file, or a
-        # recreated parent directory invalidating its dev+inode binding) is
-        # corruption, not a silent pass. A lagging anchor is likewise never
-        # repaired here: only pending-append recovery may advance it.
-        # Stale-but-present evidence for this store at seq>0 (parent recreated)
-        # fails closed even with no records/sidecars at this moment (F-25).
-        raw_ext = self._read_external_anchor_raw_locked()
-        if (
-            raw_ext is not None and raw_ext["store"] == self._store_identity()
-            and not self._external_anchor_is_current(raw_ext)
-        ):
-            raise HitlStoreCorruptError(
-                f"{self.path}: external anchor stale for this store at seq {raw_ext['seq']} (rollback?)")
-        ext = self._read_external_anchor_locked()
-        if ext is None:
-            # No genesis-head tolerance (F-9): _write_head_locked writes the
-            # external anchor before the local head, so a genesis head always
-            # implies a seq-0 external anchor exists; missing means rollback.
-            if records or self._has_local_sidecar_locked():
-                raise HitlStoreCorruptError(
-                    f"{self.path}: external anchor missing or stale (rollback?)")
-            return
-        expected_seq = len(records)
-        expected_head = records[-1].hash if records else _GENESIS
-        if (ext["seq"], ext["head"]) == (expected_seq, expected_head):
-            return
-        raise HitlStoreCorruptError(
-            f"{self.path}: chain desynchronised from external anchor (rollback?)")
-
-    def _write_external_anchor_locked(self, seq: int, head: str) -> None:
-        # Failures propagate: an append must not return a decision while the
-        # external anchor still records the previous seq (the next read would
-        # then brick). ``_append_locked`` rolls the record back on failure.
-        parent_dev, parent_ino = self._parent_identity()
-        payload: dict[str, Any] = {
-            "store": str(self.path.resolve()), "parent_dev": parent_dev,
-            "parent_ino": parent_ino, "seq": seq, "head": head,
-        }
-        payload["mac"] = self._external_mac(payload)
-        target = self._external_anchor_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        self._atomic_write_json_locked(target, payload)
-
-    def _init_mac(self, seq: int = 0, head: str = _GENESIS) -> str:
-        # Store-bound (like _pending_mac/_external_mac): an anchor captured
-        # from a sibling store sharing the key must not verify here.
-        return _record_hash(
-            {"purpose": "hitl-init", "store": self._store_identity(), "seq": seq, "head": head,
-             "gen": self._generation_locked()},
-            self._key())
-
-    def _read_init_locked(self) -> dict[str, Any] | None:
-        init = self._init_path
-        if not init.is_file():
-            return None
-        try:
-            obj = json.loads(init.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise HitlStoreCorruptError(f"{init}: unreadable init marker ({exc})") from exc
-        mac = obj.get("mac") if isinstance(obj, dict) else None
-        if (
-            not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}
-            or type(obj.get("seq")) is not int or obj["seq"] < 0
-            or not _is_hex_digest(obj.get("head"))
-            or not _is_hex_digest(mac)
-            or not hmac.compare_digest(mac, self._init_mac(obj["seq"], obj["head"]))
-        ):
-            raise HitlStoreCorruptError(f"{init}: invalid init marker (tampered?)")
-        return obj
-
-    def _check_recovery_target_locked(
-            self, seq: int, head: str, *, allow_init: tuple[int, str] | None = None,
-            lagging_ok: tuple[int, str] | None = None,
-            allow_missing_external: bool = False) -> None:
-        # Never legitimise a rollback on a recovery path: if the external anchor
-        # or the monotonic .init marker already records a later/different head,
-        # restoring to (seq, head) and re-MACing anchors would erase that record.
-        # Lagging evidence is accepted only at exactly ``lagging_ok`` (the
-        # target's predecessor): any smaller seq with a divergent head is
-        # evidence of a rewritten history the target would erase (F-45).
-        raw_ext = self._read_external_anchor_raw_locked()
-        ext = raw_ext if (raw_ext is not None and self._external_anchor_is_current(raw_ext)) else None
-        if ext is None and not (
-            allow_missing_external and seq == 0 and head == _GENESIS
-            and not (raw_ext is not None and raw_ext["store"] == self._store_identity()
-                     and raw_ext["seq"] > 0)
-        ) and (
-            self._has_local_sidecar_locked()
-            or (raw_ext is not None and raw_ext["store"] == self._store_identity())
-        ):
-            raise HitlStoreCorruptError(
-                f"{self.path}: external anchor missing or stale (rollback?)")
-        # A stale anchor for this store (parent recreated) is still evidence:
-        # never let recovery to an earlier target overwrite past it.
-        evidence = raw_ext if (raw_ext is not None and raw_ext["store"] == self._store_identity()) else ext
-        if evidence is not None and (evidence["seq"], evidence["head"]) != (seq, head) \
-                and (evidence["seq"], evidence["head"]) != lagging_ok:
-            raise HitlStoreCorruptError(
-                f"{self.path}: external anchor ahead of recovery target (rollback?)")
-        init = self._read_init_locked()
-        if init is not None and (init["seq"], init["head"]) == allow_init:
-            pass  # the in-flight pending append itself; rolling it back is not erasing a committed record
-        elif init is not None and (init["seq"], init["head"]) != (seq, head) \
-                and (init["seq"], init["head"]) != lagging_ok:
-            raise HitlStoreCorruptError(f"{self.path}: init marker ahead of recovery target (rollback?)")
-
     def _genesis_mac(self) -> str:
         # Domain-separated from the seq-0 head anchor MAC (same fields, different
         # purpose) so the .genesis contents cannot be copied into .head to make a
         # truncated-to-empty chain verify as a fresh store.
-        return _record_hash(
-            {"purpose": "genesis", "store": self._store_identity(), "seq": 0, "head": _GENESIS,
-             "gen": self._generation_locked()},
-            self._key())
+        return _record_hash({"purpose": "genesis", "seq": 0, "head": _GENESIS}, self._key())
 
     def _head_mac(self, seq: int, head: str) -> str:
-        # Store-bound with its own purpose: sibling anchors must not verify
-        # cross-store under a shared signing key, nor be copied between the
-        # .head/.init/.genesis files of one store.
-        return _record_hash(
-            {"purpose": "hitl-head", "store": self._store_identity(), "seq": seq, "head": head},
-            self._key())
+        return _record_hash({"seq": seq, "head": head}, self._key())
 
     def _key(self) -> bytes:
+        pinned = getattr(getattr(self, "_local", None), "key", None)
+        return pinned if pinned is not None else self._resolve_key_uncached()
+
+    @contextmanager
+    def _pinned_signing_key(self) -> Iterator[None]:
+        """Pin one resolved signing key for a whole operation (no mid-call rotation)."""
+        local = getattr(self, "_local", None)
+        if local is None or getattr(local, "key", None) is not None:
+            yield
+            return
+        try:
+            local.key = self._resolve_key_uncached()
+        except Exception:
+            yield  # unpinned: the operation raises its own typed key error at _key()
+            return
+        try:
+            yield
+        finally:
+            local.key = None
+
+    def _resolve_key_uncached(self) -> bytes:
         raw = self._explicit_key
         if raw is None:
-            env = os.environ.get("SWARM_HITL_LEDGER_KEY") or os.environ.get("SWARM_SIGNING_KEY") or ""
+            # Dedicated ledger env only: the generic SWARM_SIGNING_KEY is
+            # never borrowed (no cross-purpose key reuse, fail closed).
+            env = os.environ.get("SWARM_HITL_LEDGER_KEY") or ""
             try:
                 raw = env.encode("utf-8")
             except UnicodeEncodeError as exc:
                 raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: HITL ledger signing key cannot "
                     "be encoded as UTF-8 (pass signing_key or set "
-                    "SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY to a strong secret)") from exc
+                    "SWARM_HITL_LEDGER_KEY to a strong secret)") from exc
         stripped = raw.strip()
         lowered = stripped.lower()
         if (not stripped or len(stripped) < _MIN_KEY_LEN or lowered in _WEAK_KEYS
-                or lowered in _WEAK_KEY_DIGESTS
                 or any(lowered.startswith(p) for p in _WEAK_KEY_PREFIXES)):
             raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: HITL ledger signing key missing, too "
                 f"short (<{_MIN_KEY_LEN} bytes), or a known weak/public value "
-                "(pass signing_key or set SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY to a strong secret)")
-        # Return the exact lowered key that was checked against the weak sets,
-        # so the checked identity and the used signing identity are identical
-        # for case/whitespace variants (F-26/F-32).
-        return lowered
+                "(pass signing_key or set SWARM_HITL_LEDGER_KEY to a strong secret)")
+        return stripped
 
     def _authorized_approvers(self) -> frozenset[str]:
         if self._explicit_approvers is not None:
@@ -824,18 +577,11 @@ class HitlLedgerStore:
         return True
 
     def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
-        # Local init/head/genesis verify first; the external check runs last and
-        # strictly (no read-time repair of a lagging external anchor).
-        init = self._read_init_locked()
-        expected_seq = len(records)
-        expected_head = records[-1].hash if records else _GENESIS
-        if init is not None and (init["seq"], init["head"]) != (expected_seq, expected_head):
-            raise HitlStoreCorruptError(
-                f"{self.path}: chain desynchronised from init marker (rollback?)")
-        if init is None and records:
-            raise HitlStoreCorruptError(f"{self.path}: init marker missing for non-empty chain")
         genesis_present = self._check_genesis_marker_locked()
         anchor = self._anchor_path
+        if records and not genesis_present:
+            raise HitlStoreCorruptError(f"{self.path}: genesis marker missing for a non-empty "
+                "chain (deleted genesis sidecar; truncation/rollback?)")
         if records:
             if not anchor.is_file():
                 raise HitlStoreCorruptError(f"{self.path}: head anchor missing (truncation or rewrite?)")
@@ -870,38 +616,29 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(f"{self.path}: empty chain but genesis marker present and "
                 "head anchor missing (rollback to genesis?)")
         else:
-            # A pre-existing ledger file with neither sidecar was rolled back to genesis
-            # (a genuinely new file is bootstrapped with both in _locked before any read).
-            raise HitlStoreCorruptError(f"{self.path}: empty chain but head anchor and genesis "
-                "marker both missing (rollback to genesis?)")
-        self._check_external_anchor_locked(records)
+            # Empty chain with neither sidecar on the read path: refuse.
+            # _locked bootstraps only files it just created; a pre-existing
+            # empty file may be a ledger truncated to empty with sidecars
+            # deleted, so bootstrapping here would reset it undetected.
+            raise HitlStoreCorruptError(f"{self.path}: empty chain with no head anchor or "
+                "genesis sidecar (truncated/rollback?)")
 
-    def _fsync_dir_locked(self, dir_path: Path | None = None) -> None:
-        dir_fd = os.open(str(dir_path if dir_path is not None else self.path.parent), os.O_RDONLY)
+    def _fsync_dir_locked(self) -> None:
+        dir_fd = os.open(str(self.path.parent), os.O_RDONLY)
         try:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
 
     def _atomic_write_json_locked(self, target: Path, payload: dict[str, Any]) -> None:
-        # mkstemp: unpredictable name, O_EXCL creation, 0600 — a pre-planted symlink
-        # at a guessed tmp path is never followed, and same-pid instances never collide.
-        data = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
-        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.tmp.")
-        tmp = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, target)
-        except BaseException:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        self._fsync_dir_locked(target.parent)
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+        data = json.dumps(payload, sort_keys=True) + "\n"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+        self._fsync_dir_locked()
 
     def _write_genesis_marker_locked(self) -> None:
         if self._genesis_path.is_file():
@@ -910,93 +647,17 @@ class HitlLedgerStore:
             self._genesis_path, {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
 
     def _write_head_locked(self, seq: int, head: str) -> None:
-        # External anchor first (F-47): a crash before the local head lands
-        # leaves at most a seq-0 external (re-bootstrappable), never a local
-        # head with no external anchor bricking an empty fresh store.
-        self._write_external_anchor_locked(seq, head)
         self._atomic_write_json_locked(
             self._anchor_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
 
-    def _write_init_marker_locked(self, seq: int = 0, head: str = _GENESIS) -> None:
-        # Monotonic: rewritten on every anchor advance so an emptied chain beside
-        # restored seq-0 sidecars desynchronises from a valid MACed .init.
-        self._atomic_write_json_locked(
-            self._init_path, {"seq": seq, "head": head, "mac": self._init_mac(seq, head)})
-
     def _write_anchor_locked(self, record: HitlRecord) -> None:
         self._write_genesis_marker_locked()
-        self._write_init_marker_locked(record.seq, record.hash)
         self._write_head_locked(record.seq, record.hash)
 
-    def _generation_mac(self, generation: str) -> str:
-        return _record_hash(
-            {"purpose": "hitl-generation", "store": self._store_identity(), "gen": generation},
-            self._key())
-
-    def _generation_locked(self) -> str:
-        # Read-only (F-44): verification must never mint a generation, or a
-        # captured .pending could be legitimised by the very call checking it.
-        # Missing -> "" (any real pending MAC was computed over a planted gen).
-        gen_path = self._generation_path
-        if not gen_path.is_file():
-            return ""
-        try:
-            obj = json.loads(gen_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise HitlStoreCorruptError(f"{gen_path}: unreadable generation marker ({exc})") from exc
-        mac = obj.get("mac") if isinstance(obj, dict) else None
-        if (
-            not isinstance(obj, dict) or set(obj) != {"gen", "mac"}
-            or not isinstance(obj.get("gen"), str) or not obj["gen"]
-            or not _is_hex_digest(mac)
-            or not hmac.compare_digest(mac, self._generation_mac(obj["gen"]))
-        ):
-            raise HitlStoreCorruptError(f"{gen_path}: invalid generation marker (tampered?)")
-        return obj["gen"]
-
-    def _plant_generation_locked(self, *, rotate: bool = False) -> str:
-        # Planted at bootstrap (and before the first append mint for legacy
-        # stores), so a marker captured in a previous incarnation at this
-        # path cannot verify after reset (F-44). Bootstrap rotates (F-8):
-        # a surviving .gen must not legitimise a captured pending marker.
-        existing = self._generation_locked()
-        if existing and not rotate:
-            return existing
-        generation = secrets.token_hex(16)
-        self._atomic_write_json_locked(
-            self._generation_path, {"gen": generation, "mac": self._generation_mac(generation)})
-        return generation
-
     def _pending_mac(self, seq: int, head: str, prev_hash: str, start: int) -> str:
-        # Bound to this store's resolved path, parent + data-file identity and
-        # incarnation generation: a marker copied from a sibling store, or
-        # captured in a previous incarnation of this store at the same path,
-        # must not authorise an advance here (F-41).
-        # Fail closed (never coerce to gen="" / 0,0): a marker captured in an
-        # incarnation where generation was missing or a stat failed must not
-        # verify here under the same coerced identity. A legitimate mint always
-        # plants generation first (_append_locked) and the data file/parent
-        # exist under the lock, so a failure here means tampering or teardown.
-        try:
-            parent_dev, parent_ino = self._parent_identity()
-        except OSError as exc:
-            raise HitlStoreCorruptError(
-                f"{self.path}: cannot stat store parent for pending MAC ({exc})") from exc
-        try:
-            file_stat = os.stat(self.path)
-            file_dev, file_ino = file_stat.st_dev, file_stat.st_ino
-        except OSError as exc:
-            raise HitlStoreCorruptError(
-                f"{self.path}: cannot stat data file for pending MAC ({exc})") from exc
-        generation = self._generation_locked()
-        if not generation:
-            raise HitlStoreCorruptError(
-                f"{self.path}: generation marker missing; refusing to mint or verify a pending MAC")
         return _record_hash(
-            {"purpose": "hitl-pending", "store": str(self.path.resolve()), "seq": seq, "head": head,
-             "prev_hash": prev_hash, "start": start, "parent_dev": parent_dev,
-             "parent_ino": parent_ino, "file_dev": file_dev, "file_ino": file_ino,
-             "gen": generation}, self._key())
+            {"purpose": "hitl-pending", "seq": seq, "head": head,
+             "prev_hash": prev_hash, "start": start}, self._key())
 
     def _clear_pending_locked(self) -> None:
         try:
@@ -1005,132 +666,6 @@ class HitlLedgerStore:
             if self._pending_path.is_file():
                 self._pending_path.unlink()
         self._fsync_dir_locked()
-
-    def _try_check_anchor_locked(self, records: list[HitlRecord]) -> bool:
-        try:
-            self._check_anchor_locked(records)
-        except HitlStoreCorruptError:
-            return False
-        return True
-
-    def _read_head_anchor_locked(self) -> tuple[int, str] | None:
-        anchor = self._anchor_path
-        if not anchor.is_file():
-            return None
-        try:
-            obj = json.loads(anchor.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return None
-        if not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}:
-            return None
-        seq, head, mac = obj.get("seq"), obj.get("head"), obj.get("mac")
-        if type(seq) is not int or seq < 0 or not _is_hex_digest(head) or not _is_hex_digest(mac):
-            return None
-        if not hmac.compare_digest(mac, self._head_mac(seq, head)):
-            return None
-        return (seq, head)
-
-    def _anchor_matches_locked(self, records: list[HitlRecord]) -> bool:
-        # MAC-verified: a seq/head match without a valid MAC is a forged anchor
-        # (e.g. planted after a clean truncation); recovery must never re-MAC it
-        # into legitimacy. A genuine one-behind anchor from a crashed append
-        # carries a valid MAC for the previous seq and still matches here.
-        anchor = self._anchor_path
-        if not anchor.is_file():
-            return False
-        try:
-            obj = json.loads(anchor.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return False
-        if not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}:
-            return False
-        seq = obj.get("seq")
-        head = records[-1].hash if records else _GENESIS
-        mac = obj.get("mac")
-        return (
-            type(seq) is int and seq == len(records) and obj.get("head") == head
-            and _is_hex_digest(mac) and hmac.compare_digest(mac, self._head_mac(seq, head))
-        )
-
-    def _rewrite_anchor_for_locked(self, records: list[HitlRecord]) -> None:
-        if records:
-            self._write_anchor_locked(records[-1])
-        else:
-            self._write_init_marker_locked(0, _GENESIS)
-            self._write_head_locked(0, _GENESIS)
-
-    def _recover_without_valid_pending_locked(self, fh: Any) -> None:
-        """Repair from chain+anchor alone when the pending marker is torn/invalid.
-
-        Only MAC-valid chain bytes are trusted: drop a torn tail past the longest
-        prefix the anchor still matches. Never advance a one-behind anchor to a
-        fully landed record here — that needs a MAC-valid pending intent bound
-        to this store. Anything else stays E-CONTRACT (genuine tamper/truncation).
-        """
-        fh.seek(0)
-        data = fh.read()
-        try:
-            records = _parse(data, str(self.path), self._key(), self._authorized_approvers())
-        except HitlStoreCorruptError:
-            # Only the MAC-verified anchor's own (seq, head) can match a prefix,
-            # so parse at most that one prefix (O(n)) instead of every boundary.
-            anchor = self._read_head_anchor_locked()
-            if anchor is None:
-                raise HitlStoreCorruptError(
-                    f"{self.path}: chain corrupt and pending marker invalid (no repair possible)")
-            anchor_seq, anchor_head = anchor
-            if anchor_seq == 0:
-                self._check_recovery_target_locked(0, _GENESIS)
-                # F-48: never truncate a non-empty corrupt file on a seq-0 head
-                # alone; require current external evidence at genesis seq 0.
-                _ext0 = self._read_external_anchor_locked()
-                if _ext0 is None or (_ext0["seq"], _ext0["head"]) != (0, _GENESIS):
-                    raise HitlStoreCorruptError(
-                        f"{self.path}: external anchor missing for genesis recovery (rollback?)")
-                self._check_anchor_locked([])
-                fh.truncate(0)
-                fh.seek(0)
-                fh.flush()
-                os.fsync(fh.fileno())
-                self._fsync_dir_locked()
-                return
-            end = 0
-            for _ in range(anchor_seq):
-                nl = data.find(b"\n", end)
-                if nl < 0:
-                    break
-                end = nl + 1
-            else:
-                if end < len(data):
-                    try:
-                        prefix = _parse(data[:end], str(self.path), self._key(),
-                                        self._authorized_approvers())
-                    except HitlStoreCorruptError:
-                        prefix = []
-                    if len(prefix) == anchor_seq and prefix[-1].hash == anchor_head:
-                        # Anchor MAC-matches the prefix: verify external/init
-                        # agree before truncating, never rewrite anchors here.
-                        self._check_anchor_locked(prefix)
-                        fh.truncate(end)
-                        fh.seek(end)
-                        fh.flush()
-                        os.fsync(fh.fileno())
-                        return
-            raise HitlStoreCorruptError(
-                f"{self.path}: chain corrupt and pending marker invalid (no repair possible)")
-        if self._try_check_anchor_locked(records):
-            return
-        # Never advance anchors to records[-1] here: with no MAC-valid pending
-        # intent bound to this store, a one-behind anchor matching records[:-1]
-        # may be a transplanted record chained onto a sibling store's head.
-        # A genuine crashed append left a MAC-valid pending marker instead.
-        if not records and self._anchor_matches_locked([]):
-            self._check_recovery_target_locked(0, _GENESIS)
-            self._write_init_marker_locked(0, _GENESIS)
-            self._write_head_locked(0, _GENESIS)
-            return
-        raise HitlStoreCorruptError(
-            f"{self.path}: chain desynchronised from head anchor and pending marker invalid")
 
     def _recover_pending_locked(self, fh: Any) -> None:
         """Resolve an interrupted append left by a crash, under the exclusive lock.
@@ -1145,8 +680,8 @@ class HitlLedgerStore:
             return
         try:
             obj = json.loads(pending.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            obj = None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HitlStoreCorruptError(f"{pending}: unreadable pending marker ({exc})") from exc
         mac = obj.get("mac") if isinstance(obj, dict) else None
         valid_shape = (
             isinstance(obj, dict) and set(obj) == {"seq", "head", "prev_hash", "start", "mac"}
@@ -1154,29 +689,22 @@ class HitlLedgerStore:
             and _is_hex_digest(obj.get("head")) and _is_hex_digest(obj.get("prev_hash"))
             and type(obj.get("start")) is int and obj["start"] >= 0
         )
-        try:
-            expected_pending_mac = (
-                self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"])
-                if valid_shape else None)
-        except HitlStoreCorruptError:
-            expected_pending_mac = None  # e.g. generation marker gone: fail closed below
-        if not valid_shape or not _is_hex_digest(mac) or expected_pending_mac is None \
-                or not hmac.compare_digest(mac, expected_pending_mac):
-            # Torn/forged marker must not brick intact history: repair from the
-            # MAC-valid chain + anchor if possible, then drop the marker.
-            self._recover_without_valid_pending_locked(fh)
-            try:
-                self._clear_pending_locked()
-            except OSError:
-                pass
-            return
+        if not valid_shape or not _is_hex_digest(mac) or not hmac.compare_digest(
+                mac, self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"])):
+            raise HitlStoreCorruptError(f"{pending}: invalid pending marker (tampered?)")
         fh.seek(0)
         data = fh.read()
+        # start must be an exact record boundary (0 or just past a newline)
+        # within the file; never truncate mid-line on a forged/de-synced marker.
+        if obj["start"] > len(data) or (obj["start"] > 0 and data[obj["start"] - 1:obj["start"]] != b"\n"):
+            raise HitlStoreCorruptError(
+                f"{self.path}: pending start {obj['start']} is not on a record boundary")
         try:
             records = _parse(data, str(self.path), self._key(), self._authorized_approvers())
         except HitlStoreCorruptError:
             # Torn record write: only the pending append's own bytes may be dropped,
-            # and only when the prefix before it verifies as a whole chain.
+            # and only when the prefix before it verifies as the exact predecessor
+            # chain (seq-1 records ending at prev_hash) the marker binds to.
             if len(data) <= obj["start"]:
                 raise
             try:
@@ -1184,123 +712,73 @@ class HitlLedgerStore:
                                  self._authorized_approvers())
             except HitlStoreCorruptError:
                 raise
-            # F-46: fail-closed validation BEFORE any destructive truncate.
-            _prefix_head = records[-1].hash if records else _GENESIS
-            if len(records) != obj["seq"] - 1 or _prefix_head != obj["prev_hash"]:
+            if len(records) != obj["seq"] - 1 or (
+                    (records and records[-1].hash != obj["prev_hash"])
+                    or (not records and obj["prev_hash"] != _GENESIS)):
                 raise HitlStoreCorruptError(
-                    f"{self.path}: pending prefix desynchronised from pending append (tampered?)")
-            self._check_recovery_target_locked(
-                len(records), _prefix_head, allow_init=(obj["seq"], obj["head"]),
-                lagging_ok=((len(records) - 1,
-                             records[-2].hash if len(records) >= 2 else _GENESIS)
-                            if records else None))
-            fh.truncate(obj["start"])
-            fh.seek(obj["start"])
-            fh.flush()
-            os.fsync(fh.fileno())
-        actual_start = None
-        if len(records) >= obj["seq"]:
-            _lines = data.split(b"\n")[:-1]
-            actual_start = sum(len(line) + 1 for line in _lines[: obj["seq"] - 1])
+                    f"{self.path}: pending prefix does not match the bound predecessor chain")
+            # The suffix must be exactly the pending record or its torn
+            # prefix: a single JSON-object line (complete lines must carry
+            # the bound seq/head/prev_hash), never arbitrary trailing
+            # garbage that truncation would silently mask as corruption.
+            suffix = data[obj["start"]:]
+            suffix_core = suffix[:-1] if suffix.endswith(b"\n") else suffix
+            if suffix_core.count(b"\n") > 0 or not suffix_core.lstrip().startswith(b"{"):
+                raise HitlStoreCorruptError(
+                    f"{self.path}: pending suffix is not the bound pending record")
+            if suffix.endswith(b"\n"):
+                try:
+                    suffix_obj = json.loads(suffix_core.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise HitlStoreCorruptError(
+                        f"{self.path}: complete pending suffix is not valid JSON") from exc
+                if not isinstance(suffix_obj, dict) or suffix_obj.get("seq") != obj["seq"] \
+                        or suffix_obj.get("hash") != obj["head"] \
+                        or suffix_obj.get("prev_hash") != obj["prev_hash"]:
+                    raise HitlStoreCorruptError(
+                        f"{self.path}: complete pending suffix does not match the bound record")
+            # Re-establish the verified prefix anchor before the destructive
+            # truncation: if this write fails the file bytes and pending
+            # marker are untouched, so recovery retries on the next read.
+            if records:
+                self._write_anchor_locked(records[-1])
+            else:
+                self._write_head_locked(0, _GENESIS)
+            try:
+                fh.truncate(obj["start"])
+                fh.seek(obj["start"])
+                fh.flush()
+                os.fsync(fh.fileno())
+            except OSError as exc:
+                raise HitlStoreError(ErrorCode.E_DEP,
+                    f"{self.path}: could not truncate torn append ({exc}); "
+                    "prefix anchor restored and pending marker retained for recovery") from exc
         if len(records) == obj["seq"] and records[-1].hash == obj["head"] \
                 and records[-1].prev_hash == obj["prev_hash"]:
-            # The landed record must sit exactly at the marker's start offset in
-            # the current file, and init/external anchors may only lag at the
-            # previous head (or already be at the target) -- never older (F-41).
-            if actual_start != obj["start"]:
-                raise HitlStoreCorruptError(
-                    f"{self.path}: pending record offset desynchronised from pending append (tampered?)")
-            # F-16: never re-anchor a landed record on lagging (seq-1) evidence:
-            # restored lagging anchors + a captured pending would silently erase
-            # later superseding records. Every anchor must already record the
-            # target, so recovery only clears the marker (fail closed otherwise).
-            self._check_recovery_target_locked(obj["seq"], obj["head"])
-            _allowed = {(obj["seq"], obj["head"])}
-            _init = self._read_init_locked()
-            if _init is not None and (_init["seq"], _init["head"]) not in _allowed:
-                raise HitlStoreCorruptError(
-                    f"{self.path}: init marker lagging pending recovery target (rollback?)")
-            _raw_ext = self._read_external_anchor_raw_locked()
-            if _raw_ext is not None and _raw_ext["store"] == self._store_identity() \
-                    and (_raw_ext["seq"], _raw_ext["head"]) not in _allowed:
-                raise HitlStoreCorruptError(
-                    f"{self.path}: external anchor lagging pending recovery target (rollback?)")
-            if not self._anchor_matches_locked(records):
-                raise HitlStoreCorruptError(
-                    f"{self.path}: head anchor lagging pending recovery target (rollback?)")
             self._write_anchor_locked(records[-1])
         elif len(records) == obj["seq"] - 1 and (
                 (records and records[-1].hash == obj["prev_hash"])
                 or (not records and obj["prev_hash"] == _GENESIS)):
-            self._check_recovery_target_locked(
-                len(records), records[-1].hash if records else _GENESIS,
-                allow_init=(obj["seq"], obj["head"]),
-                lagging_ok=((len(records) - 1,
-                             records[-2].hash if len(records) >= 2 else _GENESIS)
-                            if records else None))
             if records:
                 self._write_anchor_locked(records[-1])
             else:
-                self._write_init_marker_locked(0, _GENESIS)
                 self._write_head_locked(0, _GENESIS)
-        elif len(records) >= obj["seq"] and records[obj["seq"] - 1].hash == obj["head"] \
-                and records[obj["seq"] - 1].prev_hash == obj["prev_hash"] \
-                and self._try_check_anchor_locked(records):
-            # Stale/replayed marker only for this exact record, already landed
-            # and advanced past; a divergent pending intent fails closed (F-24).
-            pass
         else:
             raise HitlStoreCorruptError(
                 f"{self.path}: chain desynchronised from pending append (tampered?)")
         try:
             self._clear_pending_locked()
-        except OSError:
-            pass  # idempotent: the next locked read re-resolves the same marker
+        except OSError as exc:
+            raise HitlStoreError(ErrorCode.E_DEP,
+                f"{pending}: resolved append but could not clear pending marker ({exc})") from exc
 
     # -- locking / IO primitives (join_ledger pattern: flock the data file itself) --
     def _bootstrap_locked(self) -> None:
-        # Head first (external before local, F-47): a crash after it still
-        # verifies as an empty chain (the genesis marker is re-planted by the
-        # first append), while genesis-only is reserved for rollback detection.
-        # Generation first, rotated (F-8/F-17/F-44): every anchor MAC below is
-        # bound to it, so restoring a captured .gen after bootstrap invalidates
-        # the anchors instead of re-legitimising a captured pending marker.
-        self._plant_generation_locked(rotate=True)
+        # Head first: a crash after it still verifies as an empty chain (the genesis
+        # marker is re-planted by the first append), while genesis-only is reserved
+        # for rollback detection.
         self._write_head_locked(0, _GENESIS)
         self._write_genesis_marker_locked()
-        # A crash before .init lands still verifies (empty genesis chain,
-        # no history lost); once any append lands, _write_anchor_locked plants it.
-        self._write_init_marker_locked()
-
-    def _data_file_linked_locked(self, fh: Any) -> bool:
-        try:
-            path_stat = os.lstat(self.path)  # lstat: a symlink's own inode never matches the fd
-        except OSError:
-            return False
-        if _stat.S_ISLNK(path_stat.st_mode):
-            return False
-        fh_stat = os.fstat(fh.fileno())
-        return (path_stat.st_dev, path_stat.st_ino) == (fh_stat.st_dev, fh_stat.st_ino)
-
-    def _ensure_data_file_linked_locked(self, fh: Any) -> None:
-        # The flock guards the opened inode, not the pathname: if the JSONL was
-        # unlinked mid-operation, sidecar writes by pathname would advance anchors
-        # for a chain that no longer exists at the path. Resurrect the same inode
-        # at the path when it is merely unlinked; a replaced path is corruption.
-        if self._data_file_linked_locked(fh):
-            return
-        try:
-            os.stat(self.path)
-        except FileNotFoundError:
-            try:
-                os.link(f"/proc/self/fd/{fh.fileno()}", self.path)
-                self._fsync_dir_locked()
-                if self._data_file_linked_locked(fh):
-                    return
-            except OSError:
-                pass
-        raise HitlStoreCorruptError(
-            f"{self.path}: data file unlinked or replaced during locked operation")
 
     @contextmanager
     def _locked(self, *, exclusive: bool) -> Iterator[Any]:
@@ -1310,60 +788,36 @@ class HitlLedgerStore:
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             try:
-                path_stat = os.lstat(self.path)
-            except FileNotFoundError:
-                path_stat = None
-            if path_stat is not None and _stat.S_ISLNK(path_stat.st_mode):
-                raise HitlStoreCorruptError(f"{self.path}: data file is a symlink (refusing to follow)")
-            flags = os.O_RDWR | os.O_CREAT | os.O_APPEND
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW  # atomic: a pre-planted symlink fails with ELOOP
-            if hasattr(os, "O_CLOEXEC"):
-                flags |= os.O_CLOEXEC
+                _fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666)
+            except FileExistsError:
+                existed = True
+            else:
+                os.close(_fd)
+                existed = False
+            fh = open(self.path, "a+b")  # noqa: SIM115 - flock needs a real fd, held for the block
             try:
-                fh = os.fdopen(os.open(str(self.path), flags, 0o600), "a+b")
-            except OSError as exc:
-                raise HitlStoreCorruptError(
-                    f"{self.path}: cannot open data file without following symlinks ({exc})") from exc
-            try:
-                # Tighten before locking/reading: a pre-existing world-readable
-                # file must not stay readable while we wait for the flock.
-                if hasattr(os, "fchmod"):
-                    os.fchmod(fh.fileno(), 0o600)
                 if fcntl is not None:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                self._ensure_data_file_linked_locked(fh)
+                # Recheck under the flock: `existed` predates the lock and another
+                # instance may have bootstrapped (and appended) while we waited.
+                # Bootstrap only a genuinely new, still-empty ledger with no sidecars;
+                # a missing JSONL with surviving sidecars is a rollback, not fresh.
                 fh.seek(0, 2)
+                # Bootstrap only a file this open("a+b") just created: a
+                # pre-existing empty file with no sidecars may be a ledger
+                # truncated to empty with its sidecars deleted, so it must
+                # fall through to _check_anchor_locked's E-CONTRACT rollback
+                # refusal instead of being silently re-bootstrapped as fresh.
+                # Surviving sidecars likewise block bootstrap.
                 if (
                     fh.tell() == 0
+                    and not existed
                     and not self._anchor_path.is_file()
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()
-                    and not self._init_path.is_file()
-                    and not self._generation_path.is_file()
                 ):
-                    # Raw (not current-only) read: a stale seq>0 anchor whose
-                    # parent was recreated must fail closed here, not be
-                    # overwritten by bootstrapping a fresh genesis store.
-                    ext = self._read_external_anchor_raw_locked()
-                    if ext is not None and not (
-                        ext["store"] == self._store_identity()
-                        and ext["seq"] == 0 and ext["head"] == _GENESIS
-                        and self._external_anchor_is_current(ext)
-                    ) and (
-                        ext["store"] == self._store_identity()
-                        or not (ext["seq"] == 0 and ext["head"] == _GENESIS)
-                    ):
-                        raise HitlStoreCorruptError(
-                            f"{self.path}: store erased but external anchor records seq "
-                            f"{ext['seq']} (rollback?)")
                     self._bootstrap_locked()
-                try:
-                    yield fh
-                except BaseException:
-                    raise
-                else:
-                    self._ensure_data_file_linked_locked(fh)
+                yield fh
             finally:
                 if fcntl is not None:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
@@ -1377,14 +831,17 @@ class HitlLedgerStore:
         return records
 
     def _append_locked(self, fh: Any, records: list[HitlRecord], payload: dict[str, Any]) -> HitlRecord:
+        with self._pinned_signing_key():
+            return self._append_locked_impl(fh, records, payload)
+
+    def _append_locked_impl(self, fh: Any, records: list[HitlRecord], payload: dict[str, Any]) -> HitlRecord:
         seq = len(records) + 1
         prev_hash = records[-1].hash if records else _GENESIS
         body = {"seq": seq, "prev_hash": prev_hash, **payload}
         try:
             obj = {**body, "hash": _record_hash(body, self._key())}
             # Validate before any byte is written: a rejected payload must leave no trace.
-            record = _validate_record(obj, f"{self.path}:{seq}", self._authorized_approvers(), self._key(),
-                                      store=self._store_identity())
+            record = _validate_record(obj, f"{self.path}:{seq}", self._authorized_approvers(), self._key())
         except UnicodeEncodeError as exc:
             raise HitlStoreCorruptError(f"{self.path}:{seq}: record contains characters that "
                 "cannot be encoded as UTF-8") from exc
@@ -1395,54 +852,48 @@ class HitlLedgerStore:
         try:
             # Intent marker first: a crash after this point is recoverable by
             # _recover_pending_locked instead of bricking the store on desync.
-            self._plant_generation_locked()  # before any pending mint (F-44)
             self._atomic_write_json_locked(self._pending_path, {
                 "seq": seq, "head": record.hash, "prev_hash": prev_hash, "start": start,
                 "mac": self._pending_mac(seq, record.hash, prev_hash, start)})
             fh.write((json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
             fh.flush()
             os.fsync(fh.fileno())
-            self._ensure_data_file_linked_locked(fh)
             if created:
                 self._fsync_dir_locked()
             records.append(record)
             appended = True
             self._write_anchor_locked(record)
-            self._ensure_data_file_linked_locked(fh)
             try:
                 self._clear_pending_locked()
             except OSError:
                 pass  # anchor already committed; next locked read clears the marker
         except BaseException:
-            # Truncate the failed append and restore the previous anchor (the anchor
-            # replace may already have landed before a dir-fsync failure). Best
-            # effort: any leftover is resolved by pending recovery on the next read.
-            truncated = True
+            # Roll back in crash-safe order: restore the predecessor anchor
+            # FIRST (pending still present, so a crash here recovers via
+            # _recover_pending_locked), then truncate, and clear pending
+            # LAST -- only once anchor and bytes agree. Never clear pending
+            # after a failed step: it is the recovery evidence.
+            if appended and records and records[-1] is record:
+                records.pop()
+            anchor_ok = False
+            try:
+                if records:
+                    self._write_anchor_locked(records[-1])
+                else:
+                    self._write_head_locked(0, _GENESIS)
+                anchor_ok = True
+            except Exception:
+                pass
+            truncated = False
             try:
                 fh.truncate(start)
                 fh.seek(start)
                 fh.flush()
                 os.fsync(fh.fileno())
+                truncated = True
             except OSError:
-                truncated = False
-            if appended and records and records[-1] is record:
-                records.pop()
-            restored = truncated
-            try:
-                if records:
-                    self._write_anchor_locked(records[-1])
-                else:
-                    # Init first: _write_anchor_locked already advanced it to
-                    # seq 1, and it must return to genesis even if the head /
-                    # external rewrite below then fails (pending recovery would
-                    # otherwise find init desynchronised from the empty chain).
-                    self._write_init_marker_locked(0, _GENESIS)
-                    self._write_head_locked(0, _GENESIS)
-            except Exception:
-                restored = False
-            # Only clear the intent marker once truncate+anchor-restore landed;
-            # otherwise leave it so the next locked read recovers instead of bricking.
-            if restored:
+                pass
+            if anchor_ok and truncated:
                 try:
                     self._clear_pending_locked()
                 except Exception:
@@ -1520,6 +971,14 @@ class HitlLedgerStore:
         self, item_id: str, answer: str, approver: str, idempotency_key: str,
         *, approver_proof: str | None = None,
     ) -> HitlDecision:
+        with self._pinned_signing_key():
+            return self._record_answer_impl(
+                item_id, answer, approver, idempotency_key, approver_proof=approver_proof)
+
+    def _record_answer_impl(
+        self, item_id: str, answer: str, approver: str, idempotency_key: str,
+        *, approver_proof: str | None = None,
+    ) -> HitlDecision:
         """Append an answer unless one is already recorded; losers get the winner back."""
         item_id, answer, approver, idempotency_key = (
             item_id.strip(), answer.strip(), approver.strip(), idempotency_key.strip(),
@@ -1538,17 +997,25 @@ class HitlLedgerStore:
         _require_encodable(idempotency_key, "idempotency_key")
         # Authorization/reservation first: no replay or winner return may leak a decision
         # to an unauthorized approver (F1/F10).
-        if idempotency_key.startswith("migrate:"):
+        if idempotency_key.lower().startswith("migrate:"):
             raise _input(f"idempotency key {idempotency_key!r} is reserved for migration records")
         if approver not in self._authorized_approvers():
             raise HitlStoreError(ErrorCode.E_POLICY,
                 f"approver {approver!r} is not in the configured authorized-approver allowlist")
-        att_payload = {"kind": "answer", "idempotency_key": idempotency_key,
-                       "item_id": item_id, "answer": answer, "approver": approver}
-        proof_payload = {**att_payload, "store": self._store_identity()}
-        if not _verify_bound_proof(approver_proof, self._key(), approver, _APPROVER_PURPOSE, proof_payload):
+        if approver_proof is not None:
+            try:
+                approver_proof.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise HitlStoreError(ErrorCode.E_POLICY,
+                    "approver proof cannot be encoded as UTF-8") from exc
+            except AttributeError:
+                pass  # non-string proofs fail the bound _proof_matches below
+        if not _proof_matches(approver_proof, answer_approval_token(
+                self._key(), approver, item_id=item_id, answer=answer,
+                idempotency_key=idempotency_key)):
             raise HitlStoreError(ErrorCode.E_POLICY,
-                f"approver {approver!r} must present a valid payload-bound approval_token proof")
+                f"approver {approver!r} must present a valid approval proof bound to "
+                "this item, answer, and idempotency key")
         with self._locked(exclusive=True) as fh:
             records = self._read_locked(fh)
             for record in records:
@@ -1564,6 +1031,11 @@ class HitlLedgerStore:
             answer_winner = next(
                 (r for r in records if r.kind == "answer" and r.item_id == item_id), None)
             if answer_winner is not None:
+                if answer_winner.answer != answer or answer_winner.approver != approver:
+                    raise HitlStoreError(ErrorCode.E_POLICY,
+                        f"item {item_id!r} already decided by approver "
+                        f"{answer_winner.approver!r} with a different answer/approver; "
+                        "a conflicting decision is refused, not silently accepted")
                 return _decision_from_record(answer_winner, already=True)
             latest_snap = next(
                 (r for r in reversed(records) if r.kind == "item" and r.item_id == item_id), None)
@@ -1573,6 +1045,11 @@ class HitlLedgerStore:
                     raise HitlStoreError(ErrorCode.E_POLICY,
                         f"item {item_id!r} already decided by a migration snapshot; "
                         "a differing answer conflicts with the recorded decision")
+                if latest_snap.approver != approver:
+                    raise HitlStoreError(ErrorCode.E_POLICY,
+                        f"item {item_id!r} already decided by migration snapshot "
+                        f"approver {latest_snap.approver!r}; a different approver "
+                        "must not be conflated with the migrator's identity")
                 return _decision_from_record(latest_snap, already=True)
             known_items = {r.item_id for r in records if r.kind == "item"}
             if item_id not in known_items:
@@ -1580,8 +1057,7 @@ class HitlLedgerStore:
             att_payload = {"kind": "answer", "idempotency_key": idempotency_key,
                            "item_id": item_id, "answer": answer, "approver": approver}
             record = self._append_locked(fh, records, {**att_payload,
-                "attestation": _attestation(self._key(), approver,
-                                            {**att_payload, "store": self._store_identity()})})
+                "attestation": _attestation(self._key(), approver, att_payload)})
             return _decision_from_record(record, already=False)
 
     @staticmethod
@@ -1589,6 +1065,14 @@ class HitlLedgerStore:
         return HitlLedgerStore._winners(records).get(item_id)
 
     def migrate_ledger(
+        self, ledger: HitlLedger, migrator: str | None = None, *, approver: str | None = None,
+        migrator_proof: str | None = None,
+    ) -> int:
+        with self._pinned_signing_key():
+            return self._migrate_ledger_impl(
+                ledger, migrator, approver=approver, migrator_proof=migrator_proof)
+
+    def _migrate_ledger_impl(
         self, ledger: HitlLedger, migrator: str | None = None, *, approver: str | None = None,
         migrator_proof: str | None = None,
     ) -> int:
@@ -1605,20 +1089,22 @@ class HitlLedgerStore:
         if not effective or effective not in self._authorized_approvers():
             raise HitlStoreError(ErrorCode.E_POLICY,
                 f"migrate_ledger requires an authorized migrator identity (got {effective!r})")
-        # Per-call proof only: a constructor-bound proof must never authorize a later
-        # caller on a long-lived store (unlike the migrator identity, which merely
-        # names whose per-call proof is required).
+        proof = migrator_proof if migrator_proof is not None else self._explicit_migrator_proof
         try:
-            ledger_digest = _ledger_content_digest(ledger)
-        except (AttributeError, TypeError, UnicodeEncodeError, ValueError) as exc:
-            raise _input(f"invalid ledger for migration, nothing appended: {exc}") from exc
-        if not _verify_bound_proof(migrator_proof, self._key(), effective, _MIGRATOR_PURPOSE,
-                                   {"store": self._store_identity(), "ledger_digest": ledger_digest}):
+            expected_proof = migrate_approval_token(
+                self._key(), effective, ledger_digest=ledger_content_digest(ledger))
+        except UnicodeEncodeError as exc:
             raise HitlStoreError(ErrorCode.E_POLICY,
-                "migrate_ledger requires a valid payload-bound migrator proof for this ledger content")
+                "migrator identity/proof cannot be encoded as UTF-8") from exc
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise _input(f"ledger cannot be bound for migration, nothing appended: {exc}") from exc
+        if not _proof_matches(proof, expected_proof):
+            raise HitlStoreError(ErrorCode.E_POLICY,
+                "migrate_ledger requires a valid migrator proof bound to this exact ledger")
         try:
             ids = [item.id for item in ledger.items]
-            invalid_ids = any(not i for i in ids) or len(set(ids)) != len(ids)
+            invalid_ids = any(not isinstance(i, str) or not i.strip() or i != i.strip() for i in ids) \
+                or len(set(ids)) != len(ids)
         except (AttributeError, TypeError) as exc:
             raise _input(f"ledger items must be HitlItem records ({exc})") from exc
         if not ids:
@@ -1642,15 +1128,11 @@ class HitlLedgerStore:
                         "item": snapshot, "migrator": effective,
                     }
                     payload = {**att_payload,
-                               "attestation": _attestation(
-                                   self._key(), effective,
-                                   {**att_payload, "store": self._store_identity()},
-                                   purpose=_MIGRATOR_PURPOSE)}
+                               "attestation": _attestation(self._key(), effective, att_payload)}
                     at = f"{self.path}:{len(records) + len(pending) + 1}"
                     _validate_record({"seq": len(records) + len(pending) + 1,
                                       "prev_hash": _GENESIS, "hash": "0" * 64, **payload},
-                                     at, self._authorized_approvers(), self._key(),
-                                     store=self._store_identity())
+                                     at, self._authorized_approvers(), self._key())
                     pending.append(payload)
                     seen.add(key)
                 if not isinstance(ledger.phase_blockers, dict) or not all(
@@ -1665,15 +1147,17 @@ class HitlLedgerStore:
                         "phase_blockers": gates, "migrator": effective,
                     }
                     gates_payload: dict[str, Any] = {**gates_att,
-                        "attestation": _attestation(
-                            self._key(), effective,
-                            {**gates_att, "store": self._store_identity()},
-                            purpose=_MIGRATOR_PURPOSE)}
+                        "attestation": _attestation(self._key(), effective, gates_att)}
                     at = f"{self.path}:{len(records) + len(pending) + 1}"
                     _validate_record({"seq": len(records) + len(pending) + 1,
                                       "prev_hash": _GENESIS, "hash": "0" * 64, **gates_payload},
-                                     at, self._authorized_approvers(), self._key(),
-                                     store=self._store_identity())
+                                     at, self._authorized_approvers(), self._key())
+                    known_ids = {r.item_id for r in records if r.kind == "item"} | {i.id for i in ledger.items}
+                    unknown = sorted({x for v in gates.values() for x in v if x not in known_ids})
+                    if unknown:
+                        raise _input(
+                            f"phase_blockers reference unknown items {unknown!r} "
+                            "(gate ids must name migrated items)")
                     pending.append(gates_payload)
                     seen.add(gates_key)
             except HitlStoreCorruptError as exc:
