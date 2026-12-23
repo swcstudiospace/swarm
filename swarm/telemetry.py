@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover - non-POSIX: derived writers fall back t
 from .clock import SYSTEM_CLOCK, Clock
 from .errors import ErrorCode, SwarmError
 from .lifecycle import (RunEvent, RunState, TERMINAL_STATES, WAIT_BUS, WAIT_DEPENDENCY, WAIT_FOREIGN, WAIT_INPUT,
-                        WAIT_KIND_OF_STATE, WAIT_KINDS, WAIT_PLANE, WAIT_REALM,
+                        WAIT_KINDS, WAIT_PLANE, WAIT_REALM,
                         from_task_state, is_terminal, next_state)
 from .paths import swarm_dir
 from .redact import redact_text
@@ -52,6 +52,14 @@ from . import runlog
 from .schema import load_schema, validate
 
 log = logging.getLogger("swarm.telemetry")
+
+_WAIT_KIND_KEY: bytes | None = None
+
+
+# No importable wait-kind mint lives here: the run-state owner path
+# (_Run/_apply below) calls loop_contract._mint_wait_kind_proof with the
+# run's current waiting episode + attempt, so proofs are episode-bound
+# and fresh rather than deterministic bearer digests.
 
 LIVE_SCHEMA = "swarm.live.v1"
 LIVE_FILE = "live.json"
@@ -601,6 +609,7 @@ class _Run:
         self.parent: str | None = None
         self.finished_emitted = False
         self.wait_detail: dict[str, Any] | None = None  # SW-9: the foreign state attached to a wait
+        self.wait_episode = 1 if state is RunState.WAITING else 0  # increments per waiting episode
 
 
 class Telemetry:
@@ -705,20 +714,39 @@ class Telemetry:
     def _apply(self, run: _Run, event: RunEvent | str, *, reason: str | None, wait_kind: str | None,
                wait_detail: dict[str, Any] | None = None) -> RunState:
         """Validate and apply one event; state is untouched when `next_state` raises."""
-        if wait_kind is not None and (type(wait_kind) is not str or wait_kind not in WAIT_KINDS):
-            raise SwarmError(ErrorCode.E_CONTRACT,
-                             "unknown wait_kind; expected one of " + ", ".join(WAIT_KINDS))
+        if wait_kind is not None and wait_kind not in WAIT_KINDS:
+            raise SwarmError(ErrorCode.E_CONTRACT, f"unknown wait_kind {wait_kind!r}; expected one of {list(WAIT_KINDS)}",
+                             wait_kind=str(wait_kind))
         before = run.state
-        state_kind = run.wait_kind if before is RunState.WAITING else WAIT_KIND_OF_STATE.get(before)
-        if wait_kind is not None and state_kind is not None and wait_kind != state_kind:
-            raise SwarmError(ErrorCode.E_CONTRACT,
-                             f"wait_kind {wait_kind!r} conflicts with recorded wait_kind {state_kind!r}",
-                             wait_kind=wait_kind)
-        after = next_state(before, event, wait_kind=state_kind)
+        current_kind = run.wait_kind if before is RunState.WAITING else None
+        after = next_state(before, event, wait_kind=current_kind)
         ev = RunEvent(event)
         now = self.clock.monotonic()
+        from . import loop_contract
+
+        # Fail-closed before any mutation: emit/validate first, so a
+        # SwarmError leaves run state untouched (ledger and state agree).
+        _emitted = loop_contract.emit_transition(
+            table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
+            frm=before.value, to=after.value, event=ev.value,
+            correlation_id=self.correlation_id,
+            guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
+            wait_kind=current_kind,
+            evidence=(loop_contract._mint_wait_kind_proof(
+                          run.run_id, ev.value, current_kind,
+                          episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
+                      if before is RunState.WAITING and current_kind else None),
+            attempt=run.attempt,
+            episode=getattr(run, "wait_episode", 0),
+            root=self.root,
+        )
+        if _emitted is None:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "loop transition audit event was dropped; refusing to mutate run state without audit trail")
         run.state = after
         run.state_mono = now
+        if after is RunState.WAITING and before is not RunState.WAITING:
+            run.wait_episode = getattr(run, "wait_episode", 0) + 1
         run.wait_kind = (wait_kind or WAIT_INPUT) if after is RunState.WAITING else None
         run.wait_detail = dict(wait_detail) if after is RunState.WAITING and isinstance(wait_detail, dict) else None
         if after is RunState.RUNNING:
@@ -730,15 +758,6 @@ class Telemetry:
             self._t_end = now if all(r.end_mono is not None for r in self._runs.values()) else None
         self.emit("swarm.run.state", {"run_id": run.run_id, "agent": run.agent, "from": before.value, "to": after.value,
                               "event": ev.value, "reason": reason, "wait_kind": run.wait_kind}, task_id=run.task_id)
-        from . import loop_contract
-
-        loop_contract.emit_transition(
-            table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
-            frm=before.value, to=after.value, event=ev.value,
-            correlation_id=self.correlation_id,
-            guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
-            root=self.root,
-        )
         return after
 
     def transition(self, run_id: str, event: RunEvent | str, *, reason: str | None = None,
