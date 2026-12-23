@@ -977,7 +977,7 @@ class HitlLedgerStore:
         _require_encodable(idempotency_key, "idempotency_key")
         # Authorization/reservation first: no replay or winner return may leak a decision
         # to an unauthorized approver (F1/F10).
-        if idempotency_key.startswith("migrate:"):
+        if idempotency_key.lower().startswith("migrate:"):
             raise _input(f"idempotency key {idempotency_key!r} is reserved for migration records")
         if approver not in self._authorized_approvers():
             raise HitlStoreError(ErrorCode.E_POLICY,

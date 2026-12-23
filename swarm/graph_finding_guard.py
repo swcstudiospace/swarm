@@ -353,6 +353,8 @@ def _record_anchors_finding(
     # Hash/attestation recomputation is mandatory: without a resolvable
     # ledger key a supplied client can fabricate seq/hex fields that echo
     # this finding and pass as anchored with nothing persisted.
+    if ledger_key is None:
+        return False
     if ledger_key is not None:
         try:
             from .hitl_ledger_store import _attestation, _record_hash
@@ -485,17 +487,15 @@ def _anchor_verified_finding(
     # keys anchor against a real store.
     ledger_key = _ledger_key_bytes(client, ledger_signing_key)
     if ledger_key is None:
-        # A real store/transport seam verifies the bound proof itself; only
-        # a keyless, store-less, transport-less stub cannot prove anything.
-        _store = getattr(client, "store", None)
-        _transport = getattr(client, "transport", None)
-        from .hitl_ledger_store import HitlLedgerStore as _Store
-        if not isinstance(_store, _Store) and _transport is None:
-            raise GraphFindingGuardError(ErrorCode.E_DEP,
-                f"graph finding {fid!r}: fail-closed: no ledger signing key resolvable "
-                "(explicit ledger_signing_key, bound store key, or "
-                "SWARM_HITL_LEDGER_KEY); anchoring cannot be proven",
-                finding_id=fid, reason="missing-key")
+        # Fail closed even for a transport-backed client: without the
+        # ledger key the bound proof cannot be verified here and the
+        # transport outcome cannot be hash/attestation-recomputed, so a
+        # stub transport could fabricate a record and pass as anchored.
+        raise GraphFindingGuardError(ErrorCode.E_DEP,
+            f"graph finding {fid!r}: fail-closed: no ledger signing key resolvable "
+            "(explicit ledger_signing_key, bound store key, or "
+            "SWARM_HITL_LEDGER_KEY); anchoring cannot be proven",
+            finding_id=fid, reason="missing-key")
     if not isinstance(approver_proof, str) or not approver_proof.strip():
         raise GraphFindingGuardError(
             ErrorCode.E_POLICY,

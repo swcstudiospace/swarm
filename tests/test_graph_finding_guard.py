@@ -581,3 +581,57 @@ def test_bound_proof_cannot_be_replayed_for_another_item_or_purpose():
     decision = client.store.record_answer("item-1", "yes", "alice", "k1",
                                           approver_proof=observed)
     assert decision.answer == "yes" and not decision.already_recorded
+
+
+class _StubTransportClient:
+    """Non-None transport, no store/key: fabricates a bound-looking record."""
+
+    def __init__(self) -> None:
+        self.transport = object()
+        self.requests: list[AnswerRequest] = []
+
+    def record_answer(self, request: AnswerRequest) -> dict:
+        self.requests.append(request)
+        return {"item_id": request.item_id, "answer": request.answer,
+                "approver": request.approver, "idempotency_key": request.idempotency_key,
+                "seq": 1, "prev_hash": "a" * 64, "hash": "b" * 64}
+
+
+def test_stub_transport_without_ledger_key_cannot_forge_anchor(monkeypatch):
+    # F-62: a fabricated transport outcome with no resolvable ledger key
+    # must fail closed (no proof check, no hash recomputation possible).
+    from swarm.graph_finding_guard import _record_anchors_finding
+
+    for var in ("SWARM_HITL_LEDGER_KEY", "SWARM_SIGNING_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    signed = sign_finding(_finding(), key=_KEY)
+    sig = signed["sig"]
+    fabricated = {"item_id": "graph-finding:GQ-1", "answer": f"sig:{sig}",
+                  "approver": "alice", "idempotency_key": f"graph-finding:GQ-1:{sig}",
+                  "seq": 1, "prev_hash": "a" * 64, "hash": "b" * 64}
+    stub = _StubTransportClient()
+    assert _record_anchors_finding(
+        fabricated, fid="GQ-1", sig=sig, approver="alice",
+        idempotency_key=f"graph-finding:GQ-1:{sig}", ledger_key=None,
+        client=stub) is False
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        anchor_signed_finding(signed, client=stub, approver="alice",  # type: ignore[arg-type]
+                              approver_proof=_bound(signed), key=_KEY)
+    assert excinfo.value.code is ErrorCode.E_DEP
+    assert excinfo.value.reason == "missing-key"
+    assert stub.requests == []
+
+
+def test_reserved_migrate_prefix_case_insensitive_on_write():
+    # F-63: Migrate:x (even with a valid bound proof) is E_INPUT reserved,
+    # matching the case-insensitive read-side rejection in _validate_record.
+    from swarm.errors import SwarmError
+
+    client = _FakeHitlClient()
+    proof = answer_approval_token(
+        _LEDGER_KEY, "alice", item_id="graph-finding:GQ-1", answer="yes",
+        idempotency_key="Migrate:x")
+    with pytest.raises(SwarmError) as excinfo:
+        client.store.record_answer("graph-finding:GQ-1", "yes", "alice", "Migrate:x",
+                                   approver_proof=proof)
+    assert excinfo.value.code is ErrorCode.E_INPUT
