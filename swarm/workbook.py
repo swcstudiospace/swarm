@@ -67,7 +67,7 @@ STEP_TRANSITIONS: dict[str, tuple[str, ...]] = {
 TERMINAL_STATES = ("check-passed", "evidence-attached", "waived-by-gate")
 
 
-def transition(step_state_from: str, to: str, *, gate_ref: str | None = None) -> str:
+def transition(step_state_from: str, to: str, *, gate_ref: Any = None) -> str:
     """Enforce the STEP_TRANSITIONS table; returns ``to`` when legal.
 
     ``started`` behaves exactly like ``active`` (W2-legacy alias). A move to
@@ -79,11 +79,16 @@ def transition(step_state_from: str, to: str, *, gate_ref: str | None = None) ->
         raise SwarmError(ErrorCode.E_INPUT, f"workbook step: unknown state {step_state_from!r}")
     if to not in STEP_STATES:
         raise SwarmError(ErrorCode.E_INPUT, f"workbook step: unknown state {to!r}")
-    if to == "waived-by-gate" and not (isinstance(gate_ref, str) and gate_ref.strip()):
-        raise SwarmError(
-            ErrorCode.E_CONTRACT,
-            f"workbook step {step_state_from} -> waived-by-gate requires a gate ref",
-        )
+    if to == "waived-by-gate":
+        # Same attestation as the real emit path (F-22 seam agreement):
+        # a signed gate-verdict mapping, never a bare/formatted string.
+        from . import loop_contract as _lc_gate
+
+        if not _lc_gate.gate_attested(gate_ref):
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"workbook step {step_state_from} -> waived-by-gate requires a gate ref: a signed gate-verdict attestation",
+            )
     if to not in STEP_TRANSITIONS[step_state_from]:
         raise SwarmError(
             ErrorCode.E_CONTRACT,
@@ -294,6 +299,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
             "step_id": str(entry["step_id"]),
             "state": state,
             "evidence": entry.get("evidence"),
+            "gate_ref": entry.get("gate_ref"),
             "digest": entry_digest,
             "guards": [str(g) for g in entry.get("guards", []) or []],
         }
@@ -311,6 +317,14 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
     for key in keys:
         entry = merged[key]
         state = entry.get("state")
+        if state == "waived-by-gate":
+            from . import loop_contract as _lc_gate2
+
+            if not _lc_gate2.gate_attested(entry.get("gate_ref"), entity_id=key):
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"workbook step {entry.get('step_id')} requires a signed gate-verdict attestation for state waived-by-gate",
+                )
         if state not in PASS_STATES:
             continue
         if isinstance(expected_order, list) and str(entry.get("step_id")) in [str(s) for s in expected_order]:
@@ -372,7 +386,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                 table="swarm.workbook", entity_kind="workbook-step", entity_id=key,
                 frm=before_states.get(key), to=new_state,
                 evidence=entry.get("evidence"),
-                gate_ref=entry.get("gate_ref") if isinstance(entry.get("gate_ref"), str) else None,
+                gate_ref=entry.get("gate_ref"),
                 guards=("workbook.evidence-required", "workbook.sequential-order")
                 if new_state in PASS_STATES else (),
             )

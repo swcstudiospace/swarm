@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pytest
 
+from swarm import loop_contract
 from swarm.errors import ErrorCode, SwarmError
 from swarm.workbook import (
     STEP_STATES,
@@ -14,7 +15,16 @@ from swarm.workbook import (
     validate_workbook_steps,
 )
 
-GATE = "gate:quality/v3"
+class _LazyGate(dict):
+    """Signed gate attestation minted on first use (signing key is per-test)."""
+
+    def get(self, key, default=None):
+        if not dict.get(self, "envelope"):
+            dict.update(self, loop_contract.mint_gate_attestation("quality", "waive"))
+        return dict.get(self, key, default)
+
+
+GATE = _LazyGate()
 
 LEGAL = {
     ("pending", "active"), ("pending", "started"),

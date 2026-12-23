@@ -38,8 +38,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import itertools
+import os
 import re
+import secrets
 import threading
 import json
 from collections import deque
@@ -55,6 +58,7 @@ __all__ = [
     "build_transition_event", "validate_event", "emit_transition", "evaluate_guard",
     "resolve_guard", "evaluate_edge_guard", "simulate_walk",
     "set_sink", "recent_events", "dropped_events",
+    "evidence_attested", "gate_attested", "mint_gate_attestation",
 ]
 
 CONTRACT_NAME = "loop-contract"
@@ -257,15 +261,21 @@ def _edge_guard_records(entry: dict[str, Any]) -> list[Any]:
     normalisation retained is ``event=None`` == absent (both mean an
     eventless edge); malformed records are kept verbatim."""
     records: list[Any] = []
-    for eg in entry.get("edge_guards") or []:
-        if isinstance(eg, dict):
-            rec: dict[str, Any] = copy.deepcopy(eg)
-            if rec.get("event") is None:
-                rec.pop("event", None)
-            records.append(rec)
-        else:
-            records.append(eg)
-    return sorted(records, key=lambda r: _canon(r))
+    try:
+        for eg in entry.get("edge_guards") or []:
+            if isinstance(eg, dict):
+                rec: dict[str, Any] = copy.deepcopy(eg)
+                if rec.get("event") is None:
+                    rec.pop("event", None)
+                records.append(rec)
+            else:
+                records.append(eg)
+        return sorted(records, key=lambda r: _canon(r))
+    except SwarmError:
+        raise
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"malformed edge_guards value: {exc}") from exc
 
 
 def _canon(obj: Any) -> bytes:
@@ -487,6 +497,11 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                              table=table_id)
         if isinstance(on_disk, dict) and on_disk.get("edge_guards"):
             legal = legal_by_table[table_id]
+            if not isinstance(on_disk.get("edge_guards"), list):
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"edge_guards in table {table_id} must be a list, got "
+                                 f"{type(on_disk.get('edge_guards')).__name__}",
+                                 table=table_id)
             for eg in on_disk.get("edge_guards") or []:
                 if (not isinstance(eg, dict) or not isinstance(eg.get("guard"), str)
                         or eg["guard"] not in GUARD_CATALOGUE):
@@ -494,6 +509,11 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                                      f"edge guard {eg!r} in table {table_id} names an unknown guard",
                                      guard=str(eg.get("guard")) if isinstance(eg, dict) else None,
                                      table=table_id)
+                if not all(isinstance(eg.get(k), (str, type(None)))
+                           for k in ("from", "to", "event")):
+                    raise SwarmError(ErrorCode.E_CONTRACT,
+                                     f"edge guard {eg!r} in table {table_id} has non-string edge fields",
+                                     guard=eg["guard"], table=table_id)
                 if (eg.get("from"), eg.get("to"), eg.get("event")) not in legal:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"edge guard {eg!r} names an edge {table_id} does not list",
@@ -670,52 +690,93 @@ def _digest64(value: Any) -> bool:
     return isinstance(value, str) and bool(re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", value.strip()))
 
 
+#: Per-process secret keying wait-kind proofs: a direct emit caller who
+#: knows only the public (entity_id, event, wait_kind) tuple cannot mint
+#: one; only the run-state owner (telemetry) mints, via wait_kind_proof,
+#: from its stored wait_kind after lifecycle.next_state validated it.
+_PROCESS_SECRET = secrets.token_bytes(32)
+
+
 def evidence_attested(evidence: Any) -> bool:
-    """Authoritative evidence check: a bare caller string is not evidence.
-
-    Accepted: a mapping with a 64-hex digest (``verifier_digest``/``digest``/
-    ``sha256``) whose ``path``/``file``, when given, exists and hashes to it;
-    a bare 64-hex digest string; or a string path to an existing file."""
-    if isinstance(evidence, dict):
-        dig = next((evidence.get(k) for k in ("verifier_digest", "digest", "sha256") if evidence.get(k)), None)
-        path = evidence.get("path") or evidence.get("file")
-        if path:
-            p = Path(str(path))
-            if not p.is_file():
-                return False
-            if dig is None:
-                return True
-            return _digest64(dig) and hashlib.sha256(p.read_bytes()).hexdigest() == str(dig).removeprefix("sha256:").lower()
-        return _digest64(dig) if dig else False
-    if isinstance(evidence, str):
-        s = evidence.strip()
-        return _digest64(s) or (bool(s) and Path(s).is_file())
-    return False
-
-
-def _gate_attested(gate_ref: Any) -> bool:
-    """Known-gate lookup, not token substring: ``<gate>:<64-hex approval digest>``
-    (optionally ``gate:``-prefixed), or a mapping naming a known gate with a
-    64-hex verdict digest and a pass/waive verdict. Bare names such as
-    ``quality``/``fake-quality-gate``/``not-review`` are not attestations."""
-    if isinstance(gate_ref, dict):
-        return (gate_ref.get("gate") in _KNOWN_GATES
-                and _digest64(gate_ref.get("verdict_digest") or gate_ref.get("digest"))
-                and gate_ref.get("verdict") in ("pass", "waive"))
-    if not isinstance(gate_ref, str):
+    """Content-bound evidence check: a mapping naming an existing file
+    (``path``/``file``) AND the sha256 digest (``verifier_digest``/
+    ``digest``/``sha256``) of its current bytes. Digest-only, path-only
+    and bare-string evidence attest nothing; unreadable files fail
+    closed (False), never a bare OSError."""
+    if not isinstance(evidence, dict):
         return False
-    return bool(re.fullmatch(r"(?:gate:)?(?:review|quality|security|release):(?:sha256:)?[0-9a-f]{64}",
-                             gate_ref.strip().lower()))
+    dig = next((evidence.get(k) for k in ("verifier_digest", "digest", "sha256") if evidence.get(k)), None)
+    path = evidence.get("path") or evidence.get("file")
+    if not path or not dig or not _digest64(dig):
+        return False
+    try:
+        data = Path(str(path)).read_bytes()
+    except OSError:
+        return False
+    return hmac.compare_digest(hashlib.sha256(data).hexdigest(),
+                                str(dig).removeprefix("sha256:").lower())
+
+
+def mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None) -> dict[str, Any]:
+    """Owner-side mint: a signed gate-verdict envelope (swarm.envelope)
+    bound to ``entity_id``. Signing refuses without a configured signing
+    key, so an invented digest string can never mint one."""
+    from . import envelope
+
+    payload: dict[str, Any] = {"gate": gate, "verdict": verdict}
+    if entity_id is not None:
+        payload["task_id"] = str(entity_id)
+        payload["entity_id"] = str(entity_id)
+    env = envelope.build_envelope(source="swarm.gate", target="swarm.workbook",
+                                  msg_type="gate.verdict", payload=payload)
+    envelope.sign_envelope(env, audit=False)
+    return {"gate": gate, "verdict": verdict, "envelope": env}
+
+
+def gate_attested(gate_ref: Any, entity_id: Any = None) -> bool:
+    """Authoritative gate lookup: a mapping carrying a signed gate-verdict
+    envelope (see :func:`mint_gate_attestation`) naming a known gate with
+    a pass/waive verdict, bound to ``entity_id`` when given. Bare strings
+    (``'quality:<64 hex>'``, ``'gate-1'``) and unsigned mappings attest
+    nothing."""
+    if not isinstance(gate_ref, dict):
+        return False
+    env = gate_ref.get("envelope") if isinstance(gate_ref.get("envelope"), dict) else (
+        gate_ref if isinstance(gate_ref.get("payload"), dict) else None)
+    if env is None:
+        return False
+    payload = env.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    gate = gate_ref.get("gate") or payload.get("gate")
+    verdict = gate_ref.get("verdict") or payload.get("verdict")
+    if gate not in _KNOWN_GATES or verdict not in ("pass", "waive"):
+        return False
+    if gate_ref.get("gate") and gate_ref.get("gate") != payload.get("gate"):
+        return False
+    if gate_ref.get("verdict") and gate_ref.get("verdict") != payload.get("verdict"):
+        return False
+    if entity_id is not None:
+        bound = payload.get("entity_id") or payload.get("task_id") or payload.get("step_id")
+        if bound != entity_id:
+            return False
+    try:
+        from . import envelope
+
+        return envelope.verify_envelope(env)
+    except Exception:  # noqa: BLE001 - a broken verifier attests nothing
+        return False
 
 
 def wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any) -> str:
-    """Entity-bound digest a wait-kind event must carry as evidence, computed
-    by the caller that owns the run state (telemetry) from its stored
-    ``wait_kind`` — after ``lifecycle.next_state`` has already validated
-    that kind against the lifecycle table."""
-    return hashlib.sha256(json.dumps(
-        {"entity_id": entity_id, "event": event, "wait_kind": wait_kind},
-        sort_keys=True).encode("utf-8")).hexdigest()
+    """Keyed entity-bound proof a wait-kind event must carry, minted only
+    by the run-state owner (telemetry) from its stored ``wait_kind`` —
+    after ``lifecycle.next_state`` already validated that kind. Keyed by
+    the module-local _PROCESS_SECRET, never derivable from the public
+    tuple alone; deliberately absent from ``__all__``."""
+    msg = json.dumps({"entity_id": entity_id, "event": event, "wait_kind": wait_kind},
+                     sort_keys=True).encode("utf-8")
+    return hmac.new(_PROCESS_SECRET, msg, hashlib.sha256).hexdigest()
 
 
 def _wait_attested(ev: dict[str, Any], required: str) -> bool:
@@ -791,12 +852,14 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
         None,
     )
     if edge_guard == "workbook.evidence-required":
-        verdict = evaluate_guard(edge_guard, {"state": to, "evidence": ev.get("evidence")}, registry)
-        if verdict["verdict"] != "pass":
+        # Direct content check, not evaluate_guard(state=to): the guard's
+        # state shortcut must never pass a guarded edge (e.g. ->evidence-
+        # attached) whose target is outside the spec's states list.
+        if not evidence_attested(ev.get("evidence")):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
-                f"loop transition {frm!r} -> {to!r} in {ev['table']} requires evidence "
-                f"(guard {edge_guard!r}): {verdict['reason']}",
+                f"loop transition {frm!r} -> {to!r} in {ev['table']} requires "
+                f"content-attested evidence (guard {edge_guard!r})",
                 table=str(ev["table"]), guard=edge_guard,
             )
     elif edge_guard == "lifecycle.wait-kind":
@@ -814,12 +877,13 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
             )
     if edge_guard == "workbook.waived-requires-gate-ref":
         gate_ref = ev.get("gate_ref")
-        if not _gate_attested(gate_ref):
+        entity = ev.get("entity") if isinstance(ev.get("entity"), dict) else {}
+        if not gate_attested(gate_ref, entity_id=entity.get("id")):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
-                f"loop transition {frm!r} -> {to!r} in {ev['table']} requires a gate ref attesting a "
-                f"known gate (review/quality/security/release) with a 64-hex approval digest, got {gate_ref!r} "
-                f"(guard {edge_guard!r})",
+                f"loop transition {frm!r} -> {to!r} in {ev['table']} requires a signed gate-verdict "
+                f"attestation for a known gate (review/quality/security/release) bound to this entity, "
+                f"got {gate_ref!r} (guard {edge_guard!r})",
                 table=str(ev["table"]), guard=edge_guard,
             )
 

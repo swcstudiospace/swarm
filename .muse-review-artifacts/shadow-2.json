@@ -1,19 +1,19 @@
 {
-  "briefHash": "09f270e10ad46dd42cfa69348939418d1f7bc935de0742b3477d6c3f6bff2653",
+  "briefHash": "47c140a157561b2037c2169458230ec533ef0ec4fdf83d8bff48cc6c7aeea3fb",
   "verdict": {
-    "briefHash": "09f270e10ad46dd42cfa69348939418d1f7bc935de0742b3477d6c3f6bff2653",
+    "briefHash": "47c140a157561b2037c2169458230ec533ef0ec4fdf83d8bff48cc6c7aeea3fb",
     "repo": "swcstudiospace/swarm",
     "pr": 187,
-    "headSha": "8b453566ffc0fc5895f729fc83fc42ab89e17bd0",
+    "headSha": "05a6d7b049b0380073d913b276c87dbf13de3b92",
     "round": 2,
     "score": {
-      "score": 3.5,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 3,
+      "openMinors": 4,
       "openNits": 0,
-      "minorDeduction": 1.5,
+      "minorDeduction": 2,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,16 +25,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 187,
-        "headSha": "8b453566ffc0fc5895f729fc83fc42ab89e17bd0",
+        "headSha": "05a6d7b049b0380073d913b276c87dbf13de3b92",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/loop_contract.py"
         },
-        "title": "validate_event enforces only workbook.waived-requires-gate-ref on the real path. The other EDGE_GUARDS (workbook.evidence-required on active/started -> check-passed/evidence-attached and lifecycle.wai",
-        "body": "validate_event enforces only workbook.waived-requires-gate-ref on the real path. The other EDGE_GUARDS (workbook.evidence-required on active/started -> check-passed/evidence-attached and lifecycle.wait-kind on waiting -> queued/running via deps_satisfied/input_received) are evaluated only in simulate_walk, so emit_transition/validate_event accept those guarded transitions with no evidence or wait-kind check at all, while the registry and simulation advertise them as fail-closed.\n\nChain: 1. Attacker-influenced entity is active/started (workbook) or waiting (lifecycle). 2. Attacker calls emit_transition/validate_event for check-passed/evidence-attached or queued/running; validate_event checks edge_guard only against the waived-requires-gate-ref literal, so evidence-required and wait-kind edges pass unchecked. 3. Attacker or misled operator runs simulate_walk with fabricated caller-supplied context ({evidence: ...} / wait-kind context) obtaining completed/terminal, or cites the on-disk registry edge_guards record as proof of enforcement. 4. Auditors relying on simulation/registry see a guard recorded and a passing walk, while the real state change landed with no evidence/wait-kind verification: gate/evidence integrity bypass.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: validate_event hunk explicitly handles only edge_guard == workbook.waived-requires-gate-ref, while EDGE_GUARDS defines evidence-required and wait-kind edges consumed only by simulate_walk/_normalised_edges\" is not driver-verifiable and does not lift the ceiling",
+        "title": "validate_event routes active/started -> evidence-attached through workbook.evidence-required, but evaluate_guard returns pass when the target state is not in the guard spec states, so the evidence-att",
+        "body": "validate_event routes active/started -> evidence-attached through workbook.evidence-required, but evaluate_guard returns pass when the target state is not in the guard spec states, so the evidence-attached edge is admitted with no evidence on the real emit path (direct emit_transition callers do not get workbook_steps pre-check).\n\nChain: 1. Entity is active/started. 2. Caller emits active/started -> evidence-attached with evidence omitted. 3. validate_event finds edge_guard workbook.evidence-required and calls evaluate_guard with state=evidence-attached, which short-circuits to pass because that state is not in spec states. 4. Event is validated, sunk to runlog/ring as evidence-attached. 5. Downstream sequential/pass logic trusting evidence-attached advances the work although no evidence was ever supplied.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: evaluate_guard evidence-required branch keys pass/fail on spec states, and test corpus expects evidence-attached with evidence='x' and started with None to pass\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -46,16 +46,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 187,
-        "headSha": "8b453566ffc0fc5895f729fc83fc42ab89e17bd0",
+        "headSha": "05a6d7b049b0380073d913b276c87dbf13de3b92",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/loop_contract.py"
+          "path": "swarm/workbook.py"
         },
-        "title": "The one guard validate_event does enforce, workbook.waived-requires-gate-ref, accepts any non-empty string as gate_ref (isinstance str and gate_ref.strip()). There is no lookup that the named gate exi",
-        "body": "The one guard validate_event does enforce, workbook.waived-requires-gate-ref, accepts any non-empty string as gate_ref (isinstance str and gate_ref.strip()). There is no lookup that the named gate exists, approved, or is authoritative, and build_transition_event/emit_transition merely carry the caller-supplied string into the event.\n\nChain: 1. Entity sits in pending/active/started/check-failed/check-passed/evidence-attached. 2. Attacker calls emit_transition(..., to='waived-by-gate', gate_ref='gate-1' or any fabricated non-empty string); validate_event sees a truthy stripped string and admits the waive, and the event is emitted/sunk via set_sink. 3. Downstream consumers trusting gate_ref as proof a real gate waived the step treat the fabricated ref as authorization. 4. Audit trail shows a gate_ref present, masking that no actual gate approved: waiver/gate bypass with forged provenance.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: gate_ref acceptance is solely isinstance+strip check in validate_event with no gate registry/allowlist lookup anywhere in the hunk, and new test passes gate_ref='gate-1' as sufficient\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Digest-format attestations are forgeable without any authoritative lookup, signature, or entity binding: evidence_attested accepts any bare 64-hex verifier_digest, _gate_attested accepts any <known-ga",
+        "body": "Digest-format attestations are forgeable without any authoritative lookup, signature, or entity binding: evidence_attested accepts any bare 64-hex verifier_digest, _gate_attested accepts any <known-gate>:<64-hex> string, and workbook forwards entry evidence/gate_ref verbatim. The literal pattern quality:/ab*32 from the new tests satisfies both.\n\nChain: 1. Attacker controls a workbook step in check-failed or active state. 2. Attacker sets evidence to a fabricated 64-hex digest (e.g. 'ab'*32) to reach check-passed, or better sets gate_ref='release:'+'ab'*32 on a check-failed -> waived-by-gate edge, skipping rework of the failed check. 3. validate_workbook_steps forwards the strings to emit_transition; _gate_attested/evidence_attested check only format, with no gate-approval lookup, verifier lookup, or binding to step/entity/workbook digest. 4. The emitted loop.transition event sinks the fabricated strings as provenance. 5. Downstream trusting check-passed/waived-by-gate treats the step as legitimately evidenced or gate-waived and advances it.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: workbook.py forwards entry.get('evidence') and string gate_ref verbatim, while loop_contract.py checks are regex/_digest64 format checks only and tests pass 'ab'*32 digests as sufficient\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -67,16 +67,37 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 187,
-        "headSha": "8b453566ffc0fc5895f729fc83fc42ab89e17bd0",
+        "headSha": "05a6d7b049b0380073d913b276c87dbf13de3b92",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/loop_contract.py"
         },
-        "title": "validate_event does not drift-check the registry entry it uses against code ground truth, unlike simulate_walk and validate_registry which both perform exact entry/edge_guards comparison. validate_eve",
-        "body": "validate_event does not drift-check the registry entry it uses against code ground truth, unlike simulate_walk and validate_registry which both perform exact entry/edge_guards comparison. validate_event obtains the entry via table_entry(table, registry) (caller/on-disk registry) and derives edge_guard from that entry's edge_guards via _normalised_edges, so a registry with the waive edge guard stripped yields edge_guard=None and the gate-ref check is skipped. emit_transition is additionally fail-open: validate failures are swallowed, counted as dropped, and return None rather than a hard refusal to callers that ignore the return.\n\nChain: 1. Attacker who can influence the supplied/on-disk loop-contract registry (or callers passing a registry to validate_event) removes or alters the waived-by-gate edge_guards record while keeping the (from,to,event) transition itself legal. 2. validate_event loads that entry, _normalised_edges assigns guard=None to the waive edge, and the gate-ref check never fires; no validate_registry/exact-drift check runs on this path. 3. Attacker emits the waive transition with no gate_ref, or relies on emit_transition fail-open returning None being ignored by an upstream caller that already mutated local state. 4. simulate_walk/validate_registry would have rejected the same tampered registry, so assurance tooling reports fail-closed while the real path accepted the unchecked waive.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: simulate_walk and validate_registry hunks add exact entry != fresh_entry drift rejection, but the validate_event hunk adds no such check before _normalised_edges(entry), and emit_transition retains except Exception: _dropped+=1; return None\" is not driver-verifiable and does not lift the ceiling",
+        "title": "lifecycle.wait-kind proof is a public unkeyed hash of entity_id/event/wait_kind (wait_kind_proof is exported and contains no secret), so anyone who learns a run id can forge the evidence validate_even",
+        "body": "lifecycle.wait-kind proof is a public unkeyed hash of entity_id/event/wait_kind (wait_kind_proof is exported and contains no secret), so anyone who learns a run id can forge the evidence validate_event requires for waiting -> queued/running.\n\nChain: 1. Attacker harvests a waiting run entity_id from prior loop.transition/runlog events. 2. Attacker computes wait_kind_proof(entity_id, 'deps_satisfied', 'dependency') locally and builds evidence={'wait_kind':'dependency','digest':<that hash>} with wait_kind='dependency', despite dependencies not being satisfied. 3. validate_event/_wait_attested recomputes the same public hash and admits waiting -> queued. 4. The queued/running transition is sunk and downstream execution trusting the wait-kind guard runs the work prematurely, before its dependencies/input actually arrive.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: _wait_attested compares only against wait_kind_proof(entity_id,event,kind), a plain sha256 over public fields exported in __all__, with no secret, signature, or stored-state lookup\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "05a6d7b049b0380073d913b276c87dbf13de3b92",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "evidence_attested re-reads evidence files at validate time (pathlib read_bytes after is_file), so a concurrent delete/permission change between workbook's pre-check and emit's validate raises a non-Sw",
+        "body": "evidence_attested re-reads evidence files at validate time (pathlib read_bytes after is_file), so a concurrent delete/permission change between workbook's pre-check and emit's validate raises a non-SwarmError OSError; emit_transition catch-all on the validate path then returns None instead of surfacing the guard failure, and workbook/telemetry callers ignore the None return after state was already applied/merged.\n\nChain: 1. Attacker supplies evidence as a dict naming a path they control plus a 64-hex digest, passing workbook's evidence_attested pre-check while the file exists and matches. 2. Attacker deletes or chmods the file in the window before emit_transition re-validates, so evidence_attested raises PermissionError/FileNotFoundError from read_bytes instead of returning False. 3. emit_transition validate block catches generic Exception (only SwarmError is re-raised fail-closed), counts a drop, and returns None. 4. Workbook merge loop ignores the None return and returns the merged check-passed step; telemetry likewise returns after emission regardless of None. 5. Result is an accepted, unaudited guarded transition whose evidence no longer exists or never matched at emission time.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: emit_transition splits SwarmError (raise) from generic Exception (return None) on validate, evidence_attested does is_file-then-read_bytes with no OSError wrapping, and workbook.py/telemetry.py ignore emit_transition return values\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -89,7 +110,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 7 files"
+        "detail": "4 parts across 12 files"
       },
       {
         "stage": "ember",
@@ -104,7 +125,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "3 trio findings"
+        "detail": "4 trio findings"
       },
       {
         "stage": "sca",
@@ -114,12 +135,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -223,17 +244,17 @@
         }
       ]
     },
-    "synthesisAt": 1797972091694,
-    "signature": "76ec61b2a1338f9ac361b89c9e4f1aa972fd84140d22a08a7a15a97cc3cdaf25"
+    "synthesisAt": 1798043153628,
+    "signature": "90e7a111d67c4dcd14132a4d59a5607f7d62549595f9261199a148844e8271aa"
   },
   "panelScore": {
-    "score": 3.5,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 3,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -241,12 +262,12 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 5,
-    "openNits": 1,
+    "openMajors": 4,
+    "openMinors": 10,
+    "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
@@ -265,30 +286,37 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/loop_contract.py|security|The one guard validate_event does enforce, workbook.waived-requires-gate-ref, accepts any non-empty string as gate_ref (",
-      "swarm/loop_contract.py|security|validate_event does not drift-check the registry entry it uses against code ground truth, unlike simulate_walk and valid",
-      "swarm/loop_contract.py|security|validate_event enforces only workbook.waived-requires-gate-ref on the real path. The other EDGE_GUARDS (workbook.evidenc"
+      "swarm/loop_contract.py|security|evidence_attested re-reads evidence files at validate time (pathlib read_bytes after is_file), so a concurrent delete/pe",
+      "swarm/loop_contract.py|security|lifecycle.wait-kind proof is a public unkeyed hash of entity_id/event/wait_kind (wait_kind_proof is exported and contain",
+      "swarm/loop_contract.py|security|validate_event routes active/started -> evidence-attached through workbook.evidence-required, but evaluate_guard returns",
+      "swarm/workbook.py|security|Digest-format attestations are forgeable without any authoritative lookup, signature, or entity binding: evidence_attest"
     ],
     "incumbentOnly": [
-      ".muse-review-artifacts/shadow-1.json|pattern-consistency|.muse-review-artifacts/shadow-1.json is committed with a stale/contradictory verdict: panel score 4 capped for missing s",
-      "scripts/ts/orch_scorecard_v2.ts|security|orch_scorecard_v2.ts resolve(ROOT,'scripts',`${STEM}.py`) and existsSync check are TOCTOU / path-traversal-safe only if ",
-      "swarm/loop_contract.py|correctness|emit_transition is documented fail-open and wraps build+validate in `except Exception: _dropped+=1; return None`. The ne",
-      "swarm/loop_contract.py|correctness|simulate_walk greedy path reports status='terminal' when max_steps is exhausted at a terminal state via the final return",
-      "swarm/loop_contract.py|correctness|validate_event edge-guard lookup matches an edge when r['event'] is None OR ev.get('event') is None OR events equal: `(r",
-      "swarm/loop_contract.py|security|EDGE_GUARDS for workbook.evidence-required and lifecycle.wait-kind are still enforced only in simulate_walk, not in vali",
-      "swarm/loop_contract.py|security|Real-path enforcement added in validate_event covers only workbook.waived-requires-gate-ref; workbook.evidence-required ",
-      "tests/test_redact.py|test-quality|New timing tests still mask quadratic blowups: t_small is measured on small*reps (repetition changes cache/lexer state v"
+      ".muse-review-artifacts/shadow-3.json|pattern-consistency|shadow-3.json is committed as an empty {} placeholder with none of the verdict/score/findings schema the other artifacts",
+      "scripts/ts/orch_scorecard_v2.ts|correctness|The static import of passthrough at module top level runs before the try that emits the JSON E-DEP error; an import-time",
+      "swarm/loop_contract.py|correctness|validate_registry() can leak bare TypeError instead of SwarmError E_CONTRACT on malformed edge_guards: building (eg.get(",
+      "swarm/loop_contract.py|correctness|workbook.evidence-required is enforced in validate_event by delegating to evaluate_guard(state=to); evaluate_guard passe",
+      "swarm/loop_contract.py|runtime|evidence_attested() calls p.read_bytes() with no OSError handling after is_file(); a permission error or delete race rai",
+      "swarm/loop_contract.py|security|_gate_attested() is only a format check: any caller-invented '<gate>:<64 hex>' string (tests use 'quality:'+'ab'*32) or ",
+      "swarm/loop_contract.py|security|_wait_attested verifies only that evidence.digest equals wait_kind_proof(entity_id,event,wait_kind), but wait_kind_proof",
+      "swarm/loop_contract.py|security|evidence_attested accepts a digest-only mapping or bare 64-hex string with no path, file, signature, or entity binding, ",
+      "swarm/loop_contract.py|security|evidence_attested also passes for any string path to an existing file, and for a dict path with no digest, without bindi",
+      "swarm/loop_contract.py|security|evidence_attested() accepts any invented 64-hex string (the tests use 'ab'*32) and any existing file path: a mapping wit",
+      "swarm/loop_contract.py|security|wait_kind_proof() is an unkeyed sha256 of the public (entity_id, event, wait_kind) tuple and is exported; _wait_attested",
+      "swarm/workbook.py|correctness|validate_workbook_steps forwards gate_ref only when isinstance(..., str), dropping mapping attestations to None. _gate_a",
+      "tests/test_guard_seam.py|test-quality|The retained seam assertion still expects workbook.transition('active', 'waived-by-gate', gate_ref='gate-1') to succeed ",
+      "tests/test_redact.py|test-quality|The new linear-scaling guard still masks a quadratic blowup: with 4x input the bound t_big < t_small*8+0.1 allows ~0.1s "
     ]
   },
   "perLens": [
@@ -315,7 +343,7 @@
     },
     {
       "lens": "security",
-      "raised": 3,
+      "raised": 4,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -329,7 +357,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-187-8b453566ffc0",
+    "runId": "ci-swcstudiospace/swarm-187-05a6d7b049b0",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

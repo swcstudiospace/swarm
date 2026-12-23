@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -39,7 +40,13 @@ def reference_evaluate(guards_doc: dict, name: str, context: dict) -> dict:
         if context.get("state") not in spec["states"]:
             return {"guard": name, "verdict": "pass",
                     "reason": f"state {context.get('state')} does not require evidence"}
-        if context.get("evidence"):
+        ev = context.get("evidence") or {}
+        try:
+            ok = (isinstance(ev, dict) and ev.get("path") and ev.get("verifier_digest")
+                  and hashlib.sha256(Path(str(ev["path"])).read_bytes()).hexdigest() == ev["verifier_digest"])
+        except OSError:
+            ok = False
+        if ok:
             return {"guard": name, "verdict": "pass", "reason": "evidence present"}
         return {"guard": name, "verdict": "fail",
                 "reason": f"state {context.get('state')} requires evidence"}
@@ -64,10 +71,17 @@ def reference_evaluate(guards_doc: dict, name: str, context: dict) -> dict:
     raise AssertionError(f"corpus names a rule the reference layer cannot read: {rule}")
 
 
+def _attested() -> dict:
+    p = Path(__file__)
+    return {"path": str(p), "verifier_digest": hashlib.sha256(p.read_bytes()).hexdigest()}
+
+
 CORPUS = [
     ("workbook.evidence-required", {"state": "check-passed", "evidence": None}, "fail"),
-    ("workbook.evidence-required", {"state": "check-passed", "evidence": {"verifier_digest": "ab" * 32}}, "pass"),
-    ("workbook.evidence-required", {"state": "evidence-attached", "evidence": "x"}, "pass"),
+    ("workbook.evidence-required", {"state": "check-passed", "evidence": _attested()}, "pass"),
+    ("workbook.evidence-required", {"state": "check-passed", "evidence": {"verifier_digest": "ab" * 32}}, "fail"),
+    ("workbook.evidence-required", {"state": "evidence-attached", "evidence": "x"}, "fail"),
+    ("workbook.evidence-required", {"state": "evidence-attached", "evidence": _attested()}, "pass"),
     ("workbook.evidence-required", {"state": "started", "evidence": None}, "pass"),
     ("workbook.evidence-required", {"state": "check-failed", "evidence": None}, "pass"),
     ("workbook.sequential-order", {"state": "check-passed", "prior_states": []}, "pass"),
@@ -146,7 +160,7 @@ def test_cited_guard_is_enforced_when_the_step_is_recorded():
         validate_workbook_steps(bogus, {}, digest="d" * 8)
     assert "unknown guard" in str(ei.value)
 
-    ok = [{"step_id": "s1", "state": "check-passed", "evidence": {"verifier_digest": "ab" * 32},
+    ok = [{"step_id": "s1", "state": "check-passed", "evidence": _attested(),
            "guards": ["workbook.evidence-required", "workbook.sequential-order"]}]
     merged = validate_workbook_steps(ok, {}, digest="d" * 8)
     assert merged["d" * 8 + ":s1"]["guards"] == [

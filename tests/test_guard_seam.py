@@ -21,12 +21,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
 from swarm import loop_contract
 from swarm import workbook
 from swarm.errors import ErrorCode, SwarmError
+
+
+def _attested() -> dict:
+    p = Path(__file__)
+    return {"path": str(p), "verifier_digest": hashlib.sha256(p.read_bytes()).hexdigest()}
 
 
 def _both_layers(name: str, ctx: dict) -> dict:
@@ -42,7 +48,8 @@ def _both_layers(name: str, ctx: dict) -> dict:
 # --- spec'd guards: agree/refuse identically across layers --------------------
 
 def test_workbook_evidence_required_agree_and_refuse_identically():
-    agree = _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": {"verifier_digest": "ab" * 32}})
+    agree = _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": _attested()})
+    assert _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": {"verifier_digest": "ab" * 32}})["verdict"] == "fail"
     assert _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": "run.log"})["verdict"] == "fail"
     assert agree["verdict"] == "pass"
     refuse = _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": None})
@@ -95,7 +102,10 @@ def test_waived_seam_and_enforcement_agree_on_the_outcome():
     with pytest.raises(SwarmError) as excinfo:
         workbook.transition("active", "waived-by-gate")
     assert excinfo.value.code == ErrorCode.E_CONTRACT
-    assert workbook.transition("active", "waived-by-gate", gate_ref="gate-1") == "waived-by-gate"
+    with pytest.raises(SwarmError):
+        workbook.transition("active", "waived-by-gate", gate_ref="gate-1")
+    assert workbook.transition("active", "waived-by-gate",
+                               gate_ref=loop_contract.mint_gate_attestation("quality", "waive")) == "waived-by-gate"
 
 
 def test_real_emit_and_validate_refuse_waive_without_gate_ref():
@@ -118,10 +128,11 @@ def test_real_emit_and_validate_refuse_waive_without_gate_ref():
         with pytest.raises(SwarmError) as excinfo:
             loop_contract.validate_event(ev)
         assert excinfo.value.code == ErrorCode.E_CONTRACT
+        _gate = loop_contract.mint_gate_attestation("quality", "waive", "s1")
         gated = loop_contract.emit_transition(
             table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
-            frm="active", to="waived-by-gate", gate_ref="quality:" + "ab" * 32)
-        assert gated is not None and gated["gate_ref"] == "quality:" + "ab" * 32 and len(captured) == 1
+            frm="active", to="waived-by-gate", gate_ref=_gate)
+        assert gated is not None and gated["gate_ref"] == _gate and len(captured) == 1
         loop_contract.validate_event(gated)
     finally:
         loop_contract.set_sink(None)
@@ -143,7 +154,7 @@ def test_real_validate_refuses_evidence_and_wait_kind_guards():
         loop_contract.validate_event(spoofed)
     with_ev = loop_contract.build_transition_event(
         table="swarm.workbook", entity_kind="workbook-step", entity_id="s1",
-        frm="active", to="check-passed", evidence={"verifier_digest": "ab" * 32})
+        frm="active", to="check-passed", evidence=_attested())
     loop_contract.validate_event(with_ev)
     no_kind = loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="r1",
@@ -171,7 +182,7 @@ def test_real_validate_refuses_evidence_and_wait_kind_guards():
 def test_greedy_walk_truncated_at_cap_and_skipped_blocked_edges():
     # F-10: cap exhaustion at a non-terminal state is "truncated", not
     # terminal/incomplete; rerouted-around blocked edges are recorded.
-    capped = loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": "x"}, max_steps=1)
+    capped = loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": _attested()}, max_steps=1)
     assert capped["status"] == "truncated"
     rerouted = loop_contract.simulate_walk("swarm.workbook", "active", {})
     assert rerouted["status"] == "blocked"
@@ -373,7 +384,7 @@ def test_greedy_walk_reroutes_around_blocked_first_successor(monkeypatch):
 
 
 def test_greedy_walk_allows_revisiting_states():
-    result = loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": "x"})
+    result = loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": _attested()})
     assert result["status"] == "terminal"
     assert result["path"].count("active") >= 2
     assert len(result["guards"]) == len(result["path"]) - 1

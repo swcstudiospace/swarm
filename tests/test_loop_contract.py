@@ -8,6 +8,9 @@ hosted evaluation), it plugs into this same walk.
 """
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 import pytest
 
 from swarm import fsm_map, loop_contract
@@ -15,6 +18,11 @@ from swarm.errors import SwarmError
 from swarm.phase_state_store import PhaseStateStore
 from swarm.taskstore import TaskStore
 from swarm.workbook import validate_workbook_steps
+
+
+def _attested():
+    p = Path(__file__)
+    return {"path": str(p), "verifier_digest": hashlib.sha256(p.read_bytes()).hexdigest()}
 
 
 def _wait_ev(entity_id, event, kind):
@@ -99,8 +107,8 @@ def test_envelope_walk_every_transition_of_every_table():
             for frm, to in pairs:
                 ev = loop_contract.build_transition_event(
                     table=table_id, entity_kind="probe", entity_id="walk", frm=frm, to=to,
-                    evidence={"verifier_digest": "ab" * 32},
-                    gate_ref="quality:" + "ab" * 32 if to == "waived-by-gate" else None)
+                    evidence=_attested(),
+                    gate_ref=loop_contract.mint_gate_attestation("quality", "waive", "walk") if to == "waived-by-gate" else None)
                 loop_contract.validate_event(ev, doc)
                 walked += 1
         elif entry["kind"] == "state-pairs":
