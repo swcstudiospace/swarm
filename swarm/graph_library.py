@@ -202,7 +202,7 @@ def _normalize_mix(archetype_mix: Mapping[str, int] | Counter[str] | list[str] |
                     f"similarity: archetype_mix count for {_safe_repr(key)} must be at most {_MAX_COUNT}"
                 )
         return mix
-    if isinstance(archetype_mix, (str, bytes)) or not isinstance(archetype_mix, Iterable):
+    if isinstance(archetype_mix, (str, bytes)) or not isinstance(archetype_mix, (list, tuple)):
         raise PriorGraphInputError(
             f"similarity: archetype_mix must be a mapping or sequence, got {type(archetype_mix).__name__}"
         )
@@ -937,7 +937,7 @@ class PriorGraphClient:
             if not math.isfinite(score):
                 raise PriorGraphRecordError(f"similarity: hit score must be finite, got {_safe_repr(hit.score)}")
             expected = _score(mix, lo, hi, validated_shape)
-            if score != expected:
+            if not math.isclose(score, expected, rel_tol=1e-6, abs_tol=1e-9):
                 raise PriorGraphRecordError(
                     f"similarity: hit score {_safe_repr(score)} does not match recomputed score {_safe_repr(expected)} for source {_safe_repr(validated_shape.source)}"
                 )

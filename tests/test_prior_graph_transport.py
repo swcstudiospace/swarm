@@ -187,6 +187,38 @@ def test_forged_transport_score_refused():
         PriorGraphClient(Forged()).find_nearest({"req": 2, "design": 1, "code": 3}, "m")
 
 
+def test_similarity_mix_rejects_non_sequence_iterables_including_forged_requests():
+    # Sets/generators are not Mapping/list/tuple: rejected at construction,
+    # via find_template, and via a forged request bypassing __post_init__
+    # (a generator must raise typed E-INPUT, never be silently exhausted).
+    from swarm.graph_library import find_template
+
+    for mix in ({"req"}, frozenset({"req"}), (t for t in ["req"])):
+        with pytest.raises(PriorGraphInputError):
+            PriorGraphSimilarityRequest(mix, "s")
+        with pytest.raises(PriorGraphInputError):
+            find_template(mix, "s", [])
+    forged = object.__new__(PriorGraphSimilarityRequest)
+    object.__setattr__(forged, "archetype_mix", (t for t in ["req"]))
+    object.__setattr__(forged, "size_band", "s")
+    object.__setattr__(forged, "limit", None)
+    with pytest.raises(PriorGraphInputError):
+        _fixture().similarity(forged)
+    with pytest.raises(PriorGraphInputError):
+        PriorGraphClient(_fixture()).similarity(forged)
+
+
+def test_wire_score_within_tolerance_accepted_and_recomputed():
+    shape = _shape("ok", ["req.spec"])  # expected 0.6 for {"req": 1}/"s"
+    class SlightlyOff:
+        def similarity(self, request):
+            return PriorGraphSimilarityResponse(
+                ranked=(PriorGraphSimilarity(shape=shape, score=0.6 * (1 + 1e-7)),)
+            )
+    ranked = PriorGraphClient(SlightlyOff()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s")).ranked
+    assert ranked[0].score == pytest.approx(0.6, rel=1e-9)
+
+
 def test_transport_limit_and_max_enforced():
     shape = _shape("ok", ["req.spec"])
     class OverLimit:
