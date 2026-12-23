@@ -539,6 +539,23 @@ def test_fresh_alias_stage_and_digest_plant_and_same_stage_hold_removal_fenced(s
     assert again["verdict"] == "passed_with_recorded_debt"
 
 
+def test_f56_transition_to_executing_rejects_caller_supplied_held_hold(store):
+    store.put_phase_state({"phase_id": "9", "stage": "planned", "verdict": "not_run",
+                           "correlation_id": "seed"})
+    with pytest.raises(SwarmError) as ei:
+        store.transition_phase("9", "executing", correlation_id="c1",
+                               holds=[{"kind": "held"}])
+    assert ei.value.code is ErrorCode.E_CONTRACT
+    assert ei.value.details.get("field") == "holds"
+    assert store.get_phase_state("9")["stage"] == "planned"
+
+
+def test_f57_same_stage_put_fence_tolerates_none_state(store):
+    existing = {"stage": "undiscussed", "verdict": "not_run", "evidence": {},
+                "holds": [], "awaiting": None, "debt": [], "correlation_id": "c1"}
+    PhaseStateStore._check_put_fence(existing, "undiscussed", "not_run")
+
+
 def test_new_transition_preserves_unflushed_pending_event(store, monkeypatch):
     from swarm import loop_contract
 

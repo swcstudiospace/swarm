@@ -496,21 +496,22 @@ class PhaseStateStore:
             # unit-state updates — apply_verdict rebuilds evidence
             # from its own parameters, so they cannot be inherited
             # into a verdict row.
-            if list(state.get("debt") or []) != list(existing.get("debt") or []):
-                raise SwarmError(
-                    ErrorCode.E_POLICY,
-                    "raw put cannot plant/change debt; verdict debt is "
-                    "owned by apply_verdict", field="debt")
-            if state.get("awaiting") != existing.get("awaiting"):
-                raise SwarmError(
-                    ErrorCode.E_POLICY,
-                    "raw put cannot plant/change awaiting; verdict "
-                    "awaiting is owned by apply_verdict", field="awaiting")
-            if list(state.get("holds") or []) != list(existing.get("holds") or []):
-                raise SwarmError(
-                    ErrorCode.E_POLICY,
-                    "raw put cannot plant/change holds; holds are owned "
-                    "by transition_phase/apply_verdict", field="holds")
+            if state is not None:
+                if list(state.get("debt") or []) != list(existing.get("debt") or []):
+                    raise SwarmError(
+                        ErrorCode.E_POLICY,
+                        "raw put cannot plant/change debt; verdict debt is "
+                        "owned by apply_verdict", field="debt")
+                if state.get("awaiting") != existing.get("awaiting"):
+                    raise SwarmError(
+                        ErrorCode.E_POLICY,
+                        "raw put cannot plant/change awaiting; verdict "
+                        "awaiting is owned by apply_verdict", field="awaiting")
+                if list(state.get("holds") or []) != list(existing.get("holds") or []):
+                    raise SwarmError(
+                        ErrorCode.E_POLICY,
+                        "raw put cannot plant/change holds; holds are owned "
+                        "by transition_phase/apply_verdict", field="holds")
             return
         if mapped is not None and _existing_stage == mapped:
             raise SwarmError(
@@ -1106,8 +1107,6 @@ class PhaseStateStore:
                 if (from_state, to_stage) not in LEGAL_TRANSITIONS:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"illegal transition {from_state} -> {to_stage}", field="to_stage")
-                holds = current.get("holds") or []
-                hold_kinds = {h.get("kind") for h in holds}
                 if from_state in ("blocked_hold", "conflict_hold") and not ruling_ref:
                     raise SwarmError(ErrorCode.E_CONTRACT, "leaving hold requires ruling_ref", field="ruling_ref")
                 # F37: a ruling_ref is only meaningful on a hold exit;
@@ -1117,10 +1116,12 @@ class PhaseStateStore:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      "ruling_ref is only accepted when leaving a hold",
                                      field="ruling_ref")
-                if to_stage == "executing" and hold_kinds & {"held", "blocked_hold", "conflict_hold"}:
-                    raise SwarmError(ErrorCode.E_CONTRACT, "held phase is never runnable", field="holds")
                 nxt = dict(current)
                 nxt.update(fields)
+                if to_stage == "executing" and {
+                        h.get("kind") for h in (nxt.get("holds") or [])
+                        if isinstance(h, dict)} & {"held", "blocked_hold", "conflict_hold"}:
+                    raise SwarmError(ErrorCode.E_CONTRACT, "held phase is never runnable", field="holds")
                 nxt["phase_id"] = phase_id
                 nxt["correlation_id"] = correlation_id
                 nxt["stage"] = to_stage

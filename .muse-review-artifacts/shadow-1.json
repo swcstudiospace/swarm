@@ -1,6 +1,6 @@
 {
   "status": "removed-incomplete-artifact",
   "shard": "shadow-1",
-  "preservedProvenance": {"briefHash": "ebbc4629...", "headSha": "70a16dc7..."},
-  "note": "F52: this shard's prior verdict was incomplete (claude stage failed) and is tombstoned rather than left as valid review evidence, consistent with shadow-2..7. The removed content carried a non-empty signature and ember/adversary stage runs (claude failed) — the earlier note here inaccurately claimed an empty signature and missing ember/claude/adversary stages. Its prior briefHash/headSha are preserved above as the prefixes recorded for the removed content (ebbc4629.../70a16dc7...; full values are not recoverable from the removed copy in this tree). Regenerate a signed complete artifact via the review driver bound to the current headSha/briefHash. No verdict is claimed here."
+  "preservedProvenance": {"briefHash": "ebbc4629be978be22682d9e24620752ec949a17fde7dd69651e1f98aac6ba17b", "headSha": "70a16dc710786eccc7ddb8b862a8f13a4fca11bb"},
+  "note": "F52/F58/F59: this shard's prior verdict was incomplete (claude and adversary stages failed) and is tombstoned rather than left as valid review evidence, consistent with shadow-2..7. The removed content carried signature a171b89488ef5402f573813fa8b0affdb83427dc32756f7eb2c0004e8f76122d and stageRuns for ember (ran), claude (failed) and adversary (failed). Its prior briefHash/headSha are preserved in full above. Regenerate a signed complete artifact via the review driver bound to the current headSha/briefHash. No verdict is claimed here."
 }
