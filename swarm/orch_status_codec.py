@@ -622,8 +622,11 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         for row in rows_value:
             _finite_at(row, 4)
     if history_task is not None:
-        for value in history_task.values():
-            _finite_at(value, 3)
+        # Whole task object at wire depth 2 (values at 3), one walk
+        # matching _has_non_string_key(task_row, 2) above, the Rust
+        # task-at-2/values-at-3 checks, and the final _check_i64 walk
+        # from the request root, so boundary-depth faults agree.
+        _finite_at(history_task, 2)
     for row in transitions_value:
         _finite_at(row, 3)
     return {

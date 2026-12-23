@@ -436,10 +436,12 @@ fn encode_reply(reply: &Reply) -> String {
 pub fn orch_status_invoke(input: &[u8]) -> Result<Vec<u8>, SeamError> {
     let text = std::str::from_utf8(input)
         .map_err(|_| SeamError::new(ErrorCode::Input, "request is not valid UTF-8"))?;
-    // Unknown top-level fields are ignored entirely on this path too
-    // (duplicate keys, excess depth and oversize ints in them included);
-    // known-field faults still reject, via the parser here and the scoped
-    // wire checks in orch_status_reply.
+    // Unknown top-level fields are ignored on this path too (duplicate
+    // keys and oversize ints in them included), but excess depth still
+    // rejects: the parser bounds every value, unknown included, so deep
+    // nesting is invalid JSON instead of a stack overflow. Known-field
+    // faults still reject, via the parser here and the scoped wire
+    // checks in orch_status_reply.
     let request = parse_json_request(text)?;
     let reply = orch_status_reply(&request)?;
     Ok(encode_reply(&reply).into_bytes())
@@ -836,6 +838,40 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
             return Err(nonfinite_error());
         }
     }
+    // Parallel int vectors must match event_walls exactly (lanes in order,
+    // per-lane lengths), and every wall triple must agree, both before the
+    // row finite checks below and before anything is written: Python
+    // _request_value reports wall faults (duplicate lane, non-finite)
+    // ahead of row finite faults, so a wall-triple fault combined with a
+    // row fault reports invalid JSON first, not halfway through rendering.
+    if request.event_walls_is_int.len() != request.event_walls.len()
+        || request.event_walls_int.len() != request.event_walls.len()
+        || request
+            .event_walls
+            .iter()
+            .zip(&request.event_walls_is_int)
+            .zip(&request.event_walls_int)
+            .any(|(((lane, walls), (flag_lane, flags)), (int_lane, ints))| {
+                lane != flag_lane || lane != int_lane || flags.len() != walls.len() || ints.len() != walls.len()
+            })
+    {
+        return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
+    }
+    wall_text_int(
+        request.now_wall,
+        request.now_wall_is_int,
+        request.now_wall_int,
+    )?;
+    for (((_lane, walls), (_flag_lane, flags)), (_int_lane, ints)) in request
+        .event_walls
+        .iter()
+        .zip(&request.event_walls_is_int)
+        .zip(&request.event_walls_int)
+    {
+        for ((wall, was_int), int_value) in walls.iter().zip(flags.iter()).zip(ints.iter()) {
+            wall_text_int(*wall, *was_int, *int_value)?;
+        }
+    }
     for row in request.tasks {
         ensure_finite_at(row, 2)?;
     }
@@ -853,22 +889,6 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
         for row in history.transitions {
             ensure_finite_at(row, 3)?;
         }
-    }
-    // Parallel int vectors must match event_walls exactly (lanes in order,
-    // per-lane lengths), validated before anything is written so the render
-    // loop below can zip them directly instead of re-looking-up by index.
-    if request.event_walls_is_int.len() != request.event_walls.len()
-        || request.event_walls_int.len() != request.event_walls.len()
-        || request
-            .event_walls
-            .iter()
-            .zip(&request.event_walls_is_int)
-            .zip(&request.event_walls_int)
-            .any(|(((lane, walls), (flag_lane, flags)), (int_lane, ints))| {
-                lane != flag_lane || lane != int_lane || flags.len() != walls.len() || ints.len() != walls.len()
-            })
-    {
-        return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
     }
     let mut out = String::from("{");
     let mut first = true;
@@ -1846,9 +1866,20 @@ mod tests {
             let trimmed = base.trim_end();
             format!("{}, {extra}}}", &trimmed[..trimmed.len() - 1])
         };
-        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        let deep = format!("{}1{}", "[".repeat(100), "]".repeat(100));
         let text = inject(&format!("\"extra\": 1e999, \"extra\": {deep}, \"extra\": 99999999999999999999999"));
         orch_status_invoke(text.as_bytes()).map_err(message)?;
+        // Excess depth in an unknown field still rejects (bounded parse,
+        // no stack overflow), however deep it is nested.
+        for nesting in [200usize, 100_000] {
+            let too_deep = format!("{}1{}", "[".repeat(nesting), "]".repeat(nesting));
+            let text = inject(&format!("\"extra\": {too_deep}"));
+            assert_eq!(
+                message(orch_status_invoke(text.as_bytes()).err().ok_or("expected an error")?),
+                "E-INPUT: invalid JSON",
+                "{nesting} nested arrays in an unknown field"
+            );
+        }
         for extra in [
             "\"mode\": \"list\"".to_string(),
             "\"now_wall\": 1e999".to_string(),
@@ -1896,6 +1927,84 @@ mod tests {
         assert_eq!(
             message(encode_request(&typed).err().ok_or("expected an error")?),
             "E-INPUT: request contains a non-finite number"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wall_triple_fault_beats_row_nonfinite_on_encode() -> TestResult {
+        let nan_rows: &'static [Json] =
+            Box::leak(vec![Json::Obj(cols(&[("n", Json::Float(f64::NAN))]))].into_boxed_slice());
+        let mut typed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
+            .map_err(message)?;
+        typed.tasks = nan_rows;
+        typed.now_wall = 5.5;
+        typed.now_wall_is_int = true;
+        typed.now_wall_int = None;
+        assert_eq!(
+            message(encode_request(&typed).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
+        );
+        typed.now_wall = 0.0;
+        typed.now_wall_is_int = false;
+        typed.event_walls = vec![("T-A".to_string(), vec![5.5])];
+        typed.event_walls_is_int = vec![("T-A".to_string(), vec![true])];
+        typed.event_walls_int = vec![("T-A".to_string(), vec![None])];
+        assert_eq!(
+            message(encode_request(&typed).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
+        );
+        typed.event_walls_is_int = Vec::new();
+        typed.event_walls_int = Vec::new();
+        assert_eq!(
+            message(encode_request(&typed).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_task_depth_boundary_on_encode() -> TestResult {
+        fn nested(layers: usize, leaf: Json) -> Json {
+            let mut value = leaf;
+            for _ in 0..layers {
+                value = Json::Arr(vec![value]);
+            }
+            value
+        }
+        let history = Json::Obj(cols(&[
+            ("task_id", jstr("T-A")),
+            ("task", Json::Null),
+            ("transitions", Json::Arr(Vec::new())),
+        ]));
+        let mut typed = decode_request(&request("history", Vec::new(), Vec::new(), history))
+            .map_err(message)?;
+        // Task object depth 2, its "n" value depth 3: 125 arrays put the
+        // scalar at 128 (accepted), 126 at 129 (invalid JSON).
+        for (layers, ok) in [(125usize, true), (126usize, false)] {
+            let fields: &'static [(String, Json)] =
+                Box::leak(vec![("n".to_string(), nested(layers, Json::Int(1)))].into_boxed_slice());
+            typed.history = Some(HistoryRequest {
+                task_id: "T-A",
+                task: Some(fields),
+                transitions: &[],
+            });
+            assert_eq!(encode_request(&typed).is_ok(), ok, "{layers} layers");
+        }
+        let dup = Json::Obj(vec![
+            ("k".to_string(), Json::Int(1)),
+            ("k".to_string(), Json::Int(2)),
+        ]);
+        let fields: &'static [(String, Json)] =
+            Box::leak(vec![("n".to_string(), nested(125, dup))].into_boxed_slice());
+        typed.history = Some(HistoryRequest {
+            task_id: "T-A",
+            task: Some(fields),
+            transitions: &[],
+        });
+        assert_eq!(
+            message(encode_request(&typed).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
         );
         Ok(())
     }

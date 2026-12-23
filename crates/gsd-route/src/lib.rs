@@ -235,9 +235,10 @@ pub(crate) fn parse_json_no_duplicates(text: &str) -> Result<Json, SeamError> {
 }
 
 /// Parses a request for the invoke bytes path: unknown top-level fields are
-/// ignored entirely (duplicate keys, depth over the limit and oversize
-/// integers in them do not fault), while known-field values keep the usual
-/// depth limit and oversize refusal. Non-object texts keep the strict parse.
+/// ignored (duplicate keys and oversize integers in them do not fault), but
+/// every value, known or unknown, keeps the usual depth limit, so a deeply
+/// nested unknown value is invalid JSON rather than a stack overflow.
+/// Non-object texts keep the strict parse.
 pub(crate) fn parse_json_request(text: &str) -> Result<Json, SeamError> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
@@ -395,9 +396,9 @@ impl Parser<'_> {
     }
 
     /// The top-level request object for [`parse_json_request`]: every entry
-    /// is preserved, known values are depth-bounded and oversize-refused,
-    /// unknown values are parsed without those limits and their overflow
-    /// discarded (their faults are ignored entirely downstream).
+    /// is preserved and depth-bounded (the parser's recursion stays within
+    /// `MAX_JSON_DEPTH` for unknown values too); oversize integers fault
+    /// only in known values, unknown overflow being discarded downstream.
     fn request_object(&mut self) -> Option<Json> {
         self.eat(b'{')?;
         let mut fields: Vec<(String, Json)> = Vec::new();
@@ -412,11 +413,7 @@ impl Parser<'_> {
             self.eat(b':')?;
             let known = is_known_request_field(&key);
             let saved_overflow = self.overflowed;
-            if !known {
-                self.depth_limit = usize::MAX;
-            }
             let value = self.value(1)?;
-            self.depth_limit = MAX_JSON_DEPTH;
             if known {
                 if self.overflowed && !saved_overflow {
                     return None;

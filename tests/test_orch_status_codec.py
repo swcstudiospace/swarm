@@ -753,3 +753,35 @@ def test_encode_validation_order_and_nonfinite_message_match_rust():
     with pytest.raises(OrchStatusCodecError) as excinfo:
         encode_request(bad)
     assert str(excinfo.value) == "E-INPUT: invalid JSON"
+
+
+def test_encode_history_task_depth_boundary_matches_guest():
+    def nested(layers, leaf):
+        value = leaf
+        for _ in range(layers):
+            value = [value]
+        return value
+
+    history_base = decode_request(HISTORY_REQUEST)
+
+    def with_task(task):
+        return OrchStatusRequest(
+            **{
+                **history_base.__dict__,
+                "history": HistoryRequest(task_id="T-A", task=task, transitions=()),
+            }
+        )
+
+    # History task object is depth 2, its "n" value depth 3: 125 nested
+    # lists put the scalar at 128 (accepted), 126 at 129 (invalid JSON);
+    # an empty dict at 128 is accepted, at 129 is not.
+    encode_request(with_task({"n": nested(125, 1)}))
+    encode_request(with_task({"n": nested(125, {})}))
+    for task in (
+        {"n": nested(126, 1)},
+        {"n": nested(126, {})},
+        {"n": nested(125, {1: "x"})},
+    ):
+        with pytest.raises(OrchStatusCodecError) as excinfo:
+            encode_request(with_task(task))
+        assert str(excinfo.value) == "E-INPUT: invalid JSON"
