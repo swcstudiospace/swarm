@@ -335,19 +335,93 @@ def _json_array_element_spans(text: str, start: int) -> list[tuple[int, int]]:
 _WORKBOOK_BACKFILL_MAX_BYTES = 16 * 1024 * 1024
 
 
-def _any_symlinked_prefix(path: Path) -> bool:
+def _any_symlinked_prefix(path: Path, stop_at: Path | None = None) -> bool:
     """True if any component of ``path`` (lexically absolute) is a symlink.
 
     Checked on the unresolved path: resolving first would collapse a
     symlinked directory component into its target and hide the escape.
+    When ``stop_at`` is given, only components strictly below it are
+    checked: ancestors at or above the caller-named root (e.g. a
+    symlinked system ``/tmp`` above the directory the caller named)
+    are not an escape from that root and are ignored.
     """
     absolute = Path(os.path.abspath(path))
+    if stop_at is not None:
+        stop = Path(os.path.abspath(stop_at))
+        try:
+            relative = absolute.relative_to(stop)
+        except ValueError:
+            relative = Path(*absolute.parts[1:])
+            stop = Path(absolute.anchor)
+        prefix = stop
+        for part in relative.parts:
+            prefix = prefix / part
+            if prefix.is_symlink():
+                return True
+        return False
     prefix = Path(absolute.anchor)
     for part in absolute.parts[1:]:
         prefix = prefix / part
         if prefix.is_symlink():
             return True
     return False
+
+
+def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
+    """Open ``source`` by dirfd chain from ``stop_at``, refusing symlinks below it.
+
+    Each directory component below ``stop_at`` is opened relative to the
+    previous directory fd with ``O_NOFOLLOW|O_DIRECTORY`` and the final
+    file with ``O_NOFOLLOW``, so swapping an intermediate directory for
+    a symlink after any pathname check cannot redirect the read: the
+    opened directory inodes are pinned and a swapped-in symlink fails
+    with ``ELOOP``. Components at or above ``stop_at`` are the
+    caller-named root's own ancestors and are traversed as named.
+    Returns the file fd, or ``None`` when traversal/open fails.
+    """
+    absolute = Path(os.path.abspath(source))
+    stop = Path(os.path.abspath(stop_at))
+    try:
+        relative = absolute.relative_to(stop)
+    except ValueError:
+        return None
+    if not relative.parts:
+        return None
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    dir_fds: list[int] = []
+    file_fd = -1
+    try:
+        current_fd = os.open(stop, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        dir_fds.append(current_fd)
+        for part in relative.parts[:-1]:
+            next_fd = os.open(part, dir_flags, dir_fd=current_fd)
+            dir_fds.append(next_fd)
+            current_fd = next_fd
+        file_fd = os.open(
+            relative.parts[-1],
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=current_fd,
+        )
+        return file_fd
+    except OSError:
+        if file_fd != -1:
+            try:
+                os.close(file_fd)
+            except OSError:
+                pass
+        return None
+    finally:
+        for fd in dir_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def backfill_depends_on_file(path: Any) -> bool:
@@ -376,14 +450,19 @@ def backfill_depends_on_file(path: Any) -> bool:
     # Keep the allowed root lexical (unresolved): resolving it would
     # collapse a symlinked directory component (e.g. linkdir -> /outside)
     # into its target, making the resolved file look contained.
-    if _any_symlinked_prefix(Path(os.path.abspath(target)).parent):
+    _allowed_parent = Path(os.path.abspath(target)).parent
+    if _any_symlinked_prefix(_allowed_parent, stop_at=_allowed_parent.parent):
         raise SwarmError(
             ErrorCode.E_INPUT,
             f"cannot backfill workbook {target}: path traverses a symlinked directory",
         )
     try:
         write_target = target.resolve()
-        allowed_root = Path(os.path.abspath(target)).parent
+        # Resolve the allowed root only after the symlink check above has
+        # refused a symlinked parent itself: resolving now collapses only
+        # ancestors above the caller-named directory (e.g. /tmp -> /private/tmp),
+        # which are not an escape from that directory.
+        allowed_root = _allowed_parent.resolve()
     except (OSError, RuntimeError) as exc:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
@@ -447,7 +526,7 @@ def backfill_depends_on_file(path: Any) -> bool:
             except OSError:
                 pass
     mode = stat.S_IMODE(info.st_mode)
-    identity = (info.st_dev, info.st_ino)
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     steps = doc.get("steps") if isinstance(doc, dict) else doc
     if not isinstance(steps, list):
         raise SwarmError(
@@ -504,7 +583,7 @@ def backfill_depends_on_file(path: Any) -> bool:
         current = write_target.lstat()
         if (
             not stat.S_ISREG(current.st_mode)
-            or (current.st_dev, current.st_ino) != identity
+            or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns) != identity
             or (write_target != allowed_root and allowed_root not in write_target.parents)
         ):
             raise SwarmError(
@@ -551,7 +630,7 @@ def backfill_depends_on_file(path: Any) -> bool:
         current = os.stat(write_target.name, dir_fd=dir_fd, follow_symlinks=False)
         if (
             not stat.S_ISREG(current.st_mode)
-            or (current.st_dev, current.st_ino) != identity
+            or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns) != identity
         ):
             raise SwarmError(
                 ErrorCode.E_INPUT,
@@ -600,12 +679,16 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
     potentially sensitive content and do not log them verbatim for
     untrusted inputs.
     """
-    files: list[Path] = []
+    files: list[tuple[Path, Path]] = []
     for raw in paths:
         candidate = Path(raw)
-        if candidate.is_symlink() or _any_symlinked_prefix(candidate):
+        if candidate.is_symlink():
             continue
+        absolute = Path(os.path.abspath(candidate))
         if candidate.is_dir():
+            stop_at = absolute.parent
+            if _any_symlinked_prefix(absolute, stop_at=stop_at):
+                continue
             walked: list[Path] = []
             for root, dirs, names in os.walk(candidate, followlinks=False):
                 root_path = Path(root)
@@ -622,41 +705,36 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
                     except OSError:
                         continue
                     walked.append(p)
-            files.extend(sorted(walked))
+            files.extend((p, stop_at) for p in sorted(walked))
         else:
-            files.append(candidate)
+            files.append((candidate, absolute.parent.parent))
     candidates: list[dict[str, Any]] = []
-    for source in files:
-        # Re-check immediately before reading: an explicitly passed path gets
-        # the same symlink/regular-file gate as a walked file, and O_NOFOLLOW
-        # plus the fstat check close the swap-after-check window so a FIFO,
-        # device, or swapped-in symlink is skipped instead of blocking.
+    for source, stop_at in files:
+        # Open by dirfd chain pinned below stop_at (O_NOFOLLOW per
+        # component): no pathname check-then-open window remains, so a
+        # swapped-in symlinked intermediate directory or file fails
+        # closed and is skipped instead of redirecting the read.
+        fd = _open_no_symlink_traversal(source, stop_at)
+        if fd is None:
+            continue
         try:
-            if source.is_symlink() or _any_symlinked_prefix(source):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _WORKBOOK_BACKFILL_MAX_BYTES:
                 continue
-            if not stat.S_ISREG(source.lstat().st_mode):
-                continue
-            flags = (
-                os.O_RDONLY
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_NONBLOCK", 0)
-            )
-            fd = os.open(source, flags)
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_size > _WORKBOOK_BACKFILL_MAX_BYTES:
-                    continue
-                with os.fdopen(fd, "rb") as handle:
-                    fd = -1
-                    raw = handle.read(_WORKBOOK_BACKFILL_MAX_BYTES + 1)
-            finally:
-                if fd != -1:
-                    os.close(fd)
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                raw = handle.read(_WORKBOOK_BACKFILL_MAX_BYTES + 1)
             if len(raw) > _WORKBOOK_BACKFILL_MAX_BYTES:
                 continue
             text = raw.decode("utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        finally:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         for lineno, line in enumerate(text.splitlines(), start=1):
             match = _DEPENDENCY_PROSE.search(line)
             if match:

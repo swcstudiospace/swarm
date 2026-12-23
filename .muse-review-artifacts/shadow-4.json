@@ -1,0 +1,310 @@
+{
+  "briefHash": "24eb2a76138194df9635183c50f12641bf21c21c1f260a82d671d80871dd3c97",
+  "verdict": {
+    "briefHash": "24eb2a76138194df9635183c50f12641bf21c21c1f260a82d671d80871dd3c97",
+    "repo": "swcstudiospace/swarm",
+    "pr": 188,
+    "headSha": "a4cceef0221c7ea70b9e19a7edcb95813ed046c6",
+    "round": 4,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "a4cceef0221c7ea70b9e19a7edcb95813ed046c6",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "backfill_depends_on_file TOCTOU: containment and symlinked-prefix checks run on the lexical/resolved path, but the subsequent open of the resolved path uses O_NOFOLLOW only for the final component, so",
+        "body": "backfill_depends_on_file TOCTOU: containment and symlinked-prefix checks run on the lexical/resolved path, but the subsequent open of the resolved path uses O_NOFOLLOW only for the final component, so a swapped intermediate directory component redirects the read, captured inode identity, and dirfd-pinned rename to a file outside the named directory.\n\nChain: 1) Victim calls backfill_depends_on_file(path) for a workbook in an attacker-influenced directory tree. 2) _any_symlinked_prefix(parent), resolve() containment against the lexical parent, and lstat pass at check time. 3) Before os.open(write_target), attacker with write access to an ancestor replaces an intermediate component with a symlink to an outside directory containing a same-basename workbook JSON missing depends_on. 4) os.open follows intermediate symlinks (O_NOFOLLOW protects only the final component), fstat captures the outside file's inode as the expected identity, and the strict parse/insertion operates on outside content. 5) Later re-resolve, dirfd identity, and rename checks all compare against that captured outside inode/location, so they pass. 6) os.rename inside the redirected dirfd replaces the outside file with the backfilled content, overwriting a file the containment check was meant to exclude.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: backfill uses dirfd-pinned rename and identity checks after open, but no dirfd-anchored open or revalidation of intermediate components before the initial open that captures the trusted inode\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "a4cceef0221c7ea70b9e19a7edcb95813ed046c6",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "find_dependency_prose_candidates has the same intermediate-component race and additionally lacks the resolved-containment check used by backfill, so a path swap (or planted hardlink) to an outside tex",
+        "body": "find_dependency_prose_candidates has the same intermediate-component race and additionally lacks the resolved-containment check used by backfill, so a path swap (or planted hardlink) to an outside text file causes its matching lines to be returned to the caller/report.\n\nChain: 1) Victim scans a directory tree supplied/planted by an attacker for dependency prose. 2) Symlinked-prefix, is_symlink, and lstat-regular checks pass for a candidate file. 3) Attacker swaps an intermediate directory component for a symlink to an outside directory (or plants a same-filesystem hardlink to an outside .md/.markdown/.txt file, which is a regular file and passes all symlink checks). 4) os.open with O_NOFOLLOW does not block intermediate traversal or hardlinks, and fstat only verifies regular-file type and the 16MB size cap. 5) The outside file is decoded and any line matching 'depends on'/'blocked by' is returned verbatim in the candidate text, disclosing out-of-root file content to callers that format or log the prose report.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: prose scan checks symlink prefixes/lstat/O_NOFOLLOW but never performs the resolved-path containment validation that backfill_depends_on_file performs against its allowed root\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798043250990,
+    "signature": "d771cb5bb9656e4f7c654cf72b541471f5d6c8994389807814763a61648eba7e"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 3,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 4,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/workbook.py|security|backfill_depends_on_file TOCTOU: containment and symlinked-prefix checks run on the lexical/resolved path, but the subse",
+      "swarm/workbook.py|security|find_dependency_prose_candidates has the same intermediate-component race and additionally lacks the resolved-containmen"
+    ],
+    "incumbentOnly": [
+      "scripts/ts/orch_scorecard_v2.ts|correctness|The static named import at module top level is outside the try block: if passthrough is unavailable or fails to load/lin",
+      "swarm/workbook.py|correctness|_any_symlinked_prefix checks every ancestor from the filesystem root: a legitimate path under a symlinked system ancesto",
+      "swarm/workbook.py|correctness|backfill_depends_on_file captures only (st_dev, st_ino) from the file it read and rechecks only that identity before ren",
+      "swarm/workbook.py|security|The prose scan checks a pathname with is_symlink/_any_symlinked_prefix/lstat and then opens the same pathname, so swappi"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-188-a4cceef0221c",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
