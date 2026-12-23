@@ -37,6 +37,7 @@ defmodule SwarmControl.Application do
       Supervisor.child_spec(SwarmControl.PollingHits, restart: :permanent),
       Supervisor.child_spec(SwarmControl.LoopTransitionTailer, restart: :permanent),
       {Registry, keys: :unique, name: SwarmControl.ProjectRegistry},
+      SwarmControl.ControlMutationSeen,
       SwarmControl.ProjectSupervisor,
       SwarmControl.Endpoint
     ]

@@ -17,6 +17,38 @@ defmodule SwarmControl.ProjectLifecycleTest do
     |> post(path, Jason.encode!(body))
   end
 
+  defp mutation_key, do: Application.get_env(:swarm_control, :control_mutation_key)
+
+  defp signed_body(action, project) do
+    base = %{
+      "action" => action,
+      "target" => project,
+      "approver" => "operator-1",
+      "issued_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+    }
+
+    key_id =
+      :crypto.hash(:sha256, mutation_key())
+      |> Base.encode16(case: :lower)
+      |> String.slice(0, 16)
+
+    canonical =
+      "{\"action\":" <> Jason.encode!(action) <>
+        ",\"approver\":" <> Jason.encode!(base["approver"]) <>
+        ",\"issued_at\":" <> Jason.encode!(base["issued_at"]) <>
+        ",\"key_id\":" <> Jason.encode!(key_id) <>
+        ",\"target\":" <> Jason.encode!(project) <> "}"
+
+    sig =
+      :crypto.mac(:hmac, :sha256, mutation_key(), canonical)
+      |> Base.encode16(case: :lower)
+
+    Map.merge(base, %{"key_id" => key_id, "sig" => sig})
+  end
+
+  defp signed_post(conn, path, action, project),
+    do: post_json(conn, path, signed_body(action, project))
+
   test "POST /api/projects requires auth and validates the project name" do
     unauth = post_json(build_conn(), "/api/projects", %{"name" => "proj-auth"})
     assert json_response(unauth, 401) == %{"error" => "unauthorized"}
@@ -55,7 +87,7 @@ defmodule SwarmControl.ProjectLifecycleTest do
     unknown = get(authed_conn(), "/api/projects/proj-missing/status")
     assert json_response(unknown, 404) == %{"error" => "unknown project"}
 
-    paused = post(authed_conn(), "/api/projects/proj-b/pause")
+    paused = signed_post(authed_conn(), "/api/projects/proj-b/pause", "pause", "proj-b")
 
     assert json_response(paused, 200) == %{
              "name" => "proj-b",
@@ -63,7 +95,7 @@ defmodule SwarmControl.ProjectLifecycleTest do
              "transitions" => 1
            }
 
-    paused_again = post(authed_conn(), "/api/projects/proj-b/pause")
+    paused_again = signed_post(authed_conn(), "/api/projects/proj-b/pause", "pause", "proj-b")
     assert json_response(paused_again, 409) == %{"error" => "invalid transition"}
 
     resumed = post(authed_conn(), "/api/projects/proj-b/resume")
@@ -77,7 +109,7 @@ defmodule SwarmControl.ProjectLifecycleTest do
     resumed_again = post(authed_conn(), "/api/projects/proj-b/resume")
     assert json_response(resumed_again, 409) == %{"error" => "invalid transition"}
 
-    stopped = post(authed_conn(), "/api/projects/proj-b/stop")
+    stopped = signed_post(authed_conn(), "/api/projects/proj-b/stop", "stop", "proj-b")
 
     assert json_response(stopped, 200) == %{
              "name" => "proj-b",
@@ -85,7 +117,7 @@ defmodule SwarmControl.ProjectLifecycleTest do
              "transitions" => 3
            }
 
-    pause_after_stop = post(authed_conn(), "/api/projects/proj-b/pause")
+    pause_after_stop = signed_post(authed_conn(), "/api/projects/proj-b/pause", "pause", "proj-b")
     assert json_response(pause_after_stop, 409) == %{"error" => "invalid transition"}
 
     after_stop = get(authed_conn(), "/api/projects/proj-b/status")
@@ -129,7 +161,7 @@ defmodule SwarmControl.ProjectLifecycleTest do
   end
 
   test "stop on an unknown project is a 404 and invalid names are rejected" do
-    unknown = post(authed_conn(), "/api/projects/proj-never/stop")
+    unknown = signed_post(authed_conn(), "/api/projects/proj-never/stop", "stop", "proj-never")
     assert json_response(unknown, 404) == %{"error" => "unknown project"}
 
     invalid = post_json(authed_conn(), "/api/projects", %{"name" => ".."})

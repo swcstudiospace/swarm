@@ -365,6 +365,9 @@ defmodule SwarmControl.ProjectController do
 
   defp respond_status(conn, {:ok, status}), do: json(conn, status_json(status))
 
+  # F-70: a plug-consumed signature is NEVER released on controller
+  # failure (404/409/other). Single-use means single attempt; a retry
+  # requires a freshly signed entry.
   defp respond_status(conn, {:error, :not_found}) do
     conn |> put_status(:not_found) |> json(%{"error" => "unknown project"})
   end

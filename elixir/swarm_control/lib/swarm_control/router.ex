@@ -19,7 +19,10 @@ defmodule SwarmControl.Router do
       json_decoder: Jason
 
     plug SwarmControl.Auth
+    # NativeGuard first: a degraded-native 503 must refuse before the
+    # control-mutation plug consumes the single-use signature.
     plug SwarmControl.NativeGuard
+    plug SwarmControl.ControlMutation
   end
 
   scope "/", SwarmControl do
