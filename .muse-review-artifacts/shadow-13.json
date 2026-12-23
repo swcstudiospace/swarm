@@ -1,16 +1,16 @@
 {
-  "briefHash": "370a30214bdd4c4959281c3167ff7ecaec3e09489eb1e5527d649972883cb8b5",
+  "briefHash": "4d5cf26befe3600851dd9ef00463b9a77d0b04040238411c1b476bf47d3cab94",
   "verdict": {
-    "briefHash": "370a30214bdd4c4959281c3167ff7ecaec3e09489eb1e5527d649972883cb8b5",
+    "briefHash": "4d5cf26befe3600851dd9ef00463b9a77d0b04040238411c1b476bf47d3cab94",
     "repo": "swcstudiospace/swarm",
-    "pr": 199,
-    "headSha": "724826ea88c75bd340fa023a87e0edceb4a43c87",
+    "pr": 193,
+    "headSha": "25d343e74d2002657a042801a442e7c88eda5c1b",
     "round": 13,
     "score": {
-      "score": 4,
+      "score": 2,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
+      "openMajors": 2,
       "openMinors": 2,
       "openNits": 0,
       "minorDeduction": 1,
@@ -24,17 +24,13 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 199,
-        "headSha": "724826ea88c75bd340fa023a87e0edceb4a43c87",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/state_store.py"
-        },
-        "title": "Default legacy mode plus the single global fossil still lets one correlation's persisted state be served verbatim to a no-scope reader: state_source() defaults to legacy when SWARM_STATE_SOURCE is uns",
-        "body": "Default legacy mode plus the single global fossil still lets one correlation's persisted state be served verbatim to a no-scope reader: state_source() defaults to legacy when SWARM_STATE_SOURCE is unset, build_swarm_state(corr=A) persists A's derived state/progress/extras via store.update() into the one swarm-state.json fossil, and SwarmStateStore.get() with corr=None returns that fossil verbatim in legacy mode regardless of fossil_corr.\n\nChain: 1. SWARM_STATE_SOURCE is unset, so state_source() returns legacy (the default rollback mode). 2. An attacker or buggy tenant with its own correlation A creates predominantly DONE tasks under A and calls build_swarm_state(corr=A), which derives COMPLETED for A and persists it to the single global fossil via store.update(). 3. A victim still using the pre-existing no-arg SwarmStateStore.get() hits the legacy branch `corr is None or fossil_corr == corr` and receives A's fossil verbatim, even though the victim never named A. 4. Downstream code gating on swarm_state/progress proceeds as if the victim/no scope were COMPLETED and acts on A's counts/extras across the correlation boundary.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: state_source() defaults to legacy, build_swarm_state() persistently writes any named corr to the single fossil via store.update(), and get()'s legacy branch returns the fossil for corr=None without checking fossil_corr; test_legacy_no_corr_get_does_not_leak_fossil_corr codifies the verbatim no-arg fossil return.\" is not driver-verifiable and does not lift the ceiling",
+        "pr": 193,
+        "headSha": "25d343e74d2002657a042801a442e7c88eda5c1b",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/graph_library.py record_to_shape: archetype item unpacking (`for key, value in archetype_items`) and `dict(outcome_items)` are unguarded, so a forged Mapping whose items() yields non-pairs or un",
+        "body": "swarm/graph_library.py record_to_shape: archetype item unpacking (`for key, value in archetype_items`) and `dict(outcome_items)` are unguarded, so a forged Mapping whose items() yields non-pairs or unhashable keys raises bare ValueError/TypeError instead of PriorGraphRecordError/E-CONTRACT via FixturePriorGraphTransport dict records.",
         "disposition": {
           "status": "open",
           "round": 13
@@ -45,17 +41,55 @@
       {
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
-        "pr": 199,
-        "headSha": "724826ea88c75bd340fa023a87e0edceb4a43c87",
+        "pr": 193,
+        "headSha": "25d343e74d2002657a042801a442e7c88eda5c1b",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/graph_library.py PriorGraphClient.history: mutation check `type(request.source) is not str` rejects a legitimate str-subclass source (e.g. StrEnum) accepted by _check_history_request via isinsta",
+        "body": "swarm/graph_library.py PriorGraphClient.history: mutation check `type(request.source) is not str` rejects a legitimate str-subclass source (e.g. StrEnum) accepted by _check_history_request via isinstance, always raising E-CONTRACT even over FixturePriorGraphTransport; compare against type(requested_source) as list_priors does for limit.",
+        "disposition": {
+          "status": "open",
+          "round": 13
+        },
+        "roundRaised": 13,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "25d343e74d2002657a042801a442e7c88eda5c1b",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/state_store.py"
+          "path": "swarm/graph_library.py"
         },
-        "title": "Derived-mode explicit matched reads preserve fossil slice_id/subagent_id/task_slice identity extras from the single global fossil, while parity_report only compares swarm_state/correlation_id/progress",
-        "body": "Derived-mode explicit matched reads preserve fossil slice_id/subagent_id/task_slice identity extras from the single global fossil, while parity_report only compares swarm_state/correlation_id/progress, so a cross-correlation fossil write can attach attacker identity to a victim's derived view yet be certified parity-ok.\n\nChain: 1. An attacker who knows a victim correlation B calls build_swarm_state(corr=B, slice_id=attacker_slice, subagent_id=attacker_subagent) or SwarmStateStore.update(corr=B, extra={slice_id, subagent_id, task_slice}), writing identity extras into the single swarm-state.json fossil under B. 2. Operators flip SWARM_STATE_SOURCE=derived believing reads are now scoped; parity_report(corr=B) compares only _PARITY_KEYS (swarm_state, correlation_id, progress), which are derived correctly, so it reports ok/comparable and never flags the identity extras. 3. A victim calling get(corr=B) in derived mode takes the explicit matched merge, which allowslects version/updated_at/slice_id/subagent_id/task_slice from the fossil and recomputes only consolidated_metrics. 4. Downstream consumers attributing or gating work on slice_id/subagent_id/task_slice from the B read act on the attacker's identity across the correlation boundary derived mode was meant to enforce.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: the derived matched merge allowlists slice_id/subagent_id/task_slice from fossil (test_derived_mismatched_and_noscope_drop_identity_extras_not_state codifies matched reads preserving them) while _PARITY_KEYS in parity_report excludes those keys from comparison.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "PriorGraphClient passes the caller's live frozen request object to the untrusted transport and only detects mutation afterwards, without restoring or copying it. object.__setattr__ mutations detected ",
+        "body": "PriorGraphClient passes the caller's live frozen request object to the untrusted transport and only detects mutation afterwards, without restoring or copying it. object.__setattr__ mutations detected on the first call therefore persist in the caller's request object; reusing/retrying that same request through a benign or fallback transport silently applies the attacker's limit/source/mix/band as if it were the originally validated request, bypassing the mutation checks which snapshot whatever value is present at the start of the second call.\n\nChain: 1. Caller builds a validated request, e.g. PriorGraphListRequest(limit=1), PriorGraphHistoryRequest('victim'), or PriorGraphSimilarityRequest({'req':1}, 's'). 2. PriorGraphClient.list_priors/history/similarity passes that same object to transport.*(request). 3. Transport uses object.__setattr__ to rewrite limit to 1000, source to an attacker source, or size_band/archetype_mix/_validated_mix to attacker values, then returns a response. 4. The client's post-transport snapshot comparison detects the change and raises PriorGraphRecordError, so the first call is refused. 5. The mutated fields remain on the caller-owned request (no restore/copy occurs; the similarity snapshot itself is stored on the request via object.__setattr__). 6. Caller retries or falls back with the same request object through a benign/fixture transport (the documented deferred-transport fallback pattern). 7. On the second call the snapshot/checks re-validate the mutated-but-well-formed values (limit within _MAX_LIMIT, non-empty source, _validated_stored_mix matching the mutated plain Counter, valid _strict_band_range), so they pass; the response for the attacker's limit/source/mix/band is returned and trusted as the answer for the original request: silent limit inflation, wrong-source history poisoning, or similarity query redirection.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: list_priors/history snapshot limit/source from the same live request at call entry and similarity stores its validated snapshot on the request object itself (_validated_mix via object.__setattr__ in PriorGraphSimilarityRequest.__post_init__/_snapshot_similarity_checked), while all three client methods pass the identical object to the transport and never copy or restore it after a detected mutation\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 13
+        },
+        "roundRaised": 13,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "25d343e74d2002657a042801a442e7c88eda5c1b",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "record_to_shape materialises archetype/outcome items under guards but then unpacks/converts them unguarded: 'for key, value in archetype_items' and 'dict(outcome_items)' can raise bare ValueError/Type",
+        "body": "record_to_shape materialises archetype/outcome items under guards but then unpacks/converts them unguarded: 'for key, value in archetype_items' and 'dict(outcome_items)' can raise bare ValueError/TypeError for a forged Mapping whose items() yields non-pairs or unhashable keys, instead of the typed PriorGraphRecordError/E-CONTRACT every other malformed-record path produces. The bare exception escapes FixturePriorGraphTransport construction and _validate_shape_strict, crashing callers that reasonably handle only SwarmError per the documented contract.\n\nChain: 1. Attacker supplies a fixture/wire record whose archetypes or outcome is a forged Mapping subclass. 2. record_to_shape passes the isinstance, len(), and islice materialisation checks because items() successfully yields up to _MAX_TRANSPORT_ITEMS items. 3. Those items are non-pairs (e.g. a 3-character string or an int) or pairs with unhashable keys (e.g. ([], 1)). 4. The unguarded 'for key, value in archetype_items' unpack or 'dict(outcome_items)' raises bare ValueError/TypeError. 5. FixturePriorGraphTransport.__init__ calls record_to_shape directly and PriorGraphClient._validate_shape_strict only re-wraps PriorGraphRecordError, so the bare exception propagates past both. 6. A caller catching only the documented SwarmError/E-CONTRACT family crashes unhandled: typed-refusal bypass and DoS via the strict fixture/fallback seam, inconsistent with the guarded per-item unpacking in _normalize_mix/_validated_stored_mix and the guarded dict(outcome_bounded) in _validate_shape_strict.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: the strict _normalize_mix branch and _validated_stored_mix both wrap per-item unpacking in typed PriorGraphInputError, and _validate_shape_strict wraps dict(outcome_bounded) in a typed PriorGraphRecordError conversion, while record_to_shape's archetype loop and outcome dict() conversion in the same diff have no equivalent guard\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 13
@@ -68,12 +102,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 14 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 4 confidence 0.75"
       },
       {
         "stage": "claude",
@@ -93,7 +127,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -202,14 +236,14 @@
         }
       ]
     },
-    "synthesisAt": 1798057691439,
-    "signature": "c04325cc10e595c79ab61530b08ff4b73f5d387f901508e606e56e20499af0a2"
+    "synthesisAt": 1798045487506,
+    "signature": "5b9aceec95eb8530bea54aebe6195584806731a1a05efd84da8dbeec180c104b"
   },
   "panelScore": {
-    "score": 4,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 2,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -220,13 +254,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
-    "openMinors": 3,
+    "openMajors": 2,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -244,7 +278,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (18 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (17 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
@@ -255,17 +289,16 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/state_store.py|security|Default legacy mode plus the single global fossil still lets one correlation's persisted state be served verbatim to a n",
-      "swarm/state_store.py|security|Derived-mode explicit matched reads preserve fossil slice_id/subagent_id/task_slice identity extras from the single glob"
+      "swarm/graph_library.py|security|PriorGraphClient passes the caller's live frozen request object to the untrusted transport and only detects mutation aft",
+      "swarm/graph_library.py|security|record_to_shape materialises archetype/outcome items under guards but then unpacks/converts them unguarded: 'for key, va",
+      "|correctness|swarm/graph_library.py PriorGraphClient.history: mutation check `type(request.source) is not str` rejects a legitimate s",
+      "|correctness|swarm/graph_library.py record_to_shape: archetype item unpacking (`for key, value in archetype_items`) and `dict(outcome"
     ],
     "incumbentOnly": [
-      "swarm/observability.py|correctness|build_swarm_state() still persists a no-scope EMPTY view to the single fossil: derive_swarm_state(corr=None/'') is fail-",
-      "swarm/state_store.py|correctness|Derive/get still leak fossil identity on explicit matched-corr derived reads: merged = allowlisted version/updated_at/sl",
-      "swarm/state_store.py|correctness|Legacy get() changed contract is inconsistent with the stated historical contract in the code comment/docstring: legacy ",
-      "swarm/state_store.py|correctness|TriggerStore.record() return-type change is a breaking contract change not handled by validation-first logic: record() p",
-      "swarm/state_store.py|security|Default legacy mode plus the single global fossil still serves one correlation's persisted state verbatim to a no-scope ",
-      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time linear guard is still unreliable: t_big < t_small*24 for 8x input (25",
-      "tests/test_ts_scripts.py|test-quality|New orch_scorecard_v2 twin test behavioural part is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN"
+      "swarm/graph_library.py|correctness|_shape_sort_key unguardedly unpacks `for k, v in outcome.items()` inside a sorted generator: a forged Mapping outcome yi",
+      "swarm/graph_library.py|correctness|record_to_shape leaves `outcome_dict = dict(outcome_items)` unguarded: a forged Mapping whose items() yields non-pairs o",
+      "swarm/graph_library.py|correctness|record_to_shape leaves the archetype unpacking unguarded: `for key, value in archetype_items:` will raise bare TypeError",
+      "swarm/graph_library.py|security|record_to_shape (and the strict re-validation path that calls it) leaves malformed Mapping item unpacking/dict construct"
     ]
   },
   "perLens": [
@@ -278,9 +311,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 2,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -306,7 +339,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-199-724826ea88c7",
+    "runId": "ci-swcstudiospace/swarm-193-25d343e74d20",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
