@@ -57,9 +57,7 @@ import { fileURLToPath } from 'node:url';
 // Caller presentation still arrives via CONTINUUM_BRIDGE_CALLER_* env.
 function readSecretFile(p) { try { return readFileSync(p, 'utf8').trim(); } catch { return ''; } }
 const OPERATOR_HOME = (() => { try { return userInfo().homedir || ''; } catch { return ''; } })();
-const SECRETS_DIR = (process.env.CONTINUUM_BRIDGE_TEST_SECRETS === '1' && process.env.CONTINUUM_SECRETS_DIR)
-  ? process.env.CONTINUUM_SECRETS_DIR  // F-6: isolated test secrets dir (adapter strips this unless test flag set)
-  : (OPERATOR_HOME ? `${OPERATOR_HOME}/.continuum` : '');
+const SECRETS_DIR = OPERATOR_HOME ? `${OPERATOR_HOME}/.continuum` : '';
 const BRIDGE_TOKEN = readSecretFile(`${SECRETS_DIR}/bridge.token`);
 const CALLER_TOKEN = process.env.CONTINUUM_BRIDGE_CALLER_TOKEN;
 // Per-tool seed tokens, likewise file-backed expected secrets.
@@ -419,7 +417,7 @@ function resolveEvidence(ref, nodeId = '', ev = null) {
         if (!containsDelimitedToken(det, subjectRaw)
             && !containsDelimitedToken(det, subjectSan)) return null;
         if (!containsDelimitedToken(det, correlation)) return null;
-        const bindM = det.match(/transition ([^;]+); verdicts_since ([^;]+); attempt ([^;]+); rework_loops (\S+)/);
+        const bindM = det.match(/transition ([^;]+); verdicts_since ([^;]+); attempt ([^;]+); rework_loops ([^;\s]+)/);
         if (!bindM) return null;
         const binding = `transition ${bindM[1]}; verdicts_since ${bindM[2]}; attempt ${bindM[3]}; rework_loops ${bindM[4]}`;
         let seed = null;
@@ -430,7 +428,7 @@ function resolveEvidence(ref, nodeId = '', ev = null) {
         } else {
           const doneM = det.match(/verdict envelope digests: ([0-9a-f]{64}(?:, [0-9a-f]{64})*)/);
           if (!doneM) return null;
-          const resM = det.match(/; recorded result digest ([0-9a-f]{64})/);
+          const resM = det.match(/;\s*recorded result digest ([0-9a-f]{64})/);
           seed = `verdict envelope digests: ${doneM[1]};${binding}` + (resM ? `;recorded result digest ${resM[1]}` : '');
         }
         const short = createHash('sha256').update(seed).digest('hex').slice(0, 32);

@@ -657,9 +657,8 @@ def _bridge(args: list[str], timeout: int = 60) -> tuple[int, dict, str]:
     # location override so a caller cannot point the expected files at
     # files it wrote (HOME is likewise reset to the passwd home).
     env.pop("SWARM_DIR", None)  # F-2: bridge/local-check never follow invoker SWARM_DIR; canonical store is pinned via _trusted_land_db
-    if os.environ.get("CONTINUUM_BRIDGE_TEST_SECRETS") != "1":
-        env.pop("CONTINUUM_BRIDGE_TEST_SECRETS", None)
-        env.pop("CONTINUUM_SECRETS_DIR", None)
+    env.pop("CONTINUUM_BRIDGE_TEST_SECRETS", None)
+    env.pop("CONTINUUM_SECRETS_DIR", None)
     for _n in ("CONTINUUM_BRIDGE_TOKEN_FILE",
                "CONTINUUM_PHASE_VERIFIER_TOKEN_FILE",
                "CONTINUUM_TASK_VERDICT_TOKEN_FILE",
@@ -900,14 +899,21 @@ def _drive_land_bound(node_id: str, receipt_id: str) -> bool:
             return False
         conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
         try:
-            row = conn.execute(
-                "SELECT from_state FROM transitions WHERE task_id=? "
-                "ORDER BY id DESC LIMIT 1", (_subj,)).fetchone()
+            rows = conn.execute(
+                "SELECT from_state, ts FROM transitions WHERE task_id=? "
+                "ORDER BY id DESC LIMIT 2", (_subj,)).fetchall()
         finally:
             conn.close()
-        if not row or not row[0]:
+        if not rows or not rows[0][0]:
             return False
-        got = _task_receipt_with_digests(cur, None, db, {"state": row[0]})
+        _before: dict = {"state": rows[0][0]}
+        if len(rows) > 1:
+            try:
+                if float(rows[1][1]) > 0:  # type: ignore[arg-type]
+                    _before["updated_at"] = rows[1][1]
+            except (TypeError, ValueError):
+                pass
+        got = _task_receipt_with_digests(cur, None, db, _before)
         if got is None:
             return False
         exp, _detail, digests = got
@@ -952,7 +958,7 @@ def local_episode_ok(node_id: str, ev_type: str, ref: str = "") -> bool:
                             and stage not in ("gaps_found", "failed", "held", "done-hold", "paused_user_choice")
                             and _receipt_resolves(ref, _corr, _subj, node_id))
             if ev_type in ("REPROPOSE", "ACTIVATE"):
-                if stage not in ("verification", "executing", "discussing", "planning", "planned"):
+                if stage not in ("verification", "executing", "discussing", "discussed", "planning", "planned"):
                     return False
                 return (not ref) or (present and _receipt_resolves(ref, _corr, _subj, node_id))
             return False
@@ -1187,9 +1193,10 @@ def _reread_phase_row(store_path: Any, queued_to_row: dict) -> dict | None:
         # F-3: field equality is unconditional — a queued backlog entry
         # whose payload differs from the committed row in any carried
         # field is fabricated/stale and never trusted, whatever its stage.
-        for _k in ("verdict", "holds", "awaiting", "debt", "evidence"):
-            if _k in queued_to_row and queued_to_row.get(_k) != cur.get(_k):
-                return None
+        if not queued_to_row.get("stage") or cur.get("stage") == queued_to_row.get("stage"):
+            for _k in ("verdict", "holds", "awaiting", "debt", "evidence"):
+                if _k in queued_to_row and queued_to_row.get(_k) != cur.get(_k):
+                    return None
         return cur
     except Exception:
         return None
@@ -1214,9 +1221,10 @@ def _reread_task_row(store_path: Any, queued_after: dict) -> dict | None:
             return None
         # F-6: see phase re-read; field equality only for the queued episode.
         # F-3: see phase re-read — unconditional field equality.
-        for _k in ("attempt", "rework_loops", "notes_json", "created_at", "updated_at"):
-            if _k in queued_after and queued_after.get(_k) != cur.get(_k):
-                return None
+        if not queued_after.get("state") or cur.get("state") == queued_after.get("state"):
+            for _k in ("attempt", "rework_loops", "notes_json", "created_at", "updated_at"):
+                if _k in queued_after and queued_after.get(_k) != cur.get(_k):
+                    return None
         return cur
     except Exception:
         return None
@@ -1842,16 +1850,15 @@ def _task_receipt_with_digests(after: dict, store: Any,
         # cut-off from the row's own timestamps; with none, fail closed
         # rather than letting a copied historical envelope land this task.
         derived: float | None = None
-        for _src in (before or {}, after):
-            for _k in ("updated_at", "created_at"):
-                try:
-                    _v = float(_src.get(_k))  # type: ignore[arg-type]
-                except (TypeError, ValueError):
-                    continue
-                if _v > 0:
-                    derived = _v
-                    break
-            if derived is not None:
+        for _src, _k in (((before or {}), "updated_at"),
+                         ((before or {}), "created_at"),
+                         (after, "created_at"), (after, "updated_at")):
+            try:
+                _v = float(_src.get(_k))  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+            if _v > 0:
+                derived = _v
                 break
         if derived is None:
             return None

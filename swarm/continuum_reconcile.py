@@ -159,7 +159,7 @@ def receipts_ok(node_id: str) -> bool:
                    if graph.startswith(p)), None)
     expected_prefix = f"rcpt-swarm-{graph[len(prefix):]}-{subject_san}-" if prefix else ""
     ledger_rows = sql_rows(
-        f"SELECT seq, event, evidence_ref, at FROM continuum_transitions "
+        f"SELECT seq, event, evidence_ref, at, to_state FROM continuum_transitions "
         f"WHERE node_id = {_lit(node_id)} ORDER BY seq")
     land_refs = {(r[2] if len(r) > 2 else "") for r in ledger_rows
                  if len(r) > 1 and r[1] == "LAND"}
@@ -221,7 +221,7 @@ def receipts_ok(node_id: str) -> bool:
                 # receipt-id recomputation from the cited digests.
                 if not _delimited(det, correlation):
                     return False
-                bind = re.search(r"transition ([^;]+); verdicts_since ([^;]+); attempt ([^;]+); rework_loops (\S+)", det)
+                bind = re.search(r"transition ([^;]+); verdicts_since ([^;]+); attempt ([^;]+); rework_loops ([^;\s]+)", det)
                 if not bind:
                     return False
                 binding = (f"transition {bind.group(1)}; verdicts_since "
@@ -237,7 +237,7 @@ def receipts_ok(node_id: str) -> bool:
                     done = re.search(r"verdict envelope digests: ([0-9a-f]{64}(?:, [0-9a-f]{64})*)", det)
                     if not done:
                         return False
-                    res = re.search(r"; recorded result digest ([0-9a-f]{64})", det)
+                    res = re.search(r";\s*recorded result digest ([0-9a-f]{64})", det)
                     seed = (f"verdict envelope digests: {done.group(1)};"
                             f"{binding}" + (f";recorded result digest {res.group(1)}" if res else ""))
                 short = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
@@ -300,7 +300,7 @@ def receipts_ok(node_id: str) -> bool:
     # agree with the committed local row (absent store: legacy kernel-only
     # callers keep prior behaviour; main() below fails closed regardless).
     if _trusted_db().exists():
-        _last = ledger_rows[-1][1] if ledger_rows and len(ledger_rows[-1]) > 1 else "proposed"
+        _last = ledger_rows[-1][4] if ledger_rows and len(ledger_rows[-1]) > 4 else "proposed"
         if not local_episode_ok(node_id, _last or "proposed"):
             return False
     return True
