@@ -67,6 +67,7 @@ const TOOL_CALLER_TOKENS = {
   'swarm-task-gate-verdicts': process.env.CONTINUUM_BRIDGE_CALLER_TASK_VERDICT_TOKEN,
   'swarm-ruling': process.env.CONTINUUM_BRIDGE_CALLER_RULING_TOKEN,
 };
+const CALLER_OWNER_TOKEN = process.env.CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN;
 // Authenticated caller identity recorded per tool (never one generic
 // caller for every tool, so a forged receipt is attributable).
 const TOOL_CALLERS = {
@@ -81,6 +82,7 @@ const TOKEN_ENV_NAMES = [
   'CONTINUUM_BRIDGE_CALLER_PHASE_VERIFIER_TOKEN',
   'CONTINUUM_BRIDGE_CALLER_TASK_VERDICT_TOKEN',
   'CONTINUUM_BRIDGE_CALLER_RULING_TOKEN',
+  'CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN',
 ];
 for (const name of TOKEN_ENV_NAMES) delete process.env[name];
 let createActor = null;
@@ -88,13 +90,27 @@ let phaseStateMachine = null;
 let PHASE_MACHINE_VERSION = '1.1.0';
 let XSTATE_ERROR = '';
 try {
-  ({ createActor } = await import('xstate'));
-  ({ phaseStateMachine, PHASE_MACHINE_VERSION } = await import('./continuum/phase-state.machine.mjs'));
+  // F-4: vendored machine only — no third-party (xstate) code loads in
+  // this privileged process (tokens, Databend password, JetStream).
+  ({ createActor, phaseStateMachine, PHASE_MACHINE_VERSION } = await import('./continuum/phase-state.machine.mjs'));
 } catch (e) {
-  XSTATE_ERROR = `xstate unavailable: ${e?.message ?? e}`;
+  XSTATE_ERROR = `phase machine unavailable: ${e?.message ?? e}`;
 }
 function assertMachine() {
-  if (!createActor || !phaseStateMachine) throw new Error(XSTATE_ERROR || 'xstate unavailable');
+  if (!createActor || !phaseStateMachine) throw new Error(XSTATE_ERROR || 'phase machine unavailable');
+}
+// F-6: swarm nodes require a per-owner credential, not merely the
+// generic bridge caller token. Owner must match the graph kind and
+// present the owner token file's secret via CALLER_OWNER_TOKEN.
+function swarmOwnerOk(nodeId, owner) {
+  const g = graphOf(nodeId ?? '');
+  let expectedOwner = null;
+  if (g.startsWith('swarm-phases-')) expectedOwner = 'swarm-phase-store';
+  else if (g.startsWith('swarm-tasks-')) expectedOwner = 'swarm-taskstore';
+  else return true;
+  if (owner !== expectedOwner) return false;
+  const expected = readSecretFile(`${SECRETS_DIR}/owner-${owner}.token`);
+  return Boolean(expected) && CALLER_OWNER_TOKEN === expected;
 }
 function childEnv(extra = {}) {
   const env = { ...process.env, ...extra };
@@ -320,6 +336,9 @@ function resolveEvidence(ref, nodeId = '') {
       if (!correlation || sanitiseJs(correlation) !== graph.slice(prefix.length)) return null;
     }
   }
+  // F-1/F-2: LAND evidence is single-use; an already-consumed receipt
+  // never lands another episode.
+  if (sqlRows(`SELECT node_id FROM continuum_transitions WHERE evidence_ref = ${lit(ref)}`).length) return null;
   return id;
 }
 function receiptRow(ref) {
@@ -474,6 +493,7 @@ if (mode === 'ensure-schema') {
   const [, , , nodeId, title, owner] = process.argv;
   validateNodeId(nodeId);
   if (!owner) throw new Error('owner required for create');
+  if (!swarmOwnerOk(nodeId, owner)) throw new Error('bridge caller not authorised: per-owner token required for swarm nodes');
   ensureGraph(graphOf(nodeId), title ?? nodeId, owner ?? '');
   const existing = restoreActor(nodeId);
   if (existing) {
@@ -494,6 +514,7 @@ if (mode === 'ensure-schema') {
   const [, , , nodeId, title, owner, eventFile] = process.argv;
   validateNodeId(nodeId);
   if (!owner) throw new Error('owner required for step');
+  if (!swarmOwnerOk(nodeId, owner)) { console.log(JSON.stringify({ refused: true, why: 'per-owner token required for swarm nodes' })); process.exit(3); }
   ensureGraph(graphOf(nodeId), title ?? nodeId, owner ?? '');
   const ev = { ...JSON.parse(readFileSync(eventFile, 'utf8')) };
   ev.at = ev.at ?? now();
@@ -537,7 +558,7 @@ if (mode === 'ensure-schema') {
   const expectedCorrelation = process.argv[4] ?? '';
   const expectedSubject = process.argv[5] ?? '';
   const row = receiptRow(`ledger://receipts/${id}`);
-  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(`ledger://receipts/${id}`)), approval_resolves: Boolean(resolveApproval(`ledger://receipts/${id}`, expectedCorrelation, expectedSubject)), tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '', correlation: row?.correlation ?? '', detail: row?.detail ?? '', ts: row?.ts ?? '' }));
+  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(`ledger://receipts/${id}`)), approval_resolves: Boolean(resolveApproval(`ledger://receipts/${id}`, expectedCorrelation, expectedSubject)), tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '', correlation: row?.correlation ?? '', detail: row?.detail ?? '', ts: row?.ts ?? '', consumed: Boolean(id && sqlRows(`SELECT node_id FROM continuum_transitions WHERE evidence_ref = ${lit(`ledger://receipts/${id}`)}`).length) }));
 } else if (mode === 'state') {
   const nodeId = process.argv[3];
   validateNodeId(nodeId);

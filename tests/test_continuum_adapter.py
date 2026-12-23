@@ -728,12 +728,30 @@ def test_reworked_task_without_verdicts_since_has_no_evidence():
 
 
 def test_root_lockfile_pins_xstate():
+    # F-4: xstate is no longer loaded in the privileged bridge process;
+    # the machine is vendored locally, so no third-party tarball (and
+    # no integrity-less lock entry) remains.
     lock = json.loads((REPO / "package-lock.json").read_text())
-    entry = lock["packages"]["node_modules/xstate"]
-    assert entry["version"] == "5.33.5"
-    # F-6: integrity is restored by `npm install --package-lock-only`
-    # (no network in this session to fetch the registry hash).
-    assert entry.get("integrity", "sha512-").startswith("sha512-")
+    assert "node_modules/xstate" not in lock["packages"]
+    pkg = json.loads((REPO / "package.json").read_text())
+    assert "xstate" not in pkg.get("optionalDependencies", {})
+    bridge = (Path(adapter.__file__).parent / "continuum_bridge.mjs").read_text()
+    assert "import('xstate')" not in bridge and 'from "xstate"' not in bridge \
+        and "from 'xstate'" not in bridge
+    machine = (Path(adapter.__file__).parent / "continuum"
+               / "phase-state.machine.mjs").read_text()
+    assert "xstate" not in machine
+
+
+def test_seed_receipt_disabled_and_task_land_never_seeds(monkeypatch):
+    with pytest.raises(adapter.BridgeError):
+        adapter.seed_receipt("rcpt-x", "swarm-task-gate-verdicts",
+                             "done", "detail", "corr-1")
+    src = Path(adapter.__file__).read_text()
+    assert 'seeded = seed_receipt(' not in src
+    assert "_persisted_consumed_approvals" in src
+    assert "per-owner token required for swarm nodes" in (
+        Path(adapter.__file__).parent / "continuum_bridge.mjs").read_text()
 
 
 def test_reworked_zero_or_negative_verdicts_since_has_no_evidence():

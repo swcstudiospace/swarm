@@ -313,6 +313,37 @@ def _task_approval_marker(before: dict, after: dict, *, exclude=frozenset()) -> 
     return ""
 
 
+# --- persistent consumed approvals (F-3) -----------------------------------
+
+def _persisted_consumed_approvals(node: str, outbox_dir: Any = None) -> set[str]:
+    """Approval refs already consumed for this node in prior invocations
+    (continuum-consumed-approvals.jsonl beside the outbox)."""
+    out: set[str] = set()
+    try:
+        path = (Path(outbox_dir) if outbox_dir else _swarm_dir()) / "continuum-consumed-approvals.jsonl"
+        if path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("node_id") == node and rec.get("approval_ref"):
+                    out.add(str(rec["approval_ref"]))
+    except OSError:
+        pass
+    return out
+
+
+def _record_consumed_approval(node: str, ref: str, outbox_dir: Any = None) -> None:
+    try:
+        path = _outbox_path(outbox_dir).parent / "continuum-consumed-approvals.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"node_id": node, "approval_ref": ref, "at": _now()}) + "\n")
+    except OSError:
+        pass
+
+
 # --- pure event planning -----------------------------------------------------
 #
 # next_phase_event / next_task_event answer ONE question: given the
@@ -598,12 +629,7 @@ def _bridge(args: list[str], timeout: int = 60) -> tuple[int, dict, str]:
         v = os.environ.get(caller_name) or os.environ.get(legacy_name) or ""
         if v:
             return v
-        try:
-            from pathlib import Path as _P
-            f = _P(os.environ.get("CONTINUUM_SECRETS_DIR") or (_P.home() / ".continuum")) / "bridge.token"
-            return f.read_text(encoding="utf-8").strip()
-        except OSError:
-            return ""
+        return ""  # F-1/F-6: env caller token only; never read expected-secret token files
     env.pop("CONTINUUM_BRIDGE_TOKEN", None)
     for _n in _TOOL_TOKEN_ENVS:
         env.pop(_n, None)
@@ -612,12 +638,17 @@ def _bridge(args: list[str], timeout: int = 60) -> tuple[int, dict, str]:
         env["CONTINUUM_BRIDGE_CALLER_TOKEN"] = caller
     else:
         env.pop("CONTINUUM_BRIDGE_CALLER_TOKEN", None)
-    for source, caller_name in _TOOL_TOKEN_ENVS.items():
-        value = os.environ.get(caller_name) or os.environ.get(source)
-        if value:
-            env[caller_name] = value
-        else:
-            env.pop(caller_name, None)
+    # F-1/F-2: never forward per-tool verifier/verdict caller tokens —
+    # the adapter must not be able to seed its own LAND evidence.
+    for _src_name, _caller_name in _TOOL_TOKEN_ENVS.items():
+        env.pop(_src_name, None)
+        env.pop(_caller_name, None)
+    # F-6: forward only the per-owner caller token (adapter is the owner).
+    _owner_tok = os.environ.get("CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN") or ""
+    if _owner_tok:
+        env["CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN"] = _owner_tok
+    else:
+        env.pop("CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN", None)
     try:
         proc = subprocess.run(
             ["node", str(BRIDGE), *args],
@@ -660,12 +691,10 @@ def _bridge_step(node_id: str, title: str, owner: str, event: dict) -> dict:
 
 def seed_receipt(receipt_id: str, tool: str, outcome: str, detail: str,
                  correlation: str = "") -> dict:
-    code, payload, err = _bridge(
-        ["seed-receipt", receipt_id, tool, outcome, detail, correlation])
-    if code != 0:
-        raise BridgeError(
-            f"bridge seed-receipt failed ({code}): {err or payload}")
-    return payload
+    # F-1/F-2: disabled in-process. The adapter never mints verifier
+    # receipts it then cites as independent LAND evidence; the
+    # independent verifier writes receipts outside this process.
+    raise BridgeError("seed_receipt disabled in adapter: receipts must be pre-existing independent evidence")
 
 
 def node_state(node_id: str) -> dict:
@@ -702,6 +731,8 @@ def _receipt_resolves(marker: str, correlation_id: str = "",
         return False
     if not (code == 0 and payload.get("approval_resolves") is True):
         return False
+    if payload.get("consumed") is True:
+        return False  # F-3: single-use across episodes/invocations
     return payload.get("correlation") == correlation_id
 
 
@@ -977,7 +1008,7 @@ def _reread_task_row(store_path: Any, queued_after: dict) -> dict | None:
         q_corr = queued_after.get("correlation_id")
         if q_corr and cur.get("correlation_id") != q_corr:
             return None
-        for _k in ("attempt", "rework_loops"):
+        for _k in ("attempt", "rework_loops", "notes_json", "created_at", "updated_at"):
             if _k in queued_after and queued_after.get(_k) != cur.get(_k):
                 return None
         return cur
@@ -1069,14 +1100,7 @@ def _phase_transition_occurred(store_path: Any, from_row: dict, to_row: dict) ->
                 conn.close()
     except Exception:
         pass
-    frm, to = from_row.get("stage", ""), to_row.get("stage", "")
-    if frm == to:
-        return True  # holds-list change at unchanged stage
-    try:
-        from .scheduler_ports import LEGAL_TRANSITIONS
-        return (frm, to) in set(LEGAL_TRANSITIONS)
-    except Exception:
-        return False
+    return False  # F-5: no matching logged transition = no replay; never any-legal-pair
 
 
 def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
@@ -1084,6 +1108,15 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
         return {"mirrored": False, "refused": True,
                 "why": "malformed outbox entry (not an object)"}
     op = entry.get("op")
+    # F-5: stale queued entries expire (7d); never replay indefinitely.
+    _qa = entry.get("queued_at")
+    if isinstance(_qa, str) and _qa:
+        try:
+            _qt = datetime.strptime(_qa, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - _qt).days >= 7:
+                return {"mirrored": False, "refused": True, "why": "outbox entry expired (7d, F-5)"}
+        except ValueError:
+            pass
     if op == "phase_transition":
         from_row, queued_to = entry.get("from_row"), entry.get("to_row")
         if not isinstance(from_row, dict) or not isinstance(queued_to, dict):
@@ -1097,10 +1130,12 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
                 store_path = candidate
                 break
         if current is None or not _phase_transition_occurred(store_path, from_row, current):
-            return {"mirrored": False, "refused": True, "retryable": True,
+            return {"mirrored": False, "refused": True,
                     "why": "outbox phase entry does not match committed "
                            "phase_state / logged transition on re-read (F-4)"}
-        ev = current.get("evidence") or {}
+        # F-5: bind replay to the ORIGINALLY QUEUED evidence episode,
+        # never fields edited into the re-read row afterwards.
+        ev = queued_to.get("evidence") or {}
         return _mirror_phase(from_row, current,
                              evidence_digest=ev.get("verifier_digest"),
                              ruling_ref=ev.get("ruling_ref"),
@@ -1119,7 +1154,7 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
                 store_path = candidate
                 break
         if current is None or not _task_transition_occurred(store_path, before, current):
-            return {"mirrored": False, "refused": True, "retryable": True,
+            return {"mirrored": False, "refused": True,
                     "why": "outbox task entry does not match committed "
                            "task row / logged transition on re-read (F-4)"}
         reason = entry.get("reason", "")
@@ -1198,7 +1233,8 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                 _resume_marker = ""
                 if event["type"] == "RESUME":
                     _resume_marker = _phase_approval_marker(
-                        from_row, to_row, ruling_ref)
+                        from_row, to_row, ruling_ref,
+                        exclude=_persisted_consumed_approvals(node, outbox_dir))
                     if not _resume_marker:
                         why = ("RESUME refused: no approval/ruling evidence "
                                "in committed row")
@@ -1214,6 +1250,8 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                     return {"mirrored": False, "refused": True,
                             "why": result.get("why", ""),
                             "node_id": node, "driven": driven}
+                if event.get("approvalRef"):
+                    _record_consumed_approval(node, str(event["approvalRef"]), outbox_dir)
                 state = _state_after_step(result, node) or state
             if driven and any(d.get("event") for d in driven):
                 return {"mirrored": True, "node_id": node, "driven": driven}
@@ -1239,7 +1277,7 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                         from_row.get("phase_id") or "")):
             ruling_note = str(ruling_ref).strip()
 
-        consumed_approvals: set[str] = set()  # F-8: one receipt, one gate
+        consumed_approvals: set[str] = _persisted_consumed_approvals(node, outbox_dir)  # F-3/F-8: one receipt, one gate, across invocations
         for _ in range(6):
             step = next_phase_event(state.get("state", "proposed"),
                                     from_row, to_row)
@@ -1339,6 +1377,7 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                         "node_id": node, "driven": driven}
             if approval_marker:
                 consumed_approvals.add(approval_marker)
+                _record_consumed_approval(node, approval_marker, outbox_dir)
                 if approval_marker == ruling_note:
                     ruling_note = ""
             state = _state_after_step(result, node) or state
@@ -1584,21 +1623,27 @@ def _task_receipt(after: dict, store: Any,
     return got[:2] if got is not None else None
 
 
-def _task_land_receipt_ok(receipt_id: str, digests: list[str]) -> bool:
-    """F-5: the seeded task receipt must resolve and its stored detail
-    must cite exactly the verified envelope digests before LAND."""
+def _task_land_receipt_ok(receipt_id: str, digests: list[str],
+                          correlation: str = "") -> bool:
+    """F-1: a PRE-EXISTING independent task-verdict receipt must
+    resolve, be tool/caller swarm-task-gate-verdicts, bind to this
+    correlation, be unconsumed, and cite the verified digests."""
     if not receipt_id or not digests:
         return False
     try:
         code, payload, _err = _bridge(["receipt", receipt_id])
     except Exception:
-        return _land_receipt_resolves(receipt_id)
-    if code == 0 and isinstance(payload, dict) and "detail" in payload:
-        if payload.get("resolves") is not True:
-            return False
-        detail = str(payload.get("detail") or "")
-        return all(d in detail for d in digests)
-    return _land_receipt_resolves(receipt_id)
+        return False
+    if code != 0 or not isinstance(payload, dict):
+        return False
+    if payload.get("resolves") is not True or payload.get("consumed") is True:
+        return False
+    if payload.get("tool") != "swarm-task-gate-verdicts" or payload.get("caller") != "swarm-task-gate-verdicts":
+        return False
+    if correlation and payload.get("correlation") != correlation:
+        return False
+    detail = str(payload.get("detail") or "")
+    return all(d in detail for d in digests)
 
 
 def _mirror_task(before: dict, after: dict, *, reason: str = "",
@@ -1627,7 +1672,7 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
             return {"mirrored": False, "noop": True,
                     "why": "no state change", "node_id": node,
                     "driven": driven}
-        consumed_task_approvals: set[str] = set()  # F-8, as for phases
+        consumed_task_approvals: set[str] = _persisted_consumed_approvals(node, outbox_dir)  # F-3/F-8, as for phases
         for _ in range(6):
             step = next_task_event(state.get("state", "proposed"),
                                    before, after, reason=reason)
@@ -1651,13 +1696,10 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                             "retryable": True, "why": why,
                             "node_id": node, "driven": driven}
                 receipt_id, detail, digests = receipt
-                seeded = seed_receipt(
-                    receipt_id, "swarm-task-gate-verdicts",
-                    str(after.get("state", "")).lower(), detail,
-                    correlation=after.get("correlation_id") or "")
-                driven.append({"seed_receipt": receipt_id,
-                               "result": seeded})
-                if not _task_land_receipt_ok(receipt_id, digests):
+                # F-1: NO self-seeding — receipt must pre-exist, minted
+                # by the independent gate-verdict writer.
+                if not _task_land_receipt_ok(receipt_id, digests,
+                                             str(after.get("correlation_id") or "")):
                     why = (f"LAND refused for task {after.get('task_id')}: "
                            f"seeded task-verdict receipt does not resolve "
                            f"with verified envelope digests")
@@ -1694,6 +1736,7 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
             result = _bridge_step(node, title, OWNER_TASK, event)
             if task_marker and not result.get("refused"):
                 consumed_task_approvals.add(task_marker)
+                _record_consumed_approval(node, task_marker, outbox_dir)
             driven.append({"event": event["type"], "result": result})
             if result.get("refused"):
                 return {"mirrored": False, "refused": True,
