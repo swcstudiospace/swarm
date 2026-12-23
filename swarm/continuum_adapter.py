@@ -590,13 +590,10 @@ def _swarm_dir() -> Path:
 
 
 def _trusted_land_db() -> Path:
-    """Canonical store for LAND/episode binding (F-2): the operator-pinned
-    SWARM_CONTINUUM_TRUSTED_STORE when set, else paths.swarm_dir() computed
-    WITHOUT the invoker-controlled SWARM_DIR env (a drive_event caller must
-    not repoint episode binding at a scratch DB it planted)."""
-    env_store = os.environ.get("SWARM_CONTINUUM_TRUSTED_STORE") or ""
-    if env_store:
-        return Path(env_store).expanduser()
+    """Canonical store for LAND/episode binding (F-2): paths.swarm_dir()
+    computed WITHOUT invoker-controlled env (SWARM_CONTINUUM_TRUSTED_STORE
+    and SWARM_DIR are both ignored: a drive_event caller must not repoint
+    episode binding at a planted DB by setting env for this process)."""
     # F-5: never mutate os.environ (concurrent threads observe SWARM_DIR);
     # resolve with env_val=None so invoker SWARM_DIR is ignored outright.
     try:
@@ -1193,22 +1190,18 @@ def _reread_phase_row(store_path: Any, queued_to_row: dict, *, require_full: boo
         # can never borrow the current row's episode fields.
         if require_full and any(k not in queued_to_row for k in
                                 ("phase_id", "correlation_id", "stage", "verdict",
-                                 "holds", "awaiting", "debt", "evidence")):
+                                 "holds", "awaiting", "debt", "evidence", "updated_at")):
             return None
         q_corr = queued_to_row.get("correlation_id")
         if q_corr and cur.get("correlation_id") != q_corr:
             return None
-        # F-6: a backlog entry may be behind the current row (later
-        # transitions already committed); _replay then mirrors the
-        # queued episode. Only when current IS the queued episode must
-        # queued fields equal the committed row (F-4).
-        # F-3: field equality is unconditional — a queued backlog entry
-        # whose payload differs from the committed row in any carried
-        # field is fabricated/stale and never trusted, whatever its stage.
-        if not queued_to_row.get("stage") or cur.get("stage") == queued_to_row.get("stage"):
-            for _k in ("verdict", "holds", "awaiting", "debt", "evidence"):
-                if _k in queued_to_row and queued_to_row.get(_k) != cur.get(_k):
-                    return None
+        # F-1: field equality is unconditional, whatever stage the
+        # current row is now at — a backlog entry whose carried fields
+        # differ from the committed row is fabricated/stale and never
+        # borrows current-row evidence.
+        for _k in ("verdict", "holds", "awaiting", "debt", "evidence", "updated_at"):
+            if _k in queued_to_row and queued_to_row.get(_k) != cur.get(_k):
+                return None
         return cur
     except Exception:
         return None
@@ -1236,12 +1229,10 @@ def _reread_task_row(store_path: Any, queued_after: dict, *, require_full: bool 
         q_corr = queued_after.get("correlation_id")
         if q_corr and cur.get("correlation_id") != q_corr:
             return None
-        # F-6: see phase re-read; field equality only for the queued episode.
-        # F-3: see phase re-read — unconditional field equality.
-        if not queued_after.get("state") or cur.get("state") == queued_after.get("state"):
-            for _k in ("attempt", "rework_loops", "notes_json", "created_at", "updated_at"):
-                if _k in queued_after and queued_after.get(_k) != cur.get(_k):
-                    return None
+        # F-1: unconditional field equality (see phase re-read).
+        for _k in ("attempt", "rework_loops", "notes_json", "created_at", "updated_at"):
+            if _k in queued_after and queued_after.get(_k) != cur.get(_k):
+                return None
         return cur
     except Exception:
         return None
@@ -1270,13 +1261,11 @@ def _replay_store_candidates(entry: dict,
     home (a dir an attacker can write, not operator-configured as the
     swarm dir) are dropped.
     """
-    env_store = os.environ.get("SWARM_CONTINUUM_TRUSTED_STORE") or ""
-    swarm_db = _swarm_dir() / "tasks.db"
-    # Operator-configured trusted store wins over the swarm-dir DB.
-    if env_store:
-        raw = [Path(env_store).expanduser()]
-    else:
-        raw = [swarm_db]
+    # F-2: SWARM_CONTINUUM_TRUSTED_STORE is never honoured (invoker env
+    # must not select the replay store); sole candidate is the pinned
+    # canonical store from _trusted_land_db().
+    env_store = ""
+    raw = [_trusted_land_db()]
     ob = Path(outbox_dir) if outbox_dir else _swarm_dir()
     try:
         ob_res = ob.resolve()
@@ -1326,15 +1315,18 @@ def _task_transition_occurred(store_path: Any, before: dict, after: dict) -> boo
             row = conn.execute(
                 "SELECT ts FROM transitions WHERE task_id=? AND from_state=? AND to_state=? LIMIT 1",
                 (after.get("task_id") or "", before.get("state"), after.get("state"))).fetchone()
-            # F-3: bind to THIS episode — the logged transition's ts must
-            # fall between the queued before/after updated_at stamps, not
-            # merely share from->to states from some earlier episode.
+            # F-1: bind to THIS episode by exact ts equality with the
+            # queued after-row's updated_at (transition stamps both from
+            # one clock); an attacker-controlled [before, after] window
+            # or any historical from->to pair never suffices.
             if row:
+                if before.get("updated_at") in (None, "") or after.get("updated_at") in (None, ""):
+                    return False
                 try:
-                    _ts, _b, _a = float(row[0]), float(before.get("updated_at")), float(after.get("updated_at"))
+                    _ts, _a = float(row[0]), float(after.get("updated_at"))
                 except (TypeError, ValueError):
                     return False
-                if not (_b - 1 <= _ts <= _a + 1):
+                if _ts != _a:
                     return False
         finally:
             conn.close()
@@ -1369,7 +1361,9 @@ def _phase_transition_occurred(store_path: Any, from_row: dict, to_row: dict) ->
                     # queued row's updated_at (transition_phase stamps both
                     # from the same _now()), never any historical occurrence.
                     if row:
-                        return not to_row.get("updated_at") or row[0] == to_row.get("updated_at")
+                        # F-1: omission never passes — updated_at is required
+                        # and must equal the logged transition ts exactly.
+                        return bool(to_row.get("updated_at")) and row[0] == to_row.get("updated_at")
             finally:
                 conn.close()
     except Exception:

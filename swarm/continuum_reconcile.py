@@ -34,24 +34,37 @@ import subprocess
 import sys
 from pathlib import Path
 
-HOME = Path(os.environ["HOME"])
-BENDSQL = os.environ.get("CONTINUUM_BENDSQL", "bendsql")
-PASS_FILE = os.environ.get(
-    "CONTINUUM_PASS_FILE", str(HOME / ".continuum/databend-omega.pass"))
-DB = os.environ.get("CONTINUUM_LEDGER_DB", "kanbanos_bridge")
-NATS_URL = os.environ.get("CONTINUUM_NATS_URL", "nats://127.0.0.1:4422")
-NATS_CONF = os.environ.get(
-    "CONTINUUM_NATS_CONF", "/etc/omega-plane-nats/nats-server.conf")
+def _operator_home() -> Path:
+    try:
+        import pwd
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except Exception:
+        return Path(os.path.expanduser("~"))
+
+
+# F-3: pinned — invoker env (CONTINUUM_BENDSQL/PASS_FILE/LEDGER_DB/
+# NATS_URL/NATS_CONF/HOME) never selects executable, credentials, DB,
+# or NATS endpoint for privileged reconciliation.
+HOME = _operator_home()
+BENDSQL = "bendsql"
+PASS_FILE = str(HOME / ".continuum/databend-omega.pass")
+DB = "kanbanos_bridge"
+if not re.fullmatch(r"[A-Za-z0-9_]+", DB):
+    raise RuntimeError("invalid pinned ledger DB")
+NATS_URL = "nats://127.0.0.1:4422"
+NATS_CONF = "/etc/omega-plane-nats/nats-server.conf"
 
 
 def sql_rows(query: str) -> list[list[str]]:
     pw = Path(PASS_FILE).read_text(encoding="utf-8").strip()
     dsn = f"databend://omega_prime:{pw}@127.0.0.1:18000/default?sslmode=disable"
     # The DSN carries the password, so it goes in the environment, not on the argv.
+    _env = {k: v for k, v in os.environ.items()
+            if not k.startswith("CONTINUUM_") and k not in ("SWARM_DIR", "SWARM_CONTINUUM_TRUSTED_STORE")}
     out = subprocess.run(
         [BENDSQL, f"--query=SET ROLE omega_plane; USE {DB}; {query}"],
         capture_output=True, text=True, check=True,
-        env={**os.environ, "BENDSQL_DSN": dsn}).stdout.strip()
+        env={**_env, "BENDSQL_DSN": dsn}).stdout.strip()
     if not out:
         return []
     # F-8: bendsql CSV-quotes fields containing tab/newline/quote;
@@ -213,10 +226,15 @@ def receipts_ok(node_id: str) -> bool:
                 return False
             if prefix and rid != expected_prefix + tmpl.group(1)[:32]:
                 return False
-            # F-6: debt LAND needs accepted_by='user' cited in the receipt
-            # detail, exactly as _mirror_phase/_drive_land_bound enforce.
-            if tmpl.group(4) == "passed_with_recorded_debt":
-                _norm = re.sub(r"[\s\"']", "", detail or "").lower()
+            # F-5: verdict word must be a LAND verdict; any debt content
+            # (recorded-debt wording or an accepted_by= citation, under
+            # any verdict word/formatting) needs accepted_by=user in the
+            # normalised detail, exactly as _mirror_phase enforces.
+            if tmpl.group(4) not in ("passed", "passed_with_recorded_debt"):
+                return False
+            _norm = re.sub(r"[\s\"']", "", detail or "").lower()
+            if (tmpl.group(4) == "passed_with_recorded_debt"
+                    or "recordeddebt" in _norm or "accepted_by=" in _norm):
                 if "accepted_by=user" not in _norm:
                     return False
         if tool == "swarm-task-gate-verdicts":
@@ -334,11 +352,9 @@ for _s in ("CHANGES_REQUESTED", "BLOCKED", "FAILED", "RETRY", "CANCELLED"):
 
 
 def _trusted_db() -> Path:
-    """F-4: canonical local store — operator-pinned trusted store, else
-    <repo>/.swarm/tasks.db (SWARM_DIR deliberately not honoured)."""
-    env_store = os.environ.get("SWARM_CONTINUUM_TRUSTED_STORE") or ""
-    if env_store:
-        return Path(env_store).expanduser()
+    """F-2/F-4: canonical local store — <repo>/.swarm/tasks.db only;
+    SWARM_CONTINUUM_TRUSTED_STORE/SWARM_DIR env are never honoured, so
+    reconciliation cannot be pointed at a planted DB."""
     return Path(__file__).resolve().parent.parent / ".swarm" / "tasks.db"
 
 

@@ -31,22 +31,32 @@ CONTRACT = json.loads(
 
 @pytest.fixture
 def operator_token_files(tmp_path, monkeypatch):
-    # F-9: the bridge pins expected secrets to the passwd-home
-    # ~/.continuum/*.token and ignores CONTINUUM_SECRETS_DIR /
-    # CONTINUUM_BRIDGE_TEST_SECRETS (the adapter strips both). Executed
-    # tests therefore run only when the real operator files already
-    # hold the fixture values; otherwise they skip instead of reading
-    # or mutating real credentials under a false isolation claim.
-    import os as _os
-    import pwd as _pwd
-    secrets = Path(_pwd.getpwuid(_os.getuid()).pw_dir) / ".continuum"
+    # F-8 hermetic: copy the bridge into tmp_path with OPERATOR_HOME
+    # pinned to a tmp secrets dir (fixture token files there), stub
+    # bendsql/python3 via PATH in the tests. Never reads/writes the
+    # real operator home, never skips for missing operator files.
+    import shutil as _sh
+    src_dir = Path(adapter.__file__).resolve().parent
+    secrets = tmp_path / "home" / ".continuum"
+    secrets.mkdir(parents=True)
     for name, value in {"bridge.token": "tok",
                         "owner-swarm-phase-store.token": "ownertok",
-                        "owner-swarm-taskstore.token": "ownertok"}.items():
-        f = secrets / name
-        if not f.exists() or f.read_text().strip() != value:
-            pytest.skip(
-                f"executed-bridge test needs operator {f} == fixture value")
+                        "owner-swarm-taskstore.token": "ownertok",
+                        "databend-omega.pass": "pw-only-in-env"}.items():
+        (secrets / name).write_text(value + "\n")
+    bdir = tmp_path / "hermetic-bridge"
+    (bdir / "continuum").mkdir(parents=True)
+    bridge_src = (src_dir / "continuum_bridge.mjs").read_text()
+    old = "const OPERATOR_HOME = (() => { try { return userInfo().homedir || ''; } catch { return ''; } })();"
+    assert old in bridge_src
+    (bdir / "continuum_bridge.mjs").write_text(
+        bridge_src.replace(old, f"const OPERATOR_HOME = {str(tmp_path / 'home')!r};"))
+    _sh.copy(src_dir / "continuum" / "phase-state.machine.mjs",
+             bdir / "continuum" / "phase-state.machine.mjs")
+    _sh.copy(src_dir / "continuum_publish.py", bdir / "continuum_publish.py")
+    (tmp_path / "python3").write_text("#!/bin/sh\necho 'published x seq=1 stream=S'\n")
+    (tmp_path / "python3").chmod(0o755)
+    monkeypatch.setattr(adapter, "BRIDGE", bdir / "continuum_bridge.mjs")
     yield secrets
 
 
@@ -726,16 +736,12 @@ def test_replay_candidates_validate_queued_path(tmp_path, monkeypatch):
     # outbox an attacker can plant. With the trusted-store env set it
     # is the sole candidate; without it, only the configured swarm
     # dir's tasks.db.
-    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(outside))
+    # F-2: env trusted-store ignored; only patched _trusted_land_db counts.
+    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(custom))
+    monkeypatch.setattr(adapter, "_trusted_land_db", lambda: outside)
     got = adapter._replay_store_candidates(
         {"store_path": str(custom)}, home)
-    assert outside.resolve() in got
-    assert custom.resolve() not in got
-    monkeypatch.delenv("SWARM_CONTINUUM_TRUSTED_STORE")
-    monkeypatch.setenv("SWARM_DIR", str(home))
-    got = adapter._replay_store_candidates(
-        {"store_path": str(custom)}, tmp_path / "elsewhere")
-    assert got == [(home / "tasks.db").resolve()]
+    assert got == [outside.resolve()]
     assert custom.resolve() not in got
 
 
@@ -1012,11 +1018,11 @@ def test_replay_backlog_earlier_transition_replays_with_outbox_dir(
     conn.execute(
         "INSERT INTO phase_transitions (phase_id, from_stage, to_stage,"
         " correlation_id, ts) VALUES ('9.1', 'executing',"
-        " 'human_needed', 'corr-1', 't1'), ('9.1', 'human_needed',"
+        " 'human_needed', 'corr-1', 'now'), ('9.1', 'human_needed',"
         " 'verification', 'corr-1', 't2')")
     conn.commit(); conn.close()
-    # F-2: trusted store is operator-configured, outside the outbox home.
-    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(db))
+    # F-2: sole candidate is pinned _trusted_land_db (patched here).
+    monkeypatch.setattr(adapter, "_trusted_land_db", lambda: db)
     captured = {}
 
     def fake_mirror(frm, to, **kw):
@@ -1025,7 +1031,7 @@ def test_replay_backlog_earlier_transition_replays_with_outbox_dir(
     monkeypatch.setattr(adapter, "_mirror_phase", fake_mirror)
     outbox = tmp_path / "outbox"
     entry = {"op": "phase_transition", "from_row": row("executing"),
-             "to_row": row("human_needed")}
+             "to_row": row("human_needed", verdict="", updated_at="now")}
     result = adapter._replay(entry, outbox)
     # F-6: an earlier backlog entry replays (not refused/dropped) and
     # mirrors its own queued episode, not the final committed state.
@@ -1060,9 +1066,9 @@ def test_replay_ignores_planted_db_beside_outbox(tmp_path, monkeypatch):
         " correlation_id, ts) VALUES ('9.1', 'discussing',"
         " 'verification', 'corr-1', 't1')")
     conn.commit(); conn.close()
-    # No trusted store configured outside the outbox home: fail closed.
-    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE",
-                       str(tmp_path / "nowhere" / "tasks.db"))
+    # Pinned store absent: fail closed; planted beside-outbox DB ignored.
+    monkeypatch.setattr(adapter, "_trusted_land_db",
+                        lambda: tmp_path / "nowhere" / "tasks.db")
     entry = {"op": "phase_transition", "from_row": row("discussing"),
              "to_row": row("verification")}
     assert adapter._replay(entry, home)["refused"] is True
@@ -1128,7 +1134,9 @@ def test_bridge_sqlrows_parses_quoted_tab_newline_quote(tmp_path, operator_token
     env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}" + os.environ.get("PATH", ""),
            "CONTINUUM_BRIDGE_CALLER_TOKEN": "tok"}
     (tmp_path / "pass").write_text("pw")
-    bridge = Path(adapter.__file__).parent / "continuum_bridge.mjs"
+    bridge = tmp_path / "hermetic-bridge" / "continuum_bridge.mjs"
+    if not bridge.exists():
+        bridge = Path(adapter.__file__).parent / "continuum_bridge.mjs"
     r = subprocess.run(["node", str(bridge), "receipt", "rcpt-1",
                         "corr-1", "9.1"], capture_output=True, text=True,
                        env=env)
@@ -1140,8 +1148,8 @@ def test_bridge_sqlrows_parses_quoted_tab_newline_quote(tmp_path, operator_token
 # --- Round-5 review findings (F-1/F-3/F-4) --------------------------------
 
 def test_replay_candidates_default_layout_outbox_is_swarm_dir(tmp_path, monkeypatch):
-    monkeypatch.delenv("SWARM_CONTINUUM_TRUSTED_STORE", raising=False)
-    monkeypatch.setenv("SWARM_DIR", str(tmp_path))
+    monkeypatch.setattr(adapter, "_trusted_land_db", lambda: tmp_path / "tasks.db")
+    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(tmp_path / "planted.db"))
     got = adapter._replay_store_candidates({}, tmp_path)
     assert got == [(tmp_path / "tasks.db").resolve()]
     got2 = adapter._replay_store_candidates({}, None)
@@ -1209,12 +1217,13 @@ def test_drive_land_bound_phase_debt_and_stage_guards(monkeypatch):
 # --- Round-6 review findings (F-1..F-6) -------------------------------------
 
 def test_trusted_land_db_ignores_invoker_swarm_dir(tmp_path, monkeypatch):
-    monkeypatch.delenv("SWARM_CONTINUUM_TRUSTED_STORE", raising=False)
     scratch = tmp_path / "scratch"; scratch.mkdir()
     monkeypatch.setenv("SWARM_DIR", str(scratch))
-    assert adapter._trusted_land_db() != scratch / "tasks.db"
+    before = adapter._trusted_land_db()
+    assert before != scratch / "tasks.db"
+    # F-2: TRUSTED_STORE env never repoints it.
     monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(scratch / "pinned.db"))
-    assert adapter._trusted_land_db() == scratch / "pinned.db"
+    assert adapter._trusted_land_db() == before
 
 
 def test_bridge_strips_swarm_dir_and_checks_local_episode(monkeypatch):
@@ -1257,7 +1266,7 @@ def test_replay_fabricated_queued_fields_refused(tmp_path, monkeypatch):
         " correlation_id, ts) VALUES ('9.1', 'executing',"
         " 'human_needed', 'corr-1', 't1')")
     conn.commit(); conn.close()
-    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(db))
+    monkeypatch.setattr(adapter, "_trusted_land_db", lambda: db)
     forged = row("human_needed", holds=[{"kind": "blocked_hold"}],
                  evidence={"verifier_digest": "f" * 64})
     entry = {"op": "phase_transition", "from_row": row("executing"),
@@ -1281,14 +1290,93 @@ def test_reconcile_local_episode_ok_against_local_store(tmp_path, monkeypatch):
         "INSERT INTO phase_state VALUES ('9.1', 'human_needed', '', "
         "'[]', '{}', '[]', '{}', 'now', 'corr-1')")
     conn.commit(); conn.close()
-    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(db))
+    monkeypatch.setattr(rec, "_trusted_db", lambda: db)
     node = adapter.phase_node_id("corr-1", "9.1")
     assert rec.local_episode_ok(node, "gated") is True
     assert rec.local_episode_ok(node, "landed") is False  # kernel landed, local gated: divergence
 
 
 def test_operator_token_files_never_touch_real_home(operator_token_files, tmp_path):
-    # F-9: fixture only verifies the real operator files (skips otherwise);
-    # it never writes them.
+    # F-8: fixture is hermetic in tmp_path; real operator home untouched.
     assert operator_token_files.name == ".continuum"
+    assert operator_token_files.parent.parent == tmp_path / "home"
     assert (operator_token_files / "bridge.token").read_text().strip() == "tok"
+
+
+# --- Round-7 review findings (F-1..F-8) -------------------------------------
+
+def test_f1_phase_transition_omitted_updated_at_refused(tmp_path):
+    import sqlite3
+    db = tmp_path / "tasks.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE phase_transitions (id INTEGER PRIMARY KEY, phase_id TEXT, from_stage TEXT, to_stage TEXT, correlation_id TEXT, ts TEXT)")
+    conn.execute("INSERT INTO phase_transitions VALUES (1,'9.1','executing','human_needed','corr-1','t1')")
+    conn.commit(); conn.close()
+    frm = row("executing")
+    assert adapter._phase_transition_occurred(db, frm, row("human_needed")) is False
+    assert adapter._phase_transition_occurred(db, frm, row("human_needed", updated_at="wrong")) is False
+    assert adapter._phase_transition_occurred(db, frm, row("human_needed", updated_at="t1")) is True
+
+
+def test_f1_task_transition_exact_ts_not_window(tmp_path):
+    import sqlite3
+    db = tmp_path / "tasks.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE tasks (task_id TEXT, correlation_id TEXT)")
+    conn.execute("CREATE TABLE transitions (task_id TEXT, from_state TEXT, to_state TEXT, ts REAL)")
+    conn.execute("INSERT INTO tasks VALUES ('T1','corr-1')")
+    conn.execute("INSERT INTO transitions VALUES ('T1','CLAIMED','IN_PROGRESS',150.0)")
+    conn.commit(); conn.close()
+    before = {"task_id": "T1", "state": "CLAIMED", "correlation_id": "corr-1", "updated_at": 100.0}
+    assert adapter._task_transition_occurred(db, before, {"task_id": "T1", "state": "IN_PROGRESS", "correlation_id": "corr-1", "updated_at": 999.0}) is False
+    assert adapter._task_transition_occurred(db, before, {"task_id": "T1", "state": "IN_PROGRESS", "correlation_id": "corr-1", "updated_at": 150.0}) is True
+
+
+def test_f2_f3_f4_env_pinning(tmp_path, monkeypatch):
+    from swarm import continuum_reconcile as rec, continuum_publish as pub
+    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(tmp_path / "planted.db"))
+    monkeypatch.setenv("CONTINUUM_BENDSQL", "/evil/bendsql")
+    monkeypatch.setenv("CONTINUUM_PASS_FILE", "/evil/pass")
+    monkeypatch.setenv("CONTINUUM_LEDGER_DB", "evil;DROP")
+    monkeypatch.setenv("CONTINUUM_NATS_URL", "nats://evil:1")
+    monkeypatch.setenv("CONTINUUM_NATS_CONF", "/evil/conf")
+    monkeypatch.setenv("CONTINUUM_NATS_TOKEN_FILE", "/evil/token")
+    import importlib
+    rec2 = importlib.reload(rec)
+    assert rec2.BENDSQL == "bendsql" and rec2.DB == "kanbanos_bridge"
+    assert rec2.NATS_URL == "nats://127.0.0.1:4422"
+    assert rec2.NATS_CONF == "/etc/omega-plane-nats/nats-server.conf"
+    assert rec2._trusted_db().name == "tasks.db" and "planted" not in str(rec2._trusted_db())
+    src = Path(pub.__file__).read_text()
+    assert "CONTINUUM_NATS_TOKEN_FILE" not in src.split("def _token")[1].split("async def")[0].replace("never", "")
+    assert 'os.environ.get("CONTINUUM_NATS_URL"' not in src
+    assert 'os.environ.get("CONTINUUM_NATS_CONF"' not in src
+
+
+def test_f5_reconcile_debt_any_verdict_word():
+    src = (Path(adapter.__file__).parent / "continuum_reconcile.py").read_text()
+    assert 'tmpl.group(4) not in ("passed", "passed_with_recorded_debt")' in src
+    assert '"recordeddebt" in _norm' in src
+
+
+def test_f6_bridge_no_gate_approve_default():
+    bridge = (Path(adapter.__file__).parent / "continuum_bridge.mjs").read_text()
+    assert "|| 'GATE_APPROVE')" not in bridge
+    assert "['GATE', 'BLOCK', 'HOLD', 'GATE_REJECT']" in bridge
+
+
+def test_f7_mirror_defer_owner_only(tmp_path, monkeypatch):
+    import threading as _th
+    from swarm.taskstore import TaskStore
+    store = TaskStore(tmp_path / "t.db")
+    ran = []
+    monkeypatch.setattr(store, "_run_continuum_mirror", lambda b, a, r: ran.append((b, a, r)))
+    store._tx_depth = 1
+    store._tx_owner = 999999999  # non-owner thread
+    store._mirror_or_defer({"task_id": "T"}, {"task_id": "T"}, "x")
+    assert ran and store._mirror_pending == []
+    ran.clear()
+    store._tx_owner = _th.get_ident()
+    store._mirror_or_defer({"task_id": "T"}, {"task_id": "T"}, "y")
+    assert not ran and len(store._mirror_pending) == 1
+    store.close()

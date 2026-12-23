@@ -514,7 +514,13 @@ function resolveApprovalForNode(ref, nodeId, ev) {
       && !containsDelimitedToken(row.id, subjectRaw)
       && !containsDelimitedToken(row.id, subjectSan)) return null;
   const rows = ledgerRows(nodeId);
-  const gating = ev?.type === 'GATE_APPROVE' ? ['GATE'] : ['BLOCK', 'HOLD', 'GATE_REJECT'];
+  // F-6: exact type picks its gating set; unknown type (adapter
+  // pre-check without an event) requires minted at/after the LATEST
+  // gating row of any kind, never a GATE_APPROVE default.
+  const gating = ev?.type === 'GATE_APPROVE' ? ['GATE']
+    : ev?.type === 'RESUME' ? ['BLOCK', 'HOLD', 'GATE_REJECT']
+    : !ev?.type ? ['GATE', 'BLOCK', 'HOLD', 'GATE_REJECT']
+    : ['BLOCK', 'HOLD', 'GATE_REJECT'];
   const gateRow = [...rows].reverse().find((r) => gating.includes(r.event));
   if (gateRow) {
     if (!row.ts || !gateRow.at) return null;
@@ -749,7 +755,7 @@ if (mode === 'ensure-schema') {
   const consumedNodes = id ? sqlRows(`SELECT node_id FROM continuum_transitions WHERE evidence_ref = ${lit(refFull)}`).map((r) => r[0]) : [];
   // F-8: approval timing is checked for the REQUESTED event only (or the
   // event of the consuming last row), never GATE_APPROVE-or-RESUME.
-  const apprType = landEv ? '' : (apprEv?.type || evTypeArg || 'GATE_APPROVE');
+  const apprType = landEv ? '' : (apprEv?.type || evTypeArg || '');  // F-6: no GATE_APPROVE default
   const approvalResolves = nodeArg
     ? Boolean(apprType && resolveApprovalForNode(refFull, nodeArg, { type: apprType, approvalRef: refFull }))
     : Boolean(resolveApproval(refFull, expectedCorrelation, expectedSubject));

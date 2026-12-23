@@ -20,10 +20,9 @@ from pathlib import Path
 
 
 def _token() -> str:
-    token_file = os.environ.get("CONTINUUM_NATS_TOKEN_FILE")
-    if token_file:
-        return Path(token_file).read_text(encoding="utf-8").strip()
-    conf = Path(os.environ.get("CONTINUUM_NATS_CONF", "/etc/omega-plane-nats/nats-server.conf"))
+    # F-4: pinned — invoker env (CONTINUUM_NATS_TOKEN_FILE/_CONF) never
+    # selects the credential file for a direct publisher invocation.
+    conf = Path("/etc/omega-plane-nats/nats-server.conf")
     text = conf.read_text(encoding="utf-8")
     match = re.search(r"authorization\s*\{\s*token:\s*\"?([^\"\s}]+)\"?", text)
     if not match:
@@ -37,7 +36,7 @@ async def main() -> None:
     import nats  # nats-py, from the continuum-tools venv
 
     nc = await nats.connect(
-        os.environ.get("CONTINUUM_NATS_URL", "nats://127.0.0.1:4422"),
+        "nats://127.0.0.1:4422",  # F-4: pinned, never invoker CONTINUUM_NATS_URL
         token=_token(),
         max_reconnect_attempts=2,
         connect_timeout=10,

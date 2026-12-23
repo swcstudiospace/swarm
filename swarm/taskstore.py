@@ -511,10 +511,11 @@ class TaskStore:
         to the outermost commit (a rollback must not leave phantom rows,
         and subprocess bridging must not run under the write lock)."""
         with self._tx_lock:
-            # F-4: defer whenever ANY thread's transaction is open on the
-            # shared connection; running a mirror mid-tx (even from a
-            # non-owner thread) can leave a phantom mirror on rollback.
-            if self._tx_depth:
+            # F-7: defer only when the CALLING thread owns the open
+            # transaction; a non-owner thread never enters the owner's
+            # pending list (its mirror would run/discard on the wrong
+            # transaction outcome), so it mirrors immediately.
+            if self._tx_depth and self._tx_owner == threading.get_ident():
                 self._mirror_pending.append((dict(before), dict(after), reason))
                 return
         self._run_continuum_mirror(before, after, reason)
