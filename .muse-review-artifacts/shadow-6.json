@@ -1,6 +1,8 @@
 {
-  "status": "removed-incomplete-artifact",
-  "shard": "shadow-6",
-  "preservedProvenance": {"briefHash": "4fa884259d40e22e1947a260746c54696d70e376cd81746879611b2446adc7dd", "headSha": "5161709299a4fec28785f89eeb1bf77e42d24f7a", "round": 6},
-  "note": "F46: this shard's prior verdict (round 6, headSha/briefHash above) was unsigned and incomplete (stagesComplete=false, gateEligible=false, panelComplete=false, missing incumbent and failed ember/claude/adversary stages), inconsistent with the rest of the committed set, so it is tombstoned rather than left as valid review evidence. Its distinct briefHash/headSha/round are preserved above; regenerate a signed complete artifact via the review driver bound to the current headSha/briefHash. No verdict is claimed here."
+  "superseded": true,
+  "reason": "Stale shadow review artifact for an earlier head (headSha/signature no longer describe the current head); regenerate a verdict bound to the current head instead of consuming these scores (F-37).",
+  "repo": "swcstudiospace/swarm",
+  "pr": 189,
+  "headSha": "f870c69c31eaae3aea2e011334d6b47dda2a4440",
+  "supersededHeadSha": "b2196a678af2e1c1ef26acdbdb3db9470c50c96c"
 }

@@ -1,6 +1,8 @@
 {
-  "status": "removed-incomplete-artifact",
-  "shard": "shadow-2",
-  "preservedProvenance": {"briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b", "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10", "round": 2, "pr": 157},
-  "note": "F62: this shard's prior verdict (round 2, pr 157, headSha/briefHash above) carried non-empty signature a171b89488ef5402f573813fa8b0affdb83427dc32756f7eb2c0004e8f76122d and its ember stage ran (score 3); the earlier tombstone note's claims of an empty signature, missing ember/claude/adversary stages and unrecoverable provenance were wrong. It is tombstoned because it was bound to stale headSha 7d562ce257620444b646dc2fdefc5440ed631b10 rather than the current head, consistent with the shadow-5/6/8/9 tombstones. Its briefHash/headSha/round/pr are preserved above; regenerate a signed complete artifact via the review driver bound to the current headSha/briefHash. No verdict is claimed here."
+  "superseded": true,
+  "reason": "Stale shadow review artifact for an earlier head (headSha/signature no longer describe the current head); regenerate a verdict bound to the current head instead of consuming these scores (F-37).",
+  "repo": "swcstudiospace/swarm",
+  "pr": 189,
+  "headSha": "d17cabc7aad337d7e5b024f6eea7012bf69ea500",
+  "supersededHeadSha": "bac0090d89d524695e8ae1b93e5e306c1ee241f1"
 }
