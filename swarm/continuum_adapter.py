@@ -597,15 +597,13 @@ def _trusted_land_db() -> Path:
     env_store = os.environ.get("SWARM_CONTINUUM_TRUSTED_STORE") or ""
     if env_store:
         return Path(env_store).expanduser()
-    saved = os.environ.pop("SWARM_DIR", None)
+    # F-5: never mutate os.environ (concurrent threads observe SWARM_DIR);
+    # resolve with env_val=None so invoker SWARM_DIR is ignored outright.
     try:
-        from .paths import swarm_dir
-        return swarm_dir(HERE.parent) / "tasks.db"
+        from .paths import _resolve
+        return _resolve(None, str(HERE.parent)) / "tasks.db"
     except Exception:
         return HERE.parent / ".swarm" / "tasks.db"
-    finally:
-        if saved is not None:
-            os.environ["SWARM_DIR"] = saved
 
 
 def _outbox_path(outbox_dir: Path | None = None) -> Path:
@@ -657,6 +655,14 @@ def _bridge(args: list[str], timeout: int = 60) -> tuple[int, dict, str]:
     # location override so a caller cannot point the expected files at
     # files it wrote (HOME is likewise reset to the passwd home).
     env.pop("SWARM_DIR", None)  # F-2: bridge/local-check never follow invoker SWARM_DIR; canonical store is pinned via _trusted_land_db
+    env.pop("SWARM_CONTINUUM_TRUSTED_STORE", None)  # F-2: invoker must not pin the bridge/local-check store to a planted DB
+    # F-1: never forward invoker-controlled executable/credential-path env;
+    # the bridge pins bendsql/python/publisher/pass/token-file/ledger DB.
+    for _n in ("CONTINUUM_BENDSQL", "CONTINUUM_PYTHON", "CONTINUUM_PUBLISH_PY",
+               "CONTINUUM_PASS_FILE", "CONTINUUM_NATS_TOKEN_FILE",
+               "CONTINUUM_NATS_CONF", "CONTINUUM_NATS_URL",
+               "CONTINUUM_LEDGER_DB"):
+        env.pop(_n, None)
     env.pop("CONTINUUM_BRIDGE_TEST_SECRETS", None)
     env.pop("CONTINUUM_SECRETS_DIR", None)
     for _n in ("CONTINUUM_BRIDGE_TOKEN_FILE",
@@ -1159,7 +1165,7 @@ def flush_outbox(outbox_dir: Path | None = None) -> dict:
     return {"replayed": replayed, "remaining": len(out_lines)}
 
 
-def _reread_phase_row(store_path: Any, queued_to_row: dict) -> dict | None:
+def _reread_phase_row(store_path: Any, queued_to_row: dict, *, require_full: bool = False) -> dict | None:
     """Committed phase_state row for a queued entry, read-only.
 
     Replay never trusts queued JSONL: the row must exist, match the
@@ -1183,6 +1189,12 @@ def _reread_phase_row(store_path: Any, queued_to_row: dict) -> dict | None:
         if r is None:
             return None
         cur = PhaseStateStore._row_to_dict(r)
+        # F-3 (replay): a queued entry omitting evidence/holds/debt/etc.
+        # can never borrow the current row's episode fields.
+        if require_full and any(k not in queued_to_row for k in
+                                ("phase_id", "correlation_id", "stage", "verdict",
+                                 "holds", "awaiting", "debt", "evidence")):
+            return None
         q_corr = queued_to_row.get("correlation_id")
         if q_corr and cur.get("correlation_id") != q_corr:
             return None
@@ -1202,7 +1214,7 @@ def _reread_phase_row(store_path: Any, queued_to_row: dict) -> dict | None:
         return None
 
 
-def _reread_task_row(store_path: Any, queued_after: dict) -> dict | None:
+def _reread_task_row(store_path: Any, queued_after: dict, *, require_full: bool = False) -> dict | None:
     """Committed task row for a queued entry, read-only (see phase)."""
     try:
         if not store_path:
@@ -1216,6 +1228,11 @@ def _reread_task_row(store_path: Any, queued_after: dict) -> dict | None:
             cur = store.get(queued_after.get("task_id") or "")
         finally:
             store.conn.close()
+        # F-3 (replay): omission of notes_json/attempt/etc. fails closed.
+        if require_full and any(k not in queued_after for k in
+                                ("task_id", "correlation_id", "state", "attempt",
+                                 "rework_loops", "notes_json", "created_at", "updated_at")):
+            return None
         q_corr = queued_after.get("correlation_id")
         if q_corr and cur.get("correlation_id") != q_corr:
             return None
@@ -1307,8 +1324,18 @@ def _task_transition_occurred(store_path: Any, before: dict, after: dict) -> boo
             if _corr and _trow and _trow[0] != _corr:
                 return False
             row = conn.execute(
-                "SELECT 1 FROM transitions WHERE task_id=? AND from_state=? AND to_state=? LIMIT 1",
+                "SELECT ts FROM transitions WHERE task_id=? AND from_state=? AND to_state=? LIMIT 1",
                 (after.get("task_id") or "", before.get("state"), after.get("state"))).fetchone()
+            # F-3: bind to THIS episode — the logged transition's ts must
+            # fall between the queued before/after updated_at stamps, not
+            # merely share from->to states from some earlier episode.
+            if row:
+                try:
+                    _ts, _b, _a = float(row[0]), float(before.get("updated_at")), float(after.get("updated_at"))
+                except (TypeError, ValueError):
+                    return False
+                if not (_b - 1 <= _ts <= _a + 1):
+                    return False
         finally:
             conn.close()
         return bool(row)
@@ -1330,16 +1357,19 @@ def _phase_transition_occurred(store_path: Any, from_row: dict, to_row: dict) ->
                     _cols = {r[1] for r in conn.execute("PRAGMA table_info(phase_transitions)")}
                     if "correlation_id" in _cols:
                         row = conn.execute(
-                            "SELECT 1 FROM phase_transitions WHERE phase_id=? AND from_stage=? AND to_stage=? AND correlation_id=? LIMIT 1",
+                            "SELECT ts FROM phase_transitions WHERE phase_id=? AND from_stage=? AND to_stage=? AND correlation_id=? LIMIT 1",
                             (to_row.get("phase_id") or "", from_row.get("stage"),
                              to_row.get("stage"), to_row.get("correlation_id") or from_row.get("correlation_id") or "")).fetchone()
                     else:
                         row = conn.execute(
-                            "SELECT 1 FROM phase_transitions WHERE phase_id=? AND from_stage=? AND to_stage=? LIMIT 1",
+                            "SELECT ts FROM phase_transitions WHERE phase_id=? AND from_stage=? AND to_stage=? LIMIT 1",
                             (to_row.get("phase_id") or "", from_row.get("stage"),
                              to_row.get("stage"))).fetchone()
+                    # F-3: bind to this episode — logged ts must equal the
+                    # queued row's updated_at (transition_phase stamps both
+                    # from the same _now()), never any historical occurrence.
                     if row:
-                        return True
+                        return not to_row.get("updated_at") or row[0] == to_row.get("updated_at")
             finally:
                 conn.close()
     except Exception:
@@ -1369,7 +1399,7 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
         store_path = _canonical_store(outbox_dir)
         current = None
         for candidate in _replay_store_candidates(entry, outbox_dir):
-            current = _reread_phase_row(candidate, queued_to)
+            current = _reread_phase_row(candidate, queued_to, require_full=True)
             if current is not None:
                 store_path = candidate
                 break
@@ -1386,7 +1416,9 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
         # F-3: never mirror queued field payload — backlog target takes
         # only its stage from the queue; every other field is the
         # committed row's (already equality-checked in _reread_phase_row).
-        target = current if current.get("stage") == queued_to.get("stage") else {**current, "stage": queued_to.get("stage")}
+        # F-3: backlog target is the QUEUED episode row (full-presence and
+        # ts-bound above), never current-row evidence re-labelled.
+        target = current if current.get("stage") == queued_to.get("stage") else dict(queued_to)
         ev = target.get("evidence") or {}
         return _mirror_phase(from_row, target,
                              evidence_digest=ev.get("verifier_digest"),
@@ -1401,7 +1433,7 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
         store_path = _canonical_store(outbox_dir)
         current = None
         for candidate in _replay_store_candidates(entry, outbox_dir):
-            current = _reread_task_row(candidate, queued_after)
+            current = _reread_task_row(candidate, queued_after, require_full=True)
             if current is not None:
                 store_path = candidate
                 break
@@ -1410,7 +1442,7 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
                     "why": "outbox task entry does not match committed "
                            "task row / logged transition on re-read (F-4)"}
         # F-6/F-5(outbox): as for phases above.
-        target = current if current.get("state") == queued_after.get("state") else {**current, "state": queued_after.get("state")}
+        target = current if current.get("state") == queued_after.get("state") else dict(queued_after)  # F-3: queued episode, see phase above
         reason = entry.get("reason", "")
         return _mirror_task(before, target,
                             reason=reason if isinstance(reason, str) else "",

@@ -1,16 +1,16 @@
 {
-  "briefHash": "6055eedf2d80430dedb5ee1b697af9453a2ba8d9bdf30fa8012e62ce25eedd19",
+  "briefHash": "408427d1ab0726e7ca2ea3056bc6edafaafb38a82ef42a559aab67354662d640",
   "verdict": {
-    "briefHash": "6055eedf2d80430dedb5ee1b697af9453a2ba8d9bdf30fa8012e62ce25eedd19",
+    "briefHash": "408427d1ab0726e7ca2ea3056bc6edafaafb38a82ef42a559aab67354662d640",
     "repo": "swcstudiospace/swarm",
     "pr": 225,
-    "headSha": "6afec0461d9d889b2bace161a91f1b9ad5b206e1",
+    "headSha": "1c449b6a7cb55375049db3993659cafe68eee760",
     "round": 1,
     "score": {
-      "score": 0.5,
+      "score": 3.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
+      "openMajors": 0,
       "openMinors": 3,
       "openNits": 0,
       "minorDeduction": 1.5,
@@ -25,12 +25,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "6afec0461d9d889b2bace161a91f1b9ad5b206e1",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/continuum_reconcile.py receipts_ok(): ledger_rows is SELECT seq, event, evidence_ref, at, but _last = ledger_rows[-1][1] passes the event name (e.g. LAND/GATE) as kernel_state to local_episode_o",
-        "body": "swarm/continuum_reconcile.py receipts_ok(): ledger_rows is SELECT seq, event, evidence_ref, at, but _last = ledger_rows[-1][1] passes the event name (e.g. LAND/GATE) as kernel_state to local_episode_ok(), which compares it against kernel states (landed/gated/held/active/proposed); swarm nodes with any transition therefore always fail receipts_ok when the trusted DB exists.",
+        "headSha": "1c449b6a7cb55375049db3993659cafe68eee760",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/continuum_adapter.py"
+        },
+        "title": "The adapter forwards invoker-controlled executable and credential-path pointers to the privileged bridge, which executes them with the Databend DSN and as the swarm user.",
+        "body": "The adapter forwards invoker-controlled executable and credential-path pointers to the privileged bridge, which executes them with the Databend DSN and as the swarm user.\n\nChain: 1) An attacker who can influence the environment of a mirroring swarm process (task/CLI env) sets CONTINUUM_PYTHON=/tmp/evil.py or CONTINUUM_BENDSQL=/tmp/evil.sh and/or CONTINUUM_PUBLISH_PY, without knowing any token, because the adapter itself presents CONTINUUM_BRIDGE_CALLER_TOKEN and the per-owner caller token to the bridge. 2) adapter._bridge() copies os.environ and strips only token values, SWARM_DIR, CONTINUUM_BRIDGE_TEST_SECRETS, CONTINUUM_SECRETS_DIR and *_TOKEN_FILE pointers; CONTINUUM_BENDSQL, CONTINUUM_PYTHON, CONTINUUM_PUBLISH_PY, CONTINUUM_PASS_FILE and CONTINUUM_NATS_* survive. 3) The bridge execFileSyncs the env-selected bendsql with BENDSQL_DSN containing the real Databend omega password read from the env-selected pass file, and execs the env-selected python for continuum_publish.py and continuum_local_check.py. 4) The fake executable, running as the bridge/swarm uid, reads ~/.continuum/*.token and the Databend pass file, or simply emits forged SQL query results. 5) With stolen bridge/owner/per-tool tokens (or forged bendsql output) the attacker seeds verifier receipts and drives LAND/GATE_APPROVE/RESUME, writing forged rows into continuum_transitions/continuum_snapshots and JetStream as continuum truth.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: bridge sql() puts BENDSQL_DSN derived from CONTINUUM_PASS_FILE into the env of the env-selected BENDSQL child, and publish()/localEpisodeOk() execFileSync the env-selected PY, while adapter._bridge() strips token names but none of these pointers\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +46,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "6afec0461d9d889b2bace161a91f1b9ad5b206e1",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Task DONE landing is broken: swarm/continuum_adapter.py _task_receipt_with_digests joins the recorded-result-digest part with ';' (no space) after 'rework_loops <n>', but continuum_bridge.mjs resolveE",
-        "body": "Task DONE landing is broken: swarm/continuum_adapter.py _task_receipt_with_digests joins the recorded-result-digest part with ';' (no space) after 'rework_loops <n>', but continuum_bridge.mjs resolveEvidence() and continuum_reconcile.py require '; recorded result digest ...' and capture rework_loops with \\S+ (swallowing ';recorded'); the recomputed seed and receipt-id suffix never match the adapter-minted id, so the bridge refuses legitimate DONE LANDs whenever notes.result is present.",
+        "headSha": "1c449b6a7cb55375049db3993659cafe68eee760",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/continuum_adapter.py"
+        },
+        "title": "SWARM_CONTINUUM_TRUSTED_STORE is honored by every local-episode check and by outbox replay, and is stripped by neither the adapter nor the bridge, so a planted sqlite store trusted via env defeats the",
+        "body": "SWARM_CONTINUUM_TRUSTED_STORE is honored by every local-episode check and by outbox replay, and is stripped by neither the adapter nor the bridge, so a planted sqlite store trusted via env defeats the episode binding that is supposed to stop forged kernel events.\n\nChain: 1) An attacker able to set env for a mirroring/flush process and write the agent-writable swarm dir sets SWARM_CONTINUUM_TRUSTED_STORE=/tmp/atk/tasks.db and appends a forged continuum-outbox.jsonl entry. 2) _replay_store_candidates() makes the env store the sole trusted candidate, and _reread_phase_row/_reread_task_row plus _phase_transition_occurred/_task_transition_occurred validate the entry against the attacker's own planted DB (planted passed row, planted phase_transitions/transitions log, planted/copied verdict envelopes). 3) _mirror_phase/_mirror_task then drives the bridge with the adapter-supplied caller and owner tokens. 4) The bridge's localEpisodeOk spawns continuum_local_check.py, which imports continuum_adapter.local_episode_ok and honors the same SWARM_CONTINUUM_TRUSTED_STORE (bridge childEnv strips only SWARM_DIR), so the planted row passes the local-episode check. 5) For phase LAND the bridge resolveEvidence template check binds only subject/correlation/digest, so an unused genuine verifier receipt for the same node/correlation with the planted digest lands a forged episode; ledger, snapshot and JetStream are poisoned, and reconcile run under the same env trusts the same planted DB via _trusted_db()/local_episode_ok(), hiding the divergence.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: adapter._trusted_land_db() and _replay_store_candidates() honor SWARM_CONTINUUM_TRUSTED_STORE, reconcile._trusted_db() honors it too, and bridge childEnv() deletes only SWARM_DIR\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,75 +67,16 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "6afec0461d9d889b2bace161a91f1b9ad5b206e1",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/continuum_adapter.py _drive_land_bound() task path passes before={'state': ...} with no timestamps, so _task_receipt_with_digests() derives the verdicts_since cutoff from after.updated_at (set a",
-        "body": "swarm/continuum_adapter.py _drive_land_bound() task path passes before={'state': ...} with no timestamps, so _task_receipt_with_digests() derives the verdicts_since cutoff from after.updated_at (set at the landing transition itself); envelopes issued before the transition causally fail issued_at >= since, making direct drive_event LAND impossible when verdicts_since is absent, unlike the mirror path which derives the cutoff from the pre-transition row.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "6afec0461d9d889b2bace161a91f1b9ad5b206e1",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/continuum_bridge.mjs"
-        },
-        "title": "Production bridge retains a test-secrets backdoor: when CONTINUUM_BRIDGE_TEST_SECRETS=1, expected bridge/owner/tool secrets are read from attacker-chosen CONTINUUM_SECRETS_DIR instead of the operator ",
-        "body": "Production bridge retains a test-secrets backdoor: when CONTINUUM_BRIDGE_TEST_SECRETS=1, expected bridge/owner/tool secrets are read from attacker-chosen CONTINUUM_SECRETS_DIR instead of the operator home, and neither the adapter nor the bridge strips SWARM_CONTINUUM_TRUSTED_STORE, which pins the local-episode DB used by continuum_local_check.py.\n\nChain: 1) Local invoker (or a caller able to set env for a mirroring process) sets CONTINUUM_BRIDGE_TEST_SECRETS=1 and CONTINUUM_SECRETS_DIR=/tmp/atk containing bridge.token, owner-*.token and phase-verifier.tabort token files with attacker-known values, and matching CONTINUUM_BRIDGE_CALLER_* env. 2) Bridge expected secrets now come from /tmp/atk, so assertCallerToken, swarmOwnerOk and assertToolToken all pass. 3) Invoker plants a sqlite store (passed phase/task row with matching correlation and 64-hex digest/verdict binding) and sets SWARM_CONTINUUM_TRUSTED_STORE to it; bridge childEnv/localEpisodeOk and adapter _trusted_land_db honour it (only SWARM_DIR is stripped). 4) Invoker runs bridge seed-receipt for swarm-phase-verifier/swarm-task-gate-verdicts with the exact template/detail and deterministic receipt id, then bridge step LAND runs with the operator Databend password file. 5) A forged LAND (and, with a pre-existing human receipt planted in the same narrative, GATE_APPROVE/RESUME attempts) enters continuum_transitions/snapshots/JetStream as continuum truth, and reconcile run under the same env trusts the same planted store.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: continuum_reconcile._trusted_db and adapter._trusted_land_db both honour SWARM_CONTINUUM_TRUSTED_STORE while bridge childEnv strips only SWARM_DIR\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "6afec0461d9d889b2bace161a91f1b9ad5b206e1",
+        "headSha": "1c449b6a7cb55375049db3993659cafe68eee760",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/continuum_adapter.py"
         },
-        "title": "The privileged bridge subprocess inherits invoker-controlled executable and credential-path environment (CONTINUUM_BENDSQL, CONTINUUM_PYTHON, CONTINUUM_PUBLISH_PY, CONTINUUM_PASS_FILE, CONTINUUM_NATS_",
-        "body": "The privileged bridge subprocess inherits invoker-controlled executable and credential-path environment (CONTINUUM_BENDSQL, CONTINUUM_PYTHON, CONTINUUM_PUBLISH_PY, CONTINUUM_PASS_FILE, CONTINUUM_NATS_TOKEN_FILE/CONTINUUM_NATS_CONF) from the adapter process env; the adapter strips token values but not these pointers, and the bridge execFileSyncs bendsql/python with the Databend DSN in env / as the swarm user.\n\nChain: 1) Mirroring is enabled in a swarm process that legitimately holds CONTINUUM_BRIDGE_CALLER_TOKEN (adapter forwards it to the bridge). 2) An attacker who can influence that process/task env (task or CLI env) sets CONTINUUM_PYTHON=/tmp/evil.py or CONTINUUM_BENDSQL=/tmp/evil.sh (and/or CONTINUUM_PUBLISH_PY) without needing the token value, because the adapter itself presents it. 3) Adapter _bridge spawns node continuum_bridge.mjs with that env; bridge sql() execs the fake bendsql with BENDSQL_DSN (real Databend password) and localEpisodeOk/publish exec the fake python as the bridge/swarm user. 4) The fake executable reads ~/.continuum/*.token and the Databend pass file (same uid) or simply emits SQL/results. 5) With stolen per-tool/owner tokens the attacker seeds verifier receipts and drives LAND/GATE_APPROVE/RESUME, or directly writes the ledger as omega_plane.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: bridge sql() passes BENDSQL_DSN derived from the operator pass file to the env-controlled BENDSQL child, and publish/local-check exec the env-controlled PY\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "6afec0461d9d889b2bace161a91f1b9ad5b206e1",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/continuum_adapter.py"
-        },
-        "title": "Outbox replay re-reads are bypassable by omission: _reread_phase_row/_reread_task_row only equality-check carried fields present in the queued entry, transition-occurrence checks accept any historical",
-        "body": "Outbox replay re-reads are bypassable by omission: _reread_phase_row/_reread_task_row only equality-check carried fields present in the queued entry, transition-occurrence checks accept any historical from->to match with no episode/timestamp binding, and _replay then builds the target from the CURRENT committed row fields (evidence, notes, holds) with only the queued stage/state overridden.\n\nChain: 1) Attacker with write access to the swarm dir (agent-writable .swarm) appends a minimal forged continuum-outbox.jsonl entry naming a phase/task and a historically logged transition pair, omitting evidence/holds/notes_json/verdict/debt keys so the unconditional-equality check is skipped. 2) flush_outbox/_replay accepts it because _phase_transition_occurred/_task_transition_occurred match any past occurrence in the permanent transition logs and the current row is re-read from the trusted store. 3) Target is assembled from current-row fields (fresh gate_approval/ruling_ref/verifier_digest) under the forged historical stage. 4) _mirror_phase/_mirror_task drives GATE_APPROVE/RESUME/REPROPOSE/ACTIVATE or LAND using that current evidence; bridge timing/local-episode checks also re-read the current row, so they pass for the wrong episode. 5) Single-use approvals/receipts are consumed out of episode (persisted consumed-approvals + ledger evidence_ref), poisoning continuum state or stranding the node gated/held while the local store has moved on.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: consumed-approval single-use enforcement in adapter and bridge makes the misdirected replay burn the legitimate episode's approval rather than merely duplicating a no-op\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Outbox replay re-reads are bypassable by omission and then grafted onto the current row: field equality is skipped when the queued stage differs from the current stage, transition checks accept any hi",
+        "body": "Outbox replay re-reads are bypassable by omission and then grafted onto the current row: field equality is skipped when the queued stage differs from the current stage, transition checks accept any historical occurrence, and the replay target takes all evidence fields from the current committed row.\n\nChain: 1) An attacker with write access to the swarm dir appends a minimal forged continuum-outbox.jsonl entry naming a phase/task and a historically logged from->to pair, omitting evidence/holds/notes_json/verdict/debt keys and setting from_row values that do not contain the current row's approval ref. 2) _reread_phase_row/_reread_task_row skip unconditional field equality whenever the queued stage/state differs from the current row's, and _phase_transition_occurred/_task_transition_occurred accept any past occurrence with no episode or timestamp binding, so flush_outbox/_replay accepts the entry and re-reads the current trusted row. 3) _replay assembles the target from the CURRENT row's fields (fresh gate_approval/ruling_ref/verifier_digest) with only the forged historical stage/state overridden, so the current episode's approval marker appears newly presented relative to the forged from_row. 4) _mirror_phase/_mirror_task drives GATE_APPROVE/RESUME/REPROPOSE/ACTIVATE or LAND using that current evidence under the forged stage; bridge timing and local-episode checks also re-read the current row, so they pass for the wrong episode. 5) The single-use approval is consumed out of episode (persisted continuum-consumed-approvals.jsonl plus ledger evidence_ref), burning the legitimate episode's approval and poisoning or stranding kernel state while the local store has moved on.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: single-use enforcement in both adapter (persisted consumed approvals) and bridge (consumed evidence_ref rejection) means the misdirected replay burns the legitimate episode's approval rather than duplicating a harmless no-op\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -144,8 +93,8 @@
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 3 confidence 0.85"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -274,14 +223,14 @@
         }
       ]
     },
-    "synthesisAt": 1798053952563,
-    "signature": "43cb635bb5d9d043044a41a36cd1d9d874575bb9d3e8760fa6ac48475941bb92"
+    "synthesisAt": 1798054499040,
+    "signature": "93db3bd40a46f8e213de5745734546db34abbcd108f3534334b3f23a9170d305"
   },
   "panelScore": {
-    "score": 0.5,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
+    "openMajors": 0,
     "openMinors": 3,
     "openNits": 0,
     "minorDeduction": 1.5,
@@ -294,11 +243,11 @@
   "incumbentScore": {
     "score": 0,
     "rubricVersion": "v2",
-    "openBlockers": 1,
-    "openMajors": 5,
-    "openMinors": 3,
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 7,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -327,23 +276,22 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/continuum_adapter.py|security|Outbox replay re-reads are bypassable by omission: _reread_phase_row/_reread_task_row only equality-check carried fields",
-      "swarm/continuum_adapter.py|security|The privileged bridge subprocess inherits invoker-controlled executable and credential-path environment (CONTINUUM_BENDS",
-      "swarm/continuum_bridge.mjs|security|Production bridge retains a test-secrets backdoor: when CONTINUUM_BRIDGE_TEST_SECRETS=1, expected bridge/owner/tool secr",
-      "|correctness|Task DONE landing is broken: swarm/continuum_adapter.py _task_receipt_with_digests joins the recorded-result-digest part",
-      "|correctness|swarm/continuum_adapter.py _drive_land_bound() task path passes before={'state': ...} with no timestamps, so _task_recei",
-      "|correctness|swarm/continuum_reconcile.py receipts_ok(): ledger_rows is SELECT seq, event, evidence_ref, at, but _last = ledger_rows["
+      "swarm/continuum_adapter.py|security|Outbox replay re-reads are bypassable by omission and then grafted onto the current row: field equality is skipped when ",
+      "swarm/continuum_adapter.py|security|SWARM_CONTINUUM_TRUSTED_STORE is honored by every local-episode check and by outbox replay, and is stripped by neither t",
+      "swarm/continuum_adapter.py|security|The adapter forwards invoker-controlled executable and credential-path pointers to the privileged bridge, which executes"
     ],
     "incumbentOnly": [
-      "swarm/continuum_adapter.py|correctness|_drive_land_bound calls _task_receipt_with_digests with a synthetic before row containing only state, so when notes_json",
-      "swarm/continuum_adapter.py|correctness|_reread_task_row requires queued_after attempt/rework_loops/notes_json/created_at/updated_at to equal the current commit",
-      "swarm/continuum_adapter.py|correctness|local_episode_ok only allows REPROPOSE/ACTIVATE when the committed phase stage is verification/executing/discussing/plan",
-      "swarm/continuum_adapter.py|security|Privileged bridge tool locations are taken from invoker-controlled environment and forwarded by the trusted adapter: CON",
-      "swarm/continuum_bridge.mjs|correctness|Task LAND can never resolve: in resolveEvidence the task binding regex captures rework_loops with (\\S+), which in an APP",
-      "swarm/continuum_bridge.mjs|security|Human-approval subject binding is a delimited-token substring check, not exact subject equality: a receipt naming a long",
-      "swarm/continuum_bridge.mjs|security|The bridge honors invoker-supplied CONTINUUM_BRIDGE_TEST_SECRETS=1 + CONTINUUM_SECRETS_DIR and reads the expected bridge",
-      "swarm/continuum_reconcile.py|correctness|receipts_ok passes ledger_rows[-1][1] to local_episode_ok as the kernel state, but that SELECT is seq,event,evidence_ref",
-      "swarm/continuum_reconcile.py|correctness|receipts_ok repeats the bridge's faulty task receipt reconstruction (rework_loops (\\S+) capturing the trailing ';' on AP"
+      "swarm/continuum_adapter.py|correctness|_trusted_land_db() mutates global os.environ (pop/restore SWARM_DIR) to compute the canonical store; concurrent threads ",
+      "swarm/continuum_adapter.py|security|Outbox replay re-reads are bypassable by omission and substitution: _reread_phase_row/_reread_task_row equality-check on",
+      "swarm/continuum_adapter.py|security|Privileged bridge subprocess inherits invoker-controlled executable and credential-path env (CONTINUUM_BENDSQL, CONTINUU",
+      "swarm/continuum_adapter.py|security|The adapter _bridge() copies the invoker environment into the privileged bridge child, stripping token values, token-fil",
+      "swarm/continuum_adapter.py|security|_reread_phase_row/_reread_task_row only equality-check queued fields that are present (omission skips the check), _phase",
+      "swarm/continuum_bridge.mjs|correctness|Bridge 'receipt' mode computes approval_resolves via resolveApprovalForNode for GATE_APPROVE OR RESUME timing regardless",
+      "swarm/continuum_bridge.mjs|security|_bridge() and bridge childEnv() do not strip SWARM_CONTINUUM_TRUSTED_STORE, so an invoker can pin _trusted_land_db()/con",
+      "swarm/continuum_reconcile.py|correctness|receipts_ok() approval loop silently continues when a GATE_APPROVE/RESUME ledger row has empty evidence_ref (if not ref:",
+      "swarm/continuum_reconcile.py|correctness|receipts_ok() in reconcile repeats bridge checks but omits the passed_with_recorded_debt accepted_by='user' detail requi",
+      "swarm/taskstore.py|correctness|Taskstore.transaction() defers mirrors only for the tx-owner thread; _mirror_or_defer() runs mirrors immediately for oth",
+      "tests/test_continuum_adapter.py|test-quality|Executed-bridge tests pass CONTINUUM_BRIDGE_TEST_SECRETS/CONTINUUM_SECRETS_DIR via operator_token_files fixture, but the"
     ]
   },
   "perLens": [
@@ -356,9 +304,9 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -384,7 +332,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-225-6afec0461d9d",
+    "runId": "ci-swcstudiospace/swarm-225-1c449b6a7cb5",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

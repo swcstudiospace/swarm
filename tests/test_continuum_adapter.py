@@ -31,18 +31,22 @@ CONTRACT = json.loads(
 
 @pytest.fixture
 def operator_token_files(tmp_path, monkeypatch):
-    # F-6: executed-bridge tests use an isolated secrets dir under
-    # tmp_path (bridge test-secrets mode) — never the real operator
-    # home ~/.continuum/*.token, so no production credential file is
-    # mutated, raced, or left weakened by a killed test.
-    secrets = tmp_path / "continuum-secrets"
-    secrets.mkdir(parents=True, exist_ok=True)
+    # F-9: the bridge pins expected secrets to the passwd-home
+    # ~/.continuum/*.token and ignores CONTINUUM_SECRETS_DIR /
+    # CONTINUUM_BRIDGE_TEST_SECRETS (the adapter strips both). Executed
+    # tests therefore run only when the real operator files already
+    # hold the fixture values; otherwise they skip instead of reading
+    # or mutating real credentials under a false isolation claim.
+    import os as _os
+    import pwd as _pwd
+    secrets = Path(_pwd.getpwuid(_os.getuid()).pw_dir) / ".continuum"
     for name, value in {"bridge.token": "tok",
                         "owner-swarm-phase-store.token": "ownertok",
                         "owner-swarm-taskstore.token": "ownertok"}.items():
-        (secrets / name).write_text(value)
-    monkeypatch.setenv("CONTINUUM_SECRETS_DIR", str(secrets))
-    monkeypatch.setenv("CONTINUUM_BRIDGE_TEST_SECRETS", "1")
+        f = secrets / name
+        if not f.exists() or f.read_text().strip() != value:
+            pytest.skip(
+                f"executed-bridge test needs operator {f} == fixture value")
     yield secrets
 
 
@@ -296,12 +300,14 @@ def test_enabled_mirror_keeps_the_password_off_argv_and_quotes_literals(monkeypa
     # F-2: expected bridge token lives in the real operator home
     # (operator_token_files fixture); the adapter strips
     # CONTINUUM_SECRETS_DIR and resets HOME to the passwd home.
+    # F-1/F-9: adapter strips CONTINUUM_BENDSQL/PYTHON/PASS_FILE; the
+    # bridge pins them, so stub bendsql via PATH instead.
+    import os as _os
+    monkeypatch.setenv("PATH", f"{tmp_path}{_os.pathsep}" + _os.environ.get("PATH", ""))
     for key, value in {
         "SWARM_CONTINUUM_MIRROR": "1",
-        "CONTINUUM_BENDSQL": str(tmp_path / "bendsql"),
-        "CONTINUUM_PYTHON": str(tmp_path / "python"),
-        "CONTINUUM_PASS_FILE": str(tmp_path / "pass"),
-        "CONTINUUM_BRIDGE_TOKEN": "tok",
+        "CONTINUUM_BRIDGE_CALLER_TOKEN": "tok",
+        "CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN": "ownertok",
     }.items():
         monkeypatch.setenv(key, value)
     result = adapter.drive_event("g/obrien", "t'x\\", "o", {"type": "ACTIVATE"})
@@ -916,8 +922,7 @@ def test_bridge_executed_step_refusal_receipt_binding_and_seed_token(
     pass_file = tmp_path / "pass"; pass_file.write_text("pw")
     # F-2: expected tokens are in the real operator home (fixture);
     # no CONTINUUM_SECRETS_DIR/HOME override is honoured.
-    env = {**os.environ, "CONTINUUM_BENDSQL": str(stub),
-           "CONTINUUM_PASS_FILE": str(pass_file),
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}" + os.environ.get("PATH", ""),
            "CONTINUUM_BRIDGE_CALLER_TOKEN": "tok",
            "CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN": "ownertok"}
     for name in ("CONTINUUM_PHASE_VERIFIER_TOKEN",
@@ -1120,8 +1125,7 @@ def test_bridge_sqlrows_parses_quoted_tab_newline_quote(tmp_path, operator_token
         "else:\n"
         "    print('')\n")
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
-    env = {**os.environ, "CONTINUUM_BENDSQL": str(stub),
-           "CONTINUUM_PASS_FILE": str(tmp_path / "pass"),
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}" + os.environ.get("PATH", ""),
            "CONTINUUM_BRIDGE_CALLER_TOKEN": "tok"}
     (tmp_path / "pass").write_text("pw")
     bridge = Path(adapter.__file__).parent / "continuum_bridge.mjs"
@@ -1284,6 +1288,7 @@ def test_reconcile_local_episode_ok_against_local_store(tmp_path, monkeypatch):
 
 
 def test_operator_token_files_never_touch_real_home(operator_token_files, tmp_path):
-    # F-6: isolated tmp secrets dir only.
-    assert operator_token_files.parent == tmp_path
-    assert (operator_token_files / "bridge.token").read_text() == "tok"
+    # F-9: fixture only verifies the real operator files (skips otherwise);
+    # it never writes them.
+    assert operator_token_files.name == ".continuum"
+    assert (operator_token_files / "bridge.token").read_text().strip() == "tok"

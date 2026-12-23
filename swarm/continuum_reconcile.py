@@ -213,6 +213,12 @@ def receipts_ok(node_id: str) -> bool:
                 return False
             if prefix and rid != expected_prefix + tmpl.group(1)[:32]:
                 return False
+            # F-6: debt LAND needs accepted_by='user' cited in the receipt
+            # detail, exactly as _mirror_phase/_drive_land_bound enforce.
+            if tmpl.group(4) == "passed_with_recorded_debt":
+                _norm = re.sub(r"[\s\"']", "", detail or "").lower()
+                if "accepted_by=user" not in _norm:
+                    return False
         if tool == "swarm-task-gate-verdicts":
             det = detail or ""
             if prefix:
@@ -251,6 +257,10 @@ def receipts_ok(node_id: str) -> bool:
             continue
         ref = r[2]
         if not ref:
+            # F-7: bare GATE_APPROVE/RESUME with no receipt fails closed
+            # (REPROPOSE/ACTIVATE may legitimately carry no approval).
+            if r[1] in ("GATE_APPROVE", "RESUME"):
+                return False
             continue
         if not ref.startswith("ledger://receipts/"):
             return False

@@ -116,9 +116,16 @@ function swarmOwnerOk(nodeId, owner) {
   const expected = readSecretFile(`${SECRETS_DIR}/owner-${owner}.token`);
   return Boolean(expected) && CALLER_OWNER_TOKEN === expected;
 }
+const PINNED_ENV_NAMES = [
+  'CONTINUUM_BENDSQL', 'CONTINUUM_PYTHON', 'CONTINUUM_PUBLISH_PY',
+  'CONTINUUM_PASS_FILE', 'CONTINUUM_NATS_TOKEN_FILE', 'CONTINUUM_NATS_CONF',
+  'CONTINUUM_NATS_URL', 'CONTINUUM_LEDGER_DB', 'CONTINUUM_SECRETS_DIR',
+  'CONTINUUM_BRIDGE_TEST_SECRETS', 'SWARM_CONTINUUM_TRUSTED_STORE',
+];
 function childEnv(extra = {}) {
   const env = { ...process.env, ...extra };
   for (const name of TOKEN_ENV_NAMES) delete env[name];
+  for (const name of PINNED_ENV_NAMES) delete env[name];  // F-1/F-2
   delete env.SWARM_DIR;  // F-2: children/local-check never follow invoker SWARM_DIR
   return env;
 }
@@ -139,13 +146,14 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.HOME;
 const KERNEL_VERSION = '1.0.0';
 
-const BENDSQL = process.env.CONTINUUM_BENDSQL || 'bendsql';
-const PASS_FILE = process.env.CONTINUUM_PASS_FILE || `${HOME}/.continuum/databend-omega.pass`;
-const PW = readFileSync(PASS_FILE, 'utf8').trim();
+// F-1: pin executables/credential paths; invoker env never selects them.
+const BENDSQL = 'bendsql';
+const PASS_FILE = `${OPERATOR_HOME}/.continuum/databend-omega.pass`;
+const PW = readSecretFile(PASS_FILE);
 const DSN = `databend://omega_prime:${PW}@127.0.0.1:18000/default?sslmode=disable`;
-const DB = process.env.CONTINUUM_LEDGER_DB || 'kanbanos_bridge';
-const PY = process.env.CONTINUUM_PYTHON || 'python3';
-const PUBLISH = process.env.CONTINUUM_PUBLISH_PY || `${HERE}/continuum_publish.py`;
+const DB = 'kanbanos_bridge';
+const PY = 'python3';
+const PUBLISH = `${HERE}/continuum_publish.py`;
 
 // The DSN carries the password, so it goes in the environment: an argv is readable by every local user.
 function sql(q) {
@@ -739,7 +747,13 @@ if (mode === 'ensure-schema') {
   if (apprEv && !evTypeArg) { /* derived above */ }
   else if (nodeArg && evTypeArg && evTypeArg !== 'LAND') apprEv = { type: evTypeArg, approvalRef: refFull };
   const consumedNodes = id ? sqlRows(`SELECT node_id FROM continuum_transitions WHERE evidence_ref = ${lit(refFull)}`).map((r) => r[0]) : [];
-  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(refFull, nodeArg, landEv)), approval_resolves: Boolean(nodeArg ? (resolveApprovalForNode(refFull, nodeArg, { type: 'GATE_APPROVE', approvalRef: refFull }) || resolveApprovalForNode(refFull, nodeArg, { type: 'RESUME', approvalRef: refFull })) : resolveApproval(refFull, expectedCorrelation, expectedSubject)), tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '', correlation: row?.correlation ?? '', detail: row?.detail ?? '', ts: row?.ts ?? '', consumed: Boolean(consumedNodes.length), consumed_nodes: consumedNodes }));
+  // F-8: approval timing is checked for the REQUESTED event only (or the
+  // event of the consuming last row), never GATE_APPROVE-or-RESUME.
+  const apprType = landEv ? '' : (apprEv?.type || evTypeArg || 'GATE_APPROVE');
+  const approvalResolves = nodeArg
+    ? Boolean(apprType && resolveApprovalForNode(refFull, nodeArg, { type: apprType, approvalRef: refFull }))
+    : Boolean(resolveApproval(refFull, expectedCorrelation, expectedSubject));
+  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(refFull, nodeArg, landEv)), approval_resolves: approvalResolves, tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '', correlation: row?.correlation ?? '', detail: row?.detail ?? '', ts: row?.ts ?? '', consumed: Boolean(consumedNodes.length), consumed_nodes: consumedNodes }));
 } else if (mode === 'state') {
   assertCallerToken();
   const nodeId = process.argv[3];
