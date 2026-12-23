@@ -728,6 +728,17 @@ class Telemetry:
         # Unguarded transitions are fail-open: an audit/registry/key fault
         # must not stall the run state machine (legacy Telemetry contract).
         _guarded = before is RunState.WAITING
+        _proof = None
+        if _guarded and current_kind:
+            try:
+                _proof = loop_contract._mint_wait_kind_proof(
+                    run.run_id, ev.value, current_kind,
+                    episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
+            except SwarmError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - mint faults are typed contract failures, pre-mutation
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"wait-kind proof mint failed: {exc}") from exc
         try:
             _emitted = loop_contract.emit_transition(
                 table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
@@ -735,10 +746,7 @@ class Telemetry:
                 correlation_id=self.correlation_id,
                 guards=("lifecycle.wait-kind",) if _guarded else (),
                 wait_kind=current_kind,
-                evidence=(loop_contract._mint_wait_kind_proof(
-                              run.run_id, ev.value, current_kind,
-                              episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
-                          if _guarded and current_kind else None),
+                evidence=_proof,
                 attempt=run.attempt,
                 episode=getattr(run, "wait_episode", 0),
                 root=self.root,

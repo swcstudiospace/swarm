@@ -216,3 +216,41 @@ def test_emission_is_fail_open(_capture_sink):
         frm="CREATED", to="VALIDATED")
     assert ev is not None and ev["to"] == "VALIDATED"
     assert loop_contract.dropped_events() == before + 1
+
+
+def test_unguarded_emit_validation_failure_is_fail_open(_capture_sink):
+    # F-29: an unguarded illegal transition is dropped (None), not raised.
+    before = loop_contract.dropped_events()
+    ev = loop_contract.emit_transition(
+        table="swarm.taskstore", entity_kind="task", entity_id="T",
+        frm="CREATED", to="DONE")
+    assert ev is None
+    assert loop_contract.dropped_events() == before + 1
+
+
+def test_validate_registry_without_guards_section():
+    # F-47: a minimal registry carrying only tables validates.
+    doc = loop_contract.load_registry()
+    minimal = {"contract": doc["contract"], "contract_version": doc["contract_version"],
+               "tables": doc["tables"], "mapping": doc["mapping"]}
+    loop_contract.validate_registry(minimal)
+
+
+def test_wait_proof_binds_effective_event_when_event_omitted():
+    # F-26/F-27: single matching event + omitted event validates when
+    # the proof was minted for that effective event.
+    ev = loop_contract.build_transition_event(
+        table="swarm.lifecycle", entity_kind="run", entity_id="walk",
+        frm="waiting", to="queued", wait_kind="dependency",
+        evidence=_wait_ev("walk", "deps_satisfied", "dependency"))
+    loop_contract.validate_event(ev)
+
+
+def test_replay_resolution_restored():
+    # F-35: public replay API exists with stamped/inferred/unknown semantics.
+    stamped = loop_contract.resolve_replay_table("swarm.taskstore", "1")
+    assert stamped["inferred"] is False and stamped["version"] == "1"
+    inferred = loop_contract.resolve_replay_table("swarm.taskstore", None)
+    assert inferred["inferred"] is True
+    with pytest.raises(SwarmError):
+        loop_contract.resolve_replay_table("swarm.taskstore", "99")

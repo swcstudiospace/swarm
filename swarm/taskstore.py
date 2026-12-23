@@ -1602,6 +1602,13 @@ class TaskStore:
     # ---- state machine (A01 only) ----------------------------------------
     def transition(self, task_id: str, to_state: TaskState | str, *, actor: str = "A01", reason: str = "") -> TaskRow:
         to_state = TaskState(to_state)
+        # Caller reasons must not forge the exhaustion audit rows that
+        # retry_metrics keys on; only transition()'s internal budget
+        # path writes those reasons.
+        if reason == RETRY_EXHAUSTION_REASON or reason.startswith(f"{RETRY_EXHAUSTION_REASON} for "):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "reason is reserved for retry-budget exhaustion audit rows",
+                             task_id=task_id)
         # WR-02: read, legality/cap checks and every write run under one BEGIN IMMEDIATE write lock, so
         # concurrent callers serialize and a state change never commits without its audit row.
         with self.transaction():
@@ -1626,7 +1633,7 @@ class TaskStore:
             if (from_state, to_state) in RETRY_EDGES:
                 retry_budget = retry_budget_for(
                     (from_state, to_state),
-                    task_max_attempts=int(task["max_attempts"] or DEFAULT_MAX_ATTEMPTS),
+                    task_max_attempts=int(task["max_attempts"]) if task["max_attempts"] is not None else DEFAULT_MAX_ATTEMPTS,
                     overrides=getattr(self, "_retry_budgets", None) or None,
                 )
                 edge_used = self._retry_edge_count(task_id, from_state)

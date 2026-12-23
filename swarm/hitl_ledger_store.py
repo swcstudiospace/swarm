@@ -223,6 +223,9 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = "h
             raise ValueError("signing key cannot be encoded as UTF-8") from exc
     else:
         key = signing_key
+    _stripped_key = key.strip()
+    if len(_stripped_key) < _MIN_KEY_LEN:
+        raise ValueError("signing key is too short (<16 bytes) after stripping whitespace")
     payload: dict[str, Any] = {"approver": approver.strip(), "purpose": purpose}
     if item_id is not None:
         payload["item_id"] = item_id.strip()
@@ -232,7 +235,7 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = "h
         payload["idempotency_key"] = idempotency_key.strip()
     if payload_digest is not None:
         payload["payload_digest"] = payload_digest.strip()
-    return _record_hash(payload, key.strip())
+    return _record_hash(payload, _stripped_key)
 
 
 def answer_approval_token(signing_key: str | bytes, approver: str, *, item_id: str,
@@ -502,6 +505,13 @@ class HitlLedgerStore:
     def _pending_path(self) -> Path:
         return self.path.with_name(self.path.name + ".pending")
 
+    @property
+    def _init_path(self) -> Path:
+        # Survives deletion of the JSONL + .head/.genesis/.pending: its
+        # presence when _locked would otherwise bootstrap a fresh file
+        # exposes unlink-rollback of a previously-initialised store.
+        return self.path.with_name(self.path.name + ".init")
+
     def _genesis_mac(self) -> str:
         # Domain-separated from the seq-0 head anchor MAC (same fields, different
         # purpose) so the .genesis contents cannot be copied into .head to make a
@@ -642,6 +652,9 @@ class HitlLedgerStore:
         self._fsync_dir_locked()
 
     def _write_genesis_marker_locked(self) -> None:
+        if not self._init_path.is_file():
+            self._atomic_write_json_locked(
+                self._init_path, {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
         if self._genesis_path.is_file():
             return
         self._atomic_write_json_locked(
@@ -719,9 +732,9 @@ class HitlLedgerStore:
             and _is_hex_digest(obj.get("anchor_head"))
             and isinstance(obj.get("issued_at"), (int, float)) and not isinstance(obj.get("issued_at"), bool)
         )
-        if valid_shape:
-            _age = time.time() - float(obj["issued_at"])
-            valid_shape = 0.0 <= _age <= self._PENDING_MAX_AGE_S
+        # No wall-clock age fence on a MAC-valid marker: crash + long
+        # downtime must still recover against chain/anchor, not brick
+        # the store. issued_at remains MAC-bound (tamper-evident).
         if not valid_shape or not _is_hex_digest(mac) or not hmac.compare_digest(
                 mac, self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"],
                                         obj["anchor_seq"], obj["anchor_head"], float(obj["issued_at"]))):
@@ -853,6 +866,7 @@ class HitlLedgerStore:
                     and not self._anchor_path.is_file()
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()
+                    and not self._init_path.is_file()
                 ):
                     self._bootstrap_locked()
                 yield fh

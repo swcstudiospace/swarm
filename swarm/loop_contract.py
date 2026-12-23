@@ -48,6 +48,7 @@ import threading
 import time
 import datetime as _dt
 import json
+import logging
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, cast
@@ -62,6 +63,7 @@ __all__ = [
     "resolve_guard", "evaluate_edge_guard", "simulate_walk",
     "set_sink", "recent_events", "dropped_events",
     "evidence_attested", "gate_attested",
+    "resolve_replay_table", "resolve_replay_for_record",
 ]
 
 CONTRACT_NAME = "loop-contract"
@@ -297,13 +299,10 @@ _EXTRACT_CACHE: dict[str, dict[str, Any]] | None = None
 
 
 def _extract_tables_cached() -> dict[str, dict[str, Any]]:
-    """Cached extract_tables() for hot validation paths (emit per
-    transition). Tables are immutable per process; validate_registry
-    still calls extract_tables() fresh for drift detection."""
-    global _EXTRACT_CACHE
-    if _EXTRACT_CACHE is None:
-        _EXTRACT_CACHE = extract_tables()
-    return copy.deepcopy(_EXTRACT_CACHE)
+    """Fresh extract_tables() for validation paths. No cache: a
+    process-lifetime cache (deep-copied per call) both defeated its own
+    purpose and hid in-process table/guard mutations from validation."""
+    return extract_tables()
 
 
 def _val(x: Any) -> str:
@@ -496,7 +495,7 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"loop-contract registry tables must be a mapping, got {type(tables).__name__}")
     fresh = extract_tables()
-    if reg.get("guards") != GUARD_CATALOGUE:
+    if reg.get("guards") is not None and reg.get("guards") != GUARD_CATALOGUE:
         raise SwarmError(ErrorCode.E_CONTRACT,
                          "registry guards drifted from the hardcoded GUARD_CATALOGUE; "
                          "regenerate with scripts/_gen_loop_contract_registry.py")
@@ -594,6 +593,35 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
                 or not all(isinstance(c, str) for c in combo)
                 or combo[0] not in task_states or combo[1] not in run_states or combo[2] not in stage_states):
             raise SwarmError(ErrorCode.E_CONTRACT, f"impossible combo {combo!r} names an unknown state", table="mapping")
+
+
+def resolve_replay_table(table_id: str, version: Any = None,
+                         registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Replay resolution for stamped/legacy audit rows (U3): a stamped
+    ``version`` must match the current table version (unknown versions
+    refuse loudly); an unstamped row infers the current version and
+    logs the inference (never silent)."""
+    entry = table_entry(str(table_id), registry)
+    current = entry.get("version")
+    if version is None:
+        logging.getLogger(__name__).warning(
+            "inferring replay table version for %s (unstamped row): %s", table_id, current)
+        return {"table": str(table_id), "version": current, "entry": entry, "inferred": True}
+    if str(version) != str(current):
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"unknown replay table version {version!r} for {table_id} "
+                         f"(current version is {current!r})", table=str(table_id))
+    return {"table": str(table_id), "version": current, "entry": entry, "inferred": False}
+
+
+def resolve_replay_for_record(table_id: str, record: Any,
+                              registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Replay resolution for one audit row: its ``table_version`` stamp
+    (or logged inference when unstamped) plus its ``to_state``."""
+    rec = record if isinstance(record, dict) else {}
+    result = resolve_replay_table(table_id, rec.get("table_version"), registry)
+    return {**result, "state": rec.get("to_state") or rec.get("to") or rec.get("state"),
+            "record": record}
 
 
 # ---------------------------------------------------------------------------
@@ -730,6 +758,18 @@ def _register_wait_kind_key(key: bytes) -> None:
     key = bytes(key)
     with _WAIT_KIND_KEY_LOCK:
         if _WAIT_KIND_KEY is None:
+            # Custody only via _load_wait_kind_key (env/file): a bare
+            # in-process caller must not pin the first key verification
+            # trusts (proof forgery / lock-out of the real key).
+            _env_raw = (os.environ.get("SWARM_WAIT_KIND_KEY") or "").strip()
+            try:
+                _env_key = bytes.fromhex(_env_raw) if _env_raw else b""
+            except ValueError:
+                _env_key = b""
+            if not _env_key or not hmac.compare_digest(_env_key, key):
+                raise SwarmError(ErrorCode.E_POLICY,
+                                 "wait-kind key registration refused; key custody is "
+                                 "SWARM_WAIT_KIND_KEY / the 0600 key file via _load_wait_kind_key")
             _WAIT_KIND_KEY = key
         elif not hmac.compare_digest(_WAIT_KIND_KEY, key):
             raise SwarmError(ErrorCode.E_CONTRACT,
@@ -891,7 +931,13 @@ def _require_mint_authority() -> None:
                          "attestation mint requires a real signing key; "
                          "dev-key mode provides no attestation security (fail closed)")
     _signing = os.environ.get("SWARM_SIGNING_KEY") or ""
-    if _signing and not hmac.compare_digest(tok, _signing):
+    if not _signing:
+        # No arbitrary-token branch: mint authority is exactly the
+        # configured signing secret, never any self-set >=16-char token.
+        raise SwarmError(ErrorCode.E_POLICY,
+                         "attestation mint requires owner authority: "
+                         "SWARM_SIGNING_KEY is not configured in this process")
+    if not hmac.compare_digest(tok, _signing):
         raise SwarmError(ErrorCode.E_POLICY,
                          "attestation mint requires owner authority: "
                          "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
@@ -913,6 +959,12 @@ def _bounded_file_digest(path: Any) -> str | None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_EVIDENCE_BYTES:
             return None
+        try:
+            _path_st = os.stat(str(path))
+        except OSError:
+            return None
+        if (_path_st.st_ino, _path_st.st_dev) != (st.st_ino, st.st_dev):
+            return None  # path was swapped after open; attesting the old inode would be wrong
         h = hashlib.sha256()
         total = 0
         while True:
@@ -1000,15 +1052,18 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
         payload = env.get("payload") if isinstance(env.get("payload"), dict) else {}
         _dwb, _dstep = _entity_gate_binding(entity_id)
         _exp_wb = str(workbook_digest) if workbook_digest is not None else _dwb
-        _exp_step = str(step_id) if step_id is not None else _dstep
+        # Mint falls back to step_id=entity_id when no step is derived,
+        # so the verifier expects exactly that (a missing/None payload
+        # step never attests for an expected step).
+        _exp_step = str(step_id) if step_id is not None else (_dstep or str(entity_id))
         _exact = str(payload.get("entity_id") or "") == str(entity_id)
         if not _exact:
             return False
+        if _exp_wb is None and payload.get("workbook_digest") is not None:
+            return False
         if _exp_wb is not None and str(payload.get("workbook_digest") or "") != _exp_wb:
             return False
-        if _exp_step is not None and payload.get("step_id") is not None and str(payload.get("step_id")) != _exp_step:
-            return False
-        if _exp_step is not None and not _exact and str(payload.get("step_id") or "") != _exp_step:
+        if str(payload.get("step_id") or "") != _exp_step:
             return False
         attempt = _norm_attempt(attempt)
         if (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0
@@ -1129,10 +1184,10 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
         return False
     _dwb, _dstep = _entity_gate_binding(entity_id)
     _exp_wb = str(workbook_digest) if workbook_digest is not None else _dwb
-    _exp_step = str(step_id) if step_id is not None else _dstep
+    # Mint falls back to step_id=entity_id; expect exactly one step
+    # (missing/None payload step fails), mirroring evidence_attested.
+    _exp_step = str(step_id) if step_id is not None else (_dstep or str(entity_id))
     if _exp_wb is None and payload.get("workbook_digest") is not None:
-        return False
-    if _exp_step is None and payload.get("step_id") is not None and str(payload.get("step_id")) != str(entity_id):
         return False
     _exact = str(payload.get("entity_id") or payload.get("task_id") or "") == str(entity_id)
     if not _exact:
@@ -1159,7 +1214,7 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
     return _gate_fresh(env, payload, now, max_age_s)
 
 
-def _wait_attested(ev: dict[str, Any], required: str) -> bool:
+def _wait_attested(ev: dict[str, Any], required: str, effective_event: Any = None) -> bool:
     proof = ev.get("evidence")
     entity = ev.get("entity") if isinstance(ev.get("entity"), dict) else {}
     if not isinstance(proof, dict) or proof.get("wait_kind") != required:
@@ -1192,7 +1247,8 @@ def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     if ev_ep is not None and ev_ep != episode:
         return False
     try:
-        expected = _wait_kind_digest(entity.get("id"), ev.get("event"), required,
+        expected = _wait_kind_digest(entity.get("id"),
+                                     effective_event if effective_event is not None else ev.get("event"), required,
                                      issued_at=issued, nonce=nonce, episode=episode, attempt=att)
     except Exception:  # noqa: BLE001 - unserializable attacker fields attest nothing
         return False
@@ -1295,14 +1351,14 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
         effective_event = _matching.pop() if len(_matching) == 1 else None
         if effective_event is None:
             _guarded = [r for r in _edges if r["from"] == frm and r["to"] == to and r["guard"]]
-            if _guarded:
-                raise SwarmError(
-                    ErrorCode.E_CONTRACT,
-                    f"loop transition {frm!r} -> {to!r} in {ev['table']} matches multiple "
-                    f"events and at least one is guarded (guard {_guarded[0]['guard']!r}); "
-                    "an explicit 'event' is required",
-                    table=str(ev["table"]), guard=str(_guarded[0]["guard"]),
-                )
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"loop transition {frm!r} -> {to!r} in {ev['table']} does not name a "
+                f"single event (matching events={sorted(_matching)!r}"
+                + (f", at least one guarded (guard {_guarded[0]['guard']!r})" if _guarded else "")
+                + "); an explicit 'event' is required",
+                table=str(ev["table"]), guard=str(_guarded[0]["guard"]) if _guarded else None,
+            )
     else:
         effective_event = ev.get("event") if kind == "event-transitions" else None
     edge_guard = next(
@@ -1328,7 +1384,7 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
 
         required_wait_kind = _WAIT_KIND_REQUIRED.get(effective_event)
         if (required_wait_kind is None or ev.get("wait_kind") != required_wait_kind
-                or not _wait_attested(ev, required_wait_kind)):
+                or not _wait_attested(ev, required_wait_kind, effective_event)):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"loop transition {frm!r} -> {to!r} (event={ev.get('event')!r}) in {ev['table']} "
@@ -1390,15 +1446,24 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
             raise SwarmError(ErrorCode.E_CONTRACT,
                              f"loop transition event build failed for {table}: {exc}", table=table) from exc
         return None  # unguarded: fail-open (legacy contract), counted above.
+    # Fail-closed only for guarded transitions/tables (mirroring the
+    # build-failure block above); unguarded legacy callers keep the
+    # fail-open dropped-event contract instead of crashing on e.g.
+    # unknown-table/registry-drift validation faults.
+    _guarded_emit = bool(guards) or table in ("swarm.lifecycle", "swarm.workbook")
     try:
         validate_event(ev)
     except SwarmError:
         _dropped += 1
-        raise  # fail-closed: the specific contract/guard error surfaces
-    except Exception as exc:  # noqa: BLE001 - validation faults fail closed, never silently dropped
+        if _guarded_emit:
+            raise  # fail-closed: the specific contract/guard error surfaces
+        return None
+    except Exception as exc:  # noqa: BLE001
         _dropped += 1
-        raise SwarmError(ErrorCode.E_CONTRACT,
-                         f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
+        if _guarded_emit:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
+        return None
     _RING.append(ev)
     try:
         if _sink is None:
@@ -1443,7 +1508,11 @@ def evaluate_guard(name: str, context: dict[str, Any],
         # Edge evaluation (simulate_walk passes from/to): a guarded edge
         # requires evidence even when its target is outside spec["states"]
         # (e.g. ->evidence-attached), mirroring validate_event's direct check.
-        _edge_ctx = context.get("from") is not None or context.get("to") is not None
+        # Edge context counts only when the edge *target* (or the
+        # evaluated state) is a state this guard governs — a bare
+        # from/to pair for an ungoverned target must not manufacture
+        # an evidence requirement (or bypass the state shortcut).
+        _edge_ctx = context.get("to") in spec["states"] or state in spec["states"]
         if state not in spec["states"] and not _edge_ctx:
             return {"guard": name, "verdict": "pass",
                     "reason": f"state {state} does not require evidence"}

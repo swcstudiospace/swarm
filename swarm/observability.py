@@ -17,7 +17,11 @@ from typing import TYPE_CHECKING, Any
 from .atomic_file import write_text_atomic
 from .paths import swarm_dir
 from .runlog import emit
-from .state_store import claude_state_dir, derive_swarm_state, get_swarm_state_store
+from .state_store import claude_state_dir, get_swarm_state_store
+try:
+    from .state_store import derive_swarm_state
+except ImportError:  # derivation moved/absent: build_swarm_state reports ERROR, never crashes at import
+    derive_swarm_state = None  # type: ignore[assignment]
 from .lifecycle import TRANSITIONS, RunState, from_task_state
 
 if TYPE_CHECKING:
@@ -62,7 +66,13 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
     store = get_swarm_state_store(root=root)
     # Derivation lives in state_store.derive_swarm_state (U36): single source
     # for the TaskStore-rows -> state+progress mapping.
-    derived = derive_swarm_state(root, corr=corr)
+    try:
+        derived = derive_swarm_state(root, corr=corr) if derive_swarm_state is not None else None
+    except Exception:
+        derived = None
+    if not isinstance(derived, dict) or "swarm_state" not in derived or "progress" not in derived:
+        # Unreadable/missing derivation is an ERROR view, not a crash.
+        derived = {"swarm_state": "ERROR", "progress": {"done": 0, "total": 0, "active": 0}}
     state = derived["swarm_state"]
     progress = derived["progress"]
     done, total, active = progress["done"], progress["total"], progress["active"]
@@ -85,12 +95,14 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
             data = store.update(state, corr=corr, progress=progress, extra=extra)
         except Exception:
             data = {"swarm_state": state, "progress": progress}
-    # gsd append extended
-    try:
-        store.append_gsd_line(f"{corr or 'no-corr'} {state} {done}/{total}", root=root, state=state)
-        store.append_gsd_audit("build_swarm_state", subagent_id=subagent_id, task_slice=slice_id, state=state, identity=corr, root=root)
-    except Exception:
-        pass  # isolate
+    # gsd append extended (scoped calls only: a no-scope view must not
+    # write a synthetic no-corr line into the correlation's gsd log)
+    if corr:
+        try:
+            store.append_gsd_line(f"{corr} {state} {done}/{total}", root=root, state=state)
+            store.append_gsd_audit("build_swarm_state", subagent_id=subagent_id, task_slice=slice_id, state=state, identity=corr, root=root)
+        except Exception:
+            pass  # isolate
     return data
 
 
