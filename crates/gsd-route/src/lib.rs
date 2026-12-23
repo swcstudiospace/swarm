@@ -16,7 +16,7 @@ pub mod pydumps;
 pub mod pyline;
 pub mod transition_plan;
 
-pub use orch_status_wire::{decode_reply_wire, orch_status_invoke, orch_status_reply};
+pub use orch_status_wire::{decode_reply_wire, decode_request, encode_reply_wire, encode_request, orch_status_invoke, orch_status_reply, HistoryRequest, OrchStatusMode, OrchStatusRequest, VerdictEntry};
 
 /// Ordered columns of one Task Store row, typed as SQLite stored them (Python `dict(row)`).
 pub type Fields = Vec<(String, Json)>;
@@ -229,11 +229,67 @@ enum JsonFault {
     IntegerOutOfRange,
 }
 
-fn parse_json_checked(text: &str) -> Result<Json, JsonFault> {
+/// Parses JSON text like [`parse_json`], additionally refusing duplicate object keys.
+pub(crate) fn parse_json_no_duplicates(text: &str) -> Result<Json, SeamError> {
+    parse_json_checked_strict(text, true).map_err(|_| invalid_json())
+}
+
+/// Parses a request for the invoke bytes path: unknown top-level fields are
+/// ignored (duplicate keys and oversize integers in them do not fault), but
+/// every value, known or unknown, keeps the usual depth limit, so a deeply
+/// nested unknown value is invalid JSON rather than a stack overflow.
+/// Non-object texts keep the strict parse.
+pub(crate) fn parse_json_request(text: &str) -> Result<Json, SeamError> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         pos: 0,
         overflowed: false,
+        reject_duplicates: false,
+        preserve_duplicates: true,
+        depth_limit: MAX_JSON_DEPTH,
+    };
+    parser.skip_ws();
+    if parser.peek() != Some(b'{') {
+        return parse_json_no_duplicates(text);
+    }
+    let value = parser.request_object().ok_or_else(invalid_json)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(invalid_json());
+    }
+    Ok(value)
+}
+
+fn is_known_request_field(key: &str) -> bool {
+    matches!(
+        key,
+        "mode"
+            | "agent"
+            | "script"
+            | "correlation"
+            | "db_path"
+            | "swarm_dir"
+            | "events"
+            | "tasks"
+            | "verdicts"
+            | "history"
+            | "now_wall"
+            | "event_walls"
+    )
+}
+
+fn parse_json_checked(text: &str) -> Result<Json, JsonFault> {
+    parse_json_checked_strict(text, false)
+}
+
+fn parse_json_checked_strict(text: &str, reject_duplicates: bool) -> Result<Json, JsonFault> {
+    let mut parser = Parser {
+        bytes: text.as_bytes(),
+        pos: 0,
+        overflowed: false,
+        reject_duplicates,
+        preserve_duplicates: false,
+        depth_limit: MAX_JSON_DEPTH,
     };
     let value = parser.value(0).ok_or(JsonFault::Invalid)?;
     parser.skip_ws();
@@ -255,6 +311,10 @@ struct Parser<'a> {
     pos: usize,
     /// Set when an integer literal exceeds i64; parsing goes on so that a later syntax error still reports as invalid JSON.
     overflowed: bool,
+    reject_duplicates: bool,
+    /// Keep every object entry, duplicates included, for the caller to reject selectively.
+    preserve_duplicates: bool,
+    depth_limit: usize,
 }
 
 impl Parser<'_> {
@@ -278,7 +338,7 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Option<Json> {
-        if depth > MAX_JSON_DEPTH {
+        if depth > self.depth_limit {
             return None;
         }
         self.skip_ws();
@@ -318,12 +378,50 @@ impl Parser<'_> {
             self.eat(b':')?;
             let value = self.value(depth + 1)?;
             match index.get(&key) {
+                Some(&at) if self.reject_duplicates => return None,
+                Some(_) if self.preserve_duplicates => fields.push((key, value)),
                 Some(&at) => fields[at].1 = value,
                 None => {
                     index.insert(key.clone(), fields.len());
                     fields.push((key, value));
                 }
             }
+            self.skip_ws();
+            if self.eat(b',').is_some() {
+                continue;
+            }
+            self.eat(b'}')?;
+            return Some(Json::Obj(fields));
+        }
+    }
+
+    /// The top-level request object for [`parse_json_request`]: every entry
+    /// is preserved and depth-bounded (the parser's recursion stays within
+    /// `MAX_JSON_DEPTH` for unknown values too); oversize integers fault
+    /// only in known values, unknown overflow being discarded downstream.
+    fn request_object(&mut self) -> Option<Json> {
+        self.eat(b'{')?;
+        let mut fields: Vec<(String, Json)> = Vec::new();
+        self.skip_ws();
+        if self.eat(b'}').is_some() {
+            return Some(Json::Obj(fields));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.string()?;
+            self.skip_ws();
+            self.eat(b':')?;
+            let known = is_known_request_field(&key);
+            let saved_overflow = self.overflowed;
+            let value = self.value(1)?;
+            if known {
+                if self.overflowed && !saved_overflow {
+                    return None;
+                }
+            } else {
+                self.overflowed = saved_overflow;
+            }
+            fields.push((key, value));
             self.skip_ws();
             if self.eat(b',').is_some() {
                 continue;
