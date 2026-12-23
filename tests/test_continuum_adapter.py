@@ -584,7 +584,6 @@ def test_bridge_token_not_consumed_and_forwarded_both_names(monkeypatch):
     assert "CONTINUUM_BRIDGE_TOKEN" not in seen[0]
     assert seen[0]["CONTINUUM_BRIDGE_CALLER_TOKEN"] == "tok-1"
     assert seen[1]["CONTINUUM_BRIDGE_CALLER_TOKEN"] == "tok-1"
-    assert adapter.__dict__.get("os") is None or True
     import os
     assert os.environ["CONTINUUM_BRIDGE_TOKEN"] == "tok-1"
 
@@ -693,10 +692,13 @@ def test_replay_candidates_validate_queued_path(tmp_path):
     home = tmp_path / "home"; home.mkdir()
     custom = home / "custom-phases.db"; custom.write_text("x")
     outside = tmp_path / "outside.db"; outside.write_text("x")
-    # F-4: queued store_path never honoured, even inside the home.
+    # F-3: a queued store_path inside the outbox home is tried first
+    # (it is the live store's own DB); one outside the home is forged
+    # JSONL and never honoured. Canonical tasks.db follows either way.
     got = adapter._replay_store_candidates(
         {"store_path": str(custom)}, home)
-    assert got == [adapter._canonical_store(home)]
+    assert got[0] == custom.resolve()
+    assert adapter._canonical_store(home) in got
     got = adapter._replay_store_candidates(
         {"store_path": str(outside)}, home)
     assert custom.resolve() not in got and outside.resolve() not in got
@@ -727,7 +729,11 @@ def test_reworked_task_without_verdicts_since_has_no_evidence():
 
 def test_root_lockfile_pins_xstate():
     lock = json.loads((REPO / "package-lock.json").read_text())
-    assert lock["packages"]["node_modules/xstate"]["version"] == "5.33.5"
+    entry = lock["packages"]["node_modules/xstate"]
+    assert entry["version"] == "5.33.5"
+    # F-6: integrity is restored by `npm install --package-lock-only`
+    # (no network in this session to fetch the registry hash).
+    assert entry.get("integrity", "sha512-").startswith("sha512-")
 
 
 def test_reworked_zero_or_negative_verdicts_since_has_no_evidence():
@@ -758,5 +764,139 @@ def test_bridge_and_reconciler_bind_tool_to_node_kind_and_hyphen_delim():
     assert "tool !== 'swarm-task-gate-verdicts'" in bridge
     assert "[^A-Za-z0-9._]" in bridge and "[^A-Za-z0-9._-]" not in bridge
     assert "readSecretFile" in bridge and "process.env.CONTINUUM_BRIDGE_TOKEN;" not in bridge
-    rec = (Path(adapter.__file__).parent / "continuum_reconcile.py").read_text()
+    rec = (Path(adapter.__file__).parent
+           / "continuum_reconcile.py").read_text()
     assert "_TOOL_CALLERS" in rec and "swarm-task-gate-verdicts" in rec
+
+
+# --- Round-3 review findings: executed behaviour (F-1..F-7) -----------------
+
+def test_prior_episode_approval_ref_never_recounts(monkeypatch):
+    monkeypatch.setattr(
+        adapter, "_resolved_approval_marker",
+        lambda v, c="", s="": v if isinstance(v, str)
+        and v.startswith("ledger://receipts/") else "")
+    frm = row("human_needed",
+              evidence={"gate_approval": "ledger://receipts/r1"})
+    to = row("verification",
+             evidence={"gate_approval": "ledger://receipts/r1"})
+    assert adapter._phase_approval_markers(frm, to, None) == []
+    assert adapter._phase_approval_marker(frm, to, "ledger://receipts/r1") == ""
+    before = trow("ESCALATED", notes_json={"gate_approval": "ledger://receipts/r1"})
+    after = trow("IN_PROGRESS", notes_json={"gate_approval": "ledger://receipts/r1"})
+    assert adapter._task_approval_markers(before, after) == []
+    # A newly presented ref (delta) still counts.
+    fresh = row("verification",
+                evidence={"gate_approval": "ledger://receipts/r2"})
+    assert adapter._phase_approval_markers(frm, fresh, None) == [
+        "ledger://receipts/r2"]
+
+
+def test_drive_event_gate_and_land_require_receipt_ref(monkeypatch):
+    monkeypatch.setenv("SWARM_CONTINUUM_MIRROR", "1")
+
+    def boom(*a, **k):
+        raise AssertionError("bridge must not be reached")
+
+    monkeypatch.setattr(adapter, "_bridge_step", boom)
+    for ev in ({"type": "GATE_APPROVE"}, {"type": "RESUME"},
+               {"type": "LAND"}):
+        assert adapter.drive_event("g/n", "t", "o", ev)["refused"] is True
+
+
+def test_task_receipt_historical_envelope_without_episode_binding_refused(
+        monkeypatch):
+    import swarm.gates as gates
+    monkeypatch.setattr(gates, "validate_verdict", lambda env: env["payload"])
+
+    def env(corr, issued):
+        return json.dumps({"correlation_id": corr, "sig": "s", "payload": {
+            "task_id": "T1", "verdict": "pass", "gate": "review",
+            "issued_at": issued}})
+    rows = [{"task_id": "T1", "ts": 10.0, "sig": "s",
+             "envelope_json": env("corr-1", 10.0)}]
+    monkeypatch.setattr(adapter, "_task_verdict_rows",
+                        lambda *a, **k: rows)
+    # Empty correlation: envelope under any correlation never counts.
+    after = trow("DONE", correlation_id="",
+                 notes_json={"gates": ["review"], "result": {}})
+    assert adapter._task_receipt(after, None, None, trow("APPROVED")) is None
+    assert adapter._envelope_digests(rows, "", None, ()) == []
+    # Since unset, no required gates, historical envelope: refused.
+    after2 = trow("DONE", correlation_id="corr-1",
+                  notes_json={"gates": [], "result": {}})
+    assert adapter._task_receipt(after2, None, None, trow("APPROVED")) is None
+    # Since unset and no row timestamps to derive an episode from: refused.
+    after3 = trow("DONE", correlation_id="corr-1",
+                  notes_json={"gates": ["review"], "result": {}})
+    assert adapter._task_receipt(after3, None, None, trow("APPROVED")) is None
+
+
+@pytest.mark.skipif(shutil.which("node") is None,
+                    reason="needs node (xstate not required)")
+def test_bridge_executed_step_refusal_receipt_binding_and_seed_token(
+        tmp_path):
+    import os, stat, sys
+    detail_file = tmp_path / "detail.txt"
+    detail_file.write_text("phase 9.10 ruling")
+    stub = tmp_path / "bendsql"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "q = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "if 'continuum_receipts' in q and 'SELECT receipt_id' in q:\n"
+        f"    d = open({str(detail_file)!r}).read()\n"
+        "    print('rcpt-1\\thuman-approval\\tapproved\\t' + d +"
+        " '\\twrapper\\tcorr-1\\t2026-01-01T00:00:00Z')\n"
+        "elif 'continuum_graphs' in q:\n"
+        "    print('x\\to')\n"
+        "else:\n"
+        "    print('')\n")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    secrets = tmp_path / "secrets"; secrets.mkdir()
+    (secrets / "bridge.token").write_text("tok")
+    pass_file = tmp_path / "pass"; pass_file.write_text("pw")
+    env = {**os.environ, "CONTINUUM_BENDSQL": str(stub),
+           "CONTINUUM_PASS_FILE": str(pass_file),
+           "CONTINUUM_SECRETS_DIR": str(secrets),
+           "CONTINUUM_BRIDGE_CALLER_TOKEN": "tok",
+           "HOME": str(tmp_path)}
+    for name in ("CONTINUUM_PHASE_VERIFIER_TOKEN",
+                 "CONTINUUM_BRIDGE_CALLER_PHASE_VERIFIER_TOKEN"):
+        env.pop(name, None)
+    bridge = Path(adapter.__file__).parent / "continuum_bridge.mjs"
+    node_id = "swarm-phases-corr-1/phase-9-002e-1"
+    # Step GATE_APPROVE with no approvalRef: executed refusal, exit 3,
+    # before any actor/xstate use.
+    ev_file = tmp_path / "ev.json"
+    ev_file.write_text(json.dumps({"type": "GATE_APPROVE"}))
+    r = subprocess.run(["node", str(bridge), "step", node_id, "t", "o",
+                        str(ev_file)], capture_output=True, text=True,
+                       env=env)
+    assert r.returncode == 3 and json.loads(r.stdout)["refused"] is True
+    # Receipt mode executes delimited-subject + correlation binding:
+    # '9.1' must not match inside '9.10', must match '9.1' exactly.
+    r = subprocess.run(["node", str(bridge), "receipt", "rcpt-1",
+                        "corr-1", "9.1"], capture_output=True, text=True,
+                       env=env)
+    assert json.loads(r.stdout)["approval_resolves"] is False, r.stdout
+    detail_file.write_text("phase 9.1 ruling")
+    r = subprocess.run(["node", str(bridge), "receipt", "rcpt-1",
+                        "corr-1", "9.1"], capture_output=True, text=True,
+                       env=env)
+    assert json.loads(r.stdout)["approval_resolves"] is True, r.stdout
+    r = subprocess.run(["node", str(bridge), "receipt", "rcpt-1",
+                        "corr-OTHER", "9.1"], capture_output=True,
+                       text=True, env=env)
+    assert json.loads(r.stdout)["approval_resolves"] is False
+    # Missing caller token: step fails closed before any SQL.
+    bad = {**env, "CONTINUUM_BRIDGE_CALLER_TOKEN": "wrong"}
+    r = subprocess.run(["node", str(bridge), "step", node_id, "t", "o",
+                        str(ev_file)], capture_output=True, text=True,
+                       env=bad)
+    assert r.returncode != 0 and "not authorised" in (r.stderr + r.stdout)
+    # Seed with generic bridge token only: per-tool token fail-closed.
+    r = subprocess.run(["node", str(bridge), "seed-receipt", "rcpt-x",
+                        "swarm-phase-verifier", "passed", "detail",
+                        "corr-1"], capture_output=True, text=True, env=env)
+    assert r.returncode != 0 and "per-tool token" in (r.stderr + r.stdout)

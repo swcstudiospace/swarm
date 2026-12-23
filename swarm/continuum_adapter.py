@@ -245,20 +245,34 @@ def _resolved_approval_marker(value: Any, correlation_id: str = "",
     return v if _receipt_resolves(v, correlation_id, subject) else ""
 
 
+def _raw_values(sources: Any) -> set[str]:
+    out: set[str] = set()
+    for src in sources:
+        if isinstance(src, dict):
+            for v in src.values():
+                if isinstance(v, str) and v.strip():
+                    out.add(v.strip())
+    return out
+
+
 def _phase_approval_markers(from_row: dict, to_row: dict,
                             ruling_ref: str | None) -> list[str]:
-    """All distinct resolving approval markers on the row, in key order (F-6)."""
+    """All distinct resolving approval markers newly presented by this
+    transition, in key order (F-6). A ref already present on the
+    from-row is a prior-episode receipt persisted in the row: it must
+    never re-approve a re-gated node (F-1), so only the delta counts."""
     ev = _evidence_of(to_row)
+    prior = _raw_values([_evidence_of(from_row), from_row])
     corr = to_row.get("correlation_id") or from_row.get("correlation_id") or ""
     subject = str(to_row.get("phase_id") or from_row.get("phase_id") or "")
     out: list[str] = []
     for key in ("ruling_ref", "gate_approval", "approval_ref",
                 "approved_by", "human_approval"):
         marker = _resolved_approval_marker(ev.get(key), str(corr), subject)
-        if marker and marker not in out:
+        if marker and marker not in out and marker not in prior:
             out.append(marker)
     marker = _resolved_approval_marker(ruling_ref, str(corr), subject)
-    if marker and marker not in out:
+    if marker and marker not in out and marker not in prior:
         out.append(marker)
     return out
 
@@ -273,9 +287,12 @@ def _phase_approval_marker(from_row: dict, to_row: dict,
 
 
 def _task_approval_markers(before: dict, after: dict) -> list[str]:
-    """All distinct resolving approval markers on the task row, in order (F-6)."""
+    """All distinct resolving approval markers newly presented by this
+    transition, in order (F-6). Refs already on the before-row are
+    prior-episode receipts and never count again (F-1)."""
     corr = str(after.get("correlation_id") or before.get("correlation_id") or "")
     subject = str(after.get("task_id") or before.get("task_id") or "")
+    prior = _raw_values([before.get("notes_json") or {}, before])
     out: list[str] = []
     for source in (after.get("notes_json") or {}, after):
         if not isinstance(source, dict):
@@ -283,7 +300,7 @@ def _task_approval_markers(before: dict, after: dict) -> list[str]:
         for key in ("ruling_ref", "gate_approval", "approval_ref",
                     "approved_by", "human_approval"):
             marker = _resolved_approval_marker(source.get(key), corr, subject)
-            if marker and marker not in out:
+            if marker and marker not in out and marker not in prior:
                 out.append(marker)
     return out
 
@@ -761,6 +778,18 @@ def drive_event(node_id: str, title: str, owner: str,
     """
     if not _mirroring_enabled():
         return {"mirrored": False, "disabled": True}
+    # F-2: a direct drive_event caller gets no free GATE_APPROVE/RESUME/LAND:
+    # those events must carry a pre-existing external receipt ref, which
+    # the bridge additionally resolves (correlation/subject/episode/single-use)
+    # before touching the actor. The generic bridge token alone never suffices.
+    _t = event_dict.get("type") if isinstance(event_dict, dict) else None
+    if _t in ("GATE_APPROVE", "RESUME") and not _valid_approval_marker(
+            event_dict.get("approvalRef")):
+        return {"refused": True,
+                "why": f"{_t} refused: approvalRef ledger receipt required"}
+    if _t == "LAND" and not str(event_dict.get("evidenceRef") or "").startswith(
+            "ledger://receipts/"):
+        return {"refused": True, "why": "LAND refused: evidenceRef ledger receipt required"}
     try:
         result = _bridge_step(node_id, title or node_id, owner, event_dict)
     except Exception as exc:  # never-raise: node missing/timeout/OSError/JSON (F-6)
@@ -968,11 +997,38 @@ def _replay_store_candidates(entry: dict,
     phase stores / custom-named TaskStore DBs resolve), then the
     canonical tasks.db. Re-reads are read-only and must match the
     queued row, so an absent/forged path simply fails closed."""
-    # F-4: queued store_path is caller-writable JSONL and is NEVER
-    # honoured -- a forged DB inside the swarm home must not supply
-    # verdict rows/notes. Only the canonical store beside the outbox
-    # (the live store's own tasks.db) is trusted on replay.
-    return [_canonical_store(outbox_dir)]
+    # F-3: try the queued store_path first when it lives beside the
+    # outbox (the live store's own directory, written at queue time) --
+    # a PhaseStateStore / custom-named TaskStore there is the real DB.
+    # A path outside the outbox home is forged JSONL and never honoured.
+    # Then per-operation canonical names beside the outbox, then tasks.db.
+    # Re-reads are read-only and must match the queued row + logged
+    # transition, so a wrong/forged candidate simply fails over.
+    home = Path(outbox_dir) if outbox_dir is not None else _swarm_dir()
+    try:
+        home_r = home.resolve()
+    except Exception:
+        home_r = home
+    out: list[Path] = []
+    queued = entry.get("store_path") if isinstance(entry, dict) else None
+    if queued:
+        try:
+            qp = Path(queued).resolve()
+            if qp.parent == home_r:
+                out.append(qp)
+        except Exception:
+            pass
+    op = entry.get("op") if isinstance(entry, dict) else None
+    names = ("phase_state.db", "phases.db", "tasks.db") \
+        if op == "phase_transition" else ("tasks.db",)
+    for name in names:
+        cand = home / name
+        if cand not in out:
+            out.append(cand)
+    canon = _canonical_store(outbox_dir)
+    if canon not in out:
+        out.append(canon)
+    return out
 
 
 def _task_transition_occurred(store_path: Any, before: dict, after: dict) -> bool:
@@ -1041,7 +1097,7 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
                 store_path = candidate
                 break
         if current is None or not _phase_transition_occurred(store_path, from_row, current):
-            return {"mirrored": False, "refused": True,
+            return {"mirrored": False, "refused": True, "retryable": True,
                     "why": "outbox phase entry does not match committed "
                            "phase_state / logged transition on re-read (F-4)"}
         ev = current.get("evidence") or {}
@@ -1063,7 +1119,7 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
                 store_path = candidate
                 break
         if current is None or not _task_transition_occurred(store_path, before, current):
-            return {"mirrored": False, "refused": True,
+            return {"mirrored": False, "refused": True, "retryable": True,
                     "why": "outbox task entry does not match committed "
                            "task row / logged transition on re-read (F-4)"}
         reason = entry.get("reason", "")
@@ -1139,15 +1195,19 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                 if not events:
                     break
                 event = events[0]
-                if event["type"] == "RESUME" and not \
-                        _phase_approval_marker(from_row, to_row, ruling_ref):
-                    why = ("RESUME refused: no approval/ruling evidence "
-                           "in committed row")
-                    _adapter_log({"kind": "gate_refusal", "node_id": node,
-                                  "why": why}, outbox_dir)
-                    return {"mirrored": False, "refused": True,
-                            "retryable": True, "why": why,
-                            "node_id": node, "driven": driven}
+                _resume_marker = ""
+                if event["type"] == "RESUME":
+                    _resume_marker = _phase_approval_marker(
+                        from_row, to_row, ruling_ref)
+                    if not _resume_marker:
+                        why = ("RESUME refused: no approval/ruling evidence "
+                               "in committed row")
+                        _adapter_log({"kind": "gate_refusal", "node_id": node,
+                                      "why": why}, outbox_dir)
+                        return {"mirrored": False, "refused": True,
+                                "retryable": True, "why": why,
+                                "node_id": node, "driven": driven}
+                    event = {**event, "approvalRef": _resume_marker}
                 result = _bridge_step(node, title, OWNER_PHASE, event)
                 driven.append({"event": event["type"], "result": result})
                 if result.get("refused"):
@@ -1169,6 +1229,8 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
         ruling_note = ""
         if from_row.get("stage") in HOLD_STAGES and \
                 _valid_ruling_ref(ruling_ref) and \
+                str(ruling_ref).strip() not in _raw_values(
+                    [_evidence_of(from_row), from_row]) and \
                 _resolved_approval_marker(
                     ruling_ref,
                     str(to_row.get("correlation_id") or
@@ -1265,6 +1327,8 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                     return {"mirrored": False, "refused": True,
                             "retryable": True, "why": why,
                             "node_id": node, "driven": driven}
+            if approval_marker:
+                event = {**event, "approvalRef": approval_marker}
             if event["type"] == "RESUME" and ruling_note:
                 event = {**event, "note": ruling_note}
             result = _bridge_step(node, title, OWNER_PHASE, event)
@@ -1362,6 +1426,8 @@ def _envelope_digests(rows: list[dict], correlation_id: str = "",
     historical envelope from before a rework can never land a later
     transition. Mere presence of an envelope_json string is not evidence.
     """
+    if not correlation_id:
+        return []  # F-4: unbound envelopes never count, under any correlation
     digests: list[str] = []
     gates_seen: set[str] = set()
     for row in rows:
@@ -1377,9 +1443,9 @@ def _envelope_digests(rows: list[dict], correlation_id: str = "",
         if row.get("task_id") and payload.get("task_id") != row.get("task_id"):
             continue
         env_corr = parsed.get("correlation_id") if isinstance(parsed, dict) else None
-        if correlation_id and env_corr != correlation_id:
+        if env_corr != correlation_id:
             continue
-        if payload.get("correlation_id") and correlation_id \
+        if payload.get("correlation_id") \
                 and payload.get("correlation_id") != correlation_id:
             continue
         if payload.get("verdict") not in ("pass", "waive"):
@@ -1431,6 +1497,8 @@ def _task_receipt_with_digests(after: dict, store: Any,
     receipt/envelope minted for an earlier landing cannot be replayed."""
     task_id = after.get("task_id") or ""
     corr = after.get("correlation_id") or ""
+    if not corr:
+        return None  # F-4: no correlation binding = no LAND evidence
     notes = after.get("notes_json") or {}
     raw_since = notes.get("verdicts_since")
     have_since = raw_since is not None and raw_since != ""
@@ -1444,16 +1512,38 @@ def _task_receipt_with_digests(after: dict, store: Any,
     if have_since and since <= 0:
         have_since = False
         since = 0.0
-    if _task_reworked(after, before) and not have_since:
-        return None  # F-6: no cut-off on a reworked task = no evidence
+    if not have_since:
+        if _task_reworked(after, before):
+            return None  # F-6: no cut-off on a reworked task = no evidence
+        # F-4: never pass since=None (all-history). Derive the episode
+        # cut-off from the row's own timestamps; with none, fail closed
+        # rather than letting a copied historical envelope land this task.
+        derived: float | None = None
+        for _src in (before or {}, after):
+            for _k in ("updated_at", "created_at"):
+                try:
+                    _v = float(_src.get(_k))  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    continue
+                if _v > 0:
+                    derived = _v
+                    break
+            if derived is not None:
+                break
+        if derived is None:
+            return None
+        since = derived
+        have_since = True
     required: list[str] = []
     try:
         from .taskstore import _gates_of
         required = list(_gates_of(after))  # type: ignore[arg-type]
     except Exception:
         required = list((notes.get("gates") or []))
+    if not required:
+        return None  # F-4: no required gates on the row = no LAND evidence
     rows = _task_verdict_rows(store, task_id, store_path)
-    digests = _envelope_digests(rows, corr, since if have_since else None, required)
+    digests = _envelope_digests(rows, corr, since, required)
     result = notes.get("result")
     binding = (f"transition {(before or {}).get('state', '')}->"
                f"{after.get('state', '')}; verdicts_since {since}; "
@@ -1599,6 +1689,8 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                     return {"mirrored": False, "refused": True,
                             "retryable": True, "why": why,
                             "node_id": node, "driven": driven}
+            if task_marker:
+                event = {**event, "approvalRef": task_marker}
             result = _bridge_step(node, title, OWNER_TASK, event)
             if task_marker and not result.get("refused"):
                 consumed_task_approvals.add(task_marker)

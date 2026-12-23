@@ -208,7 +208,10 @@ function rowMatchesEvent(row, ev) {
   if (ev.type === 'LAND') return row.evidence_ref === (ev.evidenceRef ?? '');
   if (ev.type === 'GATE') return row.note === (ev.question ?? '');
   if (ev.type === 'GATE_REJECT' || ev.type === 'HOLD' || ev.type === 'BLOCK') return row.note === (ev.reason ?? '');
-  if (ev.type === 'RESUME' || ev.type === 'REPROPOSE' || ev.type === 'GATE_APPROVE') return !ev.note || row.note === ev.note;
+  if (ev.type === 'RESUME' || ev.type === 'REPROPOSE' || ev.type === 'GATE_APPROVE') {
+    if (ev.approvalRef && row.evidence_ref !== ev.approvalRef) return false;
+    return !ev.note || row.note === ev.note;
+  }
   return true;
 }
 function insertLedgerRow(nodeId, seq, rec, note, evidenceRef) {
@@ -244,7 +247,7 @@ function reconcileActor(actor, nodeId) {
   } else if (rows.length < hist.length) {
     for (let i = rows.length; i < hist.length; i++) {
       const rec = hist[i];
-      insertLedgerRow(nodeId, i + 1, rec, rec.note ?? '', rec.event === 'LAND' ? (rec.note ?? '') : '');
+      insertLedgerRow(nodeId, i + 1, rec, rec.note ?? '', (rec.event === 'LAND' || rec.event === 'GATE_APPROVE' || rec.event === 'RESUME') && String(rec.note ?? '').startsWith('ledger://receipts/') ? (rec.note ?? '') : (rec.event === 'LAND' ? (rec.note ?? '') : ''));
       publishFlow(nodeId, i + 1, rec);
     }
   }
@@ -256,7 +259,8 @@ function mirrorTransition(actor, nodeId, ev) {
   const h = actor.getSnapshot().context.history;
   if (h.length === before) return null;
   const rec = h[h.length - 1];
-  const evidenceRef = rec.event === 'LAND' ? (ev.evidenceRef ?? '') : '';
+  const evidenceRef = rec.event === 'LAND' ? (ev.evidenceRef ?? '')
+    : (rec.event === 'GATE_APPROVE' || rec.event === 'RESUME') ? (ev.approvalRef ?? '') : '';
   insertLedgerRow(nodeId, h.length, rec, rec.note ?? ev.note ?? '', evidenceRef);
   publishFlow(nodeId, h.length, rec);
   return rec;
@@ -321,10 +325,10 @@ function resolveEvidence(ref, nodeId = '') {
 function receiptRow(ref) {
   const m = /^ledger:\/\/receipts\/(.+)$/.exec(ref ?? '');
   if (!m || !RECEIPT_ID_RE.test(m[1])) return null;
-  const rows = sqlRows(`SELECT receipt_id, tool, outcome, detail, caller, correlation_id FROM continuum_receipts WHERE receipt_id = ${lit(m[1])}`);
+  const rows = sqlRows(`SELECT receipt_id, tool, outcome, detail, caller, correlation_id, ts FROM continuum_receipts WHERE receipt_id = ${lit(m[1])}`);
   if (!rows.length) return null;
-  const [id, tool, outcome, detail, caller, correlation] = rows[0];
-  return { id, tool, outcome: outcome ?? '', detail: detail ?? '', caller: caller ?? '', correlation: correlation ?? '' };
+  const [id, tool, outcome, detail, caller, correlation, ts] = rows[0];
+  return { id, tool, outcome: outcome ?? '', detail: detail ?? '', caller: caller ?? '', correlation: correlation ?? '', ts: ts ?? '' };
 }
 // Approval resolution stricter than LAND resolution, and bound to the
 // gated node: when an expected correlation/subject is given, the
@@ -347,6 +351,47 @@ function resolveApproval(ref, expectedCorrelation = '', expectedSubject = '') {
   if (expectedSubject && !containsDelimitedToken(row.detail, expectedSubject)
       && !containsDelimitedToken(row.id, expectedSubject)
       && !containsDelimitedToken(row.id, sanitiseJs(expectedSubject))) return null;
+  return row.id;
+}
+const desanitiseJs = (s) => String(s ?? '').replace(/-([0-9a-f]{4})-/g, (_, h) => String.fromCodePoint(parseInt(h, 16)));
+// F-1/F-2: step-mode approval resolution bound to THIS node and THIS
+// gating episode, single-use. The receipt must be a pre-existing
+// human/external ruling for the node's correlation + subject, minted
+// at/after the latest GATE (approve) or HOLD/BLOCK/GATE_REJECT
+// (resume) ledger row, and not already consumed as evidence_ref by
+// any transition (the node's own last row matching this event is the
+// crash-replay exemption).
+function resolveApprovalForNode(ref, nodeId, ev) {
+  const row = receiptRow(ref);
+  if (!row) return null;
+  if (!APPROVAL_TOOLS.has(row.tool) || !APPROVAL_OUTCOMES.has(row.outcome)) return null;
+  const graph = graphOf(nodeId ?? '');
+  const nodeSeg = String(nodeId ?? '').split('/')[1] ?? '';
+  let prefix = null;
+  for (const p of ['swarm-phases-', 'swarm-tasks-']) if (graph.startsWith(p)) prefix = p;
+  if (!prefix) return null;
+  if (!row.correlation || sanitiseJs(row.correlation) !== graph.slice(prefix.length)) return null;
+  const subjectSan = nodeSeg.replace(/^(phase|task)-/, '');
+  const subjectRaw = desanitiseJs(subjectSan);
+  if (!containsDelimitedToken(row.detail, subjectRaw)
+      && !containsDelimitedToken(row.detail, subjectSan)
+      && !containsDelimitedToken(row.id, subjectRaw)
+      && !containsDelimitedToken(row.id, subjectSan)) return null;
+  const rows = ledgerRows(nodeId);
+  const gating = ev?.type === 'GATE_APPROVE' ? ['GATE'] : ['BLOCK', 'HOLD', 'GATE_REJECT'];
+  const gateRow = [...rows].reverse().find((r) => gating.includes(r.event));
+  if (gateRow && row.ts && gateRow.at) {
+    const rt = Date.parse(row.ts), gt = Date.parse(gateRow.at);
+    const before = (!Number.isNaN(rt) && !Number.isNaN(gt)) ? rt < gt : String(row.ts) < String(gateRow.at);
+    if (before) return null; // prior-episode approval: replay refused
+  }
+  const consumed = sqlRows(`SELECT node_id, seq, event, note FROM continuum_transitions WHERE evidence_ref = ${lit(ref)}`);
+  if (consumed.length) {
+    const last = rows[rows.length - 1];
+    const crashReplay = last && consumed.every(([n]) => n === nodeId)
+      && rowMatchesEvent(last, ev ?? {});
+    if (!crashReplay) return null; // single-use: already consumed
+  }
   return row.id;
 }
 function assertToolToken(tool) {
@@ -446,7 +491,6 @@ if (mode === 'ensure-schema') {
   }
 } else if (mode === 'step') {
   assertCallerToken();
-  assertMachine();
   const [, , , nodeId, title, owner, eventFile] = process.argv;
   validateNodeId(nodeId);
   if (!owner) throw new Error('owner required for step');
@@ -458,6 +502,14 @@ if (mode === 'ensure-schema') {
     console.log(JSON.stringify({ refused: true, why: `evidence ref does not resolve: ${ev.evidenceRef ?? '(empty)'}` }));
     process.exit(3);
   }
+  // F-2: GATE_APPROVE/RESUME likewise resolve BEFORE the actor: the
+  // generic bridge token alone never approves/resumes a gated/held node.
+  if ((ev.type === 'GATE_APPROVE' || ev.type === 'RESUME')
+      && !resolveApprovalForNode(ev.approvalRef, nodeId, ev)) {
+    console.log(JSON.stringify({ refused: true, why: `approval ref does not resolve for ${ev.type}: ${ev.approvalRef ?? '(empty)'}` }));
+    process.exit(3);
+  }
+  assertMachine();
   const actor = restoreActor(nodeId) ?? freshActor(nodeId, title, owner);
   assertOwner(actor, owner);
   const replayed = reconcileActor(actor, nodeId);
@@ -485,7 +537,7 @@ if (mode === 'ensure-schema') {
   const expectedCorrelation = process.argv[4] ?? '';
   const expectedSubject = process.argv[5] ?? '';
   const row = receiptRow(`ledger://receipts/${id}`);
-  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(`ledger://receipts/${id}`)), approval_resolves: Boolean(resolveApproval(`ledger://receipts/${id}`, expectedCorrelation, expectedSubject)), tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '', correlation: row?.correlation ?? '', detail: row?.detail ?? '' }));
+  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(`ledger://receipts/${id}`)), approval_resolves: Boolean(resolveApproval(`ledger://receipts/${id}`, expectedCorrelation, expectedSubject)), tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '', correlation: row?.correlation ?? '', detail: row?.detail ?? '', ts: row?.ts ?? '' }));
 } else if (mode === 'state') {
   const nodeId = process.argv[3];
   validateNodeId(nodeId);
