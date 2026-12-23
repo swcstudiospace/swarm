@@ -21,6 +21,7 @@ from swarm.hitl_ledger_store import (
     approval_token,
     migrator_token,
     parity_report,
+    _ledger_content_digest,
 )
 
 
@@ -37,16 +38,59 @@ def _migrator_proof(name: str) -> str:
     return migrator_token(_KEY, name)
 
 
+def _bound_proof(name: str, item_id: str, answer: str, key: str) -> str:
+    return approval_token(_KEY, name, payload={
+        "kind": "answer", "idempotency_key": key, "item_id": item_id,
+        "answer": answer, "approver": name})
+
+
+def _bound_migrator_proof(name: str, ledger) -> str:
+    return migrator_token(_KEY, name, payload=_ledger_content_digest(ledger))
+
+
 class _TestStore(HitlLedgerStore):
-    """Authorized test caller: presents alice's migrator proof on every migrate call (F-2)."""
+    """Authorized test caller: presents alice's migrator proof on every migrate call (F-2).
+
+    A missing proof (or a legacy bare static token from ``_proof``) is translated to
+    the payload-bound proof for this exact call, as a credential holder would present;
+    any other explicitly wrong proof is passed through untouched so tests can assert
+    its rejection.
+    """
+
+    def record_answer(self, item_id, answer, approver, idempotency_key, *, approver_proof=None):  # type: ignore[override]
+        try:
+            static = approval_token(_KEY, approver) if isinstance(approver, str) else None
+        except Exception:  # noqa: BLE001 - let the store raise its typed error
+            static = None
+        if static is not None and approver_proof == static:
+            try:
+                approver_proof = _bound_proof(approver.strip(), item_id.strip(),
+                                              answer.strip(), idempotency_key.strip())
+            except Exception:  # noqa: BLE001 - let the store raise its typed error
+                approver_proof = None
+        return super().record_answer(item_id, answer, approver, idempotency_key,
+                                     approver_proof=approver_proof)
+
+    def _bound_migrator(self, ledger, migrator, approver, migrator_proof):
+        effective = (migrator or approver or self._explicit_migrator or "alice").strip()
+        try:
+            static = migrator_token(_KEY, effective)
+        except Exception:  # noqa: BLE001
+            static = None
+        if migrator_proof is None or (static is not None and migrator_proof == static):
+            try:
+                return _bound_migrator_proof(effective, ledger)
+            except Exception:  # noqa: BLE001 - let the store raise its typed error
+                return None
+        return migrator_proof
 
     def migrate_ledger(self, ledger, migrator=None, *, approver=None, migrator_proof=None):  # type: ignore[override]
         return super().migrate_ledger(ledger, migrator, approver=approver,
-                                      migrator_proof=migrator_proof or _migrator_proof("alice"))
+                                      migrator_proof=self._bound_migrator(ledger, migrator, approver, migrator_proof))
 
     def migrate_from_json(self, json_path, migrator=None, *, approver=None, migrator_proof=None):  # type: ignore[override]
         return super().migrate_from_json(json_path, migrator, approver=approver,
-                                         migrator_proof=migrator_proof or _migrator_proof("alice"))
+                                         migrator_proof=self._bound_migrator(load_ledger(json_path, json_path), migrator, approver, migrator_proof))
 
 
 def _store(tmp_path: Path) -> HitlLedgerStore:
@@ -98,7 +142,8 @@ def test_record_answer_exactly_one_under_thread_hammer(tmp_path: Path):
         try:
             results.append(
                 HitlLedgerStore(path, signing_key=_KEY, authorized_approvers=_APPROVERS).record_answer(
-                    "HITL-01", "answer", "approver", "shared-key", approver_proof=_proof("approver"))
+                    "HITL-01", "answer", "approver", "shared-key",
+                    approver_proof=_bound_proof("approver", "HITL-01", "answer", "shared-key"))
             )
         except BaseException as exc:  # noqa: BLE001 - collected and asserted below
             errors.append(exc)
@@ -531,7 +576,7 @@ def test_bound_migrator_proof_alone_does_not_authorize_migrate(tmp_path: Path):
         store.migrate_ledger(default_ledger())
     assert excinfo.value.code is ErrorCode.E_POLICY
     assert store.records() == ()
-    assert store.migrate_ledger(default_ledger(), migrator_proof=_migrator_proof("alice")) > 0
+    assert store.migrate_ledger(default_ledger(), migrator_proof=_bound_migrator_proof("alice", default_ledger())) > 0
 
 
 def test_approver_and_migrator_tokens_are_domain_separated(tmp_path: Path):
@@ -542,7 +587,7 @@ def test_approver_and_migrator_tokens_are_domain_separated(tmp_path: Path):
         store.migrate_ledger(default_ledger(), migrator="alice", migrator_proof=_proof("alice"))
     assert excinfo.value.code is ErrorCode.E_POLICY
     assert store.migrate_ledger(default_ledger(), migrator="alice",
-                                migrator_proof=_migrator_proof("alice")) > 0
+                                migrator_proof=_bound_migrator_proof("alice", default_ledger())) > 0
     with pytest.raises(SwarmError) as excinfo:  # migrator token is not an approver credential
         store.record_answer("HITL-01", "yes", "alice", "k-dom",
                             approver_proof=_migrator_proof("alice"))
@@ -696,15 +741,103 @@ def test_predictable_tmp_symlink_not_followed(tmp_path: Path):
     assert victim.read_text(encoding="utf-8") == "keep me"
 
 
-def test_lagging_external_anchor_is_repaired_on_read(tmp_path: Path):
+def test_lagging_external_anchor_without_pending_is_detected_not_repaired(tmp_path: Path):
     store = _store(tmp_path)
     store.migrate_ledger(default_ledger())
     ext = store._external_anchor_path
     lagging = ext.read_bytes()
     store.record_answer("HITL-01", "yes", "alice", "k-lag", approver_proof=_proof("alice"))
-    ext.write_bytes(lagging)  # simulate crash/power-loss revert to previous seq
-    records = store.records()  # must not brick with E-CONTRACT
+    ext.write_bytes(lagging)  # plain-read lag must fail closed, never silently advance
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+
+
+def test_lagging_external_anchor_with_valid_pending_is_repaired(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    ext = store._external_anchor_path
+    lagging = ext.read_bytes()
+    store.record_answer("HITL-01", "yes", "alice", "k-lag2", approver_proof=_proof("alice"))
+    recs = store.records()
+    ans = recs[-1]
+    lines = (tmp_path / "hitl.jsonl").read_bytes().splitlines(keepends=True)
+    start = sum(len(x) for x in lines[: ans.seq - 1])
+    # Crash landed the record + a valid intent marker, but not the external mirror.
+    store._atomic_write_json_locked(store._pending_path, {
+        "seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash, "start": start,
+        "mac": store._pending_mac(ans.seq, ans.hash, ans.prev_hash, start)})
+    ext.write_bytes(lagging)
+    records = store.records()
     assert store._read_external_anchor_locked()["seq"] == len(records)
+
+
+def test_deleted_external_anchor_fails_closed(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "yes", "alice", "k-extdel", approver_proof=_proof("alice"))
+    store._external_anchor_path.unlink()
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+
+
+def test_empty_store_with_genesis_sidecars_and_deleted_external_fails_closed(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "no", "alice", "k-f11", approver_proof=_proof("alice"))
+    path = tmp_path / "hitl.jsonl"
+    path.write_bytes(b"corrupt-bytes-not-json\n")
+    store._atomic_write_json_locked(store._anchor_path,
+        {"seq": 0, "head": "0" * 64, "mac": store._head_mac(0, "0" * 64)})
+    store._atomic_write_json_locked(store._init_path,
+        {"seq": 0, "head": "0" * 64, "mac": store._init_mac(0, "0" * 64)})
+    store._external_anchor_path.unlink()
+    (tmp_path / "hitl.jsonl.pending").write_bytes(b'{"seq": torn')
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+    assert path.read_bytes() == b"corrupt-bytes-not-json\n"  # never truncated to a fresh chain
+
+
+def test_static_and_replayed_and_expired_proofs_are_rejected(tmp_path: Path):
+    plain = HitlLedgerStore(tmp_path / "hitl.jsonl", signing_key=_KEY, authorized_approvers=_APPROVERS)
+    plain.migrate_ledger(default_ledger(), migrator="alice",
+                         migrator_proof=_bound_migrator_proof("alice", default_ledger()))
+    with pytest.raises(SwarmError) as excinfo:  # bare static token no longer accepted
+        plain.record_answer("HITL-01", "yes", "alice", "k-static", approver_proof=_proof("alice"))
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    observed = _bound_proof("alice", "HITL-01", "yes", "k-obs")
+    with pytest.raises(SwarmError) as excinfo:  # replay for a different answer
+        plain.record_answer("HITL-01", "no", "alice", "k-obs", approver_proof=observed)
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    with pytest.raises(SwarmError) as excinfo:  # replay for a different item
+        plain.record_answer("HITL-02", "yes", "alice", "k-obs", approver_proof=observed)
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    expired = approval_token(_KEY, "alice", payload={
+        "kind": "answer", "idempotency_key": "k-exp", "item_id": "HITL-01",
+        "answer": "yes", "approver": "alice"}, expires_at=1)
+    with pytest.raises(SwarmError) as excinfo:
+        plain.record_answer("HITL-01", "yes", "alice", "k-exp", approver_proof=expired)
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    assert plain.get_answer("HITL-01") is None
+    # The correctly bound proof still works.
+    plain.record_answer("HITL-01", "yes", "alice", "k-obs", approver_proof=observed)
+    assert plain.get_answer("HITL-01") is not None
+
+
+def test_migrator_proof_is_bound_to_ledger_content(tmp_path: Path):
+    plain = HitlLedgerStore(tmp_path / "hitl.jsonl", signing_key=_KEY, authorized_approvers=_APPROVERS)
+    forged = HitlLedger(items=[HitlItem(id="HITL-01", phase="PH-7", header="x", question="q",
+                                        why="w", options=[], default="", blocking=True,
+                                        status="ANSWERED", answer="forged yes")], phase_blockers={})
+    with pytest.raises(SwarmError) as excinfo:  # bare static migrator token
+        plain.migrate_ledger(forged, migrator="alice", migrator_proof=_migrator_proof("alice"))
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    with pytest.raises(SwarmError) as excinfo:  # bound to a different ledger's content
+        plain.migrate_ledger(forged, migrator="alice",
+                             migrator_proof=_bound_migrator_proof("alice", default_ledger()))
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    assert plain.records() == ()
+    assert plain.migrate_ledger(forged, migrator="alice",
+                                migrator_proof=_bound_migrator_proof("alice", forged)) > 0
 
 
 def test_external_anchor_failure_rolls_back_append(tmp_path: Path, monkeypatch):
@@ -763,3 +896,21 @@ def test_preexisting_file_permissions_tightened_to_0600(tmp_path: Path):
     assert path.stat().st_mode & 0o777 == 0o600
     store.migrate_ledger(default_ledger())
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_permissions_tightened_before_flock(tmp_path: Path, monkeypatch):
+    import swarm.hitl_ledger_store as mod
+
+    path = tmp_path / "hitl.jsonl"
+    path.touch()
+    path.chmod(0o644)
+    modes_at_flock: list[int] = []
+    real_flock = mod.fcntl.flock
+
+    def recording_flock(fd, op):
+        modes_at_flock.append(os.fstat(fd).st_mode & 0o777)
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(mod.fcntl, "flock", recording_flock)
+    _store(tmp_path).records()
+    assert modes_at_flock and all(m == 0o600 for m in modes_at_flock)

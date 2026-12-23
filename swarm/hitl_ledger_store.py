@@ -16,8 +16,11 @@ external monotonic anchor outside the store directory (``external_anchor_path``,
 ``SWARM_HITL_EXTERNAL_ANCHOR_DIR``, else ``$XDG_STATE_HOME/swarm/hitl-anchors/`` keyed by
 the resolved store path and bound to the store parent's dev+inode), so deleting the JSONL
 plus all sidecars including ``.init``, or restoring seq-0 sidecars beside an emptied JSONL,
-is detected as rollback instead of bootstrapping a fresh-history store — unless that
-external anchor is deleted too or the store parent directory is recreated. (An attacker
+is detected as rollback instead of bootstrapping a fresh-history store. Once any local
+sidecar or record exists, a missing or stale (parent-recreated) external anchor fails
+closed with ``E-CONTRACT`` rather than being ignored, and a lagging external anchor is
+never silently repaired on a plain read — only pending-append recovery, bound to a
+MAC-valid intent marker, may advance it. (An attacker
 who holds the signing key can forge chain and anchors — that key is the trust root and
 must stay secret.) The store fails closed (``E-DEP``) when no signing
 key of at least 16 bytes — or a known weak/public value — is configured; there is no
@@ -26,11 +29,15 @@ unkeyed mode.
 Answers additionally require a *known* item (an item record must already exist, so an
 answer-only/empty store cannot pre-approve a future item) and an approver from the
 configured allowlist (constructor ``authorized_approvers`` or ``SWARM_HITL_APPROVERS``)
-who proves identity with a credential: ``approver_proof`` must equal
-``approval_token(signing_key, approver)`` (an HMAC only a holder of the signing key — or
-of a token issued by one — can produce). Knowing an allowlisted name alone never
-authorizes a write, and every record carries a content-bound ``attestation`` recomputed
-from that credential on read, so API-forged and file-forged records fail verification.
+who proves identity with a credential: ``approver_proof`` must be a payload-bound,
+expiring ``approval_token(signing_key, approver, payload=...)`` over the exact
+``{kind, idempotency_key, item_id, answer, approver}`` being recorded (an HMAC only a
+holder of the signing key — or of a proof issued by one for that payload — can produce).
+A bare static ``approval_token(signing_key, approver)`` is never accepted: observing one
+legitimate proof cannot be replayed for a different item, answer, or ledger, and an
+expired proof is rejected. Knowing an allowlisted name alone never authorizes a write,
+and every record carries a content-bound ``attestation`` recomputed directly from the
+signing key on read, so API-forged and file-forged records fail verification.
 
 Exactly-one semantics: :meth:`HitlLedgerStore.record_answer` checks the approver allowlist
 (``E-POLICY``) and the reserved ``migrate:`` key prefix *before* any idempotent-replay or
@@ -48,8 +55,9 @@ key (exactly one answer per item); item/gates records must carry the content-der
 ``_validate_record``). A MAC-valid record that violates these is ``E-CONTRACT`` corruption.
 
 Migration is authenticated like answering: ``migrate_ledger``/``migrate_from_json`` require a
-``migrator`` (alias ``approver``) in the same allowlist plus a valid per-call ``migrator_proof``
-argument (a constructor-bound ``migrator_proof`` is never accepted as a credential), else
+``migrator`` (alias ``approver``) in the same allowlist plus a valid per-call, payload-bound
+expiring ``migrator_proof`` over the exact ledger content being migrated (a constructor-bound
+``migrator_proof`` is never accepted as a credential, and neither is a bare static token), else
 ``E-POLICY`` and no append. Item/gates records persist that ``migrator`` identity and its
 attestation, and a migrated ANSWERED snapshot reports it as the decision approver.
 
@@ -73,6 +81,7 @@ import os
 import stat as _stat
 import tempfile
 import threading
+import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -233,45 +242,76 @@ _APPROVER_PURPOSE = "hitl-approval-token"
 _MIGRATOR_PURPOSE = "hitl-migrator-token"
 
 
+_PROOF_TTL_SECONDS = 3600
+
+
 def approval_token(
     signing_key: str | bytes, approver: str, purpose: str = _APPROVER_PURPOSE,
+    *, payload: Any = None, expires_at: int | None = None,
 ) -> str:
     """Credential an authorized approver presents with each answer write.
 
     Domain-separated by ``purpose``: an approver token never satisfies a migrator
-    proof (and vice versa), so a token observed from a legitimate answer cannot be
-    replayed as a migration credential. Derived by HMAC from the store signing key,
-    so only a holder of that key (or of a token issued by one) can produce it;
-    knowing the approver's name is not enough.
+    proof (and vice versa). When ``payload`` is given (the exact answer or ledger
+    content digest being authorized) the token is ``"<exp>:<hmac>"`` bound to that
+    payload and expiring at ``expires_at`` (default one hour): an observed proof
+    cannot be replayed for a different item, answer, or ledger. With no payload it
+    returns the legacy bare static HMAC, which stores no longer accept as a proof.
     """
     key = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
-    return _record_hash({"approver": approver.strip(), "purpose": purpose}, key)
+    if payload is None and expires_at is None:
+        return _record_hash({"approver": approver.strip(), "purpose": purpose}, key)
+    exp = int(time.time()) + _PROOF_TTL_SECONDS if expires_at is None else int(expires_at)
+    mac = _record_hash(
+        {"approver": approver.strip(), "purpose": purpose, "payload": payload, "exp": exp}, key)
+    return f"{exp}:{mac}"
 
 
-def approver_token(signing_key: str | bytes, approver: str) -> str:
-    """Approver-purpose token accepted by ``record_answer`` (see :func:`approval_token`)."""
-    return approval_token(signing_key, approver, purpose=_APPROVER_PURPOSE)
+def approver_token(
+    signing_key: str | bytes, approver: str, *, payload: Any = None, expires_at: int | None = None,
+) -> str:
+    """Approver-purpose proof accepted by ``record_answer`` (see :func:`approval_token`)."""
+    return approval_token(signing_key, approver, purpose=_APPROVER_PURPOSE,
+                          payload=payload, expires_at=expires_at)
 
 
-def migrator_token(signing_key: str | bytes, migrator: str) -> str:
-    """Migrator-purpose token accepted only by ``migrate_ledger``/``migrate_from_json``."""
-    return approval_token(signing_key, migrator, purpose=_MIGRATOR_PURPOSE)
+def migrator_token(
+    signing_key: str | bytes, migrator: str, *, payload: Any = None, expires_at: int | None = None,
+) -> str:
+    """Migrator-purpose proof accepted only by ``migrate_ledger``/``migrate_from_json``."""
+    return approval_token(signing_key, migrator, purpose=_MIGRATOR_PURPOSE,
+                          payload=payload, expires_at=expires_at)
 
 
 def _attestation(
     key: bytes, actor: str, payload: dict[str, Any], purpose: str = _APPROVER_PURPOSE,
 ) -> str:
-    token = _record_hash({"approver": actor, "purpose": purpose}, key)
-    return hmac.new(token.encode("utf-8"), _canonical(payload), hashlib.sha256).hexdigest()
+    # Bound directly to the signing key and this record's payload: whoever merely
+    # observed a presented proof (or a past record) cannot mint one for new content.
+    return _record_hash({"purpose": purpose, "approver": actor, "payload": payload}, key)
 
 
-def _proof_matches(provided: str | None, expected: str) -> bool:
+def _verify_bound_proof(
+    provided: str | None, key: bytes, actor: str, purpose: str, payload: Any,
+) -> bool:
     if not provided:
         return False
     try:
-        return hmac.compare_digest(provided.strip().encode("utf-8"), expected.encode("utf-8"))
+        exp_text, sep, mac = provided.strip().partition(":")
+        exp = int(exp_text)
+        if not sep or exp <= 0 or exp <= int(time.time()) or not _is_hex_digest(mac):
+            return False
+        expected = _record_hash(
+            {"approver": actor.strip(), "purpose": purpose, "payload": payload, "exp": exp}, key)
+        return hmac.compare_digest(mac.encode("utf-8"), expected.encode("utf-8"))
     except (TypeError, UnicodeEncodeError, ValueError):
         return False
+
+
+def _ledger_content_digest(ledger: HitlLedger) -> str:
+    snapshots = [_as_dict(item) for item in ledger.items]
+    gates = {p: list(v) for p, v in ledger.phase_blockers.items()}
+    return _content_digest({"items": snapshots, "phase_blockers": gates})
 
 
 def _check_attestation(
@@ -563,27 +603,26 @@ class HitlLedgerStore:
             return None  # stale anchor from a previous incarnation of this path
         return obj
 
-    def _check_external_anchor_locked(
-        self, records: list[HitlRecord], *, repair_lagging: bool = False,
-    ) -> None:
+    def _has_local_sidecar_locked(self) -> bool:
+        return (self._init_path.is_file() or self._anchor_path.is_file()
+                or self._genesis_path.is_file())
+
+    def _check_external_anchor_locked(self, records: list[HitlRecord]) -> None:
+        # Fail closed: once any record or local sidecar exists this store is not a
+        # fresh incarnation, so a missing/stale external anchor (deleted file, or a
+        # recreated parent directory invalidating its dev+inode binding) is
+        # corruption, not a silent pass. A lagging anchor is likewise never
+        # repaired here: only pending-append recovery may advance it.
         ext = self._read_external_anchor_locked()
         if ext is None:
+            if records or self._has_local_sidecar_locked():
+                raise HitlStoreCorruptError(
+                    f"{self.path}: external anchor missing or stale (rollback?)")
             return
         expected_seq = len(records)
         expected_head = records[-1].hash if records else _GENESIS
         if (ext["seq"], ext["head"]) == (expected_seq, expected_head):
             return
-        if repair_lagging and ext["seq"] < expected_seq:
-            # Lagging-by-crash mirror: only the prefix head may be repaired, and
-            # the caller (``_check_anchor_locked``) has already verified the
-            # MAC-valid local chain, .init and .head agree on ``records``.
-            prefix_head = records[ext["seq"] - 1].hash if ext["seq"] >= 1 else _GENESIS
-            if ext["head"] == prefix_head:
-                try:
-                    self._write_external_anchor_locked(expected_seq, expected_head)
-                except (OSError, UnicodeEncodeError, ValueError):
-                    pass  # local anchors remain authoritative; retry next read
-                return
         raise HitlStoreCorruptError(
             f"{self.path}: chain desynchronised from external anchor (rollback?)")
 
@@ -628,6 +667,9 @@ class HitlLedgerStore:
         # or the monotonic .init marker already records a later/different head,
         # restoring to (seq, head) and re-MACing anchors would erase that record.
         ext = self._read_external_anchor_locked()
+        if ext is None and self._has_local_sidecar_locked():
+            raise HitlStoreCorruptError(
+                f"{self.path}: external anchor missing or stale (rollback?)")
         if ext is not None and (ext["seq"] > seq or (ext["seq"] == seq and ext["head"] != head)):
             raise HitlStoreCorruptError(
                 f"{self.path}: external anchor ahead of recovery target (rollback?)")
@@ -689,8 +731,8 @@ class HitlLedgerStore:
         return True
 
     def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
-        # Local init/head/genesis verify first; the external check runs last so
-        # a lagging external anchor is only repaired once they all agree.
+        # Local init/head/genesis verify first; the external check runs last and
+        # strictly (no read-time repair of a lagging external anchor).
         init = self._read_init_locked()
         expected_seq = len(records)
         expected_head = records[-1].hash if records else _GENESIS
@@ -739,7 +781,7 @@ class HitlLedgerStore:
             # (a genuinely new file is bootstrapped with both in _locked before any read).
             raise HitlStoreCorruptError(f"{self.path}: empty chain but head anchor and genesis "
                 "marker both missing (rollback to genesis?)")
-        self._check_external_anchor_locked(records, repair_lagging=True)
+        self._check_external_anchor_locked(records)
 
     def _fsync_dir_locked(self, dir_path: Path | None = None) -> None:
         dir_fd = os.open(str(dir_path if dir_path is not None else self.path.parent), os.O_RDONLY)
@@ -875,6 +917,7 @@ class HitlLedgerStore:
                     f"{self.path}: chain corrupt and pending marker invalid (no repair possible)")
             anchor_seq, anchor_head = anchor
             if anchor_seq == 0:
+                self._check_recovery_target_locked(0, _GENESIS)
                 self._check_anchor_locked([])
                 fh.truncate(0)
                 fh.seek(0)
@@ -1056,11 +1099,13 @@ class HitlLedgerStore:
                 raise HitlStoreCorruptError(
                     f"{self.path}: cannot open data file without following symlinks ({exc})") from exc
             try:
+                # Tighten before locking/reading: a pre-existing world-readable
+                # file must not stay readable while we wait for the flock.
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fh.fileno(), 0o600)
                 if fcntl is not None:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
                 self._ensure_data_file_linked_locked(fh)
-                if hasattr(os, "fchmod"):
-                    os.fchmod(fh.fileno(), 0o600)
                 fh.seek(0, 2)
                 if (
                     fh.tell() == 0
@@ -1253,9 +1298,11 @@ class HitlLedgerStore:
         if approver not in self._authorized_approvers():
             raise HitlStoreError(ErrorCode.E_POLICY,
                 f"approver {approver!r} is not in the configured authorized-approver allowlist")
-        if not _proof_matches(approver_proof, approval_token(self._key(), approver)):
+        att_payload = {"kind": "answer", "idempotency_key": idempotency_key,
+                       "item_id": item_id, "answer": answer, "approver": approver}
+        if not _verify_bound_proof(approver_proof, self._key(), approver, _APPROVER_PURPOSE, att_payload):
             raise HitlStoreError(ErrorCode.E_POLICY,
-                f"approver {approver!r} must present a valid approval_token proof")
+                f"approver {approver!r} must present a valid payload-bound approval_token proof")
         with self._locked(exclusive=True) as fh:
             records = self._read_locked(fh)
             for record in records:
@@ -1314,10 +1361,13 @@ class HitlLedgerStore:
         # Per-call proof only: a constructor-bound proof must never authorize a later
         # caller on a long-lived store (unlike the migrator identity, which merely
         # names whose per-call proof is required).
-        proof = migrator_proof
-        if not _proof_matches(proof, migrator_token(self._key(), effective)):
+        try:
+            ledger_digest = _ledger_content_digest(ledger)
+        except (AttributeError, TypeError, UnicodeEncodeError, ValueError) as exc:
+            raise _input(f"invalid ledger for migration, nothing appended: {exc}") from exc
+        if not _verify_bound_proof(migrator_proof, self._key(), effective, _MIGRATOR_PURPOSE, ledger_digest):
             raise HitlStoreError(ErrorCode.E_POLICY,
-                "migrate_ledger requires a valid migrator proof (approval_token for the migrator)")
+                "migrate_ledger requires a valid payload-bound migrator proof for this ledger content")
         try:
             ids = [item.id for item in ledger.items]
             invalid_ids = any(not i for i in ids) or len(set(ids)) != len(ids)
