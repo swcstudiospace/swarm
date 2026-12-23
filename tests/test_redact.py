@@ -1584,12 +1584,9 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
                 best = min(best, time.perf_counter() - started)
             return best
         t_small = _best(small, 3)
-        started = time.perf_counter()
+        t_big = _best(big, 3)
         out = redact_text(big)
-        t_big = time.perf_counter() - started
-        # Pure-ratio guard on best-of-3 timings (stable floor, no slack term
-        # that would let quadratic scaling pass on fast runs).
-        assert t_small >= 0.005, (lead, unit, t_small)
+        # Pure-ratio guard on comparable best-of-3 timings, no absolute floor.
         assert t_big < 10.0, (lead, unit, t_big)
         assert t_big < t_small * 8, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)

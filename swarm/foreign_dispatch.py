@@ -452,7 +452,8 @@ def _freeze_json_like(value: Any, path: str, depth: int = 0, budget: dict[str, i
         frozen: dict[str, Any] = {}
         for key, item in list(value.items()):
             if not isinstance(key, str):
-                raise ForeignEnvelopeError(f"foreign dispatch payload {path} keys must be strings, got {key!r}")
+                raise ForeignEnvelopeError(
+                    f"foreign dispatch payload {path} keys must be strings, got {type(key).__name__}")
             if len(key) > MAX_PAYLOAD_STRING_CHARS:
                 raise ForeignEnvelopeError(
                     f"foreign dispatch payload {path} key exceeds {MAX_PAYLOAD_STRING_CHARS} characters")
@@ -471,15 +472,19 @@ def _deadline_epoch(value: Any) -> int | float:
     after authentication in ``receive``); only absurd magnitudes
     beyond ``MAX_PAYLOAD_INT_BITS`` are refused here.
     """
+    # Never repr() the untrusted value: repr of an int beyond
+    # int_max_str_digits raises ValueError, escaping the typed contract.
     if isinstance(value, bool):
-        raise ForeignEnvelopeError(f"foreign dispatch deadline must be epoch seconds or ISO-8601, got {value!r}")
+        raise ForeignEnvelopeError("foreign dispatch deadline must be epoch seconds or ISO-8601, got bool")
     if isinstance(value, int):
         if value.bit_length() > MAX_PAYLOAD_INT_BITS:
-            raise ForeignEnvelopeError(f"foreign dispatch deadline must be finite, got {value!r}")
+            raise ForeignEnvelopeError(
+                f"foreign dispatch deadline must be finite: integer bit_length {value.bit_length()} "
+                f"exceeds {MAX_PAYLOAD_INT_BITS}")
         return int(value)
     if isinstance(value, float):
         if not math.isfinite(value):
-            raise ForeignEnvelopeError(f"foreign dispatch deadline must be finite, got {value!r}")
+            raise ForeignEnvelopeError("foreign dispatch deadline must be finite, got float")
         return float(value)
     if isinstance(value, str):
         parsed = _parse_iso(value)
@@ -488,8 +493,9 @@ def _deadline_epoch(value: Any) -> int | float:
                 return parsed.timestamp()
             except (OverflowError, OSError, ValueError) as exc:
                 raise ForeignEnvelopeError(
-                    f"foreign dispatch deadline must be epoch seconds or ISO-8601, got {value!r}") from exc
-    raise ForeignEnvelopeError(f"foreign dispatch deadline must be epoch seconds or ISO-8601, got {value!r}")
+                    f"foreign dispatch deadline must be epoch seconds or ISO-8601, got str of length {len(value)}") from exc
+    desc = f"str of length {len(value)}" if isinstance(value, str) else type(value).__name__
+    raise ForeignEnvelopeError(f"foreign dispatch deadline must be epoch seconds or ISO-8601, got {desc}")
 
 
 def _secret_bytes(secret: Any) -> bytes:
@@ -583,26 +589,38 @@ def _check_payload_bounds(value: Any) -> None:
     iteratively, without copying strings or building frozen structures,
     so aliased payloads abort at the caps before any copy work."""
     stack: list[tuple[Any, int]] = [(value, 0)]
-    elements = 0
+    elements = 1
+    if elements > MAX_PAYLOAD_ELEMENTS:
+        raise ForeignEnvelopeError(
+            f"foreign dispatch payload exceeds {MAX_PAYLOAD_ELEMENTS} elements")
     chars = 0
+
+    def _push(child: Any, depth: int) -> None:
+        nonlocal elements
+        elements += 1
+        if elements > MAX_PAYLOAD_ELEMENTS:
+            raise ForeignEnvelopeError(
+                f"foreign dispatch payload exceeds {MAX_PAYLOAD_ELEMENTS} elements")
+        stack.append((child, depth))
+
     while stack:
         item, depth = stack.pop()
         if depth > MAX_PAYLOAD_DEPTH:
             raise ForeignEnvelopeError(
                 f"foreign dispatch payload exceeds maximum depth {MAX_PAYLOAD_DEPTH}")
-        elements += 1
-        if elements > MAX_PAYLOAD_ELEMENTS:
-            raise ForeignEnvelopeError(
-                f"foreign dispatch payload exceeds {MAX_PAYLOAD_ELEMENTS} elements")
         if isinstance(item, str):
             chars += len(item)
         elif isinstance(item, Mapping):
-            for key, sub in list(item.items()):
+            for key, sub in item.items():
                 if isinstance(key, str):
                     chars += len(key)
-                stack.append((sub, depth + 1))
+                    if chars > MAX_PAYLOAD_TOTAL_CHARS:
+                        raise ForeignEnvelopeError(
+                            f"foreign dispatch payload exceeds {MAX_PAYLOAD_TOTAL_CHARS} aggregate characters")
+                _push(sub, depth + 1)
         elif isinstance(item, list):
-            stack.extend((sub, depth + 1) for sub in list(item))
+            for sub in item:
+                _push(sub, depth + 1)
         elif isinstance(item, int) and not isinstance(item, bool):
             # Bit-length BEFORE any str() conversion: an int beyond
             # int_max_str_digits would raise a raw ValueError from str(),
@@ -688,6 +706,7 @@ class ForeignReceiver:
         secrets: Mapping[str, str | bytes] | None = None,
         clock: Callable[[], float] | None = None,
         max_deadline_s: float = MAX_DEADLINE_HORIZON_S,
+        abandon_grace_s: float = 0.5,
     ) -> None:
         if not isinstance(allowed, Mapping):
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: allowed must map source to operations")
@@ -716,6 +735,9 @@ class ForeignReceiver:
         if isinstance(max_deadline_s, bool) or not isinstance(max_deadline_s, (int, float)) \
                 or not math.isfinite(float(max_deadline_s)) or float(max_deadline_s) <= 0:
             raise SwarmError(ErrorCode.E_INPUT, f"ForeignReceiver: max_deadline_s must be a positive finite number, got {max_deadline_s!r}")
+        if isinstance(abandon_grace_s, bool) or not isinstance(abandon_grace_s, (int, float)) \
+                or not math.isfinite(float(abandon_grace_s)) or float(abandon_grace_s) < 0:
+            raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: abandon_grace_s must be a non-negative finite number")
         if secrets is None or not isinstance(secrets, Mapping):
             raise SwarmError(ErrorCode.E_INPUT,
                              "ForeignReceiver: per-source secrets are required (unauthenticated dispatch is refused)")
@@ -740,6 +762,8 @@ class ForeignReceiver:
         self._accepts_cancel = _accepts_cancel_argument(capability)
         self._active_worker: threading.Thread | None = None
         self._active_detached = False
+        self._active_detached_at: float | None = None
+        self._abandon_grace_s = float(abandon_grace_s)
         self._worker_lock = threading.Lock()
         # Single-use replay store: signature -> deadline (entries pruned at
         # admission once their deadline has passed; only authenticated
@@ -774,40 +798,30 @@ class ForeignReceiver:
         silently converted to a completed result.
         """
         source, operation, raw_payload, raw_deadline, signature = _validate_receive_envelope(envelope)
+        # Every pre-authentication failure (unknown source, non-allowlisted
+        # pair, deadline/bounds/freeze/canonical errors, bad signature)
+        # collapses to ONE generic refusal: an unauthenticated peer cannot
+        # enumerate valid (source, operation) pairs or payload rules from
+        # error type/code/message. Freeze work is bounded by the cheap
+        # bounds scan that runs first.
+        _refusal = "foreign dispatch refused: envelope is not authenticated"
         secret = self._secrets.get(source)
         if secret is None:
-            raise ForeignAuthError(
-                f"foreign dispatch refused: envelope is not authenticated for source {source!r}")
+            raise ForeignAuthError(_refusal)
         if operation not in self._allowed.get(source, frozenset()):
-            raise ForeignPolicyError(
-                f"foreign dispatch refused by policy: ({source!r}, {operation!r}) is not allowlisted")
+            raise ForeignAuthError(_refusal)
         try:
             deadline = _deadline_epoch(raw_deadline)
-        except ForeignEnvelopeError:
-            raise ForeignAuthError(
-                f"foreign dispatch refused: envelope is not authenticated for source {source!r}") from None
-        # Pre-auth payload-bounds/freeze/canonical failures collapse to the
-        # generic auth refusal (as deadline parsing above): an unauthenticated
-        # peer must not learn whether (source, operation) was allowlisted, nor
-        # distinguish payload violations, from the error code.
-        try:
             _check_payload_bounds(raw_payload)
-        except ForeignEnvelopeError:
-            raise ForeignAuthError(
-                f"foreign dispatch refused: envelope is not authenticated for source {source!r}") from None
-        try:
             payload = _freeze_json_like(raw_payload, "payload")
-        except RecursionError as exc:  # defence in depth; the depth bound precludes this
-            raise ForeignEnvelopeError("foreign dispatch payload exceeds maximum depth") from exc
-        try:
             expected = hmac.new(secret, _canonical_receive_message(source, operation, payload, deadline),
                                 hashlib.sha256).hexdigest()
         except ForeignEnvelopeError:
-            raise ForeignAuthError(
-                f"foreign dispatch refused: envelope is not authenticated for source {source!r}") from None
+            raise ForeignAuthError(_refusal) from None
+        except RecursionError:
+            raise ForeignAuthError(_refusal) from None
         if not hmac.compare_digest(expected, signature):
-            raise ForeignAuthError(
-                f"foreign dispatch refused: envelope is not authenticated for source {source!r}")
+            raise ForeignAuthError(_refusal)
         now = self._now()
         if now > deadline:
             raise ForeignTimeoutError(
@@ -843,18 +857,22 @@ class ForeignReceiver:
         # finishing dispatch cannot race the next admission. A timed-out
         # (detached) zombie blocks only while alive; once dead it is
         # overwritten here.
-        # Explicit availability decision: a hung capability (2-arg ones get
-        # no cancel event at all) blocks ALL sources until its worker
-        # actually exits or this receiver is discarded; there is no
-        # abandon-after-grace recovery, because an abandoned worker could
-        # race a later dispatch. Operators needing recovery restart with a
-        # fresh receiver.
+        # A hung capability (2-arg ones get no cancel event) blocks all
+        # sources, but only until abandon_grace_s after it was detached on
+        # timeout; after that its slot is abandoned and overwritten (the
+        # zombie keeps only its own deepcopy/outcome). This bounds the
+        # denial a single validly signed hang can cause.
         with self._worker_lock:
             active = self._active_worker
             if active is not None and (active.is_alive() or not self._active_detached):
-                raise SwarmError(ErrorCode.E_CAPACITY,
-                                 "ForeignReceiver: a previous capability is still running; "
-                                 "refusing a concurrent dispatch that could race it")
+                abandoned = (
+                    active.is_alive() and self._active_detached
+                    and self._active_detached_at is not None
+                    and now >= self._active_detached_at + self._abandon_grace_s)
+                if not abandoned:
+                    raise SwarmError(ErrorCode.E_CAPACITY,
+                                     "ForeignReceiver: a previous capability is still running; "
+                                     "refusing a concurrent dispatch that could race it")
             # Replay protection, checked+reserved atomically at admission:
             # prune expired signatures, refuse a seen one, else consume it.
             for seen_sig, seen_deadline in list(self._seen_signatures.items()):
@@ -866,6 +884,7 @@ class ForeignReceiver:
             self._seen_signatures[signature] = float(deadline)
             self._active_worker = worker
             self._active_detached = False
+            self._active_detached_at = None
             try:
                 worker.start()
             except RuntimeError as exc:
@@ -873,40 +892,65 @@ class ForeignReceiver:
                 if self._active_worker is worker:
                     self._active_worker = None
                     self._active_detached = False
+                    self._active_detached_at = None
                 raise SwarmError(ErrorCode.E_INTERNAL, f"ForeignReceiver: could not start capability worker: {exc}") from exc
-        remaining = deadline - now
-        slice_s = min(max(remaining, 0.001), 0.05)
-        while worker.is_alive():
-            worker.join(timeout=slice_s)
-            if not worker.is_alive():
-                break
-            checked = self._now()
-            if checked > deadline:
-                cancel.set()
-                # Join-based recheck: a worker that finished at/before the
-                # deadline but after the is_alive() check above must not be
-                # discarded/live-locked as detached on that stale read.
-                worker.join(timeout=0.05)
+        try:
+            remaining = deadline - now
+            slice_s = min(max(remaining, 0.001), 0.05)
+            while worker.is_alive():
+                worker.join(timeout=slice_s)
                 if not worker.is_alive():
                     break
-                with self._worker_lock:
+                checked = self._now()
+                if checked > deadline:
+                    cancel.set()
+                    worker.join(timeout=0.05)
+                    if not worker.is_alive():
+                        break
+                    with self._worker_lock:
+                        if self._active_worker is worker:
+                            self._active_detached = True
+                            try:
+                                self._active_detached_at = self._now()
+                            except Exception:  # noqa: BLE001
+                                self._active_detached_at = float(checked)
+                    raise ForeignTimeoutError(
+                        f"foreign dispatch deadline expired for ({source!r}, {operation!r}): "
+                        f"capability did not return before deadline {deadline!r} (now {checked!r})")
+            with self._worker_lock:
+                try:
+                    finished = outcome.get("finished_at")
+                    if finished is None:
+                        finished = self._now()
+                finally:
                     if self._active_worker is worker:
-                        self._active_detached = True
-                raise ForeignTimeoutError(
-                    f"foreign dispatch deadline expired for ({source!r}, {operation!r}): "
-                    f"capability did not return before deadline {deadline!r} (now {checked!r})")
-        with self._worker_lock:
-            finished = outcome.get("finished_at")
-            if finished is None:
-                finished = self._now()
-            if self._active_worker is worker:
-                self._active_worker = None
-                self._active_detached = False
+                        self._active_worker = None
+                        self._active_detached = False
+                        self._active_detached_at = None
             if finished > deadline:
                 cancel.set()
                 raise ForeignTimeoutError(
                     f"foreign dispatch deadline expired for ({source!r}, {operation!r}): "
                     f"capability returned after deadline {deadline!r} (now {finished!r}); result discarded")
+        except BaseException:
+            # finally-style cleanup: a clock failure in the join loop or the
+            # fallback above must not brick admission. Detach a still-live
+            # worker (abandonable after grace / overwritable once dead);
+            # clear a dead one.
+            with self._worker_lock:
+                if self._active_worker is worker:
+                    if worker.is_alive():
+                        self._active_detached = True
+                        if self._active_detached_at is None:
+                            try:
+                                self._active_detached_at = self._now()
+                            except Exception:  # noqa: BLE001
+                                self._active_detached_at = float(now)
+                    else:
+                        self._active_worker = None
+                        self._active_detached = False
+                        self._active_detached_at = None
+            raise
         if "error" in outcome:
             exc = outcome["error"]
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):

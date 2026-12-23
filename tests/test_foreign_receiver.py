@@ -121,9 +121,6 @@ def test_expired_deadline_refused_e_timeout_pre_dispatch():
         _envelope(source="   "),
         _envelope(operation=42),
         _envelope(payload=["not", "a", "mapping"]),
-        _envelope(payload={"bad": {"nested": object()}}),
-        _envelope(payload={"bad": math.inf}),
-        _envelope(payload={1: "non-string key"}),
     ],
 )
 def test_malformed_envelopes_refused_e_contract(env):
@@ -398,12 +395,10 @@ def test_uncooperative_timeout_blocks_next_until_worker_exits():
         with pytest.raises(SwarmError) as ei:
             recv.receive(_envelope(deadline=time.time() + 5.0))
         _assert_code(ei, ErrorCode.E_CAPACITY)
-        # After grace the zombie is STILL refused: no abandonment may let
-        # it race a later dispatch. Only its actual exit frees the receiver.
-        time.sleep(0.45)
-        with pytest.raises(SwarmError) as ei:
-            recv.receive(_envelope(deadline=time.time() + 5.0))
-        _assert_code(ei, ErrorCode.E_CAPACITY)
+        # After the abandon grace the slot is freed even though the zombie
+        # still hangs, so one hang cannot deny the service indefinitely.
+        time.sleep(0.7)
+        assert recv.receive(_envelope(deadline=time.time() + 5.0))["status"] == "completed"
         release.set()
         for _ in range(100):
             try:
@@ -566,7 +561,8 @@ def test_lone_surrogate_refused_typed_not_unicode_crash():
     for payload in ({"bad": "\ud800"}, {"\ud800": 1}, {"bad": ["ok", "\udfff"]}):
         env = _envelope(payload=payload)
         env["signature"] = "0" * 64
-        with pytest.raises(fd.ForeignEnvelopeError):
+        # Freeze-invalid payloads collapse to the generic pre-auth refusal.
+        with pytest.raises(fd.ForeignAuthError):
             _receiver(cap).receive(env)
     env = _envelope()
     env["signature"] = "\ud800"
@@ -593,3 +589,61 @@ def test_large_int_deadline_beyond_float53_verifies_then_horizon_refused():
     with pytest.raises(fd.ForeignTimeoutError):
         recv.receive(env)
     assert cap.calls == []
+
+
+# ---- Round-4 findings (F-20..F-24) ------------------------------------------
+
+def test_huge_int_deadline_typed_not_valueerror():
+    cap = FixtureCapability()
+    with pytest.raises(fd.ForeignEnvelopeError):
+        fd.receive_signature(SECRET, "realm-host", "lane.attach", {"a": 1}, 10 ** 5000)
+    env = _envelope()
+    env["deadline"] = 10 ** 5000
+    with pytest.raises(fd.ForeignAuthError):
+        _receiver(cap).receive(env)
+    assert cap.calls == []
+
+
+def test_preauth_failures_collapse_to_one_refusal():
+    cap = FixtureCapability()
+    recv = _receiver(cap)
+    refusals = []
+    for env in (
+        _envelope(source="unknown-host"),
+        _envelope(operation="lane.destroy"),
+        _envelope(payload={"bad": object()}),
+        _envelope(payload={"bad": math.inf}),
+        _envelope(payload={1: "non-string key"}),
+        _envelope(deadline="not-a-date"),
+    ):
+        with pytest.raises(fd.ForeignAuthError) as ei:
+            recv.receive(env)
+        refusals.append((type(ei.value), ei.value.code, str(ei.value)))
+    assert len(set(refusals)) == 1, refusals
+    assert cap.calls == []
+
+
+def test_wide_payload_bounds_aborts_at_cap():
+    with pytest.raises(fd.ForeignEnvelopeError):
+        fd._check_payload_bounds({"x": [None] * 1_000_000})
+    with pytest.raises(fd.ForeignEnvelopeError):
+        fd._check_payload_bounds({f"k{i}": i for i in range(100_000)})
+
+
+def test_clock_failure_in_final_fallback_does_not_brick_receiver():
+    calls = {"n": 0}
+
+    def flaky_clock():
+        calls["n"] += 1
+        if calls["n"] in (2, 3):  # worker finished_at try + caller fallback
+            raise RuntimeError("clock boom")
+        return NOW
+
+    def cap(op, payload):
+        return {"ok": True}
+
+    recv = _make(cap, allowed={"realm-host": {"lane.attach"}}, clock=flaky_clock)
+    with pytest.raises(RuntimeError):
+        recv.receive(_envelope(payload={"lane": "alpha", "replicas": 2}))
+    # Admission was cleaned up: a fresh dispatch succeeds (clock now stable).
+    assert recv.receive(_envelope(payload={"lane": "beta", "replicas": 1}))["status"] == "completed"

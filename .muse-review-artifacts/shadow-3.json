@@ -1,0 +1,427 @@
+{
+  "briefHash": "6516e8603e196af860a757e42ab02dfb87ad96b6672137cf7c0215e46cdb9dc1",
+  "verdict": {
+    "briefHash": "6516e8603e196af860a757e42ab02dfb87ad96b6672137cf7c0215e46cdb9dc1",
+    "repo": "swcstudiospace/swarm",
+    "pr": 201,
+    "headSha": "3137964b00b820ab92c3b7c54de8482b29611937",
+    "round": 3,
+    "score": {
+      "score": 0,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 5,
+      "openMinors": 3,
+      "openNits": 0,
+      "minorDeduction": 1.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "3137964b00b820ab92c3b7c54de8482b29611937",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/foreign_dispatch.py ForeignReceiver.receive: allowlist policy is checked (distinct ForeignPolicyError for a known source with a non-allowlisted operation) before hmac.compare_digest, and _check_",
+        "body": "swarm/foreign_dispatch.py ForeignReceiver.receive: allowlist policy is checked (distinct ForeignPolicyError for a known source with a non-allowlisted operation) before hmac.compare_digest, and _check_payload_bounds/_freeze_json_like/_canonical_receive_message also run before signature verification for allowlisted pairs, so an unauthenticated caller can enumerate valid (source, operation) pairs and repeatedly force bounded freeze/canonicalisation work per call with no rate limit; only deadline/bounds/canonical failures are collapsed to the generic auth refusal.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "3137964b00b820ab92c3b7c54de8482b29611937",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/foreign_dispatch.py _run/admission: two-argument capabilities receive no cancellation event and admission is a single global slot that refuses all sources while _active_worker.is_alive(), so one",
+        "body": "swarm/foreign_dispatch.py _run/admission: two-argument capabilities receive no cancellation event and admission is a single global slot that refuses all sources while _active_worker.is_alive(), so one hung/uncooperative capability that times out bricks the receiver indefinitely until its thread happens to exit (fresh receiver required), converting a bounded timeout into permanent denial of service.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "3137964b00b820ab92c3b7c54de8482b29611937",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/foreign_dispatch.py _deadline_epoch, _validate_receive_envelope and _freeze_json_like format unbounded attacker values with {value!r} (and sorted(str(f)) for envelope field names): a >4300-digit",
+        "body": "swarm/foreign_dispatch.py _deadline_epoch, _validate_receive_envelope and _freeze_json_like format unbounded attacker values with {value!r} (and sorted(str(f)) for envelope field names): a >4300-digit int deadline, non-string source/operation/signature, extra int field name, or non-string payload mapping key raises raw ValueError from int repr/str conversion instead of ForeignEnvelopeError/ForeignAuthError, escaping receive()'s typed-refusal handling.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "3137964b00b820ab92c3b7c54de8482b29611937",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/foreign_dispatch.py ForeignReceiver.receive timeout loop/completion path: self._now() is called while a worker is active (checked=self._now() in the join loop and the finished_at fallback inside",
+        "body": "swarm/foreign_dispatch.py ForeignReceiver.receive timeout loop/completion path: self._now() is called while a worker is active (checked=self._now() in the join loop and the finished_at fallback inside the admission lock hold) with no cleanup on exception; a clock fault there leaves _active_worker set and _active_detached False, so every later receive is refused E-CAPACITY forever even after the worker exits.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "3137964b00b820ab92c3b7c54de8482b29611937",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time: asserting t_small>=0.005 makes the guard fail on a sufficiently fast machine regardless of scaling, and comparing a single t_bi",
+        "body": "tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time: asserting t_small>=0.005 makes the guard fail on a sufficiently fast machine regardless of scaling, and comparing a single t_big run against best-of-3 t_small keeps the ratio guard noise/speed dependent.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "3137964b00b820ab92c3b7c54de8482b29611937",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/foreign_dispatch.py"
+        },
+        "title": "Unauthenticated enumeration, pre-auth CPU exhaustion, and the single-slot hung-worker admission compose into permanent cross-source denial of service; the intended generic-auth collapse for deadline/p",
+        "body": "Unauthenticated enumeration, pre-auth CPU exhaustion, and the single-slot hung-worker admission compose into permanent cross-source denial of service; the intended generic-auth collapse for deadline/payload errors is also bypassable via a huge-int deadline whose repr raises ValueError.\n\nChain: 1. Attacker without any secret probes (source,operation) pairs: unknown sources get ForeignAuthError, known sources with non-allowlisted operations get the distinct ForeignPolicyError allowlist message, before any signature check; a known allowlisted pair with deadline=10**5000 escapes the ForeignEnvelopeError-to-ForeignAuthError collapse via ValueError from formatting {value!r} in _deadline_epoch, confirming the pair by exception type. 2. Using a confirmed pair, attacker repeatedly submits maximum-bound payloads with invalid signatures; _check_payload_bounds, _freeze_json_like, canonical json.dumps/encode and HMAC computation all run before compare_digest, with no rate limit. 3. Sustained floods on the single receive path delay a legitimate signed envelope admitted just before its deadline. 4. That capability exceeds its remaining budget, receive() times out and discards the result; two-argument capabilities never received the cancel event, so the worker keeps running detached. 5. Admission is one global slot across all sources checking only worker liveness (the code explicitly documents no abandon-after-grace recovery), so every later dispatch gets E-CAPACITY until the zombie exits on its own or the receiver is discarded, converting transient unauthenticated CPU exhaustion into a lasting outage.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal in the diff itself: policy and secret checks precede deadline/bounds/freeze/canonical/HMAC in receive(), the collapse comments state unauthenticated callers must not learn allowlisted pairs, and the admission comment/test_uncooperative_timeout_blocks_next_until_worker_exits confirm a timed-out worker blocks all later dispatches until actual exit.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-7",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "3137964b00b820ab92c3b7c54de8482b29611937",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/foreign_dispatch.py"
+        },
+        "title": "A passively captured signed envelope submitted before the legitimate original both consumes the new single-use signature slot and, if its payload hangs the capability, bricks the shared receiver for a",
+        "body": "A passively captured signed envelope submitted before the legitimate original both consumes the new single-use signature slot and, if its payload hangs the capability, bricks the shared receiver for all sources without knowledge of any secret.\n\nChain: 1. Attacker captures one legitimate signed envelope (source,operation,payload,deadline,signature) in transit or logs, where the payload causes the capability to hang/block beyond the deadline. 2. Attacker delays/suppresses the original delivery and submits the verbatim envelope first; it passes envelope, policy, deadline and HMAC checks. 3. At admission under the worker lock its signature is inserted into _seen_signatures before the worker starts, so the later legitimate original is refused as replay/auth even after recovery. 4. The capability runs on the daemon worker; on timeout two-argument capabilities have no cancellation event and cooperative ones may ignore it, leaving a detached zombie. 5. Single global admission refuses every other source with E-CAPACITY while that worker is alive, potentially indefinitely, so one sniffed envelope yields unauthenticated cross-source permanent denial of service.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal in the diff itself: RECEIVE_FIELDS is exactly {source,operation,payload,deadline,signature} with the signature consumed at admission in receive(), while _run passes cancel only to three-argument capabilities and admission checks only _active_worker.is_alive().\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-8",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "3137964b00b820ab92c3b7c54de8482b29611937",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/foreign_dispatch.py"
+        },
+        "title": "Timeout-discarded late execution plus replay consumption forces a legitimate retry under a fresh signature, duplicating a state-changing side effect that already took effect after the caller was told ",
+        "body": "Timeout-discarded late execution plus replay consumption forces a legitimate retry under a fresh signature, duplicating a state-changing side effect that already took effect after the caller was told it timed out.\n\nChain: 1. A validly signed lane.attach/checkpoint.pair envelope dispatches a slow or hanging capability that performs its external side effect after the deadline (two-argument capabilities never receive cancel). 2. receive() raises E-TIMEOUT and discards the eventual result, but the detached zombie may still complete the attach/pair. 3. Verbatim retry is refused because the original signature was consumed into _seen_signatures at admission; new dispatches are also E-CAPACITY while the zombie lives. 4. Once the zombie exits, the legitimate caller must re-sign with a fresh deadline to retry, producing a different signature that replay protection cannot recognise as the same invocation, and neither envelope nor capability arguments carry a nonce/idempotency key. 5. The capability therefore executes a second time, duplicating or corrupting the state the supposedly timed-out first dispatch already created.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal in the diff itself: _run calls capability(operation, deepcopy(payload)) with no invocation identifier and passes cancel only when it binds three arguments, timed-out workers are detached rather than stopped, and _seen_signatures is checked and consumed atomically at admission before worker start.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 2 confidence 0.8"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798043037050,
+    "signature": "52b7d65a0b6508f36b50eaf348115a17a193b62fe1999f0d3a2814422588a3fd"
+  },
+  "panelScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 5,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 5,
+    "openMinors": 4,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/foreign_dispatch.py|security|A passively captured signed envelope submitted before the legitimate original both consumes the new single-use signature",
+      "swarm/foreign_dispatch.py|security|Timeout-discarded late execution plus replay consumption forces a legitimate retry under a fresh signature, duplicating ",
+      "swarm/foreign_dispatch.py|security|Unauthenticated enumeration, pre-auth CPU exhaustion, and the single-slot hung-worker admission compose into permanent c",
+      "|correctness|swarm/foreign_dispatch.py ForeignReceiver.receive timeout loop/completion path: self._now() is called while a worker is ",
+      "|correctness|swarm/foreign_dispatch.py ForeignReceiver.receive: allowlist policy is checked (distinct ForeignPolicyError for a known ",
+      "|correctness|swarm/foreign_dispatch.py _deadline_epoch, _validate_receive_envelope and _freeze_json_like format unbounded attacker va",
+      "|correctness|swarm/foreign_dispatch.py _run/admission: two-argument capabilities receive no cancellation event and admission is a sin",
+      "|correctness|tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time: asserting t_small>=0.005 makes the guard fail o"
+    ],
+    "incumbentOnly": [
+      "swarm/foreign_dispatch.py|correctness|In _deadline_epoch, ints with bit_length above MAX_PAYLOAD_INT_BITS are rejected with an f-string containing {value!r}. ",
+      "swarm/foreign_dispatch.py|runtime|The worker join loop and final outcome lock have no try/finally cleanup of admission state. If self._now() raises inside",
+      "swarm/foreign_dispatch.py|security|Replay protection is per-instance in-memory only, so a captured signed envelope replayed to a restarted or replica recei",
+      "swarm/foreign_dispatch.py|security|Timeout-discarded late execution plus fresh-envelope retry duplicates state-changing effects: a slow capability can comp",
+      "swarm/foreign_dispatch.py|security|Two-argument capabilities receive no cancellation event, and admission uses a single global slot that refuses every late",
+      "swarm/foreign_dispatch.py|security|Unauthenticated source/operation enumeration plus pre-authentication payload work on the single-slot receiver can be cha",
+      "swarm/foreign_dispatch.py|security|_check_payload_bounds checks MAX_PAYLOAD_ELEMENTS only when an item is popped, but a list is expanded with stack.extend ",
+      "swarm/foreign_dispatch.py|security|receive() performs secret-existence and allowlist checks and _freeze_json_like before hmac.compare_digest, but only the ",
+      "tests/test_redact.py|test-quality|The linear-time guard asserts t_small >= 0.005 on a best-of-3 timing, so a sufficiently fast machine or a faster impleme"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 5,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-201-3137964b00b8",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
