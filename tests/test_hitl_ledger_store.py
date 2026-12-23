@@ -1040,3 +1040,46 @@ def test_proofs_are_bound_to_store_identity(tmp_path: Path):
     assert store_b.get_answer("HITL-01") is None
     store_a.record_answer("HITL-01", "yes", "alice", "k-xstore", approver_proof=answer_proof_a)
     assert store_a.get_answer("HITL-01") is not None
+
+
+def test_whitespace_padded_key_is_same_key_as_unpadded(tmp_path: Path):
+    path = tmp_path / "hitl.jsonl"
+    padded = HitlLedgerStore(path, signing_key=f"  {_KEY}\t", authorized_approvers=_APPROVERS)
+    assert padded._key() == _KEY.encode()
+    plain = HitlLedgerStore(path, signing_key=_KEY, authorized_approvers=_APPROVERS)
+    assert plain._key() == padded._key()
+
+
+def test_full_file_transplant_from_sibling_store_rejected(tmp_path: Path):
+    # F-27: record hash + attestation must be store-bound, so a verbatim copy
+    # of a sibling store's JSONL+sidecars (even with B's external anchor
+    # pointing at the transplanted head) fails verification in B.
+    a_dir, b_dir = tmp_path / "ta", tmp_path / "tb"
+    a_dir.mkdir(), b_dir.mkdir()
+    store_a, store_b = _store(a_dir), _store(b_dir)
+    store_b.records()  # bootstrap B (its own external anchor + sidecars)
+    store_a.migrate_ledger(default_ledger())
+    store_a.record_answer("HITL-01", "yes", "alice", "k-transplant", approver_proof=_proof("alice"))
+    recs_a = store_a.records()
+    for suffix in ("", ".head", ".init", ".genesis"):
+        (b_dir / f"hitl.jsonl{suffix}").write_bytes((a_dir / f"hitl.jsonl{suffix}").read_bytes())
+    with store_b._locked(exclusive=True):
+        store_b._write_external_anchor_locked(len(recs_a), recs_a[-1].hash)
+    with pytest.raises(HitlStoreCorruptError):
+        store_b.records()
+
+
+def test_divergent_valid_pending_does_not_let_chain_pass_silently(tmp_path: Path):
+    # F-24: a MAC-valid pending claiming a different record than the landed
+    # chain must fail closed, not be cleared as a harmless stale marker.
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "yes", "alice", "k-div", approver_proof=_proof("alice"))
+    recs = store.records()
+    last = recs[-1]
+    store._atomic_write_json_locked(store._pending_path, {
+        "seq": last.seq, "head": "f" * 64, "prev_hash": last.prev_hash, "start": 0,
+        "mac": store._pending_mac(last.seq, "f" * 64, last.prev_hash, 0)})
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+    assert (tmp_path / "hitl.jsonl.pending").is_file()  # not silently cleared
