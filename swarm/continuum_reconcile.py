@@ -112,11 +112,18 @@ def receipts_ok(node_id: str) -> bool:
             return False
         rid = ref[len("ledger://receipts/"):]
         found = sql_rows(
-            f"SELECT tool, outcome FROM continuum_receipts "
+            f"SELECT tool, outcome, detail FROM continuum_receipts "
             f"WHERE receipt_id = {_lit(rid)}")
         if not found or found[0][0] not in _ALLOWED_TOOLS \
                 or found[0][1] not in _ALLOWED_OUTCOMES:
             return False
+        # F-4: a phase-verifier receipt must cite the 64-hex digest its
+        # id binds (same rule as the bridge's resolveEvidence).
+        if found[0][0] == "swarm-phase-verifier":
+            import re as _re
+            dm = _re.search(r"([0-9a-f]{64})", found[0][2] if len(found[0]) > 2 else "")
+            if not dm or not rid.endswith(dm.group(1)[:32]):
+                return False
     return True
 
 

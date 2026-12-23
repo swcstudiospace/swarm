@@ -338,6 +338,7 @@ class TaskStore:
             self.conn = connect_readonly(self.path)
             self.conn.row_factory = sqlite3.Row
             self._tx_depth = 0
+            self._tx_owner: int | None = None
             self._live_dirty = False
             self._mirror_pending: list[tuple[Any, Any, str]] = []
             return
@@ -348,6 +349,7 @@ class TaskStore:
         self.conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False)  # contenders wait for the write lock, not "database is locked"
         self.conn.row_factory = sqlite3.Row
         self._tx_depth = 0
+        self._tx_owner: int | None = None  # F-9: thread owning the outermost tx; deferral is owner-keyed, not global-depth-keyed
         self._live_dirty = False  # a transition committed-in-intent inside transaction(): refresh live.json after the outermost commit
         self._mirror_pending: list[tuple[Any, Any, str]] = []  # continuum mirrors deferred until the outermost commit
         self._tune_journal()
@@ -444,6 +446,7 @@ class TaskStore:
         to_mirror: list[tuple[Any, Any, str]] = []
         with self._tx_lock:
             if self._tx_depth == 0:
+                self._tx_owner = threading.get_ident()
                 if self.conn.in_transaction:
                     self.conn.commit()
                 self.conn.execute("BEGIN IMMEDIATE")
@@ -454,6 +457,7 @@ class TaskStore:
                 self._tx_depth -= 1
                 if self._tx_depth == 0:
                     self._live_dirty = False
+                    self._tx_owner = None
                     self._mirror_pending.clear()  # rolled back: no phantom mirrors
                     self.conn.rollback()
                 raise
@@ -463,12 +467,14 @@ class TaskStore:
                     self.conn.commit()
                 except BaseException:
                     self._live_dirty = False
+                    self._tx_owner = None
                     self._mirror_pending.clear()
                     self.conn.rollback()
                     raise
                 # Swap pending mirrors out BEFORE notifying (F-12): a notify
                 # failure must neither lose nor leak them into the next tx.
                 to_mirror, self._mirror_pending = self._mirror_pending, []
+                self._tx_owner = None
                 if self._live_dirty:
                     self._live_dirty = False
                     try:
@@ -490,7 +496,10 @@ class TaskStore:
         to the outermost commit (a rollback must not leave phantom rows,
         and subprocess bridging must not run under the write lock)."""
         with self._tx_lock:
-            if self._tx_depth:
+            # F-9: defer only when the calling thread owns the outermost
+            # transaction; another thread's tx must not capture this
+            # mirror (and a non-owner caller runs it immediately).
+            if self._tx_depth and self._tx_owner == threading.get_ident():
                 self._mirror_pending.append((dict(before), dict(after), reason))
                 return
         self._run_continuum_mirror(before, after, reason)

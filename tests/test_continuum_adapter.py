@@ -358,8 +358,10 @@ def test_approval_marker_requires_token_format():
     assert not adapter._valid_approval_marker("ruling-2026-001")
     assert not adapter._valid_approval_marker("aaaaaaaa")
     assert adapter._valid_approval_marker("ledger://receipts/rcpt-1")
-    # ...while a bare ruling_ref remains a valid *seeding input*.
-    assert adapter._valid_ruling_ref("ruling-2026-001")
+    # F-3: a bare ruling token is no longer a valid ruling_ref at all;
+    # only a pre-existing ledger receipt ref counts.
+    assert not adapter._valid_ruling_ref("ruling-2026-001")
+    assert adapter._valid_ruling_ref("ledger://receipts/rcpt-ruling-1")
 
 
 def test_done_without_verified_verdicts_cannot_land():
@@ -389,10 +391,10 @@ def test_replay_ignores_forged_store_path(tmp_path, monkeypatch):
     assert not forged.exists()
 
 
-def test_replay_uses_queued_store_path_for_custom_phase_db(
+def test_replay_uses_canonical_store_not_queued_path(
         tmp_path, monkeypatch):
-    # F-4: a queued store_path naming a custom-named phase DB (not
-    # <outbox_dir>/tasks.db) must be honoured on re-read.
+    # F-6: a queued store_path naming a non-canonical DB must NOT be
+    # honoured on re-read; only <outbox_dir>/tasks.db is trusted.
     import sqlite3
     monkeypatch.delenv("SWARM_CONTINUUM_MIRROR", raising=False)
     db = tmp_path / "custom-phases.db"
@@ -411,9 +413,9 @@ def test_replay_uses_queued_store_path_for_custom_phase_db(
     entry = {"op": "phase_transition", "from_row": row("discussing"),
              "to_row": row("verification"), "store_path": str(db)}
     result = adapter._replay(entry, tmp_path / "elsewhere")
-    # Re-read passed (mirror is off, so _mirror_phase reports disabled
-    # instead of the old always-refused canonical-tasks.db miss).
-    assert result.get("disabled") is True
+    # Canonical store under the forged outbox dir is absent: re-read
+    # fails closed and the queued custom path is never consulted.
+    assert result["refused"] is True
 
 
 def test_resume_actions_record_note():

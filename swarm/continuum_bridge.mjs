@@ -39,8 +39,36 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createActor } from 'xstate';
-import { phaseStateMachine, PHASE_MACHINE_VERSION } from './continuum/phase-state.machine.mjs';
+// F-10/F-1: xstate (and the machine importing it) load lazily/tolerantly
+// so read-only modes (state/receipt/board) still answer fail-closed
+// degraded results when the optional install is absent; write modes
+// that need an actor fail with a clear error instead of an import crash.
+// Token handling: capture the caller token, then strip both token names
+// from this process's environment so no child (bendsql/python publisher)
+// or /proc/<pid>/environ reader inherits the shared secret.
+const BRIDGE_TOKEN = process.env.CONTINUUM_BRIDGE_TOKEN;
+const CALLER_TOKEN = process.env.CONTINUUM_BRIDGE_CALLER_TOKEN;
+delete process.env.CONTINUUM_BRIDGE_TOKEN;
+delete process.env.CONTINUUM_BRIDGE_CALLER_TOKEN;
+let createActor = null;
+let phaseStateMachine = null;
+let PHASE_MACHINE_VERSION = '1.1.0';
+let XSTATE_ERROR = '';
+try {
+  ({ createActor } = await import('xstate'));
+  ({ phaseStateMachine, PHASE_MACHINE_VERSION } = await import('./continuum/phase-state.machine.mjs'));
+} catch (e) {
+  XSTATE_ERROR = `xstate unavailable: ${e?.message ?? e}`;
+}
+function assertMachine() {
+  if (!createActor || !phaseStateMachine) throw new Error(XSTATE_ERROR || 'xstate unavailable');
+}
+function childEnv(extra = {}) {
+  const env = { ...process.env, ...extra };
+  delete env.CONTINUUM_BRIDGE_TOKEN;
+  delete env.CONTINUUM_BRIDGE_CALLER_TOKEN;
+  return env;
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.HOME;
@@ -58,7 +86,7 @@ const PUBLISH = process.env.CONTINUUM_PUBLISH_PY || `${HERE}/continuum_publish.p
 function sql(q) {
   return execFileSync(BENDSQL, [`--query=SET ROLE omega_plane; USE ${DB}; ${q}`], {
     encoding: 'utf8',
-    env: { ...process.env, BENDSQL_DSN: DSN },
+    env: childEnv({ BENDSQL_DSN: DSN }),
   });
 }
 function sqlRows(q) {
@@ -72,7 +100,7 @@ function publish(subject, obj, msgId) {
     writeFileSync(f, JSON.stringify(obj));
     const args = [PUBLISH, subject, f];
     if (msgId) args.push(msgId); // JetStream dedup id: republishing a seq is a no-op
-    return execFileSync(PY, args, { encoding: 'utf8', env: { ...process.env } }).trim();
+    return execFileSync(PY, args, { encoding: 'utf8', env: childEnv() }).trim();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -102,16 +130,29 @@ function assertCallerToken() {
   // configured and the caller must present it (adapter forwards it via
   // env, never argv); without a configured token any local invoker
   // could seed receipts and step GATE_APPROVE/RESUME/LAND.
-  const expected = process.env.CONTINUUM_BRIDGE_TOKEN;
+  const expected = BRIDGE_TOKEN;
   if (!expected) {
     throw new Error('bridge caller not authorised: CONTINUUM_BRIDGE_TOKEN not configured (fail closed)');
   }
-  if (process.env.CONTINUUM_BRIDGE_CALLER_TOKEN !== expected) {
+  if (CALLER_TOKEN !== expected) {
     throw new Error('bridge caller not authorised: missing/invalid CONTINUUM_BRIDGE_CALLER_TOKEN');
   }
 }
 const RECEIPT_TOOLS = new Set(['swarm-phase-verifier', 'swarm-task-gate-verdicts', 'swarm-ruling']);
 const RECEIPT_OUTCOMES = new Set(['passed', 'pass', 'ok', 'approved', 'done', 'ruling']);
+// F-2: approval evidence must be a pre-existing human/external ruling
+// receipt. Adapter-seeded verifier/ruling receipts never count as
+// human approval, however well-formed.
+const APPROVAL_TOOLS = new Set(['human-approval', 'external-ruling']);
+const APPROVAL_OUTCOMES = new Set(['approved', 'ruling', 'ok']);
+const RECEIPT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$/;
+function validateReceiptId(id) {
+  // F-8: only well-shaped receipt ids may be seeded/resolved; arbitrary
+  // caller ids cannot collide with the adapter's rcpt-swarm- namespace.
+  if (!RECEIPT_ID_RE.test(String(id ?? ''))) {
+    throw new Error(`invalid receipt_id '${id}': must match ${RECEIPT_ID_RE}`);
+  }
+}
 
 // ---- mirror machinery (SPEC §6, as the reference driver) ----
 // Idempotency: ledger insert is skipped when the seq row already exists,
@@ -223,12 +264,28 @@ function resolveEvidence(ref) {
   if (!RECEIPT_TOOLS.has(tool) || !RECEIPT_OUTCOMES.has(outcome)) return null;
   if (tool === 'swarm-phase-verifier') {
     const dm = /([0-9a-f]{64})/.exec(detail ?? '');
-    if (!dm || !id.endsWith(dm[1].slice(0, 16))) return null;
+    if (!dm || !id.endsWith(dm[1].slice(0, 32))) return null;
   }
   return id;
 }
+function receiptRow(ref) {
+  const m = /^ledger:\/\/receipts\/(.+)$/.exec(ref ?? '');
+  if (!m || !RECEIPT_ID_RE.test(m[1])) return null;
+  const rows = sqlRows(`SELECT receipt_id, tool, outcome, detail, caller FROM continuum_receipts WHERE receipt_id = ${lit(m[1])}`);
+  if (!rows.length) return null;
+  const [id, tool, outcome, detail, caller] = rows[0];
+  return { id, tool, outcome: outcome ?? '', detail: detail ?? '', caller: caller ?? '' };
+}
+// F-2: approval resolution stricter than LAND resolution.
+function resolveApproval(ref) {
+  const row = receiptRow(ref);
+  if (!row) return null;
+  if (!APPROVAL_TOOLS.has(row.tool) || !APPROVAL_OUTCOMES.has(row.outcome)) return null;
+  return row.id;
+}
 function seedReceipt(receiptId, tool, outcome, detail, correlation = '') {
-  if (!RECEIPT_TOOLS.has(tool)) throw new Error(`seed-receipt: tool '${tool}' not allowed`);
+  validateReceiptId(receiptId);
+  if (!RECEIPT_TOOLS.has(tool) && !APPROVAL_TOOLS.has(tool)) throw new Error(`seed-receipt: tool '${tool}' not allowed`);
   if (!RECEIPT_OUTCOMES.has(outcome)) throw new Error(`seed-receipt: outcome '${outcome}' not allowed`);
   if (!receiptId || !detail) throw new Error('seed-receipt: receipt_id and detail required');
   // Insert-only (F-1/F-11): never DELETE+replace an existing receipt; an
@@ -286,6 +343,7 @@ if (mode === 'ensure-schema') {
   console.log(JSON.stringify(out, null, 1));
 } else if (mode === 'create') {
   assertCallerToken();
+  assertMachine();
   const [, , , nodeId, title, owner] = process.argv;
   validateNodeId(nodeId);
   if (!owner) throw new Error('owner required for create');
@@ -306,6 +364,7 @@ if (mode === 'ensure-schema') {
   }
 } else if (mode === 'step') {
   assertCallerToken();
+  assertMachine();
   const [, , , nodeId, title, owner, eventFile] = process.argv;
   validateNodeId(nodeId);
   if (!owner) throw new Error('owner required for step');
@@ -341,7 +400,8 @@ if (mode === 'ensure-schema') {
   // Read-only resolution check (F-6): does this receipt id resolve
   // under the same rules LAND evidence must pass?
   const id = process.argv[3];
-  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(`ledger://receipts/${id}`)) }));
+  const row = receiptRow(`ledger://receipts/${id}`);
+  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(`ledger://receipts/${id}`)), approval_resolves: Boolean(resolveApproval(`ledger://receipts/${id}`)), tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '' }));
 } else if (mode === 'state') {
   const nodeId = process.argv[3];
   validateNodeId(nodeId);

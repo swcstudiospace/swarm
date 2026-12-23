@@ -206,16 +206,16 @@ def _evidence_of(row: dict) -> dict:
 _APPROVAL_RE = re.compile(
     r"^ledger://receipts/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _RULING_REF_RE = re.compile(
-    r"^(ledger://receipts/[A-Za-z0-9][A-Za-z0-9._-]*"
-    r"|[A-Za-z0-9][A-Za-z0-9._:-]{7,})$")
+    r"^ledger://receipts/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _APPROVAL_BLOCKLIST = frozenset(
     {"approved", "approve", "approval", "human", "user", "yes", "true"})
 
 
 def _valid_ruling_ref(value: Any) -> bool:
-    """Shape check for a ruling_ref *input* cited when seeding a ruling
-    receipt (blocked_hold/conflict_hold exit). Seeding records the ref;
-    it is not by itself approval evidence for GATE_APPROVE/RESUME."""
+    """Shape check for a ruling_ref cited on a hold exit: only a
+    pre-existing ledger receipt ref counts (F-3). A bare token invented
+    by the transitioning caller ('ruling-2026-001') is never seeded into
+    a receipt by the adapter and then treated as its own approval."""
     if not isinstance(value, str):
         return False
     v = value.strip()
@@ -533,9 +533,17 @@ class BridgeError(RuntimeError):
 
 def _bridge(args: list[str], timeout: int = 60) -> tuple[int, dict, str]:
     env = dict(os.environ)
-    token = os.environ.get("CONTINUUM_BRIDGE_TOKEN")
+    token = os.environ.pop("CONTINUUM_BRIDGE_TOKEN", None)
+    # F-1: the shared secret must not ride into the bridge process (and
+    # its bendsql/python descendants) in the inherited environment where
+    # /proc/<pid>/environ or ptrace exposes it. The bridge receives the
+    # presented caller token only, under its own name, and strips both
+    # names before spawning any child of its own.
+    env.pop("CONTINUUM_BRIDGE_TOKEN", None)
     if token:  # bridge write modes fail closed without it (F-7)
         env["CONTINUUM_BRIDGE_CALLER_TOKEN"] = token
+    else:
+        env.pop("CONTINUUM_BRIDGE_CALLER_TOKEN", None)
     try:
         proc = subprocess.run(
             ["node", str(BRIDGE), *args],
@@ -599,13 +607,30 @@ def node_state(node_id: str) -> dict:
 
 
 def _receipt_resolves(marker: str) -> bool:
-    """True iff the plane reports this ledger receipt resolves to a
-    real receipt row (fail closed on any bridge error, F-6)."""
+    """True iff the plane reports this receipt resolves as APPROVAL
+    evidence (F-2): a pre-existing human/external ruling receipt, never
+    a receipt the adapter seeded itself (phase-verifier / task-verdict /
+    adapter-minted ruling receipts). Fail closed on any bridge error.
+    """
     m = re.match(r"^ledger://receipts/(.+)$", marker or "")
     if not m:
         return False
     try:
         code, payload, _err = _bridge(["receipt", m.group(1)])
+    except Exception:
+        return False
+    return code == 0 and payload.get("approval_resolves") is True
+
+
+def _land_receipt_resolves(receipt_id: str) -> bool:
+    """True iff a receipt id resolves as LAND evidence under the bridge
+    verifier rules (F-4). Used for phase LAND, whose receipt must be
+    seeded by an independent verifier writer, never by this adapter
+    from the row it is mirroring. Fail closed on any bridge error."""
+    if not receipt_id:
+        return False
+    try:
+        code, payload, _err = _bridge(["receipt", receipt_id])
     except Exception:
         return False
     return code == 0 and payload.get("resolves") is True
@@ -748,11 +773,15 @@ def flush_outbox(outbox_dir: Path | None = None) -> dict:
             current_lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
             current_lines = list(initial_lines)
-        known = list(initial_lines)
+        # F-7: multiset (Counter) diff, duplicate-aware: a line appended
+        # during replay that duplicates an existing line is preserved as
+        # an extra copy, never consumed as the known occurrence.
+        from collections import Counter
+        known = Counter(initial_lines)
         appended = []
         for line in current_lines:
-            if line in known:
-                known.remove(line)
+            if known[line] > 0:
+                known[line] -= 1
             else:
                 appended.append(line)
         out_lines = [json.dumps(e) for e in remaining_objs] \
@@ -847,14 +876,11 @@ def _replay_store_candidates(entry: dict,
     phase stores / custom-named TaskStore DBs resolve), then the
     canonical tasks.db. Re-reads are read-only and must match the
     queued row, so an absent/forged path simply fails closed."""
-    candidates: list[Path] = []
-    queued = entry.get("store_path")
-    if isinstance(queued, str) and queued:
-        candidates.append(Path(queued))
-    canonical = _canonical_store(outbox_dir)
-    if canonical not in candidates:
-        candidates.append(canonical)
-    return candidates
+    # F-6: a queued store_path is caller-writable JSONL and must never
+    # nominate an alternative DB. Only the canonical store derived from
+    # the flush's own outbox_dir is trusted; a queued path that resolves
+    # to that same file is harmless and accepted via the canonical entry.
+    return [_canonical_store(outbox_dir)]
 
 
 def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
@@ -913,7 +939,7 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
 def _phase_receipt(to_row: dict, digest: str) -> tuple[str, str]:
     corr = sanitise(to_row.get("correlation_id") or "")
     phase = sanitise(to_row.get("phase_id") or "")
-    receipt_id = f"rcpt-swarm-{corr}-{phase}-{digest[:16]}"
+    receipt_id = f"rcpt-swarm-{corr}-{phase}-{digest[:32]}"
     detail = (f"swarm phase verifier digest {digest} (64-hex); "
               f"phase {to_row.get('phase_id')}; "
               f"correlation {to_row.get('correlation_id')}; "
@@ -931,7 +957,7 @@ def _phase_receipt(to_row: dict, digest: str) -> tuple[str, str]:
 def _ruling_receipt_id(to_row: dict, ruling_ref: str) -> str:
     corr = sanitise(to_row.get("correlation_id") or "")
     phase = sanitise(to_row.get("phase_id") or "")
-    short = hashlib.sha256(ruling_ref.encode("utf-8")).hexdigest()[:12]
+    short = hashlib.sha256(ruling_ref.encode("utf-8")).hexdigest()[:24]
     return f"rcpt-swarm-{corr}-{phase}-ruling-{short}"
 
 
@@ -995,22 +1021,16 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                     "why": "no holds-list change to mirror",
                     "node_id": node, "driven": driven}
 
-        # Exit from blocked_hold/conflict_hold carrying a ruling: seed
-        # the ruling receipt BEFORE the RESUME; its ledger:// ref is
-        # recorded in the RESUME transition's note.
+        # Exit from blocked_hold/conflict_hold carrying a ruling: only a
+        # PRE-EXISTING human/external ruling receipt counts (F-3). The
+        # adapter never mints a ruling receipt from the caller's token
+        # and then cites its own mint as RESUME approval. The genuine
+        # ledger ref is recorded in the RESUME transition's note.
         ruling_note = ""
         if from_row.get("stage") in HOLD_STAGES and \
-                _valid_ruling_ref(ruling_ref):
-            receipt_id = _ruling_receipt_id(to_row, ruling_ref)
-            seeded = seed_receipt(
-                receipt_id, "swarm-ruling", "ruling",
-                f"ruling_ref {ruling_ref} authorises exit from "
-                f"{from_row.get('stage')} for phase "
-                f"{to_row.get('phase_id')} (correlation "
-                f"{to_row.get('correlation_id')})",
-                correlation=to_row.get("correlation_id") or "")
-            driven.append({"seed_receipt": receipt_id, "result": seeded})
-            ruling_note = f"ledger://receipts/{receipt_id}"
+                _valid_ruling_ref(ruling_ref) and \
+                _resolved_approval_marker(ruling_ref):
+            ruling_note = str(ruling_ref).strip()
 
         for _ in range(6):
             step = next_phase_event(state.get("state", "proposed"),
@@ -1047,12 +1067,21 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                             "retryable": True, "why": why,
                             "node_id": node, "driven": driven}
                 receipt_id, detail = _phase_receipt(to_row, str(digest))
-                seeded = seed_receipt(receipt_id, "swarm-phase-verifier",
-                                      "passed", detail,
-                                      correlation=to_row.get(
-                                          "correlation_id") or "")
-                driven.append({"seed_receipt": receipt_id,
-                               "result": seeded})
+                # F-4: the adapter must not mint the verifier receipt it
+                # then trusts. LAND requires a receipt seeded by an
+                # independent verifier writer (same deterministic id,
+                # detail citing the digest) that already resolves.
+                if not _land_receipt_resolves(receipt_id):
+                    why = ("LAND refused: no pre-existing resolvable "
+                           "phase-verifier receipt for verifier_digest "
+                           "(adapter-seeded evidence does not count)")
+                    _adapter_log({"kind": "land_refusal", "node_id": node,
+                                  "why": why}, outbox_dir)
+                    return {"mirrored": False, "refused": True,
+                            "retryable": True, "why": why,
+                            "node_id": node, "driven": driven}
+                driven.append({"evidence_receipt": receipt_id,
+                               "detail": detail})
                 event = {"type": "LAND",
                          "evidenceRef": f"ledger://receipts/{receipt_id}"}
                 result = _bridge_step(node, title, OWNER_PHASE, event)
@@ -1152,7 +1181,7 @@ def _task_verdict_rows(store: Any, task_id: str,
         return []
 
 
-def _envelope_digests(rows: list[dict]) -> list[str]:
+def _envelope_digests(rows: list[dict], correlation_id: str = "") -> list[str]:
     """Digests of VERIFIED signed gate verdicts only (F12).
 
     An envelope counts only if gates.validate_verdict verifies its
@@ -1172,6 +1201,15 @@ def _envelope_digests(rows: list[dict]) -> list[str]:
             continue
         if row.get("task_id") and payload.get("task_id") != row.get("task_id"):
             continue
+        # F-5: bind the envelope to this task's correlation (when the
+        # task carries one and the envelope names one); a pass/waive
+        # issued for another correlation cannot land this transition.
+        env_corr = parsed.get("correlation_id") if isinstance(parsed, dict) else None
+        if correlation_id and env_corr and env_corr != correlation_id:
+            continue
+        if payload.get("correlation_id") and correlation_id \
+                and payload.get("correlation_id") != correlation_id:
+            continue
         if payload.get("verdict") not in ("pass", "waive"):
             continue
         if row.get("sig") and parsed.get("sig") != row.get("sig"):
@@ -1188,14 +1226,14 @@ def _task_receipt(after: dict, store: Any,
     task_id = after.get("task_id") or ""
     corr = after.get("correlation_id") or ""
     rows = _task_verdict_rows(store, task_id, store_path)
-    digests = _envelope_digests(rows)
+    digests = _envelope_digests(rows, corr)
     notes = after.get("notes_json") or {}
     result = notes.get("result")
     if after.get("state") == "APPROVED":
         if not digests:
             return None
         joined = ",".join(digests)
-        short = hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
+        short = hashlib.sha256(joined.encode("utf-8")).hexdigest()[:32]
         detail = (f"signed gate verdict envelopes for task {task_id} "
                   f"(correlation {corr}); envelope digests: "
                   f"{', '.join(digests)}")
@@ -1211,7 +1249,7 @@ def _task_receipt(after: dict, store: Any,
             json.dumps(result, sort_keys=True).encode("utf-8")).hexdigest()
         parts.append(f"recorded result digest {result_digest}")
     seed = ";".join(parts)
-    short = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+    short = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
     detail = f"task {task_id} (correlation {corr}) completion evidence: {seed}"
     return f"rcpt-swarm-{sanitise(corr)}-{sanitise(task_id)}-{short}", detail
 
