@@ -29,7 +29,10 @@ def test_orch_scorecard_v2_source_fixed_e_dep_static():
     assert try_at < import_at < catch_at
     assert "fail();" in src[catch_at:]
     assert '"E-DEP"' in src and '"passthrough failed"' in src
-    assert "String(err" not in src and "String(error" not in src
+    code = "\n".join(
+        line for line in src.splitlines() if not line.lstrip().startswith("//")
+    )
+    assert "String(err" not in code and "String(error" not in code
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")

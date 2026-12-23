@@ -238,6 +238,29 @@ def test_shared_dag_and_hostile_mapping_are_bounded():
     assert decode_request({**LIST_REQUEST, "unknown": Hostile()}).mode == "list"
 
 
+def test_decode_rejects_non_json_row_values():
+    import datetime
+    from decimal import Decimal
+    from types import MappingProxyType
+
+    for value in ({1, 2}, b"bytes", Decimal("1.5"), datetime.datetime(2020, 1, 1), object(), MappingProxyType({"a": 1})):
+        for payload in (
+            {**LIST_REQUEST, "tasks": [{"n": value}]},
+            {**LIST_REQUEST, "verdicts": [{"task_id": "T-A", "rows": [{"ts": value}]}]},
+            {**HISTORY_REQUEST, "history": {**HISTORY_REQUEST["history"], "task": {"n": value}}},
+            {
+                **HISTORY_REQUEST,
+                "history": {**HISTORY_REQUEST["history"], "transitions": [{"n": value}]},
+            },
+        ):
+            with pytest.raises(OrchStatusCodecError) as excinfo:
+                decode_request(payload)
+            assert str(excinfo.value) == "E-INPUT: invalid JSON"
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        decode_reply_wire(b'{"exit_code": 1e999, "stdout": "x"}')
+    assert str(excinfo.value) == "E-CONTRACT: reply is not valid JSON"
+
+
 def test_encode_rejects_non_json_row_values():
     from types import MappingProxyType
 

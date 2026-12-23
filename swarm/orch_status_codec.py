@@ -281,6 +281,10 @@ def _check_i64(value: Any, depth: int = 0) -> Any:
             except Exception:
                 raise OverflowError("unreadable sequence") from None
             stack.extend((child, depth + 1) for child in children)
+        elif item is None or isinstance(item, (str, bool)):
+            pass
+        else:
+            raise OverflowError("non-JSON value")
     return value
 
 
@@ -349,6 +353,8 @@ def _check_finite_at(value: Any, depth: int) -> None:
             if not math.isfinite(item):
                 raise _NonFinite()
         elif isinstance(item, Mapping):
+            if not isinstance(item, dict):
+                raise OverflowError("non-JSON mapping")
             marker = (id(item), item_depth)
             if marker in seen:
                 continue
@@ -372,6 +378,10 @@ def _check_finite_at(value: Any, depth: int) -> None:
             except Exception:
                 raise OverflowError("unreadable sequence") from None
             stack.extend((child, item_depth + 1) for child in children)
+        elif item is None or isinstance(item, (str, bool)):
+            pass
+        else:
+            raise OverflowError("non-JSON value")
 
 
 def _loads(
@@ -434,12 +444,35 @@ def _list_of(fields: Mapping[str, Any], key: str, name: str | None = None) -> li
     return list(value)
 
 
+def _check_row_values(row: Mapping[str, Any]) -> None:
+    stack: list[Any] = list(row.values())
+    seen: set[int] = set()
+    while stack:
+        item = stack.pop()
+        if item is None or isinstance(item, (str, bool, int, float)):
+            continue
+        if isinstance(item, dict):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            stack.extend(item)
+        else:
+            raise _input("invalid JSON")
+
+
 def _rows_of(items: Any, name: str) -> tuple[dict[str, Any], ...]:
     rows: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, Mapping) or any(not isinstance(k, str) for k in item):
             raise _bad_field(name)
-        rows.append(item if isinstance(item, dict) else dict(item))
+        row = item if isinstance(item, dict) else dict(item)
+        _check_row_values(row)
+        rows.append(row)
     return tuple(rows)
 
 
@@ -547,6 +580,7 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
             task: dict[str, Any] | None = None
         elif isinstance(task_value, Mapping) and all(isinstance(k, str) for k in task_value):
             task = task_value if isinstance(task_value, dict) else dict(task_value)
+            _check_row_values(task)
         else:
             raise _bad_field("history.task")
         transitions = _rows_of(

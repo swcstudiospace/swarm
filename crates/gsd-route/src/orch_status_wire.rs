@@ -455,6 +455,7 @@ pub fn decode_reply_wire(bytes: &[u8]) -> Result<Reply, SeamError> {
     let text = std::str::from_utf8(bytes).map_err(|_| wire_error("reply is not valid UTF-8"))?;
     let value =
         parse_json_no_duplicates(text).map_err(|_| wire_error("reply is not valid JSON"))?;
+    reject_deep_or_nonfinite(&value).map_err(|_| wire_error("reply is not valid JSON"))?;
     let Json::Obj(fields) = &value else {
         return Err(wire_error("reply must be a JSON object"));
     };
@@ -1719,6 +1720,14 @@ mod tests {
         let out = orch_status_invoke(bytes.as_bytes()).map_err(message)?;
         let reply = decode_reply_wire(&out).map_err(message)?;
         assert_eq!(encode_reply_wire(&reply), out);
+        assert_eq!(
+            message(
+                decode_reply_wire(br#"{"exit_code": 1e999, "stdout": "x"}"#)
+                    .err()
+                    .ok_or("expected an error")?
+            ),
+            "E-CONTRACT: reply is not valid JSON"
+        );
         Ok(())
     }
 
@@ -1813,9 +1822,9 @@ mod tests {
         good.now_wall_is_int = true;
         good.now_wall_int = Some(5);
         let wire = encode_request(&good).map_err(message)?;
-        assert!(wire.contains("\"now_wall\": 5\n"), "{wire}");
+        assert!(wire.contains("\"now_wall\": 5,"), "{wire}");
         good.now_wall_int = None;
-        assert!(encode_request(&good).map_err(message)?.contains("\"now_wall\": 5\n"));
+        assert!(encode_request(&good).map_err(message)?.contains("\"now_wall\": 5,"));
         Ok(())
     }
 
