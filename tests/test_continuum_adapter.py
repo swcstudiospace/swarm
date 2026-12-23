@@ -49,6 +49,13 @@ def operator_token_files(tmp_path, monkeypatch):
     bridge_src = (src_dir / "continuum_bridge.mjs").read_text()
     old = "const OPERATOR_HOME = (() => { try { return userInfo().homedir || ''; } catch { return ''; } })();"
     assert old in bridge_src
+    # F-1 (Round 8): hermetic bridge pins bendsql/python3 to the tmp
+    # stubs by absolute path (trusted-PATH resolution replaced here).
+    bridge_src = bridge_src.replace(
+        "const BENDSQL = resolveTrustedExecutable('bendsql');",
+        f"const BENDSQL = {str(tmp_path / 'bendsql')!r};").replace(
+        "const PY = resolveTrustedExecutable('python3');",
+        f"const PY = {str(tmp_path / 'python3')!r};")
     (bdir / "continuum_bridge.mjs").write_text(
         bridge_src.replace(old, f"const OPERATOR_HOME = {str(tmp_path / 'home')!r};"))
     _sh.copy(src_dir / "continuum" / "phase-state.machine.mjs",
@@ -934,7 +941,9 @@ def test_bridge_executed_step_refusal_receipt_binding_and_seed_token(
     for name in ("CONTINUUM_PHASE_VERIFIER_TOKEN",
                  "CONTINUUM_BRIDGE_CALLER_PHASE_VERIFIER_TOKEN"):
         env.pop(name, None)
-    bridge = Path(adapter.__file__).parent / "continuum_bridge.mjs"
+    bridge = tmp_path / "hermetic-bridge" / "continuum_bridge.mjs"
+    if not bridge.exists():
+        bridge = Path(adapter.__file__).parent / "continuum_bridge.mjs"
     node_id = "swarm-phases-corr-002d-1/phase-9-002e-1"
     # Step GATE_APPROVE with no approvalRef: executed refusal, exit 3,
     # before any actor/xstate use. F-5: use the real per-owner credential
@@ -1018,7 +1027,7 @@ def test_replay_backlog_earlier_transition_replays_with_outbox_dir(
     conn.execute(
         "INSERT INTO phase_transitions (phase_id, from_stage, to_stage,"
         " correlation_id, ts) VALUES ('9.1', 'executing',"
-        " 'human_needed', 'corr-1', 'now'), ('9.1', 'human_needed',"
+        " 'human_needed', 'corr-1', 't1'), ('9.1', 'human_needed',"
         " 'verification', 'corr-1', 't2')")
     conn.commit(); conn.close()
     # F-2: sole candidate is pinned _trusted_land_db (patched here).
@@ -1030,8 +1039,10 @@ def test_replay_backlog_earlier_transition_replays_with_outbox_dir(
         return {"mirrored": True}
     monkeypatch.setattr(adapter, "_mirror_phase", fake_mirror)
     outbox = tmp_path / "outbox"
+    # F-4 (Round 8): queued episode ts ('t1') differs from the current
+    # committed row's ('now') — the row has advanced past this entry.
     entry = {"op": "phase_transition", "from_row": row("executing"),
-             "to_row": row("human_needed", verdict="", updated_at="now")}
+             "to_row": row("human_needed", verdict="", updated_at="t1")}
     result = adapter._replay(entry, outbox)
     # F-6: an earlier backlog entry replays (not refused/dropped) and
     # mirrors its own queued episode, not the final committed state.
@@ -1343,7 +1354,7 @@ def test_f2_f3_f4_env_pinning(tmp_path, monkeypatch):
     monkeypatch.setenv("CONTINUUM_NATS_TOKEN_FILE", "/evil/token")
     import importlib
     rec2 = importlib.reload(rec)
-    assert rec2.BENDSQL == "bendsql" and rec2.DB == "kanbanos_bridge"
+    assert rec2.BENDSQL.startswith("/") and rec2.DB == "kanbanos_bridge"
     assert rec2.NATS_URL == "nats://127.0.0.1:4422"
     assert rec2.NATS_CONF == "/etc/omega-plane-nats/nats-server.conf"
     assert rec2._trusted_db().name == "tasks.db" and "planted" not in str(rec2._trusted_db())

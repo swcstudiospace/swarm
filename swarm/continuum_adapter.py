@@ -726,7 +726,8 @@ def node_state(node_id: str) -> dict:
 
 
 def _receipt_resolves(marker: str, correlation_id: str = "",
-                      subject: str = "", node: str = "") -> bool:
+                      subject: str = "", node: str = "",
+                      ev_type: str = "") -> bool:
     """True iff the plane reports this receipt resolves as APPROVAL
     evidence bound to `correlation_id`/`subject`: a pre-existing
     human/external ruling receipt for this phase/task, never a receipt
@@ -745,8 +746,12 @@ def _receipt_resolves(marker: str, correlation_id: str = "",
         # exemption (consumed only by this node's matching last ledger
         # row); the blanket consumed rejection below then only applies
         # to unbound checks, never blocking snapshot-vs-ledger reconcile.
+        # F-3 (Round 8): pass the event type when the caller knows it
+        # (drive_event/local_episode_ok); the bridge additionally
+        # derives it from the node's latest gating ledger row for
+        # generic (first-use, unconsumed) marker checks.
         code, payload, _err = _bridge(
-            ["receipt", m.group(1), correlation_id, subject, node])
+            ["receipt", m.group(1), correlation_id, subject, node, ev_type])
     except Exception:
         return False
     if not (code == 0 and payload.get("approval_resolves") is True):
@@ -929,11 +934,11 @@ def local_episode_ok(node_id: str, ev_type: str, ref: str = "") -> bool:
             present = ref in _raw_values([_evidence_of(cur), cur]) if ref else False
             if ev_type == "GATE_APPROVE":
                 return bool(ref and present and stage != "human_needed"
-                            and _receipt_resolves(ref, _corr, _subj, node_id))
+                            and _receipt_resolves(ref, _corr, _subj, node_id, ev_type))
             if ev_type == "RESUME":
                 return bool(ref and present and stage not in HOLD_STAGES
                             and stage not in ("gaps_found", "failed", "held", "done-hold", "paused_user_choice")
-                            and _receipt_resolves(ref, _corr, _subj, node_id))
+                            and _receipt_resolves(ref, _corr, _subj, node_id, ev_type))
             if ev_type in ("REPROPOSE", "ACTIVATE"):
                 if stage not in ("verification", "executing", "discussing", "discussed", "planning", "planned"):
                     return False
@@ -946,10 +951,10 @@ def local_episode_ok(node_id: str, ev_type: str, ref: str = "") -> bool:
         present = ref in _raw_values([cur.get("notes_json") or {}, cur]) if ref else False
         if ev_type == "GATE_APPROVE":
             return bool(ref and present and state != "ESCALATED"
-                        and _receipt_resolves(ref, _corr, _subj, node_id))
+                        and _receipt_resolves(ref, _corr, _subj, node_id, ev_type))
         if ev_type == "RESUME":
             return bool(ref and present and state not in ("BLOCKED", "CHANGES_REQUESTED", "FAILED", "RETRY", "CANCELLED", "ESCALATED")
-                        and _receipt_resolves(ref, _corr, _subj, node_id))
+                        and _receipt_resolves(ref, _corr, _subj, node_id, ev_type))
         if ev_type in ("REPROPOSE", "ACTIVATE"):
             if state not in ("IN_PROGRESS", "CLAIMED", "IN_REVIEW", "VALIDATED", "PLANNED"):
                 return False
@@ -985,7 +990,7 @@ def drive_event(node_id: str, title: str, owner: str,
         return _desan(_corr_san), _desan(_subj_san)
     if _t in ("GATE_APPROVE", "RESUME"):
         _c, _s = _node_corr_subject()
-        if not _receipt_resolves(str(event_dict.get("approvalRef") or ""), _c, _s, node_id):
+        if not _receipt_resolves(str(event_dict.get("approvalRef") or ""), _c, _s, node_id, _t):
             return {"refused": True,
                     "why": f"{_t} refused: approvalRef ledger receipt required"}
     if _t == "LAND":
@@ -1169,13 +1174,17 @@ def _reread_phase_row(store_path: Any, queued_to_row: dict, *, require_full: boo
         q_corr = queued_to_row.get("correlation_id")
         if q_corr and cur.get("correlation_id") != q_corr:
             return None
-        # F-1: field equality is unconditional, whatever stage the
-        # current row is now at — a backlog entry whose carried fields
-        # differ from the committed row is fabricated/stale and never
-        # borrows current-row evidence.
-        for _k in ("verdict", "holds", "awaiting", "debt", "evidence", "updated_at"):
-            if _k in queued_to_row and queued_to_row.get(_k) != cur.get(_k):
-                return None
+        # F-4 (Round 8): on replay (require_full) the committed row may
+        # have advanced PAST the queued episode — volatile episode
+        # fields (updated_at/evidence/holds/...) then legitimately
+        # differ. Equality is enforced only for non-replay re-reads;
+        # replay instead binds the queued episode via the logged
+        # transition ts (_phase_transition_occurred) and mirrors the
+        # queued row, never current-row fields (see _replay).
+        if not require_full:
+            for _k in ("verdict", "holds", "awaiting", "debt", "evidence", "updated_at"):
+                if _k in queued_to_row and queued_to_row.get(_k) != cur.get(_k):
+                    return None
         return cur
     except Exception:
         return None
@@ -1203,10 +1212,13 @@ def _reread_task_row(store_path: Any, queued_after: dict, *, require_full: bool 
         q_corr = queued_after.get("correlation_id")
         if q_corr and cur.get("correlation_id") != q_corr:
             return None
-        # F-1: unconditional field equality (see phase re-read).
-        for _k in ("attempt", "rework_loops", "notes_json", "created_at", "updated_at"):
-            if _k in queued_after and queued_after.get(_k) != cur.get(_k):
-                return None
+        # F-4 (Round 8): see phase re-read — volatile fields are not
+        # equality-checked on replay; the logged transition ts binds
+        # the queued episode (_task_transition_occurred).
+        if not require_full:
+            for _k in ("attempt", "rework_loops", "notes_json", "created_at", "updated_at"):
+                if _k in queued_after and queued_after.get(_k) != cur.get(_k):
+                    return None
         return cur
     except Exception:
         return None
@@ -1286,21 +1298,22 @@ def _task_transition_occurred(store_path: Any, before: dict, after: dict) -> boo
                                  (after.get("task_id") or "",)).fetchone()
             if _corr and _trow and _trow[0] != _corr:
                 return False
-            row = conn.execute(
-                "SELECT ts FROM transitions WHERE task_id=? AND from_state=? AND to_state=? LIMIT 1",
-                (after.get("task_id") or "", before.get("state"), after.get("state"))).fetchone()
-            # F-1: bind to THIS episode by exact ts equality with the
-            # queued after-row's updated_at (transition stamps both from
-            # one clock); an attacker-controlled [before, after] window
-            # or any historical from->to pair never suffices.
-            if row:
+            rows = conn.execute(
+                "SELECT ts FROM transitions WHERE task_id=? AND from_state=? AND to_state=?",
+                (after.get("task_id") or "", before.get("state"), after.get("state"))).fetchall()
+            row = rows[0] if rows else None
+            # F-1/F-4 (Round 8): bind to THIS episode by exact ts equality
+            # with the queued after-row's updated_at; ANY logged
+            # occurrence may match (backlog of repeated pairs), never
+            # merely the first.
+            if rows:
                 if before.get("updated_at") in (None, "") or after.get("updated_at") in (None, ""):
                     return False
                 try:
-                    _ts, _a = float(row[0]), float(after.get("updated_at"))
+                    _a = float(after.get("updated_at"))
+                    if not any(float(r[0]) == _a for r in rows):
+                        return False
                 except (TypeError, ValueError):
-                    return False
-                if _ts != _a:
                     return False
         finally:
             conn.close()
@@ -1322,22 +1335,23 @@ def _phase_transition_occurred(store_path: Any, from_row: dict, to_row: dict) ->
                     # F-6: any logged occurrence, not only the latest.
                     _cols = {r[1] for r in conn.execute("PRAGMA table_info(phase_transitions)")}
                     if "correlation_id" in _cols:
-                        row = conn.execute(
-                            "SELECT ts FROM phase_transitions WHERE phase_id=? AND from_stage=? AND to_stage=? AND correlation_id=? LIMIT 1",
+                        rows = conn.execute(
+                            "SELECT ts FROM phase_transitions WHERE phase_id=? AND from_stage=? AND to_stage=? AND correlation_id=?",
                             (to_row.get("phase_id") or "", from_row.get("stage"),
-                             to_row.get("stage"), to_row.get("correlation_id") or from_row.get("correlation_id") or "")).fetchone()
+                             to_row.get("stage"), to_row.get("correlation_id") or from_row.get("correlation_id") or "")).fetchall()
                     else:
-                        row = conn.execute(
-                            "SELECT ts FROM phase_transitions WHERE phase_id=? AND from_stage=? AND to_stage=? LIMIT 1",
+                        rows = conn.execute(
+                            "SELECT ts FROM phase_transitions WHERE phase_id=? AND from_stage=? AND to_stage=?",
                             (to_row.get("phase_id") or "", from_row.get("stage"),
-                             to_row.get("stage"))).fetchone()
-                    # F-3: bind to this episode — logged ts must equal the
-                    # queued row's updated_at (transition_phase stamps both
-                    # from the same _now()), never any historical occurrence.
-                    if row:
+                             to_row.get("stage"))).fetchall()
+                    # F-3/F-4 (Round 8): bind to this episode — SOME logged
+                    # ts must equal the queued row's updated_at
+                    # (transition_phase stamps both from the same _now());
+                    # any occurrence, not only the first (backlog).
+                    if rows:
                         # F-1: omission never passes — updated_at is required
-                        # and must equal the logged transition ts exactly.
-                        return bool(to_row.get("updated_at")) and row[0] == to_row.get("updated_at")
+                        # and must equal a logged transition ts exactly.
+                        return bool(to_row.get("updated_at")) and any(r[0] == to_row.get("updated_at") for r in rows)
             finally:
                 conn.close()
     except Exception:
@@ -1386,7 +1400,9 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
         # committed row's (already equality-checked in _reread_phase_row).
         # F-3: backlog target is the QUEUED episode row (full-presence and
         # ts-bound above), never current-row evidence re-labelled.
-        target = current if current.get("stage") == queued_to.get("stage") else dict(queued_to)
+        target = current if current.get("stage") == queued_to.get("stage") and all(
+            current.get(_k) == queued_to.get(_k) for _k in
+            ("verdict", "holds", "awaiting", "debt", "evidence", "updated_at")) else dict(queued_to)
         ev = target.get("evidence") or {}
         return _mirror_phase(from_row, target,
                              evidence_digest=ev.get("verifier_digest"),
@@ -1410,7 +1426,9 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
                     "why": "outbox task entry does not match committed "
                            "task row / logged transition on re-read (F-4)"}
         # F-6/F-5(outbox): as for phases above.
-        target = current if current.get("state") == queued_after.get("state") else dict(queued_after)  # F-3: queued episode, see phase above
+        target = current if current.get("state") == queued_after.get("state") and all(
+            current.get(_k) == queued_after.get(_k) for _k in
+            ("attempt", "rework_loops", "notes_json", "created_at", "updated_at")) else dict(queued_after)  # F-3/F-4: queued episode, see phase above
         reason = entry.get("reason", "")
         return _mirror_task(before, target,
                             reason=reason if isinstance(reason, str) else "",

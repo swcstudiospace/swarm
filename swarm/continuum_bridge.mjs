@@ -37,7 +37,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { userInfo } from 'node:os';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -89,6 +89,19 @@ const TOKEN_ENV_NAMES = [
   'CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN',
 ];
 for (const name of TOKEN_ENV_NAMES) delete process.env[name];
+// F-1 (Round 8): loader/interpreter hijack vectors never propagate
+// from this privileged process to any child, whatever the invoker set.
+for (const name of Object.keys(process.env)) {
+  if (/^(LD_|DYLD_)/.test(name) || ['NODE_OPTIONS', 'NODE_PATH', 'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP', 'BENDSQL_DSN'].includes(name)) delete process.env[name];
+}
+const TRUSTED_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+function resolveTrustedExecutable(name) {
+  for (const dir of TRUSTED_PATH.split(':')) {
+    const p = `${dir}/${name}`;
+    try { accessSync(p, constants.X_OK); return p; } catch { /* keep looking */ }
+  }
+  return `/usr/local/bin/${name}`; // absolute fail-closed fallback, never PATH-resolved
+}
 let createActor = null;
 let phaseStateMachine = null;
 let PHASE_MACHINE_VERSION = '1.1.0';
@@ -123,11 +136,15 @@ const PINNED_ENV_NAMES = [
   'CONTINUUM_BRIDGE_TEST_SECRETS', 'SWARM_CONTINUUM_TRUSTED_STORE',
 ];
 function childEnv(extra = {}) {
-  const env = { ...process.env, ...extra };
-  for (const name of TOKEN_ENV_NAMES) delete env[name];
-  for (const name of PINNED_ENV_NAMES) delete env[name];  // F-1/F-2
-  delete env.SWARM_DIR;  // F-2: children/local-check never follow invoker SWARM_DIR
-  return env;
+  // F-1 (Round 8): allowlist by construction — PATH (trusted, fixed),
+  // HOME (passwd home) and locale only, plus caller-supplied extras
+  // (BENDSQL_DSN). Invoker PATH/LD_*/NODE_OPTIONS/PYTHONPATH/SWARM_DIR/
+  // CONTINUUM_*/token names can never reach bendsql/python children.
+  const env = { PATH: TRUSTED_PATH };
+  if (OPERATOR_HOME) env.HOME = OPERATOR_HOME;
+  if (process.env.LANG) env.LANG = process.env.LANG;
+  if (process.env.LC_ALL) env.LC_ALL = process.env.LC_ALL;
+  return { ...env, ...extra };
 }
 const LOCAL_CHECK = `${dirname(fileURLToPath(import.meta.url))}/continuum_local_check.py`;
 // F-1: direct step must also bind to the committed local episode —
@@ -137,7 +154,7 @@ function localEpisodeOk(nodeId, ev) {
   if (!g.startsWith('swarm-phases-') && !g.startsWith('swarm-tasks-')) return true;
   const ref = ev.evidenceRef ?? ev.approvalRef ?? '';
   try {
-    const out = execFileSync(PY, [LOCAL_CHECK, nodeId, ev.type ?? '', ref], { encoding: 'utf8', env: childEnv() });
+    const out = execFileSync(PY, ['-I', LOCAL_CHECK, nodeId, ev.type ?? '', ref], { encoding: 'utf8', env: childEnv() });
     return JSON.parse(out.trim()).ok === true;
   } catch { return false; }
 }
@@ -147,12 +164,12 @@ const HOME = process.env.HOME;
 const KERNEL_VERSION = '1.0.0';
 
 // F-1: pin executables/credential paths; invoker env never selects them.
-const BENDSQL = 'bendsql';
+const BENDSQL = resolveTrustedExecutable('bendsql');
 const PASS_FILE = `${OPERATOR_HOME}/.continuum/databend-omega.pass`;
 const PW = readSecretFile(PASS_FILE);
 const DSN = `databend://omega_prime:${PW}@127.0.0.1:18000/default?sslmode=disable`;
 const DB = 'kanbanos_bridge';
-const PY = 'python3';
+const PY = resolveTrustedExecutable('python3');
 const PUBLISH = `${HERE}/continuum_publish.py`;
 
 // The DSN carries the password, so it goes in the environment: an argv is readable by every local user.
@@ -198,7 +215,7 @@ function publish(subject, obj, msgId) {
     writeFileSync(f, JSON.stringify(obj));
     const args = [PUBLISH, subject, f];
     if (msgId) args.push(msgId); // JetStream dedup id: republishing a seq is a no-op
-    return execFileSync(PY, args, { encoding: 'utf8', env: childEnv() }).trim();
+    return execFileSync(PY, ['-I', ...args], { encoding: 'utf8', env: childEnv() }).trim();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -745,7 +762,16 @@ if (mode === 'ensure-schema') {
     try {
       const rowsL = ledgerRows(nodeArg);
       const lastL = rowsL[rowsL.length - 1];
-      const t = evTypeArg || (lastL && lastL.evidence_ref === refFull ? lastL.event : '');
+      let t = evTypeArg || (lastL && lastL.evidence_ref === refFull ? lastL.event : '');
+      if (!t) {
+        // F-3 (Round 8): first-use approval — receipt not yet consumed
+        // by any ledger row. Derive the event from the node's LATEST
+        // gating row (GATE -> GATE_APPROVE, BLOCK/HOLD/GATE_REJECT ->
+        // RESUME) so timing is checked against that gating episode,
+        // never defaulted and never skipped.
+        const g = [...rowsL].reverse().find((r) => ['GATE', 'BLOCK', 'HOLD', 'GATE_REJECT'].includes(r.event));
+        if (g) t = g.event === 'GATE' ? 'GATE_APPROVE' : 'RESUME';
+      }
       if (t === 'LAND') landEv = { type: 'LAND', evidenceRef: refFull };
       else if (t) apprEv = { type: t, approvalRef: refFull };
     } catch { /* ledger unreachable: fail closed via unbound checks */ }

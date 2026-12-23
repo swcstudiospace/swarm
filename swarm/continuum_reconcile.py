@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -46,7 +47,20 @@ def _operator_home() -> Path:
 # NATS_URL/NATS_CONF/HOME) never selects executable, credentials, DB,
 # or NATS endpoint for privileged reconciliation.
 HOME = _operator_home()
-BENDSQL = "bendsql"
+_TRUSTED_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# F-2 (Round 8): absolute executable from the trusted PATH only — a
+# bare PATH-resolved name let a planted bendsql forge every view.
+BENDSQL = shutil.which("bendsql", path=_TRUSTED_PATH) or "/usr/local/bin/bendsql"
+
+
+def _sanitise_import_path() -> None:
+    """F-2/F-5 (Round 8): drop PYTHONPATH-sourced sys.path entries and
+    PYTHON* env before importing third-party modules (nats), so a
+    planted nats.py shim never receives the NATS token."""
+    _pp = {p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p}
+    for _k in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"):
+        os.environ.pop(_k, None)
+    sys.path[:] = [p for p in sys.path if p and p not in _pp and p not in ("", ".")]
 PASS_FILE = str(HOME / ".continuum/databend-omega.pass")
 DB = "kanbanos_bridge"
 if not re.fullmatch(r"[A-Za-z0-9_]+", DB):
@@ -59,8 +73,12 @@ def sql_rows(query: str) -> list[list[str]]:
     pw = Path(PASS_FILE).read_text(encoding="utf-8").strip()
     dsn = f"databend://omega_prime:{pw}@127.0.0.1:18000/default?sslmode=disable"
     # The DSN carries the password, so it goes in the environment, not on the argv.
-    _env = {k: v for k, v in os.environ.items()
-            if not k.startswith("CONTINUUM_") and k not in ("SWARM_DIR", "SWARM_CONTINUUM_TRUSTED_STORE")}
+    # F-2 (Round 8): allowlist env — invoker PATH/LD_*/PYTHONPATH/
+    # CONTINUUM_*/SWARM_* never reach bendsql.
+    _env = {"PATH": _TRUSTED_PATH, "HOME": str(HOME)}
+    for _k in ("LANG", "LC_ALL"):
+        if os.environ.get(_k):
+            _env[_k] = os.environ[_k]
     out = subprocess.run(
         [BENDSQL, f"--query=SET ROLE omega_plane; USE {DB}; {query}"],
         capture_output=True, text=True, check=True,
@@ -420,7 +438,10 @@ def _token() -> str:
 
 
 async def flow_counts(graphs: list[str]) -> dict[str, int]:
+    _sanitise_import_path()
     import nats
+    if "site-packages" not in str(getattr(nats, "__file__", "")).replace(os.sep, "/"):
+        raise RuntimeError("nats module resolved outside site-packages (refusing PYTHONPATH shim)")
 
     nc = await nats.connect(NATS_URL, token=_token(),
                             max_reconnect_attempts=2, connect_timeout=10)
