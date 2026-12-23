@@ -150,8 +150,16 @@ def _workbook_bytes(raw: Any) -> bytes:
     raise SwarmError(ErrorCode.E_INPUT, "workbook fetch returned non-bytes content")
 
 
+_MAX_STEP_ENTRY_LEN = 1024
+
+
 def _contains_control_characters(value: str) -> bool:
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    # C0/C1 controls and Unicode line/paragraph separators break lines in
+    # splitlines() and downstream parsers, so they are refused like CR/LF.
+    return any(
+        ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ord(ch) in (0x2028, 0x2029)
+        for ch in value
+    )
 
 
 def _validate_step_text_fields(step: Any) -> None:
@@ -189,6 +197,11 @@ def _validate_step_text_fields(step: Any) -> None:
                 raise SwarmError(
                     ErrorCode.E_CONTRACT,
                     f"workbook step {step.id!r} field {field_name!r} entry {entry!r} contains control characters",
+                )
+            if len(entry) > _MAX_STEP_ENTRY_LEN:
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"workbook step {step.id!r} field {field_name!r} entry exceeds {_MAX_STEP_ENTRY_LEN} characters",
                 )
 
 
@@ -406,6 +419,13 @@ def _json_array_element_spans(text: str, start: int) -> list[tuple[int, int]]:
 _WORKBOOK_BACKFILL_MAX_BYTES = 16 * 1024 * 1024
 
 
+def _nofollow_flag() -> int:
+    flag = getattr(os, "O_NOFOLLOW", 0)
+    if not flag:
+        raise OSError("O_NOFOLLOW unavailable; refusing fail-open traversal")
+    return flag
+
+
 def _rename_exchange(dir_fd: int, a: str, b: str) -> bool:
     """Atomically exchange two names in dir_fd via renameat2(RENAME_EXCHANGE); False if unavailable."""
     try:
@@ -414,6 +434,8 @@ def _rename_exchange(dir_fd: int, a: str, b: str) -> bool:
         if nr is None:
             return False
         libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        libc.syscall.restype = ctypes.c_long
         r = libc.syscall(nr, ctypes.c_int(dir_fd), ctypes.c_char_p(a.encode()), ctypes.c_int(dir_fd), ctypes.c_char_p(b.encode()), ctypes.c_uint(2))
         if r != 0:
             return False
@@ -490,7 +512,7 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
     dir_flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
+        | _nofollow_flag()
     )
     dir_fds: list[int] = []
     file_fd = -1
@@ -541,7 +563,7 @@ def _open_pinned_directory(path: Path, stop_at: Path | None = None) -> int:
     """
     absolute = Path(os.path.abspath(path))
     stop = Path(os.path.abspath(stop_at)) if stop_at is not None else None
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nofollow = _nofollow_flag()
     base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     fds: list[int] = []
     try:
@@ -582,7 +604,7 @@ def _open_directory_relative(start_fd: int, parts: tuple[str, ...]) -> int | Non
     dir_flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
+        | _nofollow_flag()
     )
     fds: list[int] = []
     try:
@@ -708,6 +730,29 @@ def backfill_depends_on_file(path: Any) -> bool:
             ErrorCode.E_INPUT,
             f"cannot backfill workbook {target}: resolved path {write_target} "
             f"is outside {allowed_root}",
+        )
+    # Re-validate after resolve(): a swap between the pre-resolve pin and
+    # resolve() must not make containment tautological. Re-pin the lexical
+    # parent (O_NOFOLLOW below the anchor) and require the pre-resolve inode.
+    if _any_symlinked_prefix(_allowed_parent, stop_at=_allowed_boundary):
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            f"cannot backfill workbook {target}: path traverses a symlinked directory",
+        )
+    try:
+        _repin_fd = _open_pinned_directory(_allowed_parent, stop_at=_allowed_boundary)
+        try:
+            _repin_identity = _fstat_identity(_repin_fd)
+        finally:
+            os.close(_repin_fd)
+    except OSError as exc:
+        raise SwarmError(
+            ErrorCode.E_INPUT, f"cannot backfill workbook {target}: changed before replace"
+        ) from exc
+    if _repin_identity != _pinned_parent_identity:
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            f"cannot backfill workbook {target}: changed before replace",
         )
     try:
         _rel_parts = write_target.relative_to(allowed_root).parts
@@ -915,7 +960,7 @@ def backfill_depends_on_file(path: Any) -> bool:
             raise OSError("changed before replace")
         tmp_fd = -1
         for _attempt in range(100):
-            tmp_name = f"{write_target.name}.{secrets.token_hex(8)}.tmp"
+            tmp_name = f"{write_target.name}.{secrets.token_hex(16)}.tmp"
             try:
                 tmp_fd = os.open(
                     tmp_name,
@@ -967,6 +1012,7 @@ def backfill_depends_on_file(path: Any) -> bool:
             if (
                 _old_info is None
                 or not stat.S_ISREG(_old_info.st_mode)
+                or _old_info.st_nlink != 1
                 or (_old_info.st_dev, _old_info.st_ino, _old_info.st_size, _old_info.st_mtime_ns) != identity
                 or _old_raw != raw
             ):
@@ -975,8 +1021,7 @@ def backfill_depends_on_file(path: Any) -> bool:
             os.unlink(tmp_name, dir_fd=dir_fd)
             tmp_name = None
         else:
-            os.rename(tmp_name, write_target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            tmp_name = None
+            raise OSError("rename_exchange unavailable; refusing non-atomic replace")
         try:
             os.fsync(dir_fd)
         except OSError:
@@ -990,11 +1035,11 @@ def backfill_depends_on_file(path: Any) -> bool:
     finally:
         if tmp_name is not None:
             try:
-                os.unlink(
-                    tmp_name,
-                    dir_fd=dir_fd if dir_fd is not None and dir_fd != -1 else None,
-                )
-            except (OSError, TypeError):
+                if dir_fd is not None and dir_fd != -1:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                else:
+                    os.unlink(tmp_name)
+            except OSError:
                 pass
         if dir_fd is not None and dir_fd != -1:
             try:
@@ -1069,6 +1114,8 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
         # component): no pathname check-then-open window remains, so a
         # swapped-in symlinked intermediate directory or file fails
         # closed and is skipped instead of redirecting the read.
+        if _any_symlinked_prefix(open_path, stop_at=stop_at):
+            continue
         fd = _open_no_symlink_traversal(open_path, stop_at)
         if fd is None:
             continue
@@ -1196,6 +1243,8 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
             entry = item if isinstance(item, str) else str(item)
             if _contains_control_characters(entry):
                 raise SwarmError(ErrorCode.E_INPUT, f"workbook step {step.get('id')!r} field {field_name!r} entries must not contain control characters, got {entry!r}")
+            if len(entry) > _MAX_STEP_ENTRY_LEN:
+                raise SwarmError(ErrorCode.E_INPUT, f"workbook step {step.get('id')!r} field {field_name!r} entries must be at most {_MAX_STEP_ENTRY_LEN} characters")
             coerced.append(entry)
         return tuple(coerced)
 

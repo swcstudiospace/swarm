@@ -426,6 +426,27 @@ def test_empty_and_bool_id_refused():
         validate_step_dependencies((WorkbookStep(id=""),))
 
 
+@pytest.mark.parametrize("bad", ["a b", "a b", "ab", "ab", "ab"])
+def test_unicode_line_break_controls_refused_everywhere(bad):
+    from swarm.workbook import Workbook, WorkbookRef, render_brief, validate_step_dependencies
+
+    with pytest.raises(SwarmError):
+        _load([{"id": bad}])
+    with pytest.raises(SwarmError):
+        _load([{"id": "a", "acceptance": bad}])
+    with pytest.raises(SwarmError):
+        _load([{"id": "a", "tools": [bad]}])
+    with pytest.raises(SwarmError):
+        validate_step_dependencies((WorkbookStep(id="a", acceptance=bad),))
+    with pytest.raises(SwarmError):
+        render_brief(Workbook(ref=WorkbookRef(digest="x", handle="wb"), steps=(WorkbookStep(id="a", tools=(bad,)),)), [])
+
+
+def test_giant_tool_entry_refused():
+    with pytest.raises(SwarmError):
+        _load([{"id": "a", "tools": ["x" * 1025]}])
+
+
 def test_prose_scan_skips_oversized_explicit_file(tmp_path, monkeypatch):
     from swarm import workbook as workbook_module
 
