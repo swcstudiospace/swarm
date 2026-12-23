@@ -21,11 +21,18 @@ from swarm.hitl_ledger_store import (
     approval_token,
     migrator_token,
     parity_report,
-    _APPROVER_PURPOSE,
-    _MIGRATOR_PURPOSE,
-    _ledger_content_digest,
-    _record_hash,
+    ledger_content_digest,
 )
+import hmac as _hmac_mod
+
+
+def _record_hash(payload, key: bytes) -> str:  # F-37: local, no private imports
+    return _hmac_mod.new(key, json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+_APPROVER_PURPOSE = "hitl-approval-token"
+_MIGRATOR_PURPOSE = "hitl-migrate-token"
+_ledger_content_digest = ledger_content_digest
 
 
 # Ephemeral per-run key: never a shipped/public deterministic value (F-3).
@@ -34,30 +41,29 @@ _APPROVERS = {"alice", "bob", "tester", "approver", "mallory"}
 
 
 def _proof(name: str) -> str:
-    # Bare static value for _TestStore translation / raw-store rejection tests
-    # only; the public approval_token no longer mints bare tokens (F-49).
-    return _record_hash({"approver": name.strip(), "purpose": _APPROVER_PURPOSE},
-                        _KEY.strip().encode())
+    # F-37: sentinel meaning "present this approver's valid store-bound proof
+    # for the exact call". It is NOT a bare token: _TestStore mints the bound
+    # proof from the call's item/answer/key/store, and a raw store rejects it.
+    return f"\x00bound-answer:{name.strip()}"
 
 
 def _migrator_proof(name: str) -> str:
-    return _record_hash({"approver": name.strip(), "purpose": _MIGRATOR_PURPOSE},
-                        _KEY.strip().encode())
+    return f"\x00bound-migrator:{name.strip()}"
 
 
-def _bound_proof(name: str, item_id: str, answer: str, key: str, store: str | None = None) -> str:
+def _bound_proof(name: str, item_id: str, answer: str, key: str, store: str) -> str:
+    if not isinstance(store, str) or not store.strip():
+        raise ValueError("store-bound proof requires a store")
     payload: dict = {
         "kind": "answer", "idempotency_key": key, "item_id": item_id,
-        "answer": answer, "approver": name}
-    if store is not None:
-        payload["store"] = store
+        "answer": answer, "approver": name, "store": store}
     return approval_token(_KEY, name, payload=payload)
 
 
-def _bound_migrator_proof(name: str, ledger, store: str | None = None) -> str:
-    payload = (_ledger_content_digest(ledger) if store is None
-               else {"store": store, "ledger_digest": _ledger_content_digest(ledger)})
-    return migrator_token(_KEY, name, payload=payload)
+def _bound_migrator_proof(name: str, ledger, store: str) -> str:
+    if not isinstance(store, str) or not store.strip():
+        raise ValueError("store-bound migrator proof requires a store")
+    return migrator_token(_KEY, name, payload={"store": store, "ledger_digest": _ledger_content_digest(ledger)})
 
 
 def _store_id(path: Path) -> str:
@@ -73,16 +79,14 @@ def _present_migrator_credential() -> str:
 
 
 class _TestStore(HitlLedgerStore):
-    """Authorized test caller: explicitly presents alice's credential (F-2, F-13).
+    """Authorized test caller presenting valid store-bound proofs directly.
 
-    The bare migrator token is presented once, explicitly, at construction
-    (``_present_migrator_credential``); _bound_migrator translates only that
-    explicitly presented bare token (or an explicit bare token passed to the
-    call) to the payload-bound proof for this exact call. A missing proof is
-    never minted from nothing: without the construction-time presentation,
-    migrate calls pass None through and the store rejects them, so proof
-    enforcement on these paths is exercised rather than bypassed. Any other
-    explicitly wrong proof is passed through untouched for rejection tests.
+    F-37: there is no bare-token auto-translation. The ``_proof``/
+    ``_migrator_proof`` sentinels instruct this caller to present the exact
+    store-bound proof for the call (computed from its item/answer/key or
+    ledger digest + this store's resolved path); any other explicit proof —
+    including a bare static token, None, or a cross-store proof — is passed
+    through untouched so the raw store's rejection paths stay exercised.
     """
 
     def __init__(self, *args, **kwargs):
@@ -108,9 +112,8 @@ class _TestStore(HitlLedgerStore):
 
     def _bound_migrator(self, ledger, migrator, approver, migrator_proof):
         effective = (migrator or approver or self._explicit_migrator or "alice").strip()
-        # F-13: never mint a proof for a call that presented none. Only an
-        # explicitly presented bare token (per-call, or the construction-time
-        # presentation from _present_migrator_credential) is translated.
+        # F-37: only the explicit bound-proof sentinel is honoured; None or
+        # any explicit (wrong/bare/cross-store) proof passes through untouched.
         presented = migrator_proof
         try:
             static = _migrator_proof(effective)
@@ -699,11 +702,11 @@ def test_deleting_jsonl_and_sidecars_but_init_is_rollback_not_fresh(tmp_path: Pa
 
 
 def test_preexisting_empty_file_bootstraps(tmp_path: Path):
+    # F-28: a pre-existing emptied file with no sidecars is indistinguishable
+    # from a rollback-to-fresh, so it must fail closed, not bootstrap.
     (tmp_path / "hitl.jsonl").touch()
-    store = _store(tmp_path)
-    assert store.records() == ()
-    store.migrate_ledger(default_ledger())
-    assert len(store.records()) > 0
+    with pytest.raises(HitlStoreCorruptError):
+        _store(tmp_path).records()
 
 
 def test_torn_pending_marker_does_not_brick_intact_chain(tmp_path: Path):
@@ -817,8 +820,9 @@ def test_lagging_external_anchor_with_valid_pending_is_repaired(tmp_path: Path):
         "seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash, "start": start,
         "mac": store._pending_mac(ans.seq, ans.hash, ans.prev_hash, start)})
     ext.write_bytes(lagging)
-    records = store.records()
-    assert store._read_external_anchor_locked()["seq"] == len(records)
+    # F-27: pending recovery must not downgrade/repair a lagging external anchor.
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
 
 
 def test_deleted_external_anchor_fails_closed(tmp_path: Path):
@@ -1316,16 +1320,22 @@ def test_raw_store_rejects_unbound_proofs_and_cross_store_replay(tmp_path: Path)
     path = tmp_path / "hitl.jsonl"
     raw = HitlLedgerStore(path, signing_key=_KEY, authorized_approvers=_APPROVERS)
     ledger = default_ledger()
-    with pytest.raises(SwarmError) as excinfo:  # store-less migrator proof
+    with pytest.raises(ValueError):  # F-32: store-less minting refused at mint time
+        migrate_approval_token(_KEY, "alice", ledger_digest=_ledger_content_digest(ledger), store="")
+    with pytest.raises(SwarmError) as excinfo:  # cross-store migrator proof
         raw.migrate_ledger(ledger, migrator="alice",
                            migrator_proof=migrate_approval_token(
-                               _KEY, "alice", ledger_digest=_ledger_content_digest(ledger)))
+                               _KEY, "alice", ledger_digest=_ledger_content_digest(ledger),
+                               store=_store_id(tmp_path / "other.jsonl")))
     assert excinfo.value.code is ErrorCode.E_POLICY
     raw.migrate_ledger(ledger, migrator="alice", migrator_proof=_bound_migrator_proof(
         "alice", ledger, store=_store_id(path)))
-    with pytest.raises(SwarmError) as excinfo:  # store-less answer proof
+    with pytest.raises(ValueError):  # F-32: store-less minting refused
+        answer_approval_token(_KEY, "alice", item_id="HITL-01", answer="yes", idempotency_key="k-unbound", store="")
+    with pytest.raises(SwarmError) as excinfo:  # cross-store answer proof
         raw.record_answer("HITL-01", "yes", "alice", "k-unbound", approver_proof=answer_approval_token(
-            _KEY, "alice", item_id="HITL-01", answer="yes", idempotency_key="k-unbound"))
+            _KEY, "alice", item_id="HITL-01", answer="yes", idempotency_key="k-unbound",
+            store=_store_id(tmp_path / "other.jsonl")))
     assert excinfo.value.code is ErrorCode.E_POLICY
     other = tmp_path / "other.jsonl"
     with pytest.raises(SwarmError) as excinfo:  # bound to a different store

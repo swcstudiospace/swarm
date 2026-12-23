@@ -109,6 +109,8 @@ def list_tasks(
             return 0
         store.conn.set_progress_handler(_progress, 1000)
         begun = False
+        rows: list[Any] = []
+        total = 0
         try:
             store.conn.execute("BEGIN")
             begun = True
@@ -123,12 +125,15 @@ def list_tasks(
         except sqlite3.Error as exc:
             raise SwarmError(ErrorCode.E_DEP, "task store unavailable") from exc
         finally:
-            store.conn.set_progress_handler(None, 0)
+            # F-33: roll back before clearing the handler, with a rollback() fallback,
+            # so an aborted scan never leaves an inherited open transaction.
             if begun or store.conn.in_transaction:
                 try:
                     store.conn.execute("ROLLBACK")
                 except Exception:
-                    pass  # no transaction / already rolled back: never mask the outcome
+                    try: store.conn.rollback()
+                    except Exception: pass
+            store.conn.set_progress_handler(None, 0)
     return {"tasks": rows, "total": total, "limit": lim, "offset": off}
 
 
@@ -169,8 +174,10 @@ def _normalize_argv(argv: list[str]) -> list[str]:
             # option-like), "--", or absent; only plain values and negative
             # numbers ("--5") are merged as values. Never swallow a following
             # --task-id/--store (or any --opt) pair as this option's value.
-            if (nxt is None or nxt in _VALUE_OPTS or nxt == "--" or nxt in ("-h", "--help")
-                    or (nxt.startswith("--") and not re.fullmatch(r"--[0-9][0-9-]*", nxt))):
+            # F-34: only a *known* option (or --/help/absent) means missing value;
+            # any other dash-leading token (--5, --1abc) is the intended literal value.
+            if (nxt is None or nxt == "--" or nxt in ("-h", "--help")
+                    or nxt.split("=", 1)[0] in _VALUE_OPTS):
                 raise SwarmError(ErrorCode.E_INPUT, f"{tok} requires a value")
             out.append(f"{tok}={argv[i + 1]}")
             i += 2

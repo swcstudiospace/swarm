@@ -1,6 +1,468 @@
 {
-  "status": "removed-incomplete-artifact",
-  "shard": "shadow-3",
-  "preservedProvenance": {"briefHash": "010a4b93c054a58ccfddecc0075a24d2709f6a5a78e8cd4c33215d22d4b28c17", "headSha": "d17cabc7aad337d7e5b024f6eea7012bf69ea500", "round": 3, "pr": 189, "signature": "b6964b5cce84b78055a2a785b5a881f4e3ca8b6068374a89ac3bcd8b20b67928"},
-  "note": "F-18: this shard was a full signed verdict (panelComplete=false, gateEligible=false, stagesComplete=false, ember/claude/adversary failed) bound to stale headSha d17cabc7aad337d7e5b024f6eea7012bf69ea500 rather than this PR head. Committing it would let consumers treat stale incomplete scores/findings as current evidence, exactly the defect the shadow-10..14 tombstones describe. briefHash/headSha/round/pr/signature preserved above; regenerate a signed complete artifact bound to the current headSha/briefHash. No verdict is claimed here."
+  "briefHash": "a02e5ba4ed77e881f0e563986512742b3185382a4c9e388b336c18f21bd015f8",
+  "verdict": {
+    "briefHash": "a02e5ba4ed77e881f0e563986512742b3185382a4c9e388b336c18f21bd015f8",
+    "repo": "swcstudiospace/swarm",
+    "pr": 209,
+    "headSha": "0da50c7b42f068672ab03d60949a371d32a8ceb7",
+    "round": 3,
+    "score": {
+      "score": 0,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 7,
+      "openMinors": 3,
+      "openNits": 0,
+      "minorDeduction": 1.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "0da50c7b42f068672ab03d60949a371d32a8ceb7",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _recover_pending_locked landed branch: when records 1..N parse and match the pending MAC but .head still lags at N-1 it raises E-CONTRACT instead of advancing the anchor. Th",
+        "body": "swarm/hitl_ledger_store.py _recover_pending_locked landed branch: when records 1..N parse and match the pending MAC but .head still lags at N-1 it raises E-CONTRACT instead of advancing the anchor. That is exactly the crash window pending recovery exists for (record written+fsynced, crash before _write_anchor_locked), and likewise a crash during _append_locked rollback after the predecessor anchor is restored but before truncation; an intact chain is bricked until manual repair, contradicting the docstring.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "0da50c7b42f068672ab03d60949a371d32a8ceb7",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _bootstrap_locked/_check_anchor_locked: bootstrap writes the seq-0 head then genesis, then swallows init/generation/external failures with except Exception: pass, but an emp",
+        "body": "swarm/hitl_ledger_store.py _bootstrap_locked/_check_anchor_locked: bootstrap writes the seq-0 head then genesis, then swallows init/generation/external failures with except Exception: pass, but an empty chain with a .head present unconditionally requires .init and the external anchor. A crash or failure between the head write and the init/external writes leaves a fresh store that _locked will not re-bootstrap (file/sidecars now exist) and every read raises E-CONTRACT.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "0da50c7b42f068672ab03d60949a371d32a8ceb7",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "Upgrade regression in swarm/hitl_ledger_store.py: _head_mac/_genesis_mac MAC payloads changed to purpose/store-bound forms, _check_anchor_locked now unconditionally requires new .init/.gen/external si",
+        "body": "Upgrade regression in swarm/hitl_ledger_store.py: _head_mac/_genesis_mac MAC payloads changed to purpose/store-bound forms, _check_anchor_locked now unconditionally requires new .init/.gen/external sidecars, _content_digest changed from 16 to 64 hex chars, and _resolve_key_uncached now returns stripped bytes instead of the raw padded key previously used for HMACs. No dual-verify or backfill/migration path is added, so existing main-format ledgers fail anchor/HMAC checks on read (no append can plant the missing sidecars) and migrate: idempotency keys stop matching.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "0da50c7b42f068672ab03d60949a371d32a8ceb7",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "Added tests contradict the code and fail: test_torn_pending_marker_does_not_brick_intact_chain vs _recover_pending_locked raising on unreadable .pending; test_atomic_write_fsyncs_target_dir vs _atomic",
+        "body": "Added tests contradict the code and fail: test_torn_pending_marker_does_not_brick_intact_chain vs _recover_pending_locked raising on unreadable .pending; test_atomic_write_fsyncs_target_dir vs _atomic_write_json_locked calling _fsync_dir_locked() with no argument (always the store dir, monkeypatched lambda receives None not target.parent); test_permissions_tightened_before_flock vs os.fchmod(0o600) occurring after LOCK_EX flock (flock wrapper records 0o644); test_unlink_data_file_during_append_preserves_record vs no code recreating/relinking the unlinked data file before _append_locked returns.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "0da50c7b42f068672ab03d60949a371d32a8ceb7",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "Same-path rollback/replay remains in swarm/hitl_ledger_store.py: _pending_mac binds store path, parent/file inode and generation, all preserved by in-place truncation and capturable/restorable (.gen/.",
+        "body": "Same-path rollback/replay remains in swarm/hitl_ledger_store.py: _pending_mac binds store path, parent/file inode and generation, all preserved by in-place truncation and capturable/restorable (.gen/.head/external snapshot at seq N plus the transient .pending captured during N's append), after which landed recovery re-anchors to N and erases N+1..M. record_answer/migrate_ledger proofs bind only the resolved store path (no generation, sequence, nonce or expiry), and _check_anchor_locked returns fresh for an emptied file with all sidecars deleted, so a captured proof replays on a fresh incarnation at the same path.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "0da50c7b42f068672ab03d60949a371d32a8ceb7",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _locked follows symlinks: the O_EXCL probe only sets existed, then open(path, 'a+b') and os.fchmod follow a symlink with no lstat/O_NOFOLLOW refusal. An empty symlink target",
+        "body": "swarm/hitl_ledger_store.py _locked follows symlinks: the O_EXCL probe only sets existed, then open(path, 'a+b') and os.fchmod follow a symlink with no lstat/O_NOFOLLOW refusal. An empty symlink target is chmodded 0600 and later appended as the ledger; a non-empty victim is chmodded before _parse rejects its contents. The added symlink test only checks victim contents, masking both.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-7",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "0da50c7b42f068672ab03d60949a371d32a8ceb7",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": ".muse-review-artifacts/shadow-1.json and shadow-2.json remain live full verdict objects (stagesComplete=false, failed stages, bound to stale heads 3171f742... and f1b11680... rather than the reviewed ",
+        "body": ".muse-review-artifacts/shadow-1.json and shadow-2.json remain live full verdict objects (stagesComplete=false, failed stages, bound to stale heads 3171f742... and f1b11680... rather than the reviewed head) with no superseded/tombstone marker, while neighbouring shards are tombstoned for exactly this stale-artifact defect; consumers enumerating *.json verdicts can ingest them as current evidence.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-8",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "0da50c7b42f068672ab03d60949a371d32a8ceb7",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Same-path rollback-to-fresh combined with deterministic store-bound proof replay erases superseding history and resurrects a captured decision as a valid first decision: proofs bind only approver/purp",
+        "body": "Same-path rollback-to-fresh combined with deterministic store-bound proof replay erases superseding history and resurrects a captured decision as a valid first decision: proofs bind only approver/purpose/item/answer/idempotency_key/store-resolved-path (or ledger_digest/store) with no generation, sequence, nonce or expiry, and the 'external' anchor is just a sibling file (. <ledger>.external.json) deletable by the same file-write attacker, while _check_anchor_locked's empty-chain branch returns 'genuinely fresh' when no sidecar evidence survives.\n\nChain: 1) Attacker with store-directory write access captures alice's bound answer proof for (item, answer, idempotency_key, this store path) as presented to the store, and legitimately recorded history later supersedes it (e.g. a migration snapshot or a different approver's recorded decision makes the captured tuple no longer current). 2) Attacker truncates/deletes the JSONL and deletes every sidecar including .head, .genesis, .pending, .init, .gen and the same-directory external anchor file; next _locked open sees a pre-existing empty file (existed=True, no bootstrap) and _check_anchor_locked passes the empty chain as fresh because no sidecar evidence remains. 3) Attacker replays the captured proof unchanged on the fresh incarnation at the same resolved path: record_answer/migrate verification recomputes the identical store-bound HMAC (no generation/seq/expiry in the payload), so it passes. 4) The store signs the replayed decision itself via _append_locked and writes fresh valid .head/.init/.gen/external anchors; _winners first-answer-wins/latest-snapshot locks it in and differing legitimate answers now conflict. 5) ledger_view/gate() present the replayed decision on a MAC-valid chain indistinguishable from a legitimate genesis store, with the superseding history erased and no audit trace of the rollback.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: _store_id is only str(path.resolve()) with no generation component in answer/migrate proof payloads, the external anchor path is parent/.<name>.external.json in the same deletable directory, and _check_anchor_locked returns fresh for an empty chain with neither .head/.genesis/.init/.gen/external present\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-9",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "0da50c7b42f068672ab03d60949a371d32a8ceb7",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Captured pending-append recovery remains a rollback license that overrides the head/external anchors: _pending_mac binds store path, parent/file inode and generation (all preserved by an in-place trun",
+        "body": "Captured pending-append recovery remains a rollback license that overrides the head/external anchors: _pending_mac binds store path, parent/file inode and generation (all preserved by an in-place truncation that keeps the same file, parent, .gen and path), and _recover_pending_locked's landed branch re-anchors and rewrites the external anchor once .head already commits to the pending seq, so restoring the captured lagging .head and deleting/downgrading the external anchor satisfies the new guards and recovery itself downgrades the anchors to the resurrected record.\n\nChain: 1) Attacker with store-directory write/watch access (no signing key) captures a legitimate in-flight append of record N: transient .pending, record line N, and the seq N-1/N .head anchors. 2) History advances to seq M with a superseding OPEN snapshot, NO answer, or new gates record, with .head/external at M. 3) Attacker truncates the JSONL in place to N's start offset (same inode), appends captured line N, plants captured .pending, restores the captured .head committing to N, and deletes or rolls back the external anchor to <=N; path, parent/file inodes and .gen are unchanged so _pending_mac recomputes identically. 4) Next locked read runs _recover_pending_locked before anchor checks: parses records 1..N, the landed branch's .head check passes (restored to N) and the external-beyond-pending check passes (external deleted/<=N), then _write_anchor_locked(N) rewrites head and external anchors down to N and clears .pending. 5) _check_anchor_locked now passes on the truncated chain, ledger_view/_winners fold resurrected N as latest, gate() honours it, and records N+1..M are silently erased with a fully MAC-valid chain - whereas the same lagging head/external without a planted .pending fails closed.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: _read_locked invokes _recover_pending_locked before _parse/_check_anchor_locked and the landed branch calls _write_anchor_locked (which also rewrites the external anchor), while test_lagging_external_anchor_without_pending_is_detected_not_repaired expects the identical lag to fail closed without a pending marker\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-10",
+        "repo": "swcstudiospace/swarm",
+        "pr": 209,
+        "headSha": "0da50c7b42f068672ab03d60949a371d32a8ceb7",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": ".muse-review-artifacts/shadow-1.json"
+        },
+        "title": "The diff tombstones/supersedes shadow-3..14 but leaves shadow-1.json and shadow-2.json as live, non-superseded full signed verdicts (panelComplete=false, gateEligible=false, stagesComplete=false, miss",
+        "body": "The diff tombstones/supersedes shadow-3..14 but leaves shadow-1.json and shadow-2.json as live, non-superseded full signed verdicts (panelComplete=false, gateEligible=false, stagesComplete=false, missing/failed stages) bound to stale heads for PR209, with shadow-1 showing score 3.5 and openMajors 0 while shadow-2 itself lists 7 open majors in the ledger-store changes; a gate/consumer enumerating live *.json verdicts or picking the best/first score therefore ingests a stale incomplete shard as current panel evidence.\n\nChain: 1) PR author commits tombstones for shadow-3..14 (removed-incomplete-artifact/superseded) creating the appearance that the incomplete-artifact defect is cleaned up, while shadow-1/shadow-2 remain live full verdict objects with scores and signatures and no superseded/tombstone marker. 2) Cleanup/consumer logic that enumerates tombstoned ranges, excludes superseded=true entries, or trusts the canonical low-numbered shards misses that 1-2 are themselves incomplete (panelComplete=false/gateEligible=false/stagesComplete=false) and bound to other heads (3171f742bd.../f1b11680eb...). 3) A gate ingesting *.json verdicts without requiring briefHash/headSha==current, gateEligible==true, panelComplete==true and stagesComplete==true selects shadow-1's 3.5/0-major score as current evidence. 4) Stale suppressed findings mask the open ledger-store majors, letting unreviewed changes land as if panel-approved.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: shadow-9..14 tombstone notes explicitly describe the stale/incomplete-artifact-as-evidence defect and warn new shard numbers evade tombstone lists, while shadow-1 and shadow-2 in the same diff carry panelComplete=false/gateEligible=false/stagesComplete=false with no superseded marker\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "6 parts across 30 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 1 confidence 0.85"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (30 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798068901518,
+    "signature": "3ca0cd76a12525d8b10fe48552f608bd0fae7ab97e68b868ce2037b4aa7fcdc6"
+  },
+  "panelScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 7,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 7,
+    "openMinors": 7,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (25 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      ".muse-review-artifacts/shadow-1.json|security|The diff tombstones/supersedes shadow-3..14 but leaves shadow-1.json and shadow-2.json as live, non-superseded full sign",
+      "swarm/hitl_ledger_store.py|security|Captured pending-append recovery remains a rollback license that overrides the head/external anchors: _pending_mac binds",
+      "swarm/hitl_ledger_store.py|security|Same-path rollback-to-fresh combined with deterministic store-bound proof replay erases superseding history and resurrec",
+      "|correctness|.muse-review-artifacts/shadow-1.json and shadow-2.json remain live full verdict objects (stagesComplete=false, failed st",
+      "|correctness|Added tests contradict the code and fail: test_torn_pending_marker_does_not_brick_intact_chain vs _recover_pending_locke",
+      "|correctness|Same-path rollback/replay remains in swarm/hitl_ledger_store.py: _pending_mac binds store path, parent/file inode and ge",
+      "|correctness|Upgrade regression in swarm/hitl_ledger_store.py: _head_mac/_genesis_mac MAC payloads changed to purpose/store-bound for",
+      "|correctness|swarm/hitl_ledger_store.py _bootstrap_locked/_check_anchor_locked: bootstrap writes the seq-0 head then genesis, then sw",
+      "|correctness|swarm/hitl_ledger_store.py _locked follows symlinks: the O_EXCL probe only sets existed, then open(path, 'a+b') and os.f",
+      "|correctness|swarm/hitl_ledger_store.py _recover_pending_locked landed branch: when records 1..N parse and match the pending MAC but "
+    ],
+    "incumbentOnly": [
+      ".muse-review-artifacts/shadow-1.json|correctness|The diff commits .muse-review-artifacts/shadow-1.json and shadow-2.json as live full signed verdicts (briefHash/headSha ",
+      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|security|Elixir get_result now calls mark_polling() only on known-ticket branches, but record_polling_hit rescues all exceptions ",
+      "swarm/hitl_ledger_store.py|correctness|Key normalisation regression breaks existing ledgers: _resolve_key_uncached now returns stripped case-preserved bytes an",
+      "swarm/hitl_ledger_store.py|correctness|_bootstrap_locked and _write_anchor_locked swallow external/init/generation failures (try/except Exception: pass in _boo",
+      "swarm/hitl_ledger_store.py|correctness|_recover_pending_locked raises HitlStoreCorruptError on torn/unreadable or invalid-MAC .pending before any chain validat",
+      "swarm/hitl_ledger_store.py|security|Full rollback to a fresh incarnation remains possible by deleting every sibling evidence file including the dotfile exte",
+      "swarm/hitl_ledger_store.py|security|Landed pending recovery still re-anchors a same-incarnation rollback replaying the trio captured in the head-written/ext",
+      "swarm/hitl_ledger_store.py|security|Pending recovery still allows rollback-and-replay: _pending_mac now binds store/parent/file/generation, but _recover_pen",
+      "swarm/hitl_ledger_store.py|security|Proof binding is incomplete in exported helpers: answer_approval_token/migrate_approval_token/approval_token still mint ",
+      "swarm/hitl_ledger_store.py|security|Torn-suffix pending recovery bypasses the landed-branch rollback guards: _recover_pending_locked's HitlStoreCorruptError",
+      "swarm/hitl_ledger_store.py|security|_locked bootstrap is defeated by pre-existing emptied files and by deleting all sidecars: bootstrap now requires 'not ex",
+      "swarm/task_read.py|correctness|_normalize_argv merges every value-opt with following token matching --[0-9][0-9-]* as value, and rejects option-like ne",
+      "swarm/task_read.py|correctness|list_tasks progress-handler deadline: on OverflowError from store.count()/store.list() the except converts to E-INPUT bu",
+      "tests/test_hitl_ledger_store.py|test-quality|Tests import private _APPROVER_PURPOSE/_MIGRATOR_PURPOSE/_ledger_content_digest/_record_hash and _TestStore translates b"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 7,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-209-0da50c7b42f0",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
 }
