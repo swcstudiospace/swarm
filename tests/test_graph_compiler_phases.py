@@ -106,22 +106,46 @@ def test_native_alt_dep_keys_do_not_create_unchecked_phase_deps():
 
 
 def test_digest_binds_phases_graph_id_origin_and_coerced_ids():
-    from swarm.graph_compiler import _digest
+    import hashlib
+    import json
+
+    from swarm.graph_compiler import _digest, _digest_v1
 
     base = compile_graph([{"id": 1, "kind": "critique"}], origin="ultrathink")
     assert base["phases"][0]["id"] == "1"
     assert base["phases"][0]["phase_kind"] == "verification"
-    assert base["digest"] != compile_graph([{"id": 1}], origin="ultrathink")["digest"]
-    assert base["digest"] != compile_graph(
-        {"graph_id": "g2", "nodes": [{"id": 1, "kind": "critique"}]}, origin="ultrathink"
-    )["digest"]
-    assert base["digest"] != compile_graph(
+    # The cited ``digest`` keeps the v1 formula (id+depends_on only), so
+    # pre-existing plan records/corpus citations still recompute for
+    # verifiers that never dispatch on compiler_version.
+    v1 = hashlib.sha256(json.dumps(
+        {"nodes": [{"id": "1", "depends_on": []}]}, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
+    assert base["digest"] == v1 == _digest_v1([{"id": "1", "depends_on": []}])
+    assert base["digest"] == compile_graph([{"id": 1}], origin="ultrathink")["digest"]
+    assert base["digest"] == compile_graph(
         [{"id": 1, "kind": "critique"}], origin="swarm"
     )["digest"]
+    # The full tamper-evident binding lives in ``digest_v2``.
+    assert base["digest_v2"] != compile_graph([{"id": 1}], origin="ultrathink")["digest_v2"]
+    assert base["digest_v2"] != compile_graph(
+        {"graph_id": "g2", "nodes": [{"id": 1, "kind": "critique"}]}, origin="ultrathink"
+    )["digest_v2"]
+    assert base["digest_v2"] != compile_graph(
+        [{"id": 1, "kind": "critique"}], origin="swarm"
+    )["digest_v2"]
     view = [{"id": "1", "depends_on": []}]
     good = _digest(view, base["phases"], base["waves"], origin="ultrathink")
     tampered = [dict(base["phases"][0], verdict="passed", allowed_verdicts=["passed"])]
     assert good != _digest(view, tampered, base["waves"], origin="ultrathink")
+    # No phase for a view id (or int/str id divergence) must not refuse:
+    # _digest stays computable, exactly as under v1.
+    assert _digest(view, [], base["waves"], origin="ultrathink")
+    assert _digest([{"id": 1, "depends_on": []}], base["phases"], base["waves"],
+                   origin="ultrathink") == good
+    # Identical str() keying everywhere: 1 and "1" are the same node, so
+    # the pair is a duplicate, refused by validate_graph before phases.
+    with pytest.raises(SwarmError, match="graph-duplicate-id"):
+        compile_graph([{"id": 1}, {"id": "1"}])
 
 
 def test_sequence_and_mapping_sources_accepted():
@@ -138,21 +162,27 @@ def test_digest_covers_node_kinds():
     critique = compile_graph([{**base, "kind": "critique"}])
     generate = compile_graph([{**base, "kind": "generate"}])
     kindless = compile_graph([base])
-    assert critique["digest"] != generate["digest"]
-    assert critique["digest"] != kindless["digest"]
+    # Kinds bind in digest_v2; the cited v1 ``digest`` (id+depends_on
+    # only) is kind-insensitive by design, so old citations recompute.
+    assert critique["digest_v2"] != generate["digest_v2"]
+    assert critique["digest_v2"] != kindless["digest_v2"]
+    assert critique["digest"] == generate["digest"] == kindless["digest"]
     # Kinds mapping to the same phase_kind still digest differently.
     understand = compile_graph([{**base, "kind": "understand"}])
     compare = compile_graph([{**base, "kind": "compare"}])
-    assert understand["digest"] != compare["digest"]
+    assert understand["digest_v2"] != compare["digest_v2"]
 
 
 def test_compiler_version_bumped_for_digest_formula_change():
     from swarm.graph_compiler import COMPILER_VERSION
 
-    # v2 digest binds graph_id/origin/waves/phases; v1 (id+depends_on)
-    # digests in plan records do not recompute, so the bump is the signal.
+    # Schema v2 gains phases + digest_v2 (which binds graph_id/origin/
+    # waves/phases); the cited ``digest`` stays on the v1 formula so
+    # existing records recompute without compiler_version dispatch.
     assert COMPILER_VERSION == "2"
-    assert compile_graph([{"id": "a"}])["compiler_version"] == "2"
+    record = compile_graph([{"id": "a"}])
+    assert record["compiler_version"] == "2"
+    assert record["digest_v2"] != record["digest"]
 
 
 def test_native_lazy_iterables_accepted_document_path_unchanged():

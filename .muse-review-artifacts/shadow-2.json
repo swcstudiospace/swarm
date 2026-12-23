@@ -1,20 +1,22 @@
 {
-  "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+  "briefHash": "23fcddc3be4c7b848381112eb26738333dc0c0b0440b36d5573d25b3a670fcd7",
   "verdict": {
-    "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+    "briefHash": "23fcddc3be4c7b848381112eb26738333dc0c0b0440b36d5573d25b3a670fcd7",
     "repo": "swcstudiospace/swarm",
-    "pr": 157,
-    "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+    "pr": 196,
+    "headSha": "335e6c8bd69e8231b56ac0ae6c0dca6b4b3c0eb6",
     "round": 2,
     "score": {
-      "score": 1,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
-      "openMinors": 2,
-      "openNits": 0,
-      "minorDeduction": 1,
-      "caps": [],
+      "openMajors": 0,
+      "openMinors": 0,
+      "openNits": 1,
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
@@ -24,89 +26,17 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaki",
-        "body": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaking internal detail.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task wit",
-        "body": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task with attacker-chosen agent/capability and initial_transition=CLAIMED, bypassing scheduler claim.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge",
-        "body": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge from transition() path.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 196,
+        "headSha": "335e6c8bd69e8231b56ac0ae6c0dca6b4b3c0eb6",
         "kind": "security",
-        "severity": "minor",
+        "severity": "nit",
         "provenance": "panel:security",
         "location": {
-          "path": "crates/gsd-server/src/swarm_surface.rs"
+          "path": "swarm/graph_compiler.py"
         },
-        "title": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capabilit",
-        "body": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capability, P0 priority, low risk, and initial_transition=CLAIMED, bypassing scheduler ownership and claim checks. Downstream Python executor trusts .swarm/tasks.db as authoritative orchestration state, so forged row executes as trusted workflow member.\n\nChain: 1. Attacker obtains/leaks single GSD_SERVER_TOKEN. 2. Enumerate GET /swarm/tasks/{id} (bearer+shape only, no ownership check) via get_task which returns correlation_id, agent_id, capability, title, acceptance. 3. POST /swarm/dispatch reusing harvested correlation_id with attacker-chosen agent/capability pair valid per agents.json, risk_class=low, priority=P0, initial_transition=CLAIMED (PLANNED->CLAIMED is legal, skipping scheduler). 4. record_dispatch INSERTs CREATED and walks CREATED->VALIDATED->PLANNED->CLAIMED committing to shared tasks.db. 5. Downstream scheduler/executor reads tasks.db and runs injected task as member of victim correlation with forged agent privileges.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs uniform check_auth on swarm_dispatch/swarm_get_task and swarm_surface.rs get_task returning full task row plus dispatch validating only shape and agents.json binding with client-supplied correlation_id/agent/capability/risk/priority/initial_transition\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/lib.rs"
-        },
-        "title": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a t",
-        "body": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a token holder can flood dispatches to exhaust the small concurrency cap (default 4, ceiling 32), causing legitimate dispatches to fail with E_CAPACITY 503.\n\nChain: 1. Attacker without token polls unauthenticated GET /health and reads swarm.dispatch=accepting plus in_flight/max_in_flight. 2. Attacker with token (or after token leak) bursts >max_in_flight POST /swarm/dispatch requests. 3. First max_in_flight occupy slots inside record_dispatch (SQLite I/O suspends admission), remainder hit E_CAPACITY and are refused. 4. Legitimate dispatcher hitting bound receives 503 E_CAPACITY and cannot dispatch until slots free; during drain health additionally reveals exact draining transition for timing.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs health handler takes only State with no check_auth and returns swarm slice, versus swarm_dispatch capacity check rejecting with E_CAPACITY when in_flight exceeds max_in_flight\" is not driver-verifiable and does not lift the ceiling",
+        "title": "No exploitable chain evidenced in the diff alone: no deterministic findings corroborate a chain, and the graph_compiler changes strengthen digest binding (graph_id/origin/waves/phases/kind) and loudly",
+        "body": "No exploitable chain evidenced in the diff alone: no deterministic findings corroborate a chain, and the graph_compiler changes strengthen digest binding (graph_id/origin/waves/phases/kind) and loudly refuse unknown kinds and non-mapping/non-sequence inputs rather than silently dropping nodes. The TypeScript passthrough wrapper propagates exit codes without shell execution in the shown hunk, and test-only edits do not affect production trust boundaries. Without a verified downstream verifier that accepts v1 digests for v2 records, accepts duplicate/coerced IDs colliding in _digest phases_by_id, or executes phases based solely on attacker-controlled phase_kind, a concrete attacker-reachable impact cannot be established from the provided diff.\n\nChain: Attacker supplies graph document -> compile_graph validates shape/kind and computes v2 digest binding phases -> no shown verifier bypass, silent drop, or unauthenticated execution path in diff -> impact not reachable on this evidence.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"diff inspection only; no D-ref and no kb-pack on record\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -119,12 +49,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 8 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 3 confidence 0.8"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -134,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -144,12 +74,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -253,31 +183,33 @@
         }
       ]
     },
-    "synthesisAt": 1797472395150,
-    "signature": "a171b89488ef5402f573813fa8b0affdb83427dc32756f7eb2c0004e8f76122d"
+    "synthesisAt": 1798042565298,
+    "signature": "3d4c0e5f4bbc5f0bdefb5e4cc1dd54fcb81d9fa663baafc866e1bf3fe27b45ac"
   },
   "panelScore": {
-    "score": 1,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 2,
-    "openNits": 0,
-    "minorDeduction": 1,
-    "caps": [],
+    "openMajors": 0,
+    "openMinors": 0,
+    "openNits": 1,
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 2.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 2,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -295,26 +227,23 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-server/src/lib.rs|security|GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refus",
-      "crates/gsd-server/src/swarm_surface.rs|security|Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then d",
-      "|correctness|Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumera",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/",
-      "|correctness|record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory stat"
+      "swarm/graph_compiler.py|security|No exploitable chain evidenced in the diff alone: no deterministic findings corroborate a chain, and the graph_compiler "
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/swarm_surface.rs|security|In `transition()` and `get_task()` in crates/gsd-server/src/swarm_surface.rs, sqlx error Display is formatted into Swarm",
-      "crates/gsd-server/src/swarm_surface.rs|security|Ownership-free task read plus client-authoritative dispatch fields let any holder of the single server-wide bearer token"
+      "swarm/graph_compiler.py|correctness|Digest formula changed for every graph (now binds graph_id, origin, waves and phases), so digests previously recorded/ci",
+      "swarm/graph_compiler.py|correctness|_digest now raises _bad_shape when a view id has no phase, but phases are built from waves via _phase_graph; any view/sc",
+      "tests/test_redact.py|test-quality|Timing guard still allows regression masking: absolute bound relaxed from 3.0s to 10.0s, and best-of timings on shared r"
     ]
   },
   "perLens": [
@@ -327,9 +256,9 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -341,7 +270,7 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 1,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -355,7 +284,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-157-7d562ce25762",
+    "runId": "ci-swcstudiospace/swarm-196-335e6c8bd69e",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

@@ -1572,20 +1572,34 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
+    import statistics
     import time
+
+    def _median(s: str, runs: int) -> float:
+        # Median (not best-of): a single artificially tiny best run on a
+        # shared runner must not shrink the small baseline and flake the
+        # ratio guard, nor mask a quadratic big run.
+        samples = []
+        for _ in range(runs):
+            started = time.perf_counter()
+            redact_text(s)
+            samples.append(time.perf_counter() - started)
+        return statistics.median(samples)
+
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        # Best-of-N timings (same helper as the comment-scan scaling test
-        # below): the minimum is stable on loaded runners, so the slack
-        # can stay small — a 1.0s slack dominated at these scales (0.05s
-        # small) and let a 16x quadratic big run pass.
-        t_small = _best_seconds(small, 3)
-        t_big = _best_seconds(big, 2)
+        _median(small, 1)  # warm up before measuring
+        t_small = _median(small, 3)
+        t_big = _median(big, 3)
         out = redact_text(big)
-        # Linear scaling guard: 4x input must stay well under quadratic cost.
-        assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 0.1, (lead, unit, t_small, t_big)
+        # Linear scaling guard: 4x input must stay well under quadratic
+        # (16x) cost. The absolute ceiling stays at the 3.0s used by the
+        # sibling 1 MB scans — a relaxed 10s bound let a quadratic run
+        # at these scales pass. The ratio guard floors the baseline so
+        # a near-zero median cannot make it flaky.
+        assert t_big < 3.0, (lead, unit, t_big)
+        assert t_big < max(t_small, 0.02) * 8 + 0.1, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

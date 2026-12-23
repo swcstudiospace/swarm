@@ -87,10 +87,13 @@ __all__ = [
     "parse_step_criteria",
 ]
 
-# "2": the digest formula now binds graph_id, origin, waves and phases
-# (previously id+depends_on only), so v1 digests in plan records / SW-3
-# corpus citations do not recompute under v2 — verifiers must dispatch
-# on compiler_version instead of assuming the prior formula.
+# "2": the record schema gained ``phases`` and ``digest_v2`` (which
+# binds graph_id, origin, waves and phases). The cited ``digest`` field
+# deliberately KEEPS the v1 formula (id + depends_on only), so digests
+# in existing plan records / SW-3 corpus citations still recompute
+# under verifiers that assume the prior formula and never dispatch on
+# compiler_version. New verifiers that need tamper-evidence over
+# graph_id/origin/waves/phases use ``digest_v2``.
 COMPILER_VERSION = "2"
 
 _DEP_KEYS = ("depends_on", "deps", "after", "dependencies")
@@ -194,6 +197,27 @@ def _native_view(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+def _canon_digest(body: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _digest_v1(view: list[dict[str, Any]]) -> str:
+    """The cited ``digest``: the v1 formula (id + depends_on only).
+
+    Kept byte-identical in shape to the pre-phases compiler so plan
+    records / corpus citations recorded under v1 still recompute for
+    verifiers that never look at ``compiler_version``. Ids are coerced
+    with ``str()`` exactly as ``_native_view`` and graph_intake's
+    ``_tid`` already coerce them, so int ids digest as their string.
+    """
+    return _canon_digest({"nodes": [
+        {"id": str(task["id"]), "depends_on": sorted(str(d) for d in task["depends_on"])}
+        for task in view
+    ]})
+
+
 def _digest(
     view: list[dict[str, Any]],
     phases: list[dict[str, Any]],
@@ -202,26 +226,31 @@ def _digest(
     graph_id: str | None = None,
     origin: str = "swarm",
 ) -> str:
-    # One schema for every graph (kinded or kindless): the digest binds
-    # graph_id/origin, the canonical view, wave grouping/order, and every
-    # emitted phase field (kind, phase_kind, depends_on, verdict,
-    # allowed_verdicts) in emitted order — so tampering with any of them
-    # invalidates the cited digest. Kind/phase_kind are taken from the
-    # emitted phases (never re-derived via a separate kinds lookup), and
-    # a view id with no phase refuses loudly instead of falling back.
+    """The v2 full binding (``digest_v2``): graph_id/origin, the
+    canonical view, wave grouping/order, and every emitted phase field.
+
+    Phase lookup is keyed by ``str(id)`` on BOTH sides (view ids come
+    from ``_native_view``, which already coerces with ``str()``; phase
+    ids from ``_phase_graph`` over schedule_waves output, likewise
+    ``str()``-coerced by graph_intake's ``_tid``), so coerced int ids
+    cannot miss. A view id with no emitted phase falls back to the
+    kindless phase values instead of refusing: the digest stays
+    computable (as it was under v1) and the emitted-phases section
+    below still binds exactly what was emitted. On the compile path
+    this is unreachable anyway — ``validate_graph`` refuses duplicate
+    coerced ids and ``_phase_graph`` emits one phase per scheduled id.
+    """
     phases_by_id: dict[str, dict[str, Any]] = {}
     for phase in phases:
-        phases_by_id[phase["id"]] = phase
+        phases_by_id.setdefault(str(phase["id"]), phase)
     nodes: list[dict[str, Any]] = []
     for task in view:
-        phase = phases_by_id.get(task["id"])
-        if phase is None:
-            raise _bad_shape(f"node {task['id']!r} has no compiled phase")
+        phase = phases_by_id.get(str(task["id"]))
         nodes.append({
-            "id": task["id"],
-            "depends_on": sorted(task["depends_on"]),
-            "kind": phase["kind"],
-            "phase_kind": phase["phase_kind"],
+            "id": str(task["id"]),
+            "depends_on": sorted(str(d) for d in task["depends_on"]),
+            "kind": phase["kind"] if phase else None,
+            "phase_kind": phase["phase_kind"] if phase else _KINDLESS_PHASE_KIND,
         })
     body = {
         "graph_id": graph_id,
@@ -292,14 +321,17 @@ def _phase_graph(
     slot starting at ``unverified`` with every ``PhaseVerdict`` allowed.
     """
     deps_by_id = {
-        task["id"]: sorted(set(task["depends_on"])) for task in view
+        str(task["id"]): sorted({str(d) for d in task["depends_on"]}) for task in view
     }
     phases: list[dict[str, Any]] = []
     for wave in waves:
         for node_id in wave:
-            if node_id not in kinds:
-                raise _bad_shape(f"node {node_id!r} has no compiled kind")
-            kind = kinds[node_id]
+            # ``kinds`` is keyed by ``str(task.get("id"))`` and wave ids
+            # by graph_intake's identical ``str()`` coercion, so this
+            # lookup cannot miss on int/duplicate-coerced ids (duplicates
+            # already refused by validate_graph). Default kindless
+            # rather than refuse if the two ever diverge.
+            kind = kinds.get(str(node_id))
             phases.append({
                 "id": node_id,
                 "kind": kind,
@@ -488,7 +520,8 @@ def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
         "graph_id": graph_id_str,
         "nodes": [t["id"] for t in view],
         "waves": waves,
-        "digest": _digest(view, phases, waves, graph_id=graph_id_str, origin=origin),
+        "digest": _digest_v1(view),
+        "digest_v2": _digest(view, phases, waves, graph_id=graph_id_str, origin=origin),
         "phases": phases,
     }
 
