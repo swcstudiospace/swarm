@@ -346,3 +346,31 @@ def test_only_verified_verdicts_are_landing_evidence(monkeypatch, tmp_path):
                            ("t1", "review", env["payload"]["verdict"], json.dumps(env)))
     rows = adapter._task_verdict_rows(store, store.get("t1"))
     assert [json.loads(r["envelope_json"])["sig"] for r in rows] == [signed["sig"]]
+
+
+def test_planner_drives_a_held_or_gated_node_back_to_active():
+    assert adapter.next_task_event("held", trow("CHANGES_REQUESTED"), trow("IN_REVIEW"))["event"]["type"] == "RESUME"
+    assert adapter.next_task_event("gated", trow("ESCALATED"), trow("IN_PROGRESS"))["event"]["type"] == "GATE_APPROVE"
+    assert adapter.next_task_event("gated", trow("CHANGES_REQUESTED"), trow("IN_PROGRESS"))["event"]["type"] == "GATE_APPROVE"
+
+
+def test_flush_keeps_a_nodes_order_and_what_is_queued_meanwhile(monkeypatch, tmp_path):
+    _mirroring(monkeypatch, tmp_path)
+    for task, state in (("T1", "CLAIMED"), ("T1", "IN_REVIEW"), ("T2", "CLAIMED")):
+        assert adapter._append_outbox({"op": "task_transition", "before": trow("CREATED", task_id=task),
+                                       "after": trow(state, task_id=task)}, tmp_path)
+    tried = []
+
+    def replay(entry, outbox_dir):
+        tried.append((entry["after"]["task_id"], entry["after"]["state"]))
+        if len(tried) == 1:
+            adapter._append_outbox({"op": "task_transition", "before": trow("CREATED", task_id="T3"),
+                                    "after": trow("CLAIMED", task_id="T3")}, tmp_path)
+            return {"mirrored": False, "error": "plane down"}
+        return {"mirrored": True}
+
+    monkeypatch.setattr(adapter, "_replay", replay)
+    assert adapter.flush_outbox(tmp_path) == {"replayed": 1, "remaining": 2, "rejected": 0}
+    assert tried == [("T1", "CLAIMED"), ("T2", "CLAIMED")]
+    queued = [json.loads(line)["after"] for line in (tmp_path / "continuum-outbox.jsonl").read_text().splitlines()]
+    assert [(row["task_id"], row["state"]) for row in queued] == [("T1", "CLAIMED"), ("T1", "IN_REVIEW"), ("T3", "CLAIMED")]

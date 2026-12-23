@@ -63,6 +63,8 @@ Standard library only.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -73,7 +75,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 HERE = Path(__file__).resolve().parent
 BRIDGE = HERE / "continuum_bridge.mjs"
@@ -274,7 +276,8 @@ def next_phase_event(kernel_state: str, from_row: dict[str, Any], to_row: dict[s
                                   "note": f"rework re-entry {from_stage} -> {to_stage}"}}
             if K == "proposed":
                 return {"event": {"type": "ACTIVATE"}}
-            return {"done": True, "why": "re-entry complete"}
+            if K != "gated":
+                return {"done": True, "why": "re-entry complete"}
         if K == "proposed":
             return {"event": {"type": "ACTIVATE"}}
         if K == "gated":
@@ -344,10 +347,8 @@ def next_task_event(kernel_state: str, before: dict[str, Any], after: dict[str, 
                                   "note": "rework re-entry CHANGES_REQUESTED -> IN_PROGRESS"}}
             if K == "proposed":
                 return {"event": {"type": "ACTIVATE"}}
-            return {"done": True, "why": "re-entry complete"}
-        if to_state == "IN_REVIEW":
-            return {"done": True,
-                    "why": "IN_REVIEW is a no-op at kernel granularity"}
+            if K != "gated":
+                return {"done": True, "why": "re-entry complete"}
         if K == "proposed":
             return {"event": {"type": "ACTIVATE"}}
         if K == "gated":
@@ -538,17 +539,35 @@ def drive_event(node_id: str, title: str, owner: str,
 
 # --- outbox -------------------------------------------------------------------
 
+@contextlib.contextmanager
+def _locked(path: Path, *, wait: bool = True) -> Iterator[bool]:
+    """Hold an advisory lock on `<path>`; with wait=False, yields False when another process holds it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
 def _append_outbox(entry: dict[str, Any], outbox_dir: Path | None) -> bool:
     try:
         path = _outbox_path(outbox_dir)
-        path.parent.mkdir(parents=True, exist_ok=True)
         entry = {**entry, "queued_at": _now()}
         entry["mac"] = _outbox_mac(entry, _outbox_key())
-        with path.open("a", encoding="utf-8") as handle:
+        with _locked(path.with_name(path.name + ".lock")), path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry) + "\n")
         return True
     except OSError:
         return False
+
+
+def _entry_node(entry: dict[str, Any]) -> tuple[str, str, str]:
+    """The node an entry drives: entries of one node replay in order."""
+    row = entry.get("after") or entry.get("to_row") or {}
+    return (str(entry.get("op")), str(row.get("correlation_id") or ""), str(row.get("task_id") or row.get("phase_id") or ""))
 
 
 def _outboxed(entry: dict[str, Any], exc: Exception,
@@ -562,20 +581,38 @@ def flush_outbox(outbox_dir: Path | None = None) -> dict[str, Any]:
 
     A replay the machine refuses counts as replayed: the refusal means
     the node's history already carries the transition (or can never
-    carry it), so the entry has done its work. An entry this adapter did
-    not sign is never replayed; it is set aside in
-    continuum-outbox.rejected.jsonl.
+    carry it), so the entry has done its work. Once a node's entry has to
+    stay, its later ones stay behind it. An entry this adapter did not
+    sign is never replayed; it is set aside in
+    continuum-outbox.rejected.jsonl. One flush runs at a time, and
+    mirrors may keep queueing while it does.
     """
     path = _outbox_path(outbox_dir)
-    if not path.exists():
+    with _locked(path.with_name(path.name + ".flush.lock"), wait=False) as alone:
+        if not alone:
+            return {"replayed": 0, "remaining": 0, "rejected": 0, "busy": True}
+        return _flush(path)
+
+
+def _flush(path: Path) -> dict[str, Any]:
+    queue_lock = path.with_name(path.name + ".lock")
+    # Take the queue: mirrors append to a fresh file meanwhile. A flush that died leaves its take, replayed first.
+    taken = path.with_name(path.name + ".taken")
+    with _locked(queue_lock):
+        if path.exists():
+            with taken.open("a", encoding="utf-8") as handle:
+                handle.write(path.read_text(encoding="utf-8"))
+            path.unlink()
+    if not taken.exists():
         return {"replayed": 0, "remaining": 0, "rejected": 0}
-    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    lines = [line for line in taken.read_text(encoding="utf-8").splitlines() if line.strip()]
     try:
         key = _outbox_key()
     except OSError as exc:
         return {"replayed": 0, "remaining": len(lines), "rejected": 0, "error": str(exc)}
     remaining: list[str] = []
     rejected: list[str] = []
+    blocked: set[tuple[str, str, str]] = set()
     replayed = 0
     for line in lines:
         try:
@@ -586,19 +623,25 @@ def flush_outbox(outbox_dir: Path | None = None) -> dict[str, Any]:
         if not signed:
             rejected.append(line)
             continue
+        node = _entry_node(entry)
+        if node in blocked:
+            remaining.append(line)
+            continue
         result = _replay(entry, path.parent)
         if result.get("mirrored") or result.get("refused") \
                 or result.get("noop") or result.get("done"):
             replayed += 1
         else:
             remaining.append(line)
+            blocked.add(node)
     if rejected:
         with path.with_name("continuum-outbox.rejected.jsonl").open("a", encoding="utf-8") as handle:
             handle.write("".join(line + "\n" for line in rejected))
-    if remaining:
-        path.write_text("".join(line + "\n" for line in remaining), encoding="utf-8")
-    else:
-        path.unlink(missing_ok=True)
+    with _locked(queue_lock):
+        newer = path.read_text(encoding="utf-8") if path.exists() else ""
+        if remaining or newer:
+            path.write_text("".join(line + "\n" for line in remaining) + newer, encoding="utf-8")
+        taken.unlink(missing_ok=True)
     return {"replayed": replayed, "remaining": len(remaining), "rejected": len(rejected)}
 
 
