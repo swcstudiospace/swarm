@@ -444,6 +444,9 @@ def build_registry(mapping: dict[str, Any] | None = None) -> dict[str, Any]:
 #: Env var selecting the registry transport (``file`` default, ``deferred``).
 REGISTRY_TRANSPORT_ENV = "SWARM_LOOP_CONTRACT_TRANSPORT"
 
+#: Legacy env var name, still honored when the current name is unset.
+_LEGACY_REGISTRY_TRANSPORT_ENV = "SWARM_LOOP_REGISTRY_TRANSPORT"
+
 
 class RegistryTransportDeferredError(SwarmError):
     """The hosted registry transport is deferred (D1/D10); no live call was made."""
@@ -467,12 +470,15 @@ class RegistryTransport:
 class FileTransport(RegistryTransport):
     """In-repo file registry transport (the default)."""
 
+    def __init__(self, path: str | Path | None = None) -> None:
+        self.path = Path(path) if path is not None else REGISTRY_PATH
+
     def fetch(self, name: str, version: str) -> dict[str, Any]:
         if (name, version) != (CONTRACT_NAME, CONTRACT_VERSION):
             raise SwarmError(ErrorCode.E_INPUT,
                              f"unknown loop-contract registry {(name, version)!r}; "
                              f"known: {(CONTRACT_NAME, CONTRACT_VERSION)!r}")
-        return _load_file_registry()
+        return _load_file_registry(self.path)
 
 
 class DeferredTransport(RegistryTransport):
@@ -482,13 +488,14 @@ class DeferredTransport(RegistryTransport):
         raise RegistryTransportDeferredError()
 
 
-def _load_file_registry() -> dict[str, Any]:
+def _load_file_registry(path: str | Path | None = None) -> dict[str, Any]:
+    registry_path = Path(path) if path is not None else REGISTRY_PATH
     try:
-        doc = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+        doc = json.loads(registry_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise SwarmError(ErrorCode.E_INPUT, f"cannot load loop contract registry {REGISTRY_PATH}: {exc}") from exc
+        raise SwarmError(ErrorCode.E_INPUT, f"cannot load loop contract registry {registry_path}: {exc}") from exc
     if not isinstance(doc, dict) or doc.get("contract") != CONTRACT_NAME:
-        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {REGISTRY_PATH} is not a {CONTRACT_NAME} document")
+        raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {registry_path} is not a {CONTRACT_NAME} document")
     return doc
 
 
@@ -511,7 +518,8 @@ def load_registry(name: str | None = None, version: str | None = None,
                          f"known: {(CONTRACT_NAME, CONTRACT_VERSION)!r}")
     explicit = transport is not None
     if transport is None:
-        env = (os.environ.get(REGISTRY_TRANSPORT_ENV) or "").strip().lower()
+        env = (os.environ.get(REGISTRY_TRANSPORT_ENV)
+               or os.environ.get(_LEGACY_REGISTRY_TRANSPORT_ENV) or "").strip().lower()
         if env in ("", "file"):
             transport = FileTransport()
         elif env == "deferred":
@@ -525,6 +533,10 @@ def load_registry(name: str | None = None, version: str | None = None,
         raise SwarmError(ErrorCode.E_INPUT,
                          f"loop-contract registry fetched via {type(transport).__name__} "
                          f"is not a {name} document")
+    if doc.get("contract_version") != version:
+        raise SwarmError(ErrorCode.E_INPUT,
+                         f"loop-contract registry fetched via {type(transport).__name__} "
+                         f"has contract_version {doc.get('contract_version')!r}, expected {version!r}")
     if explicit:
         expected_digest = _digest({k: v for k, v in doc.items() if k != "digest"})
         if doc.get("digest") != expected_digest:
@@ -535,8 +547,17 @@ def load_registry(name: str | None = None, version: str | None = None,
     return doc
 
 
-def resolve_replay_table(table_id: str, version: str | None = None,
-                         registry: dict[str, Any] | None = None) -> dict[str, Any]:
+def resolve_replay_table(table_id: str | None = None, version: str | None = None,
+                         registry: dict[str, Any] | None = None, *,
+                         table: str | None = None,
+                         table_version: str | None = None) -> dict[str, Any]:
+    # Compatibility shims for the former ``table=``/``table_version=`` names.
+    if table_id is None:
+        table_id = table
+    if table_id is None:
+        raise TypeError("resolve_replay_table requires a table id")
+    if version is None:
+        version = table_version
     """Resolve the table entry to replay a historical event under.
 
     A stamped ``version`` must match the registry's current version for
@@ -557,9 +578,18 @@ def resolve_replay_table(table_id: str, version: str | None = None,
     return {"table": table_id, "version": entry["version"], "entry": entry, "inferred": False}
 
 
-def resolve_replay_for_record(table_id: str, record: dict[str, Any],
-                              registry: dict[str, Any] | None = None) -> dict[str, Any]:
+def resolve_replay_for_record(table_id: str | None = None, record: dict[str, Any] | None = None,
+                              registry: dict[str, Any] | None = None, *,
+                              table: str | None = None) -> dict[str, Any]:
     """Resolve replay for one stored record carrying an optional stamp."""
+    if table_id is None:
+        table_id = table
+    if table_id is None:
+        raise TypeError("resolve_replay_for_record requires a table id")
+    if not isinstance(record, dict):
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"replay record must be a mapping, got {type(record).__name__}",
+                         table=table_id)
     state = record.get("to_state") or record.get("state") or record.get("to")
     resolved = resolve_replay_table(table_id, record.get("table_version"), registry)
     return {**resolved, "state": state}
@@ -593,6 +623,11 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
     if not isinstance(reg, dict):
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"loop-contract registry must be a mapping, got {type(reg).__name__}")
+    if reg.get("contract") != CONTRACT_NAME or reg.get("contract_version") != CONTRACT_VERSION:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"registry contract/contract_version "
+                         f"{(reg.get('contract'), reg.get('contract_version'))!r} != "
+                         f"{(CONTRACT_NAME, CONTRACT_VERSION)!r}")
     tables = reg.get("tables")
     if not isinstance(tables, dict):
         raise SwarmError(ErrorCode.E_CONTRACT,
@@ -953,6 +988,7 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`."""
+    _require_mint_authority()
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode
@@ -986,10 +1022,22 @@ def _require_mint_authority() -> None:
                          "attestation mint requires owner authority: "
                          "SWARM_ATTESTATION_MINT_TOKEN is not configured in this process")
     _signing = os.environ.get("SWARM_SIGNING_KEY") or ""
-    if _signing and not hmac.compare_digest(tok, _signing):
-        raise SwarmError(ErrorCode.E_POLICY,
-                         "attestation mint requires owner authority: "
-                         "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
+    if _signing:
+        if not hmac.compare_digest(tok, _signing):
+            raise SwarmError(ErrorCode.E_POLICY,
+                             "attestation mint requires owner authority: "
+                             "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
+    else:
+        # No SWARM_SIGNING_KEY: a self-set token alone never suffices. Only a
+        # real (non-dev) signing configuration (e.g. an Ed25519 key provisioned
+        # by the owner process) may stand in for the token-to-key binding.
+        from . import envelope
+
+        if not envelope.real_key_configured():
+            raise SwarmError(ErrorCode.E_POLICY,
+                             "attestation mint requires owner authority: "
+                             "SWARM_SIGNING_KEY is not configured in this process "
+                             "(a self-set SWARM_ATTESTATION_MINT_TOKEN alone is insufficient)")
 
 
 def _bounded_file_digest(path: Any) -> str | None:
@@ -1044,7 +1092,7 @@ def _mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None
     attempt = _norm_attempt(attempt)
     from . import envelope
 
-    if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
+    if envelope.signing_config_error() is not None or not envelope.real_key_configured():
         raise SwarmError(ErrorCode.E_POLICY, "evidence attestation mint requires a configured signing key (owner capability)")
 
     if verifier_digest:
@@ -1142,7 +1190,7 @@ def _mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
         raise SwarmError(ErrorCode.E_INPUT, f"gate attestation names unknown gate/verdict {gate!r}/{verdict!r}")
     from . import envelope
 
-    if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
+    if envelope.signing_config_error() is not None or not envelope.real_key_configured():
         raise SwarmError(ErrorCode.E_POLICY, "gate attestation mint requires a configured signing key (owner capability)")
 
     payload: dict[str, Any] = {"gate": gate, "verdict": verdict}

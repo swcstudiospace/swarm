@@ -1,8 +1,391 @@
 {
-  "superseded": true,
-  "reason": "Stale shadow review artifact for an earlier head (headSha/signature no longer describe the current head); regenerate a verdict bound to the current head instead of consuming these scores (F-37).",
-  "repo": "swcstudiospace/swarm",
-  "pr": 189,
-  "headSha": "d17cabc7aad337d7e5b024f6eea7012bf69ea500",
-  "supersededHeadSha": "bac0090d89d524695e8ae1b93e5e306c1ee241f1"
+  "briefHash": "4d31c85c903c4ceb2cb1feff16841455abcd3467046405bf30e96913c9aef42a",
+  "verdict": {
+    "briefHash": "4d31c85c903c4ceb2cb1feff16841455abcd3467046405bf30e96913c9aef42a",
+    "repo": "swcstudiospace/swarm",
+    "pr": 218,
+    "headSha": "e29eb3a2b3751e28d4a41304dfaf665bbe481f48",
+    "round": 2,
+    "score": {
+      "score": 0,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 4,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 218,
+        "headSha": "e29eb3a2b3751e28d4a41304dfaf665bbe481f48",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/loop_contract.py _require_mint_authority only compares SWARM_ATTESTATION_MINT_TOKEN to SWARM_SIGNING_KEY when the latter is set, and _mint_evidence_attestation/_mint_gate_attestation accept enve",
+        "body": "swarm/loop_contract.py _require_mint_authority only compares SWARM_ATTESTATION_MINT_TOKEN to SWARM_SIGNING_KEY when the latter is set, and _mint_evidence_attestation/_mint_gate_attestation accept envelope.insecure_dev_key(); in the default/no-signing-key config any process can self-set a 16-char token in os.environ and mint signed evidence/gate envelopes with the known dev key, forging workbook.evidence-required and workbook.waived-requires-gate-ref attestations trusted by validate_event.",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 218,
+        "headSha": "e29eb3a2b3751e28d4a41304dfaf665bbe481f48",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "Public API breaks in swarm/loop_contract.py: REGISTRY_TRANSPORT_ENV renamed from SWARM_LOOP_REGISTRY_TRANSPORT to SWARM_LOOP_CONTRACT_TRANSPORT with no old-name shim (deployments setting the old env t",
+        "body": "Public API breaks in swarm/loop_contract.py: REGISTRY_TRANSPORT_ENV renamed from SWARM_LOOP_REGISTRY_TRANSPORT to SWARM_LOOP_CONTRACT_TRANSPORT with no old-name shim (deployments setting the old env to deferred silently fall back to file); FileTransport loses its path constructor argument (now always REGISTRY_PATH, FileTransport(path) raises TypeError); resolve_replay_table/resolve_replay_for_record rename keyword params table->table_id and table_version->version breaking keyword callers, and resolve_replay_for_record drops the dict check so non-dict records raise AttributeError instead of SwarmError and uses or-chain state extraction changing falsy-state semantics.",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 218,
+        "headSha": "e29eb3a2b3751e28d4a41304dfaf665bbe481f48",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _recover_pending_locked anchor binding only requires the .head anchor to be the pending predecessor (seq-1, prev_hash) or the pending record itself; an attacker with store-d",
+        "body": "swarm/hitl_ledger_store.py _recover_pending_locked anchor binding only requires the .head anchor to be the pending predecessor (seq-1, prev_hash) or the pending record itself; an attacker with store-directory watch/write access who captures the predecessor .head (static before the append, same directory as .pending) plus the MAC-valid .pending and record line can truncate the JSONL to that record, plant predecessor anchor+pending, and recovery re-anchors the truncated chain via _write_anchor_locked erasing later records, because no monotonic/external anchor or generation binds recovery to the current head beyond the capturable predecessor.",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 218,
+        "headSha": "e29eb3a2b3751e28d4a41304dfaf665bbe481f48",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": ".muse-review-artifacts/shadow-1.json is committed as a live full verdict bound to PR 218 head 388e181be3d319fec66b13ddc3318c2e23812cfc, not reviewed head e29eb3a2b3751e28d4a41304dfaf665bbe481f48; unli",
+        "body": ".muse-review-artifacts/shadow-1.json is committed as a live full verdict bound to PR 218 head 388e181be3d319fec66b13ddc3318c2e23812cfc, not reviewed head e29eb3a2b3751e28d4a41304dfaf665bbe481f48; unlike shadow-3/4/9-14 tombstoned in this diff for exactly this stale-head defect, shadow-1 remains non-superseded and can be consumed as evidence for the wrong head.",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 218,
+        "headSha": "e29eb3a2b3751e28d4a41304dfaf665bbe481f48",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "HitlLedgerStore pending recovery can be defeated by rolling back the .head sidecar together with the captured .pending marker: recovery binds the anchor check only to equality with the pending predece",
+        "body": "HitlLedgerStore pending recovery can be defeated by rolling back the .head sidecar together with the captured .pending marker: recovery binds the anchor check only to equality with the pending predecessor (seq-1, prev_hash) or the pending record itself, and that anchor file is ordinary writable store-directory state with no external monotonic reference. Replacing .head with a previously captured predecessor anchor therefore satisfies the new check, and the landed branch re-anchors and re-plants .genesis for the truncated chain.\n\nChain: 1) Attacker with write access to the store directory but no signing key watches a legitimate append of record N and captures the MAC-valid .pending plus the then-current .head (seq N-1, prev_hash). 2) The chain later advances to seq M, e.g. an OPEN snapshot superseding ANSWERED record N. 3) Attacker truncates the JSONL in place to record N's bound start offset, appends the captured legitimate signed line N, restores the captured .head anchor (seq N-1), and plants the captured .pending. 4) Next locked read runs _recover_pending_locked first: the pending MAC recomputes, the anchor now equals the pending predecessor so the beyond-predecessor refusal passes, records 1..N parse and chain-verify, and the landed branch calls _write_anchor_locked(records[-1]), re-MACing .head to seq N and replanting .genesis if deleted. 5) _check_anchor_locked then passes for the truncated chain. 6) ledger_view/_winners/gate honour resurrected record N as the latest decision, silently erasing records N+1..M with no store reset ever triggering.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in same diff: _recover_pending_locked now verifies the current .head against the pending predecessor, but _pending_mac binds only (seq, head, prev_hash, start) with no store incarnation/generation, and _write_anchor_locked re-plants a missing .genesis, so a paired .head+.pending rollback satisfies every check recovery performs; no deterministic D-ref or kb-pack this round, capped at minor\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 218,
+        "headSha": "e29eb3a2b3751e28d4a41304dfaf665bbe481f48",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "Attestation mint authority is bypassable in the default dev-key configuration, chaining into workbook guard forgery: _require_mint_authority only binds the mint token to SWARM_SIGNING_KEY when that va",
+        "body": "Attestation mint authority is bypassable in the default dev-key configuration, chaining into workbook guard forgery: _require_mint_authority only binds the mint token to SWARM_SIGNING_KEY when that variable is set, so any self-set >=16-char SWARM_ATTESTATION_MINT_TOKEN passes when it is unset, while _mint_evidence_attestation/_mint_gate_attestation accept envelope.insecure_dev_key() as sufficient signing configuration. A worker-process attacker can therefore mint envelopes signed with the public dev key that evidence_attested/gate_attested later verify successfully.\n\nChain: 1) Deployment uses the insecure dev envelope key and does not set SWARM_SIGNING_KEY (the default/no-signing-key configuration). 2) Attacker code running in an untrusted worker/task process sets SWARM_ATTESTATION_MINT_TOKEN to an arbitrary 16+ char value; _require_mint_authority skips the constant-time comparison because SWARM_SIGNING_KEY is empty. 3) Attacker calls the private _mint_gate_attestation('quality','waive', victim_entity, from_state=frm) or _mint_evidence_attestation(victim_entity, attacker_file) which sign with the known dev key. 4) Attacker calls emit_transition/build_transition_event for swarm.workbook ->waived-by-gate (or ->evidence-attached/->check-passed) carrying the minted gate_ref/evidence. 5) validate_event calls gate_attested/evidence_attested, whose verify_envelope succeeds under the same dev key and whose entity/workbook/step binding matches the forged payload. 6) The guarded transition is emitted as validated and appended to the ring/runlog, bypassing workbook.waived-requires-gate-ref and workbook.evidence-required with no real gate or verifier ever attesting.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in same diff: _require_mint_authority's conditional SWARM_SIGNING_KEY compare combined with both mint functions treating insecure_dev_key() as a configured signing key, while validate_event trusts verify_envelope under that same key for waived/evidence edges; no deterministic D-ref or kb-pack this round, capped at minor\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 33 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 3 confidence 0.72"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (33 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798068771494,
+    "signature": "2253cccd59253cdcbae5d12af1990da518b77399bad9a905f5768a53d69ac549"
+  },
+  "panelScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 3,
+    "openMinors": 10,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (31 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/hitl_ledger_store.py|security|HitlLedgerStore pending recovery can be defeated by rolling back the .head sidecar together with the captured .pending m",
+      "swarm/loop_contract.py|security|Attestation mint authority is bypassable in the default dev-key configuration, chaining into workbook guard forgery: _re",
+      "|correctness|.muse-review-artifacts/shadow-1.json is committed as a live full verdict bound to PR 218 head 388e181be3d319fec66b13ddc3",
+      "|correctness|Public API breaks in swarm/loop_contract.py: REGISTRY_TRANSPORT_ENV renamed from SWARM_LOOP_REGISTRY_TRANSPORT to SWARM_",
+      "|correctness|swarm/hitl_ledger_store.py _recover_pending_locked anchor binding only requires the .head anchor to be the pending prede",
+      "|correctness|swarm/loop_contract.py _require_mint_authority only compares SWARM_ATTESTATION_MINT_TOKEN to SWARM_SIGNING_KEY when the "
+    ],
+    "incumbentOnly": [
+      ".muse-review-artifacts/shadow-1.json|correctness|shadow-1.json is committed as a live verdict but is bound to headSha 388e181be3d319fec66b13ddc3318c2e23812cfc while the ",
+      "swarm/hitl_ledger_store.py|security|HitlLedgerStore pending recovery can be defeated by replaying the captured predecessor .head anchor along with the captu",
+      "swarm/hitl_ledger_store.py|security|Pending recovery's new anchor bind only compares the pending record against the current .head file, which lives in the s",
+      "swarm/loop_contract.py|correctness|FileTransport dropped its __init__(path) and self.path API: the new class defines no __init__ and fetch() always reads t",
+      "swarm/loop_contract.py|correctness|REGISTRY_TRANSPORT_ENV was renamed from SWARM_LOOP_REGISTRY_TRANSPORT to SWARM_LOOP_CONTRACT_TRANSPORT with no fallback ",
+      "swarm/loop_contract.py|correctness|load_registry removed the contract_version equality check on the fetched document and validate_registry checks only guar",
+      "swarm/loop_contract.py|correctness|resolve_replay_for_record dropped the previous isinstance(record, dict) guard that raised SwarmError(E_CONTRACT) and now",
+      "swarm/loop_contract.py|correctness|resolve_replay_table and resolve_replay_for_record renamed their parameters (table to table_id, table_version to version",
+      "swarm/loop_contract.py|security|In the default/no-signing-key configuration the attestation mint authority check is self-assertable and the mint functio",
+      "swarm/loop_contract.py|security|Lifecycle wait-kind proofs are published as bearer credentials in the audit trail and validated statelessly, making them",
+      "swarm/loop_contract.py|security|_mint_wait_kind_proof never calls _require_mint_authority, unlike _mint_evidence_attestation and _mint_gate_attestation,",
+      "swarm/loop_contract.py|security|_require_mint_authority skips the token-to-signing-key comparison entirely when SWARM_SIGNING_KEY is unset (if _signing ",
+      "tests/test_review_findings_regressions.py|test-quality|test_sync_queue_post_commit_emit_failure_does_not_break_delivery never injects an emit failure: there is no raising sink"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 4,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-218-e29eb3a2b375",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
 }

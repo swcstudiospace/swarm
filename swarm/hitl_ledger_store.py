@@ -498,6 +498,13 @@ class HitlLedgerStore:
         return self.path.with_name(self.path.name + ".genesis")
 
     @property
+    def _hwm_path(self) -> Path:
+        # Append-only high-water log: one MACed line per new maximum seq.
+        # Recovery consults it so restoring a captured predecessor .head
+        # alone cannot rewind the chain past records already appended.
+        return self.path.with_name(self.path.name + ".hwm")
+
+    @property
     def _pending_path(self) -> Path:
         return self.path.with_name(self.path.name + ".pending")
 
@@ -646,7 +653,54 @@ class HitlLedgerStore:
         self._atomic_write_json_locked(
             self._genesis_path, {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
 
+    def _hwm_mac(self, seq: int, head: str, prev: str) -> str:
+        return _record_hash(
+            {"purpose": "hitl-hwm", "seq": seq, "head": head, "prev": prev}, self._key())
+
+    def _hwm_last_locked(self) -> tuple[int, str, str] | None:
+        hwm = self._hwm_path
+        if not hwm.is_file():
+            return None
+        try:
+            lines = hwm.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            raise HitlStoreCorruptError(f"{hwm}: unreadable high-water log ({exc})") from exc
+        last: tuple[int, str, str] | None = None
+        prev = _GENESIS
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise HitlStoreCorruptError(f"{hwm}: invalid high-water line ({exc})") from exc
+            if (
+                not isinstance(obj, dict) or set(obj) != {"seq", "head", "prev", "mac"}
+                or type(obj.get("seq")) is not int or obj["seq"] < 0
+                or not _is_hex_digest(obj.get("head")) or obj.get("prev") != prev
+                or not _is_hex_digest(obj.get("mac"))
+                or not hmac.compare_digest(obj["mac"], self._hwm_mac(obj["seq"], obj["head"], obj["prev"]))
+            ):
+                raise HitlStoreCorruptError(f"{hwm}: invalid high-water entry (tampered?)")
+            last = (obj["seq"], obj["head"], obj["mac"])
+            prev = obj["mac"]
+        return last
+
+    def _hwm_append_locked(self, seq: int, head: str) -> None:
+        last = self._hwm_last_locked()
+        if last is not None and seq <= last[0]:
+            return
+        prev = last[2] if last is not None else _GENESIS
+        entry = {"seq": seq, "head": head, "prev": prev,
+                 "mac": self._hwm_mac(seq, head, prev)}
+        with open(self._hwm_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        self._fsync_dir_locked()
+
     def _write_head_locked(self, seq: int, head: str) -> None:
+        self._hwm_append_locked(seq, head)
         self._atomic_write_json_locked(
             self._anchor_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
 
@@ -716,6 +770,19 @@ class HitlLedgerStore:
                 (obj["seq"] - 1, obj["prev_hash"]), (obj["seq"], obj["head"])}:
             raise HitlStoreCorruptError(
                 f"{self.path}: head anchor ({_anchor_obj['seq']}, {_anchor_obj['head']!r}) is beyond "
+                f"the pending predecessor ({obj['seq'] - 1}, {obj['prev_hash']!r}); "
+                "refusing pending recovery (truncation or rewrite?)")
+        # The .head anchor sits in the same writable directory, so the bind
+        # above alone is capturable/restorable. Consult the append-only
+        # high-water log: recovery may only proceed when the recorded
+        # maximum is the pending predecessor or the pending record itself;
+        # a higher recorded maximum proves the chain advanced past this
+        # append, so re-anchoring it would silently erase later records.
+        _hwm = self._hwm_last_locked()
+        if _hwm is not None and (_hwm[0], _hwm[1]) not in {
+                (obj["seq"] - 1, obj["prev_hash"]), (obj["seq"], obj["head"])}:
+            raise HitlStoreCorruptError(
+                f"{self.path}: high-water mark ({_hwm[0]}, {_hwm[1]!r}) is beyond "
                 f"the pending predecessor ({obj['seq'] - 1}, {obj['prev_hash']!r}); "
                 "refusing pending recovery (truncation or rewrite?)")
         fh.seek(0)
