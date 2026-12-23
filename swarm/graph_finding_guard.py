@@ -347,7 +347,7 @@ def _record_anchors_finding(
     if not _is_hex64(prev_hash) or not _is_hex64(rec_hash):
         return False
     attestation = field("attestation")
-    if attestation is not _MISSING and not _is_hex64(attestation):
+    if attestation is _MISSING or not _is_hex64(attestation):
         return False
     item_id_expected = f"graph-finding:{fid}"
     # Hash/attestation recomputation is mandatory: without a resolvable
