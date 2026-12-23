@@ -64,14 +64,30 @@ def _store_id(path: Path) -> str:
     return str(path.resolve())
 
 
-class _TestStore(HitlLedgerStore):
-    """Authorized test caller: presents alice's migrator proof on every migrate call (F-2).
+def _present_migrator_credential() -> str:
+    # Explicit construction-time presentation for _TestStore (F-13): the only
+    # bare migrator token _bound_migrator may translate. Calls that present
+    # nothing (raw store, or a _TestStore whose presentation is cleared in a
+    # rejection test) get no minted proof.
+    return _migrator_proof("alice")
 
-    A missing proof (or a legacy bare static token from ``_proof``) is translated to
-    the payload-bound proof for this exact call, as a credential holder would present;
-    any other explicitly wrong proof is passed through untouched so tests can assert
-    its rejection.
+
+class _TestStore(HitlLedgerStore):
+    """Authorized test caller: explicitly presents alice's credential (F-2, F-13).
+
+    The bare migrator token is presented once, explicitly, at construction
+    (``_present_migrator_credential``); _bound_migrator translates only that
+    explicitly presented bare token (or an explicit bare token passed to the
+    call) to the payload-bound proof for this exact call. A missing proof is
+    never minted from nothing: without the construction-time presentation,
+    migrate calls pass None through and the store rejects them, so proof
+    enforcement on these paths is exercised rather than bypassed. Any other
+    explicitly wrong proof is passed through untouched for rejection tests.
     """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._presented_migrator_proof = _present_migrator_credential()
 
     def record_answer(self, item_id, answer, approver, idempotency_key, *, approver_proof=None):  # type: ignore[override]
         try:
@@ -90,16 +106,20 @@ class _TestStore(HitlLedgerStore):
 
     def _bound_migrator(self, ledger, migrator, approver, migrator_proof):
         effective = (migrator or approver or self._explicit_migrator or "alice").strip()
+        # F-13: never mint a proof for a call that presented none. Only an
+        # explicitly presented bare token (per-call, or the construction-time
+        # presentation from _present_migrator_credential) is translated.
+        presented = migrator_proof if migrator_proof is not None else self._presented_migrator_proof
         try:
             static = _migrator_proof(effective)
         except Exception:  # noqa: BLE001
             static = None
-        if migrator_proof is None or (static is not None and migrator_proof == static):
+        if static is not None and presented == static:
             try:
                 return _bound_migrator_proof(effective, ledger, store=_store_id(self.path))
             except Exception:  # noqa: BLE001 - let the store raise its typed error
                 return None
-        return migrator_proof
+        return presented
 
     def migrate_ledger(self, ledger, migrator=None, *, approver=None, migrator_proof=None):  # type: ignore[override]
         return super().migrate_ledger(ledger, migrator, approver=approver,
