@@ -170,7 +170,7 @@ _PARITY_KEYS = ("swarm_state", "correlation_id", "progress")
 _FOSSIL_STATE_KEYS = frozenset({
     "version", "correlation_id", "swarm_state", "progress", "updated_at",
     "derived_state", "derived_progress", "state_divergence",
-    "consolidated_metrics", "per_id_partial",
+    "consolidated_metrics", "per_id_partial", "error_partial", "error_agg",
 })
 
 
@@ -414,7 +414,9 @@ class SwarmStateStore:
                 "progress": progress or {},
             }
             if state in ("FAILED", "ERROR") and extra and extra.get("per_id_partial"):
-                data["error_partial"] = {"subagent_id": (extra or {}).get("subagent_id"), "agg": extra.get("error_agg")}
+                _partial = extra.get("per_id_partial") if isinstance(extra.get("per_id_partial"), dict) else {}
+                data["error_partial"] = {"subagent_id": extra.get("subagent_id") or _partial.get("subagent_id"),
+                                         "agg": extra.get("error_agg") or _partial.get("agg")}
             if extra and extra.get("error_agg"):
                 data["error_agg"] = extra.get("error_agg")
             try:
@@ -463,7 +465,12 @@ class SwarmStateStore:
         fossil = self._read_fossil()
         fossil_corr = fossil.get("correlation_id")
         if state_source() != "derived":
-            if corr is None or fossil_corr == corr:
+            if corr is None:
+                # No named scope: only a fossil written under no correlation
+                # is this caller's scope. A fossil carrying a real/'' corr
+                # must not leak its state/extras to a corr-less caller.
+                return fossil if fossil_corr is None else derive_swarm_state(self.root, corr=None)
+            if fossil_corr == corr:
                 return fossil
             return derive_swarm_state(self.root, corr=corr)
         if corr is not None and fossil_corr != corr:
@@ -476,7 +483,9 @@ class SwarmStateStore:
         # cannot reproduce, and consolidated_metrics must follow the
         # derived progress (both are _FOSSIL_STATE_KEYS, dropped above on
         # mismatched/no-scope reads).
-        merged.pop("per_id_partial", None)
+        for _stale in ("per_id_partial", "error_partial", "error_agg",
+                         "derived_state", "derived_progress", "state_divergence"):
+            merged.pop(_stale, None)
         if "consolidated_metrics" in fossil:
             merged["consolidated_metrics"] = _consolidated_metrics(derived)
         if fossil.get("version") is not None:

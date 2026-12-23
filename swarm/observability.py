@@ -78,7 +78,9 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
         data = {**extra, "version": "1.0", "correlation_id": corr, "swarm_state": state,
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "progress": progress}
         if state in ("FAILED", "ERROR") and extra.get("per_id_partial"):
-            data["error_partial"] = {"subagent_id": extra.get("subagent_id"), "agg": extra.get("error_agg")}
+            partial = extra["per_id_partial"]
+            data["error_partial"] = {"subagent_id": partial.get("subagent_id") if isinstance(partial, dict) else subagent_id,
+                                     "agg": partial.get("agg") if isinstance(partial, dict) else None}
     else:
         try:
             data = store.update(state, corr=corr, progress=progress, extra=extra)

@@ -598,3 +598,50 @@ def test_derived_mismatched_and_noscope_drop_identity_extras_not_state(
     assert "per_id_partial" not in unscoped
     for key, value in extras.items():
         assert unscoped[key] == value, key
+
+
+def test_build_swarm_state_no_scope_error_partial_carries_subagent_id(tmp_path: Path) -> None:
+    # F-54: no-scope branch must read subagent_id from extra['per_id_partial'].
+    ts = TaskStore(root=tmp_path)
+    try:
+        ts.create(task_id="t-fail", correlation_id="", capability="code.backend")
+        ts.update("t-fail", state="FAILED")
+    finally:
+        ts.close()
+    built = build_swarm_state(corr="", root=tmp_path, subagent_id="subagent-t-fail-0123456789ab-1")
+    assert built["swarm_state"] == "ERROR"
+    assert built["error_partial"]["subagent_id"] == "subagent-t-fail-0123456789ab-1"
+
+
+def test_derived_matched_get_drops_stale_state_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # F-55: stale fossil error/derived keys must not survive a now-successful derived read.
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
+    root = _fixture_root(tmp_path)
+    store = SwarmStateStore(root=root)
+    store.update("FAILED", corr=CORR, progress={"done": 0, "total": 99, "active": 0},
+                 extra={"per_id_partial": {"subagent_id": "s1", "state": "FAILED", "partial": True}})
+    data = json.loads(store.claude_path.read_text())
+    data.update({"derived_state": "ERROR", "derived_progress": {"done": 0, "total": 0, "active": 0},
+                 "state_divergence": {"fossil_state": "FAILED"}})
+    store.claude_path.write_text(json.dumps(data))
+    got = store.get(corr=CORR)
+    assert got["swarm_state"] == "IN_PROGRESS"
+    for key in ("error_partial", "error_agg", "derived_state", "derived_progress", "state_divergence"):
+        assert key not in got, key
+
+
+def test_legacy_no_corr_get_does_not_leak_fossil_corr(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # F-56: legacy get(corr=None) must not return another correlation's fossil.
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "legacy")
+    root = _fixture_root(tmp_path)
+    store = SwarmStateStore(root=root)
+    store.update("FAILED", corr=CORR, progress={"done": 0, "total": 99, "active": 0}, extra={"note": "secret"})
+    got = store.get()
+    assert got["correlation_id"] is None
+    assert got["swarm_state"] == "EMPTY"
+    assert got["progress"] == {"done": 0, "total": 0, "active": 0}
+    assert "note" not in got
+    assert store.get(corr=CORR)["swarm_state"] == "FAILED"
+    # A fossil written under corr=None is the no-corr caller's own scope.
+    store.update("RUNNING", corr=None, extra={"omp_status": "active"})
+    assert store.get()["omp_status"] == "active"
