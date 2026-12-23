@@ -495,7 +495,13 @@ def test_fresh_alias_stage_and_digest_plant_and_same_stage_hold_removal_fenced(s
     got = store.put_phase_state({"phase_id": "11", "stage": "passed_with_recorded_debt",
                                  "verdict": "passed_with_debt", "correlation_id": "c1",
                                  "evidence": {"verifier_digest": DIGEST}, "debt": DEBT})
-    assert got["verdict"] == "passed_with_debt"
+    # F16: canonicalised on write, so the row seats canonically and a
+    # redelivery under the canonical verdict is recognised (not E-CONTRACT).
+    assert got["verdict"] == "passed_with_recorded_debt"
+    assert got["stage"] == "passed_with_recorded_debt"
+    again = store.apply_verdict("11", PhaseVerdict.PASSED_WITH_DEBT, correlation_id="c1",
+                                evidence_digest=DIGEST, debt=DEBT)
+    assert again["verdict"] == "passed_with_recorded_debt"
 
 
 def test_new_transition_preserves_unflushed_pending_event(store, monkeypatch):
@@ -529,3 +535,49 @@ def test_flush_lock_entry_is_evicted(store):
     key = (str(store.path.resolve()), "9")
     assert key not in PhaseStateStore._flush_locks
     assert key not in PhaseStateStore._flush_lock_refs
+
+
+def test_transition_nonverdict_path_cannot_plant_digest_and_unverified_parks_mapped(store):
+    # F14: evidence_digest on a non-verdict transition is refused and an
+    # inherited digest is stripped, so it cannot reach a later verdict.
+    store.put_phase_state({"phase_id": "9", "stage": "executing", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    with pytest.raises(SwarmError) as ei:
+        store.transition_phase("9", "verification", correlation_id="c1",
+                               evidence_digest=DIGEST)
+    assert ei.value.code is ErrorCode.E_CONTRACT
+    assert "verifier_digest" not in store.get_phase_state("9")["evidence"]
+    # F17: 'unverified' parks at its mapped stage via the verdict writer,
+    # never seated as stage='unverified'.
+    got = store.transition_phase("9", "unverified", correlation_id="c1")
+    assert got["stage"] == "verification" and got["verdict"] == "unverified"
+
+
+def test_flush_duplicate_pending_payloads_removed_positionally(store, monkeypatch):
+    # F15: identical queued payloads are each emitted once per queue
+    # entry and the queue is cleared positionally, not by value.
+    from swarm import loop_contract
+    from swarm.state_store import _tx
+
+    store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    payload = store._pending_payload("9", "verification", "gaps_found", "c1", [])
+    queued = store._merge_pending(store._merge_pending(payload, payload), payload)
+    conn = store._conn()
+    try:
+        with _tx(conn):
+            conn.execute("UPDATE phase_state SET pending_emit_json=? WHERE phase_id=?",
+                         (queued, "9"))
+    finally:
+        conn.close()
+    emitted = []
+
+    def ok(**kw):
+        emitted.append(kw)
+        return {"ok": True}
+
+    monkeypatch.setattr(loop_contract, "emit_transition", ok)
+    store._flush_pending("9")
+    assert len(emitted) == 3
+    assert store._flush_pending("9") is None
+    assert len(emitted) == 3

@@ -105,6 +105,13 @@ def _resolve_verdict(verdict: PhaseVerdict | str) -> PhaseVerdict | None:
         return None
 
 
+def _canonical_stage(stage: str) -> str:
+    """Mapped stage for a verdict-as-state/alias stage spelling (F16);
+    ordinary stage labels pass through unchanged."""
+    v = _STAGE_TO_VERDICT.get(stage)
+    return VERDICT_TO_PHASE_STATE[v] if v is not None else stage
+
+
 def phase_state_for_verdict(verdict: PhaseVerdict | str) -> str:
     """Target phase `stage` for a Core verdict. Unknown verdict is loud
     (E-INPUT) — the table is total, so a miss means a bogus input."""
@@ -248,11 +255,17 @@ class PhaseStateStore:
 
     @staticmethod
     def _insert_conn(conn: sqlite3.Connection, state: dict[str, Any], pending_json: str | None) -> None:
+        # F16: canonicalise on write so an alias spelling (passed_with_debt)
+        # can never seat a non-canonical stage/verdict row that later
+        # redelivery/legal-edge checks fail to recognise.
+        _stage = _canonical_stage(state.get("stage", "undiscussed"))
+        _resolved_v = _resolve_verdict(state.get("verdict", "not_run"))
+        _verdict = _resolved_v.value if _resolved_v is not None else state.get("verdict", "not_run")
         conn.execute(
             "INSERT OR REPLACE INTO phase_state (phase_id, stage, verdict, holds_json,"
             " awaiting_json, debt_json, evidence_json, updated_at, correlation_id,"
             " pending_emit_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (state["phase_id"], state.get("stage", "undiscussed"), state.get("verdict", "not_run"),
+            (state["phase_id"], _stage, _verdict,
              json.dumps(state.get("holds", [])),
              json.dumps(state["awaiting"]) if state.get("awaiting") else None,
              json.dumps(state.get("debt", [])),
@@ -593,7 +606,7 @@ class PhaseStateStore:
                 from . import loop_contract
 
                 last_ev: dict[str, Any] | None = None
-                for payload in self._parse_pending(pending):
+                for idx, payload in enumerate(self._parse_pending(pending)):
                     ev = loop_contract.emit_transition(**payload)
                     if ev is None:
                         return last_ev
@@ -603,8 +616,16 @@ class PhaseStateStore:
                         with _tx(conn):
                             _cur, current = self._read_conn(conn, phase_id)
                             remaining = self._parse_pending(current)
-                            if payload in remaining:
-                                remaining.remove(payload)
+                            # F15: remove positionally, never by value —
+                            # an identical payload queued meanwhile must
+                            # stay pending. Prefer the snapshot index;
+                            # after earlier removals the emitted entry is
+                            # the head. If neither matches (a concurrent
+                            # flusher already removed it), remove nothing.
+                            if idx < len(remaining) and remaining[idx] == payload:
+                                del remaining[idx]
+                            elif remaining and remaining[0] == payload:
+                                del remaining[0]
                             conn.execute(
                                 "UPDATE phase_state SET pending_emit_json=?"
                                 " WHERE phase_id=?",
@@ -676,8 +697,12 @@ class PhaseStateStore:
             with _tx(conn):
                 existing, pending = self._read_conn(conn, phase_id)
                 current = existing if existing is not None else self._default_state(phase_id)
-                if existing is not None and current["stage"] == target \
-                        and current["verdict"] == value:
+                # F16: compare canonically so a legacy/alias-seated row
+                # (stage/verdict 'passed_with_debt') is recognised as the
+                # same verdict on redelivery.
+                _cur_v = _resolve_verdict(current["verdict"])
+                if existing is not None and _canonical_stage(current["stage"]) == target \
+                        and _cur_v is not None and _cur_v.value == value:
                     self._check_redelivery(current, fields, evidence_digest,
                                            ruling_ref, correlation_id)
                     outcome = current
@@ -685,7 +710,7 @@ class PhaseStateStore:
                     # F4: no fresh-row bypass — a missing predecessor is
                     # the undiscussed default (``current`` above), and
                     # the legal-table/hold-exit checks apply from it.
-                    from_state = current["stage"]
+                    from_state = _canonical_stage(current["stage"])
                     if (from_state, target) not in LEGAL_TRANSITIONS:
                         raise SwarmError(ErrorCode.E_CONTRACT,
                                          f"illegal transition {from_state} -> {target}", field="to_stage")
@@ -812,17 +837,33 @@ class PhaseStateStore:
         if not correlation_id:
             raise SwarmError(ErrorCode.E_INPUT, "correlation_id required", field="correlation_id")
         self._check_fields(fields)
-        # U30: only verdict-as-state targets (mapped stage == verdict value)
-        # route through the single verdict writer. Labels whose mapped
-        # stage differs (unverified/not_run) keep transition_phase's own
-        # stage semantics. F4: the legal-table check also applies to
-        # fresh phases, from the undiscussed default predecessor.
+        # U30/F17: every verdict label routes through the single verdict
+        # writer. Verdict-as-state targets map via _STAGE_TO_VERDICT;
+        # unverified/not_run park at their mapped stages
+        # (verification/undiscussed) via apply_verdict too — seating
+        # stage='unverified' in this own path would create a row at
+        # neither its mapped stage nor a legal stage. F4: the
+        # legal-table check also applies to fresh phases, from the
+        # undiscussed default predecessor.
         verdict_for_stage = _STAGE_TO_VERDICT.get(to_stage)
         if verdict_for_stage is not None:
             return self.apply_verdict(phase_id, verdict_for_stage,
                                      correlation_id=correlation_id,
                                      evidence_digest=evidence_digest,
                                      ruling_ref=ruling_ref, **fields)
+        _resolved_to = _resolve_verdict(to_stage)
+        if _resolved_to is not None:
+            return self.apply_verdict(phase_id, _resolved_to,
+                                     correlation_id=correlation_id,
+                                     evidence_digest=evidence_digest,
+                                     ruling_ref=ruling_ref, **fields)
+        # F14: the non-verdict own path is not a verdict writer — a
+        # caller-supplied verifier digest here would be persisted on a
+        # pre-verdict row and inherited by a later apply_verdict.
+        if evidence_digest:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "evidence_digest is only accepted on verdict "
+                             "transitions via apply_verdict", field="evidence")
         conn = self._conn()
         try:
             with _tx(conn):
@@ -843,12 +884,12 @@ class PhaseStateStore:
                 nxt["phase_id"] = phase_id
                 nxt["correlation_id"] = correlation_id
                 nxt["stage"] = to_stage
-                if to_stage in {v.value for v in PhaseVerdict}:
-                    nxt["verdict"] = to_stage
-                if evidence_digest:
-                    ev = dict(nxt.get("evidence") or {})
-                    ev["verifier_digest"] = evidence_digest
-                    nxt["evidence"] = ev
+                # F14: never carry a verifier digest on a non-verdict
+                # transition — strip any inherited/stored one so it
+                # cannot be inherited into a later passed verdict.
+                ev = dict(nxt.get("evidence") or {})
+                ev.pop("verifier_digest", None)
+                nxt["evidence"] = ev
                 if ruling_ref:
                     ev = dict(nxt.get("evidence") or {})
                     ev["ruling_ref"] = ruling_ref
