@@ -781,7 +781,7 @@ def _validate_shape_strict(shape: Any, operation: str) -> GraphShape:
         record = shape_to_record(sanitized)
     except (TypeError, ValueError, AttributeError) as exc:
         raise PriorGraphRecordError(
-            f"{operation}: transport returned malformed GraphShape: {exc}"
+            f"{operation}: transport returned malformed GraphShape: {type(exc).__name__}"
         ) from exc
     try:
         return record_to_shape(record)
@@ -1048,11 +1048,12 @@ def _ensure_similarity_unmutated(
         else:
             mutated = _normalize_mix(request.archetype_mix) != mix
         current_limit = request.limit
+        mutated = mutated or current_band != band or current_limit != limit
     except Exception as exc:
         raise PriorGraphRecordError(
             f"similarity: transport mutated the request: {type(exc).__name__}"
         ) from exc
-    if mutated or current_band != band or current_limit != limit:
+    if mutated:
         raise PriorGraphRecordError("similarity: transport mutated the request")
 
 
