@@ -1,19 +1,19 @@
 {
-  "briefHash": "534f14118ec56404fb212b6ca2c0ab1aa00dcba5c3432564fe7b0be7c8ae3aae",
+  "briefHash": "cec6cde323df6ca380ebf7aad4f9b38b55c1b156515d99593c4dedad571aa85c",
   "verdict": {
-    "briefHash": "534f14118ec56404fb212b6ca2c0ab1aa00dcba5c3432564fe7b0be7c8ae3aae",
+    "briefHash": "cec6cde323df6ca380ebf7aad4f9b38b55c1b156515d99593c4dedad571aa85c",
     "repo": "swcstudiospace/swarm",
-    "pr": 192,
-    "headSha": "4fab31611c636d379abfc65b5fb15585a3c797b2",
+    "pr": 193,
+    "headSha": "a0f30d45a3409eced732251566f792d9b946796e",
     "round": 12,
     "score": {
-      "score": 0,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 7,
-      "openMinors": 2,
+      "openMajors": 1,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1,
+      "minorDeduction": 0,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -24,157 +24,13 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 192,
-        "headSha": "4fab31611c636d379abfc65b5fb15585a3c797b2",
+        "pr": 193,
+        "headSha": "a0f30d45a3409eced732251566f792d9b946796e",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/lifecycle.py can_transition returns False for every event from RunState.WAITING and allowed_events returns [] for WAITING, contradicting TRANSITIONS waiting cancel/deadline_exceeded/finish_error",
-        "body": "swarm/lifecycle.py can_transition returns False for every event from RunState.WAITING and allowed_events returns [] for WAITING, contradicting TRANSITIONS waiting cancel/deadline_exceeded/finish_error edges and the updated tests expecting waiting await_* refinement and waiting cancel to work; WAITING runs are now unexitable/deadlocked.",
-        "disposition": {
-          "status": "open",
-          "round": 12
-        },
-        "roundRaised": 12,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 192,
-        "headSha": "4fab31611c636d379abfc65b5fb15585a3c797b2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/lifecycle.py never adds waiting->waiting_* TRANSITIONS edges (only running->waiting_*), while swarm/loop_contract_registry.json lists waiting await_*->waiting_* transitions and tests/test_lifecy",
-        "body": "swarm/lifecycle.py never adds waiting->waiting_* TRANSITIONS edges (only running->waiting_*), while swarm/loop_contract_registry.json lists waiting await_*->waiting_* transitions and tests/test_lifecycle.py EXPECTED expects those refinements; registry and lifecycle contracts disagree in the same diff.",
-        "disposition": {
-          "status": "open",
-          "round": 12
-        },
-        "roundRaised": 12,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 192,
-        "headSha": "4fab31611c636d379abfc65b5fb15585a3c797b2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/telemetry.py Telemetry._apply synthesizes refinement by calling next_state(WAITING, await_*, ...) for recorded-kind resolutions/entries, which the new WAITING guard always refuses; its kind-stat",
-        "body": "swarm/telemetry.py Telemetry._apply synthesizes refinement by calling next_state(WAITING, await_*, ...) for recorded-kind resolutions/entries, which the new WAITING guard always refuses; its kind-state await_* paths used in tests (e.g. waiting_dependency --await_bus--> waiting_bus) also have no TRANSITIONS edge.",
-        "disposition": {
-          "status": "open",
-          "round": 12
-        },
-        "roundRaised": 12,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 192,
-        "headSha": "4fab31611c636d379abfc65b5fb15585a3c797b2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/fsm_map.py persist_state now requires non-empty task_id and run_id for every kind snapshot and restore_state requires matching caller identity plus expected_task_state, but the diff's own update",
-        "body": "swarm/fsm_map.py persist_state now requires non-empty task_id and run_id for every kind snapshot and restore_state requires matching caller identity plus expected_task_state, but the diff's own updated tests in tests/test_fsm_conformance.py and tests/test_wait_kinds.py persist/restore waiting snapshots with no identity/expected state and expect success; the core snapshot round-trip is broken for those callers.",
-        "disposition": {
-          "status": "open",
-          "round": 12
-        },
-        "roundRaised": 12,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 192,
-        "headSha": "4fab31611c636d379abfc65b5fb15585a3c797b2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/fsm_map.py persist_state omits snapshot_digest for non-waiting identity-less records, while tests/test_fsm_conformance.py asserts non-waiting saved records always contain snapshot_digest=_snapsh",
-        "body": "swarm/fsm_map.py persist_state omits snapshot_digest for non-waiting identity-less records, while tests/test_fsm_conformance.py asserts non-waiting saved records always contain snapshot_digest=_snapshot_digest(task_state, None); legacy BLOCKED two-key migration to waiting_dependency asserted in tests also fails because restore derives a kind then requires identity/expected state.",
-        "disposition": {
-          "status": "open",
-          "round": 12
-        },
-        "roundRaised": 12,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 192,
-        "headSha": "4fab31611c636d379abfc65b5fb15585a3c797b2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/fsm_map.py restore_state still accepts missing-digest non-waiting snapshots and ignores expected_task_state when effective_kind is None; _snapshot_digest is an admitted public unkeyed sha256 ove",
-        "body": "swarm/fsm_map.py restore_state still accepts missing-digest non-waiting snapshots and ignores expected_task_state when effective_kind is None; _snapshot_digest is an admitted public unkeyed sha256 over attacker-known fields/ids, so a fabricated {task_state: IN_PROGRESS} record (legacy no-digest or publicly digested with victim ids) restores to running, bypassing wait gates.",
-        "disposition": {
-          "status": "open",
-          "round": 12
-        },
-        "roundRaised": 12,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 192,
-        "headSha": "4fab31611c636d379abfc65b5fb15585a3c797b2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "tests/telemetry_refresh_oracle.py derive_snapshot falls back to RunState.WAITING for unknown states while swarm/telemetry.py derive_snapshot falls back to WAITING_DEPENDENCY, so the refresh oracle and",
-        "body": "tests/telemetry_refresh_oracle.py derive_snapshot falls back to RunState.WAITING for unknown states while swarm/telemetry.py derive_snapshot falls back to WAITING_DEPENDENCY, so the refresh oracle and production snapshot disagree for unknown/future task states.",
-        "disposition": {
-          "status": "open",
-          "round": 12
-        },
-        "roundRaised": 12,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-8",
-        "repo": "swcstudiospace/swarm",
-        "pr": 192,
-        "headSha": "4fab31611c636d379abfc65b5fb15585a3c797b2",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/fsm_map.py"
-        },
-        "title": "restore_state's identity, expected_task_state and mandatory-digest checks are enforced only for waiting/kind-scoped records. A non-waiting record with no digest and no identity is accepted by the lega",
-        "body": "restore_state's identity, expected_task_state and mandatory-digest checks are enforced only for waiting/kind-scoped records. A non-waiting record with no digest and no identity is accepted by the legacy two-key path, and expected_task_state is never compared, so a snapshot writer can switch a victim's task_state outright to a running row instead of merely relabelling wait_kind. The waiting-row hardening (derivable-kind binding, task/run identity, trusted expected state) is therefore bypassed by leaving the waiting family entirely.\n\nChain: 1) Victim run is correctly waiting_dependency on a BLOCKED row (deps unmet); only deps_satisfied->QUEUED from waiting_dependency is legal. 2) Attacker who can write/supply the restart snapshot fabricates {table_version:1, task_state:IN_PROGRESS} with no snapshot_digest, task_id or run_id. 3) restore_state computes effective_kind=None for the IN_PROGRESS (running) row, so the identity/expected_task_state branch is skipped and the missing-digest legacy branch accepts the two-key record when the caller supplies no expected identity (the default call shape). 4) restore_state returns readiness run=running for the forged record. 5) Executor/telemetry treats RUNNING as gate-satisfied, so dependency/realm/foreign/bus/plane-blocked work executes prematurely without deps_satisfied.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent in-diff signals: restore_state gates task_id/run_id/expected_task_state enforcement on effective_kind is not None, its missing-digest branch accepts legacy two-key non-waiting records, and _snapshot_digest is a public unkeyed sha256 with no secret\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 12
-        },
-        "roundRaised": 12,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-9",
-        "repo": "swcstudiospace/swarm",
-        "pr": 192,
-        "headSha": "4fab31611c636d379abfc65b5fb15585a3c797b2",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/fsm_map.py"
-        },
-        "title": "Only dependency and input waits have task-state equivalents in fsm_map; realm, foreign, bus and plane waits have none and _require_waiting_row refuses them on every row. Those kind states are reachabl",
-        "body": "Only dependency and input waits have task-state equivalents in fsm_map; realm, foreign, bus and plane waits have none and _require_waiting_row refuses them on every row. Those kind states are reachable in lifecycle/telemetry in-memory (running --await_bus/await_realm/...--> waiting_*), but no fsm_map snapshot can represent them, so a restart re-derives state from the task row alone and the kind gate is lost rather than restored.\n\nChain: 1) Victim run enters waiting_bus (or waiting_realm/foreign/plane) via next_state(running, await_bus, wait_kind=bus); from waiting_bus only bus_resolved is legal and its 600s bus deadline applies. 2) persist_state cannot mint that wait: BUS/REALM/FOREIGN/PLANE have no WAIT_KIND_TASK_EQUIVALENTS entry, so _require_waiting_row refuses the kind on a waiting row, and refuses it on the underlying IN_PROGRESS/running row as a non-waiting refinement; no identity-bound snapshot of the bus wait exists. 3) On restart the run is re-derived from the task state (IN_PROGRESS -> running, or BLOCKED -> waiting_dependency) instead of waiting_bus. 4) Executor treats the re-derived running state as gate-satisfied (or resolves under the wrong dependency kind), so bus/realm/foreign/plane-blocked work executes prematurely and the per-kind deadline is never re-armed.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent in-diff signals: WAIT_KIND_TASK_EQUIVALENTS binds only BLOCKED/CREATED/PLANNED/RETRY/VALIDATED->dependency and CHANGES_REQUESTED->input, _require_waiting_row fails closed when no derivable kind is bound, and lifecycle TRANSITIONS create waiting_realm/foreign/bus/plane from running with no corresponding fsm_map task equivalent\" is not driver-verifiable and does not lift the ceiling",
+        "title": "swarm/graph_library.py record_to_shape: archetype item unpacking (for key, value in archetype_items) and dict(outcome_items) are unguarded, so a forged Mapping whose items() yields non-pairs or unhash",
+        "body": "swarm/graph_library.py record_to_shape: archetype item unpacking (for key, value in archetype_items) and dict(outcome_items) are unguarded, so a forged Mapping whose items() yields non-pairs or unhashable keys raises bare ValueError/TypeError instead of PriorGraphRecordError/E-CONTRACT, breaking the typed refusal contract for fixture/wire records reachable via FixturePriorGraphTransport non-GraphShape records.",
         "disposition": {
           "status": "open",
           "round": 12
@@ -187,12 +43,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 12 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 1 confidence 0.9"
+        "detail": "score 4 confidence 0.7"
       },
       {
         "stage": "claude",
@@ -202,7 +58,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -212,12 +68,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -321,17 +177,17 @@
         }
       ]
     },
-    "synthesisAt": 1797972059462,
-    "signature": "b6aa33e0d0d8a26859c6f597533fdf10d773ca35240ba0bc65d2e26d4b094b2c"
+    "synthesisAt": 1798045241441,
+    "signature": "c563c5d9500546f9eb336220fa53e7e392601c3a3a1aef8f58b919dc060a2063"
   },
   "panelScore": {
-    "score": 0,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 7,
-    "openMinors": 2,
+    "openMajors": 1,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -339,10 +195,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 4,
     "rubricVersion": "v2",
-    "openBlockers": 2,
-    "openMajors": 5,
+    "openBlockers": 0,
+    "openMajors": 0,
     "openMinors": 2,
     "openNits": 0,
     "minorDeduction": 1,
@@ -363,37 +219,22 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (28 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (16 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/fsm_map.py|security|Only dependency and input waits have task-state equivalents in fsm_map; realm, foreign, bus and plane waits have none an",
-      "swarm/fsm_map.py|security|restore_state's identity, expected_task_state and mandatory-digest checks are enforced only for waiting/kind-scoped reco",
-      "|correctness|swarm/fsm_map.py persist_state now requires non-empty task_id and run_id for every kind snapshot and restore_state requi",
-      "|correctness|swarm/fsm_map.py persist_state omits snapshot_digest for non-waiting identity-less records, while tests/test_fsm_conform",
-      "|correctness|swarm/fsm_map.py restore_state still accepts missing-digest non-waiting snapshots and ignores expected_task_state when e",
-      "|correctness|swarm/lifecycle.py can_transition returns False for every event from RunState.WAITING and allowed_events returns [] for ",
-      "|correctness|swarm/lifecycle.py never adds waiting->waiting_* TRANSITIONS edges (only running->waiting_*), while swarm/loop_contract_",
-      "|correctness|swarm/telemetry.py Telemetry._apply synthesizes refinement by calling next_state(WAITING, await_*, ...) for recorded-kin",
-      "|correctness|tests/telemetry_refresh_oracle.py derive_snapshot falls back to RunState.WAITING for unknown states while swarm/telemetr"
+      "|correctness|swarm/graph_library.py record_to_shape: archetype item unpacking (for key, value in archetype_items) and dict(outcome_it"
     ],
     "incumbentOnly": [
-      "swarm/fsm_map.py|correctness|Legacy two-key waiting snapshots are claimed to migrate to the bound kind, but restore_state derives effective_kind for ",
-      "swarm/fsm_map.py|correctness|Non-waiting persist_state shape regressed/inconsistent: persist_state only mints snapshot_digest when kind or identity i",
-      "swarm/fsm_map.py|correctness|fsm_map.persist_state now raises for any kind-scoped snapshot without both task_id and run_id, and restore_state additio",
-      "swarm/fsm_map.py|security|_snapshot_digest remains a public unkeyed sha256 over attacker-controlled fields, explicitly integrity-not-authenticatio",
-      "swarm/fsm_map.py|security|restore_state's expected_task_state binding is only enforced when effective_kind is not None. A fabricated non-waiting s",
-      "swarm/lifecycle.py|correctness|Lifecycle forbids all transitions from legacy WAITING (can_transition returns False, allowed_events returns [], and TRAN",
-      "swarm/lifecycle.py|correctness|allowed_events('waiting') now returns [] and can_transition('waiting', ...) is always False, contradicting tests/test_wa",
-      "swarm/telemetry.py|correctness|Telemetry._apply synthesises a refinement from legacy WAITING via next_state(before, await_*, wait_kind=kind), but lifec",
-      "swarm/telemetry.py|security|derive_snapshot catches the from_task_state refusal for unknown/future task states and displays the run as WAITING_DEPEN"
+      "swarm/graph_library.py|correctness|PriorGraphClient.history passes limit=None to _checked_shapes, so _materialize uses _MAX_TRANSPORT_ITEMS (1000) not the ",
+      "swarm/graph_library.py|security|PriorGraphClient.similarity snapshots and calls _ensure_similarity_unmutated before _validated_ranked materialises respo"
     ]
   },
   "perLens": [
@@ -406,7 +247,7 @@
     },
     {
       "lens": "ember",
-      "raised": 7,
+      "raised": 1,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -420,9 +261,9 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -434,7 +275,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-192-4fab31611c63",
+    "runId": "ci-swcstudiospace/swarm-193-a0f30d45a340",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
