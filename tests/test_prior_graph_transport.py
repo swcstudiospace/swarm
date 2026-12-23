@@ -340,6 +340,25 @@ def test_transport_limit_and_max_enforced():
         PriorGraphSimilarityRequest({"req": 1}, "s", limit=10**9)
 
 
+def test_history_cap_is_max_transport_items():
+    # History has no limit field: _MAX_TRANSPORT_ITEMS (1000) is the
+    # intended cap -- exactly 1000 single-source shapes accepted,
+    # 1001 refused loudly rather than silently truncated.
+    shape = _shape("ok", ["req.spec"])
+
+    class BoundedHistory:
+        def __init__(self, count):
+            self.count = count
+
+        def history(self, request):
+            return PriorGraphHistoryResponse(source=request.source, shapes=(shape,) * self.count)
+
+    assert len(PriorGraphClient(BoundedHistory(1000)).history(PriorGraphHistoryRequest("ok")).shapes) == 1000
+    with pytest.raises(PriorGraphRecordError) as excinfo:
+        PriorGraphClient(BoundedHistory(1001)).history(PriorGraphHistoryRequest("ok"))
+    assert excinfo.value.code == ErrorCode.E_CONTRACT
+
+
 def test_infinite_transport_iterable_refused_without_hanging():
     import itertools
     shape = _shape("ok", ["req.spec"])

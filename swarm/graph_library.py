@@ -1232,7 +1232,10 @@ class PriorGraphClient:
             raise PriorGraphRecordError(
                 f"history: transport returned source {_safe_repr(source)} for request source {_safe_repr(requested_source)}"
             )
-        shapes = self._checked_shapes(getattr(response, "shapes", None), "history")
+        # PriorGraphHistoryRequest has no limit field, so limit=None caps
+        # at _MAX_TRANSPORT_ITEMS: exactly that many shapes is accepted,
+        # one more is refused loudly by _materialize (never truncated).
+        shapes = self._checked_shapes(getattr(response, "shapes", None), "history", None)
         for shape in shapes:
             if shape.source != requested_source:
                 raise PriorGraphRecordError(
