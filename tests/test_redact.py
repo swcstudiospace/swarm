@@ -1572,20 +1572,19 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
-    import time
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        started = time.perf_counter()
-        redact_text(small)
-        t_small = time.perf_counter() - started
-        started = time.perf_counter()
+        # Warm up both sizes, then best-of-N: single-run timings are
+        # dominated by first-run/JIT/cache effects. No additive slack:
+        # it would hide early quadratic growth for the 250k case.
+        _best_seconds(small, 1)
+        _best_seconds(big, 1)
+        t_small = _best_seconds(small, 3)
+        t_big = _best_seconds(big, 2)
         out = redact_text(big)
-        t_big = time.perf_counter() - started
-        # Linear scaling guard: 4x input must stay well under quadratic cost.
-        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
         assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
+        assert t_big < t_small * 8, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

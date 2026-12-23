@@ -399,16 +399,15 @@ def test_uncooperative_timeout_blocks_next_until_worker_exits():
         with pytest.raises(SwarmError) as ei:
             recv.receive(_envelope(deadline=time.time() + 5.0))
         _assert_code(ei, ErrorCode.E_CAPACITY)
-        # Never abandon-overwrite a live zombie (F-69): still refused
-        # after the grace; service resumes only once it exits.
+        # After abandon_grace_s the live zombie is abandoned (bounded by
+        # max_abandoned_workers): a different dispatch proceeds instead
+        # of the receiver being bricked until the zombie exits.
         time.sleep(0.7)
-        with pytest.raises(SwarmError) as ei:
-            recv.receive(_envelope(deadline=time.time() + 5.0))
-        _assert_code(ei, ErrorCode.E_CAPACITY)
+        assert recv.receive(_envelope(deadline=time.time() + 5.0, payload={"lane": "other"}))["status"] == "completed"
         release.set()
         for _ in range(100):
             try:
-                assert recv.receive(_envelope(deadline=time.time() + 5.0))["status"] == "completed"
+                assert recv.receive(_envelope(deadline=time.time() + 5.0, payload={"lane": "recovered"}))["status"] == "completed"
                 break
             except SwarmError as exc:
                 _assert_code(exc, ErrorCode.E_CAPACITY)
@@ -792,7 +791,9 @@ def test_bad_signature_burst_degrades_to_cheap_refusals(monkeypatch):
     for _ in range(40):
         with pytest.raises(fd.ForeignAuthError):
             recv.receive(dict(env))
-    assert freezes["n"] < 40
+    # Uniform work: token state is not timing-visible, so every
+    # refusal runs the full freeze (no cheap token-empty path).
+    assert freezes["n"] == 40
     assert cap.calls == []
 
 
@@ -854,7 +855,7 @@ def test_expired_valid_envelope_burst_burns_preauth_tokens(monkeypatch):
     for _ in range(40):
         with pytest.raises(SwarmError):
             recv.receive(dict(env))
-    assert freezes["n"] < 40  # no refund on expired: degrades to cheap refusals
+    assert freezes["n"] == 40  # uniform verification work on every refusal
     assert cap.calls == []
 
 
@@ -1017,3 +1018,42 @@ def test_claim_capacity_refusal_leaves_signature_and_receiver_recoverable():
         assert fresh["signature"] in store
     finally:
         release.set()
+
+
+def test_anonymous_bad_sig_flood_of_one_pair_does_not_starve_other_pair():
+    cap = FixtureCapability()
+    recv = _receiver(cap)
+    bad = _envelope()
+    bad["signature"] = "0" * 64
+    for _ in range(40):
+        with pytest.raises(fd.ForeignAuthError):
+            recv.receive(dict(bad))
+    assert recv.receive(_envelope(operation="checkpoint.pair"))["status"] == "completed"
+
+
+def test_two_arg_timeout_retry_same_logical_dispatch_refused_at_most_once():
+    calls = {"n": 0}
+
+    def slow_commit(op, payload):
+        calls["n"] += 1
+        time.sleep(0.25)
+        return {"ok": True}
+
+    recv = _make(slow_commit, allowed={"realm-host": {"lane.attach"}}, clock=time.time)
+    with pytest.raises(fd.ForeignTimeoutError):
+        recv.receive(_envelope(payload={"lane": "a"}, deadline=time.time() + 0.05))
+    time.sleep(0.4)  # zombie exited having possibly committed
+    with pytest.raises(SwarmError) as ei:
+        recv.receive(_envelope(payload={"lane": "a"}, deadline=time.time() + 30.0))
+    _assert_code(ei.value, ErrorCode.E_CAPACITY)
+    assert calls["n"] == 1
+
+
+def test_non_ascii_huge_malformed_signature_refused_auth_not_typeerror():
+    cap = FixtureCapability()
+    recv = _receiver(cap)
+    malformed = {"source": "realm-host", "operation": "lane.attach",
+                 "payload": {}, "deadline": NOW + 1, "signature": "é" * 5000}
+    with pytest.raises(fd.ForeignAuthError):
+        recv.receive(malformed)
+    assert cap.calls == []

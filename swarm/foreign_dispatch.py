@@ -349,9 +349,9 @@ MAX_RECEIVE_IDENTITY_CHARS = 256
 #: many seconds beyond the receiver's clock is refused.
 MAX_DEADLINE_HORIZON_S = float(MAX_TTL_S)
 
-#: Retained for constructor compatibility only: a still-live worker
-#: is NEVER abandoned/overwritten (see ``receive``), so this cap no
-#: longer gates admission.
+#: Cap on still-live timed-out workers retained after abandonment
+#: (see ``receive``): a detached worker may be abandoned once
+#: ``abandon_grace_s`` has elapsed, up to this many live zombies.
 MAX_ABANDONED_WORKERS = 1
 
 #: Pre-authentication work budget, PER CALLER when the transport
@@ -785,12 +785,19 @@ def _best_effort_fields(envelope: Any) -> tuple[str, str, Any, Any, str]:
 
     source, operation = _get("source"), _get("operation")
     payload, deadline, signature = _get("payload"), _get("deadline"), _get("signature")
+    safe_signature = ""
+    if isinstance(signature, str) and len(signature) <= 128:
+        try:
+            signature.encode("ascii")
+            safe_signature = signature
+        except UnicodeEncodeError:
+            safe_signature = ""
     return (
         source if isinstance(source, str) and len(source) <= MAX_RECEIVE_IDENTITY_CHARS else "unknown",
         operation if isinstance(operation, str) and len(operation) <= MAX_RECEIVE_IDENTITY_CHARS else "unknown",
         payload if isinstance(payload, Mapping) else {},
         deadline,
-        signature if isinstance(signature, str) else "",
+        safe_signature,
     )
 
 
@@ -1182,7 +1189,11 @@ class ForeignReceiver:
         self._active_detached_monotonic: float | None = None
         # Logical idempotency keys of timed-out dispatches whose result was
         # discarded while the worker may still commit: key -> expiry (receiver clock).
+        # For <4-arg capabilities (no key reaches the capability) the entry
+        # never expires: at-most-once refusal of that logical dispatch.
         self._timed_out_keys: dict[str, float] = {}
+        self._timed_out_workers: dict[str, threading.Thread] = {}
+        self._abandoned_workers: list[threading.Thread] = []
         self._max_abandoned_workers = max_abandoned_workers
         self._abandon_grace_s = float(abandon_grace_s)
         self._worker_lock = threading.Lock()
@@ -1255,11 +1266,18 @@ class ForeignReceiver:
             expected = hmac.new(secret, message, hashlib.sha256).hexdigest()
         except Exception:  # noqa: BLE001 - dummy work
             expected = hmac.new(secret, b"foreign-dispatch-refusal", hashlib.sha256).hexdigest()
+        safe_signature = ""
+        if isinstance(signature, str) and len(signature) <= 128:
+            try:
+                signature.encode("ascii")
+                safe_signature = signature
+            except UnicodeEncodeError:
+                safe_signature = ""
         try:
-            hmac.compare_digest(expected, signature if isinstance(signature, str) else expected)
+            hmac.compare_digest(expected, safe_signature)
         except TypeError:
-            # Non-ASCII str signatures are rejected by compare_digest;
-            # dummy work must never raise TypeError instead of refusing.
+            # Defence in depth: dummy work must never raise TypeError
+            # instead of refusing, whatever signature shape arrived.
             hmac.compare_digest(expected, expected)
 
     def _now(self) -> float:
@@ -1315,36 +1333,34 @@ class ForeignReceiver:
         try:
             source, operation, raw_payload, raw_deadline, signature = _validate_receive_envelope(envelope)
         except ForeignEnvelopeError:
-            if self._consume_preauth_token(_caller_key or _MALFORMED_PREAUTH_KEY):
-                d_source, d_operation, d_payload, d_deadline, d_signature = _best_effort_fields(envelope)
-                self._run_dummy_verification(_DUMMY_SECRET, d_source, d_operation,
-                                             d_payload, d_deadline, d_signature)
-            else:
-                dummy = hmac.new(_DUMMY_SECRET, b"foreign-dispatch-refusal", hashlib.sha256).digest()
-                hmac.compare_digest(dummy, dummy)
+            # Uniform full dummy work on every refusal path (token state
+            # must not be timing-visible); the bucket is accounting only.
+            self._consume_preauth_token(_caller_key or _MALFORMED_PREAUTH_KEY)
+            d_source, d_operation, d_payload, d_deadline, d_signature = _best_effort_fields(envelope)
+            self._run_dummy_verification(_DUMMY_SECRET, d_source, d_operation,
+                                         d_payload, d_deadline, d_signature)
             raise ForeignAuthError(_refusal) from None
         secret = self._secrets.get(source)
         known_pair = secret is not None and operation in self._allowed.get(source, frozenset())
         if not known_pair:
-            if self._consume_preauth_token(_dummy_key):
-                self._run_dummy_verification(_DUMMY_SECRET, source, operation,
-                                             raw_payload, raw_deadline, signature)
-            else:
-                dummy = hmac.new(_DUMMY_SECRET, b"foreign-dispatch-refusal", hashlib.sha256).digest()
-                hmac.compare_digest(dummy, dummy)
+            self._consume_preauth_token(_dummy_key)
+            self._run_dummy_verification(_DUMMY_SECRET, source, operation,
+                                         raw_payload, raw_deadline, signature)
             raise ForeignAuthError(_refusal)
-        # Charge the per-caller bucket, or the shared global bucket
-        # when no caller identity is supplied: without a charge here
-        # an unauthenticated peer naming a valid pair could force
-        # unlimited maximum-bound verification work per call. A
-        # different caller is unaffected by one caller's flood; an
-        # anonymous flood can degrade anonymous calls (fail-closed)
-        # until tokens refill, and admitted dispatches refund.
-        if not self._consume_preauth_token(_bucket_key):
-            dummy = hmac.new(secret, b"foreign-dispatch-refusal", hashlib.sha256).digest()
-            hmac.compare_digest(dummy, dummy)
-            raise ForeignAuthError(_refusal)
-        _token_charged = True
+        # Charge the per-caller bucket when a transport caller is
+        # supplied; for anonymous calls use a per-(source, operation)
+        # surrogate bucket (never one shared global bucket an attacker
+        # knowing one pair could drain to refuse every legitimate
+        # anonymous envelope). The bucket is accounting only and never
+        # gates verification/admission: refusing a legitimate envelope
+        # pre-verification because bad-signature floods drained a
+        # bucket is the availability regression this replaces, and a
+        # cheap token-empty refusal would leak token/pair state via
+        # timing. Per-envelope payload caps bound verification work;
+        # transports must rate-limit call rate.
+        _bucket_key = _caller_key or ("pair", hashlib.sha256(
+            f"{source}\x00{operation}".encode("utf-8")).hexdigest()[:32])
+        _token_charged = self._consume_preauth_token(_bucket_key)
         try:
             deadline = _deadline_epoch(raw_deadline)
             _check_payload_bounds(raw_payload)
@@ -1448,20 +1464,35 @@ class ForeignReceiver:
             # BEFORE claim() so a claim refusal/exception mutates no
             # worker accounting and consumes no signature.
             _active = self._active_worker
+            self._abandoned_workers = [w for w in self._abandoned_workers if w.is_alive()]
             if _active is not None and (_active.is_alive() or not self._active_detached):
-                raise SwarmError(ErrorCode.E_CAPACITY,
-                                 "ForeignReceiver: a previous capability is still running; "
-                                 "refusing a concurrent dispatch that could race it")
-            # F-79: <4-arg capabilities cannot dedup a discarded-timeout
-            # retry themselves, so refuse the same logical dispatch here.
-            _logical_key = _idempotency_key_for(source, operation, payload)
-            if not self._accepts_idempotency:
-                for _k in [k for k, exp in self._timed_out_keys.items() if exp < now]:
-                    del self._timed_out_keys[_k]
-                if _logical_key in self._timed_out_keys:
+                abandonable = False
+                if _active.is_alive() and self._active_detached:
+                    if self._active_detached_monotonic is not None:
+                        abandonable = time.monotonic() - self._active_detached_monotonic >= self._abandon_grace_s
+                    elif self._active_detached_at is not None:
+                        abandonable = now - self._active_detached_at >= self._abandon_grace_s
+                if abandonable and len(self._abandoned_workers) < self._max_abandoned_workers:
+                    self._abandoned_workers.append(_active)
+                else:
                     raise SwarmError(ErrorCode.E_CAPACITY,
-                                     "ForeignReceiver: identical dispatch already timed out with a discarded "
-                                     "result; refusing a fresh-deadline retry that could duplicate its side effects")
+                                     "ForeignReceiver: a previous capability is still running; "
+                                     "refusing a concurrent dispatch that could race it")
+            # <4-arg capabilities cannot dedup a discarded-timeout retry
+            # themselves: refuse that logical dispatch permanently
+            # (at-most-once). Any arity: refuse while its timed-out
+            # zombie is still alive (fresh-deadline retry race).
+            _logical_key = _idempotency_key_for(source, operation, payload)
+            for _k in [k for k, w in self._timed_out_workers.items() if not w.is_alive()]:
+                del self._timed_out_workers[_k]
+            if _logical_key in self._timed_out_workers:
+                raise SwarmError(ErrorCode.E_CAPACITY,
+                                 "ForeignReceiver: identical dispatch already timed out and its worker "
+                                 "may still commit; refusing a retry that could duplicate side effects")
+            if not self._accepts_idempotency and _logical_key in self._timed_out_keys:
+                raise SwarmError(ErrorCode.E_CAPACITY,
+                                 "ForeignReceiver: identical dispatch already timed out with a discarded "
+                                 "result; refusing a fresh-deadline retry that could duplicate its side effects")
             # (Live-worker refusal above runs before claim().)
             # Consume signature atomically at admission: durable stores use
             # atomic claim (cross-process), mappings use setitem under lock.
@@ -1518,6 +1549,7 @@ class ForeignReceiver:
                                 finished_at_boundary = True
                             else:
                                 self._active_detached = True
+                                self._active_detached_monotonic = time.monotonic()
                                 try:
                                     self._active_detached_at = self._now()
                                 except Exception:  # noqa: BLE001
@@ -1548,9 +1580,12 @@ class ForeignReceiver:
         except BaseException as _exc:
             # finally-style cleanup: detach/record a discarded-result worker.
             with self._worker_lock:
-                if not self._accepts_idempotency and (isinstance(_exc, ForeignTimeoutError) or worker.is_alive()):
+                if isinstance(_exc, ForeignTimeoutError) or worker.is_alive():
                     try:
-                        self._timed_out_keys[_idempotency_key_for(source, operation, payload)] = float(deadline) + self._max_deadline_s
+                        _tk = _idempotency_key_for(source, operation, payload)
+                        self._timed_out_workers[_tk] = worker
+                        self._timed_out_keys[_tk] = (math.inf if not self._accepts_idempotency
+                                                     else float(deadline) + self._max_deadline_s)
                     except Exception:  # noqa: BLE001
                         pass
                 if self._active_worker is worker:
