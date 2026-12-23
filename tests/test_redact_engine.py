@@ -15,6 +15,7 @@ from collections.abc import Callable
 import pytest
 
 from swarm import redact as R
+from swarm._native_loader import NATIVE_API_VERSION
 from swarm.redact import redact_spans, redact_text
 
 # Built at runtime so no secret-shaped literal sits in the repo.
@@ -39,6 +40,9 @@ class FakeNative(types.ModuleType):
     def redact_spans(self, text: str) -> object:
         self.calls.append(text)
         return self._impl(text)
+
+    def native_api_version(self) -> str:
+        return NATIVE_API_VERSION
 
 
 @pytest.fixture(autouse=True)
@@ -166,10 +170,29 @@ def test_missing_extension_falls_back_with_one_warning(
     assert R._ENGINE_ENV in messages[0]
 
 
+@pytest.mark.parametrize("version", [None, "native/0"])
+def test_stale_version_extension_falls_back_with_one_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, rust: None, version: str | None
+) -> None:
+    stale = types.ModuleType(NATIVE)  # pre-handshake (no getter) or wrong version
+    if version is not None:
+        stale.native_api_version = lambda: version  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, NATIVE, stale)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert redact_spans(SECRET) == SECRET_SPANS
+        assert redact_spans(SECRET) == SECRET_SPANS
+    messages = warnings_of(caplog)
+    assert len(messages) == 1
+    assert "swarm._native is unavailable" in messages[0]
+    assert "native_api_version" in messages[0]
+
+
 def test_stale_extension_without_redact_spans_falls_back_with_one_warning(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, rust: None
 ) -> None:
-    monkeypatch.setitem(sys.modules, NATIVE, types.ModuleType(NATIVE))  # a module with the older five names only
+    stale = types.ModuleType(NATIVE)  # a module with the older five names only
+    stale.native_api_version = lambda: NATIVE_API_VERSION  # current handshake, still no redact_spans
+    monkeypatch.setitem(sys.modules, NATIVE, stale)
     with caplog.at_level(logging.WARNING, logger=LOGGER):
         assert redact_spans(SECRET) == SECRET_SPANS
         assert redact_spans(SECRET) == SECRET_SPANS

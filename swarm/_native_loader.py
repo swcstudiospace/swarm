@@ -35,14 +35,82 @@ def pure_python_requested() -> bool:
     return os.environ.get(PURE_PYTHON_ENV) == "1"
 
 
+NATIVE_API_VERSION = "native/1"
+"""The ``swarm._native`` module version this loader expects (U26 handshake)."""
+
+
+class NativeVersionMismatchError(ImportError, RuntimeError):
+    """The extension imported but its ``native_api_version()`` is not the expected module version.
+
+    Carries ``expected`` and ``actual`` (``None`` when the getter is missing
+    or not callable); the message names both so a stale binary is
+    diagnosable from the error alone. Subclasses ``ImportError`` (and
+    ``RuntimeError``) so existing pure-Python fallbacks that catch
+    ``ImportError`` from ``load_native()``/``import swarm._native`` (e.g.
+    ``swarm/redact.py``, ``swarm/claims.py``) degrade to the oracle on a
+    stale or pre-handshake binary, exactly as they did for a missing
+    extension before the handshake existed, instead of propagating a
+    ``RuntimeError``. Direct callers can still catch this typed error,
+    and the package import gate in ``swarm/__init__.py`` does not catch
+    it, so a mandatory install still fails loudly.
+    """
+
+    def __init__(self, expected: str, actual: object) -> None:
+        self.expected = expected
+        self.actual = actual
+        super().__init__(
+            f"swarm._native version handshake failed: expected native_api_version={expected!r}, "
+            f"actual={actual!r}. Rebuild and reinstall the extension "
+            f"(`pip install -e .` or `maturin develop` from the repository root), then retry."
+        )
+
+
+def check_native_version(module: ModuleType, expected: str = NATIVE_API_VERSION) -> str:
+    """Return ``module``'s native version; raise ``NativeVersionMismatchError`` on any mismatch.
+
+    The check is the whole handshake: no-op (returns the version) when the
+    extension's ``native_api_version()`` equals ``expected``, loud typed
+    failure otherwise — including a missing/non-callable getter. An
+    exception raised by the getter itself (or by attribute access on
+    ``module``) is a native bug, not a version mismatch: it propagates
+    unchanged (``RuntimeError``, ``TypeError``, ...) instead of being
+    wrapped as ``NativeVersionMismatchError`` (an ``ImportError``), which
+    ``except ImportError`` pure-Python fallbacks would silently downgrade.
+    It never selects an artifact, so the debug ``.so`` default
+    import (HITL-12) is unchanged.
+    """
+    getter = getattr(module, "native_api_version", None)
+    if not callable(getter):
+        raise NativeVersionMismatchError(expected, None)
+    actual = getter()
+    # Exact-type gate before comparison: a non-str whose __eq__ accepts
+    # "native/1" (or a str subclass) must not satisfy the handshake.
+    if type(actual) is not str or actual != expected:
+        raise NativeVersionMismatchError(expected, actual)
+    return actual
+
+
 def load_native() -> ModuleType:
-    """Import and return ``swarm._native``; raise an actionable ImportError when it is unavailable."""
+    """Import and return ``swarm._native``; raise an actionable ImportError when it is unavailable.
+
+    After a successful import the module version handshake runs outside the
+    ImportError wrap below, so a stale or pre-handshake binary — wrong,
+    missing, or non-callable ``native_api_version`` — raises
+    ``NativeVersionMismatchError`` (an ``ImportError`` subclass) instead of
+    the generic install hint. Existing ``except ImportError`` fallbacks
+    therefore degrade to pure Python as they did for a missing extension;
+    direct callers can catch the typed error. A getter that itself raises
+    propagates its original exception unchanged. There is no legacy-binary
+    bypass.
+    """
     try:
-        return importlib.import_module(_MODULE)
+        module = importlib.import_module(_MODULE)
     except ImportError as exc:
         if str(exc) == _MISSING_TEXT:
             raise ImportError(_INSTALL_HINT) from None
         raise ImportError(f"{_INSTALL_HINT} Import failed with: {exc}") from exc
+    check_native_version(module)
+    return module
 
 
 _DEBUG_SIZE_HEURISTIC = 30 * 1024 * 1024
