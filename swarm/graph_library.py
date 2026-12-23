@@ -1203,28 +1203,42 @@ class PriorGraphClient:
 
     def list_priors(self, request: PriorGraphListRequest) -> PriorGraphListResponse:
         _check_list_request(request)
+        limit = request.limit
         response = self.transport.list_priors(request)
+        try:
+            mutated = type(request.limit) is not type(limit) or request.limit != limit
+        except Exception as exc:
+            raise PriorGraphRecordError("list_priors: transport mutated the request") from exc
+        if mutated:
+            raise PriorGraphRecordError("list_priors: transport mutated the request")
         return PriorGraphListResponse(
-            shapes=self._checked_shapes(getattr(response, "shapes", None), "list_priors", request.limit)
+            shapes=self._checked_shapes(getattr(response, "shapes", None), "list_priors", limit)
         )
 
     def history(self, request: PriorGraphHistoryRequest) -> PriorGraphHistoryResponse:
         _check_history_request(request)
+        requested_source = request.source
         response = self.transport.history(request)
+        try:
+            mutated = type(request.source) is not str or request.source != requested_source
+        except Exception as exc:
+            raise PriorGraphRecordError("history: transport mutated the request") from exc
+        if mutated:
+            raise PriorGraphRecordError("history: transport mutated the request")
         source = getattr(response, "source", None)
         if not isinstance(source, str) or not source.strip():
             raise PriorGraphRecordError(f"history: transport returned malformed source {_safe_repr(source)}")
-        if source != request.source:
+        if source != requested_source:
             raise PriorGraphRecordError(
-                f"history: transport returned source {_safe_repr(source)} for request source {_safe_repr(request.source)}"
+                f"history: transport returned source {_safe_repr(source)} for request source {_safe_repr(requested_source)}"
             )
         shapes = self._checked_shapes(getattr(response, "shapes", None), "history")
         for shape in shapes:
-            if shape.source != request.source:
+            if shape.source != requested_source:
                 raise PriorGraphRecordError(
-                    f"history: transport returned shape for source {_safe_repr(shape.source)} for request source {_safe_repr(request.source)}"
+                    f"history: transport returned shape for source {_safe_repr(shape.source)} for request source {_safe_repr(requested_source)}"
                 )
-        return PriorGraphHistoryResponse(source=source, shapes=shapes)
+        return PriorGraphHistoryResponse(source=requested_source, shapes=shapes)
 
     def similarity(self, request: PriorGraphSimilarityRequest) -> PriorGraphSimilarityResponse:
         snapshot = _snapshot_similarity_checked(request)

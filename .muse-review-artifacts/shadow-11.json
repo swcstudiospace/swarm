@@ -1,0 +1,347 @@
+{
+  "briefHash": "9f618847f2212434fdcca6e7937be8ac4bbc949f534da52b777d4f436df34f5b",
+  "verdict": {
+    "briefHash": "9f618847f2212434fdcca6e7937be8ac4bbc949f534da52b777d4f436df34f5b",
+    "repo": "swcstudiospace/swarm",
+    "pr": 193,
+    "headSha": "c73a1a6a7d4784a5aaf72e85ca0dbef157fb948f",
+    "round": 11,
+    "score": {
+      "score": 2,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 2,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "c73a1a6a7d4784a5aaf72e85ca0dbef157fb948f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/graph_library.py PriorGraphClient.list_priors re-reads request.limit after transport.list_priors(request) with no snapshot or re-check, unlike the similarity path: a transport mutating limit via",
+        "body": "swarm/graph_library.py PriorGraphClient.list_priors re-reads request.limit after transport.list_priors(request) with no snapshot or re-check, unlike the similarity path: a transport mutating limit via object.__setattr__ to a huge int defeats _materialize/_effective_cap (infinite iterable hangs/OOM instead of the stated requested-limit bound), and mutating it to a larger valid int or None silently returns more shapes than the validated limit.",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "c73a1a6a7d4784a5aaf72e85ca0dbef157fb948f",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/graph_library.py PriorGraphClient.history re-reads request.source after transport.history(request) with no snapshot or re-check: a transport mutating request.source via object.__setattr__ to its",
+        "body": "swarm/graph_library.py PriorGraphClient.history re-reads request.source after transport.history(request) with no snapshot or re-check: a transport mutating request.source via object.__setattr__ to its wrong response source defeats both the response-source mismatch check and the per-shape source check, returning wrong-source history as validated.",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "c73a1a6a7d4784a5aaf72e85ca0dbef157fb948f",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "PriorGraphClient.list_priors validates request.limit only before calling the untrusted transport, then re-reads request.limit afterwards with no snapshot or re-check. A transport can rewrite the froze",
+        "body": "PriorGraphClient.list_priors validates request.limit only before calling the untrusted transport, then re-reads request.limit afterwards with no snapshot or re-check. A transport can rewrite the frozen request via object.__setattr__ to defeat _MAX_LIMIT/_effective_cap: a huge int lets _materialize islice an infinite/huge iterable unboundedly (memory/CPU DoS) and returns more than the requested limit; a negative/str/float limit makes islice raise bare ValueError/TypeError instead of the typed PriorGraphRecordError, crashing callers that only handle SwarmError.\n\nChain: 1. Caller constructs PriorGraphListRequest(limit=1) (validated at construction and by _check_list_request). 2. PriorGraphClient.list_priors passes the live request object to transport.list_priors(request). 3. Malicious/broken transport uses object.__setattr__(request, 'limit', 10**9) (or a non-int) and returns an infinite or oversized shapes iterable. 4. Client re-reads request.limit when calling _checked_shapes/_effective_cap/_materialize, so the cap is attacker-chosen, not the validated 1..1000 limit. 5. _materialize then collects up to the mutated cap (hang/OOM on infinite iterables, or limit-enforcement evasion), or raises bare ValueError/TypeError from islice. 6. Impact exceeds a plain oversized response: the pre-transport _check_limit/_MAX_LIMIT bound is silently bypassed after validation.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: the similarity path in the same diff snapshots the request before transport and re-checks mutation via _snapshot_similarity_checked/_ensure_similarity_unmutated, while list_priors has no equivalent snapshot or post-transport re-check of limit\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "c73a1a6a7d4784a5aaf72e85ca0dbef157fb948f",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "PriorGraphClient.history validates request.source only before calling the untrusted transport, then compares both the response source and every returned shape's source against request.source re-read a",
+        "body": "PriorGraphClient.history validates request.source only before calling the untrusted transport, then compares both the response source and every returned shape's source against request.source re-read after the transport returns, with no snapshot. A transport can rewrite the frozen request via object.__setattr__ to its own response source, defeating both the response-source mismatch check and the per-shape source check and returning wrong-source history as validated.\n\nChain: 1. Caller requests PriorGraphHistoryRequest('victim-source'). 2. PriorGraphClient.history passes the live request to transport.history(request). 3. Transport decides to return source='attacker-source' shapes, then object.__setattr__(request, 'source', 'attacker-source'). 4. Client checks response.source != request.source and each shape.source != request.source, but request.source now equals the attacker's source, so both checks pass. 5. Client returns PriorGraphHistoryResponse(source='attacker-source', shapes=...) as if it were the validated history for the originally requested source. 6. Downstream consumers trusting the typed history contract are confined to the wrong source (history poisoning/source confusion) despite strict _validate_shape_strict on individual shapes.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: the similarity path in the same diff snapshots fields before transport and verifies no mutation afterwards (_snapshot_similarity_checked/_ensure_similarity_unmutated), while history re-reads request.source after transport with no snapshot\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 2 confidence 0.85"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798045038115,
+    "signature": "9114f9b9898d479ac785cdc8c22c7f1723951da4ab6d9c77691082f772299652"
+  },
+  "panelScore": {
+    "score": 2,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 1.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (15 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/graph_library.py|security|PriorGraphClient.history validates request.source only before calling the untrusted transport, then compares both the re",
+      "swarm/graph_library.py|security|PriorGraphClient.list_priors validates request.limit only before calling the untrusted transport, then re-reads request.",
+      "|correctness|swarm/graph_library.py PriorGraphClient.history re-reads request.source after transport.history(request) with no snapsho",
+      "|correctness|swarm/graph_library.py PriorGraphClient.list_priors re-reads request.limit after transport.list_priors(request) with no "
+    ],
+    "incumbentOnly": [
+      "swarm/graph_library.py|correctness|PriorGraphClient.history re-reads request.source after transport.history(request) with no snapshot or unmutated check. A",
+      "swarm/graph_library.py|correctness|PriorGraphClient.list_priors re-reads request.limit after transport.list_priors(request) with no snapshot or unmutated c",
+      "swarm/graph_library.py|security|PriorGraphClient.history re-reads request.source after transport.history(request) for both the response-source check and",
+      "swarm/graph_library.py|security|PriorGraphClient.list_priors re-reads request.limit after calling the untrusted transport, with no pre-transport snapsho",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time asserts t_big/max(t_small,1e-3)<9 using best-of-3/best-of-2 timings. "
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-193-c73a1a6a7d47",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

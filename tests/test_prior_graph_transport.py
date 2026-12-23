@@ -447,6 +447,29 @@ def test_transport_mutating_request_is_typed_e_contract():
         PriorGraphClient(Mutating()).find_nearest({"req": 1}, "s")
 
 
+def test_transport_mutating_list_limit_is_typed_e_contract():
+    shape = _shape("ok", ["req.spec"])
+    for mutated_limit in (10**9, -1, "3"):
+        class MutatingLimit:
+            def list_priors(self, request):
+                object.__setattr__(request, "limit", mutated_limit)
+                return PriorGraphListResponse(shapes=(shape,))
+        with pytest.raises(PriorGraphRecordError) as excinfo:
+            PriorGraphClient(MutatingLimit()).list_priors(PriorGraphListRequest(limit=1))
+        assert excinfo.value.code == ErrorCode.E_CONTRACT
+
+
+def test_transport_mutating_history_source_is_typed_e_contract():
+    shape = _shape("wrong", ["req.spec"])
+    class MutatingSource:
+        def history(self, request):
+            object.__setattr__(request, "source", "wrong")
+            return PriorGraphHistoryResponse(source="wrong", shapes=(shape,))
+    with pytest.raises(PriorGraphRecordError) as excinfo:
+        PriorGraphClient(MutatingSource()).history(PriorGraphHistoryRequest(source="ok"))
+    assert excinfo.value.code == ErrorCode.E_CONTRACT
+
+
 def test_find_nearest_uses_snapshot_when_caller_mix_mutates_during_transport():
     mix = {"req": 1}
     fixture = _fixture()
