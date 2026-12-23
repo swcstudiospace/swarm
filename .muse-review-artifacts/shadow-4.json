@@ -1,0 +1,294 @@
+{
+  "briefHash": "fdfb7b3a6845507ac9f7e22e60c3095c99eb3d0eb55d0ac8e290b2a6ebb01b30",
+  "verdict": {
+    "briefHash": "fdfb7b3a6845507ac9f7e22e60c3095c99eb3d0eb55d0ac8e290b2a6ebb01b30",
+    "repo": "swcstudiospace/swarm",
+    "pr": 193,
+    "headSha": "55f36480dd401b1fb59afb4216a998c1fa669605",
+    "round": 4,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "55f36480dd401b1fb59afb4216a998c1fa669605",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "size_band ints are unbounded on the strict seam: PriorGraphSimilarityRequest.__post_init__ and _check_similarity_request only check _band_range() does not raise, and _band_range accepts an int or (lo,",
+        "body": "size_band ints are unbounded on the strict seam: PriorGraphSimilarityRequest.__post_init__ and _check_similarity_request only check _band_range() does not raise, and _band_range accepts an int or (lo,hi) tuple of arbitrary-size ints without the _MAX_COUNT bound applied to every other count. _score then mixes that huge int band distance with floats, raising a bare OverflowError that no caller handling the documented typed SwarmError/E-INPUT contract expects.\n\nChain: 1. Attacker controls a similarity request size_band (wire/caller-supplied) such as 10**5000 or (0, 10**5000). 2. PriorGraphSimilarityRequest.__post_init__/_check_similarity_request call _band_range(size_band), which returns the huge int(s) without a _MAX_COUNT check (contrast _nonneg_int/_finite_nonneg_number bounding size/depth/counts at 10**9), so construction and the strict _check pass. 3. FixturePriorGraphTransport.similarity, PriorGraphClient._validated_ranked/find_nearest call _score(mix, lo, hi, shape), whose band penalty subtracts/compares the huge int and adds it to a float term. 4. Python raises OverflowError (int too large to convert to float) instead of PriorGraphInputError/E-INPUT. 5. A caller reasonably catching only SwarmError (the typed contract this seam advertises) crashes unhandled: DoS and a 500/error-path bypass, reachable entirely through the validated strict request surface that otherwise bounds attacker ints.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _outcome_bonus in the same diff was explicitly hardened with except (TypeError, ValueError, OverflowError) for huge-int float conversion, showing the authors treated bare OverflowError from huge ints as in-threat-model, while the size_band/_score path added in the same diff got no equivalent bound or catch; also _nonneg_int bounding size/depth at _MAX_COUNT=10**9 in record_to_shape\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798043230664,
+    "signature": "619bd8f218c38425baadedd4ef7d670c71cd1d323cbc4ae3415c1285fbf77656"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 3,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 6,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (8 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/graph_library.py|security|size_band ints are unbounded on the strict seam: PriorGraphSimilarityRequest.__post_init__ and _check_similarity_request"
+    ],
+    "incumbentOnly": [
+      "swarm/graph_library.py|correctness|PriorGraphClient.find_nearest() constructs a snapshot request (PriorGraphSimilarityRequest normalizes archetype_mix into",
+      "swarm/graph_library.py|correctness|PriorGraphClient.similarity() passes request.archetype_mix/request.size_band to _validated_ranked() after calling the un",
+      "swarm/graph_library.py|correctness|_normalize_mix(allow_any_iterable=True) used by find_template now caps mappings/sequences at _MAX_TRANSPORT_ITEMS (1000)",
+      "swarm/graph_library.py|correctness|find_template's new tie-break only compares shape.source on equal float score, whereas FixturePriorGraphTransport.simila",
+      "swarm/graph_library.py|security|PriorGraphClient.similarity re-reads request.archetype_mix after the transport returns, but that field is a mutable Coun",
+      "tests/test_redact.py|test-quality|The linear-time guard was weakened from a single-shot t<3.0s to best-of-3 t_big<5.0s after an untimed warm-up call, and "
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-193-55f36480dd40",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

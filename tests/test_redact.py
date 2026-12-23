@@ -1574,26 +1574,13 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
-        small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        # Warm up both sizes, then take the best of several runs: single-shot
-        # timings are dominated by first-run effects and load spikes.
-        redact_text(small)
+        # Single-shot guard: a quadratic scan of 1 MB takes minutes, so a
+        # 3.0s cap on one untimed-warmup-free run is both sensitive and safe.
+        started = time.perf_counter()
         out = redact_text(big)
-
-        def best_seconds(text, runs):
-            best = float("inf")
-            for _ in range(runs):
-                started = time.perf_counter()
-                redact_text(text)
-                best = min(best, time.perf_counter() - started)
-            return best
-
-        t_big = best_seconds(big, 3)
-        # Absolute budget only: a ratio vs the small input is flaky when
-        # best-of-3 t_small sits near the timer floor on a fast machine or
-        # the runner is loaded. A quadratic scan of 1 MB blows past 5.0s.
-        assert t_big < 5.0, (lead, unit, t_big)
+        t_big = time.perf_counter() - started
+        assert t_big < 3.0, (lead, unit, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

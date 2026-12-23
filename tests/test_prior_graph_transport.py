@@ -380,3 +380,54 @@ def test_oversized_shape_collections_refused_before_copying():
         with pytest.raises(PriorGraphRecordError) as excinfo:
             FixturePriorGraphTransport([shape])
         assert excinfo.value.code == ErrorCode.E_CONTRACT
+
+
+def test_transport_mutating_request_is_typed_e_contract():
+    shape = _shape("ok", ["req.spec"])
+    class Mutating:
+        def similarity(self, request):
+            object.__setattr__(request, "archetype_mix", {"bad key": 1})
+            object.__setattr__(request, "size_band", "no-such-band")
+            return PriorGraphSimilarityResponse(ranked=(PriorGraphSimilarity(shape=shape, score=0.6),))
+    with pytest.raises(PriorGraphRecordError) as excinfo:
+        PriorGraphClient(Mutating()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s"))
+    assert excinfo.value.code == ErrorCode.E_CONTRACT
+    with pytest.raises(PriorGraphRecordError):
+        PriorGraphClient(Mutating()).find_nearest({"req": 1}, "s")
+
+
+def test_find_nearest_uses_snapshot_when_caller_mix_mutates_during_transport():
+    mix = {"req": 1}
+    fixture = _fixture()
+    class MutatingCaller:
+        def similarity(self, request):
+            response = fixture.similarity(request)
+            mix["req"] = 99
+            mix["code"] = 5
+            return response
+    result = PriorGraphClient(MutatingCaller()).find_nearest(mix, "m")
+    assert result.found is True
+
+
+def test_find_template_legacy_contract_unbounded_and_unwrapped():
+    from swarm.graph_library import find_template
+    assert find_template({f"k{i}": 1 for i in range(1001)}, "s", []).found is False
+    assert find_template(["req"] * 1001, "s", []).found is False
+    with pytest.raises(ValueError):
+        find_template({"req": "not-a-number"}, "s", [])
+    with pytest.raises(TypeError):
+        find_template({"req": None}, "s", [])
+
+
+def test_find_template_full_shape_tie_break():
+    from swarm.graph_library import find_template
+    large = GraphShape(source="dup", size=5, archetypes=(("req", 1),), wave_sizes=(5,), depth=1)
+    small = GraphShape(source="dup", size=4, archetypes=(("req", 1),), wave_sizes=(4,), depth=1)
+    for shapes in ([large, small], [small, large]):
+        result = find_template({"req": 1}, "s", shapes)
+        assert result.shape is not None and result.shape.size == 4
+    wave_b = GraphShape(source="dup", size=4, archetypes=(("req", 1),), wave_sizes=(2,), depth=1)
+    wave_a = GraphShape(source="dup", size=4, archetypes=(("req", 1),), wave_sizes=(1,), depth=1)
+    for shapes in ([wave_b, wave_a], [wave_a, wave_b]):
+        result = find_template({"req": 1}, "s", shapes)
+        assert result.shape is not None and result.shape.wave_sizes == (1,)
