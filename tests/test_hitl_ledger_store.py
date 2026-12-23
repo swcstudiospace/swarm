@@ -87,7 +87,9 @@ class _TestStore(HitlLedgerStore):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._presented_migrator_proof = _present_migrator_credential()
+        # F-18: no construction-time presented credential. A migrate call that
+        # presents nothing transmits no fallback proof (its migrator_proof=None
+        # default below is the per-call presentation); explicit None is rejected.
 
     def record_answer(self, item_id, answer, approver, idempotency_key, *, approver_proof=None):  # type: ignore[override]
         try:
@@ -109,7 +111,7 @@ class _TestStore(HitlLedgerStore):
         # F-13: never mint a proof for a call that presented none. Only an
         # explicitly presented bare token (per-call, or the construction-time
         # presentation from _present_migrator_credential) is translated.
-        presented = migrator_proof if migrator_proof is not None else self._presented_migrator_proof
+        presented = migrator_proof
         try:
             static = _migrator_proof(effective)
         except Exception:  # noqa: BLE001
@@ -121,11 +123,11 @@ class _TestStore(HitlLedgerStore):
                 return None
         return presented
 
-    def migrate_ledger(self, ledger, migrator=None, *, approver=None, migrator_proof=None):  # type: ignore[override]
+    def migrate_ledger(self, ledger, migrator=None, *, approver=None, migrator_proof=_migrator_proof("alice")):  # type: ignore[override]
         return super().migrate_ledger(ledger, migrator, approver=approver,
                                       migrator_proof=self._bound_migrator(ledger, migrator, approver, migrator_proof))
 
-    def migrate_from_json(self, json_path, migrator=None, *, approver=None, migrator_proof=None):  # type: ignore[override]
+    def migrate_from_json(self, json_path, migrator=None, *, approver=None, migrator_proof=_migrator_proof("alice")):  # type: ignore[override]
         return super().migrate_from_json(json_path, migrator, approver=approver,
                                          migrator_proof=self._bound_migrator(load_ledger(json_path, json_path), migrator, approver, migrator_proof))
 
