@@ -623,6 +623,20 @@ class PhaseStateStore:
                             "ruling evidence is owned by apply_verdict/"
                             "transition_phase",
                             field="ruling_ref")
+                    # F44: forged debt/awaiting on a fresh pre-verdict row
+                    # would be inherited into a later verdict; verdict
+                    # payload is owner-supplied only (via apply_verdict).
+                    if state.get("debt"):
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot plant debt; verdict debt is "
+                            "owned by apply_verdict", field="debt")
+                    if state.get("awaiting") is not None:
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot plant awaiting; verdict "
+                            "awaiting is owned by apply_verdict",
+                            field="awaiting")
                 self._check_guards(verdict, state)
                 # F1: preserve any unflushed outbox payload — a raw put
                 # carries no new transition event of its own, so erasing
@@ -866,20 +880,23 @@ class PhaseStateStore:
                     if value == "human_needed" and "awaiting" not in fields:
                         raise SwarmError(ErrorCode.E_CONTRACT,
                                          "human_needed requires awaiting", field="awaiting")
-                    if not evidence_digest:
-                        ev = dict(nxt.get("evidence") or {})
-                        ev.pop("verifier_digest", None)
-                        nxt["evidence"] = ev
-                    if not ruling_ref:
-                        # F34: never inherit a stored ruling_ref into a
-                        # new verdict — it was issued for an earlier
-                        # transition (e.g. a hold exit to verification),
-                        # not this verdict, and _check_redelivery would
-                        # canonise it as this verdict's provenance.
-                        # Re-supply it explicitly to bind it here.
-                        ev = dict(nxt.get("evidence") or {})
-                        ev.pop("ruling_ref", None)
-                        nxt["evidence"] = ev
+                    # F44/F45: never inherit unsupplied verdict payload
+                    # from the pre-verdict row (planted debt/awaiting/
+                    # holds/extra evidence would be canonised into this
+                    # verdict and frozen by the verdict-parked fence).
+                    # Only payload supplied by THIS call survives.
+                    if "debt" not in fields:
+                        nxt["debt"] = []
+                    if "awaiting" not in fields:
+                        nxt["awaiting"] = None
+                    if "holds" not in fields:
+                        nxt["holds"] = []
+                    _ev = {}
+                    if evidence_digest:
+                        _ev["verifier_digest"] = evidence_digest
+                    if ruling_ref:
+                        _ev["ruling_ref"] = ruling_ref
+                    nxt["evidence"] = _ev
                     nxt["updated_at"] = _now()
                     self._check_guards(value, nxt)
                     guards = []
@@ -954,6 +971,25 @@ class PhaseStateStore:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              "redelivered ruling_ref does not match stored verdict evidence",
                              field="ruling_ref")
+        # F45: stored payload that was supplied at verdict time must be
+        # re-supplied (and match, per the loop below); unsupplied stored
+        # debt/awaiting/holds cannot be canonised by redelivery alone.
+        # Extra evidence keys beyond digest/ruling can never be
+        # re-supplied here, so their presence fails redelivery.
+        for _k in ("debt", "holds"):
+            if current.get(_k) and _k not in fields:
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 f"redelivery requires the stored {_k}",
+                                 field=_k)
+        if current.get("awaiting") is not None and "awaiting" not in fields:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "redelivery requires the stored awaiting",
+                             field="awaiting")
+        if set(stored) - {"verifier_digest", "ruling_ref"}:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "stored verdict evidence carries keys not "
+                             "supplied by the verdict writer",
+                             field="evidence")
         for key, val in fields.items():
             if current.get(key) != val:
                 raise SwarmError(ErrorCode.E_CONTRACT,

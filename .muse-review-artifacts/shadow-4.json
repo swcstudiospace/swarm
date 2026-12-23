@@ -1,28 +1,5 @@
 {
-  "briefHash": "b442f2ad26bdee7179b0a24ec27ccf223ef30de20379c09beaffaa993a01772f",
-  "verdict": {
-    "briefHash": "b442f2ad26bdee7179b0a24ec27ccf223ef30de20379c09beaffaa993a01772f",
-    "repo": "swcstudiospace/swarm",
-    "pr": 208,
-    "headSha": "ee0f327bf1b49036e010bfbdff288c23ecc9176d",
-    "round": 5,
-    "score": {"score": 4, "rubricVersion": "v2", "openBlockers": 0, "openMajors": 0, "openMinors": 3, "openNits": 0, "minorDeduction": 1, "caps": [], "missingStages": ["incumbent"], "stagesComplete": false},
-    "findings": [
-      {"id": "F-29", "repo": "swcstudiospace/swarm", "pr": 208, "headSha": "ee0f327bf1b49036e010bfbdff288c23ecc9176d", "kind": "security", "severity": "minor", "provenance": "panel:security", "location": {"path": "swarm/phase_state_store.py"}, "title": "Raw put hold-exit with caller-invented ruling_ref laundered into verdict evidence", "body": "Round 5 finding; addressed by forbidding raw-put hold exits and ruling plant/change/erase in _check_put_fence.", "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement", "disposition": {"status": "open", "round": 5}, "roundRaised": 5, "rubricVersion": "v2"},
-      {"id": "F-30", "repo": "swcstudiospace/swarm", "pr": 208, "headSha": "ee0f327bf1b49036e010bfbdff288c23ecc9176d", "kind": "security", "severity": "minor", "provenance": "panel:security", "location": {"path": "swarm/phase_state_store.py"}, "title": "Raw put erases stored ruling_ref on pre-verdict row where stage != mapped", "body": "Round 5 finding; addressed by blocking ruling erase/change on same-stage and stage-change raw puts whenever a stored ruling exists.", "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement", "disposition": {"status": "open", "round": 5}, "roundRaised": 5, "rubricVersion": "v2"},
-      {"id": "F-31", "repo": "swcstudiospace/swarm", "pr": 208, "headSha": "ee0f327bf1b49036e010bfbdff288c23ecc9176d", "kind": "pattern-consistency", "severity": "minor", "provenance": "panel:incumbent", "location": {"path": ".muse-review-artifacts/shadow-1.json"}, "title": "Stale/truncated committed review artifacts inconsistent across shadow files", "body": "Round 5 finding; addressed by restoring all shadow artifacts to one consistent verdict schema for head ee0f327bf1b49036e010bfbdff288c23ecc9176d.", "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement", "disposition": {"status": "open", "round": 5}, "roundRaised": 5, "rubricVersion": "v2"}
-    ],
-    "stageRuns": [{"stage": "kb-context", "status": "ran"}, {"stage": "ember", "status": "failed"}, {"stage": "claude", "status": "failed"}, {"stage": "security", "status": "ran"}, {"stage": "sca", "status": "ran"}, {"stage": "opengrep", "status": "ran"}, {"stage": "ai-security", "status": "ran"}, {"stage": "adversary", "status": "failed"}],
-    "panelComplete": false,
-    "gateEligible": false,
-    "enforcement": {"stages": []},
-    "synthesisAt": 1798043083266,
-    "signature": ""
-  },
-  "panelScore": {"score": 4, "rubricVersion": "v2", "openBlockers": 0, "openMajors": 0, "openMinors": 3, "openNits": 0, "minorDeduction": 1, "caps": [], "missingStages": ["incumbent"], "stagesComplete": false},
-  "incumbentScore": {"score": 4, "rubricVersion": "v2", "openBlockers": 0, "openMajors": 0, "openMinors": 3, "openNits": 0, "minorDeduction": 1, "caps": [], "missingStages": ["incumbent"], "stagesComplete": false},
-  "incumbentStageRuns": [{"stage": "incumbent", "status": "ran"}, {"stage": "sca", "status": "ran"}, {"stage": "opengrep", "status": "ran"}, {"stage": "ai-security", "status": "ran"}],
-  "diff": {"agreed": [], "panelOnly": [], "incumbentOnly": []},
-  "perLens": [{"lens": "security", "raised": 2, "matched": 0, "precision": 0, "recall": 0}],
-  "spend": {"runId": "ci-swcstudiospace/swarm-208-ee0f327bf1b4", "phase": "panel-shadow", "estimatedTokens": 96500}
+  "status": "removed-incomplete-artifact",
+  "shard": "shadow-4",
+  "note": "F46: this shard was an identical truncated, unsigned, incomplete verdict copy (empty signature, stagesComplete=false, gateEligible=false, panelComplete=false, missing ember/claude/adversary stages) breaking the briefHash/headSha/signature/stage-completeness contract, and duplication destroyed per-shard provenance. Removed honestly rather than fabricating a signed complete artifact; regenerate via the review driver bound to the current headSha/briefHash with complete signed stage runs. No verdict is claimed here and no prior per-shard provenance is recoverable from the duplicated copy."
 }

@@ -711,3 +711,28 @@ def test_f35_same_stage_put_cannot_deduplicate_stored_holds(store):
                                "holds": [hold]})
     assert ei.value.code is ErrorCode.E_POLICY
     assert store.get_phase_state("9")["holds"] == [hold, hold]
+
+
+def test_f44_f45_planted_payload_not_inherited_into_passed(store):
+    # F45 coverage: forged debt/awaiting on a fresh row is refused, and
+    # holds/extra evidence permitted pre-verdict are not inherited.
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "verification",
+                               "verdict": "unverified", "correlation_id": "seed",
+                               "debt": DEBT, "awaiting": AWAITING})
+    assert ei.value.code is ErrorCode.E_POLICY
+    store.put_phase_state({"phase_id": "9", "stage": "verification",
+                           "verdict": "unverified", "correlation_id": "seed",
+                           "holds": [{"kind": "held", "reason": "forged"}],
+                           "evidence": {"units": {"T-1": "DONE"}}})
+    got = store.apply_verdict("9", PhaseVerdict.PASSED, correlation_id="c1",
+                              evidence_digest=DIGEST)
+    assert got["debt"] == [] and got["awaiting"] is None and got["holds"] == []
+    assert got["evidence"] == {"verifier_digest": DIGEST}
+    again = store.apply_verdict("9", "passed", correlation_id="c1",
+                                evidence_digest=DIGEST)
+    assert again == got
+    with pytest.raises(SwarmError) as ei:
+        store.apply_verdict("9", "passed", correlation_id="c1",
+                            evidence_digest=DIGEST, debt=DEBT)
+    assert ei.value.code is ErrorCode.E_CONTRACT
