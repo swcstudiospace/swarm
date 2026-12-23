@@ -260,15 +260,17 @@ def approval_token(
     proof (and vice versa). When ``payload`` is given (the exact answer or ledger
     content digest being authorized) the token is ``"<exp>:<hmac>"`` bound to that
     payload and expiring at ``expires_at`` (default one hour): an observed proof
-    cannot be replayed for a different item, answer, or ledger. With no payload it
-    returns the legacy bare static HMAC, which stores no longer accept as a proof.
+    cannot be replayed for a different item, answer, or ledger. A payload is
+    required: bare static tokens (which look like proofs but bind nothing) are
+    no longer minted (F-49).
     """
     key = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
     # Match HitlLedgerStore._key(): strip + lowercase, so a proof minted with the
     # same mixed-case/padded key the store was given verifies (F-40).
     key = key.strip().lower()
     if payload is None and expires_at is None:
-        return _record_hash({"approver": approver.strip(), "purpose": purpose}, key)
+        raise ValueError(
+            "approval_token requires a payload-bound proof: bare static tokens are no longer minted")
     exp = int(time.time()) + _PROOF_TTL_SECONDS if expires_at is None else int(expires_at)
     mac = _record_hash(
         {"approver": approver.strip(), "purpose": purpose, "payload": payload, "exp": exp}, key)
@@ -661,6 +663,12 @@ class HitlLedgerStore:
                 f"{self.path}: external anchor stale for this store at seq {raw_ext['seq']} (rollback?)")
         ext = self._read_external_anchor_locked()
         if ext is None:
+            # Empty chain with a valid MACed genesis head (bootstrap crash
+            # between head and external writes) carries no history to roll
+            # back: tolerate the missing external anchor (F-47). Non-empty
+            # chains, and empty chains without that genesis head, fail closed.
+            if not records and self._read_head_anchor_locked() == (0, _GENESIS):
+                return
             if records or self._has_local_sidecar_locked():
                 raise HitlStoreCorruptError(
                     f"{self.path}: external anchor missing or stale (rollback?)")
@@ -713,13 +721,22 @@ class HitlLedgerStore:
         return obj
 
     def _check_recovery_target_locked(
-            self, seq: int, head: str, *, allow_init: tuple[int, str] | None = None) -> None:
+            self, seq: int, head: str, *, allow_init: tuple[int, str] | None = None,
+            lagging_ok: tuple[int, str] | None = None,
+            allow_missing_external: bool = False) -> None:
         # Never legitimise a rollback on a recovery path: if the external anchor
         # or the monotonic .init marker already records a later/different head,
         # restoring to (seq, head) and re-MACing anchors would erase that record.
+        # Lagging evidence is accepted only at exactly ``lagging_ok`` (the
+        # target's predecessor): any smaller seq with a divergent head is
+        # evidence of a rewritten history the target would erase (F-45).
         raw_ext = self._read_external_anchor_raw_locked()
         ext = raw_ext if (raw_ext is not None and self._external_anchor_is_current(raw_ext)) else None
-        if ext is None and (
+        if ext is None and not (
+            allow_missing_external and seq == 0 and head == _GENESIS
+            and not (raw_ext is not None and raw_ext["store"] == self._store_identity()
+                     and raw_ext["seq"] > 0)
+        ) and (
             self._has_local_sidecar_locked()
             or (raw_ext is not None and raw_ext["store"] == self._store_identity())
         ):
@@ -728,13 +745,15 @@ class HitlLedgerStore:
         # A stale anchor for this store (parent recreated) is still evidence:
         # never let recovery to an earlier target overwrite past it.
         evidence = raw_ext if (raw_ext is not None and raw_ext["store"] == self._store_identity()) else ext
-        if evidence is not None and (evidence["seq"] > seq or (evidence["seq"] == seq and evidence["head"] != head)):
+        if evidence is not None and (evidence["seq"], evidence["head"]) != (seq, head) \
+                and (evidence["seq"], evidence["head"]) != lagging_ok:
             raise HitlStoreCorruptError(
                 f"{self.path}: external anchor ahead of recovery target (rollback?)")
         init = self._read_init_locked()
         if init is not None and (init["seq"], init["head"]) == allow_init:
             pass  # the in-flight pending append itself; rolling it back is not erasing a committed record
-        elif init is not None and (init["seq"] > seq or (init["seq"] == seq and init["head"] != head)):
+        elif init is not None and (init["seq"], init["head"]) != (seq, head) \
+                and (init["seq"], init["head"]) != lagging_ok:
             raise HitlStoreCorruptError(f"{self.path}: init marker ahead of recovery target (rollback?)")
 
     def _genesis_mac(self) -> str:
@@ -887,9 +906,12 @@ class HitlLedgerStore:
             self._genesis_path, {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
 
     def _write_head_locked(self, seq: int, head: str) -> None:
+        # External anchor first (F-47): a crash before the local head lands
+        # leaves at most a seq-0 external (re-bootstrappable), never a local
+        # head with no external anchor bricking an empty fresh store.
+        self._write_external_anchor_locked(seq, head)
         self._atomic_write_json_locked(
             self._anchor_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
-        self._write_external_anchor_locked(seq, head)
 
     def _write_init_marker_locked(self, seq: int = 0, head: str = _GENESIS) -> None:
         # Monotonic: rewritten on every anchor advance so an emptied chain beside
@@ -908,28 +930,36 @@ class HitlLedgerStore:
             self._key())
 
     def _generation_locked(self) -> str:
-        # Random per-incarnation identity, planted at bootstrap (lazily on first
-        # pending mint for pre-existing stores) and never rewritten in place, so
-        # a marker captured in a previous incarnation at this path cannot verify
-        # after the store is reset/recreated with fresh anchors (F-41).
+        # Read-only (F-44): verification must never mint a generation, or a
+        # captured .pending could be legitimised by the very call checking it.
+        # Missing -> "" (any real pending MAC was computed over a planted gen).
         gen_path = self._generation_path
-        if gen_path.is_file():
-            try:
-                obj = json.loads(gen_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise HitlStoreCorruptError(f"{gen_path}: unreadable generation marker ({exc})") from exc
-            mac = obj.get("mac") if isinstance(obj, dict) else None
-            if (
-                not isinstance(obj, dict) or set(obj) != {"gen", "mac"}
-                or not isinstance(obj.get("gen"), str) or not obj["gen"]
-                or not _is_hex_digest(mac)
-                or not hmac.compare_digest(mac, self._generation_mac(obj["gen"]))
-            ):
-                raise HitlStoreCorruptError(f"{gen_path}: invalid generation marker (tampered?)")
-            return obj["gen"]
+        if not gen_path.is_file():
+            return ""
+        try:
+            obj = json.loads(gen_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HitlStoreCorruptError(f"{gen_path}: unreadable generation marker ({exc})") from exc
+        mac = obj.get("mac") if isinstance(obj, dict) else None
+        if (
+            not isinstance(obj, dict) or set(obj) != {"gen", "mac"}
+            or not isinstance(obj.get("gen"), str) or not obj["gen"]
+            or not _is_hex_digest(mac)
+            or not hmac.compare_digest(mac, self._generation_mac(obj["gen"]))
+        ):
+            raise HitlStoreCorruptError(f"{gen_path}: invalid generation marker (tampered?)")
+        return obj["gen"]
+
+    def _plant_generation_locked(self) -> str:
+        # Planted at bootstrap (and before the first append mint for legacy
+        # stores), never rewritten in place, so a marker captured in a
+        # previous incarnation at this path cannot verify after reset (F-44).
+        existing = self._generation_locked()
+        if existing:
+            return existing
         generation = secrets.token_hex(16)
         self._atomic_write_json_locked(
-            gen_path, {"gen": generation, "mac": self._generation_mac(generation)})
+            self._generation_path, {"gen": generation, "mac": self._generation_mac(generation)})
         return generation
 
     def _pending_mac(self, seq: int, head: str, prev_hash: str, start: int) -> str:
@@ -1039,6 +1069,12 @@ class HitlLedgerStore:
             anchor_seq, anchor_head = anchor
             if anchor_seq == 0:
                 self._check_recovery_target_locked(0, _GENESIS)
+                # F-48: never truncate a non-empty corrupt file on a seq-0 head
+                # alone; require current external evidence at genesis seq 0.
+                _ext0 = self._read_external_anchor_locked()
+                if _ext0 is None or (_ext0["seq"], _ext0["head"]) != (0, _GENESIS):
+                    raise HitlStoreCorruptError(
+                        f"{self.path}: external anchor missing for genesis recovery (rollback?)")
                 self._check_anchor_locked([])
                 fh.truncate(0)
                 fh.seek(0)
@@ -1077,7 +1113,7 @@ class HitlLedgerStore:
         # may be a transplanted record chained onto a sibling store's head.
         # A genuine crashed append left a MAC-valid pending marker instead.
         if not records and self._anchor_matches_locked([]):
-            self._check_recovery_target_locked(0, _GENESIS)
+            self._check_recovery_target_locked(0, _GENESIS, allow_missing_external=True)
             self._write_init_marker_locked(0, _GENESIS)
             self._write_head_locked(0, _GENESIS)
             return
@@ -1130,6 +1166,16 @@ class HitlLedgerStore:
                                  self._authorized_approvers())
             except HitlStoreCorruptError:
                 raise
+            # F-46: fail-closed validation BEFORE any destructive truncate.
+            _prefix_head = records[-1].hash if records else _GENESIS
+            if len(records) != obj["seq"] - 1 or _prefix_head != obj["prev_hash"]:
+                raise HitlStoreCorruptError(
+                    f"{self.path}: pending prefix desynchronised from pending append (tampered?)")
+            self._check_recovery_target_locked(
+                len(records), _prefix_head, allow_init=(obj["seq"], obj["head"]),
+                lagging_ok=((len(records) - 1,
+                             records[-2].hash if len(records) >= 2 else _GENESIS)
+                            if records else None))
             fh.truncate(obj["start"])
             fh.seek(obj["start"])
             fh.flush()
@@ -1146,7 +1192,8 @@ class HitlLedgerStore:
             if actual_start != obj["start"]:
                 raise HitlStoreCorruptError(
                     f"{self.path}: pending record offset desynchronised from pending append (tampered?)")
-            self._check_recovery_target_locked(obj["seq"], obj["head"])
+            self._check_recovery_target_locked(
+                obj["seq"], obj["head"], lagging_ok=(obj["seq"] - 1, obj["prev_hash"]))
             _allowed = {(obj["seq"] - 1, obj["prev_hash"]), (obj["seq"], obj["head"])}
             _init = self._read_init_locked()
             if _init is not None and (_init["seq"], _init["head"]) not in _allowed:
@@ -1163,7 +1210,10 @@ class HitlLedgerStore:
                 or (not records and obj["prev_hash"] == _GENESIS)):
             self._check_recovery_target_locked(
                 len(records), records[-1].hash if records else _GENESIS,
-                allow_init=(obj["seq"], obj["head"]))
+                allow_init=(obj["seq"], obj["head"]),
+                lagging_ok=((len(records) - 1,
+                             records[-2].hash if len(records) >= 2 else _GENESIS)
+                            if records else None))
             if records:
                 self._write_anchor_locked(records[-1])
             else:
@@ -1185,9 +1235,11 @@ class HitlLedgerStore:
 
     # -- locking / IO primitives (join_ledger pattern: flock the data file itself) --
     def _bootstrap_locked(self) -> None:
-        # Head first: a crash after it still verifies as an empty chain (the genesis
-        # marker is re-planted by the first append), while genesis-only is reserved
-        # for rollback detection.
+        # Generation first (F-44): planted before any append can mint a pending.
+        self._plant_generation_locked()
+        # Head next (external before local, F-47): a crash after it still
+        # verifies as an empty chain (the genesis marker is re-planted by the
+        # first append), while genesis-only is reserved for rollback detection.
         self._write_head_locked(0, _GENESIS)
         self._write_genesis_marker_locked()
         # Last: a crash before .init lands still verifies (empty genesis chain,
@@ -1267,7 +1319,11 @@ class HitlLedgerStore:
                     # parent was recreated must fail closed here, not be
                     # overwritten by bootstrapping a fresh genesis store.
                     ext = self._read_external_anchor_raw_locked()
-                    if ext is not None and (
+                    if ext is not None and not (
+                        ext["store"] == self._store_identity()
+                        and ext["seq"] == 0 and ext["head"] == _GENESIS
+                        and self._external_anchor_is_current(ext)
+                    ) and (
                         ext["store"] == self._store_identity()
                         or not (ext["seq"] == 0 and ext["head"] == _GENESIS)
                     ):
@@ -1312,6 +1368,7 @@ class HitlLedgerStore:
         try:
             # Intent marker first: a crash after this point is recoverable by
             # _recover_pending_locked instead of bricking the store on desync.
+            self._plant_generation_locked()  # before any pending mint (F-44)
             self._atomic_write_json_locked(self._pending_path, {
                 "seq": seq, "head": record.hash, "prev_hash": prev_hash, "start": start,
                 "mac": self._pending_mac(seq, record.hash, prev_hash, start)})

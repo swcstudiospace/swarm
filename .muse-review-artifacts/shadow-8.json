@@ -1,0 +1,371 @@
+{
+  "briefHash": "3aa8f78122032a9e3c5d7655ec3f408e53d012312e38175d933329f38e8710eb",
+  "verdict": {
+    "briefHash": "3aa8f78122032a9e3c5d7655ec3f408e53d012312e38175d933329f38e8710eb",
+    "repo": "swcstudiospace/swarm",
+    "pr": 189,
+    "headSha": "12f4256e156c2d01269d626eb372e32d59d0a150",
+    "round": 8,
+    "score": {
+      "score": 1,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 3,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "12f4256e156c2d01269d626eb372e32d59d0a150",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _recover_pending_locked: the torn-append branch truncates the file at pending start before _check_recovery_target_locked runs, so a stale MAC-valid pending combined with lat",
+        "body": "swarm/hitl_ledger_store.py _recover_pending_locked: the torn-append branch truncates the file at pending start before _check_recovery_target_locked runs, so a stale MAC-valid pending combined with later corruption destroys committed records after start before the external/init-ahead fail-closed check can reject recovery.",
+        "disposition": {
+          "status": "open",
+          "round": 8
+        },
+        "roundRaised": 8,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "12f4256e156c2d01269d626eb372e32d59d0a150",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _bootstrap_locked/_write_head_locked/_check_external_anchor_locked: a crash after the local seq-0 .head write but before the external anchor write leaves an empty chain with",
+        "body": "swarm/hitl_ledger_store.py _bootstrap_locked/_write_head_locked/_check_external_anchor_locked: a crash after the local seq-0 .head write but before the external anchor write leaves an empty chain with a local sidecar and no external anchor, which _check_external_anchor_locked rejects on every read, bricking the empty store despite the bootstrap comment claiming this crash still verifies.",
+        "disposition": {
+          "status": "open",
+          "round": 8
+        },
+        "roundRaised": 8,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "12f4256e156c2d01269d626eb372e32d59d0a150",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": ".muse-review-artifacts/shadow-6.json and shadow-7.json add non-superseded score/signature verdicts bound to old heads b2196a678af2 and f17a92880898, while shadow-1..5 in the same diff are superseded e",
+        "body": ".muse-review-artifacts/shadow-6.json and shadow-7.json add non-superseded score/signature verdicts bound to old heads b2196a678af2 and f17a92880898, while shadow-1..5 in the same diff are superseded expressly because stale-head artifacts must not be consumed; neither verdict matches reviewed head 12f4256e156c and they carry conflicting scores.",
+        "disposition": {
+          "status": "open",
+          "round": 8
+        },
+        "roundRaised": 8,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "12f4256e156c2d01269d626eb372e32d59d0a150",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "In _recover_pending_locked, the torn-append branch truncates the data file at the pending start offset before any _check_recovery_target_locked call. A stale MAC-valid pending marker captured during a",
+        "body": "In _recover_pending_locked, the torn-append branch truncates the data file at the pending start offset before any _check_recovery_target_locked call. A stale MAC-valid pending marker captured during an earlier append in the same incarnation (pending MACs are bound to generation/file/parent, all unchanged for the live file) plus a corrupted later byte therefore destroys committed records irreversibly; the external/init-ahead check that would fail closed only runs after the truncation, so detection comes after destruction.\n\nChain: 1) Attacker with store-directory watch/write access (no signing key) captures the transient .pending file during a legitimate append (e.g. seq=1, start=0) — it exists between the record write and anchor advance/clear. 2) After the store accumulates committed records and the external anchor advances beyond seq 1, attacker flips a byte in a later record (or appends a torn partial line) so full _parse fails, and re-plants the captured pending. 3) Next locked read enters _recover_pending_locked: pending MAC verifies (same path, generation, parent and file identity), full parse fails, prefix data[:start] parses, and fh.truncate(start) executes with no recovery-target check. 4) Only then does the seq-1 rollback branch call _check_recovery_target_locked, which raises because the external anchor is ahead — but the file is already truncated to 0, so all committed history is destroyed and the store stays bricked.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: the anchor_seq==0 branch of _recover_without_valid_pending_locked calls _check_recovery_target_locked and _check_anchor_locked before truncating, showing the intended fail-closed-before-destroy order that the valid-pending torn branch omits\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 8
+        },
+        "roundRaised": 8,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "12f4256e156c2d01269d626eb372e32d59d0a150",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "_generation_locked lazily mints a generation and _pending_mac binds it, but _bootstrap_locked never rotates the generation and neither _has_local_sidecar_locked nor the _locked bootstrap condition tre",
+        "body": "_generation_locked lazily mints a generation and _pending_mac binds it, but _bootstrap_locked never rotates the generation and neither _has_local_sidecar_locked nor the _locked bootstrap condition treats a surviving .gen file as prior-incarnation evidence. A reset that deletes the JSONL, .head/.init/.genesis/.pending and the external anchor but leaves .gen therefore keeps the previous incarnation's generation identity in the new store; combined with data-file inode reuse, a captured pending marker from the old incarnation verifies again.\n\nChain: 1) During incarnation 1 at path P, attacker with directory write/watch access captures a transient .pending plus its record line N; the pending MAC binds (path, seq, head, prev_hash, start, parent dev+ino, file dev+ino, generation). 2) Attacker deletes the JSONL and all sidecars except .gen, and deletes the external anchor (required, otherwise bootstrap is blocked by the seq>0 raw anchor check), leaving the old generation planted. 3) Attacker recreates the data file (hoping for inode reuse of the just-freed inode) and the legitimate deterministic re-migration recreates identical records 1..N-1 at identical offsets; bootstrap does not rotate .gen, so the generation term is unchanged. 4) Attacker appends captured record N and plants the captured .pending. 5) If the file inode was reused, _pending_mac verifies in full, actual_start matches, init/external anchors lag at N-1 which the landed branch explicitly allows, and _write_anchor_locked re-anchors the resurrected record; ledger_view folds it as the winner.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: _has_local_sidecar_locked checks only .init/.head/.genesis and the _locked bootstrap guard checks only .head/.genesis/.pending/.init — _generation_path is omitted from both, and _bootstrap_locked writes head/genesis/init but never a fresh generation\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 8
+        },
+        "roundRaised": 8,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 2 confidence 0.82"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798045747478,
+    "signature": "29d6d445bc7ed5cf47aa21b84a91727ca263fbe930cac8907774c7c46e1b8668"
+  },
+  "panelScore": {
+    "score": 1,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 3,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 3,
+    "openMinors": 8,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (13 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/hitl_ledger_store.py|security|In _recover_pending_locked, the torn-append branch truncates the data file at the pending start offset before any _check",
+      "swarm/hitl_ledger_store.py|security|_generation_locked lazily mints a generation and _pending_mac binds it, but _bootstrap_locked never rotates the generati",
+      "|correctness|.muse-review-artifacts/shadow-6.json and shadow-7.json add non-superseded score/signature verdicts bound to old heads b2",
+      "|correctness|swarm/hitl_ledger_store.py _bootstrap_locked/_write_head_locked/_check_external_anchor_locked: a crash after the local s",
+      "|correctness|swarm/hitl_ledger_store.py _recover_pending_locked: the torn-append branch truncates the file at pending start before _c"
+    ],
+    "incumbentOnly": [
+      "scripts/ts/orch_scorecard_v2.ts|correctness|orch_scorecard_v2.ts: thrownExitCode accepts status/exitCode/exit_code 0 from a thrown error object and process.exit(0),",
+      "scripts/ts/orch_scorecard_v2.ts|security|describe() JSON.stringify(err) can leak secrets/stack-adjacent fields (tokens, env objects thrown by dependencies) into ",
+      "swarm/hitl_ledger_store.py|correctness|In _recover_without_valid_pending_locked anchor_seq==0 branch: _check_recovery_target_locked(0,_GENESIS) then _check_anc",
+      "swarm/hitl_ledger_store.py|correctness|_bootstrap_locked writes .head (seq0) via _write_head_locked which also writes external anchor, then genesis, then init.",
+      "swarm/hitl_ledger_store.py|correctness|_recover_pending_locked torn-append branch truncates at obj[start] BEFORE _check_recovery_target_locked runs (truncate/f",
+      "swarm/hitl_ledger_store.py|security|Cross-incarnation .pending replay bypasses the F-41 generation/file-identity binding: _pending_mac trusts _generation_lo",
+      "swarm/hitl_ledger_store.py|security|_check_recovery_target_locked evidence check rejects evidence seq>target or same-seq different head, but allows evidence",
+      "swarm/hitl_ledger_store.py|security|_pending_mac binds generation via _generation_locked(), which lazily CREATES a fresh generation file when missing. A cap",
+      "swarm/hitl_ledger_store.py|security|approval_token strips/lowers a bytes signing_key via key.strip().lower() but HitlLedgerStore._key() also lowers; _verify",
+      "tests/test_hitl_ledger_store.py|test-quality|_TestStore in tests/test_hitl_ledger_store.py translates missing/static proofs into valid bound proofs automatically, so",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time warm-up calls redact_text(small) untimed then times big with only 3.0"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-189-12f4256e156c",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

@@ -15,14 +15,10 @@ function describe(err: unknown): string {
     if (typeof e.code === "string" && e.code) {
       return e.code;
     }
-    try {
-      const s = JSON.stringify(err);
-      if (s && s !== "{}" && s !== "[]") {
-        return s;
-      }
-    } catch {
-      // Circular/unserialisable: fall through to a non-lossy placeholder.
+    if (typeof e.name === "string" && e.name) {
+      return e.name;
     }
+    // F-53: never serialise arbitrary thrown objects (may carry tokens/env).
     try {
       const keys = Object.keys(err);
       if (keys.length > 0) {
@@ -44,7 +40,9 @@ function thrownExitCode(err: unknown): number | undefined {
   const e = err as Record<string, unknown>;
   for (const key of ["status", "exitCode", "exit_code"]) {
     const v = e[key];
-    if (Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 255) {
+    // F-52: a thrown 0 is ambiguous (e.g. HTTP-like objects) and must not
+    // mask the failure as success; only non-zero codes are honoured.
+    if (Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 255) {
       return v as number;
     }
   }

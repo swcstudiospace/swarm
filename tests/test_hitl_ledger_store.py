@@ -21,7 +21,10 @@ from swarm.hitl_ledger_store import (
     approval_token,
     migrator_token,
     parity_report,
+    _APPROVER_PURPOSE,
+    _MIGRATOR_PURPOSE,
     _ledger_content_digest,
+    _record_hash,
 )
 
 
@@ -31,11 +34,15 @@ _APPROVERS = {"alice", "bob", "tester", "approver", "mallory"}
 
 
 def _proof(name: str) -> str:
-    return approval_token(_KEY, name)
+    # Bare static value for _TestStore translation / raw-store rejection tests
+    # only; the public approval_token no longer mints bare tokens (F-49).
+    return _record_hash({"approver": name.strip(), "purpose": _APPROVER_PURPOSE},
+                        _KEY.strip().lower().encode())
 
 
 def _migrator_proof(name: str) -> str:
-    return migrator_token(_KEY, name)
+    return _record_hash({"approver": name.strip(), "purpose": _MIGRATOR_PURPOSE},
+                        _KEY.strip().lower().encode())
 
 
 def _bound_proof(name: str, item_id: str, answer: str, key: str, store: str | None = None) -> str:
@@ -68,7 +75,7 @@ class _TestStore(HitlLedgerStore):
 
     def record_answer(self, item_id, answer, approver, idempotency_key, *, approver_proof=None):  # type: ignore[override]
         try:
-            static = approval_token(_KEY, approver) if isinstance(approver, str) else None
+            static = _proof(approver) if isinstance(approver, str) else None
         except Exception:  # noqa: BLE001 - let the store raise its typed error
             static = None
         if static is not None and approver_proof == static:
@@ -84,7 +91,7 @@ class _TestStore(HitlLedgerStore):
     def _bound_migrator(self, ledger, migrator, approver, migrator_proof):
         effective = (migrator or approver or self._explicit_migrator or "alice").strip()
         try:
-            static = migrator_token(_KEY, effective)
+            static = _migrator_proof(effective)
         except Exception:  # noqa: BLE001
             static = None
         if migrator_proof is None or (static is not None and migrator_proof == static):
@@ -114,8 +121,12 @@ def test_migration_parity_with_file_ledger(tmp_path: Path):
     ledger = default_ledger()
     json_path = tmp_path / "HITL_DECISIONS.json"
     save_json(ledger, json_path)
-    store = _store(tmp_path)
-    written = store.migrate_from_json(json_path)
+    # F-51: raw store with an explicit bound proof (no _TestStore translation).
+    store = HitlLedgerStore(
+        tmp_path / "hitl.jsonl", signing_key=_KEY,
+        authorized_approvers=_APPROVERS, migrator="alice")
+    proof = _bound_migrator_proof("alice", ledger, store=_store_id(tmp_path / "hitl.jsonl"))
+    written = store.migrate_from_json(json_path, migrator="alice", migrator_proof=proof)
     assert written == len(ledger.items) + 1  # one item record each + one gates record
     report = parity_report(ledger, store)
     assert report.equal
@@ -123,7 +134,7 @@ def test_migration_parity_with_file_ledger(tmp_path: Path):
     for phase in ledger.phase_blockers:
         assert open_blocking_ids(store.ledger_view(), phase) == open_blocking_ids(ledger, phase)
     # Idempotent: a second migration appends nothing.
-    assert store.migrate_from_json(json_path) == 0
+    assert store.migrate_from_json(json_path, migrator="alice", migrator_proof=proof) == 0
     assert len(store.records()) == written
 
 
