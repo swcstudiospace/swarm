@@ -207,7 +207,7 @@ def approval_token(signing_key: str | bytes, approver: str) -> str:
     token issued by one) can produce it; knowing the approver's name is not enough.
     """
     key = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
-    return _record_hash({"approver": approver.strip(), "purpose": "hitl-approval-token"}, key)
+    return _record_hash({"approver": approver.strip(), "purpose": "hitl-approval-token"}, key.strip())
 
 
 def _attestation(key: bytes, actor: str, payload: dict[str, Any]) -> str:
@@ -474,7 +474,7 @@ class HitlLedgerStore:
             raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: HITL ledger signing key missing, too "
                 f"short (<{_MIN_KEY_LEN} bytes), or a known weak/public value "
                 "(pass signing_key or set SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY to a strong secret)")
-        return raw
+        return stripped
 
     def _authorized_approvers(self) -> frozenset[str]:
         if self._explicit_approvers is not None:

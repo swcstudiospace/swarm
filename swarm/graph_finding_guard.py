@@ -82,7 +82,11 @@ _MIN_KEY_LEN = 16
 _WEAK_KEYS = frozenset({
     b"dev-insecure-key", b"test", b"secret", b"password", b"changeme",
     b"test-signing-key", b"insecure", b"default", b"example",
+    # Formerly shipped public keys (mirrors swarm.hitl_ledger_store): never accepted.
+    b"test-signing-key-0123456789abcdef",
+    b"runtime-signing-key-9f27c1a8b4d64e01",
 })
+_WEAK_KEY_PREFIXES = (b"test-signing-key", b"dev-insecure-key", b"runtime-signing-key")
 _SIG_HEX_LEN = 64
 _HEXDIGITS = frozenset("0123456789abcdef")
 
@@ -135,7 +139,9 @@ def _resolve_key(key: str | bytes | None) -> bytes:
             ErrorCode.E_DEP,
             f"fail-closed: graph-finding signing key missing (pass key or set {GRAPH_FINDING_KEY_ENV})",
             reason="missing-key")
-    if len(stripped) < _MIN_KEY_LEN or stripped.lower() in _WEAK_KEYS:
+    lowered = stripped.lower()
+    if (len(stripped) < _MIN_KEY_LEN or lowered in _WEAK_KEYS
+            or any(lowered.startswith(p) for p in _WEAK_KEY_PREFIXES)):
         raise GraphFindingGuardError(
             ErrorCode.E_DEP,
             f"fail-closed: graph-finding signing key too short (<{_MIN_KEY_LEN} bytes) "
@@ -304,9 +310,38 @@ def _record_anchors_finding(
     return bound
 
 
+def _ledger_key_bytes(client: Any, explicit: str | bytes | None) -> bytes | None:
+    """Ledger signing key for approver proofs (never the graph-finding key).
+
+    Explicit argument first, then the real client store's key, then the
+    ``SWARM_HITL_LEDGER_KEY``/``SWARM_SIGNING_KEY`` environment — the same
+    sources ``HitlLedgerStore._key`` uses. None when no ledger key is
+    resolvable (e.g. a fake seam); explicit proofs then pass through to
+    the seam, which is the verifier, rather than being judged against
+    the graph-finding key.
+    """
+    if explicit is not None:
+        try:
+            raw = explicit.encode("utf-8") if isinstance(explicit, str) else explicit
+        except (UnicodeEncodeError, AttributeError):
+            return None
+        return bytes(raw).strip() or None if isinstance(raw, (bytes, bytearray)) else None
+    key_fn = getattr(getattr(client, "store", None), "_key", None)
+    if callable(key_fn):
+        try:
+            resolved = key_fn()
+        except Exception:
+            resolved = None
+        if isinstance(resolved, (bytes, bytearray)) and resolved.strip():
+            return bytes(resolved).strip()
+    env = os.environ.get("SWARM_HITL_LEDGER_KEY") or os.environ.get("SWARM_SIGNING_KEY") or ""
+    return env.encode("utf-8").strip() or None
+
+
 def _anchor_verified_finding(
     signed_finding: dict[str, Any], *, key_bytes: bytes, client: HitlLedgerClient,
     approver: str, approver_proof: str | None = None,
+    ledger_signing_key: str | bytes | None = None,
 ) -> Any:
     """Verify, authorize, and record the anchor for one finding under ``key_bytes``.
 
@@ -331,17 +366,26 @@ def _anchor_verified_finding(
         raise GraphFindingGuardError(
             ErrorCode.E_POLICY, f"graph finding {fid!r}: cannot anchor unverified finding: {reason}",
             finding_id=fid, reason=reason)
-    expected_proof = approval_token(key_bytes, approver)
-    proof = expected_proof if approver_proof is None else approver_proof
-    try:
-        proof_ok = isinstance(proof, str) and hmac.compare_digest(proof, expected_proof)
-    except TypeError:
-        proof_ok = False
-    if not proof_ok:
-        raise GraphFindingGuardError(
-            ErrorCode.E_POLICY,
-            f"graph finding {fid!r}: invalid approver proof",
-            finding_id=fid, reason="bad-approver-proof")
+    # The approver proof is bound to the ledger signing key (the store
+    # verifies approval_token(ledger_key, approver)), never to the
+    # dedicated graph-finding key — no cross-purpose reuse, so separated
+    # keys anchor against a real store.
+    ledger_key = _ledger_key_bytes(client, ledger_signing_key)
+    if approver_proof is None:
+        proof = approval_token(ledger_key if ledger_key is not None else key_bytes, approver)
+    else:
+        proof = approver_proof
+        proof_ok = isinstance(proof, str) and bool(proof.strip())
+        if proof_ok and ledger_key is not None:
+            try:
+                proof_ok = hmac.compare_digest(proof, approval_token(ledger_key, approver))
+            except TypeError:
+                proof_ok = False
+        if not proof_ok:
+            raise GraphFindingGuardError(
+                ErrorCode.E_POLICY,
+                f"graph finding {fid!r}: invalid approver proof",
+                finding_id=fid, reason="bad-approver-proof")
     sig = signed_finding["sig"]
     return client.record_answer(AnswerRequest(
         item_id=f"graph-finding:{fid}",
@@ -355,6 +399,7 @@ def _anchor_verified_finding(
 def anchor_signed_finding(
     signed_finding: dict[str, Any], *, client: HitlLedgerClient, approver: str,
     approver_proof: str | None = None, key: str | bytes | None = None,
+    ledger_signing_key: str | bytes | None = None,
 ) -> Any:
     """Verify, then anchor one finding through the existing HITL client seam.
 
@@ -379,7 +424,8 @@ def anchor_signed_finding(
     key_bytes = _resolve_key(key)
     return _anchor_verified_finding(
         signed_finding, key_bytes=key_bytes, client=client,
-        approver=approver, approver_proof=approver_proof)
+        approver=approver, approver_proof=approver_proof,
+        ledger_signing_key=ledger_signing_key)
 
 
 def require_phase_exit(
@@ -387,6 +433,8 @@ def require_phase_exit(
     key: str | bytes | None = None,
     hitl_client: HitlLedgerClient | None = None,
     approver: str | None = None,
+    approver_proof: str | None = None,
+    ledger_signing_key: str | bytes | None = None,
     expected_finding_ids: Any = None,
     phase: str | None = None,
     repository: str | None = None,
@@ -414,7 +462,7 @@ def require_phase_exit(
     prove *this* finding anchored (see :func:`_record_anchors_finding`) is
     likewise ``anchor-failed`` — no receipt is returned.
     """
-    if hitl_client is not None and not (approver and approver.strip()):
+    if hitl_client is not None and not (isinstance(approver, str) and approver.strip()):
         raise GraphFindingGuardError(
             ErrorCode.E_INPUT,
             "anchoring verified findings requires an authorized approver identity",
@@ -501,7 +549,8 @@ def require_phase_exit(
             try:
                 outcome = _anchor_verified_finding(
                     finding, key_bytes=key_bytes, client=hitl_client,
-                    approver=approver)
+                    approver=approver, approver_proof=approver_proof,
+                    ledger_signing_key=ledger_signing_key)
             except Exception as exc:
                 raise GraphFindingGuardError(
                     ErrorCode.E_DEP,

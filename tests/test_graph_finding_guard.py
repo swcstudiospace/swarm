@@ -292,7 +292,8 @@ def test_anchor_signed_finding_validates_approver_and_generates_proof():
     assert client.requests[0].approver_proof
     with pytest.raises(GraphFindingGuardError) as excinfo:
         anchor_signed_finding(signed, client=client, approver="alice",
-                              approver_proof="bogus-proof", key=_KEY)
+                              approver_proof="bogus-proof", key=_KEY,
+                              ledger_signing_key=b"ledger-ephemeral-key-0123456789")
     assert excinfo.value.reason == "bad-approver-proof"
     assert len(client.requests) == 1
 
@@ -323,3 +324,41 @@ def test_idempotency_key_uses_full_signature_and_distinguishes_resigned():
     assert keys[1] == f"graph-finding:GQ-1:{resigned['sig']}"
     assert keys[0] != keys[1]
     assert keys[2] == keys[0]
+
+
+def test_formerly_shipped_public_keys_rejected():
+    for weak in (b"test-signing-key-0123456789abcdef", b"runtime-signing-key-9f27c1a8b4d64e01",
+                 b"test-signing-key-deadbeefcafe1234", b"runtime-signing-key-0123456789abcdef"):
+        with pytest.raises(GraphFindingGuardError) as excinfo:
+            sign_finding(_finding(), key=weak)
+        assert excinfo.value.reason == "weak-key"
+
+
+def test_non_string_approver_is_typed_error_not_attribute_error():
+    signed = sign_finding(_finding(), key=_KEY)
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        require_phase_exit([signed], key=_KEY, hitl_client=_FakeHitlClient(), approver=123)  # type: ignore[arg-type]
+    assert excinfo.value.reason == "missing-approver"
+
+
+def test_anchoring_with_separated_ledger_key(tmp_path):
+    from swarm.hitl_ledger_store import HitlLedgerStore, approval_token
+
+    ledger_key = b"ledger-ephemeral-key-0123456789"
+    assert ledger_key != _KEY
+    signed = sign_finding(_finding(), key=_KEY)
+    client = _FakeHitlClient()
+    receipt = require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice",
+                                 ledger_signing_key=ledger_key)
+    assert receipt.anchored is True
+    assert client.requests[0].approver_proof == approval_token(ledger_key, "alice")
+    assert client.requests[0].approver_proof != approval_token(_KEY, "alice")
+    # Caller-supplied proof minted under the ledger key also anchors.
+    client2 = _FakeHitlClient()
+    anchor_signed_finding(signed, client=client2, approver="alice", key=_KEY,
+                          approver_proof=approval_token(ledger_key, "alice"))
+    assert len(client2.requests) == 1
+    # Padded ledger keys are the same key in the store and in tokens.
+    store = HitlLedgerStore(tmp_path / "ledger.jsonl", signing_key=b"  " + ledger_key + b"\n")
+    assert store._key() == ledger_key
+    assert approval_token(b"  " + ledger_key + b"\n", "alice") == approval_token(ledger_key, "alice")

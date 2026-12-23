@@ -1,19 +1,19 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "44ba65937fe55a6cd9c654d3a383ab87139ccffe8de62b5d58fa2d4314e4fbc2",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "44ba65937fe55a6cd9c654d3a383ab87139ccffe8de62b5d58fa2d4314e4fbc2",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 202,
+    "headSha": "04b439532a3ac712b7121d7d499d5b2e530dd275",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +22,34 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 202,
+        "headSha": "04b439532a3ac712b7121d7d499d5b2e530dd275",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_finding_guard.py"
+        },
+        "title": "The graph-finding key is forced into cross-purpose reuse as the HITL approver credential key, defeating the stated dedicated-key separation. _anchor_verified_finding mints approval_token(graph_key, ap",
+        "body": "The graph-finding key is forced into cross-purpose reuse as the HITL approver credential key, defeating the stated dedicated-key separation. _anchor_verified_finding mints approval_token(graph_key, approver) for any caller-supplied approver string and hands it to the client in AnswerRequest.approver_proof, while HitlLedgerStore.record_answer/migrate_ledger verify that proof against approval_token(store_signing_key, approver). Legitimate anchoring through the real store therefore only works when SWARM_GRAPH_FINDING_KEY equals the ledger signing key (SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY) — the same secret that also roots ledger record hashes, attestations, and head/genesis MACs. A principal trusted only to sign findings (or to invoke sign/anchor helpers, which resolve the key from the environment and auto-generate the proof) can thus mint a valid proof for an arbitrary allowlisted approver without possessing the approver's credential or even knowing the key value (capture it from a client object they supply).\n\nChain: 1) Attacker who can produce/invoke graph-finding signing (worker-side access to sign_finding/require_phase_exit with env-resolved SWARM_GRAPH_FINDING_KEY) calls anchor_signed_finding or require_phase_exit with approver='<victim allowlisted approver>' and an attacker-controlled client. 2) _anchor_verified_finding computes expected_proof=approval_token(graph_key_bytes, approver) and passes it in AnswerRequest.approver_proof to that client — a token-minting oracle for any approver name, with no approver authentication in the guard itself. 3) Because the real HitlLedgerClient forwards to HitlLedgerStore.record_answer, which checks _proof_matches(proof, approval_token(store_key, approver)), the minted proof validates only if graph key == ledger key — i.e. the only working deployment configuration makes the finding-signing secret identical to the ledger/approver credential root. 4) Attacker replays the captured proof directly to HitlLedgerStore.record_answer (or migrate_ledger) to forge a HITL decision or an ANSWERED migration snapshot attributed to the victim approver; the store's attestation check passes because it is derived from that same token/key. 5) ledger_view/get_answer then surface the forged record as the winning decision, so HITL/phase gates admit work the real approver never approved.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in swarm/hitl_ledger_store.py: record_answer and migrate_ledger verify approver/migrator proofs via _proof_matches(proof, approval_token(self._key(), approver)), and _key() (SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY) is the root for record HMACs, attestations, and head/genesis/pending MACs — the same token construction the guard invokes with the graph-finding key in _anchor_verified_finding\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "4 parts across 7 files"
       },
       {
         "stage": "ember",
@@ -42,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +74,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +183,17 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798042433439,
+    "signature": "a7685764ad67b1c321007b4d2d66b8daa23881e20f629e2d1af5f26fb7cd1d14"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +203,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 1,
+    "openMajors": 2,
+    "openMinors": 5,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,19 +227,27 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/graph_finding_guard.py|security|The graph-finding key is forced into cross-purpose reuse as the HITL approver credential key, defeating the stated dedic"
+    ],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      "swarm/graph_finding_guard.py|correctness|Anchoring generates the approver proof with the dedicated graph-finding key (approval_token(key_bytes, approver)) but Hi",
+      "swarm/graph_finding_guard.py|correctness|require_phase_exit's approver pre-check calls approver.strip() without an isinstance guard, so a non-string approver cra",
+      "swarm/graph_finding_guard.py|security|Anchoring mints the approver credential instead of requiring the approver to present it, and the shipped local-store pat",
+      "swarm/graph_finding_guard.py|security|Graph-finding key validation accepts formerly shipped public keys such as test-signing-key-0123456789abcdef and runtime-",
+      "swarm/graph_finding_guard.py|security|The graph-finding key denylist is weaker than the HITL store denylist in the same PR: graph_finding_guard rejects only e",
+      "swarm/graph_finding_guard.py|security|require_phase_exit is vacuous and non-anchoring by default: expected_finding_ids, phase, repository and hitl_client are ",
+      "swarm/hitl_ledger_store.py|correctness|HitlLedgerStore._key() validates the whitespace-stripped key but returns the unstripped raw bytes, while graph_finding_g"
     ]
   },
   "perLens": [
@@ -244,9 +274,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -258,7 +288,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-202-04b439532a3a",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
