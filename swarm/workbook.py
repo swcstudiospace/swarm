@@ -710,13 +710,16 @@ def backfill_depends_on_file(path: Any) -> bool:
                     f"{_WORKBOOK_BACKFILL_MAX_BYTES} bytes",
                 )
         _after = os.fstat(fd)
+        # Exclude ctime: the read may bump atime (relatime), which also
+        # bumps ctime without the file having changed.
         if (
-            _after.st_dev, _after.st_ino, _after.st_size, _after.st_mtime_ns, _after.st_ctime_ns
-        ) != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+            _after.st_dev, _after.st_ino, _after.st_size, _after.st_mtime_ns
+        ) != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
             raise SwarmError(
                 ErrorCode.E_INPUT,
                 f"cannot backfill workbook {target}: changed while reading",
             )
+        info = _after
         raw = b"".join(_chunks)
         os.close(fd)
         fd = -1
@@ -729,7 +732,7 @@ def backfill_depends_on_file(path: Any) -> bool:
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
         ) from exc
     finally:
-        if fd != -1:
+        if fd is not None and fd != -1:
             try:
                 os.close(fd)
             except OSError:
@@ -871,10 +874,13 @@ def backfill_depends_on_file(path: Any) -> bool:
     finally:
         if tmp_name is not None:
             try:
-                os.unlink(tmp_name, dir_fd=dir_fd if dir_fd != -1 else None)
+                os.unlink(
+                    tmp_name,
+                    dir_fd=dir_fd if dir_fd is not None and dir_fd != -1 else None,
+                )
             except (OSError, TypeError):
                 pass
-        if dir_fd != -1:
+        if dir_fd is not None and dir_fd != -1:
             try:
                 os.close(dir_fd)
             except OSError:

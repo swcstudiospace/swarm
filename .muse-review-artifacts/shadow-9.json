@@ -1,0 +1,293 @@
+{
+  "briefHash": "79ec3e6d90f6efba05943faf831341b837e0eb96f832cae9c739a40ecca030f8",
+  "verdict": {
+    "briefHash": "79ec3e6d90f6efba05943faf831341b837e0eb96f832cae9c739a40ecca030f8",
+    "repo": "swcstudiospace/swarm",
+    "pr": 188,
+    "headSha": "0518ebc764b47a61da643b712d9c6d9196735db4",
+    "round": 9,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "0518ebc764b47a61da643b712d9c6d9196735db4",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "Residual containment escape shared by backfill_depends_on_file and find_dependency_prose_candidates: both derive their trust boundary from the target file's parent/grandparent rather than from a calle",
+        "body": "Residual containment escape shared by backfill_depends_on_file and find_dependency_prose_candidates: both derive their trust boundary from the target file's parent/grandparent rather than from a caller-enumerated root, and both follow a symlink at that boundary, pinning identity only against the already-redirected outside location.\n\nChain: 1) Attacker plants root/linkdir -> /outside in a tree the victim enumerates, with /outside/sub/wb.json (missing depends_on) and /outside/sub/secret.md containing a 'depends on' line; linkdir sits two levels above the target files. 2) Victim passes the discovered explicit paths root/linkdir/sub/wb.json and root/linkdir/sub/secret.md to the helpers. 3) Backfill sets allowed_parent=root/linkdir/sub and boundary=root/linkdir, checks only components below boundary, follows linkdir when pinning, and resolves allowed_root to /outside/sub; the pinned inode, resolved containment, and dirfd rename all compare outside-vs-outside and pass, so os.rename overwrites the outside workbook. 4) Prose scan for an explicit file sets stop_at to the grandparent root/linkdir, traverses it as named, pins only components below it inside /outside, and the regular-file/nlink/size fstat passes on the outside file, returning its matching line as an in-tree candidate. 5) Result is out-of-root write via backfill and out-of-root read disclosure via the prose report, although every individual symlink, containment, and identity check passes.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: test_backfill_and_prose_traverse_symlinked_ancestor_above_named_root codifies following a planted linkdir symlink above the named parent for both helpers, and the prose explicit-file path uses stop_at=absolute.parent.parent with no pre-traversal pinned-identity anchor\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798045236729,
+    "signature": "8399084c14ac515027159eaf586feecd681c5ab51979818f18324a09fed92493"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 3,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 5,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/workbook.py|security|Residual containment escape shared by backfill_depends_on_file and find_dependency_prose_candidates: both derive their t"
+    ],
+    "incumbentOnly": [
+      "swarm/workbook.py|correctness|backfill_depends_on_file captures st_ctime_ns in info/identity before reading the file and later requires exact equality",
+      "swarm/workbook.py|correctness|backfill_depends_on_file masks its intended SwarmError with a TypeError when the target open fails: _open_file_relative ",
+      "swarm/workbook.py|security|Both helpers derive their trusted boundary from the target's immediate ancestors (backfill: parent.parent; prose explici",
+      "swarm/workbook.py|security|backfill_depends_on_file lacks the st_nlink provenance check that find_dependency_prose_candidates applies, so a same-fi",
+      "swarm/workbook.py|security|verify_workbook/validate_step_dependencies check only that step ids are non-empty strings (and acceptance is a string/in"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-188-0518ebc764b4",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

@@ -440,3 +440,53 @@ def test_strict_json_refuses_nonstandard_constants(tmp_path, const):
     with pytest.raises(SwarmError):
         backfill_depends_on_file(path)
     assert path.read_text() == original
+
+
+def test_backfill_open_failure_raises_swarm_error_not_type_error(tmp_path, monkeypatch):
+    from swarm import workbook as workbook_module
+
+    monkeypatch.setattr(workbook_module, "_open_file_relative", lambda *a, **k: None)
+    path = tmp_path / "wb.json"
+    original = _wb_bytes([{"id": "a"}])
+    path.write_bytes(original)
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(path)
+    assert path.read_bytes() == original
+
+
+def test_backfill_replace_dir_open_failure_raises_swarm_error_not_type_error(tmp_path, monkeypatch):
+    from swarm import workbook as workbook_module
+
+    original_open = workbook_module._open_directory_relative
+    calls = []
+
+    def fake_open(start_fd, parts):
+        calls.append(parts)
+        return original_open(start_fd, parts) if len(calls) == 1 else None
+
+    monkeypatch.setattr(workbook_module, "_open_directory_relative", fake_open)
+    path = tmp_path / "wb.json"
+    original = _wb_bytes([{"id": "a"}])
+    path.write_bytes(original)
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(path)
+    assert path.read_bytes() == original
+
+
+def test_backfill_tolerates_ctime_change_during_read(tmp_path, monkeypatch):
+    path = tmp_path / "wb.json"
+    path.write_bytes(_wb_bytes([{"id": "a"}]))
+    path.chmod(0o644)
+    real_read = os.read
+    done = []
+
+    def fake_read(fd, n):
+        chunk = real_read(fd, n)
+        if chunk and not done:
+            done.append(True)
+            path.chmod(0o600)  # bumps ctime, not mtime/size
+        return chunk
+
+    monkeypatch.setattr(os, "read", fake_read)
+    assert backfill_depends_on_file(path) is True
+    assert json.loads(path.read_bytes())["steps"][0]["depends_on"] == []
