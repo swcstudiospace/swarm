@@ -849,6 +849,13 @@ def _drive_land_bound(node_id: str, receipt_id: str) -> bool:
                                          "correlation_id": _corr})
             if cur is None:
                 return False
+            # F-4: same guards _mirror_phase enforces before LAND.
+            if cur.get("stage") not in ("passed",
+                                        "passed_with_recorded_debt"):
+                return False
+            if cur.get("stage") == "passed_with_recorded_debt" \
+                    and not _debt_accepted(cur):
+                return False
             digest = (_evidence_of(cur)).get("verifier_digest")
             if not _valid_digest(digest):
                 return False
@@ -856,7 +863,14 @@ def _drive_land_bound(node_id: str, receipt_id: str) -> bool:
             if receipt_id != exp:
                 return False
             lr = _phase_land_receipt(receipt_id, _corr, node_id)
-            return lr is not None and str(digest) in str(lr.get("detail") or "")
+            if lr is None or str(digest) not in str(lr.get("detail") or ""):
+                return False
+            if cur.get("stage") == "passed_with_recorded_debt":
+                _norm = re.sub(r"[\s\"']", "",
+                               str(lr.get("detail") or "")).lower()
+                if "accepted_by=user" not in _norm:
+                    return False
+            return True
         cur = _reread_task_row(db, {"task_id": _subj,
                                     "correlation_id": _corr})
         if cur is None:
@@ -1134,27 +1148,30 @@ def _replay_store_candidates(entry: dict,
     """Trusted stores to re-read on replay (F-2).
 
     A queued entry's store_path is NEVER honoured on its own word, and
-    no DB beside the (writable) outbox dir is trusted: a forged JSONL
+    no DB beside a non-swarm-dir outbox home is trusted: a forged JSONL
     entry plus a planted tasks.db there would self-consistently pass
     verification and drive receipt-free kernel events. Replay verifies
-    only against operator-configured stores outside the outbox home:
+    only against operator-configured stores:
     $SWARM_CONTINUUM_TRUSTED_STORE when set, else the configured swarm
     dir's tasks.db ($SWARM_DIR / paths.swarm_dir()). A queued
-    store_path counts only if it resolves to one of those trusted
-    candidates. Candidates inside a non-swarm-dir outbox home are
-    dropped (that dir is exactly what an attacker can write).
+    store_path counts only if it resolves to the trusted candidate.
+    In the default layout outbox_dir == swarm dir, so the configured
+    swarm dir's tasks.db IS the canonical store beside the outbox and
+    must be trusted; only candidates inside a NON-swarm-dir outbox
+    home (a dir an attacker can write, not operator-configured as the
+    swarm dir) are dropped.
     """
-    raw: list[Path] = []
     env_store = os.environ.get("SWARM_CONTINUUM_TRUSTED_STORE") or ""
+    swarm_db = _swarm_dir() / "tasks.db"
+    # Operator-configured trusted store wins over the swarm-dir DB.
     if env_store:
-        raw.append(Path(env_store).expanduser())
-    # F-4: never trust _swarm_dir()/tasks.db beside the outbox (the
-    # normal deployment has outbox_dir == swarm dir, so that DB is in
-    # the attacker-writable home); only an operator-configured
-    # SWARM_CONTINUUM_TRUSTED_STORE outside the outbox home counts.
+        raw = [Path(env_store).expanduser()]
+    else:
+        raw = [swarm_db]
     ob = Path(outbox_dir) if outbox_dir else _swarm_dir()
     try:
         ob_res = ob.resolve()
+        swarm_res = _swarm_dir().resolve()
     except Exception:
         return raw
     out: list[Path] = []
@@ -1164,7 +1181,14 @@ def _replay_store_candidates(entry: dict,
         except Exception:
             cr = cand
         inside_ob = cr == ob_res or ob_res in cr.parents
-        if inside_ob:
+        # Drop a candidate planted inside a non-swarm-dir outbox home;
+        # the configured swarm dir itself (and an explicitly configured
+        # trusted store) is operator-chosen, even when it coincides
+        # with the outbox home in the default layout. The queued
+        # store_path is never a candidate on its own, so a DB beside a
+        # writable non-swarm outbox can never enter `raw` here.
+        if inside_ob and not env_store and ob_res != swarm_res \
+                and cr != swarm_res / "tasks.db":
             continue
         if cr not in out:
             out.append(cr)
@@ -1367,7 +1391,14 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                 result = _bridge_step(node, title, OWNER_PHASE, event)
                 driven.append({"event": event["type"], "result": result})
                 if result.get("refused"):
+                    # F-3: holds-loop bridge refusals are retryable, as
+                    # in the main loop: a holds-clearance RESUME can pass
+                    # the adapter's receipt-mode check (GATE_APPROVE OR
+                    # RESUME) yet fail step-mode RESUME timing, and a
+                    # non-retryable refusal would make flush_outbox drop
+                    # the queued mirror while the local transition stands.
                     return {"mirrored": False, "refused": True,
+                            "retryable": True,
                             "why": result.get("why", ""),
                             "node_id": node, "driven": driven}
                 if event.get("approvalRef"):
@@ -1462,7 +1493,10 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                 result = _bridge_step(node, title, OWNER_PHASE, event)
                 driven.append({"event": "LAND", "result": result})
                 if result.get("refused"):
+                    # F-3: LAND bridge refusals are retryable (evidence
+                    # may resolve on a later replay), never dropped.
                     return {"mirrored": False, "refused": True,
+                            "retryable": True,
                             "why": result.get("why", ""),
                             "node_id": node, "driven": driven}
                 return {"mirrored": True, "node_id": node, "driven": driven}
@@ -1865,7 +1899,10 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                 result = _bridge_step(node, title, OWNER_TASK, event)
                 driven.append({"event": "LAND", "result": result})
                 if result.get("refused"):
+                    # F-3: LAND bridge refusals are retryable (evidence
+                    # may resolve on a later replay), never dropped.
                     return {"mirrored": False, "refused": True,
+                            "retryable": True,
                             "why": result.get("why", ""),
                             "node_id": node, "driven": driven}
                 return {"mirrored": True, "node_id": node, "driven": driven}

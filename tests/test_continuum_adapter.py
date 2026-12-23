@@ -29,6 +29,46 @@ CONTRACT = json.loads(
     .read_text(encoding="utf-8"))
 
 
+@pytest.fixture
+def operator_token_files():
+    # F-2: the bridge pins expected secrets to the passwd home
+    # (~/.continuum/*.token); CONTINUUM_SECRETS_DIR/HOME env overrides
+    # are stripped/ignored by design. Executed-bridge tests therefore
+    # place tokens in the real operator home, backing up and restoring
+    # any pre-existing files. Same values across tests keep it benign
+    # if tests run consecutively in one home.
+    import os
+    try:
+        import pwd
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except Exception:
+        home = Path.home()
+    secrets = home / ".continuum"
+    created_dir = not secrets.exists()
+    secrets.mkdir(parents=True, exist_ok=True)
+    tokens = {"bridge.token": "tok",
+              "owner-swarm-phase-store.token": "ownertok",
+              "owner-swarm-taskstore.token": "ownertok"}
+    saved = {}
+    for name, value in tokens.items():
+        p = secrets / name
+        saved[p] = p.read_bytes() if p.exists() else None
+        p.write_text(value)
+    try:
+        yield secrets
+    finally:
+        for p, orig in saved.items():
+            if orig is None:
+                p.unlink(missing_ok=True)
+            else:
+                p.write_bytes(orig)
+        if created_dir:
+            try:
+                secrets.rmdir()
+            except OSError:
+                pass
+
+
 def row(stage, **kw):
     base = {"phase_id": "9.1", "stage": stage, "correlation_id": "corr-1",
             "holds": [], "awaiting": None, "debt": [], "evidence": {}}
@@ -269,22 +309,22 @@ def test_mirroring_is_off_unless_enabled(monkeypatch, value):
 @pytest.mark.skipif(
     shutil.which("node") is None,
     reason="needs node (vendored machine, no xstate dependency)")
-def test_enabled_mirror_keeps_the_password_off_argv_and_quotes_literals(monkeypatch, tmp_path):
+def test_enabled_mirror_keeps_the_password_off_argv_and_quotes_literals(monkeypatch, tmp_path, operator_token_files):
     argv_log = tmp_path / "argv.log"
     stubs = {"bendsql": f"printf '%s\\n' \"$*\" >> '{argv_log}'", "python": "echo seq=1"}
     for name, body in stubs.items():
         (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n")
         (tmp_path / name).chmod(0o755)
     (tmp_path / "pass").write_text("pw-only-in-env")
-    secrets = tmp_path / "secrets"; secrets.mkdir()
-    (secrets / "bridge.token").write_text("test-token")
+    # F-2: expected bridge token lives in the real operator home
+    # (operator_token_files fixture); the adapter strips
+    # CONTINUUM_SECRETS_DIR and resets HOME to the passwd home.
     for key, value in {
         "SWARM_CONTINUUM_MIRROR": "1",
         "CONTINUUM_BENDSQL": str(tmp_path / "bendsql"),
         "CONTINUUM_PYTHON": str(tmp_path / "python"),
         "CONTINUUM_PASS_FILE": str(tmp_path / "pass"),
-        "CONTINUUM_SECRETS_DIR": str(secrets),
-        "CONTINUUM_BRIDGE_TOKEN": "test-token",
+        "CONTINUUM_BRIDGE_TOKEN": "tok",
     }.items():
         monkeypatch.setenv(key, value)
     result = adapter.drive_event("g/obrien", "t'x\\", "o", {"type": "ACTIVATE"})
@@ -878,7 +918,7 @@ def test_task_receipt_historical_envelope_without_episode_binding_refused(
 @pytest.mark.skipif(shutil.which("node") is None,
                     reason="needs node (xstate not required)")
 def test_bridge_executed_step_refusal_receipt_binding_and_seed_token(
-        tmp_path):
+        tmp_path, operator_token_files):
     import os, stat, sys
     detail_file = tmp_path / "detail.txt"
     detail_file.write_text("phase 9.10 ruling")
@@ -896,16 +936,13 @@ def test_bridge_executed_step_refusal_receipt_binding_and_seed_token(
         "else:\n"
         "    print('')\n")
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
-    secrets = tmp_path / "secrets"; secrets.mkdir()
-    (secrets / "bridge.token").write_text("tok")
-    (secrets / "owner-swarm-phase-store.token").write_text("ownertok")
     pass_file = tmp_path / "pass"; pass_file.write_text("pw")
+    # F-2: expected tokens are in the real operator home (fixture);
+    # no CONTINUUM_SECRETS_DIR/HOME override is honoured.
     env = {**os.environ, "CONTINUUM_BENDSQL": str(stub),
            "CONTINUUM_PASS_FILE": str(pass_file),
-           "CONTINUUM_SECRETS_DIR": str(secrets),
            "CONTINUUM_BRIDGE_CALLER_TOKEN": "tok",
-           "CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN": "ownertok",
-           "HOME": str(tmp_path)}
+           "CONTINUUM_BRIDGE_CALLER_OWNER_TOKEN": "ownertok"}
     for name in ("CONTINUUM_PHASE_VERIFIER_TOKEN",
                  "CONTINUUM_BRIDGE_CALLER_PHASE_VERIFIER_TOKEN"):
         env.pop(name, None)
@@ -1092,7 +1129,7 @@ def test_bridge_resolve_evidence_binds_episode_fields():
 
 @pytest.mark.skipif(shutil.which("node") is None,
                     reason="needs node (xstate not required)")
-def test_bridge_sqlrows_parses_quoted_tab_newline_quote(tmp_path):
+def test_bridge_sqlrows_parses_quoted_tab_newline_quote(tmp_path, operator_token_files):
     import os, stat, sys
     stub = tmp_path / "bendsql"
     stub.write_text(
@@ -1106,13 +1143,9 @@ def test_bridge_sqlrows_parses_quoted_tab_newline_quote(tmp_path):
         "else:\n"
         "    print('')\n")
     stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
-    secrets = tmp_path / "secrets"; secrets.mkdir()
-    (secrets / "bridge.token").write_text("tok")
     env = {**os.environ, "CONTINUUM_BENDSQL": str(stub),
            "CONTINUUM_PASS_FILE": str(tmp_path / "pass"),
-           "CONTINUUM_SECRETS_DIR": str(secrets),
-           "CONTINUUM_BRIDGE_CALLER_TOKEN": "tok",
-           "HOME": str(tmp_path)}
+           "CONTINUUM_BRIDGE_CALLER_TOKEN": "tok"}
     (tmp_path / "pass").write_text("pw")
     bridge = Path(adapter.__file__).parent / "continuum_bridge.mjs"
     r = subprocess.run(["node", str(bridge), "receipt", "rcpt-1",
@@ -1121,3 +1154,72 @@ def test_bridge_sqlrows_parses_quoted_tab_newline_quote(tmp_path):
     payload = json.loads(r.stdout)
     assert payload["detail"] == 'phase 9.1\tline1\nline2 "q"', r.stdout
     assert payload["approval_resolves"] is True
+
+
+# --- Round-5 review findings (F-1/F-3/F-4) --------------------------------
+
+def test_replay_candidates_default_layout_outbox_is_swarm_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("SWARM_CONTINUUM_TRUSTED_STORE", raising=False)
+    monkeypatch.setenv("SWARM_DIR", str(tmp_path))
+    got = adapter._replay_store_candidates({}, tmp_path)
+    assert got == [(tmp_path / "tasks.db").resolve()]
+    got2 = adapter._replay_store_candidates({}, None)
+    assert got2 == [(tmp_path / "tasks.db").resolve()]
+
+
+def test_holds_resume_and_land_bridge_refusals_are_retryable(monkeypatch):
+    monkeypatch.setenv("SWARM_CONTINUUM_MIRROR", "1")
+    monkeypatch.setattr(adapter, "node_state",
+                        lambda n: {"exists": True, "state": "held"})
+    monkeypatch.setattr(adapter, "_resolved_approval_marker",
+                        lambda v, c="", s="", n="": v if isinstance(v, str)
+                        and v.startswith("ledger://receipts/") else "")
+    monkeypatch.setattr(adapter, "_bridge_step",
+                        lambda *a, **k: {"mirrored": False, "refused": True, "why": "timing"})
+    frm = row("executing", holds=[{"kind": "held"}],
+              evidence={})
+    to = row("executing", evidence={"gate_approval": "ledger://receipts/r1"})
+    res = adapter._mirror_phase(frm, to)
+    assert res["refused"] is True and res["retryable"] is True
+    monkeypatch.setattr(adapter, "node_state",
+                        lambda n: {"exists": True, "state": "active"})
+    digest = "a" * 64
+    monkeypatch.setattr(adapter, "_phase_land_receipt",
+                        lambda rid, corr, node="": {"resolves": True, "tool": "swarm-phase-verifier", "caller": "swarm-phase-verifier", "correlation": corr, "detail": f"digest {digest}"})
+    res2 = adapter._mirror_phase(row("verification"),
+                                 row("passed", evidence={"verifier_digest": digest}))
+    assert res2["refused"] is True and res2["retryable"] is True
+    monkeypatch.setattr(adapter, "_task_receipt_with_digests",
+                        lambda *a, **k: ("rcpt-1", "detail", ["d" * 64]))
+    monkeypatch.setattr(adapter, "_task_land_receipt_ok", lambda *a, **k: True)
+    res3 = adapter._mirror_task(trow("IN_REVIEW"), trow("APPROVED"))
+    assert res3["refused"] is True and res3["retryable"] is True
+
+
+def test_drive_land_bound_phase_debt_and_stage_guards(monkeypatch):
+    digest = "a" * 64
+    node = adapter.phase_node_id("corr-1", "9.1")
+    cur = {"phase_id": "9.1", "correlation_id": "corr-1", "stage": "verification",
+           "debt": [{"accepted_by": "user"}], "evidence": {"verifier_digest": digest}}
+    state = {"cur": cur, "detail": f"digest {digest} accepted_by=user"}
+    monkeypatch.setattr(adapter, "_reread_phase_row", lambda db, q: state["cur"])
+    monkeypatch.setattr(adapter, "_phase_land_receipt",
+                        lambda rid, corr, n="": {"detail": state["detail"]})
+    exp, _ = adapter._phase_receipt(cur, digest)
+    assert adapter._drive_land_bound(node, exp) is False  # stage not landed
+    cur = {**cur, "stage": "passed_with_recorded_debt",
+           "debt": [{"accepted_by": "agent"}]}
+    state["cur"] = cur
+    exp, _ = adapter._phase_receipt(cur, digest)
+    assert adapter._drive_land_bound(node, exp) is False  # debt not user-accepted
+    cur = {**cur, "debt": [{"accepted_by": "user"}]}
+    state["cur"] = cur
+    state["detail"] = f"digest {digest}"
+    assert adapter._drive_land_bound(node, exp) is False  # receipt lacks accepted_by=user
+    state["detail"] = f"digest {digest} accepted_by=user"
+    assert adapter._drive_land_bound(node, exp) is True
+    cur = {**cur, "stage": "passed", "debt": []}
+    state["cur"] = cur
+    state["detail"] = f"digest {digest}"
+    exp, _ = adapter._phase_receipt(cur, digest)
+    assert adapter._drive_land_bound(node, exp) is True
