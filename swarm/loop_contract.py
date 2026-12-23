@@ -61,6 +61,7 @@ __all__ = [
     "build_transition_event", "validate_event", "emit_transition", "evaluate_guard",
     "resolve_guard", "evaluate_edge_guard", "simulate_walk",
     "set_sink", "recent_events", "dropped_events",
+    "apply_transition_event", "transition_metrics", "transition_dedupe_key",
     "evidence_attested", "gate_attested",
 ]
 
@@ -638,6 +639,47 @@ def dropped_events() -> int:
     return _dropped
 
 
+_APPLIED_KEYS: set[str] = set()
+_APPLY_LOCK = threading.Lock()
+_METRICS: dict[str, int] = {"applied": 0, "duplicates": 0, "orphans": 0, "correlated": 0}
+
+
+def transition_dedupe_key(ev: dict[str, Any]) -> str:
+    """Seq-keyed identity of one transition record: identical replay
+    (same seq + payload) dedupes, a fresh seq is a new effective record."""
+    return hashlib.sha256(_canon(ev)).hexdigest()
+
+
+def _record_applied(ev: dict[str, Any]) -> bool:
+    key = transition_dedupe_key(ev)
+    with _APPLY_LOCK:
+        if key in _APPLIED_KEYS:
+            _METRICS["duplicates"] += 1
+            return False
+        _APPLIED_KEYS.add(key)
+        _METRICS["applied"] += 1
+        if ev.get("graph_id"):
+            _METRICS["correlated"] += 1
+        else:
+            _METRICS["orphans"] += 1
+        return True
+
+
+def apply_transition_event(ev: dict[str, Any]) -> bool:
+    """Idempotently apply one already-built event: validate, then record
+    it once (ring + metrics, no sink emission). Replay returns False."""
+    validate_event(ev)
+    if not _record_applied(ev):
+        return False
+    _RING.append(ev)
+    return True
+
+
+def transition_metrics() -> dict[str, int]:
+    with _APPLY_LOCK:
+        return dict(_METRICS)
+
+
 def _default_sink(event: dict[str, Any], *, root: str | Path | None = None,
                   state_dir: str | Path | None = None) -> None:
     try:
@@ -652,6 +694,7 @@ def _default_sink(event: dict[str, Any], *, root: str | Path | None = None,
 def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
                            frm: str | None, to: str, event: str | None = None,
                            graph_id: str | None = None, correlation_id: str | None = None,
+                           phase_id: str | None = None,
                            guards: tuple[str, ...] | list[str] = (),
                            registry: dict[str, Any] | None = None,
                            ledger_key: str | None = None,
@@ -676,6 +719,7 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
         "table_digest": entry["digest"],
         "entity": {"kind": entity_kind, "id": entity_id},
         "graph_id": graph_id,
+        "phase_id": phase_id,
         "correlation_id": correlation_id,
         "from": frm,
         "to": to,
@@ -775,6 +819,17 @@ def _load_wait_kind_key() -> bytes:
                                              "refusing to trust it")
                         _WAIT_KIND_KEY = key
                         return key
+                    if _ >= 10 and _kst.st_size == 0:
+                        # F-5: a creator that crashed between O_EXCL create
+                        # and write left an empty key file; after a grace
+                        # period for a live creator, unlink-and-recreate
+                        # it instead of bricking every later process.
+                        try:
+                            if key_file.stat().st_size == 0:
+                                key_file.unlink()
+                                continue
+                        except OSError:
+                            pass
                     time.sleep(0.02)
                     continue
                 try:
@@ -1197,6 +1252,8 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
             raise SwarmError(ErrorCode.E_CONTRACT, f"loop event missing field {key!r}")
     if ev["contract"] != CONTRACT_NAME or ev["kind"] != "transition":
         raise SwarmError(ErrorCode.E_CONTRACT, f"not a {CONTRACT_NAME} transition event: {ev.get('contract')!r}/{ev.get('kind')!r}")
+    if "phase_id" in ev and ev["phase_id"] is not None and not isinstance(ev["phase_id"], str):
+        raise SwarmError(ErrorCode.E_CONTRACT, f"loop event phase_id must be a string or null, got {ev['phase_id']!r}")
     entry = table_entry(str(ev["table"]), registry)
     fresh_entry = extract_tables().get(str(ev["table"]))
     if fresh_entry is None:
@@ -1321,6 +1378,7 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
 def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                     frm: str | None, to: str, event: str | None = None,
                     graph_id: str | None = None, correlation_id: str | None = None,
+                    phase_id: str | None = None,
                     guards: tuple[str, ...] | list[str] = (),
                     gate_ref: str | None = None,
                     evidence: Any = None,
@@ -1344,7 +1402,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
     try:
         ev = build_transition_event(table=table, entity_kind=entity_kind, entity_id=entity_id,
                                     frm=frm, to=to, event=event, graph_id=graph_id,
-                                    correlation_id=correlation_id, guards=guards,
+                                    correlation_id=correlation_id, phase_id=phase_id, guards=guards,
                                     ledger_key=_ledger_key(root, state_dir), gate_ref=gate_ref,
                                     evidence=evidence, wait_kind=wait_kind, attempt=attempt, episode=episode)
     except Exception as exc:  # noqa: BLE001
@@ -1366,6 +1424,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
     _RING.append(ev)
+    _record_applied(ev)
     try:
         if _sink is None:
             _default_sink(ev, root=root, state_dir=state_dir)
@@ -1479,7 +1538,25 @@ def resolve_guard(name: str, registry: dict[str, Any] | None = None) -> dict[str
 def evaluate_edge_guard(name: str, context: dict[str, Any],
                         registry: dict[str, Any] | None = None) -> dict[str, Any]:
     """Resolve an edge's guard name through the registry, then evaluate
-    it pure via :func:`evaluate_guard`. Unknown names raise SwarmError."""
+    it pure via :func:`evaluate_guard`. Unknown names raise SwarmError.
+
+    F-4: for ``workbook.evidence-required`` *edges*, evidence is checked
+    directly regardless of the target-state shortcut in
+    :func:`evaluate_guard`, matching the real emit path
+    (:func:`validate_event`) — an edge into e.g. ``evidence-attached``
+    never passes on having no evidence at all."""
+    spec = resolve_guard(name, registry).get("eval") or {}
+    if spec.get("rule") == "evidence-required":
+        ent = context.get("entity") if isinstance(context.get("entity"), dict) else {}
+        if evidence_attested(
+                context.get("evidence"),
+                entity_id=context.get("entity_id") or context.get("step_key") or ent.get("id"),
+                workbook_digest=context.get("workbook_digest"),
+                step_id=context.get("step_id"),
+                attempt=context.get("attempt")):
+            return {"guard": name, "verdict": "pass", "reason": "evidence attested (digest/existing file)"}
+        return {"guard": name, "verdict": "fail",
+                "reason": "edge guarded by workbook.evidence-required requires digest-attested or existing-file evidence"}
     return evaluate_guard(name, context, registry)
 
 

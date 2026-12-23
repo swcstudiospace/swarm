@@ -654,10 +654,19 @@ class HitlLedgerStore:
         self._write_genesis_marker_locked()
         self._write_head_locked(record.seq, record.hash)
 
-    def _pending_mac(self, seq: int, head: str, prev_hash: str, start: int) -> str:
+    def _pending_mac(self, seq: int, head: str, prev_hash: str, start: int,
+                     anchor_seq: int | None = None, anchor_head: str | None = None) -> str:
+        # Bind the then-current head anchor (F-1): the anchor the store had
+        # actually committed when this append began. Defaults preserve the
+        # legacy predecessor anchor for markers minted before binding landed.
+        if anchor_seq is None:
+            anchor_seq = seq - 1
+        if anchor_head is None:
+            anchor_head = prev_hash
         return _record_hash(
             {"purpose": "hitl-pending", "seq": seq, "head": head,
-             "prev_hash": prev_hash, "start": start}, self._key())
+             "prev_hash": prev_hash, "start": start,
+             "anchor_seq": anchor_seq, "anchor_head": anchor_head}, self._key())
 
     def _clear_pending_locked(self) -> None:
         try:
@@ -683,15 +692,46 @@ class HitlLedgerStore:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise HitlStoreCorruptError(f"{pending}: unreadable pending marker ({exc})") from exc
         mac = obj.get("mac") if isinstance(obj, dict) else None
+        _bound_keys = {"seq", "head", "prev_hash", "start", "mac", "anchor_seq", "anchor_head"}
         valid_shape = (
-            isinstance(obj, dict) and set(obj) == {"seq", "head", "prev_hash", "start", "mac"}
+            isinstance(obj, dict) and {"seq", "head", "prev_hash", "start", "mac"} <= set(obj) <= _bound_keys
             and type(obj.get("seq")) is int and obj["seq"] >= 1
             and _is_hex_digest(obj.get("head")) and _is_hex_digest(obj.get("prev_hash"))
             and type(obj.get("start")) is int and obj["start"] >= 0
+            and ("anchor_seq" not in obj or (type(obj.get("anchor_seq")) is int and obj["anchor_seq"] >= 0))
+            and ("anchor_head" not in obj or _is_hex_digest(obj.get("anchor_head")))
         )
+        _anchor_seq = obj.get("anchor_seq", obj["seq"] - 1) if isinstance(obj, dict) else 0
+        _anchor_head = obj.get("anchor_head", obj.get("prev_hash")) if isinstance(obj, dict) else ""
         if not valid_shape or not _is_hex_digest(mac) or not hmac.compare_digest(
-                mac, self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"])):
+                mac, self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"],
+                                       _anchor_seq, _anchor_head)):
             raise HitlStoreCorruptError(f"{pending}: invalid pending marker (tampered?)")
+        # F-1: recovery may only proceed when the current committed head
+        # anchor is the anchor bound at mint time, or the pending head
+        # itself (crash after the anchor commit, before marker clear).
+        # Any other anchor (legitimately advanced past this append, or
+        # desynchronised) rejects the marker instead of re-anchoring a
+        # replayed landed record over later history.
+        _anchor = self._anchor_path
+        if _anchor.is_file():
+            try:
+                _aobj = json.loads(_anchor.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HitlStoreCorruptError(f"{_anchor}: unreadable head anchor ({exc})") from exc
+            _amac = _aobj.get("mac") if isinstance(_aobj, dict) else None
+            if (
+                not isinstance(_aobj, dict) or set(_aobj) != {"seq", "head", "mac"}
+                or type(_aobj.get("seq")) is not int or not _is_hex_digest(_aobj.get("head"))
+                or not _is_hex_digest(_amac)
+                or not hmac.compare_digest(_amac, self._head_mac(_aobj["seq"], _aobj["head"]))
+            ):
+                raise HitlStoreCorruptError(f"{_anchor}: invalid head anchor (tampered?)")
+            if (_aobj["seq"], _aobj["head"]) not in (
+                    (_anchor_seq, _anchor_head), (obj["seq"], obj["head"])):
+                raise HitlStoreCorruptError(
+                    f"{pending}: pending append does not match the current head anchor "
+                    "(replayed/stale marker; refusing to re-anchor)")
         fh.seek(0)
         data = fh.read()
         # start must be an exact record boundary (0 or just past a newline)
@@ -854,7 +894,9 @@ class HitlLedgerStore:
             # _recover_pending_locked instead of bricking the store on desync.
             self._atomic_write_json_locked(self._pending_path, {
                 "seq": seq, "head": record.hash, "prev_hash": prev_hash, "start": start,
-                "mac": self._pending_mac(seq, record.hash, prev_hash, start)})
+                "anchor_seq": len(records), "anchor_head": prev_hash,
+                "mac": self._pending_mac(seq, record.hash, prev_hash, start,
+                                         len(records), prev_hash)})
             fh.write((json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
             fh.flush()
             os.fsync(fh.fileno())

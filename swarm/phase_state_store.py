@@ -827,7 +827,14 @@ class PhaseStateStore:
 
                 last_ev: dict[str, Any] | None = None
                 for entry_id, payload in entries:
-                    ev = loop_contract.emit_transition(**payload)
+                    try:
+                        ev = loop_contract.emit_transition(**payload)
+                    except SwarmError:
+                        # Post-commit flush (F-6): the phase row is already
+                        # persisted and this entry stays pending for
+                        # redelivery; a guarded-payload/validation raise
+                        # must not surface as if the write failed.
+                        return last_ev
                     if ev is None:
                         return last_ev
                     last_ev = ev
@@ -869,6 +876,7 @@ class PhaseStateStore:
         return json.dumps({
             "table": "swarm.workflow", "entity_kind": "phase", "entity_id": phase_id,
             "frm": frm, "to": to, "correlation_id": correlation_id,
+            "phase_id": phase_id,
             "guards": guards, "state_dir": str(self.path.parent),
         })
 
