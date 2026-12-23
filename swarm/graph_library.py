@@ -200,6 +200,14 @@ def _normalize_mix(archetype_mix: Any, *, allow_any_iterable: bool = False) -> C
                 raise PriorGraphInputError("similarity: archetype_mix must be a mapping of archetype counts") from exc
             if not isinstance(key, str) and allow_any_iterable:
                 key = _coerce_mix_token(key)
+            if allow_any_iterable:
+                try:
+                    mix[key] += int(value)
+                except Exception as exc:
+                    raise PriorGraphInputError(
+                        f"similarity: archetype_mix count for {_safe_repr(key)} must be an integer count, got {_safe_repr(value)}"
+                    ) from exc
+                continue
             if not _is_bounded_token(key, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
                 raise PriorGraphInputError(
                     f"similarity: archetype_mix key must be a string of at most {_MAX_ARCHETYPE_LENGTH} "
@@ -236,7 +244,7 @@ def _normalize_mix(archetype_mix: Any, *, allow_any_iterable: bool = False) -> C
     for token in tokens:
         if not isinstance(token, str) and allow_any_iterable:
             token = _coerce_mix_token(token)
-        if not _is_bounded_token(token, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
+        if not allow_any_iterable and not _is_bounded_token(token, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
             raise PriorGraphInputError(
                 f"similarity: archetype_mix token must be a string of at most {_MAX_ARCHETYPE_LENGTH} "
                 f"identifier characters ([A-Za-z0-9._@:-]), got {_safe_repr(token)}"
@@ -963,6 +971,11 @@ class PriorGraphClient:
                     f"similarity: hit score {_safe_repr(score)} does not match recomputed score {_safe_repr(expected)} for source {_safe_repr(validated_shape.source)}"
                 )
             ranked.append(PriorGraphSimilarity(shape=validated_shape, score=float(expected)))
+        keys = [(hit.score, _shape_sort_key(hit.shape)) for hit in ranked]
+        if keys != sorted(keys):
+            raise PriorGraphRecordError(
+                "similarity: transport returned ranked hits not ordered by (score, shape)"
+            )
         return tuple(ranked)
 
     def list_priors(self, request: PriorGraphListRequest) -> PriorGraphListResponse:

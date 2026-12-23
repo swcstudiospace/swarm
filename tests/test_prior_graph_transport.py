@@ -202,6 +202,37 @@ def test_similarity_mix_rejects_non_sequence_iterables_including_forged_requests
     assert find_template([1], "s", []).found is False
 
 
+def test_find_template_restores_preexisting_coercion_contract():
+    from swarm.graph_library import find_template
+
+    ok = _shape("ok", ["req.spec"])  # req:1, size 1 -> score 0.6 for band s
+    assert find_template({"req": 1.9}, "s", [ok]).score == pytest.approx(0.6)
+    assert find_template({"req": "1"}, "s", [ok]).score == pytest.approx(0.6)
+    assert find_template({"req": 10**9 + 2}, "s", [ok]).score == pytest.approx(10**9 + 1 + 0.6)
+    for mix in ({"": 1}, {"a b": 1}, {"x" * 200: 1}, ["", "a b", "x" * 200], [1, None]):
+        assert find_template(mix, "s", []).found is False
+    for mix in ({"req": 1.9}, {"req": "2"}, {"a b": 1}, {"": 1}, {"x" * 200: 1}, {"req": 10**9 + 1}, ["a b"]):
+        with pytest.raises(PriorGraphInputError):
+            PriorGraphSimilarityRequest(mix, "s")
+
+
+def test_find_nearest_rejects_unsorted_transport_ranking():
+    ranked = _fixture().similarity(
+        PriorGraphSimilarityRequest({"req": 2, "design": 1, "code": 3}, "m")
+    ).ranked
+    reversed_ranked = tuple(reversed(ranked))
+
+    class Unsorted:
+        def similarity(self, request):
+            return PriorGraphSimilarityResponse(ranked=reversed_ranked)
+
+    client = PriorGraphClient(Unsorted())
+    with pytest.raises(PriorGraphRecordError):
+        client.find_nearest({"req": 2, "design": 1, "code": 3}, "m")
+    with pytest.raises(PriorGraphRecordError):
+        client.similarity(PriorGraphSimilarityRequest({"req": 2, "design": 1, "code": 3}, "m"))
+
+
 def test_similarity_request_snapshots_mix_and_huge_record_key_bounded():
     from collections import Counter
 
