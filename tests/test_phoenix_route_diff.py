@@ -162,6 +162,14 @@ def phoenix_routes() -> set[tuple[str, str]]:
         # never register. The quoted path itself is read back from `raw`
         # only at the offset the masked verb/scope was found at.
         code = _code_only(raw, literal_state)
+        # Fail loudly on a mid-line route macro (after `;` or a `do`/`end`
+        # on the same line, e.g. `scope "/api" do get "/x", ... end`): the
+        # anchored registrations below would silently under-count it.
+        _bounds = [m.end() for m in re.finditer(r";|\b(?:do|end)\b", code)]
+        for _m in re.finditer(rf"\b(scope|{_ROUTE_MACROS}|{'|'.join(_UNPARSED_ROUTE_MACROS)})\b", code):
+            _prev = [b for b in _bounds if b <= _m.start()]
+            if _prev and not code[_prev[-1] : _m.start()].strip():
+                raise AssertionError(f"unparsed mid-line Phoenix route/scope macro (put it on its own line so it can be inventoried): {raw.strip()}")
         tokens = [
             t.group(1)
             for t in re.finditer(r"\b(do|end|fn)\b", code)
@@ -319,22 +327,35 @@ def _balanced_args(text: str, open_paren: int) -> str:
 
 
 def rust_routes() -> set[tuple[str, str]]:
-    # Production registrations only: stop at the first test-only boundary
-    # found in the *masked* text, so a `#[cfg(test)]` mentioned inside a
-    # string/comment cannot truncate the inventory, and cfg spellings with
-    # spaces / `mod tests {` are still recognised as test code.
-    full = RUST_LIB.read_text()
-    full_masked = _rust_masked(full)
-    starts = [
-        m.start()
-        for m in re.finditer(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b|any\s*\([^)]*\btest\b)", full_masked)
-    ]
-    starts += [m.start() for m in re.finditer(r"\bmod\s+tests\s*\{", full_masked)]
-    prod_end = min(starts) if starts else len(full)
-    prod = full[:prod_end]
-    masked = full_masked[:prod_end]
+    # Production registrations only, across every Rust source file of the
+    # gsd-server crate: a router built in any other module/file (then
+    # merged, nested, or returned/assigned directly) must be inventoried
+    # here, not hidden from the counts by living outside lib.rs. Per
+    # file, stop at the first test-only boundary found in the *masked*
+    # text, so a `#[cfg(test)]` mentioned inside a string/comment cannot
+    # truncate the inventory, and cfg spellings with spaces / `mod tests
+    # {` are still recognised as test code.
+    files = sorted((ROOT / "crates/gsd-server/src").rglob("*.rs"))
+    if RUST_LIB not in files:
+        raise AssertionError(f"Rust route inventory did not include {RUST_LIB}")
+    prod_parts, masked_parts = [], []
+    for path in files:
+        text = path.read_text()
+        text_masked = _rust_masked(text)
+        starts = [
+            m.start()
+            for m in re.finditer(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b|any\s*\([^)]*\btest\b)", text_masked)
+        ]
+        starts += [m.start() for m in re.finditer(r"\bmod\s+tests\s*\{", text_masked)]
+        end = min(starts) if starts else len(text)
+        prod_parts.append(text[:end])
+        masked_parts.append(text_masked[:end])
+    prod = "\n".join(prod_parts)
+    masked = "\n".join(masked_parts)
     if re.search(r"::route\s*\(", masked):
         raise AssertionError("unparsed axum Router::route(...) registration hides routes from this inventory; use .route(...)")
+    if re.search(r"::router\s*\(", masked):
+        raise AssertionError("unparsed axum ::router(...) construction hides routes from this inventory; register them with .route(...) in a scanned crate source file")
     for macro in ("nest", "nest_service", "route_service", "fallback_service", "fallback", "merge", "routes"):
         if re.search(rf"\.{macro}\s*\(", masked):
             raise AssertionError(f"unparsed axum .{macro}(...) registration hides routes from this inventory")

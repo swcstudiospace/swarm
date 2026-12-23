@@ -18,12 +18,19 @@ defmodule SwarmControl.NifLifecycleTest do
   @recovered_event [:swarm_control, :native, :recovered]
   @metric_event [:swarm_control, :native, :availability]
 
-  @doc false
-  def handle_event(event, measurements, metadata, %{test_pid: pid}) do
-    send(pid, {:telemetry, event, measurements, metadata})
-  end
+  # Telemetry handler lives on a nested module, not the *Test module
+  # itself: :telemetry applies it by MFA so it must be public, but keeping
+  # it off the test module leaves no stray public API on the test module.
+  defmodule TelemetryHandler do
+    @moduledoc false
 
-  def handle_event(_event, _measurements, _metadata, _config), do: :ok
+    @doc false
+    def handle_event(event, measurements, metadata, %{test_pid: pid}) do
+      send(pid, {:telemetry, event, measurements, metadata})
+    end
+
+    def handle_event(_event, _measurements, _metadata, _config), do: :ok
+  end
 
   defp attach_telemetry do
     handler_id = "nif-lifecycle-test-#{System.unique_integer([:positive])}"
@@ -31,7 +38,7 @@ defmodule SwarmControl.NifLifecycleTest do
     :telemetry.attach_many(
       handler_id,
       [@degraded_event, @recovered_event, @metric_event],
-      &__MODULE__.handle_event/4,
+      &__MODULE__.TelemetryHandler.handle_event/4,
       %{test_pid: self()}
     )
 
@@ -72,12 +79,14 @@ defmodule SwarmControl.NifLifecycleTest do
   end
 
   defp pid_of(supervisor, id) do
-    supervisor
-    |> Supervisor.which_children()
-    |> Enum.find_value(fn
-      {^id, pid, _type, _modules} when is_pid(pid) -> pid
-      _child -> nil
-    end)
+    if Process.alive?(supervisor) do
+      supervisor
+      |> Supervisor.which_children()
+      |> Enum.find_value(fn
+        {^id, pid, _type, _modules} when is_pid(pid) -> pid
+        _child -> nil
+      end)
+    end
   end
 
   test "load+call ok: a valid handshake probe records ready on the first attempt" do
@@ -122,9 +131,10 @@ defmodule SwarmControl.NifLifecycleTest do
         assert Boot.validate([]) == :ok
 
       {:error, message} when is_binary(message) ->
-        # NIF absent: version surfaces as a typed unavailable error, boot
-        # stays fail-closed without the allowance and usable with it.
-        assert {:error, {:version_unavailable, _}} = Boot.validate([])
+        # NIF absent: version surfaces as a typed unavailable error carrying
+        # exactly this message, boot stays fail-closed without the allowance
+        # and usable with it.
+        assert {:error, {:version_unavailable, ^message}} = Boot.validate([])
 
         assert Boot.validate(allow_native_unavailable: true) == :ok
         assert_raise ErlangError, fn -> Native.version() end
@@ -139,8 +149,11 @@ defmodule SwarmControl.NifLifecycleTest do
         assert {:error, {:version_unavailable, _}} = Boot.validate([])
         assert Boot.validate(allow_native_unavailable: true) == :ok
 
+      {:error, other} ->
+        flunk("unexpected Projects.version() error shape (expected {:error, binary}): #{inspect(other)}")
+
       other ->
-        flunk("unexpected Projects.version() result (NIF absence must fail closed, not crash): #{inspect(other)}")
+        flunk("unexpected Projects.version() result shape: #{inspect(other)}")
     end
   end
 
@@ -231,10 +244,18 @@ defmodule SwarmControl.NifLifecycleTest do
       restart: :permanent
     }
 
-    {:ok, supervisor} =
-      Supervisor.start_link([spec], strategy: :one_for_one, max_restarts: 3, max_seconds: 5)
-
-    on_exit(fn -> if Process.alive?(supervisor), do: Supervisor.stop(supervisor) end)
+    # start_supervised!/1 owns the probe supervisor under the ExUnit
+    # supervisor instead of linking it to the test pid: exceeding
+    # max_restarts then cannot propagate an exit into the test process,
+    # and ExUnit stops it however the test ends.
+    supervisor =
+      start_supervised!(%{
+        id: :"#{probe}_supervisor",
+        start:
+          {Supervisor, :start_link,
+           [[spec], [strategy: :one_for_one, max_restarts: 3, max_seconds: 5]]},
+        restart: :temporary
+      })
 
     first = pid_of(supervisor, probe)
     assert is_pid(first)
