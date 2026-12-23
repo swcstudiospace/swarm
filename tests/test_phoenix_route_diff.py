@@ -26,12 +26,58 @@ RUST_LIB = ROOT / "crates/gsd-server/src/lib.rs"
 _VERBS = r"(get|post|delete|put|patch)"
 
 
-def _canon(path: str) -> str:
+def _canon(path: str, prefix: str) -> str:
+    # Strip only the owning surface's prefix (Phoenix "/api", Rust "/v1"):
+    # stripping either on both would collapse a foreign-prefix route such
+    # as Phoenix "/v1/health" or Rust "/api/health" onto (GET, "/health").
     path = re.sub(r":[A-Za-z_]\w*", ":p", path)
-    for prefix in ("/api", "/v1"):
-        if path == prefix or path.startswith(prefix + "/"):
-            return path[len(prefix) :] or "/"
+    if prefix and (path == prefix or path.startswith(prefix + "/")):
+        return path[len(prefix) :] or "/"
     return path
+
+
+def _add_route(routes: set[tuple[str, str]], route: tuple[str, str]) -> None:
+    # Fail on a duplicate canonical route instead of letting the set
+    # silently collapse two registrations that serve different raw paths
+    # (e.g. "/health" and "/api/health" on the same surface).
+    if route in routes:
+        raise AssertionError(f"duplicate canonical route {route!r} collapses distinct registrations in this inventory; remove the duplicate")
+    routes.add(route)
+
+
+_MODULE = r"[A-Z][\w]*(?:\s*\.\s*[A-Z][\w]*)*"
+
+
+def _norm_module(name: str) -> str:
+    return re.sub(r"\s*\.\s*", ".", name.strip())
+
+
+def _elixir_aliases(code: str) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for m in re.finditer(rf"\balias\s+({_MODULE})(?=\s*(?:,|\n|;|$))", code):
+        target = _norm_module(m.group(1))
+        aliases[target.split(".")[-1]] = target
+    for m in re.finditer(rf"\balias\s+({_MODULE})\s*,\s*as:\s*({_MODULE})", code):
+        aliases[_norm_module(m.group(2))] = _norm_module(m.group(1))
+    for m in re.finditer(rf"\balias\s+({_MODULE})\s*\.\s*\{{([^}}]*)\}}", code):
+        base = _norm_module(m.group(1))
+        for item in m.group(2).split(","):
+            item = _norm_module(item)
+            if re.fullmatch(_MODULE, item):
+                aliases[item.split(".")[-1]] = f"{base}.{item}"
+    return aliases
+
+
+def _resolve_module(name: str, aliases: dict[str, str]) -> str:
+    name = _norm_module(name)
+    for _ in range(10):
+        parts = name.split(".")
+        hit = next(((".".join(parts[:i]), i) for i in range(len(parts), 0, -1) if ".".join(parts[:i]) in aliases), None)
+        if hit is None or aliases[hit[0]] == hit[0]:
+            return name
+        key, i = hit
+        name = aliases[key] + ("." + ".".join(parts[i:]) if i < len(parts) else "")
+    return name
 
 
 # Phoenix route macros that carry a quoted path (`live` is a GET).
@@ -179,6 +225,13 @@ def phoenix_routes() -> set[tuple[str, str]]:
             for t in re.finditer(r"\b(do|end|fn)\b", code)
             if not (t.group(1) == "do" and code[t.end() : t.end() + 1] == ":")
         ]
+        # A verb (or a pending verb's path line) sharing its line with a
+        # do/end/fn token would be registered after that token pops its
+        # scope (`get "/health", ... end` inside scope "/evil" lost the
+        # prefix): fail loudly instead of inventorying it unprefixed.
+        _verb_at_start = re.match(rf"\s*({_ROUTE_MACROS})\b", code)
+        if tokens and (_verb_at_start or (pending is not None and code.strip().startswith('""'))):
+            raise AssertionError(f"unparsed Phoenix route sharing a line with do/end/fn (put the route on its own line so its scope prefix applies): {raw.strip()}")
         scope_prefix: str | None = None
         scope_base = depth
         if re.match(r'\s*scope\s+""', code):
@@ -212,7 +265,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
         if pending is not None:
             if code.strip().startswith('""'):
                 prefix = "".join(p.rstrip("/") for p, _ in scopes)
-                routes.add((pending, _canon(prefix + _extract_quoted(raw))))
+                _add_route(routes, (pending, _canon(prefix + _extract_quoted(raw), "/api")))
                 pending = None
             elif code.strip() == "":
                 pass
@@ -225,7 +278,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
             method = "GET" if verb.group(1) == "live" else verb.group(1).upper()
             if rest.startswith('""'):
                 prefix = "".join(p.rstrip("/") for p, _ in scopes)
-                routes.add((method, _canon(prefix + _extract_quoted(raw, verb.end()))))
+                _add_route(routes, (method, _canon(prefix + _extract_quoted(raw, verb.end()), "/api")))
             elif rest == "":
                 pending = method
             else:
@@ -249,17 +302,23 @@ def phoenix_routes() -> set[tuple[str, str]]:
             continue
         extra_state: dict = {}
         extra_code = "\n".join(_code_only(raw, extra_state) for raw in extra.read_text().splitlines())
-        if (use_m := re.search(r"\buse\s*\(?\s*(?:Phoenix\s*\.\s*(?:Router|Endpoint)|Plug\s*\.\s*Router)\b", extra_code)):
-            raise AssertionError(f"unparsed Phoenix router/endpoint module {extra} serves routes outside router.ex/endpoint.ex: {use_m.group(0).strip()!r}")
+        extra_aliases = _elixir_aliases(extra_code)
+        for use_m in re.finditer(rf"\buse\s*\(?\s*({_MODULE})", extra_code):
+            resolved = _resolve_module(use_m.group(1), extra_aliases)
+            if resolved in ("Phoenix.Router", "Phoenix.Endpoint", "Plug.Router"):
+                raise AssertionError(f"unparsed Phoenix router/endpoint module {extra} serves routes outside router.ex/endpoint.ex: {use_m.group(0).strip()!r} (resolves to {resolved!r})")
     endpoint_state: dict = {}
     endpoint_lines = ENDPOINT.read_text().splitlines()
     endpoint_code = "\n".join(_code_only(raw, endpoint_state) for raw in endpoint_lines)
+    endpoint_aliases = _elixir_aliases(endpoint_code)
     for raw, code in zip(endpoint_lines, endpoint_code.splitlines()):
         if re.search(r'\bsocket\s+""', code):
-            routes.add(("WS", _canon(_extract_quoted(raw))))
-    for plug in re.finditer(r"\bplug\s*\(?\s*([A-Z][\w.]*|:\w+)", endpoint_code):
-        if plug.group(1) not in ("Plug.RequestId", "SwarmControl.Router"):
-            raise AssertionError(f"unparsed plug {plug.group(1)!r} in endpoint.ex serves routes outside router.ex: {plug.group(0).strip()!r}")
+            _add_route(routes, ("WS", _canon(_extract_quoted(raw), "/api")))
+    for plug in re.finditer(rf"\bplug\s*\(?\s*(?:\{{\s*)?({_MODULE}|:\w+)", endpoint_code):
+        captured = plug.group(1)
+        resolved_plug = captured if captured.startswith(":") else _resolve_module(captured, endpoint_aliases)
+        if resolved_plug not in ("Plug.RequestId", "SwarmControl.Router"):
+            raise AssertionError(f"unparsed plug {resolved_plug!r} in endpoint.ex serves routes outside router.ex: {plug.group(0).strip()!r}")
     return routes
 
 
@@ -461,8 +520,8 @@ def rust_routes() -> set[tuple[str, str]]:
         masked_parts.append(_rust_production(text, _rust_masked(text))[1])
     prod = "\n".join(prod_parts)
     masked = "\n".join(masked_parts)
-    if re.search(r"::\s*route\s*\(", masked):
-        raise AssertionError("unparsed axum Router::route(...) registration hides routes from this inventory; use .route(...)")
+    if re.search(r"::\s*route\b", masked):
+        raise AssertionError("unparsed axum Router::route registration (call or method-value binding such as `let add = Router::route;`) hides routes from this inventory; use .route(...)")
     if re.search(r"::\s*router\s*\(", masked):
         raise AssertionError("unparsed axum ::router(...) construction hides routes from this inventory; register them with .route(...) in a scanned crate source file")
     for macro in ("nest", "nest_service", "route_service", "fallback_service", "fallback", "merge", "routes"):
@@ -513,7 +572,7 @@ def rust_routes() -> set[tuple[str, str]]:
         if not verbs:
             raise AssertionError(f"Rust .route({route_path!r}, ...) has no get/post/... handler to inventory: {args[:80]}")
         for verb in verbs:
-            routes.add((verb.upper(), _canon(route_path)))
+            _add_route(routes, (verb.upper(), _canon(route_path, "/v1")))
     return routes
 
 
