@@ -342,6 +342,16 @@ mod tests {
                 "{\"\\u0061pi\":\"evil\",\"api\":\"swarm.nif.v1\",\"crate\":\"1\"}",
                 "duplicate key in JSON object: api",
             ),
+            // Malformed JSON containing a repeated key is invalid-json, not
+            // duplicate-key: invalid literals/numbers and raw string controls
+            // must yield None from the duplicate scan (F-6).
+            (r#"{"api":truX,"api":"x","crate":"1"}"#, "invalid json"),
+            (r#"{"api":"evil","api":truX,"crate":"1"}"#, "invalid json"),
+            (r#"{"api":01,"api":"x","crate":"1"}"#, "invalid json"),
+            (
+                "{\"api\":\"swarm.nif.v1\",\"crate\":\"1\",\"api\":\"a\u{1}b\"}",
+                "invalid json",
+            ),
         ];
         for (input, needle) in cases {
             let err = VersionPayload::decode(input).expect_err("decode must reject");
