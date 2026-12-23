@@ -370,14 +370,15 @@ class SyncQueue:
                 if row is None:
                     raise SwarmError(ErrorCode.E_INPUT, f"no dlq entry {dlq_id!r}", field="dlq_id")
                 pre_state = row["entry_state"]
+                if pre_state == "discarded":
+                    return {"dlq_id": dlq_id, "entry_state": "discarded"}
+                if pre_state != "pending_redrive":
+                    raise SwarmError(ErrorCode.E_INPUT,
+                                     f"cannot discard dlq entry {dlq_id!r} in state {pre_state!r}",
+                                     field="dlq_id")
                 conn.execute("UPDATE sync_dlq SET entry_state='discarded' WHERE dlq_id=?", (dlq_id,))
         finally:
             conn.close()
-        if pre_state == "pending_redrive":
-            self._emit(entity_kind="sync-dlq-entry", entity_id=dlq_id, frm=pre_state,
-                       to="discarded")
-        # Already redriven/discarded: no legal transition occurred, so
-        # emit nothing (no phantom pending_redrive -> discarded). Discard
-        # is idempotent per its prior contract: it always sets and
-        # reports 'discarded', whatever the entry's previous state was.
+        self._emit(entity_kind="sync-dlq-entry", entity_id=dlq_id, frm=pre_state,
+                   to="discarded")
         return {"dlq_id": dlq_id, "entry_state": "discarded"}

@@ -958,6 +958,7 @@ def _load_wait_kind_key() -> bytes:
 
 
 _WAIT_PROOF_MAX_AGE_S = 300.0
+_CONSUMED_WAIT_NONCES: set[str] = set()
 
 
 def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
@@ -1028,16 +1029,29 @@ def _require_mint_authority() -> None:
                              "attestation mint requires owner authority: "
                              "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
     else:
-        # No SWARM_SIGNING_KEY: a self-set token alone never suffices. Only a
-        # real (non-dev) signing configuration (e.g. an Ed25519 key provisioned
-        # by the owner process) may stand in for the token-to-key binding.
+        # No SWARM_SIGNING_KEY: bind the caller token to a trusted secret
+        # the caller did not merely self-assert (F-25). The token must
+        # equal the provisioned HMAC signing secret when one is loaded
+        # (env or owner-provisioned source), or, for Ed25519-only
+        # deployments, an HMAC over the owner-custodied wait-kind key
+        # (0600 key file / owner-set env). The global
+        # real_key_configured() property alone authenticates no caller.
         from . import envelope
 
-        if not envelope.real_key_configured():
+        _trusted: str | None = None
+        _hmac_mat = envelope._signing_hmac()  # noqa: SLF001 - same-package custody
+        if _hmac_mat is not None:
+            _secret = _hmac_mat[0].decode("utf-8", "surrogateescape")
+            if not envelope._is_public_dev_value(_secret):  # noqa: SLF001
+                _trusted = _secret
+        if _trusted is None and envelope._ed25519_key() is not None:  # noqa: SLF001
+            _trusted = hmac.new(_load_wait_kind_key(),
+                                b"swarm-attestation-mint", hashlib.sha256).hexdigest()
+        if _trusted is None or not hmac.compare_digest(tok, _trusted):
             raise SwarmError(ErrorCode.E_POLICY,
                              "attestation mint requires owner authority: "
-                             "SWARM_SIGNING_KEY is not configured in this process "
-                             "(a self-set SWARM_ATTESTATION_MINT_TOKEN alone is insufficient)")
+                             "SWARM_ATTESTATION_MINT_TOKEN does not match a trusted "
+                             "provisioned secret (a self-set token alone is insufficient)")
 
 
 def _bounded_file_digest(path: Any) -> str | None:
@@ -1316,6 +1330,8 @@ def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     if (isinstance(issued, bool) or not isinstance(issued, (int, float))
             or not isinstance(nonce, str) or not nonce or episode is None):
         return False
+    if nonce in _CONSUMED_WAIT_NONCES:
+        return False
     try:
         age = time.time() - float(issued)
     except (TypeError, ValueError, OverflowError):
@@ -1541,6 +1557,12 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
         _dropped += 1
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
+    _evd = ev.get("evidence")
+    if isinstance(_evd, dict) and isinstance(_evd.get("nonce"), str) and _evd.get("nonce"):
+        # Burn the wait-kind nonce and never publish the bearer proof
+        # (digest/nonce) to the ring/runlog audit trail (F-26).
+        _CONSUMED_WAIT_NONCES.add(_evd["nonce"])
+        ev["evidence"] = {"wait_kind": _evd.get("wait_kind"), "redacted": True}
     _RING.append(ev)
     try:
         if _sink is None:

@@ -584,6 +584,13 @@ class HitlLedgerStore:
         return True
 
     def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
+        _ext = self._external_hwm_last_locked()
+        if _ext is not None:
+            _exp = (len(records), records[-1].hash if records else _GENESIS)
+            if (_ext[0], _ext[1]) != _exp:
+                raise HitlStoreCorruptError(
+                    f"{self.path}: external high-water anchor ({_ext[0]}, {_ext[1]!r}) does not "
+                    f"match chain head {_exp!r} (rollback/truncation?)")
         genesis_present = self._check_genesis_marker_locked()
         anchor = self._anchor_path
         if records and not genesis_present:
@@ -657,8 +664,30 @@ class HitlLedgerStore:
         return _record_hash(
             {"purpose": "hitl-hwm", "seq": seq, "head": head, "prev": prev}, self._key())
 
+    @property
+    def _external_hwm_path(self) -> Path:
+        # Monotonic anchor outside the store directory (F-23): an attacker
+        # with only store-directory write access cannot roll it back by
+        # restoring a captured predecessor snapshot of the store files.
+        anchor_dir = os.environ.get("SWARM_HITL_LEDGER_ANCHOR_DIR")
+        if anchor_dir:
+            base = Path(anchor_dir)
+        else:
+            from .paths import swarm_dir
+            base = swarm_dir() / "hitl-ledger-anchors"
+        digest = hashlib.sha256(str(self.path.resolve()).encode("utf-8")).hexdigest()[:32]
+        return base / f"{digest}.hwm"
+
     def _hwm_last_locked(self) -> tuple[int, str, str] | None:
-        hwm = self._hwm_path
+        return self._hwm_last_at(self._hwm_path)
+
+    def _external_hwm_last_locked(self) -> tuple[int, str, str] | None:
+        ext = self._external_hwm_path
+        if not ext.is_file():
+            return None
+        return self._hwm_last_at(ext)
+
+    def _hwm_last_at(self, hwm: Path) -> tuple[int, str, str] | None:
         if not hwm.is_file():
             return None
         try:
@@ -687,17 +716,33 @@ class HitlLedgerStore:
         return last
 
     def _hwm_append_locked(self, seq: int, head: str) -> None:
-        last = self._hwm_last_locked()
+        self._hwm_append_at(self._hwm_path, seq, head)
+        try:
+            ext = self._external_hwm_path
+            ext.parent.mkdir(parents=True, exist_ok=True)
+            self._hwm_append_at(ext, seq, head)
+        except OSError:
+            pass  # external anchor unavailable: local HWM still enforced
+
+    def _hwm_append_at(self, hwm: Path, seq: int, head: str) -> None:
+        last = self._hwm_last_at(hwm)
         if last is not None and seq <= last[0]:
             return
         prev = last[2] if last is not None else _GENESIS
         entry = {"seq": seq, "head": head, "prev": prev,
                  "mac": self._hwm_mac(seq, head, prev)}
-        with open(self._hwm_path, "a", encoding="utf-8") as fh:
+        with open(hwm, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, sort_keys=True) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
-        self._fsync_dir_locked()
+        try:
+            dir_fd = os.open(str(hwm.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
 
     def _write_head_locked(self, seq: int, head: str) -> None:
         self._hwm_append_locked(seq, head)
@@ -785,6 +830,13 @@ class HitlLedgerStore:
                 f"{self.path}: high-water mark ({_hwm[0]}, {_hwm[1]!r}) is beyond "
                 f"the pending predecessor ({obj['seq'] - 1}, {obj['prev_hash']!r}); "
                 "refusing pending recovery (truncation or rewrite?)")
+        _ext_hwm = self._external_hwm_last_locked()
+        if _ext_hwm is not None and (_ext_hwm[0], _ext_hwm[1]) not in {
+                (obj["seq"] - 1, obj["prev_hash"]), (obj["seq"], obj["head"])}:
+            raise HitlStoreCorruptError(
+                f"{self.path}: external high-water anchor ({_ext_hwm[0]}, {_ext_hwm[1]!r}) is beyond "
+                f"the pending predecessor ({obj['seq'] - 1}, {obj['prev_hash']!r}); "
+                "refusing pending recovery (captured-snapshot rollback?)")
         fh.seek(0)
         data = fh.read()
         # start must be an exact record boundary (0 or just past a newline)
@@ -904,10 +956,11 @@ class HitlLedgerStore:
                 # Surviving sidecars likewise block bootstrap.
                 if (
                     fh.tell() == 0
-                    and not existed
                     and not self._anchor_path.is_file()
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()
+                    and not self._hwm_path.is_file()
+                    and self._external_hwm_last_locked() is None
                 ):
                     self._bootstrap_locked()
                 yield fh

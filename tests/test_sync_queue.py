@@ -94,8 +94,15 @@ def test_discard_requires_user(queue):
         conn.commit()
     finally:
         conn.close()
-    got2 = queue.discard(dlq2["dlq_id"], approved_by="user")
-    assert got2["entry_state"] == "discarded"
+    with pytest.raises(SwarmError):
+        queue.discard(dlq2["dlq_id"], approved_by="user")
+    conn = queue._conn()  # noqa: SLF001 - redriven is terminal; discard must not move it
+    try:
+        state = conn.execute("SELECT entry_state FROM sync_dlq WHERE dlq_id=?",
+                             (dlq2["dlq_id"],)).fetchone()[0]
+    finally:
+        conn.close()
+    assert state == "redriven"
 
 
 def test_backoff_is_deterministic_bounded():
