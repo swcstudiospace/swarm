@@ -154,6 +154,44 @@ def _contains_control_characters(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
+def _validate_step_text_fields(step: Any) -> None:
+    """Refuse control characters / non-strings in every field render_brief interpolates.
+
+    A directly constructed WorkbookStep bypasses verify_workbook, so
+    validate_step_dependencies and render_brief share this check for
+    acceptance and tools/skills/checks/guards (depends_on is checked by
+    the caller as before).
+    """
+    if not isinstance(step.acceptance, str):
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"workbook step {step.id!r} acceptance must be a string",
+        )
+    if _contains_control_characters(step.acceptance):
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"workbook step {step.id!r} acceptance contains control characters",
+        )
+    for field_name in ("tools", "skills", "checks", "guards"):
+        values = getattr(step, field_name, ())
+        if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple)):
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"workbook step {step.id!r} field {field_name!r} must be a list of strings",
+            )
+        for entry in values:
+            if not isinstance(entry, str):
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"workbook step {step.id!r} field {field_name!r} entries must be strings, got {entry!r}",
+                )
+            if _contains_control_characters(entry):
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"workbook step {step.id!r} field {field_name!r} entry {entry!r} contains control characters",
+                )
+
+
 def validate_step_dependencies(steps: Any) -> None:
     """Refuse self-dependencies, unknown dependency ids and dependency cycles.
 
@@ -175,13 +213,7 @@ def validate_step_dependencies(steps: Any) -> None:
                 ErrorCode.E_CONTRACT,
                 f"workbook step id {step.id!r} contains control characters",
             )
-        if isinstance(step.acceptance, str) and _contains_control_characters(
-            step.acceptance
-        ):
-            raise SwarmError(
-                ErrorCode.E_CONTRACT,
-                f"workbook step {step.id!r} acceptance contains control characters",
-            )
+        _validate_step_text_fields(step)
         if step.id in seen:
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
@@ -324,7 +356,7 @@ def _json_scan_value(text: str, i: int) -> int:
 
 def _json_object_entries(text: str, start: int) -> tuple[list[tuple[str, int, int]], int]:
     """Top-level (key, value_start, value_end) entries of the object at ``start``."""
-    if text[start] != "{":
+    if start < 0 or start >= len(text) or text[start] != "{":
         raise ValueError("expected object")
     entries: list[tuple[str, int, int]] = []
     i = _json_skip_ws(text, start + 1)
@@ -352,7 +384,7 @@ def _json_object_entries(text: str, start: int) -> tuple[list[tuple[str, int, in
 
 
 def _json_array_element_spans(text: str, start: int) -> list[tuple[int, int]]:
-    if text[start] != "[":
+    if start < 0 or start >= len(text) or text[start] != "[":
         raise ValueError("expected array")
     spans: list[tuple[int, int]] = []
     i = _json_skip_ws(text, start + 1)
@@ -372,6 +404,22 @@ def _json_array_element_spans(text: str, start: int) -> list[tuple[int, int]]:
 
 
 _WORKBOOK_BACKFILL_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _rename_exchange(dir_fd: int, a: str, b: str) -> bool:
+    """Atomically exchange two names in dir_fd via renameat2(RENAME_EXCHANGE); False if unavailable."""
+    try:
+        import ctypes, platform
+        nr = {"x86_64": 316, "amd64": 316, "aarch64": 276, "arm64": 276, "riscv64": 276}.get(platform.machine().lower())
+        if nr is None:
+            return False
+        libc = ctypes.CDLL(None, use_errno=True)
+        r = libc.syscall(nr, ctypes.c_int(dir_fd), ctypes.c_char_p(a.encode()), ctypes.c_int(dir_fd), ctypes.c_char_p(b.encode()), ctypes.c_uint(2))
+        if r != 0:
+            return False
+        return True
+    except Exception:
+        return False
 
 
 def _any_symlinked_prefix(path: Path, stop_at: Path | None = None) -> bool:
@@ -420,6 +468,14 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
     """
     absolute = Path(os.path.abspath(source))
     stop = Path(os.path.abspath(stop_at))
+    try:
+        _pre_fd = _open_pinned_directory(stop, stop_at=stop)
+        try:
+            _pre_identity = _fstat_identity(_pre_fd)
+        finally:
+            os.close(_pre_fd)
+    except OSError:
+        return None
     # Only components strictly below stop_at are refused: ancestors at
     # or above stop_at are the caller-named root's own and are traversed
     # as named (e.g. a symlinked system /tmp above the named root).
@@ -444,6 +500,8 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
         # the O_NOFOLLOW loop below.
         current_fd = _open_pinned_directory(stop, stop_at=stop)
         dir_fds.append(current_fd)
+        if _fstat_identity(current_fd) != _pre_identity:
+            raise OSError("stop_at changed during traversal")
         for part in relative.parts[:-1]:
             next_fd = os.open(part, dir_flags, dir_fd=current_fd)
             dir_fds.append(next_fd)
@@ -492,12 +550,8 @@ def _open_pinned_directory(path: Path, stop_at: Path | None = None) -> int:
         prefix = Path(absolute.anchor)
         for part in absolute.parts[1:]:
             prefix = prefix / part
-            # Follow while prefix is at or above stop (stop is at/below
-            # prefix); NOFOLLOW once strictly below stop.
-            follow = (
-                stop is not None
-                and (prefix == stop or prefix in stop.parents or stop == prefix)
-            )
+            # Follow only strictly above stop; stop itself and below NOFOLLOW.
+            follow = stop is not None and prefix in stop.parents
             flags = base_flags if follow else base_flags | nofollow
             next_fd = os.open(part, flags, dir_fd=current_fd)
             fds.append(next_fd)
@@ -890,8 +944,39 @@ def backfill_depends_on_file(path: Any) -> bool:
                 ErrorCode.E_INPUT,
                 f"cannot backfill workbook {target}: changed before replace",
             )
-        os.rename(tmp_name, write_target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        tmp_name = None
+        if _rename_exchange(dir_fd, tmp_name, write_target.name):
+            # tmp_name now holds the previous destination: verify inode
+            # identity and exact content before discarding it; on any
+            # mismatch exchange back so the replacement is not kept.
+            try:
+                _old_fd = os.open(tmp_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+                try:
+                    _old_info = os.fstat(_old_fd)
+                    _old_chunks = []
+                    while True:
+                        _c = os.read(_old_fd, 65536)
+                        if not _c:
+                            break
+                        _old_chunks.append(_c)
+                finally:
+                    os.close(_old_fd)
+                _old_raw = b"".join(_old_chunks)
+            except OSError:
+                _old_info = None
+                _old_raw = None
+            if (
+                _old_info is None
+                or not stat.S_ISREG(_old_info.st_mode)
+                or (_old_info.st_dev, _old_info.st_ino, _old_info.st_size, _old_info.st_mtime_ns) != identity
+                or _old_raw != raw
+            ):
+                _rename_exchange(dir_fd, tmp_name, write_target.name)
+                raise SwarmError(ErrorCode.E_INPUT, f"cannot backfill workbook {target}: changed before replace")
+            os.unlink(tmp_name, dir_fd=dir_fd)
+            tmp_name = None
+        else:
+            os.rename(tmp_name, write_target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            tmp_name = None
         try:
             os.fsync(dir_fd)
         except OSError:
@@ -1081,6 +1166,8 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                     ErrorCode.E_INPUT,
                     f"workbook step {step.get('id')!r} field {field_name!r} entries must be strings, got {item!r}",
                 )
+            if _contains_control_characters(item):
+                raise SwarmError(ErrorCode.E_INPUT, f"workbook step {step.get('id')!r} field {field_name!r} entries must not contain control characters, got {item!r}")
             result.append(item)
         return tuple(result)
 
@@ -1104,7 +1191,12 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                     ErrorCode.E_INPUT,
                     f"workbook step {step.get('id')!r} field {field_name!r} entries must be strings, got {item!r}",
                 )
-            coerced.append(item if isinstance(item, str) else str(item))
+            if isinstance(item, int) and (item < 0 or len(str(item)) > 20):
+                raise SwarmError(ErrorCode.E_INPUT, f"workbook step {step.get('id')!r} field {field_name!r} entries must be non-negative integers of at most 20 digits, got {item!r}")
+            entry = item if isinstance(item, str) else str(item)
+            if _contains_control_characters(entry):
+                raise SwarmError(ErrorCode.E_INPUT, f"workbook step {step.get('id')!r} field {field_name!r} entries must not contain control characters, got {entry!r}")
+            coerced.append(entry)
         return tuple(coerced)
 
     parsed_steps: list[WorkbookStep] = []
@@ -1132,6 +1224,8 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 ErrorCode.E_INPUT,
                 f"workbook step {step_id!r} field 'acceptance' must be a string, got {raw_acceptance!r}",
             )
+        if isinstance(raw_acceptance, int) and (raw_acceptance < 0 or len(str(raw_acceptance)) > 20):
+            raise SwarmError(ErrorCode.E_INPUT, f"workbook step {step_id!r} field 'acceptance' must be a non-negative integer of at most 20 digits, got {raw_acceptance!r}")
         acceptance = raw_acceptance if isinstance(raw_acceptance, str) else str(raw_acceptance)
         if _contains_control_characters(acceptance):
             raise SwarmError(
@@ -1226,11 +1320,10 @@ def render_brief(workbook: Workbook | None, agents_manifest: Any) -> str:
                 ErrorCode.E_CONTRACT,
                 f"workbook step id {step.id!r} must not contain control characters",
             )
-        if isinstance(step.acceptance, str) and _contains_control_characters(step.acceptance):
-            raise SwarmError(
-                ErrorCode.E_CONTRACT,
-                f"workbook step {step.id!r} acceptance contains control characters",
-            )
+        _validate_step_text_fields(step)
+        for _dep in step.depends_on if isinstance(step.depends_on, (list, tuple)) and not isinstance(step.depends_on, (str, bytes)) else ():
+            if not isinstance(_dep, str) or _contains_control_characters(_dep):
+                raise SwarmError(ErrorCode.E_CONTRACT, f"workbook step {step.id!r} depends_on entry {_dep!r} contains control characters")
         for tool in step.tools:
             if tools_ok and tool not in tools_ok:
                 raise SwarmError(

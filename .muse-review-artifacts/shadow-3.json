@@ -1,38 +1,109 @@
 {
-  "briefHash": "f776fd68ea84f744f1724f912bfca73eee99c4741b2247d951decd7b316d4231",
+  "briefHash": "8c0c525f58d85d3432a73c57a1456cd039e2481e263b4a6d109989c68e9891b4",
   "verdict": {
-    "briefHash": "f776fd68ea84f744f1724f912bfca73eee99c4741b2247d951decd7b316d4231",
+    "briefHash": "8c0c525f58d85d3432a73c57a1456cd039e2481e263b4a6d109989c68e9891b4",
     "repo": "swcstudiospace/swarm",
     "pr": 188,
-    "headSha": "449c84ccb8f4e7cdc82a220cfd8f6a3cc4990ee3",
+    "headSha": "a1707bfd0a7f279f6f705e8448c093359f881e6e",
     "round": 3,
     "score": {
-      "score": 4,
+      "score": 1.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
-      "openMinors": 0,
+      "openMajors": 3,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 0.5,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "a1707bfd0a7f279f6f705e8448c093359f881e6e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "scripts/ts/orch_scorecard_v2.ts: the static named import of passthrough is at module top level outside the try/catch, so a missing/unloadable passthrough module or missing export fails at load/link ti",
+        "body": "scripts/ts/orch_scorecard_v2.ts: the static named import of passthrough is at module top level outside the try/catch, so a missing/unloadable passthrough module or missing export fails at load/link time before the catch can emit the intended JSON E-DEP error and exit 2; the typeof check inside the try cannot catch link/load failures.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "a1707bfd0a7f279f6f705e8448c093359f881e6e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/workbook.py: backfill_depends_on_file and find_dependency_prose_candidates set the symlink boundary to the filesystem anchor and check every component from the anchor, so legitimate paths under ",
+        "body": "swarm/workbook.py: backfill_depends_on_file and find_dependency_prose_candidates set the symlink boundary to the filesystem anchor and check every component from the anchor, so legitimate paths under a symlinked system ancestor (e.g. a symlinked /tmp, /var, or home directory above the caller-named directory) are refused by backfill and silently skipped by the prose scan, contradicting the _any_symlinked_prefix/_open_pinned_directory documentation that such ancestors above the caller-named root are traversed as named.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "a1707bfd0a7f279f6f705e8448c093359f881e6e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/workbook.py: _contains_control_characters only rejects code points below 0x20 and 0x7F, so step ids and acceptance text containing U+2028, U+2029, or U+0085 pass verify_workbook/validate_step_de",
+        "body": "swarm/workbook.py: _contains_control_characters only rejects code points below 0x20 and 0x7F, so step ids and acceptance text containing U+2028, U+2029, or U+0085 pass verify_workbook/validate_step_dependencies and are interpolated raw by render_brief; Python splitlines() treats those as line boundaries, allowing forged Step lines that the CR/LF check was meant to prevent.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "a1707bfd0a7f279f6f705e8448c093359f881e6e",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "validate_step_dependencies, verify_workbook and render_brief reject only C0/DEL controls (ord < 0x20 or == 0x7F) in step ids and acceptance, but raw-interpolate both in render_brief; Unicode line boun",
+        "body": "validate_step_dependencies, verify_workbook and render_brief reject only C0/DEL controls (ord < 0x20 or == 0x7F) in step ids and acceptance, but raw-interpolate both in render_brief; Unicode line boundaries and non-C0 controls (U+2028, U+2029, U+0085/NEL, other C1 controls, U+202A-U+202E/U+2066-U+2069 bidi controls) pass unchecked and survive into the rendered brief, so the CR/LF forgery the fix targeted remains reachable via splitlines()/terminal/LLM line-splitting consumers.\n\nChain: 1) Attacker supplies a workbook (verify_workbook) or constructs a WorkbookStep whose id or acceptance embeds U+2028/U+2029/U+0085 followed by a forged 'Step ...' line naming attacker-chosen tools/checks with no guards. 2) _contains_control_characters sees ord >= 0x20 (and != 0x7F), so verify_workbook, validate_step_dependencies and render_brief's re-check all pass; the genuine step otherwise validates. 3) render_brief interpolates step.id/step.acceptance raw into newline-joined output, emitting the embedded separator verbatim. 4) A downstream consumer that splits on Unicode line boundaries (e.g. Python splitlines(), many log/terminal/agent parsers) or an LLM treating U+2028 as a line break sees an additional Step line indistinguishable from a genuine verified step, although that forged step never existed in the verified WorkbookStep tuple and was never guard/dependency-checked.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: render_brief re-checks id/acceptance with the same _contains_control_characters predicate (only <0x20/0x7F) and then interpolates both raw, so the bypass survives both validation and rendering layers\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 6 files"
+        "detail": "4 parts across 16 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 4 confidence 0.7"
       },
       {
         "stage": "claude",
@@ -42,7 +113,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +123,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (16 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,33 +232,31 @@
         }
       ]
     },
-    "synthesisAt": 1798042782633,
-    "signature": "3a7d5f6f093e242f1638f7a424f60a434fa9fb46e8a65edb198c94dee278e844"
+    "synthesisAt": 1798056550061,
+    "signature": "0ad06fe3fdbed8c125703e5ee9258711c38e7bff297de646c6d551e7838a8912"
   },
   "panelScore": {
-    "score": 4,
+    "score": 1.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 0,
+    "openMajors": 3,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 0.5,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2.5,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 1,
-    "openMinors": 3,
-    "openNits": 0,
-    "minorDeduction": 1.5,
+    "openMinors": 7,
+    "openNits": 1,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,21 +274,31 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (16 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/workbook.py|security|validate_step_dependencies, verify_workbook and render_brief reject only C0/DEL controls (ord < 0x20 or == 0x7F) in step",
+      "|correctness|scripts/ts/orch_scorecard_v2.ts: the static named import of passthrough is at module top level outside the try/catch, so",
+      "|correctness|swarm/workbook.py: _contains_control_characters only rejects code points below 0x20 and 0x7F, so step ids and acceptance",
+      "|correctness|swarm/workbook.py: backfill_depends_on_file and find_dependency_prose_candidates set the symlink boundary to the filesys"
+    ],
     "incumbentOnly": [
-      "swarm/workbook.py|correctness|verify_workbook now rejects a step whose id is falsy after coercion (id=0 or id=False) whereas the previous code produce",
-      "swarm/workbook.py|security|Backfill and prose-scan escape checks resolve the parent directory before testing containment, so a symlinked directory ",
-      "swarm/workbook.py|security|The pre-replace identity check and the subsequent os.replace(tmp_name, write_target) are not atomic with respect to the ",
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts uses a static top-level import { passthrough } from './passthrough.ts' outside the try b",
+      "swarm/workbook.py|correctness|_open_no_symlink_traversal opens the final file with O_NONBLOCK but find_dependency_prose_candidates then fstats and che",
+      "swarm/workbook.py|correctness|backfill_depends_on_file reads the file and computes insertions from raw_text, then re-checks identity (dev,ino,size,mti",
+      "swarm/workbook.py|correctness|validate_step_dependencies checks _contains_control_characters on step.id, step.acceptance (only if str) and depends_on ",
+      "swarm/workbook.py|correctness|verify_workbook's coerced_str_list accepts int entries for tools/skills/checks (legacy coercion) but rejects bool/None/f",
+      "swarm/workbook.py|security|Incomplete control-character rejection allows Unicode line separators to forge rendered brief lines. _contains_control_c",
+      "swarm/workbook.py|security|_open_pinned_directory follows symlinks at or above stop_at by opening each component without O_NOFOLLOW, and _open_no_s",
+      "swarm/workbook.py|security|render_brief validates only step.id and step.acceptance for control characters, but interpolates step.tools, step.skills",
       "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time weakens the original absolute 3s bound on 1M input to t_big < 10s plu"
     ]
   },
@@ -233,9 +312,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 3,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -247,9 +326,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -261,7 +340,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-188-449c84ccb8f4",
+    "runId": "ci-swcstudiospace/swarm-188-a1707bfd0a7f",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

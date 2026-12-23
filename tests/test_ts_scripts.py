@@ -72,3 +72,13 @@ def test_ts_twin_without_git_on_path(tmp_path):
     assert "Executable not found" not in r.stderr, r.stderr[-800:]
     assert r.returncode in (0, 1), f"rc={r.returncode}\n{r.stderr[-800:]}\n{r.stdout[-400:]}"
     assert json.loads(r.stdout)["status"] in ("ok", "fail")
+
+
+@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
+def test_orch_scorecard_v2_missing_passthrough_module_fail_closed(tmp_path):
+    twin = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
+    probe = tmp_path / "orch_scorecard_v2.ts"
+    probe.write_text(twin, encoding="utf-8")
+    r = subprocess.run([BUN, str(probe), "--dry-run", "--json"], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "E-DEP" in r.stdout + r.stderr
