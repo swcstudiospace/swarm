@@ -33,6 +33,8 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -149,6 +151,22 @@ _FRESH_PUT_REST_VERDICTS = _REST_VERDICTS
 #: a fresh row there may carry a REST verdict as its last-known verdict
 #: (hold seeding), because the mapped verdict stage is not claimed.
 _HOLD_STAGES = frozenset({"blocked_hold", "conflict_hold"})
+
+
+def _holds_preserved(existing_holds: list, new_holds: list) -> bool:
+    """True iff every stored hold survives in ``new_holds`` with at
+    least its stored multiplicity (F35): additions/reordering pass,
+    dropping or de-duplicating a stored hold fails — unlike plain
+    ``in`` membership, which a duplicate stored hold would bypass."""
+    if not existing_holds:
+        return True
+    remaining = Counter(json.dumps(h, sort_keys=True) for h in new_holds)
+    for h in existing_holds:
+        key = json.dumps(h, sort_keys=True)
+        if remaining.get(key, 0) <= 0:
+            return False
+        remaining[key] -= 1
+    return True
 
 
 def _now() -> str:
@@ -317,8 +335,11 @@ class PhaseStateStore:
         # verdict change — _check_guards/_resolve_verdict treat them alike.
         _new_v = _resolve_verdict(verdict)
         _old_v = _resolve_verdict(existing["verdict"])
-        if (_new_v != _old_v if _new_v is not None and _old_v is not None
-                else verdict != existing["verdict"]):
+        # F38: only a resolvable-vs-resolvable mismatch is a verdict
+        # change; a legacy garbage verdict on either side must not make
+        # every same-stage put fail (the new verdict is validated by
+        # _check_guards below in any case).
+        if _new_v is not None and _old_v is not None and _new_v != _old_v:
             raise SwarmError(
                 ErrorCode.E_POLICY,
                 "phase verdict changes must go through "
@@ -368,7 +389,7 @@ class PhaseStateStore:
                 # (additions are fine); otherwise a later put/transition
                 # to executing would no longer see the hold at all.
                 _new_holds = list(state.get("holds") or [])
-                if any(h not in _new_holds for h in (existing.get("holds") or [])):
+                if not _holds_preserved(list(existing.get("holds") or []), _new_holds):
                     raise SwarmError(
                         ErrorCode.E_POLICY,
                         "raw put cannot remove holds at the same stage; "
@@ -511,7 +532,6 @@ class PhaseStateStore:
         # apply_verdict/transition_phase enforce, checked here so a raw
         # put cannot exit a hold (or enter executing while held) by
         # keeping the verdict unchanged.
-        _ruling = None
         if _existing_stage in _HOLD_STAGES:
             # F29: a raw put never exits a hold — it queues no
             # pending_emit for the stage move, so even keeping a stored
@@ -523,11 +543,11 @@ class PhaseStateStore:
                 "leaving hold via raw put is not permitted; "
                 "use transition_phase/apply_verdict with ruling_ref",
                 field="ruling_ref")
-        # F11 (stage-change): holds may only be dropped when leaving a
-        # hold stage with a ruling (checked above); otherwise dropping a
-        # hold here would hide it from every later check.
+        # F11/F35 (stage-change): a raw put never exits a hold (checked
+        # above), so it may never drop a stored hold on a stage change
+        # either — multiplicity-aware, like the same-stage check.
         _new_holds2 = list((state or {}).get("holds") or [])
-        if not _ruling and any(h not in _new_holds2 for h in (existing.get("holds") or [])):
+        if not _holds_preserved(list(existing.get("holds") or []), _new_holds2):
             raise SwarmError(
                 ErrorCode.E_POLICY,
                 "raw put cannot remove holds without leaving the hold "
@@ -574,18 +594,22 @@ class PhaseStateStore:
                     _resolved_fresh = _resolve_verdict(verdict)
                     _is_rest_fresh = _resolved_fresh is not None and _resolved_fresh not in (
                         PhaseVerdict.UNVERIFIED, PhaseVerdict.NOT_RUN)
-                    # F6: hold stages are intermediate — seeding
-                    # blocked_hold/conflict_hold carrying a REST verdict
-                    # (the last-known verdict) claims no verdict-as-state.
-                    # F10: _FRESH_PUT_REST_STAGES includes alias stages.
-                    if stage in _FRESH_PUT_REST_STAGES or (
-                            _is_rest_fresh and stage not in _HOLD_STAGES):
+                    # F33: no hold-stage exemption — a fresh raw put
+                    # seeding blocked_hold/conflict_hold carrying a REST
+                    # verdict launders attacker correlation_id/holds into
+                    # a later legitimate hold exit + apply_verdict. Hold
+                    # rows are seeded via transition_phase (audited, from
+                    # a legal predecessor) or by the owner writer.
+                    # F38: compare on the canonicalised stage.
+                    _stage_c = _canonical_stage(stage)
+                    if _stage_c in _FRESH_PUT_REST_STAGES or _is_rest_fresh:
                         raise SwarmError(
                             ErrorCode.E_POLICY,
                             "raw put cannot create a fresh phase in verdict "
                             f"state stage={stage!r} verdict={verdict!r}; "
                             "use apply_verdict from a legal predecessor stage",
-                            field="stage" if stage in _FRESH_PUT_REST_STAGES else "verdict")
+                            field="stage" if _stage_c in _FRESH_PUT_REST_STAGES
+                            and not _is_rest_fresh else "verdict")
                     if (state.get("evidence") or {}).get("verifier_digest"):
                         raise SwarmError(
                             ErrorCode.E_POLICY,
@@ -613,24 +637,48 @@ class PhaseStateStore:
     _flush_locks_guard: threading.Lock = threading.Lock()
 
     @staticmethod
-    def _parse_pending(pending: str | None) -> list[dict[str, Any]]:
-        """Decode an outbox payload: a legacy single object, or the
-        queued list written when a new transition lands while an earlier
-        event is still unflushed (F2)."""
+    def _parse_pending_entries(pending: str | None) -> list[tuple[str | None, dict[str, Any]]]:
+        """Decode queued outbox entries as (id, payload) pairs (F36).
+
+        New entries are envelopes ``{"_pending_id", "payload"}`` so a
+        flush can remove exactly the entry it emitted — identical
+        payloads stay distinguishable across processes, where the
+        in-process flush lock does not serialise flushers. Legacy flat
+        payloads parse with id ``None`` and are assigned ids (persisted)
+        before first emit."""
         if not pending:
             return []
         parsed = json.loads(pending)
-        return list(parsed) if isinstance(parsed, list) else [parsed]
+        items = list(parsed) if isinstance(parsed, list) else [parsed]
+        out: list[tuple[str | None, dict[str, Any]]] = []
+        for it in items:
+            if isinstance(it, dict) and set(it) == {"_pending_id", "payload"} \
+                    and isinstance(it.get("payload"), dict):
+                out.append((it.get("_pending_id"), it["payload"]))
+            else:
+                out.append((None, it))
+        return out
+
+    @staticmethod
+    def _dump_pending(entries: list[tuple[str | None, dict[str, Any]]]) -> str | None:
+        if not entries:
+            return None
+        return json.dumps([
+            {"_pending_id": pid, "payload": p} if pid else p
+            for pid, p in entries])
+
+    @staticmethod
+    def _parse_pending(pending: str | None) -> list[dict[str, Any]]:
+        return [p for _pid, p in PhaseStateStore._parse_pending_entries(pending)]
 
     @staticmethod
     def _merge_pending(existing: str | None, new_payload: str) -> str:
         """Queue ``new_payload`` behind any still-unflushed event instead
-        of overwriting it (F2)."""
-        if not existing:
-            return new_payload
-        queued = PhaseStateStore._parse_pending(existing)
-        queued.append(json.loads(new_payload))
-        return json.dumps(queued)
+        of overwriting it (F2), under a fresh pending id (F36)."""
+        entries = PhaseStateStore._parse_pending_entries(existing)
+        entries.append((uuid.uuid4().hex, json.loads(new_payload)))
+        dumped = PhaseStateStore._dump_pending(entries)
+        return dumped if dumped is not None else new_payload
 
     def _flush_pending(self, phase_id: str) -> dict[str, Any] | None:
         """Emit the outbox event(s) in order, clearing each only on
@@ -653,18 +701,35 @@ class PhaseStateStore:
             type(self)._flush_lock_refs[key] = type(self)._flush_lock_refs.get(key, 0) + 1
         try:
             with lock:
+                # Plain read for the snapshot (F39: no BEGIN IMMEDIATE
+                # needed to read); ids are assigned+persisted under _tx
+                # below before any emit (F36).
                 conn = self._conn()
                 try:
-                    with _tx(conn):
-                        _state, pending = self._read_conn(conn, phase_id)
+                    _state, pending = self._read_conn(conn, phase_id)
                 finally:
                     conn.close()
-                if not pending:
+                entries = self._parse_pending_entries(pending)
+                if not entries:
                     return None
+                if any(pid is None for pid, _p in entries):
+                    conn = self._conn()
+                    try:
+                        with _tx(conn):
+                            _cur, current = self._read_conn(conn, phase_id)
+                            entries = [
+                                (pid or uuid.uuid4().hex, p)
+                                for pid, p in self._parse_pending_entries(current)]
+                            conn.execute(
+                                "UPDATE phase_state SET pending_emit_json=?"
+                                " WHERE phase_id=?",
+                                (self._dump_pending(entries), phase_id))
+                    finally:
+                        conn.close()
                 from . import loop_contract
 
                 last_ev: dict[str, Any] | None = None
-                for idx, payload in enumerate(self._parse_pending(pending)):
+                for entry_id, payload in entries:
                     ev = loop_contract.emit_transition(**payload)
                     if ev is None:
                         return last_ev
@@ -673,21 +738,21 @@ class PhaseStateStore:
                     try:
                         with _tx(conn):
                             _cur, current = self._read_conn(conn, phase_id)
-                            remaining = self._parse_pending(current)
-                            # F15: remove positionally, never by value —
-                            # an identical payload queued meanwhile must
-                            # stay pending. Prefer the snapshot index;
-                            # after earlier removals the emitted entry is
-                            # the head. If neither matches (a concurrent
-                            # flusher already removed it), remove nothing.
-                            if idx < len(remaining) and remaining[idx] == payload:
-                                del remaining[idx]
-                            elif remaining and remaining[0] == payload:
-                                del remaining[0]
+                            remaining = self._parse_pending_entries(current)
+                            # F36: remove by pending id, never by
+                            # position/value — a cross-process flusher
+                            # may already have removed this entry (then
+                            # remove nothing), and identical payloads
+                            # queued meanwhile carry different ids and
+                            # stay pending until emitted.
+                            for _i, (_pid, _p) in enumerate(remaining):
+                                if _pid is not None and _pid == entry_id:
+                                    del remaining[_i]
+                                    break
                             conn.execute(
                                 "UPDATE phase_state SET pending_emit_json=?"
                                 " WHERE phase_id=?",
-                                (json.dumps(remaining) if remaining else None, phase_id))
+                                (self._dump_pending(remaining), phase_id))
                     finally:
                         conn.close()
                 return last_ev
@@ -804,6 +869,16 @@ class PhaseStateStore:
                     if not evidence_digest:
                         ev = dict(nxt.get("evidence") or {})
                         ev.pop("verifier_digest", None)
+                        nxt["evidence"] = ev
+                    if not ruling_ref:
+                        # F34: never inherit a stored ruling_ref into a
+                        # new verdict — it was issued for an earlier
+                        # transition (e.g. a hold exit to verification),
+                        # not this verdict, and _check_redelivery would
+                        # canonise it as this verdict's provenance.
+                        # Re-supply it explicitly to bind it here.
+                        ev = dict(nxt.get("evidence") or {})
+                        ev.pop("ruling_ref", None)
                         nxt["evidence"] = ev
                     nxt["updated_at"] = _now()
                     self._check_guards(value, nxt)
@@ -938,6 +1013,13 @@ class PhaseStateStore:
                 hold_kinds = {h.get("kind") for h in holds}
                 if from_state in ("blocked_hold", "conflict_hold") and not ruling_ref:
                     raise SwarmError(ErrorCode.E_CONTRACT, "leaving hold requires ruling_ref", field="ruling_ref")
+                # F37: a ruling_ref is only meaningful on a hold exit;
+                # supplying one on any other non-verdict transition
+                # plants provenance a later verdict would inherit.
+                if ruling_ref and from_state not in ("blocked_hold", "conflict_hold"):
+                    raise SwarmError(ErrorCode.E_CONTRACT,
+                                     "ruling_ref is only accepted when leaving a hold",
+                                     field="ruling_ref")
                 if to_stage == "executing" and hold_kinds & {"held", "blocked_hold", "conflict_hold"}:
                     raise SwarmError(ErrorCode.E_CONTRACT, "held phase is never runnable", field="holds")
                 nxt = dict(current)
@@ -950,6 +1032,10 @@ class PhaseStateStore:
                 # cannot be inherited into a later passed verdict.
                 ev = dict(nxt.get("evidence") or {})
                 ev.pop("verifier_digest", None)
+                # F37: likewise strip an inherited ruling_ref on the
+                # non-verdict path (a ruling supplied here is set below,
+                # hold exits only).
+                ev.pop("ruling_ref", None)
                 nxt["evidence"] = ev
                 if ruling_ref:
                     ev = dict(nxt.get("evidence") or {})

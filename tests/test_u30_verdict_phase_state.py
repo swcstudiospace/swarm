@@ -376,22 +376,21 @@ def test_fresh_raw_put_cannot_manufacture_verdict_row(store):
 def test_redelivery_hold_exit_ruling_and_strict_evidence(store):
     # Verdict reached by leaving blocked_hold: the ruling is recorded in
     # evidence and must be re-supplied (and match) on redelivery (F5).
-    store.put_phase_state({"phase_id": "9", "stage": "blocked_hold", "verdict": "gaps_found",
-                           "correlation_id": "seed",
-                           "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
+    # F33: hold rows are seeded via transition_phase, not raw put.
+    store.transition_phase("9", "blocked_hold", correlation_id="seed",
+                           holds=[{"kind": "blocked_hold", "reason": "B2"}])
     store.transition_phase("9", "verification", correlation_id="c1", ruling_ref="ruling-1")
-    store.apply_verdict("9", PhaseVerdict.PASSED, correlation_id="c1",
-                        evidence_digest=DIGEST)
-    with pytest.raises(SwarmError) as ei:  # ruling_ref omitted on redelivery
-        store.apply_verdict("9", "passed", correlation_id="c1", evidence_digest=DIGEST)
-    assert ei.value.code is ErrorCode.E_CONTRACT
-    with pytest.raises(SwarmError) as ei:  # wrong ruling_ref
+    # F34: the hold-exit ruling is NOT inherited into the PASSED verdict;
+    # it must be re-supplied on apply_verdict to bind to this verdict.
+    got = store.apply_verdict("9", PhaseVerdict.PASSED, correlation_id="c1",
+                              evidence_digest=DIGEST)
+    assert "ruling_ref" not in got["evidence"]
+    got = store.apply_verdict("9", "passed", correlation_id="c1", evidence_digest=DIGEST)
+    assert got["verdict"] == "passed"
+    with pytest.raises(SwarmError) as ei:  # a ruling the verdict never recorded
         store.apply_verdict("9", "passed", correlation_id="c1", evidence_digest=DIGEST,
-                            ruling_ref="ruling-2")
+                            ruling_ref="ruling-1")
     assert ei.value.code is ErrorCode.E_CONTRACT
-    got = store.apply_verdict("9", "passed", correlation_id="c1", evidence_digest=DIGEST,
-                              ruling_ref="ruling-1")
-    assert got["evidence"]["ruling_ref"] == "ruling-1"
     # F6: a row whose stored evidence lacks a digest matches no digest.
     store.put_phase_state({"phase_id": "10", "stage": "verification", "verdict": "unverified",
                            "correlation_id": "seed"})
@@ -441,18 +440,19 @@ def test_fresh_gaps_verdict_and_passed_row_provenance_fence(store):
 
 
 def test_raw_put_cannot_exit_hold_without_ruling_or_run_while_held(store):
-    store.put_phase_state({"phase_id": "9", "stage": "blocked_hold", "verdict": "gaps_found",
-                           "correlation_id": "seed",
-                           "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
+    # F33: seeded via the audited transition writer (verdict stays
+    # not_run), never by raw put carrying a REST verdict.
+    store.transition_phase("9", "blocked_hold", correlation_id="seed",
+                           holds=[{"kind": "blocked_hold", "reason": "B2"}])
     with pytest.raises(SwarmError) as ei:
-        store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "gaps_found",
+        store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "not_run",
                                "correlation_id": "c1"})
     assert ei.value.code is ErrorCode.E_POLICY
     assert ei.value.details.get("field") == "ruling_ref"
     assert store.get_phase_state("9")["stage"] == "blocked_hold"
     # F29: an invented ruling does not make a raw hold-exit legal either.
     with pytest.raises(SwarmError) as ei:
-        store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "gaps_found",
+        store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "not_run",
                                "correlation_id": "c1", "evidence": {"ruling_ref": "invented"}})
     assert ei.value.code is ErrorCode.E_POLICY
     assert ei.value.details.get("field") == "ruling_ref"
@@ -460,16 +460,16 @@ def test_raw_put_cannot_exit_hold_without_ruling_or_run_while_held(store):
     # Legitimate exit goes through the owner writer (audited emit).
     store.transition_phase("9", "verification", correlation_id="c1", ruling_ref="ruling-1")
     assert store.get_phase_state("9")["evidence"]["ruling_ref"] == "ruling-1"
-    # F30: the stored ruling on this pre-verdict row (stage != mapped
-    # gaps_found) cannot be erased by a same-stage or stage-change put.
+    # F30: the stored ruling on this pre-verdict row cannot be erased
+    # by a same-stage or stage-change put.
     with pytest.raises(SwarmError) as ei:
-        store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "gaps_found",
+        store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "not_run",
                                "correlation_id": "c1", "evidence": {},
                                "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
     assert ei.value.code is ErrorCode.E_POLICY
     assert ei.value.details.get("field") == "ruling_ref"
     with pytest.raises(SwarmError) as ei:
-        store.put_phase_state({"phase_id": "9", "stage": "executing", "verdict": "gaps_found",
+        store.put_phase_state({"phase_id": "9", "stage": "executing", "verdict": "not_run",
                                "correlation_id": "c1", "evidence": {},
                                "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
     assert ei.value.code is ErrorCode.E_POLICY
@@ -500,12 +500,11 @@ def test_fresh_alias_stage_and_digest_plant_and_same_stage_hold_removal_fenced(s
                                "evidence": {"verifier_digest": "a" * 64}})
     assert ei.value.code is ErrorCode.E_POLICY
     # F11: holds cannot be dropped by a same-stage raw put on a hold row.
-    store.put_phase_state({"phase_id": "10", "stage": "blocked_hold", "verdict": "gaps_found",
-                           "correlation_id": "seed",
-                           "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
+    store.transition_phase("10", "blocked_hold", correlation_id="seed",
+                           holds=[{"kind": "blocked_hold", "reason": "B2"}])
     with pytest.raises(SwarmError) as ei:
         store.put_phase_state({"phase_id": "10", "stage": "blocked_hold",
-                               "verdict": "gaps_found", "correlation_id": "seed2", "holds": []})
+                               "verdict": "not_run", "correlation_id": "seed2", "holds": []})
     assert ei.value.code is ErrorCode.E_POLICY
     assert store.get_phase_state("10")["holds"] == [{"kind": "blocked_hold", "reason": "B2"}]
     # F8: alias verdict spelling is not a verdict change on a seated row.
@@ -648,18 +647,17 @@ def test_f23_raw_put_cannot_plant_ruling_ref_on_preverdict_row(store):
 
 
 def test_f24_same_stage_put_cannot_rewrite_hold_correlation_or_evidence(store):
-    store.put_phase_state({"phase_id": "9", "stage": "blocked_hold", "verdict": "gaps_found",
-                           "correlation_id": "seed",
-                           "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
+    store.transition_phase("9", "blocked_hold", correlation_id="seed",
+                           holds=[{"kind": "blocked_hold", "reason": "B2"}])
     with pytest.raises(SwarmError) as ei:
         store.put_phase_state({"phase_id": "9", "stage": "blocked_hold",
-                               "verdict": "gaps_found", "correlation_id": "foreign",
+                               "verdict": "not_run", "correlation_id": "foreign",
                                "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
     assert ei.value.code is ErrorCode.E_POLICY
     assert ei.value.details.get("field") == "correlation_id"
     with pytest.raises(SwarmError) as ei:
         store.put_phase_state({"phase_id": "9", "stage": "blocked_hold",
-                               "verdict": "gaps_found", "correlation_id": "seed",
+                               "verdict": "not_run", "correlation_id": "seed",
                                "holds": [{"kind": "blocked_hold", "reason": "B2"}],
                                "evidence": {"units": {"T-1": "DONE"}}})
     assert ei.value.code is ErrorCode.E_POLICY
@@ -677,3 +675,39 @@ def test_f25_transition_own_path_canonicalizes_legacy_alias_stage(store):
         store.transition_phase("9", "verification", correlation_id="c1")
     assert ei.value.code is ErrorCode.E_CONTRACT
     assert "passed_with_recorded_debt -> verification" in str(ei.value)
+
+
+def test_f33_fresh_raw_put_cannot_seed_hold_with_rest_verdict(store):
+    for stage in ("blocked_hold", "conflict_hold"):
+        with pytest.raises(SwarmError) as ei:
+            store.put_phase_state({"phase_id": "9", "stage": stage,
+                                   "verdict": "gaps_found", "correlation_id": "attacker",
+                                   "holds": [{"kind": "blocked_hold", "reason": "x"}]})
+        assert ei.value.code is ErrorCode.E_POLICY
+    assert store.get_phase_state("9")["verdict"] == "not_run"
+
+
+def test_f37_nonhold_transition_cannot_plant_or_inherit_ruling(store):
+    store.transition_phase("9", "blocked_hold", correlation_id="seed",
+                           holds=[{"kind": "blocked_hold", "reason": "B2"}])
+    store.transition_phase("9", "verification", correlation_id="c1", ruling_ref="ruling-1")
+    assert store.get_phase_state("9")["evidence"]["ruling_ref"] == "ruling-1"
+    with pytest.raises(SwarmError) as ei:  # ruling on a non-hold exit
+        store.transition_phase("9", "blocked_hold", correlation_id="c2",
+                               ruling_ref="invented")
+    assert ei.value.code is ErrorCode.E_CONTRACT
+    # inherited ruling is stripped on the next non-verdict transition
+    got = store.transition_phase("9", "blocked_hold", correlation_id="c2")
+    assert "ruling_ref" not in got["evidence"]
+
+
+def test_f35_same_stage_put_cannot_deduplicate_stored_holds(store):
+    hold = {"kind": "blocked_hold", "reason": "B2"}
+    store.transition_phase("9", "blocked_hold", correlation_id="seed",
+                           holds=[hold, dict(hold)])
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "blocked_hold",
+                               "verdict": "not_run", "correlation_id": "seed",
+                               "holds": [hold]})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert store.get_phase_state("9")["holds"] == [hold, hold]

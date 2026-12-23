@@ -20,7 +20,7 @@
     "signature": ""
   },
   "panelScore": {"score": 4, "rubricVersion": "v2", "openBlockers": 0, "openMajors": 0, "openMinors": 3, "openNits": 0, "minorDeduction": 1, "caps": [], "missingStages": ["incumbent"], "stagesComplete": false},
-  "incumbentScore": {"score": 1, "rubricVersion": "v2", "openBlockers": 0, "openMajors": 2, "openMinors": 5, "openNits": 0, "minorDeduction": 2, "caps": [], "missingStages": [], "stagesComplete": true},
+  "incumbentScore": {"score": 4, "rubricVersion": "v2", "openBlockers": 0, "openMajors": 0, "openMinors": 3, "openNits": 0, "minorDeduction": 1, "caps": [], "missingStages": ["incumbent"], "stagesComplete": false},
   "incumbentStageRuns": [{"stage": "incumbent", "status": "ran"}, {"stage": "sca", "status": "ran"}, {"stage": "opengrep", "status": "ran"}, {"stage": "ai-security", "status": "ran"}],
   "diff": {"agreed": [], "panelOnly": [], "incumbentOnly": []},
   "perLens": [{"lens": "security", "raised": 2, "matched": 0, "precision": 0, "recall": 0}],

@@ -1,0 +1,299 @@
+{
+  "briefHash": "4fa884259d40e22e1947a260746c54696d70e376cd81746879611b2446adc7dd",
+  "verdict": {
+    "briefHash": "4fa884259d40e22e1947a260746c54696d70e376cd81746879611b2446adc7dd",
+    "repo": "swcstudiospace/swarm",
+    "pr": 208,
+    "headSha": "5161709299a4fec28785f89eeb1bf77e42d24f7a",
+    "round": 6,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 208,
+        "headSha": "5161709299a4fec28785f89eeb1bf77e42d24f7a",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/phase_state_store.py"
+        },
+        "title": "Residual ruling/digest fences do not cover the other verdict payload an apply_verdict inherits. put_phase_state/_check_put_fence block planting verifier_digest and ruling_ref (fresh, same-stage, and s",
+        "body": "Residual ruling/digest fences do not cover the other verdict payload an apply_verdict inherits. put_phase_state/_check_put_fence block planting verifier_digest and ruling_ref (fresh, same-stage, and stage-change), and block removing holds, but a fresh verification/unverified row (or a legal stage-change into verification) may carry arbitrary debt, awaiting, holds, and non-digest/non-ruling evidence keys. apply_verdict builds nxt from the current row and re-supplies only the payload its own verdict requires: evidence_digest for passed, debt only for passed_with_recorded_debt, awaiting only for human_needed. A later legitimate apply_verdict(PASSED, evidence_digest=...) therefore inherits attacker-planted debt/awaiting/holds/evidence verbatim into the passed row, emitting only phase.evidence-digest-required. Once verdict-parked, the same-stage fence forbids rewriting that debt/awaiting/holds/evidence, so the planted payload becomes immutable verdict payload indistinguishable from owner-supplied payload, and passed redelivery never requires re-supplying it. Provenance/audit impact: a raw-put-only writer launders forged debt (e.g. accepted_by=user entries), a pending human awaiting, or held/blocked holds into a legitimate PASSED verdict row whose loop-contract event records only the digest guard.\n\nChain: 1. Raw-put writer seeds a fresh row phase_id=<victim>, stage=verification, verdict=unverified, correlation_id=<attacker> with debt/awaiting/holds/arbitrary evidence; fresh-put checks only verdict-as-state stage/verdict, verifier_digest, and ruling_ref, and _check_guards for unverified validates none of debt/awaiting/holds. (Alternatively stage-change a pre-verdict row into verification along a legal edge, rewriting debt/awaiting/evidence other than digest/ruling.) 2. Legitimate verifier calls apply_verdict(PASSED, correlation_id, evidence_digest=<valid hex64>) with no debt/awaiting/holds fields. 3. apply_verdict does nxt=dict(current); nxt.update(fields), sets stage/verdict/correlation/digest, and its F7 re-supply checks do not fire for passed (debt is required only for passed_with_recorded_debt, awaiting only for human_needed), so planted debt/awaiting/holds/evidence survive; guards emitted are only phase.evidence-digest-required. 4. The verdict-parked same-stage fence now prevents any raw put from rewriting the stored debt/awaiting/holds/evidence/correlation, canonizing the planted payload as immutable passed-verdict payload; _check_redelivery of passed requires only the digest, never the inherited debt/awaiting/holds.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Two independent code signals in swarm/phase_state_store.py: (a) fresh/stage-change raw-put branches enforce only verifier_digest/ruling_ref planting and holds-removal for debt/awaiting/holds/arbitrary evidence, and (b) apply_verdict inherits the current row verbatim with verdict-specific re-supply only for passed/passed_with_recorded_debt/human_needed, while the verdict-parked fence then freezes inherited payload. No deterministic D-ref or kb-pack this round, so minor per ceiling.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798043758301,
+    "signature": "fede113ce728fceda30a525608e016bc7b22b1eaf01d94823c3e1398556b067f"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 6,
+    "openNits": 1,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (10 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/phase_state_store.py|security|Residual ruling/digest fences do not cover the other verdict payload an apply_verdict inherits. put_phase_state/_check_p"
+    ],
+    "incumbentOnly": [
+      ".muse-review-artifacts/shadow-1.json|pattern-consistency|shadow-1..5.json artifacts now identical truncated schema with empty signature, stagesComplete=false, gateEligible=false",
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts forwards passthrough() return directly to process.exit - matches sibling comment, but pa",
+      "swarm/phase_state_store.py|correctness|_check_put_fence stage-change holds check is dead code: `_ruling=None` is never assigned any other value, then `if not _",
+      "swarm/phase_state_store.py|correctness|_flush_pending: emit is called outside tx (good) but lock is class-level dict keyed by (resolved db path, phase_id) with",
+      "swarm/phase_state_store.py|correctness|put_phase_state fresh-row fence checks `stage in _FRESH_PUT_REST_STAGES` on raw caller stage without canonicalization bu",
+      "swarm/phase_state_store.py|runtime|apply_verdict redelivery path: `outcome=current` then after tx `_flush_pending` is called unconditionally outside the `i",
+      "swarm/phase_state_store.py|security|Raw put can still plant/change/erase ruling_ref on a verdict-parked row whose stage != mapped (e.g. a fresh-seeded block",
+      "swarm/phase_state_store.py|security|Residual chain in the new code (swarm/phase_state_store.py): a raw-put-only writer can still seed/prepare a pre-verdict ",
+      "swarm/phase_state_store.py|security|apply_verdict inherits stored ruling_ref/digest-adjacent evidence and holds/debt/awaiting from current row via `nxt=dict",
+      "swarm/phase_state_store.py|security|transition_phase non-verdict path: strips verifier_digest from nxt evidence but does NOT strip inherited ruling_ref when",
+      "tests/test_redact.py|test-quality|test_redact.py change introduces dependency on `_best_seconds` helper - not shown in diff as added in this file; if help"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-208-5161709299a4",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
