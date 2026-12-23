@@ -1573,20 +1573,30 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
+    def best_of(text):
+        # One untimed warmup per size, then the minimum of timed runs:
+        # ordering/GC/allocation noise on a shared runner can only raise
+        # a single run, never the minimum of several.
+        redact_text(text)
+        best = float("inf")
+        for _ in range(3):
+            started = time.perf_counter()
+            redact_text(text)
+            best = min(best, time.perf_counter() - started)
+        return best
+
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
-        small = lead + unit * (250_000 // len(unit))
-        big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        started = time.perf_counter()
-        redact_text(small)
-        t_small = time.perf_counter() - started
-        started = time.perf_counter()
-        out = redact_text(big)
-        t_big = time.perf_counter() - started
-        # Linear scaling guard: 4x input must stay well under quadratic cost.
-        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
+        tail = "\npassword=hunter2"
+        small = lead + unit * (250_000 // len(unit)) + tail
+        big = lead + unit * (1_000_000 // len(unit)) + tail
+        t_small = best_of(small)
+        t_big = best_of(big)
+        # Like-for-like (same trailing password line on both sizes) and
+        # no large additive slack: 4x input at 16x cost (quadratic) must
+        # fail even when t_small is ~10ms; linear is ~4x.
         assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
-        assert "hunter2" not in out, (lead, unit)
+        assert t_big / max(t_small, 1e-3) < 8, (lead, unit, t_small, t_big)
+        assert "hunter2" not in redact_text(big), (lead, unit)
 
 
 def test_a_cookie_header_ends_at_its_line_or_at_the_quote_that_encloses_it_never_at_a_stray_quote():

@@ -140,7 +140,12 @@ defmodule SwarmControl.NifLifecycleTest do
         assert {:error, {:version_unavailable, ^message}} = Boot.validate([])
 
         assert Boot.validate(allow_native_unavailable: true) == :ok
-        assert_raise ErlangError, fn -> Native.version() end
+
+        # Pin the exact cause: a loaded-but-broken NIF raising a
+        # different ErlangError (badarg, ...) instead of :nif_not_loaded
+        # must fail here, not pass on the absent-NIF branch.
+        error = assert_raise ErlangError, fn -> Native.version() end
+        assert error.original == :nif_not_loaded
 
       {:raised, {:erlang_error, :nif_not_loaded}} ->
         assert_raise ErlangError, fn -> Native.version() end
@@ -152,12 +157,11 @@ defmodule SwarmControl.NifLifecycleTest do
         assert {:error, {:version_unavailable, _}} = Boot.validate([])
         assert Boot.validate(allow_native_unavailable: true) == :ok
 
-      {:raised, {:other_error, _error}} ->
-        # Any other raise/throw/exit from Projects.version/0 (e.g. a corrupt
-        # NIF return surfacing as FunctionClauseError/badarg) must take the
-        # same typed fail-closed branch, never propagate out of this test.
-        assert {:error, {:version_unavailable, _}} = Boot.validate([])
-        assert Boot.validate(allow_native_unavailable: true) == :ok
+      {:raised, {:other_error, error}} ->
+        # Any other raise/throw/exit (e.g. a corrupt NIF return surfacing
+        # as FunctionClauseError/badarg) is a real regression, not the
+        # absent-NIF case: fail here instead of passing on Boot alone.
+        flunk("unexpected error from Projects.version(): #{inspect(error)}")
 
       {:error, other} ->
         flunk("unexpected Projects.version() error shape (expected {:error, binary}): #{inspect(other)}")

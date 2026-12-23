@@ -53,15 +53,19 @@ def test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed(tmp_pat
     )
     assert twin_run.returncode == 0, f"rc={twin_run.returncode}\n{twin_run.stderr[-800:]}\n{twin_run.stdout[-400:]}"
     assert json.loads(twin_run.stdout)["status"] == "ok"
-    probe = tmp_path / "probe.ts"
-    passthrough_uri = (ROOT / "scripts" / "ts" / "passthrough.ts").as_uri()
-    probe.write_text(
-        f'import {{ passthrough }} from "{passthrough_uri}";\n'
-        'process.exit(passthrough("no_such_stem_xyz"));\n',
-        encoding="utf-8",
-    )
-    r = subprocess.run([BUN, str(probe)], cwd=ROOT, capture_output=True, text=True)
-    assert r.returncode == 2, r.stdout + r.stderr
+    # Exercise the twin's own guard, not passthrough.ts directly: run a
+    # copy of the twin beside a stub passthrough returning each shape, so
+    # a missing/non-integer/out-of-range result must map to 2 in the twin.
+    twin_text = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
+    twin_copy = tmp_path / "orch_scorecard_v2.ts"
+    twin_copy.write_text(twin_text, encoding="utf-8")
+    for returned, expected in (("300", 2), ("-1", 2), ("1.5", 2), ('"x"', 2), ("undefined", 2), ("0", 0), ("1", 1)):
+        (tmp_path / "passthrough.ts").write_text(
+            f"export function passthrough(_stem: string): unknown {{ return {returned}; }}\n",
+            encoding="utf-8",
+        )
+        r = subprocess.run([BUN, str(twin_copy)], cwd=ROOT, capture_output=True, text=True)
+        assert r.returncode == expected, (returned, r.stdout + r.stderr)
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")

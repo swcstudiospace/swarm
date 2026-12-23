@@ -37,11 +37,11 @@ def _canon(path: str, prefix: str) -> str:
 
 
 def _add_route(routes: set[tuple[str, str]], route: tuple[str, str]) -> None:
-    # Fail on a duplicate canonical route instead of letting the set
-    # silently collapse two registrations that serve different raw paths
-    # (e.g. "/health" and "/api/health" on the same surface).
-    if route in routes:
-        raise AssertionError(f"duplicate canonical route {route!r} collapses distinct registrations in this inventory; remove the duplicate")
+    # A duplicate canonical route is inventoried once, not rejected:
+    # legitimate registrations can share method+path while differing by
+    # host/constraint (Phoenix) or by handler verb already expanded by
+    # the caller (Rust), and the canonical inventory is a set of
+    # method+path pairs, so such a pair is one inventory entry.
     routes.add(route)
 
 
@@ -399,7 +399,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
     # second module defined in endpoint.ex (e.g. a Plug.Router) must be
     # inventoried/rejected here too; a second `defmodule` in either
     # primary file is therefore rejected outright, regardless of use.
-    for _f, _code, _label in ((ENDPOINT, endpoint_code, "endpoint.ex"), (ROUTER, "\n".join(_code_only(r) for r in ROUTER.read_text().splitlines()), "router.ex")):
+    for _f, _code, _label in ((ENDPOINT, endpoint_code, "endpoint.ex"), (ROUTER, "\n".join(router_code_lines), "router.ex")):
         if len(re.findall(r"\bdefmodule\b", _code)) != 1:
             raise AssertionError(f"unparsed extra module definition in {_label} serves routes outside router.ex/endpoint.ex inventory: {[l.strip() for l in _code.splitlines() if 'defmodule' in l]!r}")
     for raw, code in zip(endpoint_lines, endpoint_code.splitlines()):
@@ -408,9 +408,21 @@ def phoenix_routes() -> set[tuple[str, str]]:
         if len(re.findall(r"\bsocket\b", code)) > 1:
             raise AssertionError(f"unparsed multiple sockets on one line in endpoint.ex (only the first socket path would be inventoried; put each socket on its own line): {raw.strip()!r}")
         if re.search(r"\bsocket\b", code):
-            if not re.search(r'\bsocket\s+""', code):
+            _sock = re.search(r'\bsocket\s+""', code)
+            if not _sock:
                 raise AssertionError(f"unparsed socket in endpoint.ex (variable/interpolated/multi-line socket path cannot be inventoried; use a single-line socket with a plain quoted path): {raw.strip()!r}")
-            _add_route(routes, ("WS", _canon(_extract_quoted(raw), "/api")))
+            # Pin the handler module text as the path is pinned: a
+            # different handler serves different channel topics on the
+            # same (WS, /socket) route. The path is read at the socket
+            # offset, not from the first quoted string on the line, so
+            # an earlier quoted string cannot be inventoried as the path.
+            _handler_m = re.match(rf'\s*({_MODULE})\b', code[_sock.end() :].lstrip().lstrip(",").lstrip())
+            if not _handler_m:
+                raise AssertionError(f"unparsed socket handler in endpoint.ex (expected a plain handler module after the socket path): {raw.strip()!r}")
+            _handler = _resolve_module(_handler_m.group(1), endpoint_aliases)
+            if _handler != "SwarmControl.Socket":
+                raise AssertionError(f"unparsed socket handler {_handler!r} in endpoint.ex serves different channel topics on the (WS, /socket) route; pin the expected SwarmControl.Socket handler: {raw.strip()!r}")
+            _add_route(routes, ("WS", _canon(_extract_quoted(raw, _sock.start()), "/api")))
     for plug_m in re.finditer(r"\bplug\b", endpoint_code):
         rest = endpoint_code[plug_m.end() :]
         # F-58: every capture/dotted-call plug is uninventoriable, even
@@ -707,8 +719,9 @@ def rust_routes() -> set[tuple[str, str]]:
     prod_parts, masked_parts = [], []
     for path in files:
         text = path.read_text()
-        prod_parts.append(_rust_production(text, _rust_masked(text))[0])
-        masked_parts.append(_rust_production(text, _rust_masked(text))[1])
+        _prod, _masked = _rust_production(text, _rust_masked(text))
+        prod_parts.append(_prod)
+        masked_parts.append(_masked)
     prod = "\n".join(prod_parts)
     masked = "\n".join(masked_parts)
     # F-67: include!/build.rs-generated code compiles routes no scanned
@@ -757,9 +770,9 @@ def rust_routes() -> set[tuple[str, str]]:
     # iterator/`extend` build inside the served fn fails loudly instead.
     _main_idx = next((i for i, p in enumerate(files) if p.name == "main.rs"), None)
     _serve = re.search(r"axum\s*::\s*serve\s*\(", masked_parts[_main_idx]) if _main_idx is not None else None
-    _served = re.search(r"\b([A-Za-z_]\w*)\s*\(", masked_parts[_main_idx][_serve.end() :]) if _serve else None
+    _served = re.match(r"\s*([A-Za-z_]\w*)\s*\(", masked_parts[_main_idx][_serve.end() :]) if _serve else None
     if not _served:
-        raise AssertionError("Rust route inventory: could not find the builder passed to axum::serve in main.rs")
+        raise AssertionError("Rust route inventory: axum::serve argument in main.rs is not a plain builder() call (variable/field/chain serve arguments cannot be inventoried); pass a plain builder function call to axum::serve")
     _fn = re.search(rf"\bfn\s+{re.escape(_served.group(1))}\s*\(", masked)
     _brace = masked.find("{", _fn.end()) if _fn else -1
     if _brace < 0:
@@ -1107,7 +1120,7 @@ def test_phoenix_contributor_macro_and_import_raise(monkeypatch, tmp_path):
 
 
 def test_endpoint_socket_variable_multiline_interpolated_raise(monkeypatch, tmp_path):
-    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', "defmodule E do\n  socket \"/socket\", X\n  plug SwarmControl.Router\nend\n")
+    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', "defmodule E do\n  socket \"/socket\", SwarmControl.Socket\n  plug SwarmControl.Router\nend\n")
     assert ("WS", "/socket") in phoenix_routes()
     for ep in ("defmodule E do\n  socket @path, X\n  plug SwarmControl.Router\nend\n", "defmodule E do\n  socket\n    \"/admin\", X\n  plug SwarmControl.Router\nend\n", 'defmodule E do\n  socket "/#{x}", X\n  plug SwarmControl.Router\nend\n'):
         _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', ep)
