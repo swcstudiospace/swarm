@@ -85,18 +85,14 @@ fn list_of_named<'a>(
     }
 }
 
-fn has_duplicate_keys_at(value: &Json, depth: usize) -> bool {
-    // Depth-bounded like the parser: branches deeper than MAX_JSON_DEPTH are
-    // pruned, not descended, so a programmatically built 100k-deep value costs
-    // O(MAX_JSON_DEPTH) here instead of a full traversal before the depth
-    // check in ensure_finite_at runs. Pruning (not erroring) preserves
-    // decode_request's acceptance of deep rows, which encode_request then
-    // rejects by depth; wire-parsed values never exceed the bound anyway.
-    let mut stack: Vec<(&Json, usize)> = vec![(value, depth)];
-    while let Some((item, depth)) = stack.pop() {
-        if depth > MAX_JSON_DEPTH {
-            continue;
-        }
+fn has_duplicate_keys(value: &Json) -> bool {
+    // Full iterative traversal at any depth: a programmatically built value
+    // carrying duplicate keys below MAX_JSON_DEPTH is the same invalid JSON
+    // the wire parser refuses, so decode must not prune deep branches.
+    // Deep duplicate-free rows still decode here; encode_request rejects
+    // them by depth via ensure_finite_at.
+    let mut stack: Vec<&Json> = vec![value];
+    while let Some(item) = stack.pop() {
         match item {
             Json::Obj(fields) => {
                 let mut seen = std::collections::HashSet::new();
@@ -104,18 +100,18 @@ fn has_duplicate_keys_at(value: &Json, depth: usize) -> bool {
                     if !seen.insert(key.as_str()) {
                         return true;
                     }
-                    stack.push((child, depth + 1));
+                    stack.push(child);
                 }
             }
-            Json::Arr(items) => stack.extend(items.iter().map(|item| (item, depth + 1))),
+            Json::Arr(items) => stack.extend(items.iter()),
             _ => {}
         }
     }
     false
 }
 
-fn reject_duplicate_keys_at(value: &Json, depth: usize) -> Result<(), SeamError> {
-    if has_duplicate_keys_at(value, depth) {
+fn reject_duplicate_keys_at(value: &Json, _depth: usize) -> Result<(), SeamError> {
+    if has_duplicate_keys(value) {
         return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
     }
     Ok(())
@@ -609,19 +605,29 @@ fn wall_text(wall: f64, was_int: bool) -> Result<String, SeamError> {
 }
 
 fn wall_text_int(wall: f64, was_int: bool, int_value: Option<i64>) -> Result<String, SeamError> {
-    if let Some(number) = int_value {
-        return Ok(number.to_string());
-    }
-    if was_int && wall.fract() == 0.0 && wall >= i64::MIN as f64 && wall < 9223372036854775808.0 {
-        // At or beyond 2^53 an f64 cannot name the original int (9007199254740993
-        // rounds to ...992), so casting would silently change the value. The
-        // caller must supply now_wall_int/event_walls_int in that range.
-        if wall.abs() >= 9007199254740992.0 {
-            return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
+    // The split (wall, was_int, int) triple must agree, as decode supplies it:
+    // an int spelling renders only when was_int holds and wall is that int's
+    // f64 form, and was_int without a stored int renders only from an
+    // integral wall below 2^53 (at/above it an f64 cannot name the int).
+    let inconsistent = || SeamError::new(ErrorCode::Input, "invalid JSON");
+    match int_value {
+        Some(number) => {
+            if !was_int || wall != number as f64 {
+                return Err(inconsistent());
+            }
+            Ok(number.to_string())
         }
-        Ok((wall as i64).to_string())
-    } else {
-        Ok(py_float(wall))
+        None if was_int => {
+            if wall.fract() != 0.0
+                || wall < i64::MIN as f64
+                || wall >= 9223372036854775808.0
+                || wall.abs() >= 9007199254740992.0
+            {
+                return Err(inconsistent());
+            }
+            Ok((wall as i64).to_string())
+        }
+        None => Ok(py_float(wall)),
     }
 }
 
@@ -1626,6 +1632,71 @@ mod tests {
         let wire = encode_request(&typed).map_err(message)?;
         assert!(wire.contains("9007199254740993"), "{wire}");
         assert!(wire.contains("9223372036854775807"), "{wire}");
+        Ok(())
+    }
+
+    #[test]
+    fn encode_rejects_inconsistent_wall_triples() -> TestResult {
+        let base = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
+            .map_err(message)?;
+        for (wall, was_int, int_value) in [
+            (5.0, false, Some(999)),
+            (5.0, false, Some(5)),
+            (5.0, true, Some(999)),
+            (5.5, true, None),
+        ] {
+            let mut typed = base.clone();
+            typed.now_wall = wall;
+            typed.now_wall_is_int = was_int;
+            typed.now_wall_int = int_value;
+            assert_eq!(
+                message(encode_request(&typed).err().ok_or("expected an error")?),
+                "E-INPUT: invalid JSON",
+                "{wall} {was_int} {int_value:?}"
+            );
+        }
+        let mut typed = base.clone();
+        typed.event_walls = vec![("T-A".to_string(), vec![5.0])];
+        typed.event_walls_is_int = vec![("T-A".to_string(), vec![false])];
+        typed.event_walls_int = vec![("T-A".to_string(), vec![Some(999)])];
+        assert_eq!(
+            message(encode_request(&typed).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
+        );
+        typed.event_walls = vec![("T-A".to_string(), vec![5.5])];
+        typed.event_walls_is_int = vec![("T-A".to_string(), vec![true])];
+        typed.event_walls_int = vec![("T-A".to_string(), vec![None])];
+        assert!(encode_request(&typed).is_err());
+        let mut good = base;
+        good.now_wall = 5.0;
+        good.now_wall_is_int = true;
+        good.now_wall_int = Some(5);
+        let wire = encode_request(&good).map_err(message)?;
+        assert!(wire.contains("\"now_wall\": 5\n"), "{wire}");
+        good.now_wall_int = None;
+        assert!(encode_request(&good).map_err(message)?.contains("\"now_wall\": 5\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn deep_duplicate_keys_are_invalid_json_on_decode() -> TestResult {
+        let mut deep = Json::Obj(vec![
+            ("k".to_string(), Json::Int(1)),
+            ("k".to_string(), Json::Int(2)),
+        ]);
+        for _ in 0..200 {
+            deep = Json::Arr(vec![deep]);
+        }
+        let row = Json::Obj(cols(&[("n", deep)]));
+        let req = request("list", vec![row], Vec::new(), Json::Null);
+        assert_eq!(
+            message(decode_request(&req).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
+        );
+        assert_eq!(
+            message(orch_status_reply(&req).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
+        );
         Ok(())
     }
 }

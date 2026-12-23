@@ -39,6 +39,28 @@ def test_ts_dry_run_json(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
+def test_orch_scorecard_v2_broken_passthrough_is_fixed_e_dep(tmp_path):
+    src = (ROOT / "scripts/ts/orch_scorecard_v2.ts").read_text()
+    for label, module in (
+        ("broken", 'throw new Error("secret-boom");\nexport function passthrough(): never { throw new Error("secret-boom"); }\n'),
+        ("missing", None),
+    ):
+        case = tmp_path / label
+        case.mkdir()
+        (case / "orch_scorecard_v2.ts").write_text(src)
+        if module is not None:
+            (case / "passthrough.ts").write_text(module)
+        r = subprocess.run([BUN, str(case / "orch_scorecard_v2.ts")], cwd=case, capture_output=True, text=True)
+        assert r.returncode == 2, label
+        assert r.stdout == "", label
+        assert "secret-boom" not in r.stderr, label
+        assert json.loads(r.stderr) == {
+            "status": "error",
+            "error": {"code": "E-DEP", "message": "passthrough failed"},
+        }, label
+
+
+@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
 def test_ts_twin_without_git_on_path(tmp_path):
     env = {k: v for k, v in os.environ.items() if k != "SWARM_DIR"} | {"PATH": "/nonexistent"}
     r = subprocess.run([BUN, str(ROOT / "scripts" / "ts" / "req_lint.ts"), "--dry-run", "--json", "--root", str(tmp_path)],

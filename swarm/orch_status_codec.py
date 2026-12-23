@@ -347,10 +347,26 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
 
 
 def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
+    if not isinstance(request.mode, str):
+        raise _bad_field("mode")
+    if not isinstance(request.agent, str):
+        raise _bad_field("agent")
+    if not isinstance(request.script, str):
+        raise _bad_field("script")
+    if request.correlation is not None and not isinstance(request.correlation, str):
+        raise _bad_field("correlation")
+    if not isinstance(request.db_path, str):
+        raise _bad_field("db_path")
+    if not isinstance(request.swarm_dir, str):
+        raise _bad_field("swarm_dir")
+    if not _is_int(request.events):
+        raise _bad_field("events")
     if not _is_number(request.now_wall):
         raise ValueError("now_wall must be a number")
     seen_task_ids: set[str] = set()
     for entry in request.verdicts:
+        if not isinstance(entry.task_id, str):
+            raise _bad_field("task_id")
         if entry.task_id in seen_task_ids:
             raise _input("request field verdicts has a duplicate task entry")
         seen_task_ids.add(entry.task_id)
@@ -390,6 +406,8 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
     if request.history is None:
         history_value: Any = None
     else:
+        if not isinstance(request.history.task_id, str):
+            raise _bad_field("history.task_id")
         task_row = request.history.task
         if task_row is not None:
             if not isinstance(task_row, Mapping):

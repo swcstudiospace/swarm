@@ -258,6 +258,36 @@ def test_schema_rejects_nonempty_opposite_mode_field():
     assert "ignored entirely" not in schema["$defs"]["request"]["properties"]["tasks"]["description"]
 
 
+def test_encode_rejects_invalid_scalar_field_types():
+    list_base = decode_request(LIST_REQUEST)
+    history_base = decode_request(HISTORY_REQUEST)
+    cases = [
+        ({"agent": 123}, "agent"),
+        ({"script": 1.5}, "script"),
+        ({"correlation": 123}, "correlation"),
+        ({"db_path": 123}, "db_path"),
+        ({"swarm_dir": True}, "swarm_dir"),
+        ({"events": True}, "events"),
+        ({"events": 1.5}, "events"),
+        ({"events": "3"}, "events"),
+        ({"verdicts": (VerdictEntry(task_id=123, rows=()),)}, "task_id"),
+    ]
+    for change, name in cases:
+        bad = OrchStatusRequest(**{**list_base.__dict__, **change})
+        with pytest.raises(OrchStatusCodecError) as excinfo:
+            encode_request(bad)
+        assert str(excinfo.value) == f"E-INPUT: request field {name} is missing or has the wrong type"
+    bad_history = OrchStatusRequest(
+        **{
+            **history_base.__dict__,
+            "history": HistoryRequest(task_id=123, task=None, transitions=()),
+        }
+    )
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_request(bad_history)
+    assert str(excinfo.value) == "E-INPUT: request field history.task_id is missing or has the wrong type"
+
+
 def test_encode_rejects_non_finite_now_wall():
     request = decode_request(LIST_REQUEST)
     bad = OrchStatusRequest(**{**request.__dict__, "now_wall": float("inf")})
