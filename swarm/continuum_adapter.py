@@ -204,43 +204,68 @@ def _evidence_of(row: dict) -> dict:
 
 
 _APPROVAL_RE = re.compile(
+    r"^ledger://receipts/[A-Za-z0-9][A-Za-z0-9._-]*$")
+_RULING_REF_RE = re.compile(
     r"^(ledger://receipts/[A-Za-z0-9][A-Za-z0-9._-]*"
     r"|[A-Za-z0-9][A-Za-z0-9._:-]{7,})$")
 _APPROVAL_BLOCKLIST = frozenset(
     {"approved", "approve", "approval", "human", "user", "yes", "true"})
 
 
+def _valid_ruling_ref(value: Any) -> bool:
+    """Shape check for a ruling_ref *input* cited when seeding a ruling
+    receipt (blocked_hold/conflict_hold exit). Seeding records the ref;
+    it is not by itself approval evidence for GATE_APPROVE/RESUME."""
+    if not isinstance(value, str):
+        return False
+    v = value.strip()
+    return bool(_RULING_REF_RE.match(v)) and v.lower() not in _APPROVAL_BLOCKLIST
+
+
 def _valid_approval_marker(value: Any) -> bool:
-    """An approval marker counts only as a ledger receipt ref or a
-    token-shaped ruling/approval reference (>=8 chars, no free text).
-    Bare words ('yes', 'user accepted') from a caller-controlled row
-    never manufacture human approval (F-3)."""
+    """An approval marker counts only as a ledger receipt ref. Bare
+    token-shaped strings (invented 'ruling-2026-001', 'aaaaaaaa') from
+    a caller-controlled row never manufacture human approval (F-6);
+    resolution of the receipt is checked separately."""
     if not isinstance(value, str):
         return False
     v = value.strip()
     return bool(_APPROVAL_RE.match(v)) and v.lower() not in _APPROVAL_BLOCKLIST
 
 
+def _resolved_approval_marker(value: Any) -> str:
+    """The marker iff it is a ledger ref that resolves to a real
+    receipt row (fail closed when the plane cannot be reached)."""
+    if not _valid_approval_marker(value):
+        return ""
+    v = str(value).strip()
+    return v if _receipt_resolves(v) else ""
+
+
 def _phase_approval_marker(from_row: dict, to_row: dict,
                            ruling_ref: str | None) -> str:
-    """Approval/ruling evidence carried by the committed row itself."""
+    """Approval evidence carried by the committed row itself: a
+    ledger receipt ref that resolves (F-6)."""
     ev = _evidence_of(to_row)
     for key in ("ruling_ref", "gate_approval", "approval_ref",
                 "approved_by", "human_approval"):
-        if _valid_approval_marker(ev.get(key)):
-            return str(ev[key]).strip()
-    return ruling_ref.strip() if _valid_approval_marker(ruling_ref) else ""
+        marker = _resolved_approval_marker(ev.get(key))
+        if marker:
+            return marker
+    return _resolved_approval_marker(ruling_ref)
 
 
 def _task_approval_marker(before: dict, after: dict) -> str:
-    """Approval/ruling evidence carried by the committed task row."""
+    """Approval evidence carried by the committed task row: a ledger
+    receipt ref that resolves (F-6)."""
     for source in (after.get("notes_json") or {}, after):
         if not isinstance(source, dict):
             continue
         for key in ("ruling_ref", "gate_approval", "approval_ref",
                     "approved_by", "human_approval"):
-            if _valid_approval_marker(source.get(key)):
-                return str(source[key]).strip()
+            marker = _resolved_approval_marker(source.get(key))
+            if marker:
+                return marker
     return ""
 
 
@@ -450,6 +475,10 @@ def holds_change_events(kernel_state: str, from_row: dict,
     before_kinds, after_kinds = kinds(from_row), kinds(to_row)
     new_kinds = after_kinds - before_kinds
     events: list[dict] = []
+    if kernel_state == "proposed" and new_kinds:
+        # Freshly created node: ACTIVATE first (replanning then yields
+        # BLOCK/HOLD from active); proposed itself refuses holds (F-5).
+        events.append({"type": "ACTIVATE"})
     if kernel_state in ("active", "gated") and new_kinds:
         # One event records ALL simultaneously added holds: after the
         # first BLOCK/HOLD the node is held and the machine refuses a
@@ -505,7 +534,7 @@ class BridgeError(RuntimeError):
 def _bridge(args: list[str], timeout: int = 60) -> tuple[int, dict, str]:
     env = dict(os.environ)
     token = os.environ.get("CONTINUUM_BRIDGE_TOKEN")
-    if token:  # bridge verifies this when configured (F-1); absent = unconfigured plane
+    if token:  # bridge write modes fail closed without it (F-7)
         env["CONTINUUM_BRIDGE_CALLER_TOKEN"] = token
     try:
         proc = subprocess.run(
@@ -567,6 +596,44 @@ def node_state(node_id: str) -> dict:
     if code != 0:
         return {"exists": False, "node_id": node_id}
     return payload
+
+
+def _receipt_resolves(marker: str) -> bool:
+    """True iff the plane reports this ledger receipt resolves to a
+    real receipt row (fail closed on any bridge error, F-6)."""
+    m = re.match(r"^ledger://receipts/(.+)$", marker or "")
+    if not m:
+        return False
+    try:
+        code, payload, _err = _bridge(["receipt", m.group(1)])
+    except Exception:
+        return False
+    return code == 0 and payload.get("resolves") is True
+
+
+def _state_from_payload(payload: Any) -> dict | None:
+    """Kernel state carried by a bridge create/step payload, if any.
+    Create restores existing nodes at their real state (F-3); step
+    returns the post-transition state, avoiding a stale re-read."""
+    if isinstance(payload, dict):
+        state = payload.get("state")
+        if isinstance(state, str) and state:
+            return {"exists": True, "state": state}
+        rec = payload.get("record")
+        if isinstance(rec, dict) and isinstance(rec.get("to"), str) \
+                and rec["to"]:
+            return {"exists": True, "state": rec["to"]}
+    return None
+
+
+def _state_after_step(result: Any, node_id: str) -> dict | None:
+    """Post-step state: step payload first, then a fresh re-read;
+    None (caller keeps prior state) when neither is usable."""
+    state = _state_from_payload(result)
+    if state is not None:
+        return state
+    cur = node_state(node_id)
+    return cur if cur.get("exists") and cur.get("state") else None
 
 
 def board(prefix: str) -> list[dict]:
@@ -769,10 +836,25 @@ def _reread_task_row(store_path: Any, queued_after: dict) -> dict | None:
 
 
 def _canonical_store(outbox_dir: Path | None = None) -> Path:
-    """Canonical store for replay (F-2/F-8): derived from the outbox home
-    (the store's own directory), never from the queued store_path, which
-    an attacker/writer-controlled entry could point at a forged SQLite."""
+    """Canonical fallback store for replay: tasks.db beside the outbox."""
     return _outbox_path(outbox_dir).parent / "tasks.db"
+
+
+def _replay_store_candidates(entry: dict,
+                             outbox_dir: Path | None = None) -> list[Path]:
+    """Stores to re-read on replay (F-4): the queued entry's store_path
+    first (written by the adapter from the live store at queue time, so
+    phase stores / custom-named TaskStore DBs resolve), then the
+    canonical tasks.db. Re-reads are read-only and must match the
+    queued row, so an absent/forged path simply fails closed."""
+    candidates: list[Path] = []
+    queued = entry.get("store_path")
+    if isinstance(queued, str) and queued:
+        candidates.append(Path(queued))
+    canonical = _canonical_store(outbox_dir)
+    if canonical not in candidates:
+        candidates.append(canonical)
+    return candidates
 
 
 def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
@@ -786,7 +868,12 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
             return {"mirrored": False, "refused": True,
                     "why": "malformed phase outbox entry"}
         store_path = _canonical_store(outbox_dir)
-        current = _reread_phase_row(store_path, queued_to)
+        current = None
+        for candidate in _replay_store_candidates(entry, outbox_dir):
+            current = _reread_phase_row(candidate, queued_to)
+            if current is not None:
+                store_path = candidate
+                break
         if current is None:
             return {"mirrored": False, "refused": True,
                     "why": "outbox phase entry does not match committed "
@@ -803,7 +890,12 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
             return {"mirrored": False, "refused": True,
                     "why": "malformed task outbox entry"}
         store_path = _canonical_store(outbox_dir)
-        current = _reread_task_row(store_path, queued_after)
+        current = None
+        for candidate in _replay_store_candidates(entry, outbox_dir):
+            current = _reread_task_row(candidate, queued_after)
+            if current is not None:
+                store_path = candidate
+                break
         if current is None:
             return {"mirrored": False, "refused": True,
                     "why": "outbox task entry does not match committed "
@@ -866,7 +958,8 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
         if not state.get("exists"):
             created = _bridge_create(node, title, OWNER_PHASE)
             driven.append({"create": created})
-            state = {"state": "proposed"}
+            state = _state_from_payload(created) or \
+                _state_after_step(created, node) or {"state": "proposed"}
 
         # Holds-list change at an unchanged stage. Replan from the
         # re-read kernel state after each step: the first BLOCK/HOLD
@@ -895,7 +988,7 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                     return {"mirrored": False, "refused": True,
                             "why": result.get("why", ""),
                             "node_id": node, "driven": driven}
-                state = node_state(node)
+                state = _state_after_step(result, node) or state
             if driven and any(d.get("event") for d in driven):
                 return {"mirrored": True, "node_id": node, "driven": driven}
             return {"mirrored": False, "noop": True,
@@ -907,7 +1000,7 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
         # recorded in the RESUME transition's note.
         ruling_note = ""
         if from_row.get("stage") in HOLD_STAGES and \
-                _valid_approval_marker(ruling_ref):
+                _valid_ruling_ref(ruling_ref):
             receipt_id = _ruling_receipt_id(to_row, ruling_ref)
             seeded = seed_receipt(
                 receipt_id, "swarm-ruling", "ruling",
@@ -988,7 +1081,7 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                 return {"mirrored": False, "refused": True,
                         "why": result.get("why", ""),
                         "node_id": node, "driven": driven}
-            state = node_state(node)
+            state = _state_after_step(result, node) or state
         return {"mirrored": False, "node_id": node, "driven": driven,
                 "why": "drive-toward did not converge in 6 steps"}
     except Exception as exc:
@@ -1143,7 +1236,8 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
         if not state.get("exists"):
             created = _bridge_create(node, title, OWNER_TASK)
             driven.append({"create": created})
-            state = {"state": "proposed"}
+            state = _state_from_payload(created) or \
+                _state_after_step(created, node) or {"state": "proposed"}
         if before.get("state") == after.get("state"):
             return {"mirrored": False, "noop": True,
                     "why": "no state change", "node_id": node,
@@ -1201,7 +1295,7 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                 return {"mirrored": False, "refused": True,
                         "why": result.get("why", ""),
                         "node_id": node, "driven": driven}
-            state = node_state(node)
+            state = _state_after_step(result, node) or state
         return {"mirrored": False, "node_id": node, "driven": driven,
                 "why": "drive-toward did not converge in 6 steps"}
     except Exception as exc:

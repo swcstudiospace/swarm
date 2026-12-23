@@ -98,10 +98,15 @@ function validatePrefix(prefix) {
 }
 const likeEscape = (s) => String(s).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 function assertCallerToken() {
-  // F-1: when CONTINUUM_BRIDGE_TOKEN is configured, write modes require the
-  // matching caller token (adapter forwards it via env, never argv).
+  // F-7: write modes fail closed. CONTINUUM_BRIDGE_TOKEN must be
+  // configured and the caller must present it (adapter forwards it via
+  // env, never argv); without a configured token any local invoker
+  // could seed receipts and step GATE_APPROVE/RESUME/LAND.
   const expected = process.env.CONTINUUM_BRIDGE_TOKEN;
-  if (expected && process.env.CONTINUUM_BRIDGE_CALLER_TOKEN !== expected) {
+  if (!expected) {
+    throw new Error('bridge caller not authorised: CONTINUUM_BRIDGE_TOKEN not configured (fail closed)');
+  }
+  if (process.env.CONTINUUM_BRIDGE_CALLER_TOKEN !== expected) {
     throw new Error('bridge caller not authorised: missing/invalid CONTINUUM_BRIDGE_CALLER_TOKEN');
   }
 }
@@ -266,6 +271,7 @@ const mode = process.argv[2];
 const out = { mode, kernel: KERNEL_VERSION, phase_machine: PHASE_MACHINE_VERSION, results: [] };
 
 if (mode === 'ensure-schema') {
+  assertCallerToken();
   const raw = readFileSync(`${HERE}/continuum_schema.sql`, 'utf8');
   const stmts = raw.split('\n').filter((l) => !l.trim().startsWith('--')).join('\n').split(/;\s*\n/).map((s) => s.trim()).filter((s) => s.startsWith('CREATE TABLE'));
   for (const s of stmts) sql(s);
@@ -331,6 +337,11 @@ if (mode === 'ensure-schema') {
     persistSnapshot(actor, nodeId);
     console.log(JSON.stringify({ state: String(actor.getSnapshot().value), history: actor.getSnapshot().context.history.length, record: rec }));
   }
+} else if (mode === 'receipt') {
+  // Read-only resolution check (F-6): does this receipt id resolve
+  // under the same rules LAND evidence must pass?
+  const id = process.argv[3];
+  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(`ledger://receipts/${id}`)) }));
 } else if (mode === 'state') {
   const nodeId = process.argv[3];
   validateNodeId(nodeId);

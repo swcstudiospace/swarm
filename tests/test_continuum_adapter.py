@@ -188,6 +188,12 @@ def test_holds_list_changes():
     assert adapter.holds_change_events("held", frm, row("executing")) == \
         [{"type": "RESUME"}]
     assert adapter.holds_change_events("active", frm, row("executing")) == []
+    # F-5: a freshly created (proposed) node must ACTIVATE before the
+    # hold can be driven; replanning from active then yields BLOCK/HOLD.
+    assert adapter.holds_change_events(
+        "proposed", row("executing"),
+        row("executing", holds=[{"kind": "blocked_hold"}])) == \
+        [{"type": "ACTIVATE"}]
 
 
 # --- task planner --------------------------------------------------------------
@@ -277,6 +283,7 @@ def test_enabled_mirror_keeps_the_password_off_argv_and_quotes_literals(monkeypa
         "CONTINUUM_BENDSQL": str(tmp_path / "bendsql"),
         "CONTINUUM_PYTHON": str(tmp_path / "python"),
         "CONTINUUM_PASS_FILE": str(tmp_path / "pass"),
+        "CONTINUUM_BRIDGE_TOKEN": "test-token",
     }.items():
         monkeypatch.setenv(key, value)
     result = adapter.drive_event("g/obrien", "t'x\\", "o", {"type": "ACTIVATE"})
@@ -345,8 +352,14 @@ def test_approval_marker_requires_token_format():
     assert not adapter._valid_approval_marker("yes")
     assert not adapter._valid_approval_marker("approved")
     assert not adapter._valid_approval_marker(None)
+    # F-6: bare token-shaped strings never count as approval evidence,
+    # however token-like; only a ledger receipt ref has the right shape
+    # (resolution is checked separately, fail-closed).
+    assert not adapter._valid_approval_marker("ruling-2026-001")
+    assert not adapter._valid_approval_marker("aaaaaaaa")
     assert adapter._valid_approval_marker("ledger://receipts/rcpt-1")
-    assert adapter._valid_approval_marker("ruling-2026-001")
+    # ...while a bare ruling_ref remains a valid *seeding input*.
+    assert adapter._valid_ruling_ref("ruling-2026-001")
 
 
 def test_done_without_verified_verdicts_cannot_land():
@@ -376,6 +389,33 @@ def test_replay_ignores_forged_store_path(tmp_path, monkeypatch):
     assert not forged.exists()
 
 
+def test_replay_uses_queued_store_path_for_custom_phase_db(
+        tmp_path, monkeypatch):
+    # F-4: a queued store_path naming a custom-named phase DB (not
+    # <outbox_dir>/tasks.db) must be honoured on re-read.
+    import sqlite3
+    monkeypatch.delenv("SWARM_CONTINUUM_MIRROR", raising=False)
+    db = tmp_path / "custom-phases.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE phase_state (phase_id TEXT PRIMARY KEY, "
+        "stage TEXT NOT NULL, verdict TEXT NOT NULL, "
+        "holds_json TEXT NOT NULL DEFAULT '[]', awaiting_json TEXT, "
+        "debt_json TEXT NOT NULL DEFAULT '[]', "
+        "evidence_json TEXT NOT NULL DEFAULT '{}', "
+        "updated_at TEXT NOT NULL, correlation_id TEXT NOT NULL)")
+    conn.execute(
+        "INSERT INTO phase_state VALUES ('9.1', 'verification', '', "
+        "'[]', NULL, '[]', '{}', 'now', 'corr-1')")
+    conn.commit(); conn.close()
+    entry = {"op": "phase_transition", "from_row": row("discussing"),
+             "to_row": row("verification"), "store_path": str(db)}
+    result = adapter._replay(entry, tmp_path / "elsewhere")
+    # Re-read passed (mirror is off, so _mirror_phase reports disabled
+    # instead of the old always-refused canonical-tasks.db miss).
+    assert result.get("disabled") is True
+
+
 def test_resume_actions_record_note():
     machine = (Path(adapter.__file__).parent / "continuum" / "phase-state.machine.mjs").read_text()
     assert machine.count('event.type === "RESUME" && event.note') == 2
@@ -394,6 +434,10 @@ def test_persist_snapshot_is_one_transaction():
     assert "likeEscape(prefix)" in bridge
     assert "assertOwner(actor, owner)" in bridge
     assert "assertCallerToken()" in bridge
+    # F-7: write modes fail closed when no token is configured.
+    assert "CONTINUUM_BRIDGE_TOKEN not configured (fail closed)" in bridge
+    # F-6: read-only receipt resolution mode for approval markers.
+    assert "mode === 'receipt'" in bridge
 
 
 def test_schema_declares_uniqueness_keys():
@@ -443,7 +487,7 @@ def test_flush_outbox_survives_malformed_and_preserves_appended(
     path.write_text("{bad json\n" + json.dumps(good) + "\n",
                     encoding="utf-8")
 
-    def fake_replay(entry):
+    def fake_replay(entry, outbox_dir=None):
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"op": "late"}) + "\n")
         return {"mirrored": True}
@@ -463,7 +507,7 @@ def test_flush_outbox_retains_retryable_refusals(tmp_path, monkeypatch):
     path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
     monkeypatch.setattr(
         adapter, "_replay",
-        lambda e: {"mirrored": False, "refused": True, "retryable": True,
+        lambda e, d=None: {"mirrored": False, "refused": True, "retryable": True,
                    "why": "LAND refused: no valid verifier_digest"})
     result = adapter.flush_outbox(tmp_path)
     assert result == {"replayed": 0, "remaining": 1}
@@ -477,19 +521,41 @@ def test_flush_outbox_retains_retryable_refusals(tmp_path, monkeypatch):
 def test_gate_approve_and_resume_require_approval_evidence(
         monkeypatch):
     monkeypatch.setenv("SWARM_CONTINUUM_MIRROR", "1")
-    monkeypatch.setattr(adapter, "node_state",
-                        lambda node: {"exists": True, "state": "gated"})
-    stepped = []
+    # Stateful fake plane (F-1): a successful GATE_APPROVE moves the
+    # node to active, which both the step payload and re-reads report.
+    current = {"state": "gated"}
     monkeypatch.setattr(
-        adapter, "_bridge_step",
-        lambda node, t, o, ev: stepped.append(ev) or {"mirrored": True})
+        adapter, "node_state",
+        lambda node: {"exists": True, "state": current["state"]})
+    stepped = []
+
+    def fake_step(node, t, o, ev):
+        stepped.append(ev)
+        current["state"] = "active"
+        return {"mirrored": True, "state": "active"}
+
+    monkeypatch.setattr(adapter, "_bridge_step", fake_step)
     monkeypatch.setattr(adapter, "seed_receipt", lambda *a, **k: {})
+    # F-6: only the named ledger receipt resolves; invented refs and
+    # bare tokens do not.
+    monkeypatch.setattr(
+        adapter, "_receipt_resolves",
+        lambda ref: ref == "ledger://receipts/rcpt-gate-1")
     frm = row("human_needed", awaiting={"kind": "user_ruling",
                                         "detail": "pick"})
     bare = row("verification")  # no approval/ruling evidence anywhere
     result = adapter._mirror_phase(frm, bare)
     assert result["refused"] is True and result["retryable"] is True
     assert stepped == []  # GATE_APPROVE never driven on bare exit
+    invented = row("verification",
+                   evidence={"gate_approval": "ruling-2026-001"})
+    result = adapter._mirror_phase(frm, invented)
+    assert result["refused"] is True and stepped == []
+    unresolved = row(
+        "verification",
+        evidence={"gate_approval": "ledger://receipts/rcpt-other"})
+    result = adapter._mirror_phase(frm, unresolved)
+    assert result["refused"] is True and stepped == []
     approved = row("verification",
                    evidence={"gate_approval": "ledger://receipts/rcpt-gate-1"})
     result = adapter._mirror_phase(frm, approved)
