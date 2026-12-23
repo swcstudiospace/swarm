@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE TABLE IF NOT EXISTS transitions (
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, from_state TEXT, to_state TEXT,
-  actor TEXT, reason TEXT, ts REAL
+  actor TEXT, reason TEXT, ts REAL, table_version TEXT
 );
 CREATE TABLE IF NOT EXISTS verdicts (
   id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, gate TEXT, verdict TEXT,
@@ -214,7 +214,7 @@ CREATE TABLE IF NOT EXISTS workpools (
 );
 CREATE TABLE IF NOT EXISTS workpool_transitions (
   id INTEGER PRIMARY KEY AUTOINCREMENT, pool_id TEXT, from_state TEXT, to_state TEXT,
-  event TEXT, actor TEXT, reason TEXT, ts REAL
+  event TEXT, actor TEXT, reason TEXT, ts REAL, table_version TEXT
 );
 
 """
@@ -250,6 +250,124 @@ _TASK_COLUMNS = frozenset(
     }
 )
 _APPLY_EXTRA_COLUMNS = frozenset({"rework_loops", "notes", "attempt"})
+
+#: U3 (HITL-07): persisted transition-audit table -> FSM table whose
+#: registry version stamps each row's ``(to_state, table_version)`` pair.
+#: Closed allowlist — table names reach DDL strings, never caller data.
+TRANSITION_TABLES: dict[str, str] = {
+    "transitions": "swarm.taskstore",
+    "workpool_transitions": "swarm.workpool",
+}
+
+
+def _transition_table_version(table: str) -> str:
+    """Current registry version for a transition-audit table (lazy
+    import, as loop_contract emission elsewhere in this module)."""
+    if table not in TRANSITION_TABLES:
+        raise SwarmError(ErrorCode.E_INPUT, f"unknown transition table {table!r}; known: {sorted(TRANSITION_TABLES)}")
+    from . import loop_contract
+
+    return str(loop_contract.TABLE_VERSIONS[TRANSITION_TABLES[table]])
+
+
+def _transition_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    if table not in TRANSITION_TABLES:
+        raise SwarmError(ErrorCode.E_INPUT, f"unknown transition table {table!r}; known: {sorted(TRANSITION_TABLES)}")
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def snapshot_transitions(conn: sqlite3.Connection, table: str = "transitions") -> list[dict[str, Any]]:
+    """Every row of a transition-audit table as dicts, oldest first —
+    the fixture snapshot the U3 parity/rollback proofs diff against."""
+    _transition_columns(conn, table)  # allowlist check before the name reaches SQL
+    cur = conn.execute(f"SELECT * FROM {table} ORDER BY id")
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def forward_transition_stamps(conn: sqlite3.Connection, table: str = "transitions") -> dict[str, Any]:
+    """U3 forward migration (additive only, HITL-07): add the
+    ``table_version`` column iff absent, then backfill only unstamped
+    (NULL) rows to the current registry version. Existing rows are
+    never rewritten beyond filling their NULL stamp; a second run is a
+    no-op (``added_column=False``, ``stamped_rows=0``). The caller owns
+    the transaction/commit."""
+    version = _transition_table_version(table)
+    added = False
+    if "table_version" not in _transition_columns(conn, table):
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN table_version TEXT")
+            added = True
+        except sqlite3.OperationalError as e:  # concurrent opener added it first
+            if "duplicate column" not in str(e):
+                raise
+    # Partial index over just the unstamped rows, created once (after the
+    # column exists): the probe below then answers from the index in
+    # O(number of NULL rows) instead of scanning every row to confirm
+    # there are none, so a fully stamped store costs O(1) per open no
+    # matter how large the audit table grows. The existence check keeps
+    # steady-state opens free of any DDL/write statement.
+    index_name = f"idx_{table}_table_version_null"
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (index_name,)
+    ).fetchone() is None:
+        try:
+            conn.execute(
+                f"CREATE INDEX {index_name} ON {table}(table_version) WHERE table_version IS NULL"
+            )
+        except sqlite3.OperationalError as e:  # concurrent opener created it first
+            if "already exists" not in str(e):
+                raise
+    # Only write when there is work: a just-added column leaves every row
+    # NULL, otherwise a cheap existence probe decides. Skipping the UPDATE
+    # on a fully stamped table avoids taking a write lock on every open
+    # (read-heavy/concurrent opens of an existing store need none).
+    stamped_rows = 0
+    if added or conn.execute(f"SELECT 1 FROM {table} WHERE table_version IS NULL LIMIT 1").fetchone():
+        cur = conn.execute(f"UPDATE {table} SET table_version=? WHERE table_version IS NULL", (version,))
+        stamped_rows = cur.rowcount
+    return {"table": table, "added_column": added, "stamped_rows": stamped_rows, "table_version": version}
+
+
+def rollback_transition_stamps(conn: sqlite3.Connection, table: str = "transitions") -> dict[str, Any]:
+    """U3 rollback: drop the ``table_version`` column iff present,
+    restoring the pre-migration column set and byte-identical original
+    rows (values of every surviving column untouched). No-op when the
+    column is already absent. The caller owns the transaction/commit."""
+    has_column = "table_version" in _transition_columns(conn, table)
+    if has_column:
+        # The unstamped-rows partial index references the column, so it
+        # must go first (SQLite refuses to drop an indexed column).
+        conn.execute(f"DROP INDEX IF EXISTS idx_{table}_table_version_null")
+        conn.execute(f"ALTER TABLE {table} DROP COLUMN table_version")
+    rows = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    return {"table": table, "dropped_column": has_column, "rows": int(rows)}
+
+
+def transition_stamp_parity(before: list[dict[str, Any]], after: list[dict[str, Any]],
+                            stamp_fields: tuple[str, ...] = ("table_version",)) -> dict[str, Any]:
+    """U3 parity report: diff two transition-row snapshots field-wise.
+    ``parity_ok`` iff row counts and ids match and every differing
+    field is a stamp field — i.e. the migration changed stamps only."""
+    diffs: list[dict[str, Any]] = []
+    after_by_id = {r.get("id"): r for r in after}
+    for b in before:
+        a = after_by_id.get(b.get("id"))
+        if a is None:
+            diffs.append({"id": b.get("id"), "field": "__row__", "before": b, "after": None})
+            continue
+        for field in sorted(set(b) | set(a)):
+            if b.get(field) != a.get(field):
+                diffs.append({"id": b.get("id"), "field": field, "before": b.get(field), "after": a.get(field)})
+    for a in after:
+        if a.get("id") not in {r.get("id") for r in before}:
+            diffs.append({"id": a.get("id"), "field": "__row__", "before": None, "after": a})
+    return {
+        "rows_before": len(before),
+        "rows_after": len(after),
+        "field_diffs": diffs,
+        "parity_ok": len(before) == len(after) and all(d["field"] in stamp_fields for d in diffs),
+    }
 
 
 # A task row as read from SQLite. JSON columns hold per-column types, so their values stay Any.
@@ -352,6 +470,7 @@ class TaskStore:
         self.conn.executescript(_SCHEMA)
         self._migrate_verdicts()
         self._migrate_parity_coverage()
+        self._migrate_transition_stamps()
 
     def close(self) -> None:
         self.conn.close()
@@ -428,6 +547,25 @@ class TaskStore:
             )
             self.conn.execute("DROP TABLE parity_coverage")
             self.conn.execute("ALTER TABLE parity_coverage_new RENAME TO parity_coverage")
+
+    def _migrate_transition_stamps(self) -> None:
+        """U3: idempotent additive forward migration on open — stamp
+        column + NULL backfill for both transition-audit tables (see
+        :func:`forward_transition_stamps`)."""
+        changed = False
+        for table in TRANSITION_TABLES:
+            # A missing partial index means forward-transition-stamps
+            # creates one (a write): commit only when something actually
+            # changed, so a fully stamped reopen issues no COMMIT/write
+            # transaction on every open.
+            had_index = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (f"idx_{table}_table_version_null",),
+            ).fetchone()
+            report = forward_transition_stamps(self.conn, table)
+            changed = changed or had_index is None or bool(report["added_column"]) or bool(report["stamped_rows"])
+        if changed:
+            self._commit()
 
     def _commit(self) -> None:
         """Commit unless inside transaction(); the outermost transaction() commits."""
@@ -645,10 +783,11 @@ class TaskStore:
     def _log_workpool(self, pool_id: str, from_state: PoolState | None, to_state: PoolState,
                       event: PoolEvent | None, actor: str, reason: str) -> None:
         self.conn.execute(
-            "INSERT INTO workpool_transitions (pool_id, from_state, to_state, event, actor, reason, ts)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO workpool_transitions (pool_id, from_state, to_state, event, actor, reason, ts, table_version)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (pool_id, from_state.value if from_state else None, to_state.value,
-             event.value if event else None, actor, reason, time.time()),
+             event.value if event else None, actor, reason, time.time(),
+             _transition_table_version("workpool_transitions")),
         )
 
     @staticmethod
@@ -1487,8 +1626,10 @@ class TaskStore:
 
     def _log(self, task_id: str, from_state: TaskState | None, to_state: TaskState, actor: str, reason: str) -> None:
         self.conn.execute(
-            "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts) VALUES (?,?,?,?,?,?)",
-            (task_id, from_state.value if from_state else None, to_state.value, actor, reason, time.time()),
+            "INSERT INTO transitions (task_id, from_state, to_state, actor, reason, ts, table_version)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (task_id, from_state.value if from_state else None, to_state.value, actor, reason,
+             time.time(), _transition_table_version("transitions")),
         )
 
     def history(self, task_id: str) -> builtins.list[TaskRow]:
