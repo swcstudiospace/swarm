@@ -169,7 +169,7 @@ _KNOWN_PHASE_STAGES = frozenset(
     {s for _edge in LEGAL_TRANSITIONS for s in _edge} | _HOLD_STAGES)
 
 
-def _holds_preserved(existing_holds: list, new_holds: list) -> bool:
+def _holds_preserved(existing_holds: list[Any], new_holds: list[Any]) -> bool:
     """True iff every stored hold survives in ``new_holds`` with at
     least its stored multiplicity (F35): additions/reordering pass,
     dropping or de-duplicating a stored hold fails — unlike plain
@@ -908,7 +908,11 @@ class PhaseStateStore:
         default, so a fresh phase can only land via a legal edge from
         there (``_from_transition`` is accepted for compat)."""
         target = phase_state_for_verdict(verdict)
-        value = _resolve_verdict(verdict).value
+        resolved = _resolve_verdict(verdict)
+        if resolved is None:
+            raise SwarmError(ErrorCode.E_INPUT, f"unknown verdict {verdict!r}",
+                             field="verdict")
+        value = resolved.value
         _check_phase_id(phase_id)
         if not correlation_id:
             raise SwarmError(ErrorCode.E_INPUT, "correlation_id required", field="correlation_id")
