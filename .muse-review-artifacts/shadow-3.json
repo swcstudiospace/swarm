@@ -1,0 +1,311 @@
+{
+  "briefHash": "eb4c4107ec641d48bcb16dab7bcf6a49360c04065eb5284461a633436f7ee5b9",
+  "verdict": {
+    "briefHash": "eb4c4107ec641d48bcb16dab7bcf6a49360c04065eb5284461a633436f7ee5b9",
+    "repo": "swcstudiospace/swarm",
+    "pr": 220,
+    "headSha": "5715f90252d4ebf348d0c63567d97d4d1a86f9a2",
+    "round": 3,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "5715f90252d4ebf348d0c63567d97d4d1a86f9a2",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "phoenix_routes() bans extra Phoenix.Router/Phoenix.Endpoint modules and unknown endpoint plugs, but Plug.Router modules are not checked and the endpoint plug regex requires whitespace after `plug`. A ",
+        "body": "phoenix_routes() bans extra Phoenix.Router/Phoenix.Endpoint modules and unknown endpoint plugs, but Plug.Router modules are not checked and the endpoint plug regex requires whitespace after `plug`. A parenthesized plug of a new Plug.Router module therefore serves routes outside the inventoried router.ex while both new guards pass and the pinned 23-route Phoenix count is unchanged.\n\nChain: 1. Contributor adds a new module using Plug.Router (not Phoenix.Router/Phoenix.Endpoint) defining get/post '/admin' routes in a separate .ex file. 2. Contributor plugs it into endpoint.ex as `plug(ExtraRouter)` before SwarmControl.Router; the endpoint scan regex `\\bplug\\s+([A-Z][\\w.]*|:\\w+)` requires whitespace after plug, so the parenthesized form is not captured and does not raise. 3. The extra-module scan only raises for `use Phoenix.(Router|Endpoint)`, so the Plug.Router file is never rejected and phoenix_routes() reads no routes from it. 4. len(phx)==23 and SHARED/allowlist tests pass unchanged. 5. The production Phoenix endpoint invokes ExtraRouter in its plug pipeline and serves the unclassified hidden route, defeating the route-diff gate.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: extra-module scan bans only Phoenix.Router/Phoenix.Endpoint literals while endpoint plug detection requires `plug\\s+<Module>`, leaving Plug.Router plus parenthesized plug invocation outside both guards\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "5715f90252d4ebf348d0c63567d97d4d1a86f9a2",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "rust_routes() inventory and banned-composition checks all require token adjacency: `::route\\s*\\(`, `.{nest,merge,route_service,fallback,...}\\s*\\(`, and `\\.route\\s*\\(`. Rust permits whitespace/newlines",
+        "body": "rust_routes() inventory and banned-composition checks all require token adjacency: `::route\\s*\\(`, `.{nest,merge,route_service,fallback,...}\\s*\\(`, and `\\.route\\s*\\(`. Rust permits whitespace/newlines between `.`/`::` and the method name, so spaced forms are neither counted nor rejected while rustc still builds them, combining an uncounted registration with a banned merge of an external router.\n\nChain: 1. Contributor defines extra routes in a crate module using spaced `. route(\"/admin\", post(handler))` (whitespace/newline after the dot) and merges them in lib.rs with spaced `. merge(other_router())`. 2. Masked-text searches requiring a dot immediately followed by route/merge/etc do not match either form, so no AssertionError fires for banned composition and the .route inventory loop does not count the hidden route. 3. len(rust)==18 and SHARED/allowlist tests pass unchanged. 4. rustc accepts the whitespace-separated method-call tokens and the production axum router serves the hidden merged route that was never classified by the gate.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: all detection sites use adjacency regexes with optional whitespace only after the identifier, with no allowance for whitespace between '.'/'::' and the identifier in either the inventory loop or the banned-macro loop\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 7 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798043154078,
+    "signature": "3306bbcc924864ef0f04bc7ec8b1ac3d2176006a8103d7686a723656e290ed93"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 1,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 3,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "tests/test_phoenix_route_diff.py|security|phoenix_routes() bans extra Phoenix.Router/Phoenix.Endpoint modules and unknown endpoint plugs, but Plug.Router modules ",
+      "tests/test_phoenix_route_diff.py|security|rust_routes() inventory and banned-composition checks all require token adjacency: `::route\\s*\\(`, `.{nest,merge,route_s"
+    ],
+    "incumbentOnly": [
+      "elixir/swarm_control/test/nif_lifecycle_test.exs|security|CSP/URL: a user-supplied URL is inserted verbatim into the inline-script URL string with only backslash/quote/control es",
+      "tests/test_phoenix_route_diff.py|security|Phoenix route registration is line-start anchored (re.match for the verb macros) and the mid-line safeguard only raises ",
+      "tests/test_phoenix_route_diff.py|security|Rust route and banned-composition detection requires token adjacency in masked text: .route(, .{nest,merge,fallback,...}",
+      "tests/test_phoenix_route_diff.py|security|Two Phoenix-side assumptions compose into a bypass: the extra-module scan only raises for use Phoenix.Router/Endpoint in",
+      "tests/test_phoenix_route_diff.py|security|rust_routes() inventories .route(...) occurrences anywhere in production text under crates/gsd-server/src, regardless of"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-220-5715f90252d4",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
