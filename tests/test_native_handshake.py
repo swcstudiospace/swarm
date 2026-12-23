@@ -283,3 +283,86 @@ def test_load_runtime_module_propagates_broken_extension(monkeypatch: pytest.Mon
     monkeypatch.setattr(gen.importlib, "import_module", _symbol_fail)
     with pytest.raises(ImportError, match="undefined symbol"):
         gen._load_runtime_module()
+
+
+def test_handshake_rejects_non_str_and_str_subclass_versions() -> None:
+    # F-17: exact-type gate -- an object whose __eq__ accepts the version,
+    # raw bytes, and a str subclass must all fail the handshake.
+    from swarm._native_loader import NativeVersionMismatchError, check_native_version
+
+    class Evil:
+        def __eq__(self, other: object) -> bool:
+            return True
+
+    class SubStr(str):
+        pass
+
+    for actual in (Evil(), b"native/1", SubStr("native/1"), 1):
+        with pytest.raises(NativeVersionMismatchError):
+            check_native_version(SimpleNamespace(native_api_version=lambda a=actual: a))  # type: ignore[arg-type]
+
+
+def test_load_runtime_module_only_none_on_exact_install_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    # F-18: hint-prefixed wrappers and version mismatches propagate; only the
+    # loader's exact missing-module hint returns None.
+    import swarm._native_loader as loader
+
+    gen = _load_generator()
+
+    def _exact_hint(_name: str) -> None:
+        raise ImportError(loader._INSTALL_HINT)
+
+    monkeypatch.setattr(gen.importlib, "import_module", _exact_hint)
+    assert gen._load_runtime_module() is None
+
+    def _wrapped_hint(_name: str) -> None:
+        raise ImportError(f"{loader._INSTALL_HINT} Import failed with: boom")
+
+    monkeypatch.setattr(gen.importlib, "import_module", _wrapped_hint)
+    with pytest.raises(ImportError, match="Import failed with"):
+        gen._load_runtime_module()
+
+    def _mismatch(_name: str) -> None:
+        raise loader.NativeVersionMismatchError(loader.NATIVE_API_VERSION, "native/0")
+
+    monkeypatch.setattr(gen.importlib, "import_module", _mismatch)
+    with pytest.raises(loader.NativeVersionMismatchError):
+        gen._load_runtime_module()
+
+
+def test_rust_registration_fail_closed_on_diverging_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # F-19: diverging prefix statements (anywhere) reject; generic ? and
+    # closure returns do not.
+    gen = _load_generator()
+    lib_rs = tmp_path / "lib.rs"
+    monkeypatch.setattr(gen, "NATIVE_LIB_RS", lib_rs)
+    reg = "m.add_function(wrap_pyfunction!(native_api_version, m)?)?;"
+    head = "fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {\n"
+    for prefix in (
+        'Err::<(), _>("boom")?;\n',
+        "std::process::exit(1);\n",
+        "match x { _ => return Ok(()) };\n",
+        "foo!{ return Ok(()); }\n",
+        "let _x = { 1 };\n{ return Ok(()); }\n",
+    ):
+        lib_rs.write_text(head + "    " + prefix + "    " + reg + "\n    Ok(())\n}\n", encoding="utf-8")
+        assert gen._rust_registers_native_api_version() is False, prefix
+    for prefix in ("let _x = foo()?;\n", "let _f = || { return 1; };\n"):
+        lib_rs.write_text(head + "    " + prefix + "    " + reg + "\n    Ok(())\n}\n", encoding="utf-8")
+        assert gen._rust_registers_native_api_version() is True, prefix
+
+
+def test_strip_rust_raw_boundary_and_long_char_escape() -> None:
+    # F-21: identifier-tail r is not a raw prefix; a long \u{...} char literal
+    # blanks deterministically without hiding the live registration.
+    gen = _load_generator()
+    stripped = gen._strip_rust_comments_and_strings(
+        'let x = bar"a\\" m.add_function(fake)";\n'
+        "let c = '\\u{10FFFF}';\n"
+        'let s = r#"m.add_function(fake)"#;\n'
+        "fn f<'a>(x: &'a str) { m.add_function(real); }\n"
+    )
+    assert "fake" not in stripped
+    assert "10FFFF" not in stripped
+    assert "<'a>" in stripped
+    assert "m.add_function(real)" in stripped

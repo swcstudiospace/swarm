@@ -83,9 +83,11 @@ def check_native_version(module: ModuleType, expected: str = NATIVE_API_VERSION)
     if not callable(getter):
         raise NativeVersionMismatchError(expected, None)
     actual = getter()
-    if actual != expected:
+    # Exact-type gate before comparison: a non-str whose __eq__ accepts
+    # "native/1" (or a str subclass) must not satisfy the handshake.
+    if type(actual) is not str or actual != expected:
         raise NativeVersionMismatchError(expected, actual)
-    return str(actual)
+    return actual
 
 
 def load_native() -> ModuleType:

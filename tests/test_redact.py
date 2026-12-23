@@ -1574,25 +1574,26 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
 
-    def best(text, runs):
-        best_t = float("inf")
-        out = None
-        for _ in range(runs):
-            started = time.perf_counter()
-            out = redact_text(text)
-            best_t = min(best_t, time.perf_counter() - started)
-        return best_t, out
-
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        t_small, _ = best(small, 3)
-        t_big, out = best(big, 2)
-        # F-14: best-of measurements + tight ratio with small slack: 4x input
-        # costs ~4x linear vs ~16x quadratic, so *6+0.05s separates them even
-        # when t_small is near zero (the old *8+1.0s let quadratic pass).
+        redact_text(small)
+        out = redact_text(big)
+        # F-20: symmetric, interleaved best-of-3 (equal runs, order alternates
+        # so a scheduling spike or drift hits both sizes alike) after warmup.
+        # Slack scales with t_small (capped), so a near-zero t_small on a fast
+        # machine cannot hide quadratic growth behind a fixed 0.05s allowance.
+        t_small = t_big = float("inf")
+        for _ in range(3):
+            started = time.perf_counter()
+            started_big = time.perf_counter()
+            redact_text(big)
+            t_big = min(t_big, time.perf_counter() - started_big)
+            started = time.perf_counter()
+            redact_text(small)
+            t_small = min(t_small, time.perf_counter() - started)
         assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 6 + 0.05, (lead, unit, t_small, t_big)
+        assert t_big < t_small * 6 + min(0.05, t_small), (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

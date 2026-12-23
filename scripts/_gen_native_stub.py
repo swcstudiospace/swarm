@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import importlib.util
 import re
 import sys
 from pathlib import Path
@@ -366,6 +367,22 @@ def check_stub(path: Path = STUB_PATH) -> list[str]:
     return [f"{path} differs from scripts/_gen_native_stub.py render (run it without --check to regenerate)"]
 
 
+def _exact_install_hint() -> str | None:
+    """The loader's exact missing-module install hint, read without importing the package."""
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_swarm_native_loader_hint", ROOT / "swarm" / "_native_loader.py"
+        )
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        hint = getattr(mod, "_INSTALL_HINT", None)
+        return hint if type(hint) is str else None
+    except Exception:
+        return None
+
+
 def _load_runtime_module() -> ModuleType | None:
     """Load the built extension for ``dir()`` probing, or None when not installed.
 
@@ -384,9 +401,13 @@ def _load_runtime_module() -> ModuleType | None:
             return None
         raise
     except ImportError as exc:
-        if str(exc) == "No module named 'swarm._native'" or str(exc).startswith(
-            "swarm requires its native extension swarm._native"
-        ):
+        # Only the exact install hint for a genuinely missing module is
+        # "absent". A hint-prefixed wrapper (broken/stale binary) or a
+        # NativeVersionMismatchError must propagate, never look absent.
+        if type(exc).__name__ == "NativeVersionMismatchError":
+            raise
+        hint = _exact_install_hint()
+        if (hint is not None and str(exc) == hint) or str(exc) == "No module named 'swarm._native'":
             return None
         raise
 
@@ -434,10 +455,14 @@ def _strip_rust_comments_and_strings(text: str) -> str:
                     i += 1
             continue
         # Raw string: r"..." / r#"..."# / br"..." / r##"..."##
+        # Only at a token boundary: the r/br must not be the tail of an
+        # identifier (e.g. the r in bar"..." is not a raw-string prefix).
         raw_hashes = -1
         raw_start = i
         probe = i
-        if text[probe] == "b":
+        if i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_"):
+            probe = n
+        if probe < n and text[probe] == "b":
             probe += 1
         if probe < n and text[probe] == "r":
             j = probe + 1
@@ -472,10 +497,26 @@ def _strip_rust_comments_and_strings(text: str) -> str:
             # Char literal `'x'` / `'\n'` vs lifetime `'a` / `'static`.
             j = i + 1
             if j < n and text[j] == "\\":
-                k = text.find("'", j + 2)
-                if k > 0 and k - i <= 10 and "\n" not in text[i : k + 1]:
-                    out.append("'" + " " * (k - i - 1) + "'")
-                    i = k + 1
+                # Deterministic escape parse (\n, \', \xHH, \u{...}): the
+                # closing quote must follow the full escape, never a
+                # windowed search that can cross into a following literal.
+                k = j + 1
+                end = -1
+                if k + 1 < n and text[k] == "u" and text[k + 1] == "{":
+                    brace = text.find("}", k + 2)
+                    if brace > 0 and brace + 1 < n and text[brace + 1] == "'":
+                        end = brace + 1
+                elif k < n:
+                    esc_end = k + 3 if text[k] == "x" else k + 1
+                    if (
+                        esc_end < n
+                        and text[esc_end] == "'"
+                        and (text[k] != "x" or all(c in "0123456789abcdefABCDEF" for c in text[k + 1 : esc_end]))
+                    ):
+                        end = esc_end
+                if end > 0 and "\n" not in text[i : end + 1]:
+                    out.append("'" + " " * (end - i - 1) + "'")
+                    i = end + 1
                     continue
             elif j + 1 < n and text[j + 1] == "'":
                 out.append("' '")
@@ -570,6 +611,39 @@ def _rust_registers_native_api_version() -> bool:
         flat_text = "".join(flat)
         if re.search(r"\breturn\b", flat_text) or re.search(
             r"\b(?:panic|unreachable|todo|unimplemented)!\s*\(", flat_text
+        ):
+            continue
+        # Fail-closed catch-all (F-19): blank closure/inner-fn bodies (their
+        # returns are not outer exits), then any remaining return, diverging
+        # macro, process::exit, or guaranteed-diverging Err(...)? anywhere
+        # in the prefix -- macro blocks, match arms, later nested blocks --
+        # makes the registration unproven-unconditional. Generic foo()? is
+        # reachable and does not reject (the real prefix is full of it).
+        _probe_chars = list(prefix)
+        for _blk in re.finditer(r"\{", prefix):
+            _d, _e = 0, -1
+            for _i in range(_blk.start(), len(prefix)):
+                if prefix[_i] == "{":
+                    _d += 1
+                elif prefix[_i] == "}":
+                    _d -= 1
+                    if _d == 0:
+                        _e = _i
+                        break
+            if _e < 0:
+                continue
+            _hs = max(prefix.rfind(";", 0, _blk.start()), prefix.rfind("}", 0, _blk.start())) + 1
+            if re.search(r"\bfn\b|\|\||\|[^|]*\|", prefix[_hs : _blk.start()]):
+                for _i in range(_blk.start(), _e + 1):
+                    if _probe_chars[_i] != "\n":
+                        _probe_chars[_i] = " "
+        _probe_text = "".join(_probe_chars)
+        if re.search(
+            r"\breturn\b|\b(?:panic|unreachable|todo|unimplemented|abort)\s*!\s*\("
+            r"|\bprocess\s*::\s*exit\s*\(|\bexit\s*\("
+            r"|\bErr\b(?:\s*::\s*<[^;{}]*>)?\s*\([^;{}]*\)\s*\?"
+            r"|\b\w*(?:bail|fail)\w*\s*!",
+            _probe_text,
         ):
             continue
         return True
