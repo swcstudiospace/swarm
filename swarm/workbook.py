@@ -424,6 +424,40 @@ def _open_no_symlink_traversal(source: Path, stop_at: Path) -> int | None:
                 pass
 
 
+def _open_pinned_directory(path: Path) -> int:
+    """Open a resolved directory by dirfd chain from the anchor, NOFOLLOW per component.
+
+    Swapping any intermediate component for a symlink after earlier
+    pathname checks fails closed with ELOOP instead of pinning the
+    outside directory. Raises OSError on failure; caller owns the fd.
+    """
+    absolute = Path(os.path.abspath(path))
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fds: list[int] = []
+    try:
+        current_fd = os.open(
+            absolute.anchor, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        )
+        fds.append(current_fd)
+        for part in absolute.parts[1:]:
+            next_fd = os.open(part, dir_flags, dir_fd=current_fd)
+            fds.append(next_fd)
+            current_fd = next_fd
+        result = current_fd
+        fds.remove(result)
+        return result
+    finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def backfill_depends_on_file(path: Any) -> bool:
     """Add ``"depends_on": []`` to every step lacking the key; return True if changed.
 
@@ -451,7 +485,7 @@ def backfill_depends_on_file(path: Any) -> bool:
     # collapse a symlinked directory component (e.g. linkdir -> /outside)
     # into its target, making the resolved file look contained.
     _allowed_parent = Path(os.path.abspath(target)).parent
-    if _any_symlinked_prefix(_allowed_parent, stop_at=_allowed_parent.parent):
+    if _any_symlinked_prefix(_allowed_parent):
         raise SwarmError(
             ErrorCode.E_INPUT,
             f"cannot backfill workbook {target}: path traverses a symlinked directory",
@@ -485,12 +519,18 @@ def backfill_depends_on_file(path: Any) -> bool:
         ) from exc
     fd = -1
     try:
-        flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-        )
-        fd = os.open(write_target, flags)
+        # Open by dirfd chain from the anchor with O_NOFOLLOW per
+        # component: the trusted inode identity must come from this
+        # pinned open, not a pathname open after lexical/resolve checks
+        # (a swapped intermediate symlink would otherwise capture the
+        # outside inode and the later rename would replace it).
+        fd = _open_no_symlink_traversal(write_target, Path(write_target.anchor))
+        if fd is None:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"cannot backfill workbook {target}: path traverses a symlinked directory "
+                f"or is not a regular file",
+            )
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise SwarmError(
@@ -601,10 +641,7 @@ def backfill_depends_on_file(path: Any) -> bool:
         # pins the directory inode, so swapping a path component for a
         # symlink after the identity check cannot redirect the replace
         # outside it, and rename never follows a swapped final symlink.
-        dir_fd = os.open(
-            write_target.parent,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-        )
+        dir_fd = _open_pinned_directory(write_target.parent)
         tmp_fd = -1
         for _attempt in range(100):
             tmp_name = f"{write_target.name}.{secrets.token_hex(8)}.tmp"
@@ -686,8 +723,8 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
             continue
         absolute = Path(os.path.abspath(candidate))
         if candidate.is_dir():
-            stop_at = absolute.parent
-            if _any_symlinked_prefix(absolute, stop_at=stop_at):
+            stop_at = Path(absolute.anchor)
+            if _any_symlinked_prefix(absolute):
                 continue
             walked: list[Path] = []
             for root, dirs, names in os.walk(candidate, followlinks=False):
@@ -707,7 +744,7 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
                     walked.append(p)
             files.extend((p, stop_at) for p in sorted(walked))
         else:
-            files.append((candidate, absolute.parent.parent))
+            files.append((candidate, Path(absolute.anchor)))
     candidates: list[dict[str, Any]] = []
     for source, stop_at in files:
         # Open by dirfd chain pinned below stop_at (O_NOFOLLOW per
@@ -833,10 +870,6 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
             )
         raw_id = s.get("id")
         step_id = "" if raw_id is None else str(raw_id)
-        if not step_id:
-            raise SwarmError(
-                ErrorCode.E_INPUT, "workbook step needs a non-empty string id"
-            )
         acceptance = str(s.get("acceptance") or "")
         parsed_steps.append(
             WorkbookStep(

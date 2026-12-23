@@ -365,6 +365,32 @@ def test_id_zero_loads_and_scalar_legacy_fields_fail_loud():
                 _load([{"id": "a", field_name: bad}])
 
 
+def test_backfill_and_prose_refuse_symlinked_grandparent(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "wb.json"
+    original = _wb_bytes([{"id": "a"}])
+    secret.write_bytes(original)
+    (outside / "sub").mkdir()
+    (outside / "sub" / "secret.md").write_text("x depends on y\n")
+    root = tmp_path / "root"
+    root.mkdir()
+    try:
+        (root / "linkdir").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(root / "linkdir" / "sub" / "wb.json")
+    assert secret.read_bytes() == original
+    assert find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"]) == []
+    assert find_dependency_prose_candidates([root / "linkdir" / "sub"]) == []
+
+
+def test_empty_string_id_loads_as_before():
+    wb = _load([{"id": ""}])
+    assert wb.steps[0].id == ""
+
+
 def test_prose_scan_skips_oversized_explicit_file(tmp_path, monkeypatch):
     from swarm import workbook as workbook_module
 
