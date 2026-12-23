@@ -198,7 +198,7 @@ def sign_finding(finding: dict[str, Any], *, key: str | bytes | None = None) -> 
     """Return a signed copy of ``finding`` (input is not mutated; any old sig is dropped)."""
     fid = _require_id(finding)
     key_bytes = _resolve_key(key)
-    signed = {k: v for k, v in finding.items() if k != "sig"}
+    signed = copy.deepcopy({k: v for k, v in finding.items() if k != "sig"})
     signed["key_id"] = hashlib.sha256(key_bytes).hexdigest()[:16]
     signed["sig"] = _signature(signed, key_bytes)
     return signed
@@ -355,20 +355,19 @@ def _record_anchors_finding(
     # this finding and pass as anchored with nothing persisted.
     if ledger_key is None:
         return False
-    if ledger_key is not None:
-        try:
-            from .hitl_ledger_store import _attestation, _record_hash
-            att_payload = {"kind": "answer", "idempotency_key": idempotency_key,
-                           "item_id": item_id_expected, "answer": f"sig:{sig}",
-                           "approver": approver.strip()}
-            expected_att = _attestation(ledger_key, approver.strip(), att_payload)
-            if attestation is not _MISSING and not hmac.compare_digest(str(attestation), expected_att):
-                return False
-            body = {"seq": seq, "prev_hash": prev_hash, **att_payload, "attestation": expected_att}
-            if not hmac.compare_digest(str(rec_hash), _record_hash(body, ledger_key)):
-                return False
-        except Exception:
+    try:
+        from .hitl_ledger_store import _attestation, _record_hash
+        att_payload = {"kind": "answer", "idempotency_key": idempotency_key,
+                       "item_id": item_id_expected, "answer": f"sig:{sig}",
+                       "approver": approver.strip()}
+        expected_att = _attestation(ledger_key, approver.strip(), att_payload)
+        if attestation is not _MISSING and not hmac.compare_digest(str(attestation), expected_att):
             return False
+        body = {"seq": seq, "prev_hash": prev_hash, **att_payload, "attestation": expected_att}
+        if not hmac.compare_digest(str(rec_hash), _record_hash(body, ledger_key)):
+            return False
+    except Exception:
+        return False
     # Persistence proof: a transport client persists remotely, so the
     # hash/attestation recomputation above (mandatory when a key is
     # resolvable) is its proof and no local store read is required.
@@ -379,10 +378,9 @@ def _record_anchors_finding(
     transport = getattr(client, "transport", None) if client is not None else None
     if transport is not None:
         return True
-    if store is None or ledger_key is None and store is None:
+    if store is None:
         return False
-    from .hitl_ledger_store import HitlLedgerStore
-    if not isinstance(store, HitlLedgerStore):
+    if not callable(getattr(store, "get_answer", None)):
         return False
     try:
         persisted = store.get_answer(item_id_expected)
@@ -404,8 +402,9 @@ def _ledger_key_bytes(client: Any, explicit: str | bytes | None) -> bytes | None
     """Ledger signing key for approver proofs (never the graph-finding key).
 
     Explicit argument first, then the real client store's key, then the
-    ``SWARM_HITL_LEDGER_KEY``/``SWARM_SIGNING_KEY`` environment — the same
-    sources ``HitlLedgerStore._key`` uses. None when no ledger key is
+    ``SWARM_HITL_LEDGER_KEY`` environment only (never the generic
+    signing key) — the same sources ``HitlLedgerStore._key`` uses. None
+    when no ledger key is
     resolvable (e.g. a fake seam); explicit proofs then pass through to
     the seam, which is the verifier, rather than being judged against
     the graph-finding key.
@@ -521,19 +520,18 @@ def _anchor_verified_finding(
     # accepted. A legacy unbound token is refused, never transformed:
     # minting the bound proof here would let mere possession of a
     # long-lived unbound token anchor any finding the approver never saw.
-    if ledger_key is not None:
-        bound_proof = answer_approval_token(ledger_key, approver.strip(),
-            item_id=f"graph-finding:{fid}", answer=f"sig:{sig}", idempotency_key=idem_key)
-        if not _proof_matches(proof, bound_proof):
-            raise GraphFindingGuardError(ErrorCode.E_POLICY,
-                f"graph finding {fid!r}: approver proof must be bound to this approver/finding "
-                "(unbound legacy tokens are refused, not transformed)",
-                finding_id=fid, reason="bad-approver-proof")
+    bound_proof = answer_approval_token(ledger_key, approver.strip(),
+        item_id=f"graph-finding:{fid}", answer=f"sig:{sig}", idempotency_key=idem_key)
+    if not _proof_matches(proof, bound_proof):
+        raise GraphFindingGuardError(ErrorCode.E_POLICY,
+            f"graph finding {fid!r}: approver proof must be bound to this approver/finding "
+            "(unbound legacy tokens are refused, not transformed)",
+            finding_id=fid, reason="bad-approver-proof")
     forwarded_proof = proof
     outcome = client.record_answer(AnswerRequest(
         item_id=f"graph-finding:{fid}",
         answer=f"sig:{sig}",
-        approver=approver,
+        approver=approver.strip(),
         approver_proof=forwarded_proof,
         idempotency_key=idem_key,
     ))
@@ -615,7 +613,18 @@ def require_phase_exit(
     # Snapshot: verify and anchor the same immutable copies, so mutating
     # the caller's list/dicts between phases cannot make the anchored
     # signature differ from the verified signature.
-    findings = copy.deepcopy(list(findings))
+    if not isinstance(findings, (list, tuple)):
+        raise GraphFindingGuardError(
+            ErrorCode.E_INPUT,
+            "findings must be a list of finding dicts",
+            reason="bad-findings")
+    try:
+        findings = copy.deepcopy(list(findings))
+    except Exception as exc:
+        raise GraphFindingGuardError(
+            ErrorCode.E_INPUT,
+            f"findings cannot be copied for verification ({exc})",
+            reason="bad-findings") from exc
     if hitl_client is not None and not (isinstance(approver, str) and approver.strip()):
         raise GraphFindingGuardError(
             ErrorCode.E_INPUT,

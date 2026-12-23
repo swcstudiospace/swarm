@@ -44,7 +44,7 @@ if (typeof passthrough !== "function") {
   process.exit(2);
 }
 try {
-  const code: unknown = passthrough("orch_scorecard_v2");
+  const code: unknown = await passthrough("orch_scorecard_v2");
   if (code === undefined || code === null) process.exit(0);
   const exitCode = typedExitCode(code);
   if (exitCode !== null) process.exit(exitCode);

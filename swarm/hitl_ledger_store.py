@@ -215,7 +215,13 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = "h
     forms below, so an observed token cannot be replayed for another item,
     answer, idempotency key, ledger, or purpose.
     """
-    key = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
+    if isinstance(signing_key, str):
+        try:
+            key = signing_key.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("signing key cannot be encoded as UTF-8") from exc
+    else:
+        key = signing_key
     payload: dict[str, Any] = {"approver": approver.strip(), "purpose": purpose}
     if item_id is not None:
         payload["item_id"] = item_id.strip()
@@ -313,6 +319,11 @@ def _parse(
         # Read-time write invariants (F3/F7/F10): a MAC-valid record must still obey policy.
         if record.kind == "item":
             known_items.add(record.item_id or "")
+        elif record.kind == "gates" and record.phase_blockers is not None:
+            unknown = sorted({x for v in record.phase_blockers.values() for x in v
+                              if not isinstance(x, str) or not x.strip() or x not in known_items})
+            if unknown:
+                raise HitlStoreCorruptError(f"{at}: gates reference unknown item(s) {unknown!r}")
         elif record.kind == "answer":
             if record.item_id not in known_items:
                 raise HitlStoreCorruptError(f"{at}: answer for unknown item {record.item_id!r}")
@@ -401,7 +412,8 @@ def _validate_record(
     if kind == "gates":
         gates = obj["phase_blockers"]
         if not isinstance(gates, dict) or not all(
-            isinstance(k, str) and k and isinstance(v, list) and all(isinstance(x, str) for x in v)
+            isinstance(k, str) and k and isinstance(v, list)
+            and all(isinstance(x, str) and x.strip() and x == x.strip() for x in v)
             for k, v in gates.items()
         ):
             raise HitlStoreCorruptError(f"{at}: phase_blockers must map phase -> list of item ids")
@@ -522,20 +534,22 @@ class HitlLedgerStore:
     def _resolve_key_uncached(self) -> bytes:
         raw = self._explicit_key
         if raw is None:
-            env = os.environ.get("SWARM_HITL_LEDGER_KEY") or os.environ.get("SWARM_SIGNING_KEY") or ""
+            # Dedicated ledger env only: the generic SWARM_SIGNING_KEY is
+            # never borrowed (no cross-purpose key reuse, fail closed).
+            env = os.environ.get("SWARM_HITL_LEDGER_KEY") or ""
             try:
                 raw = env.encode("utf-8")
             except UnicodeEncodeError as exc:
                 raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: HITL ledger signing key cannot "
                     "be encoded as UTF-8 (pass signing_key or set "
-                    "SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY to a strong secret)") from exc
+                    "SWARM_HITL_LEDGER_KEY to a strong secret)") from exc
         stripped = raw.strip()
         lowered = stripped.lower()
         if (not stripped or len(stripped) < _MIN_KEY_LEN or lowered in _WEAK_KEYS
                 or any(lowered.startswith(p) for p in _WEAK_KEY_PREFIXES)):
             raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: HITL ledger signing key missing, too "
                 f"short (<{_MIN_KEY_LEN} bytes), or a known weak/public value "
-                "(pass signing_key or set SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY to a strong secret)")
+                "(pass signing_key or set SWARM_HITL_LEDGER_KEY to a strong secret)")
         return stripped
 
     def _authorized_approvers(self) -> frozenset[str]:
@@ -773,7 +787,13 @@ class HitlLedgerStore:
         # retained for call-site compatibility.
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            existed = self.path.exists()
+            try:
+                _fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666)
+            except FileExistsError:
+                existed = True
+            else:
+                os.close(_fd)
+                existed = False
             fh = open(self.path, "a+b")  # noqa: SIM115 - flock needs a real fd, held for the block
             try:
                 if fcntl is not None:
