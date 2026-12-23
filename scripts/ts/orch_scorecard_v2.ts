@@ -1,23 +1,12 @@
-// Never emit a thrown value verbatim: String(err) honors a hostile toString and
-// an Error's message/stack can carry secrets. A fixed message only.
-// The passthrough import is dynamic and inside the try: a missing/broken
-// module must fail through the same fixed E-DEP line, not the runtime's
-// module error/stack.
-function fail(): never {
-  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: "passthrough failed" } }));
-  process.exit(2);
-}
+import { passthrough } from "./passthrough.ts";
 
 try {
-  const { passthrough } = await import("./passthrough.ts");
   if (typeof passthrough !== "function") {
-    fail();
+    throw new Error("passthrough unavailable");
   }
-  const code: unknown = passthrough("orch_scorecard_v2");
-  if (typeof code !== "number" || !Number.isInteger(code) || code < 0 || code > 255) {
-    fail();
-  }
-  process.exit(code);
-} catch {
-  fail();
+  const code = passthrough("orch_scorecard_v2");
+  process.exit(Number.isInteger(code) ? code : 2);
+} catch (err) {
+  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: String(err) } }));
+  process.exit(2);
 }
