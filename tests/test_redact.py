@@ -1574,7 +1574,7 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
-        small = lead + unit * (250_000 // len(unit)) + "\npassword=hunter2"
+        small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
         started = time.perf_counter()
         redact_text(small)

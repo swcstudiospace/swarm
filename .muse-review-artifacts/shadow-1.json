@@ -1,143 +1,38 @@
 {
-  "briefHash": "5a2564d28f020238c377078bb259a4e02911ffa135c8b92b150c55c30330baf4",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "5a2564d28f020238c377078bb259a4e02911ffa135c8b92b150c55c30330baf4",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 191,
-    "headSha": "e4dd84bf27c8ea50a8742342d330f9076c35082d",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 5,
-      "openMinors": 1,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 0.5,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 191,
-        "headSha": "e4dd84bf27c8ea50a8742342d330f9076c35082d",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-nif-core/src/lib.rs duplicate_json_key: duplicate detection uses Err(String) with empty string as malformed sentinel and outer match only returns Some(key) when !key.is_empty(), so a duplic",
-        "body": "crates/gsd-nif-core/src/lib.rs duplicate_json_key: duplicate detection uses Err(String) with empty string as malformed sentinel and outer match only returns Some(key) when !key.is_empty(), so a duplicated empty key ('{\"\":1,\"\":2}') is treated as malformed/tolerated and falls through to serde_json Map last-wins collapse, defeating the stated duplicate-key rejection for that case.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 191,
-        "headSha": "e4dd84bf27c8ea50a8742342d330f9076c35082d",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-nif-core/src/typed.rs VersionPayload::decode loses the E-INTERNAL/E-INPUT distinction on parse errors from parse_bounded_json? No - decode maps all to Input correctly; however echo_for_erro",
-        "body": "crates/gsd-nif-core/src/typed.rs VersionPayload::decode loses the E-INTERNAL/E-INPUT distinction on parse errors from parse_bounded_json? No - decode maps all to Input correctly; however echo_for_error truncates based on escaped per-char units collected until >64 bytes, but a single char escape_debug can be up to ~6 bytes and the truncation loop keeps units totaling <=64 then appends 16-byte marker logic bounds this correctly - no issue there.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 191,
-        "headSha": "e4dd84bf27c8ea50a8742342d330f9076c35082d",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "elixir/swarm_control/lib/swarm_control/boot.ex decode_version fetches api/crate with fetch_single but accepts payloads where api is fetched with Map.fetch on both string and atom keys - if both presen",
-        "body": "elixir/swarm_control/lib/swarm_control/boot.ex decode_version fetches api/crate with fetch_single but accepts payloads where api is fetched with Map.fetch on both string and atom keys - if both present exact-keys check already rejects, so no bypass; however validate_version previously accepted extra keys and string/atom mixed duplicates via Map.get fallback (string wins), now rejecting payloads with extra keys is a behavior change that could break existing callers passing superset version payloads (e.g. with extra metadata) - intentional per docs but a regression risk for wire compat.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 191,
-        "headSha": "e4dd84bf27c8ea50a8742342d330f9076c35082d",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-nif-core/src/lib.rs duplicate_json_key scanner primitive branch: value() for Some(_) consumes until , } ] or whitespace but does not validate literals/numbers, and on encountering ',' '}' '",
-        "body": "crates/gsd-nif-core/src/lib.rs duplicate_json_key scanner primitive branch: value() for Some(_) consumes until , } ] or whitespace but does not validate literals/numbers, and on encountering ',' '}' ']' as first char consumes zero bytes and returns Ok, relying on caller loop to progress; malformed inputs like '{\"a\":,\"a\":1}' are then reported as duplicate-key rather than invalid-json, and more importantly a malformed primitive containing a quote or brace could cause the scanner to misalign and potentially miss a real duplicate later in the object because it returns Err(empty) aborting the whole scan (tolerant None) - the tolerance is by design, but combined with empty-key sentinel it means any scanner misalignment silently disables duplicate detection for the entire payload, with no fallback.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 191,
-        "headSha": "e4dd84bf27c8ea50a8742342d330f9076c35082d",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "scripts/ts/orch_scorecard_v2.ts wrappers passthrough without argument validation and String(err) in catch leaks raw error (could include paths/stack-adjacent info) in JSON to stderr - low risk for a l",
-        "body": "scripts/ts/orch_scorecard_v2.ts wrappers passthrough without argument validation and String(err) in catch leaks raw error (could include paths/stack-adjacent info) in JSON to stderr - low risk for a local script but inconsistent with typed E-DEP handling; Number.isInteger(code)?code:2 silently converts non-integer passthrough returns (e.g. undefined, string codes) to exit 2 masking the underlying failure mode.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 191,
-        "headSha": "e4dd84bf27c8ea50a8742342d330f9076c35082d",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-nif-core/src/lib.rs"
-        },
-        "title": "duplicate_json_key uses Err(String::new()) as its malformed-input sentinel, but a duplicate empty-string key also yields Err(\"\"), and the caller discards empty keys (`Err(key) if !key.is_empty()`). pa",
-        "body": "duplicate_json_key uses Err(String::new()) as its malformed-input sentinel, but a duplicate empty-string key also yields Err(\"\"), and the caller discards empty keys (`Err(key) if !key.is_empty()`). parse_bounded_json therefore fails to reject duplicate \"\" keys, defeating its documented invariant that duplicate object keys are rejected on the raw bytes, and serde_json::Map silently collapses them last-wins.\n\nChain: 1) Attacker who controls JSON fed to parse_bounded_json (any NIF input parser consumer) sends an object with two \"\" keys carrying different values, e.g. {\"\":\"<value-A>\",\"\":\"<value-B>\",...}. 2) duplicate_json_key detects the repeat via its HashSet and returns Err(\"\") — identical to its malformed-input sentinel. 3) The outer match requires a non-empty key, so the duplicate is discarded as if the input were merely malformed/tolerated, and parsing proceeds. 4) serde_json::Map collapses the pair last-wins (value-B), losing value-A — exactly the ambiguity the raw-bytes scan was added to reject. 5) Any first-wins or raw-bytes-auditing consumer sees value-A while the Rust side acts on value-B: a parser-differential smuggling/audit-mismatch primitive for generic parse_bounded_json callers (the VersionPayload schema still rejects \"\" as an unknown key, so this chain does not by itself bypass the version handshake).",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"code inspection of the diff: Err(String::new()) malformed sentinel in Scan::value collides with Err(key) for key==\"\" and is filtered by `Err(key) if !key.is_empty()` at the duplicate_json_key return\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "5 parts across 8 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 2 confidence 0.82"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -147,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -157,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -266,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1798042865792,
-    "signature": "dc38e5b57f0b81b64a7fc6e0805b46fc5947ae9e7c098e9e41a14bd6c14a63c6"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 0,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 5,
-    "openMinors": 1,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 0.5,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 4,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -308,30 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (8 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "crates/gsd-nif-core/src/lib.rs|security|duplicate_json_key uses Err(String::new()) as its malformed-input sentinel, but a duplicate empty-string key also yields",
-      "|correctness|crates/gsd-nif-core/src/lib.rs duplicate_json_key scanner primitive branch: value() for Some(_) consumes until , } ] or ",
-      "|correctness|crates/gsd-nif-core/src/lib.rs duplicate_json_key: duplicate detection uses Err(String) with empty string as malformed s",
-      "|correctness|crates/gsd-nif-core/src/typed.rs VersionPayload::decode loses the E-INTERNAL/E-INPUT distinction on parse errors from pa",
-      "|correctness|elixir/swarm_control/lib/swarm_control/boot.ex decode_version fetches api/crate with fetch_single but accepts payloads w",
-      "|correctness|scripts/ts/orch_scorecard_v2.ts wrappers passthrough without argument validation and String(err) in catch leaks raw erro"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-nif-core/src/lib.rs|correctness|duplicate_json_key conflates a duplicate empty-string key with malformed input: an object {\"\":1,\"\":2} returns Err(\"\") fr",
-      "crates/gsd-nif-core/src/lib.rs|correctness|hex4() uses u32::from_str_radix, which accepts a leading '+' sign, so a key written as \"\\u+061pi\" is decoded by the scan",
-      "crates/gsd-nif-core/src/lib.rs|security|Duplicate-key scan uses an empty String as the malformed-input sentinel, but an empty JSON object key is also a valid du",
-      "crates/gsd-nif-core/src/lib.rs|security|The echoed duplicate key is built with key.escape_debug().take(64), which caps at 64 escaped chars rather than 64 bytes ",
-      "tests/test_redact.py|test-quality|The small timing baseline omits the trailing \"\\npassword=hunter2\" that triggers end-of-input scanning in the big case, s"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -344,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 5,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -358,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -372,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-191-e4dd84bf27c8",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
