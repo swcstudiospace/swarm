@@ -755,8 +755,9 @@ def _load_wait_kind_key() -> bytes:
                     except (OSError, ValueError):
                         key = b""
                     if len(key) >= 16:
-                        if os.environ.get("SWARM_WAIT_KIND_KEY_TRUSTED") != "1":
-                            raise SwarmError(ErrorCode.E_CONTRACT, "refusing to trust pre-existing wait-kind key file (possible planted key); set SWARM_WAIT_KIND_KEY_TRUSTED=1 only for an operator-provisioned key, or remove the file to generate one")
+                        # Pre-existing file (race winner's O_EXCL key or a
+                        # prior lifetime's key): ownership/permission checks
+                        # above are the trust boundary; converge on it.
                         _WAIT_KIND_KEY = key
                         return key
                     time.sleep(0.02)
@@ -815,7 +816,7 @@ def _bounded_file_digest(path: Any) -> str | None:
     if not path:
         return None
     try:
-        fd = os.open(str(path), os.O_RDONLY)
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except (OSError, ValueError, TypeError):
         return None
     try:
@@ -878,7 +879,9 @@ def _mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None
                                "path": str(path), "verifier_digest": dig}
     if _wb:
         payload["workbook_digest"] = _wb
-    payload["attempt"] = attempt if attempt is not None else 0
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
+        raise SwarmError(ErrorCode.E_INPUT, "evidence attestation mint requires an explicit integer attempt >= 0 (no shared default)")
+    payload["attempt"] = attempt
     payload["issued_at"] = time.time()
     env = envelope.build_envelope(source="swarm.evidence", target="swarm.workbook",
                                   msg_type="evidence.attested", payload=payload)
@@ -914,7 +917,9 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
             return False
         if _exp_step is not None and not _exact and str(payload.get("step_id") or "") != _exp_step:
             return False
-        if "attempt" not in payload or str(payload.get("attempt")) != str(attempt if attempt is not None else 0):
+        if (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0
+                or isinstance(payload.get("attempt"), bool) or not isinstance(payload.get("attempt"), int)
+                or payload.get("attempt") != attempt):
             return False
         if not _gate_fresh(env, payload, now, max_age_s):
             return False
@@ -959,7 +964,9 @@ def _mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
         payload["step_id"] = _step
     if from_state is not None:
         payload["from_state"] = str(from_state)
-    payload["attempt"] = attempt if attempt is not None else 0
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
+        raise SwarmError(ErrorCode.E_INPUT, "gate attestation mint requires an explicit integer attempt >= 0 (no shared default)")
+    payload["attempt"] = attempt
     payload["issued_at"] = issued_at if issued_at is not None else time.time()
     env = envelope.build_envelope(source="swarm.gate", target="swarm.workbook",
                                   msg_type="gate.verdict", payload=payload)
@@ -1037,7 +1044,9 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
         return False
     if payload.get("from_state") is None or (from_state is not None and str(payload.get("from_state")) != str(from_state)):
         return False
-    if "attempt" not in payload or str(payload.get("attempt")) != str(attempt if attempt is not None else 0):
+    if (isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0
+            or isinstance(payload.get("attempt"), bool) or not isinstance(payload.get("attempt"), int)
+            or payload.get("attempt") != attempt):
         return False
     try:
         from . import envelope
