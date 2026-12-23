@@ -92,6 +92,12 @@ function validateNodeId(nodeId) {
 // ---- mirror machinery (SPEC §6, as the reference driver) ----
 function mirrorTransition(actor, nodeId, ev) {
   const before = actor.getSnapshot().context.history.length;
+  // A snapshot behind the ledger (its save failed, or it was lost) must not rewrite later history: only the retry
+  // of that very step may write its row again.
+  const [newest] = sqlRows(`SELECT seq, event FROM continuum_transitions WHERE node_id = ${lit(nodeId)} ORDER BY seq DESC LIMIT 1`);
+  if (newest && Number(newest[0]) > before && !(Number(newest[0]) === before + 1 && newest[1] === ev.type)) {
+    throw new Error(`ledger of ${nodeId} is ahead of its snapshot (seq ${newest[0]}, snapshot ${before})`);
+  }
   actor.send(ev);
   const h = actor.getSnapshot().context.history;
   if (h.length === before) return null;

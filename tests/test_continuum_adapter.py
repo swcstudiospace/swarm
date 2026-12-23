@@ -349,6 +349,27 @@ def test_only_verified_verdicts_are_landing_evidence(monkeypatch, tmp_path):
     assert [json.loads(r["envelope_json"])["sig"] for r in rows] == [signed["sig"]]
 
 
+@pytest.mark.skipif(
+    shutil.which("node") is None
+    or subprocess.run(["node", "-e", "require.resolve('xstate')"], cwd=REPO,
+                      capture_output=True).returncode != 0,
+    reason="needs node with the optional xstate dependency installed")
+def test_a_snapshot_behind_the_ledger_never_rewrites_history(monkeypatch, tmp_path):
+    log = tmp_path / "queries.log"
+    stubs = {"bendsql": (f"printf '%s\\n' \"$*\" >> '{log}'\n"
+                         "case \"$*\" in *'ORDER BY seq DESC'*) printf '3\\tHOLD\\n' ;; esac"),
+             "python": "echo seq=1"}
+    for name, body in stubs.items():
+        (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tmp_path / name).chmod(0o755)
+    _mirroring(monkeypatch, tmp_path)
+    monkeypatch.setenv("CONTINUUM_BENDSQL", str(tmp_path / "bendsql"))
+    monkeypatch.setenv("CONTINUUM_PYTHON", str(tmp_path / "python"))
+    result = adapter.drive_event("g/n", "t", "o", {"type": "ACTIVATE"})
+    assert "ahead of its snapshot" in result["error"]
+    assert "INSERT INTO continuum_transitions" not in log.read_text()
+
+
 def test_planner_drives_a_held_or_gated_node_back_to_active():
     assert adapter.next_task_event("held", trow("CHANGES_REQUESTED"), trow("IN_REVIEW"))["event"]["type"] == "RESUME"
     assert adapter.next_task_event("gated", trow("ESCALATED"), trow("IN_PROGRESS"))["event"]["type"] == "GATE_APPROVE"
