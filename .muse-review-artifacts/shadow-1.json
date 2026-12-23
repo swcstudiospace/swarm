@@ -1,10 +1,10 @@
 {
-  "briefHash": "6ec7951909910977a1d3fa0f32b458d3b5d7ec09947b637d70a87e352083e325",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "6ec7951909910977a1d3fa0f32b458d3b5d7ec09947b637d70a87e352083e325",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 213,
-    "headSha": "20c6386f350d0c33e5cc8f33d3ca8491f1f51ca3",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "2 parts across 3 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1797951935604,
-    "signature": "e5f2fa0b212f3d2e6a645aedb01d40458804fa3056d6f5acd0155ff148595d86"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
     "score": 4,
@@ -181,13 +181,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 4,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,23 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (3 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "swarm/taskstore.py|correctness|RETRY->ESCALATED exhaustion transition in transition() is applied via _apply() without checking LEGAL_TRANSITIONS or the",
-      "swarm/taskstore.py|correctness|_retry_edge_count counts all historical transitions per edge with no reset on successful progress (e.g. a task that reac",
-      "swarm/taskstore.py|correctness|retry_backoff_s() validates the whole budget via _validate_retry_budget but then only checks base_s/cap_s/jitter presenc",
-      "swarm/taskstore.py|correctness|retry_metrics() counts exhaustions with reason LIKE 'retry budget exhausted%' on any ->ESCALATED row; a caller-supplied ",
-      "swarm/taskstore.py|security|Per-edge retry budgets are counted and enforced independently, so the task-level max_attempts cap is multiplied by the n"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -262,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-213-20c6386f350d",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

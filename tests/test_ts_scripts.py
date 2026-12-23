@@ -38,6 +38,32 @@ def test_ts_dry_run_json(tmp_path, monkeypatch):
         assert "agent" in data and "script" in data
 
 
+def test_orch_scorecard_v2_twin_and_python_target_exist():
+    py = ROOT / "scripts" / "orch_scorecard_v2.py"
+    assert py.exists(), f"missing python passthrough target: {py}"
+    twin = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
+    assert 'passthrough("orch_scorecard_v2")' in twin
+
+
+@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
+def test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed(tmp_path):
+    twin_run = subprocess.run(
+        [BUN, str(ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts"), "--dry-run", "--json"],
+        cwd=ROOT, capture_output=True, text=True, env={**os.environ, "SWARM_DIR": str(tmp_path / ".swarm")},
+    )
+    assert twin_run.returncode == 0, f"rc={twin_run.returncode}\n{twin_run.stderr[-800:]}\n{twin_run.stdout[-400:]}"
+    assert json.loads(twin_run.stdout)["status"] == "ok"
+    probe = tmp_path / "probe.ts"
+    passthrough_uri = (ROOT / "scripts" / "ts" / "passthrough.ts").as_uri()
+    probe.write_text(
+        f'import {{ passthrough }} from "{passthrough_uri}";\n'
+        'process.exit(passthrough("no_such_stem_xyz"));\n',
+        encoding="utf-8",
+    )
+    r = subprocess.run([BUN, str(probe)], cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 2, r.stdout + r.stderr
+
+
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
 def test_ts_twin_without_git_on_path(tmp_path):
     env = {k: v for k, v in os.environ.items() if k != "SWARM_DIR"} | {"PATH": "/nonexistent"}
