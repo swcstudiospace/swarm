@@ -81,7 +81,6 @@ from .hitl_ledger import HitlItem, HitlLedger, HitlOption, _as_dict, load_ledger
 __all__ = [
     "AnswerRequest",
     "answer_approval_token",
-    "approval_token",
     "ledger_content_digest",
     "migrate_approval_token",
     "DeferredSubstrateTransport",
@@ -216,6 +215,8 @@ def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = "h
     forms below, so an observed token cannot be replayed for another item,
     answer, idempotency key, ledger, or purpose.
     """
+    if item_id is None and answer is None and idempotency_key is None and payload_digest is None:
+        raise ValueError("unbound approval_token is not mintable; use answer_approval_token/migrate_approval_token")
     if isinstance(signing_key, str):
         try:
             key = signing_key.encode("utf-8")
@@ -660,9 +661,19 @@ class HitlLedgerStore:
         self._atomic_write_json_locked(
             self._genesis_path, {"seq": 0, "head": _GENESIS, "mac": self._genesis_mac()})
 
+    @property
+    def _external_anchor_path(self) -> Path | None:
+        d = os.environ.get("SWARM_HITL_EXTERNAL_ANCHOR_DIR") or ""
+        return Path(d) / (self.path.name + ".ext-head") if d else None
+
     def _write_head_locked(self, seq: int, head: str) -> None:
         self._atomic_write_json_locked(
             self._anchor_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
+        ext = self._external_anchor_path
+        if ext is not None:
+            ext.parent.mkdir(parents=True, exist_ok=True)
+            self._atomic_write_json_locked(
+                ext, {"seq": seq, "head": head, "mac": self._head_mac(seq, head), "store": self.path.name})
 
     def _write_anchor_locked(self, record: HitlRecord) -> None:
         self._write_genesis_marker_locked()
@@ -788,22 +799,12 @@ class HitlLedgerStore:
                         or suffix_obj.get("prev_hash") != obj["prev_hash"]:
                     raise HitlStoreCorruptError(
                         f"{self.path}: complete pending suffix does not match the bound record")
-            # Re-establish the verified prefix anchor before the destructive
-            # truncation: if this write fails the file bytes and pending
-            # marker are untouched, so recovery retries on the next read.
-            if records:
-                self._write_anchor_locked(records[-1])
-            else:
-                self._write_head_locked(0, _GENESIS)
-            try:
-                fh.truncate(obj["start"])
-                fh.seek(obj["start"])
-                fh.flush()
-                os.fsync(fh.fileno())
-            except OSError as exc:
-                raise HitlStoreError(ErrorCode.E_DEP,
-                    f"{self.path}: could not truncate torn append ({exc}); "
-                    "prefix anchor restored and pending marker retained for recovery") from exc
+            # Fail closed: a torn/garbled pending append is corruption
+            # (E-CONTRACT), never a silent rollback of the landed record.
+            # The pending marker and bytes are left untouched for forensics.
+            raise HitlStoreCorruptError(
+                f"{self.path}: torn pending append at seq {obj['seq']}; "
+                "refusing to silently truncate/roll back the in-flight record")
         if len(records) == obj["seq"] and records[-1].hash == obj["head"] \
                 and records[-1].prev_hash == obj["prev_hash"]:
             self._write_anchor_locked(records[-1])
@@ -867,6 +868,7 @@ class HitlLedgerStore:
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()
                     and not self._init_path.is_file()
+                    and not (self._external_anchor_path is not None and self._external_anchor_path.is_file())
                 ):
                     self._bootstrap_locked()
                 yield fh

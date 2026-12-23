@@ -1758,7 +1758,8 @@ class TaskStore:
         # transition() writes in the same transaction before escalating.
         _prefix = f"{RETRY_EXHAUSTION_REASON} for "
         xclauses = ["t.from_state=?", "t.to_state=?", "t.reason=?",
-                    "EXISTS (SELECT 1 FROM transitions p WHERE p.id=t.id-1 "
+                    "EXISTS (SELECT 1 FROM transitions p WHERE p.id="
+                    "(SELECT MAX(p2.id) FROM transitions p2 WHERE p2.task_id=t.task_id AND p2.id<t.id) "
                     "AND p.task_id=t.task_id AND p.to_state=? AND substr(p.reason,1,?)=?)"]
         xargs: list[Any] = [S.RETRY.value, RETRY_EXHAUSTION_STATE.value, RETRY_EXHAUSTION_REASON,
                             S.RETRY.value, len(_prefix), _prefix]

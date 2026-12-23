@@ -81,28 +81,17 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
     extra: dict[str, Any] = {"consolidated_metrics": consolidated, "slice_id": slice_id}
     if subagent_id and state in ("FAILED", "ERROR"):
         extra["per_id_partial"] = {"subagent_id": subagent_id, "state": state, "partial": True}
-    # No-scope (corr=None/'') is fail-closed EMPTY (F-72): it must not
-    # persist to the single fossil, where it would clobber a real
-    # correlation's projection (legacy get() would then return it and
-    # derived get() would treat it as no-scope). Return the view only.
-    if corr is None or corr == "":
-        data = {**extra, "version": "1.0", "correlation_id": corr,
-                "swarm_state": state,
-                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "progress": progress}
-    else:
-        try:
-            data = store.update(state, corr=corr, progress=progress, extra=extra)
-        except Exception:
-            data = {"swarm_state": state, "progress": progress}
-    # gsd append extended (scoped calls only: a no-scope view must not
-    # write a synthetic no-corr line into the correlation's gsd log)
-    if corr:
-        try:
-            store.append_gsd_line(f"{corr} {state} {done}/{total}", root=root, state=state)
-            store.append_gsd_audit("build_swarm_state", subagent_id=subagent_id, task_slice=slice_id, state=state, identity=corr, root=root)
-        except Exception:
-            pass  # isolate
+    # Legacy single-fossil contract: every call (including no-scope)
+    # persists via store.update and appends the gsd lines.
+    try:
+        data = store.update(state, corr=corr, progress=progress, extra=extra)
+    except Exception:
+        data = {"swarm_state": state, "progress": progress}
+    try:
+        store.append_gsd_line(f"{corr} {state} {done}/{total}", root=root, state=state)
+        store.append_gsd_audit("build_swarm_state", subagent_id=subagent_id, task_slice=slice_id, state=state, identity=corr, root=root)
+    except Exception:
+        pass  # isolate
     return data
 
 
@@ -118,8 +107,7 @@ def write_claude_state(data: dict[str, Any], *, root: str | Path | None = None) 
 def update_from_events(corr: str | None = None, *, root: str | Path | None = None, slice_id: str | None = None, subagent_id: str | None = None) -> dict[str, Any]:
     """Update from events, wired to support slice, sub ID for gsd OMP visibility."""
     data = build_swarm_state(corr=corr, root=root, slice_id=slice_id)
-    if corr:  # no-scope views are not persisted to the single fossil (F-72)
-        write_claude_state(data, root=root)
+    write_claude_state(data, root=root)
     # emit gsd for OMP
     if subagent_id or slice_id:
         emit_gsd_omp("updated", subagent_id=subagent_id, task_id=None, corr=corr, root=root, task_slice=slice_id, state=data.get("swarm_state"))

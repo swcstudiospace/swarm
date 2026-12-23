@@ -128,6 +128,7 @@ def test_envelope_walk_every_transition_of_every_table():
                     frm=row["from"], to=row["to"], event=row["event"],
                     wait_kind={"deps_satisfied": "dependency",
                                "input_received": "input"}.get(row["event"]),
+                    episode=1, attempt=0,
                     evidence=_wait_ev("walk", row["event"],
                                       {"deps_satisfied": "dependency",
                                        "input_received": "input"}.get(row["event"])))
@@ -218,13 +219,13 @@ def test_emission_is_fail_open(_capture_sink):
     assert loop_contract.dropped_events() == before + 1
 
 
-def test_unguarded_emit_validation_failure_is_fail_open(_capture_sink):
-    # F-29: an unguarded illegal transition is dropped (None), not raised.
+def test_unguarded_emit_validation_failure_is_fail_closed(_capture_sink):
+    # F-59: validation failures are fail-closed for every caller.
     before = loop_contract.dropped_events()
-    ev = loop_contract.emit_transition(
-        table="swarm.taskstore", entity_kind="task", entity_id="T",
-        frm="CREATED", to="DONE")
-    assert ev is None
+    with pytest.raises(SwarmError):
+        loop_contract.emit_transition(
+            table="swarm.taskstore", entity_kind="task", entity_id="T",
+            frm="CREATED", to="DONE")
     assert loop_contract.dropped_events() == before + 1
 
 
@@ -241,7 +242,7 @@ def test_wait_proof_binds_effective_event_when_event_omitted():
     # the proof was minted for that effective event.
     ev = loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="walk",
-        frm="waiting", to="queued", wait_kind="dependency",
+        frm="waiting", to="queued", wait_kind="dependency", episode=1, attempt=0,
         evidence=_wait_ev("walk", "deps_satisfied", "dependency"))
     loop_contract.validate_event(ev)
 

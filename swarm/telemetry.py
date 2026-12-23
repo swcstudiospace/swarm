@@ -728,12 +728,13 @@ class Telemetry:
         # Unguarded transitions are fail-open: an audit/registry/key fault
         # must not stall the run state machine (legacy Telemetry contract).
         _guarded = before is RunState.WAITING
+        _episode = getattr(run, "wait_episode", 0) + 1 if (after is RunState.WAITING and before is not RunState.WAITING) else getattr(run, "wait_episode", 0)
         _proof = None
         if _guarded and current_kind:
             try:
                 _proof = loop_contract._mint_wait_kind_proof(
                     run.run_id, ev.value, current_kind,
-                    episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
+                    episode=_episode, attempt=run.attempt)
             except SwarmError:
                 raise
             except Exception as exc:  # noqa: BLE001 - mint faults are typed contract failures, pre-mutation
@@ -748,7 +749,7 @@ class Telemetry:
                 wait_kind=current_kind,
                 evidence=_proof,
                 attempt=run.attempt,
-                episode=getattr(run, "wait_episode", 0),
+                episode=_episode,
                 root=self.root,
             )
         except SwarmError:

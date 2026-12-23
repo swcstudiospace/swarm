@@ -500,30 +500,6 @@ class PhaseStateStore:
                             "raw put cannot rewrite evidence of a "
                             "verdict-parked row; verdict evidence is owned "
                             "by apply_verdict", field="evidence")
-            # F48: a same-stage raw put on a pre-verdict row may not
-            # plant/change debt, awaiting or holds (additions included)
-            # that a later apply_verdict/transition would inherit;
-            # verdict payload is owner-supplied only. Evidence keys
-            # other than digest/ruling (checked above) stay free for
-            # unit-state updates — apply_verdict rebuilds evidence
-            # from its own parameters, so they cannot be inherited
-            # into a verdict row.
-            if state is not None and _existing_verdict is not None and _existing_verdict.value in _REST_VERDICTS:
-                if list(state.get("debt") or []) != list(existing.get("debt") or []):
-                    raise SwarmError(
-                        ErrorCode.E_POLICY,
-                        "raw put cannot plant/change debt; verdict debt is "
-                        "owned by apply_verdict", field="debt")
-                if state.get("awaiting") != existing.get("awaiting"):
-                    raise SwarmError(
-                        ErrorCode.E_POLICY,
-                        "raw put cannot plant/change awaiting; verdict "
-                        "awaiting is owned by apply_verdict", field="awaiting")
-                if list(state.get("holds") or []) != list(existing.get("holds") or []):
-                    raise SwarmError(
-                        ErrorCode.E_POLICY,
-                        "raw put cannot plant/change holds; holds are owned "
-                        "by transition_phase/apply_verdict", field="holds")
             return
         if mapped is not None and _existing_stage == mapped:
             raise SwarmError(

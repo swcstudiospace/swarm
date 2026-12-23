@@ -892,6 +892,7 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`."""
+    _require_mint_authority()
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode
@@ -1237,14 +1238,13 @@ def _wait_attested(ev: dict[str, Any], required: str, effective_event: Any = Non
     att = proof.get("attempt", 0)
     if isinstance(att, bool) or not isinstance(att, int) or att < 0:
         return False
-    # An event carrying an attempt must match the proof's attempt.
+    # Episode/attempt binding is mandatory: an event omitting them is
+    # unconstrained and must not attest (fail closed).
     ev_att = ev.get("attempt")
-    if ev_att is not None and ev_att != att:
+    if isinstance(ev_att, bool) or not isinstance(ev_att, int) or ev_att != att:
         return False
-    # Bind to the current episode carried in the event (when present):
-    # a proof minted for an earlier waiting episode must not replay.
     ev_ep = ev.get("episode")
-    if ev_ep is not None and ev_ep != episode:
+    if isinstance(ev_ep, bool) or not isinstance(ev_ep, int) or ev_ep != episode:
         return False
     try:
         expected = _wait_kind_digest(entity.get("id"),
@@ -1439,31 +1439,20 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                                     evidence=evidence, wait_kind=wait_kind, attempt=attempt, episode=episode)
     except Exception as exc:  # noqa: BLE001
         _dropped += 1
-        if guards or table in ("swarm.lifecycle", "swarm.workbook"):
-            # Fail-closed for guarded transitions: a build failure must
-            # not be silently dropped while the caller proceeds as if
-            # the transition were audited (see Telemetry._apply).
-            raise SwarmError(ErrorCode.E_CONTRACT,
-                             f"loop transition event build failed for {table}: {exc}", table=table) from exc
-        return None  # unguarded: fail-open (legacy contract), counted above.
-    # Fail-closed only for guarded transitions/tables (mirroring the
-    # build-failure block above); unguarded legacy callers keep the
-    # fail-open dropped-event contract instead of crashing on e.g.
-    # unknown-table/registry-drift validation faults.
-    _guarded_emit = bool(guards) or table in ("swarm.lifecycle", "swarm.workbook")
+        # Fail-closed for every caller: no caller may proceed as if an
+        # unauditable/invalid transition were audited. Sink failures
+        # below remain the sole fail-open path (counted).
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"loop transition event build failed for {table}: {exc}", table=table) from exc
     try:
         validate_event(ev)
     except SwarmError:
         _dropped += 1
-        if _guarded_emit:
-            raise  # fail-closed: the specific contract/guard error surfaces
-        return None
+        raise  # fail-closed: the specific contract/guard error surfaces
     except Exception as exc:  # noqa: BLE001
         _dropped += 1
-        if _guarded_emit:
-            raise SwarmError(ErrorCode.E_CONTRACT,
-                             f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
-        return None
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
     _RING.append(ev)
     try:
         if _sink is None:
