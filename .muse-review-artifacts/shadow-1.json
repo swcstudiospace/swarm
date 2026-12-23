@@ -1,181 +1,38 @@
 {
-  "briefHash": "eb51c643bc836719b79d36e72bae9b63de0df78b629016d3f237197554351310",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "eb51c643bc836719b79d36e72bae9b63de0df78b629016d3f237197554351310",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 187,
-    "headSha": "c08713914c1a763c07b75f7005002cdfb826f738",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 6,
-      "openMinors": 2,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 187,
-        "headSha": "c08713914c1a763c07b75f7005002cdfb826f738",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Signed-only evidence and gate attestations break the existing workbook result flow: validate_workbook_steps, evaluate_guard, and validate_event now reject legacy agent evidence strings, unsigned path/",
-        "body": "Signed-only evidence and gate attestations break the existing workbook result flow: validate_workbook_steps, evaluate_guard, and validate_event now reject legacy agent evidence strings, unsigned path/digest evidence, and string gate_refs, but the diff adds no production minting or ingestion-time conversion path (only tests call the new _mint_* helpers; results.py only passes attempt), and the 300s attestation freshness in evidence_attested/gate_attested will expire step-time attestations before slow agent results are submitted.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 187,
-        "headSha": "c08713914c1a763c07b75f7005002cdfb826f738",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Wait-kind proofs are replayable across waiting episodes within the freshness window: _wait_attested recomputes the HMAC from the proof-supplied episode, attempt, issued_at, and nonce and never compare",
-        "body": "Wait-kind proofs are replayable across waiting episodes within the freshness window: _wait_attested recomputes the HMAC from the proof-supplied episode, attempt, issued_at, and nonce and never compares episode to an expected current episode (attempt is checked only when the event carries one), so a proof harvested from sink/ring/runlog events can be replayed for the same run/event/kind by omitting attempt or setting it to the proof attempt, contradicting the episode-bound claim.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 187,
-        "headSha": "c08713914c1a763c07b75f7005002cdfb826f738",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Telemetry guarded transitions can bypass validation on build failures: emit_transition swallows build_transition_event exceptions and returns None, and Telemetry._apply ignores the return value and dr",
-        "body": "Telemetry guarded transitions can bypass validation on build failures: emit_transition swallows build_transition_event exceptions and returns None, and Telemetry._apply ignores the return value and dropped_events count before mutating run.state, so a registry-load or table_entry build failure skips validate_event and the lifecycle.wait-kind guard entirely (the workbook path checks for None/dropped, telemetry does not).",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 187,
-        "headSha": "c08713914c1a763c07b75f7005002cdfb826f738",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "workbook.transition still accepts any non-empty string gate_ref for waived-by-gate, bypassing the signed, entity/from_state/attempt-bound gate_attested verification required on the validate_event and ",
-        "body": "workbook.transition still accepts any non-empty string gate_ref for waived-by-gate, bypassing the signed, entity/from_state/attempt-bound gate_attested verification required on the validate_event and validate_workbook_steps paths, leaving an unauthenticated waive path in that enforcement API.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 187,
-        "headSha": "c08713914c1a763c07b75f7005002cdfb826f738",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "The unchanged-recorded-step exemption in validate_workbook_steps is defeated on the results path: the first loop requires before_attempts[key] == attempt when attempt is supplied (results.py always su",
-        "body": "The unchanged-recorded-step exemption in validate_workbook_steps is defeated on the results path: the first loop requires before_attempts[key] == attempt when attempt is supplied (results.py always supplies task attempt), so legacy recorded steps with no attempt and steps recorded at an earlier attempt are re-attested and fail freshness/signature checks on unrelated or rework results, while the later guard loop omits the attempt condition; the exemption test masks this by calling without attempt.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 187,
-        "headSha": "c08713914c1a763c07b75f7005002cdfb826f738",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Wait-kind key-file sharing does not converge as described: a process that loses the O_EXCL creation race, or loads a legitimately created key file in a later run, must have SWARM_WAIT_KIND_KEY_FINGERP",
-        "body": "Wait-kind key-file sharing does not converge as described: a process that loses the O_EXCL creation race, or loads a legitimately created key file in a later run, must have SWARM_WAIT_KIND_KEY_FINGERPRINT preconfigured to the unknown future random key, otherwise _load_wait_kind_key refuses the file and waiting-transition minting in telemetry raises, stalling lifecycle transitions.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 187,
-        "headSha": "c08713914c1a763c07b75f7005002cdfb826f738",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/loop_contract.py"
-        },
-        "title": "loop_contract._mint_wait_kind_proof has no mint-authority check, unlike _mint_evidence_attestation/_mint_gate_attestation which require SWARM_ATTESTATION_MINT_TOKEN and a signing key. The HMAC key is ",
-        "body": "loop_contract._mint_wait_kind_proof has no mint-authority check, unlike _mint_evidence_attestation/_mint_gate_attestation which require SWARM_ATTESTATION_MINT_TOKEN and a signing key. The HMAC key is also auto-provisioned: _load_wait_kind_key creates a 0600 wait-kind.key under swarm_dir() (O_EXCL, no fingerprint needed for the creator process) or accepts SWARM_WAIT_KIND_KEY from the environment, both readable by any same-uid worker process that can import loop_contract.\n\nChain: 1. A compromised or malicious worker/agent subprocess running as the same uid imports loop_contract (underscore naming is not a boundary) and either reads wait-kind.key/SWARM_WAIT_KIND_KEY or simply calls _mint_wait_kind_proof itself, which loads/creates the shared key. 2. It knows or brute-forces the predictable inputs: victim run_id, event (deps_satisfied/input_received), required wait_kind, small integer waiting episode (counter starting at 1 in telemetry._Run) and task attempt. 3. It mints a fresh, episode-bound proof with those values. 4. It submits or appends a fabricated waiting->queued/running transition event carrying that proof to a consumer that trusts validate_event (e.g. via the runlog). 5. _wait_attested recomputes the same HMAC and validate_event accepts, so the run leaves WAITING before dependencies are satisfied or input actually arrived, defeating the lifecycle.wait-kind guard that telemetry's owner-side minting was meant to enforce fail-closed.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: _require_mint_authority() is enforced in _mint_evidence_attestation and _mint_gate_attestation but absent from _mint_wait_kind_proof, and _load_wait_kind_key auto-creates the key for any first-touch process.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-8",
-        "repo": "swcstudiospace/swarm",
-        "pr": 187,
-        "headSha": "c08713914c1a763c07b75f7005002cdfb826f738",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/workbook.py"
-        },
-        "title": "workbook.transition() still accepts any non-empty string gate_ref for waived-by-gate (compatibility path), while the new real emit/ingest paths (loop_contract.validate_event and workbook.validate_work",
-        "body": "workbook.transition() still accepts any non-empty string gate_ref for waived-by-gate (compatibility path), while the new real emit/ingest paths (loop_contract.validate_event and workbook.validate_workbook_steps via gate_attested) require a signed, entity/workbook/step/from_state/attempt-bound swarm.gate envelope with verdict waive. The two layers therefore disagree on what authorizes a waiver.\n\nChain: 1. A worker/agent that failed a workbook check crafts a result/step update naming state waived-by-gate with gate_ref set to any non-empty string such as 'x'. 2. It reaches a caller that enforces the transition through workbook.transition() (the workbook module's own transition function) rather than through validate_workbook_steps/gate_attested. 3. transition() returns waived-by-gate without verifying any signature, gate identity (review/quality/security/release), entity binding, from_state, attempt, or freshness. 4. The caller records the step as waived-by-gate, a terminal pass-equivalent state, so the failed step is treated as waived and downstream sequential/workbook completion logic proceeds without any real gate verdict.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: validate_event's waived-requires-gate-ref branch and gate_attested reject plain strings (new tests pin that gate_ref='gate-1' raises), while workbook.transition explicitly retains the legacy string acceptance in code and test_guard_seam still asserts transition(..., gate_ref='gate-1')=='waived-by-gate'.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 25 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 2 confidence 0.8"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -185,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -195,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (25 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -304,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1798057737206,
-    "signature": "d325dd82ef8d7d8da8f88319340f042d68912e3fbb7a0b302f59f9bf600b97c7"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 0,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 6,
-    "openMinors": 2,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 7,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -346,36 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (25 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "swarm/loop_contract.py|security|loop_contract._mint_wait_kind_proof has no mint-authority check, unlike _mint_evidence_attestation/_mint_gate_attestatio",
-      "swarm/workbook.py|security|workbook.transition() still accepts any non-empty string gate_ref for waived-by-gate (compatibility path), while the new",
-      "|correctness|Signed-only evidence and gate attestations break the existing workbook result flow: validate_workbook_steps, evaluate_gu",
-      "|correctness|Telemetry guarded transitions can bypass validation on build failures: emit_transition swallows build_transition_event e",
-      "|correctness|The unchanged-recorded-step exemption in validate_workbook_steps is defeated on the results path: the first loop require",
-      "|correctness|Wait-kind key-file sharing does not converge as described: a process that loses the O_EXCL creation race, or loads a leg",
-      "|correctness|Wait-kind proofs are replayable across waiting episodes within the freshness window: _wait_attested recomputes the HMAC ",
-      "|correctness|workbook.transition still accepts any non-empty string gate_ref for waived-by-gate, bypassing the signed, entity/from_st"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "swarm/loop_contract.py|runtime|_load_wait_kind_key contradicts the stated O_EXCL racer convergence: the process that creates wait-kind.key trusts it, b",
-      "swarm/loop_contract.py|runtime|validate_registry checks mapping rows are dicts but then does row run/stage membership against state sets; a malformed c",
-      "swarm/loop_contract.py|security|Mint authority is self-asserted: _require_mint_authority only checks that SWARM_ATTESTATION_MINT_TOKEN exists in the cal",
-      "swarm/loop_contract.py|security|_mint_evidence_attestation fail-opens when a verifier_digest is supplied: if _bounded_file_digest(path) returns None (mi",
-      "swarm/loop_contract.py|security|_wait_attested never compares the proof episode to any expected/current episode: it recomputes the HMAC from the proof's",
-      "swarm/telemetry.py|security|Telemetry's lifecycle transition path discards emit_transition's return value. emit_transition fail-opens (returns None,",
-      "swarm/workbook.py|correctness|validate_workbook_steps only skips re-attestation of unchanged recorded steps when attempt is None or equals the recorde",
-      "swarm/workbook.py|security|workbook.transition retains a legacy compatibility path accepting any non-empty string gate_ref for waived-by-gate when ",
-      "swarm/workbook.py|security|workbook.transition still accepts any non-empty string gate_ref for waived-by-gate as a legacy compatibility path, while"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -388,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 6,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -402,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -416,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-187-c08713914c1a",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
