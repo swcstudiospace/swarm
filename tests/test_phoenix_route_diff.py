@@ -206,6 +206,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
     pending: str | None = None  # a verb whose quoted path is on a later line
     pending_scope: tuple[str, int] | None = None  # scope prefix awaiting its `do` (multi-line scope)
     literal_state: dict = {}  # Elixir literal spanning lines (e.g. heredoc)
+    router_code_lines: list[str] = []
     for raw in ROUTER.read_text().splitlines():
         # All detection runs on the masked line: a verb/scope/do/end inside
         # a string, heredoc, sigil, charlist, char literal or comment must
@@ -213,6 +214,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
         # only at the offset the masked verb/scope was found at.
         _carried = dict(literal_state) if literal_state else None
         code = _code_only(raw, literal_state)
+        router_code_lines.append(code)
         if _carried and not _carried.get("heredoc"):
             raise AssertionError(f"unterminated Elixir literal spans lines in router.ex and would swallow route/scope lines (use a heredoc or close it on its line): {raw.strip()}")
         # Fail loudly on a route/scope macro preceded by anything but
@@ -296,6 +298,28 @@ def phoenix_routes() -> set[tuple[str, str]]:
         raise AssertionError(f"unparsed Phoenix scope without a `do` block: {pending_scope[0]!r}")
     if scopes or depth != 0:
         raise AssertionError(f"unbalanced scope/do/end blocks in router.ex (depth={depth}, open scopes={scopes})")
+    # F-66: contributor-defined route macros/imports are uninventoriable.
+    # Any `import`/`require` in router.ex can bring in a macro helper, any
+    # defmacro/defmacrop defined in lib and invoked in router.ex expands to
+    # routes this textual inventory cannot see, and any unknown bare or
+    # qualified call with a quoted first argument (`admin_route "/admin"`,
+    # `Helper.admin_route "/admin"`) is a route this inventory cannot see.
+    _router_code_all = "\n".join(router_code_lines)
+    if re.search(r"\b(?:import|require)\s+", _router_code_all):
+        raise AssertionError("unparsed import/require of a macro helper in router.ex hides routes from this inventory; register routes with textual Phoenix verb macros in router.ex")
+    for _extra in sorted((ROOT / "elixir/swarm_control/lib").rglob("*.ex")):
+        _st: dict = {}
+        _ecode = "\n".join(_code_only(_r, _st) for _r in _extra.read_text().splitlines())
+        for _mm in re.finditer(r"\bdefmacro(?:p)?\s*\(?\s*([a-z_]\w*)", _ecode):
+            if re.search(rf"\b{re.escape(_mm.group(1))}\b", _router_code_all):
+                raise AssertionError(f"unparsed contributor-defined route macro {_mm.group(1)!r} defined in {_extra} and invoked in router.ex hides routes from this inventory; use textual Phoenix verb macros")
+    _allowed_bare = {"pipeline", "plug", "scope", "pipe_through", "get", "post", "delete", "put", "patch", "live", "use"}
+    for _code_line in router_code_lines:
+        _bare = re.match(r'\s*([a-z_]\w*)\s*\(?\s*""', _code_line)
+        if _bare and _bare.group(1) not in _allowed_bare:
+            raise AssertionError(f"unparsed contributor-defined route macro {_bare.group(1)!r} in router.ex hides routes from this inventory; use textual Phoenix verb macros: {_code_line.strip()!r}")
+        if re.match(r'\s*(?:[A-Z][\w.]*|[a-z_]\w*)\.\s*[a-z_]\w*\s+(?:\(?\s*"")', _code_line) or re.match(r'\s*(?:[A-Z][\w.]*|[a-z_]\w*)\s*\.\s*[a-z_]\w*\s*\(?\s*""', _code_line):
+            raise AssertionError(f"unparsed qualified route macro call in router.ex hides routes from this inventory; use textual Phoenix verb macros: {_code_line.strip()!r}")
     # Any other Phoenix.Router/Endpoint module would serve uninventoried
     # routes: fail loudly rather than only counting router.ex/endpoint.ex.
     _primary = {
@@ -330,7 +354,11 @@ def phoenix_routes() -> set[tuple[str, str]]:
         if len(re.findall(r"\bdefmodule\b", _code)) != 1:
             raise AssertionError(f"unparsed extra module definition in {_label} serves routes outside router.ex/endpoint.ex inventory: {[l.strip() for l in _code.splitlines() if 'defmodule' in l]!r}")
     for raw, code in zip(endpoint_lines, endpoint_code.splitlines()):
-        if re.search(r'\bsocket\s+""', code):
+        # F-69: any socket whose quoted path is not a plain literal on the
+        # socket line (interpolated/variable/multi-line) is uninventoriable.
+        if re.search(r"\bsocket\b", code):
+            if not re.search(r'\bsocket\s+""', code):
+                raise AssertionError(f"unparsed socket in endpoint.ex (variable/interpolated/multi-line socket path cannot be inventoried; use a single-line socket with a plain quoted path): {raw.strip()!r}")
             _add_route(routes, ("WS", _canon(_extract_quoted(raw), "/api")))
     for plug_m in re.finditer(r"\bplug\b", endpoint_code):
         rest = endpoint_code[plug_m.end() :]
@@ -632,13 +660,24 @@ def rust_routes() -> set[tuple[str, str]]:
         masked_parts.append(_rust_production(text, _rust_masked(text))[1])
     prod = "\n".join(prod_parts)
     masked = "\n".join(masked_parts)
+    # F-67: include!/build.rs-generated code compiles routes no scanned
+    # *.rs file contains; fail closed instead of trusting file enumeration.
+    if re.search(r"\binclude(?:_str|_bytes)?\s*!", masked):
+        raise AssertionError("unparsed include!/include_str!/include_bytes! in Rust source hides routes from this inventory; register routes with .route(...) in a scanned crate source file")
+    if (ROOT / "crates/gsd-server/build.rs").exists() or list((ROOT / "crates/gsd-server").rglob("*.inc")):
+        raise AssertionError("unparsed build.rs/.inc generated code in crates/gsd-server hides routes from this inventory; register routes with .route(...) in a scanned crate source file")
     _hidden = r"(?:route_service|nest_service|fallback_service|route|nest|fallback|merge|routes)"
+    # F-68: raw-identifier and aliased-Router spellings of registrations.
+    if re.search(rf"\br#\s*{_hidden}\b", masked):
+        raise AssertionError("unparsed raw-identifier axum registration (r#route/r#merge/...) hides routes from this inventory; use .route(...) in the served builder")
+    if re.search(r"\btype\s+[A-Za-z_]\w*\s*=[^;]*\bRouter\b", masked) or re.search(r"\bRouter\s+as\s+[A-Za-z_]\w*", masked):
+        raise AssertionError("unparsed aliased Router type (type/use-as alias) hides UFCS registrations from this inventory; use .route(...) in the served builder")
     # F-60: UFCS in every spelling: plain/aliased/fully-qualified
     # (`R::route`, `axum::routing::route_service`), angle-qualified
     # (`<Router>::route`, `<Router as Trait>::merge`), and turbofish
     # (`Router::<S>::route`), with whitespace/newlines around segments,
     # as a call or a method-value (`let f = Router::merge;`).
-    _ufcs = rf"(?:::|>\s*::)\s*(?:<\s*[^;{{}}]*>\s*::\s*)?{_hidden}\b"
+    _ufcs = rf"(?:::|>\s*::)\s*(?:<\s*[^;]*>\s*::\s*)?{_hidden}\b"
     if re.search(_ufcs, masked):
         raise AssertionError("unparsed axum UFCS registration (Router::route / Router::route_service / Router::nest / Router::merge / ... call or method-value binding such as `let add = Router::route;`) hides routes from this inventory and is not segment-checked; use .route(...) in the served builder")
     if re.search(r"::\s*router\s*\(", masked):
@@ -671,6 +710,12 @@ def rust_routes() -> set[tuple[str, str]]:
             _body_end = _i + 1
             break
     _body = masked[_brace:_body_end]
+    # F-68: fail closed on any stray registration token: the only allowed
+    # occurrence of a hidden name is the inventoried `.route(` call form.
+    for _hm in re.finditer(rf"\b{_hidden}\b", masked):
+        if _hm.group(0) == "route" and masked[: _hm.start()].rstrip().endswith(".") and masked[_hm.end() :].lstrip().startswith("("):
+            continue
+        raise AssertionError(f"unparsed axum registration token {_hm.group(0)!r} hides routes from this inventory; use .route(...) in the served builder")
     if re.search(r"\.\s*(extend|collect|into_iter)\s*\(", _body):
         raise AssertionError(f"Rust route inventory: served builder {_served.group(1)!r} builds routes via extend/collect/into_iter, which this inventory cannot tie to literal .route(...) calls")
     _roots = re.findall(r"([A-Za-z_]\w*)\s*=\s*(?:[A-Za-z_]\w*\s*::\s*)*Router\s*::\s*new\s*\(\s*\)", _body)
@@ -969,3 +1014,68 @@ def test_rust_production_unbalanced_cfg_and_cfg_attr_test_raise():
             pass
         else:
             raise AssertionError(f"unparseable/test cfg_attr was not rejected: {src}")
+
+
+def test_phoenix_contributor_macro_and_import_raise(monkeypatch, tmp_path):
+    import sys
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    lib = tmp_path / "elixir/swarm_control/lib"
+    lib.mkdir(parents=True)
+    (lib / "helper.ex").write_text('defmodule Helper do\n  defmacro admin_route(p) do\n    quote do\n      get "/admin", C, :x\n    end\n  end\nend\n')
+    for router_text in ('defmodule X do\n  admin_route "/admin"\nend\n', 'defmodule X do\n  Helper.admin_route "/admin"\nend\n', 'defmodule X do\n  import Helper\n  admin_route "/admin"\nend\n'):
+        _patched_routes(monkeypatch, tmp_path, router_text, "defmodule E do\n  plug SwarmControl.Router\nend\n")
+        try:
+            phoenix_routes()
+        except AssertionError as e:
+            assert "macro" in str(e) or "import" in str(e)
+        else:
+            raise AssertionError(f"contributor macro/import was not rejected: {router_text!r}")
+
+
+def test_endpoint_socket_variable_multiline_interpolated_raise(monkeypatch, tmp_path):
+    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', "defmodule E do\n  socket \"/socket\", X\n  plug SwarmControl.Router\nend\n")
+    assert ("WS", "/socket") in phoenix_routes()
+    for ep in ("defmodule E do\n  socket @path, X\n  plug SwarmControl.Router\nend\n", "defmodule E do\n  socket\n    \"/admin\", X\n  plug SwarmControl.Router\nend\n", 'defmodule E do\n  socket "/#{x}", X\n  plug SwarmControl.Router\nend\n'):
+        _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', ep)
+        try:
+            phoenix_routes()
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"unparsed socket form was not rejected: {ep!r}")
+
+
+def _patched_rust(monkeypatch, tmp_path, lib_text):
+    import sys
+    src = tmp_path / "crates/gsd-server/src"
+    src.mkdir(parents=True, exist_ok=True)
+    (src / "main.rs").write_text("fn main() { axum::serve(l, builder()); }\n")
+    (src / "lib.rs").write_text(lib_text)
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    monkeypatch.setattr(sys.modules[__name__], "RUST_LIB", src / "lib.rs")
+
+
+def test_rust_include_buildrs_alias_and_raw_route_raise(monkeypatch, tmp_path):
+    _patched_rust(monkeypatch, tmp_path, 'pub fn builder() -> Router { let app = Router::new().route("/health", get(h)); app }\n')
+    assert rust_routes() == {("GET", "/health")}
+    for lib_text in (
+        'pub fn builder() -> Router { include!("extra.inc"); let app = Router::new().route("/health", get(h)); app }\n',
+        'type R = Router;\npub fn builder() -> Router { let app = R::new().route("/admin", post(h)); app }\n',
+        'pub fn builder() -> Router { let app = Router::new().r#route("/admin", post(h)); app }\n',
+        'pub fn builder() -> Router { let app = <Router as Trait>::route("/admin", post(h)); app }\n',
+    ):
+        _patched_rust(monkeypatch, tmp_path, lib_text)
+        try:
+            rust_routes()
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"hidden Rust registration was not rejected: {lib_text!r}")
+    _patched_rust(monkeypatch, tmp_path, 'pub fn builder() -> Router { let app = Router::new().route("/health", get(h)); app }\n')
+    (tmp_path / "crates/gsd-server/build.rs").write_text("fn main() {}\n")
+    try:
+        rust_routes()
+    except AssertionError as e:
+        assert "build.rs" in str(e)
+    else:
+        raise AssertionError("build.rs generated code was not rejected")
