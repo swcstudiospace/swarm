@@ -1,3 +1,4 @@
+.muse-review-artifacts/
 .swarm/
 __pycache__/
 *.pyc
