@@ -336,11 +336,27 @@ class PhaseStateStore:
                              field=bad[0])
         if "holds" in fields and not isinstance(fields["holds"], list):
             raise SwarmError(ErrorCode.E_INPUT, "holds must be a list", field="holds")
+        if "holds" in fields:
+            PhaseStateStore._check_hold_entries(fields["holds"])
         if "debt" in fields and not isinstance(fields["debt"], list):
             raise SwarmError(ErrorCode.E_INPUT, "debt must be a list", field="debt")
         if "awaiting" in fields and fields["awaiting"] is not None \
                 and not isinstance(fields["awaiting"], dict):
             raise SwarmError(ErrorCode.E_INPUT, "awaiting must be an object or null", field="awaiting")
+
+    @staticmethod
+    def _check_hold_entries(holds: Any) -> None:
+        # F-66: malformed entries must fail loudly, never be silently
+        # filtered out of the held-phase guard.
+        if holds is None:
+            return
+        if not isinstance(holds, list):
+            raise SwarmError(ErrorCode.E_INPUT, "holds must be a list", field="holds")
+        for h in holds:
+            if not isinstance(h, dict) or not isinstance(h.get("kind"), str) or not h.get("kind"):
+                raise SwarmError(ErrorCode.E_INPUT,
+                                 "holds entries must be objects with a non-empty string kind",
+                                 field="holds")
 
     @staticmethod
     def _check_put_fence(existing: dict[str, Any], stage: str, verdict: str,
@@ -905,6 +921,7 @@ class PhaseStateStore:
 
     @staticmethod
     def _check_guards(verdict: str, state: dict[str, Any]) -> None:
+        PhaseStateStore._check_hold_entries(state.get("holds"))
         resolved = _resolve_verdict(verdict)
         if resolved is None:
             raise SwarmError(ErrorCode.E_INPUT, f"unknown verdict {verdict!r}", field="verdict")
@@ -927,6 +944,7 @@ class PhaseStateStore:
     def apply_verdict(self, phase_id: str, verdict: PhaseVerdict | str, *,
                       correlation_id: str, evidence_digest: str | None = None,
                       ruling_ref: str | None = None, _from_transition: bool = False,
+                      evidence_envelope: Any = None, evidence_attempt: Any = None,
                       **fields: Any) -> dict[str, Any]:
         """Single verdict-driven writer (U30): apply a Core PhaseVerdict to a
         phase via VERDICT_TO_PHASE_STATE, atomically in one transaction.
@@ -948,6 +966,34 @@ class PhaseStateStore:
         if not correlation_id:
             raise SwarmError(ErrorCode.E_INPUT, "correlation_id required", field="correlation_id")
         self._check_fields(fields)
+        # F-62: a passed/passed_with_debt verdict requires a verified
+        # signed evidence envelope bound to this phase, or owner mint
+        # authority in this process - a format-only digest attests nothing.
+        if value in ("passed", PhaseVerdict.PASSED_WITH_DEBT.value):
+            _owner_ok = False
+            if evidence_envelope is not None:
+                from . import loop_contract as _lc
+
+                _env_dig = evidence_envelope.get("verifier_digest") if isinstance(evidence_envelope, dict) else None
+                if _lc.evidence_attested(evidence_envelope, entity_id=phase_id,
+                                         attempt=evidence_attempt) and (
+                        not evidence_digest or not _env_dig
+                        or str(_env_dig).removeprefix("sha256:").lower()
+                        == str(evidence_digest).removeprefix("sha256:").lower()):
+                    _owner_ok = True
+            if not _owner_ok:
+                try:
+                    from .loop_contract import _require_mint_authority as _rma
+
+                    _rma()
+                    _owner_ok = True
+                except SwarmError:
+                    _owner_ok = False
+            if not _owner_ok:
+                raise SwarmError(ErrorCode.E_POLICY,
+                                 "passed verdict requires a verified signed evidence "
+                                 "envelope or owner mint authority; a caller-supplied "
+                                 "digest alone attests nothing", field="evidence")
         conn = self._conn()
         try:
             with _tx(conn):
@@ -1111,6 +1157,7 @@ class PhaseStateStore:
 
     def transition_phase(self, phase_id: str, to_stage: str, *, correlation_id: str,
                          evidence_digest: str | None = None, ruling_ref: str | None = None,
+                         evidence_envelope: Any = None, evidence_attempt: Any = None,
                          **fields: Any) -> dict[str, Any]:
         """Guarded transition (§4.3). Illegal (from,to) ⇒ E-CONTRACT.
         Leaving blocked_hold/conflict_hold requires ``ruling_ref``.
@@ -1132,13 +1179,17 @@ class PhaseStateStore:
             return self.apply_verdict(phase_id, verdict_for_stage,
                                      correlation_id=correlation_id,
                                      evidence_digest=evidence_digest,
-                                     ruling_ref=ruling_ref, **fields)
+                                     ruling_ref=ruling_ref,
+                                     evidence_envelope=evidence_envelope,
+                                     evidence_attempt=evidence_attempt, **fields)
         _resolved_to = _resolve_verdict(to_stage)
         if _resolved_to is not None:
             return self.apply_verdict(phase_id, _resolved_to,
                                      correlation_id=correlation_id,
                                      evidence_digest=evidence_digest,
-                                     ruling_ref=ruling_ref, **fields)
+                                     ruling_ref=ruling_ref,
+                                     evidence_envelope=evidence_envelope,
+                                     evidence_attempt=evidence_attempt, **fields)
         # F14: the non-verdict own path is not a verdict writer — a
         # caller-supplied verifier digest here would be persisted on a
         # pre-verdict row and inherited by a later apply_verdict.

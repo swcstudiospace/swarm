@@ -88,10 +88,10 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
                 "progress": progress}
         if state in ("FAILED", "ERROR") and extra.get("per_id_partial"):
             _partial = extra.get("per_id_partial") if isinstance(extra.get("per_id_partial"), dict) else {}
-            data["error_partial"] = {"subagent_id": extra.get("subagent_id") or _partial.get("subagent_id"),
-                                     "agg": extra.get("error_agg")}
-        if extra.get("error_agg"):
-            data["error_agg"] = extra["error_agg"]
+            # F-65: no error_agg input exists on this path, so no 'agg'
+            # derivation: a permanently-null agg must not be read as a
+            # real aggregation result.
+            data["error_partial"] = {"subagent_id": extra.get("subagent_id") or _partial.get("subagent_id")}
     else:
         try:
             data = store.update(state, corr=corr, progress=progress, extra=extra)
@@ -121,7 +121,7 @@ def write_claude_state(data: dict[str, Any], *, root: str | Path | None = None) 
 
 def update_from_events(corr: str | None = None, *, root: str | Path | None = None, slice_id: str | None = None, subagent_id: str | None = None) -> dict[str, Any]:
     """Update from events, wired to support slice, sub ID for gsd OMP visibility."""
-    data = build_swarm_state(corr=corr, root=root, slice_id=slice_id)
+    data = build_swarm_state(corr=corr, root=root, slice_id=slice_id, subagent_id=subagent_id)
     if corr:  # no-scope views are not persisted to the single fossil (F-72)
         write_claude_state(data, root=root)
     # emit gsd for OMP

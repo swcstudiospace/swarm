@@ -4,6 +4,13 @@ from swarm.errors import SwarmError
 from swarm.phase_state_store import PhaseStateStore, parse_frontmatter, serialize_state_md
 
 
+@pytest.fixture(autouse=True)
+def _owner_authority(monkeypatch):
+    _key = "test-owner-signing-key-0123456789abcdef"
+    monkeypatch.setenv("SWARM_SIGNING_KEY", _key)
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", _key)
+
+
 @pytest.fixture
 def store(tmp_path):
     return PhaseStateStore(tmp_path / "tasks.db")

@@ -662,10 +662,10 @@ def _record_applied(ev: dict[str, Any]) -> bool:
             return False
         _APPLIED_KEYS.add(key)
         _APPLIED_RING.append(key)
-        # F-45: bound total dedupe state to _APPLIED_MAX like the ring
-        # (FIFO eviction); never retain every key for process lifetime.
-        while len(_APPLIED_RING) > _APPLIED_MAX:
-            _APPLIED_KEYS.discard(_APPLIED_RING.popleft())
+        # F-59: never evict dedupe keys - eviction lets a replay older
+        # than the bound apply again and double-count, breaking the
+        # exactly-one effective-record guarantee. Keys are retained for
+        # process lifetime; _APPLIED_MAX no longer bounds _APPLIED_KEYS.
         _METRICS["applied"] += 1
         if ev.get("graph_id"):
             _METRICS["correlated"] += 1
@@ -788,6 +788,13 @@ def _close_lock_fd(fd: int | None) -> None:
 
 
 def _load_wait_kind_key() -> bytes:
+    # F-60: the importable loader is owner-gated like minting; only the
+    # verifier-internal unchecked loader below may run without it.
+    _require_mint_authority()
+    return _load_wait_kind_key_unchecked()
+
+
+def _load_wait_kind_key_unchecked() -> bytes:
     global _WAIT_KIND_KEY
     if _WAIT_KIND_KEY is not None:
         return _WAIT_KIND_KEY
@@ -912,7 +919,18 @@ _WAIT_PROOF_MAX_AGE_S = 300.0
 def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any, *,
                       issued_at: Any = None, nonce: Any = None,
                       episode: Any = None, attempt: Any = None) -> str:
-    key = _load_wait_kind_key()
+    # F-60: gated importable surface - a direct caller cannot compute a
+    # fresh proof digest without owner mint authority.
+    _require_mint_authority()
+    return _wait_kind_digest_unchecked(entity_id, event, wait_kind,
+                                       issued_at=issued_at, nonce=nonce,
+                                       episode=episode, attempt=attempt)
+
+
+def _wait_kind_digest_unchecked(entity_id: Any, event: Any, wait_kind: Any, *,
+                      issued_at: Any = None, nonce: Any = None,
+                      episode: Any = None, attempt: Any = None) -> str:
+    key = _load_wait_kind_key_unchecked()
     body: dict[str, Any] = {"entity_id": entity_id, "event": event, "wait_kind": wait_kind}
     if issued_at is not None:
         body["issued_at"] = issued_at
@@ -951,7 +969,7 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     n = nonce or secrets.token_hex(16)
     ep = episode
     att = attempt
-    dig = _wait_kind_digest(entity_id, event, wait_kind, issued_at=iat, nonce=n, episode=ep, attempt=att)
+    dig = _wait_kind_digest_unchecked(entity_id, event, wait_kind, issued_at=iat, nonce=n, episode=ep, attempt=att)
     return {"wait_kind": wait_kind, "digest": dig, "issued_at": iat,
             "nonce": n, "episode": ep, "attempt": att}
 
@@ -1321,7 +1339,7 @@ def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     if ev_ep is None or ev_ep != episode:
         return False
     try:
-        expected = _wait_kind_digest(entity.get("id"), ev.get("event"), required,
+        expected = _wait_kind_digest_unchecked(entity.get("id"), ev.get("event"), required,
                                      issued_at=issued, nonce=nonce, episode=episode, attempt=att)
     except Exception:  # noqa: BLE001 - unserializable attacker fields attest nothing
         return False

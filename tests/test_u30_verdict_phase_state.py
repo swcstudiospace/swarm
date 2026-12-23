@@ -14,6 +14,15 @@ DEBT = [{"item": "x", "owner": "a", "accepted_by": "user", "accepted_at": "2026-
 AWAITING = {"kind": "user_ruling", "detail": "pick one"}
 
 
+@pytest.fixture(autouse=True)
+def _owner_authority(monkeypatch):
+    # F-62: passed verdicts require owner mint authority (or a signed
+    # evidence envelope); these tests exercise the owner path.
+    _key = "test-owner-signing-key-0123456789abcdef"
+    monkeypatch.setenv("SWARM_SIGNING_KEY", _key)
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", _key)
+
+
 @pytest.fixture
 def store(tmp_path):
     return PhaseStateStore(tmp_path / "tasks.db")

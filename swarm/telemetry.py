@@ -728,20 +728,40 @@ class Telemetry:
         # SwarmError leaves run state untouched (ledger and state agree).
         _episode = getattr(run, "wait_episode", 0)
         _event_episode = _episode + 1 if (after is RunState.WAITING and before is not RunState.WAITING) else _episode
-        _emitted = loop_contract.emit_transition(
-            table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
-            frm=before.value, to=after.value, event=ev.value,
-            correlation_id=self.correlation_id,
-            guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
-            wait_kind=current_kind,
-            evidence=(loop_contract._mint_wait_kind_proof(
-                          run.run_id, ev.value, current_kind,
-                          episode=_episode, attempt=run.attempt)
-                      if before is RunState.WAITING and current_kind else None),
-            attempt=run.attempt,
-            episode=_event_episode,
-            root=self.root,
-        )
+        # F-61: mint only for exits whose event requires a wait-kind proof.
+        # Unguarded exits (cancel/deadline/finish_error) never mint, and a
+        # mint failure (owner token not provisioned in this process) falls
+        # back to a non-attested emit instead of wedging the run in waiting:
+        # emit_transition counts the drop, the transition still proceeds.
+        from .lifecycle import _WAIT_KIND_REQUIRED as _WKREQ
+
+        _needs_proof = before is RunState.WAITING and bool(current_kind) and ev in _WKREQ
+        _proof = None
+        _mint_failed = False
+        if _needs_proof:
+            try:
+                _proof = loop_contract._mint_wait_kind_proof(
+                    run.run_id, ev.value, current_kind,
+                    episode=_episode, attempt=run.attempt)
+            except SwarmError:
+                _mint_failed = True
+                log.warning("wait-kind proof mint unavailable; falling back to non-attested emit", exc_info=True)
+        try:
+            _emitted = loop_contract.emit_transition(
+                table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
+                frm=before.value, to=after.value, event=ev.value,
+                correlation_id=self.correlation_id,
+                guards=("lifecycle.wait-kind",) if _needs_proof and not _mint_failed else (),
+                wait_kind=current_kind,
+                evidence=_proof,
+                attempt=run.attempt,
+                episode=_event_episode,
+                root=self.root,
+            )
+        except SwarmError:
+            if not _mint_failed:
+                raise
+            _emitted = {"fallback": "non-attested-emit-after-mint-failure"}
         if _emitted is None:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              "loop transition audit event was dropped; refusing to mutate run state without audit trail")

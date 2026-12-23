@@ -715,6 +715,15 @@ class HitlLedgerStore:
             self._atomic_write_json_locked(
                 _hw_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
 
+    def _reconcile_highwater_locked(self, seq: int, head: str) -> None:
+        # F-63: after a *completed* rollback (anchor + bytes restored to
+        # the predecessor and pending still to be cleared), lower the
+        # external mark to the predecessor so _check_anchor_locked does
+        # not brick the store on hw > len(records). Called before the
+        # pending clear, so a crash re-enters recovery instead.
+        self._atomic_write_json_locked(
+            self._highwater_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
+
     def _write_anchor_locked(self, record: HitlRecord) -> None:
         self._write_genesis_marker_locked()
         self._write_head_locked(record.seq, record.hash)
@@ -876,6 +885,9 @@ class HitlLedgerStore:
         else:
             raise HitlStoreCorruptError(
                 f"{self.path}: chain desynchronised from pending append (tampered?)")
+        if len(records) < obj["seq"]:
+            self._reconcile_highwater_locked(
+                len(records), records[-1].hash if records else _GENESIS)
         try:
             self._clear_pending_locked()
         except OSError as exc:
@@ -1007,9 +1019,15 @@ class HitlLedgerStore:
                 pass
             if anchor_ok and truncated:
                 try:
-                    self._clear_pending_locked()
+                    self._reconcile_highwater_locked(
+                        len(records), records[-1].hash if records else _GENESIS)
                 except Exception:
                     pass
+                else:
+                    try:
+                        self._clear_pending_locked()
+                    except Exception:
+                        pass
             raise
         return record
 
