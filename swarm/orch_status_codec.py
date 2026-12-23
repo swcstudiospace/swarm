@@ -150,6 +150,84 @@ def _check_known_fields(fields: Mapping[str, Any]) -> None:
         _check_i64(value, 1)
 
 
+class _RawObject(list):
+    """Parsed JSON object as raw (key, value) pairs, duplicates preserved."""
+
+
+def _check_parsed_strict(value: Any, depth: int) -> None:
+    """Strict raw-parse walk: depth, duplicates, i64 range and finiteness."""
+    stack: list[tuple[Any, int]] = [(value, depth)]
+    while stack:
+        item, item_depth = stack.pop()
+        if item_depth > _MAX_DEPTH:
+            raise _TooDeep()
+        if _is_int(item):
+            if not (_I64_MIN <= item <= _I64_MAX):
+                raise OverflowError(item)
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise OverflowError(item)
+        elif isinstance(item, _RawObject):
+            seen: set[str] = set()
+            for key, child in item:
+                if key in seen:
+                    raise ValueError(key)
+                seen.add(key)
+                stack.append((child, item_depth + 1))
+        elif isinstance(item, list):
+            stack.extend((child, item_depth + 1) for child in item)
+
+
+def _check_parsed_depth(value: Any, depth: int) -> None:
+    """Depth-only raw-parse walk for an unknown field on the bytes path."""
+    stack: list[tuple[Any, int]] = [(value, depth)]
+    while stack:
+        item, item_depth = stack.pop()
+        if item_depth > _MAX_DEPTH:
+            raise _TooDeep()
+        if isinstance(item, _RawObject):
+            stack.extend((child, item_depth + 1) for _key, child in item)
+        elif isinstance(item, list):
+            stack.extend((child, item_depth + 1) for child in item)
+
+
+def _convert_parsed(value: Any) -> Any:
+    """Materialise raw objects as dicts, first occurrence winning (as obj_get)."""
+    if isinstance(value, _RawObject):
+        obj: dict[str, Any] = {}
+        for key, child in value:
+            if key not in obj:
+                obj[key] = _convert_parsed(child)
+        return obj
+    if isinstance(value, list):
+        return [_convert_parsed(child) for child in value]
+    return value
+
+
+def _check_and_convert_request(value: Any) -> Any:
+    """Bytes/text request checks mirroring Rust ``parse_json_request``.
+
+    Unknown top-level keys keep the guest's ignore-entirely semantics for
+    duplicates, oversize ints and non-finite floats, but the parser's depth
+    bound still applies to them; known fields get the strict walk, and a
+    duplicate known top-level key is invalid JSON. A non-object text is
+    strict throughout, at depth 0.
+    """
+    if not isinstance(value, _RawObject):
+        _check_parsed_strict(value, 0)
+        return _convert_parsed(value)
+    seen_known: set[str] = set()
+    for key, child in value:
+        if key in _KNOWN_FIELDS:
+            if key in seen_known:
+                raise ValueError(key)
+            seen_known.add(key)
+            _check_parsed_strict(child, 1)
+        else:
+            _check_parsed_depth(child, 1)
+    return _convert_parsed(value)
+
+
 def _check_i64(value: Any, depth: int = 0) -> Any:
     """Reject out-of-i64 integers and non-finite floats.
 
@@ -310,7 +388,11 @@ def _loads(
     def _reject_constant(name: str) -> Any:
         raise ValueError(name)
 
-    def _object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    def _object_pairs(pairs: list[tuple[str, Any]]) -> Any:
+        if known_only:
+            # Preserve duplicates; _check_and_convert_request rejects only
+            # those in known fields, as the Rust parser + scoped checks do.
+            return _RawObject(pairs)
         obj: dict[str, Any] = {}
         for key, item in pairs:
             if key in obj:
@@ -322,9 +404,8 @@ def _loads(
         value = json.loads(
             text, parse_constant=_reject_constant, object_pairs_hook=_object_pairs
         )
-        if known_only and isinstance(value, Mapping):
-            _check_known_fields(value)
-            return value
+        if known_only:
+            return _check_and_convert_request(value)
         return _check_i64(value)
     except (ValueError, OverflowError, RecursionError, _TooDeep):
         raise OrchStatusCodecError(code, json_message) from None

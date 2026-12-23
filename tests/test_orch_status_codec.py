@@ -441,6 +441,29 @@ def test_history_field_names_match_guest(history, message):
     assert str(excinfo.value) == message
 
 
+def test_bytes_unknown_duplicates_ignored_but_depth_and_known_duplicates_reject():
+    raw = _wire(LIST_REQUEST)
+    injected = raw[:-2] + b', "extra": {"k": 1, "k": 2}, "extra": 99999999999999999999999}'
+    # Duplicate keys and oversize ints in unknown fields (top-level and
+    # nested) are ignored entirely, as the Rust guest ignores them.
+    assert decode_request(injected).mode == "list"
+    assert decode_request(injected.decode()).mode == "list"
+    # Excess depth in an unknown field still rejects on the bytes path.
+    deep = ("[" * 200 + "1" + "]" * 200).encode()
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        decode_request(raw[:-2] + b', "extra": ' + deep + b"}")
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"
+    # A duplicate known top-level key still rejects.
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        decode_request(raw[:-2] + b', "mode": "list"}')
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"
+    # Duplicates nested inside a known field still reject.
+    tasks = b'"tasks": [{"task_id": "T-A", "task_id": "T-B"}]'
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        decode_request(raw.replace(b'"tasks": [\n    {\n      "task_id": "T-A",', tasks.rstrip(b"]") + b","))
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"
+
+
 def test_deep_mapping_is_bounded_and_identity_preserved():
     deep: object = 1
     for _ in range(300):

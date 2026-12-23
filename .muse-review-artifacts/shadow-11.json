@@ -1,0 +1,319 @@
+{
+  "briefHash": "0b01ed243ddbca5972a84cfa1fa7a46fa4b2a320a6b13be236efb49672993bfe",
+  "verdict": {
+    "briefHash": "0b01ed243ddbca5972a84cfa1fa7a46fa4b2a320a6b13be236efb49672993bfe",
+    "repo": "swcstudiospace/swarm",
+    "pr": 190,
+    "headSha": "846e410f04f1dff3982a9270d146940078a6d695",
+    "round": 11,
+    "score": {
+      "score": 2,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 3,
+      "openMinors": 0,
+      "openNits": 0,
+      "minorDeduction": 0,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 190,
+        "headSha": "846e410f04f1dff3982a9270d146940078a6d695",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/orch_status_codec.py _loads: object_pairs_hook raises on any duplicate key during json.loads before _check_known_fields runs, so decode_request on bytes/str rejects duplicate unknown top-level k",
+        "body": "swarm/orch_status_codec.py _loads: object_pairs_hook raises on any duplicate key during json.loads before _check_known_fields runs, so decode_request on bytes/str rejects duplicate unknown top-level keys and duplicates nested inside unknown fields. This contradicts the stated contract that unknown keys are ignored entirely and diverges from Rust parse_json_request/reject_known_fields, which accept unknown-field duplicates, and from Python's own mapping path.",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 190,
+        "headSha": "846e410f04f1dff3982a9270d146940078a6d695",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "tests/test_ts_scripts.py test_orch_scorecard_v2_source_fixed_e_dep_static always fails: it asserts 'String(err' not in src, but scripts/ts/orch_scorecard_v2.ts begins with a comment containing 'String",
+        "body": "tests/test_ts_scripts.py test_orch_scorecard_v2_source_fixed_e_dep_static always fails: it asserts 'String(err' not in src, but scripts/ts/orch_scorecard_v2.ts begins with a comment containing 'String(err)', so this unskipped test fails even without bun; the runtime broken/missing-passthrough test also remains skipif(not HAS_BUN), leaving bun-less runs with no passing E-DEP coverage.",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 190,
+        "headSha": "846e410f04f1dff3982a9270d146940078a6d695",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/orch_status_codec.py _check_i64 and _check_finite_at ignore non-JSON scalar types such as bytes, sets, Decimal, datetime and custom objects inside known row values, so decode_request accepts tas",
+        "body": "swarm/orch_status_codec.py _check_i64 and _check_finite_at ignore non-JSON scalar types such as bytes, sets, Decimal, datetime and custom objects inside known row values, so decode_request accepts task/verdict/history rows that encode_request cannot serialize (only rejected later generically from json.dumps), breaking decode/validate parity with the Rust Json-typed paths.",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "6 parts across 11 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 3 confidence 0.88"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "0 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (11 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798046898889,
+    "signature": "5d02093dadbb50e6ae8af4c166de17171f3583a384b42b92debab7b1ea65cd4b"
+  },
+  "panelScore": {
+    "score": 2,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 3,
+    "openMinors": 0,
+    "openNits": 0,
+    "minorDeduction": 0,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 3.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 1,
+    "openMinors": 1,
+    "openNits": 1,
+    "minorDeduction": 0.5,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (19 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "|correctness|swarm/orch_status_codec.py _check_i64 and _check_finite_at ignore non-JSON scalar types such as bytes, sets, Decimal, da",
+      "|correctness|swarm/orch_status_codec.py _loads: object_pairs_hook raises on any duplicate key during json.loads before _check_known_f",
+      "|correctness|tests/test_ts_scripts.py test_orch_scorecard_v2_source_fixed_e_dep_static always fails: it asserts 'String(err' not in s"
+    ],
+    "incumbentOnly": [
+      "crates/gsd-route/src/lib.rs|correctness|Rust request_object parses unknown values with Parser::value(1) where nested objects use Parser::object not request_obje",
+      "swarm/orch_status_codec.py|correctness|Python _loads does not bound nesting in unknown fields on the non-mapping bytes path when known_only check passes? Actua",
+      "swarm/orch_status_codec.py|correctness|Python _loads with known_only=True still uses object_pairs_hook that raises on any duplicate key anywhere in the JSON te"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-190-846e410f04f1",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
