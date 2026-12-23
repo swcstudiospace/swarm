@@ -1,20 +1,22 @@
 {
-  "briefHash": "e5fb3033ae050bf8439c24104caff39f041a5e16b9c1a60441776089ae21f594",
+  "briefHash": "010a4b93c054a58ccfddecc0075a24d2709f6a5a78e8cd4c33215d22d4b28c17",
   "verdict": {
-    "briefHash": "e5fb3033ae050bf8439c24104caff39f041a5e16b9c1a60441776089ae21f594",
+    "briefHash": "010a4b93c054a58ccfddecc0075a24d2709f6a5a78e8cd4c33215d22d4b28c17",
     "repo": "swcstudiospace/swarm",
-    "pr": 188,
-    "headSha": "1ac3efd5a71e07306e4e219762404c95ca87e669",
+    "pr": 189,
+    "headSha": "d17cabc7aad337d7e5b024f6eea7012bf69ea500",
     "round": 3,
     "score": {
-      "score": 0,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 6,
-      "openMinors": 3,
+      "openMajors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 1.5,
-      "caps": [],
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
@@ -24,161 +26,17 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "1ac3efd5a71e07306e4e219762404c95ca87e669",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "scripts/ts/orch_scorecard_v2.ts statically imports passthrough at top level outside the try/catch, so a missing/unloadable module or missing named export fails at load/link time before the catch can e",
-        "body": "scripts/ts/orch_scorecard_v2.ts statically imports passthrough at top level outside the try/catch, so a missing/unloadable module or missing named export fails at load/link time before the catch can emit the JSON E-DEP error and exit 2; the typeof check inside the try cannot catch load/link failures.",
-        "disposition": {
-          "status": "open",
-          "round": 3
-        },
-        "roundRaised": 3,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "1ac3efd5a71e07306e4e219762404c95ca87e669",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/workbook.py backfill_depends_on_file and find_dependency_prose_candidates pass the filesystem anchor as the symlink boundary, so _any_symlinked_prefix and _open_pinned_directory refuse or skip a",
-        "body": "swarm/workbook.py backfill_depends_on_file and find_dependency_prose_candidates pass the filesystem anchor as the symlink boundary, so _any_symlinked_prefix and _open_pinned_directory refuse or skip any legitimate path under a symlinked system ancestor such as /tmp -> /private/tmp or /var -> /private/var on macOS, contradicting the helpers' documented contract that ancestors above the caller-named root are traversed as named.",
-        "disposition": {
-          "status": "open",
-          "round": 3
-        },
-        "roundRaised": 3,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "1ac3efd5a71e07306e4e219762404c95ca87e669",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/workbook.py find_dependency_prose_candidates returns matching lines verbatim and format_prose_dependency_report interpolates them raw with no control/ANSI/bidi sanitisation; splitlines() preserv",
-        "body": "swarm/workbook.py find_dependency_prose_candidates returns matching lines verbatim and format_prose_dependency_report interpolates them raw with no control/ANSI/bidi sanitisation; splitlines() preserves ESC, C1 and bidi controls within a line from scanned .md/.txt files, allowing terminal/log injection, unlike the workbook brief path which rejects control characters.",
-        "disposition": {
-          "status": "open",
-          "round": 3
-        },
-        "roundRaised": 3,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "1ac3efd5a71e07306e4e219762404c95ca87e669",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/workbook.py _contains_control_characters rejects C0/C1 and U+2028/U+2029 but allows Unicode bidi/format controls (U+202A-U+202E, U+2066-U+2069, U+200E/U+200F, U+061C) in step id, acceptance, too",
-        "body": "swarm/workbook.py _contains_control_characters rejects C0/C1 and U+2028/U+2029 but allows Unicode bidi/format controls (U+202A-U+202E, U+2066-U+2069, U+200E/U+200F, U+061C) in step id, acceptance, tools/skills/checks/guards and depends_on, all of which render_brief interpolates raw, enabling visual spoofing of the verified step tuple.",
-        "disposition": {
-          "status": "open",
-          "round": 3
-        },
-        "roundRaised": 3,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "1ac3efd5a71e07306e4e219762404c95ca87e669",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/workbook.py backfill_depends_on_file: the non-exchange fallback (always taken on non-Linux) checks final-component identity via a dirfd stat and then calls os.replace with no post-replace verifi",
-        "body": "swarm/workbook.py backfill_depends_on_file: the non-exchange fallback (always taken on non-Linux) checks final-component identity via a dirfd stat and then calls os.replace with no post-replace verification or exchange-back, unlike the _rename_exchange path; swapping the final component between the stat and the replace in an attacker-writable directory redirects the overwrite to an unchecked inode.",
-        "disposition": {
-          "status": "open",
-          "round": 3
-        },
-        "roundRaised": 3,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "1ac3efd5a71e07306e4e219762404c95ca87e669",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/workbook.py applies _MAX_STEP_ENTRY_LEN only to tools/skills/checks/guards entries; step id, acceptance and depends_on entries/count have no length cap in verify_workbook, validate_step_dependen",
-        "body": "swarm/workbook.py applies _MAX_STEP_ENTRY_LEN only to tools/skills/checks/guards entries; step id, acceptance and depends_on entries/count have no length cap in verify_workbook, validate_step_dependencies or render_brief, so unbounded values are raw-interpolated into the rendered brief.",
-        "disposition": {
-          "status": "open",
-          "round": 3
-        },
-        "roundRaised": 3,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "1ac3efd5a71e07306e4e219762404c95ca87e669",
+        "pr": 189,
+        "headSha": "d17cabc7aad337d7e5b024f6eea7012bf69ea500",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "swarm/workbook.py"
+          "path": "swarm/hitl_ledger_store.py"
         },
-        "title": "find_dependency_prose_candidates returns matching lines as line.strip() verbatim and format_prose_dependency_report raw-interpolates path and text, with no control, ANSI/OSC escape or bidi sanitisatio",
-        "body": "find_dependency_prose_candidates returns matching lines as line.strip() verbatim and format_prose_dependency_report raw-interpolates path and text, with no control, ANSI/OSC escape or bidi sanitisation. Unlike the workbook path, ESC (0x1B) and other in-line C1/Cf controls inside a line survive splitlines() and reach the terminal, log or agent display sink.\n\nChain: 1) Attacker plants a .md/.markdown/.txt file in a scanned tree containing a line matching 'depends on'/'blocked by' plus ANSI/OSC escape sequences or bidi controls. 2) find_dependency_prose_candidates passes it (regular file, st_nlink==1, under size cap, via dirfd/O_NOFOLLOW open), decodes it, splitlines() removes only line boundaries, and stores line.strip() unchanged. 3) format_prose_dependency_report builds 'path:line: text' by raw f-string interpolation, and a filename containing newline/escape controls is likewise interpolated raw. 4) Victim displays or logs the report; the terminal interprets escapes to clear/rewrite output or create spoofed hyperlinks, or bidi reorders the displayed line, forging the apparent provenance/content of the dependency report and potentially the next instruction an agent follows.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: the same module's workbook path (_validate_step_text_fields/render_brief) deliberately rejects C0/C1/U+2028/U+2029 in every interpolated field before raw interpolation, while the prose path and format_prose_dependency_report apply no equivalent check despite the docstring warning not to log results verbatim\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 3
-        },
-        "roundRaised": 3,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-8",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "1ac3efd5a71e07306e4e219762404c95ca87e669",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/workbook.py"
-        },
-        "title": "Workbook text sanitisation rejects C0/C1 controls and U+2028/U+2029 but leaves Unicode bidi/format controls (U+202A-U+202E, U+2066-U+2069, U+200E/U+200F, U+061C) accepted in step id, acceptance, tools",
-        "body": "Workbook text sanitisation rejects C0/C1 controls and U+2028/U+2029 but leaves Unicode bidi/format controls (U+202A-U+202E, U+2066-U+2069, U+200E/U+200F, U+061C) accepted in step id, acceptance, tools/skills/checks/guards and depends_on, and render_brief interpolates those fields raw after the tools_ok check.\n\nChain: 1) Attacker supplies a workbook whose genuine step otherwise passes verify_workbook/validate_step_dependencies and the guard/tools checks, but whose acceptance or tool entry embeds bidi override/isolate controls around a forged instruction. 2) _contains_control_characters checks only ord<0x20, 0x7F-0x9F and 0x2028/0x2029, so bidi Cf controls pass verify, validate and render_brief re-checks. 3) render_brief raw-interpolates id/acceptance/tool lists into the brief handed to a terminal, log viewer or downstream agent. 4) In bidi-aware rendering the displayed order/content is reordered or hidden relative to the logical text checked, so a human or downstream consumer follows a step/tool that never existed in the verified WorkbookStep tuple and was never guard/tool checked.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _validate_step_text_fields and render_brief carefully reject line-breaking controls in every interpolated field before raw interpolation, but the shared _contains_control_characters predicate enumerates only C0/C1/U+2028/U+2029 and omits the Cf bidi class affecting the same rendered output\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 3
-        },
-        "roundRaised": 3,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-9",
-        "repo": "swcstudiospace/swarm",
-        "pr": 188,
-        "headSha": "1ac3efd5a71e07306e4e219762404c95ca87e669",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/workbook.py"
-        },
-        "title": "Length limits are inconsistent: tools/skills/checks/guards entries are capped at _MAX_STEP_ENTRY_LEN=1024 in _validate_step_text_fields/coerced_str_list, but step id, acceptance and depends_on entries",
-        "body": "Length limits are inconsistent: tools/skills/checks/guards entries are capped at _MAX_STEP_ENTRY_LEN=1024 in _validate_step_text_fields/coerced_str_list, but step id, acceptance and depends_on entries have no length cap in verify_workbook, validate_step_dependencies or render_brief, and render_brief raw-interpolates them into the agent brief.\n\nChain: 1) Attacker crafts a workbook with a genuine-looking step and a multi-megabyte acceptance/id or very many depends_on entries, computes its digest and delivers it. 2) verify_workbook checks digest, strict JSON and control characters but imposes no size limit on acceptance/id/depends_on, so the step verifies and validate_step_dependencies passes. 3) render_brief interpolates acceptance, id and list(depends_on) verbatim into the brief given to the downstream agent. 4) The bloated brief exhausts agent context/tool budget or buries the genuine instruction, denying the victim's automation run despite every structural check passing.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _validate_step_text_fields and coerced_str_list explicitly enforce _MAX_STEP_ENTRY_LEN=1024 for tools/skills/checks/guards entries, showing a length-bound intent that acceptance/id/depends_on entirely escape\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Same-incarnation rollback-and-replay: _pending_mac binds store path, parent/file inode, generation, start offset and prev_hash, but not the current latest head beyond that prev_hash. The landed-record",
+        "body": "Same-incarnation rollback-and-replay: _pending_mac binds store path, parent/file inode, generation, start offset and prev_hash, but not the current latest head beyond that prev_hash. The landed-record branch of _recover_pending_locked accepts init/external anchors lagging at exactly seq-1 and then _write_anchor_locked re-MACs all anchors to the pending head. An attacker who watched one legitimate append can therefore truncate the chain in place back to that record, restore the captured lagging anchors, and re-anchor the captured record as current, erasing every later superseding record, without any store reset or bootstrap (so generation rotation and the .gen bootstrap guard never trigger).\n\nChain: 1) Attacker with write/watch access to the store directory and the external-anchor directory (no signing key) watches a legitimate append of record N: they copy the transient MAC-valid .pending, record line N, and the .init/external anchors as they stood at seq N-1 just before the append. 2) Later history advances to seq M (e.g. an OPEN snapshot superseding an ANSWERED snapshot N, or new gates records). Attacker opens the JSONL in place and truncates it to the start offset of record N (same inode, prefix 1..N-1 bytes untouched), appends captured line N, plants the captured .pending, and replaces .init and the external anchor with the captured seq N-1 copies. 3) Next store read: file is non-empty so _locked does not bootstrap and generation is unchanged; _pending_mac recomputes identically (same store, parent, file inode, generation, start, prev_hash), records 1..N parse and actual_start matches. 4) The landed branch calls _check_recovery_target_locked with lagging_ok=(N-1, prev_hash), which accepts the restored lagging init/external anchors, then _write_anchor_locked re-MACs init/head/external to head N and clears .pending. 5) _check_anchor_locked now passes for the truncated chain; _winners/ledger_view fold resurrected record N and gate() honours it as if it were the latest decision, silently erasing records N+1..M.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent in-diff signal: plain-read _check_external_anchor_locked rejects a lagging external anchor, but _recover_pending_locked's landed branch explicitly permits init/external at (seq-1, prev_hash) and advances them via _write_anchor_locked (see test_lagging_external_anchor_with_valid_pending_is_repaired)\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 3
@@ -191,12 +49,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 16 files"
+        "detail": "4 parts across 14 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 2 confidence 0.75"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -206,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "3 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -216,12 +74,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (16 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -325,29 +183,31 @@
         }
       ]
     },
-    "synthesisAt": 1798058602326,
-    "signature": "fa25fae5a3f11b45cea9be7eaa2814fa176100eb2da011172c9ac86b0addd0f6"
+    "synthesisAt": 1798057503212,
+    "signature": "b6964b5cce84b78055a2a785b5a881f4e3ca8b6068374a89ac3bcd8b20b67928"
   },
   "panelScore": {
-    "score": 0,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 6,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1.5,
-    "caps": [],
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 2,
-    "openMinors": 8,
+    "openMajors": 0,
+    "openMinors": 5,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -367,38 +227,25 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (16 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/workbook.py|security|Length limits are inconsistent: tools/skills/checks/guards entries are capped at _MAX_STEP_ENTRY_LEN=1024 in _validate_s",
-      "swarm/workbook.py|security|Workbook text sanitisation rejects C0/C1 controls and U+2028/U+2029 but leaves Unicode bidi/format controls (U+202A-U+20",
-      "swarm/workbook.py|security|find_dependency_prose_candidates returns matching lines as line.strip() verbatim and format_prose_dependency_report raw-",
-      "|correctness|scripts/ts/orch_scorecard_v2.ts statically imports passthrough at top level outside the try/catch, so a missing/unloadab",
-      "|correctness|swarm/workbook.py _contains_control_characters rejects C0/C1 and U+2028/U+2029 but allows Unicode bidi/format controls (",
-      "|correctness|swarm/workbook.py applies _MAX_STEP_ENTRY_LEN only to tools/skills/checks/guards entries; step id, acceptance and depend",
-      "|correctness|swarm/workbook.py backfill_depends_on_file and find_dependency_prose_candidates pass the filesystem anchor as the symlin",
-      "|correctness|swarm/workbook.py backfill_depends_on_file: the non-exchange fallback (always taken on non-Linux) checks final-component",
-      "|correctness|swarm/workbook.py find_dependency_prose_candidates returns matching lines verbatim and format_prose_dependency_report in"
+      "swarm/hitl_ledger_store.py|security|Same-incarnation rollback-and-replay: _pending_mac binds store path, parent/file inode, generation, start offset and pre"
     ],
     "incumbentOnly": [
-      "scripts/ts/orch_scorecard_v2.ts|correctness|Static top-level import of passthrough in orch_scorecard_v2.ts sits outside the try/catch, so a missing/unloadable ./pas",
-      "swarm/workbook.py|correctness|Length caps are inconsistent: tools/skills/checks/guards entries are capped at _MAX_STEP_ENTRY_LEN in validation, but st",
-      "swarm/workbook.py|correctness|When the rename-exchange verification fails, the exchange-back call's result is ignored: if _rename_exchange(tmp_name, t",
-      "swarm/workbook.py|correctness|backfill_depends_on_file and find_dependency_prose_candidates set their symlink boundary to the filesystem anchor and re",
-      "swarm/workbook.py|security|The prose scan caps each file at 16MB but imposes no aggregate bound on files walked, lines matched, candidate dicts ret",
-      "swarm/workbook.py|security|_contains_control_characters rejects only C0/C1 and U+2028/U+2029, leaving Unicode bidi/format controls (U+202A-U+202E, ",
-      "swarm/workbook.py|security|_contains_control_characters rejects only C0/C1 controls and U+2028/U+2029, leaving Unicode Cf bidi/format controls (U+2",
-      "swarm/workbook.py|security|find_dependency_prose_candidates returns matching lines unsanitised and format_prose_dependency_report interpolates path",
-      "swarm/workbook.py|security|find_dependency_prose_candidates returns matching lines verbatim (line.strip()) and format_prose_dependency_report inter",
-      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time weakens the original absolute 3s bound on 1M input to t_big < 10s plu"
+      ".muse-review-artifacts/shadow-1.json|correctness|Stale live verdict: shadow-1.json (and shadow-2.json) remain non-superseded signed verdicts bound to head f870c69c31eaae",
+      ".muse-review-artifacts/shadow-2.json|correctness|Stale live verdict: shadow-2.json remains a non-superseded signed verdict bound to head bac0090d89d524695e8ae1b93e5e306c",
+      "swarm/hitl_ledger_store.py|security|Generation rotation on bootstrap is defeated by restoring a captured .gen after bootstrap: _locked's bootstrap guard tre",
+      "tests/test_hitl_ledger_store.py|test-quality|_TestStore auto-mints credentials: _bound_migrator replaces a missing or bare-static migrator proof with a freshly minte",
+      "tests/test_ts_scripts.py|test-quality|The orch_scorecard_v2.ts exit-code bounds and thrown-object exitCode preservation are not behaviorally tested: the exist"
     ]
   },
   "perLens": [
@@ -411,9 +258,9 @@
     },
     {
       "lens": "ember",
-      "raised": 6,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -425,7 +272,7 @@
     },
     {
       "lens": "security",
-      "raised": 3,
+      "raised": 1,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -439,7 +286,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-188-1ac3efd5a71e",
+    "runId": "ci-swcstudiospace/swarm-189-d17cabc7aad3",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
