@@ -241,8 +241,13 @@ def _outcome_field(outcome: Any, name: str) -> Any:
     return getattr(outcome, name, _MISSING)
 
 
+def _is_hex64(v: Any) -> bool:
+    return isinstance(v, str) and len(v) == 64 and all(c in _HEXDIGITS for c in v)
+
+
 def _record_anchors_finding(
     outcome: Any, *, fid: str, sig: str, approver: str, idempotency_key: str,
+    ledger_key: bytes | None = None, client: Any = None,
 ) -> bool:
     """True only when a ``record_answer`` outcome proves *this* finding was anchored.
 
@@ -307,7 +312,55 @@ def _record_anchors_finding(
             return False
     # Positive status/bool/dedupe flags never substitute for the
     # signature-bound proof required above.
-    return bound
+    if not bound:
+        return False
+    # Persisted-record proof: a bare echo of the request fields is not
+    # anchoring. Require a store-shaped record (positive seq, hex
+    # prev_hash/hash); when the ledger key is resolvable, recompute the
+    # record hash/attestation and require an exact match; when a bound
+    # store is readable, require its persisted winner to match exactly.
+    seq = field("seq")
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+        return False
+    prev_hash = field("prev_hash")
+    rec_hash = field("hash")
+    if not _is_hex64(prev_hash) or not _is_hex64(rec_hash):
+        return False
+    attestation = field("attestation")
+    if attestation is not _MISSING and not _is_hex64(attestation):
+        return False
+    item_id_expected = f"graph-finding:{fid}"
+    if ledger_key is not None:
+        try:
+            from .hitl_ledger_store import _attestation, _record_hash
+            att_payload = {"kind": "answer", "idempotency_key": idempotency_key,
+                           "item_id": item_id_expected, "answer": f"sig:{sig}",
+                           "approver": approver.strip()}
+            expected_att = _attestation(ledger_key, approver.strip(), att_payload)
+            if attestation is not _MISSING and not hmac.compare_digest(str(attestation), expected_att):
+                return False
+            body = {"seq": seq, "prev_hash": prev_hash, **att_payload, "attestation": expected_att}
+            if not hmac.compare_digest(str(rec_hash), _record_hash(body, ledger_key)):
+                return False
+        except Exception:
+            return False
+    store = getattr(client, "store", None) if client is not None else None
+    get_answer = getattr(store, "get_answer", None) or getattr(client, "get_answer", None)
+    if callable(get_answer):
+        try:
+            persisted = get_answer(item_id_expected)
+        except Exception:
+            return False
+        if persisted is None:
+            return False
+        def pfield(name: str) -> Any:
+            return _outcome_field(persisted, name)
+        if (pfield("answer") != f"sig:{sig}" or pfield("idempotency_key") != idempotency_key
+                or pfield("seq") != seq or pfield("hash") != rec_hash
+                or pfield("prev_hash") != prev_hash
+                or str(pfield("approver")).strip() != approver.strip()):
+            return False
+    return True
 
 
 def _ledger_key_bytes(client: Any, explicit: str | bytes | None) -> bytes | None:
@@ -320,22 +373,43 @@ def _ledger_key_bytes(client: Any, explicit: str | bytes | None) -> bytes | None
     the seam, which is the verifier, rather than being judged against
     the graph-finding key.
     """
+    def _strict(raw: Any, src: str) -> bytes:
+        if isinstance(raw, str):
+            try:
+                raw = raw.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise GraphFindingGuardError(ErrorCode.E_DEP,
+                    f"fail-closed: ledger signing key from {src} cannot be encoded as UTF-8",
+                    reason="weak-key") from exc
+        if not isinstance(raw, (bytes, bytearray)):
+            raise GraphFindingGuardError(ErrorCode.E_DEP,
+                f"fail-closed: ledger signing key from {src} is unresolvable", reason="missing-key")
+        stripped = bytes(raw).strip()
+        lowered = stripped.lower()
+        if (not stripped or len(stripped) < _MIN_KEY_LEN or lowered in _WEAK_KEYS
+                or any(lowered.startswith(p) for p in _WEAK_KEY_PREFIXES)):
+            raise GraphFindingGuardError(ErrorCode.E_DEP,
+                f"fail-closed: ledger signing key from {src} missing, too short, or weak/public",
+                reason="weak-key" if stripped else "missing-key")
+        return stripped
     if explicit is not None:
-        try:
-            raw = explicit.encode("utf-8") if isinstance(explicit, str) else explicit
-        except (UnicodeEncodeError, AttributeError):
-            return None
-        return bytes(raw).strip() or None if isinstance(raw, (bytes, bytearray)) else None
-    key_fn = getattr(getattr(client, "store", None), "_key", None)
-    if callable(key_fn):
+        return _strict(explicit, "explicit ledger_signing_key")
+    store = getattr(client, "store", None)
+    if store is not None:
+        key_fn = getattr(store, "_key", None)
+        if not callable(key_fn):
+            raise GraphFindingGuardError(ErrorCode.E_DEP,
+                "fail-closed: bound HITL store exposes no signing key", reason="missing-key")
         try:
             resolved = key_fn()
-        except Exception:
-            resolved = None
-        if isinstance(resolved, (bytes, bytearray)) and resolved.strip():
-            return bytes(resolved).strip()
-    env = os.environ.get("SWARM_HITL_LEDGER_KEY") or os.environ.get("SWARM_SIGNING_KEY") or ""
-    return env.encode("utf-8").strip() or None
+        except GraphFindingGuardError:
+            raise
+        except Exception as exc:
+            raise GraphFindingGuardError(ErrorCode.E_DEP,
+                f"fail-closed: bound HITL store signing key unresolvable ({exc})",
+                reason="missing-key") from exc
+        return _strict(resolved, "bound HITL store")
+    return None
 
 
 def _anchor_verified_finding(
@@ -371,29 +445,40 @@ def _anchor_verified_finding(
     # dedicated graph-finding key — no cross-purpose reuse, so separated
     # keys anchor against a real store.
     ledger_key = _ledger_key_bytes(client, ledger_signing_key)
-    if approver_proof is None:
-        proof = approval_token(ledger_key if ledger_key is not None else key_bytes, approver)
-    else:
-        proof = approver_proof
-        proof_ok = isinstance(proof, str) and bool(proof.strip())
-        if proof_ok and ledger_key is not None:
-            try:
-                proof_ok = hmac.compare_digest(proof, approval_token(ledger_key, approver))
-            except TypeError:
-                proof_ok = False
+    # Never mint an approver credential here: the caller must present a
+    # proof issued by the approver. Validate it locally only against a
+    # strictly resolved ledger key; a keyless fake seam is the verifier.
+    if not isinstance(approver_proof, str) or not approver_proof.strip():
+        raise GraphFindingGuardError(
+            ErrorCode.E_POLICY,
+            f"graph finding {fid!r}: caller must present an approver proof (never auto-minted)",
+            finding_id=fid, reason="bad-approver-proof")
+    proof = approver_proof.strip()
+    if ledger_key is not None:
+        try:
+            proof_ok = hmac.compare_digest(proof, approval_token(ledger_key, approver))
+        except TypeError:
+            proof_ok = False
         if not proof_ok:
             raise GraphFindingGuardError(
                 ErrorCode.E_POLICY,
                 f"graph finding {fid!r}: invalid approver proof",
                 finding_id=fid, reason="bad-approver-proof")
     sig = signed_finding["sig"]
-    return client.record_answer(AnswerRequest(
+    outcome = client.record_answer(AnswerRequest(
         item_id=f"graph-finding:{fid}",
         answer=f"sig:{sig}",
         approver=approver,
         approver_proof=proof,
         idempotency_key=_anchor_idempotency_key(fid, sig),
     ))
+    if not _record_anchors_finding(outcome, fid=fid, sig=sig, approver=approver,
+            idempotency_key=_anchor_idempotency_key(fid, sig),
+            ledger_key=ledger_key, client=client):
+        raise GraphFindingGuardError(ErrorCode.E_DEP,
+            f"graph finding {fid!r}: anchor outcome did not prove persisted anchoring",
+            finding_id=fid, reason="anchor-failed")
+    return outcome
 
 
 def anchor_signed_finding(
@@ -538,6 +623,14 @@ def require_phase_exit(
             f"presented {tuple(verified)!r}; missing {missing!r}, unexpected {extra!r})",
             finding_id=missing[0] if missing else (extra[0] if extra else ""),
             reason="incomplete-findings")
+    if expected_finding_ids is None:
+        raise GraphFindingGuardError(ErrorCode.E_INPUT,
+            "phase exit refused: expected_finding_ids completeness binding is required",
+            reason="incomplete-findings")
+    if hitl_client is None:
+        raise GraphFindingGuardError(ErrorCode.E_INPUT,
+            "phase exit refused: hitl_client anchoring binding is required",
+            reason="missing-anchor-client")
     anchored = False
     if hitl_client is not None:
         assert approver is not None  # checked above

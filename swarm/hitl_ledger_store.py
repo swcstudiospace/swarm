@@ -503,6 +503,9 @@ class HitlLedgerStore:
     def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
         genesis_present = self._check_genesis_marker_locked()
         anchor = self._anchor_path
+        if records and not genesis_present:
+            raise HitlStoreCorruptError(f"{self.path}: genesis marker missing for a non-empty "
+                "chain (deleted genesis sidecar; truncation/rollback?)")
         if records:
             if not anchor.is_file():
                 raise HitlStoreCorruptError(f"{self.path}: head anchor missing (truncation or rewrite?)")
@@ -863,6 +866,11 @@ class HitlLedgerStore:
             answer_winner = next(
                 (r for r in records if r.kind == "answer" and r.item_id == item_id), None)
             if answer_winner is not None:
+                if answer_winner.answer != answer or answer_winner.approver != approver:
+                    raise HitlStoreError(ErrorCode.E_POLICY,
+                        f"item {item_id!r} already decided by approver "
+                        f"{answer_winner.approver!r} with a different answer/approver; "
+                        "a conflicting decision is refused, not silently accepted")
                 return _decision_from_record(answer_winner, already=True)
             latest_snap = next(
                 (r for r in reversed(records) if r.kind == "item" and r.item_id == item_id), None)
@@ -909,7 +917,8 @@ class HitlLedgerStore:
                 "migrate_ledger requires a valid migrator proof (approval_token for the migrator)")
         try:
             ids = [item.id for item in ledger.items]
-            invalid_ids = any(not i for i in ids) or len(set(ids)) != len(ids)
+            invalid_ids = any(not isinstance(i, str) or not i.strip() for i in ids) \
+                or len(set(ids)) != len(ids)
         except (AttributeError, TypeError) as exc:
             raise _input(f"ledger items must be HitlItem records ({exc})") from exc
         if not ids:

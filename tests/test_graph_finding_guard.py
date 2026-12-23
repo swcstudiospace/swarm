@@ -11,7 +11,10 @@ from swarm.graph_finding_guard import (
     sign_finding,
     verify_finding,
 )
-from swarm.hitl_ledger_store import AnswerRequest
+from swarm.hitl_ledger_store import AnswerRequest, HitlDecision, _attestation, _record_hash, approval_token
+
+_LEDGER_KEY = b"ledger-ephemeral-key-0123456789"
+_PROOF = approval_token(_LEDGER_KEY, "alice")
 
 # Ephemeral per-test keys: never production values, never the public dev key.
 _KEY = b"u10-ephemeral-key-0123456789ab"
@@ -25,11 +28,19 @@ def _finding(fid: str = "GQ-1") -> dict:
 def test_valid_signed_finding_exits_clean():
     signed = sign_finding(_finding(), key=_KEY)
     assert verify_finding(signed, key=_KEY)
-    receipt = require_phase_exit([signed], key=_KEY)
+    client = _FakeHitlClient()
+    receipt = require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice",
+                                 approver_proof=_PROOF, expected_finding_ids=("GQ-1",))
     assert receipt.verified_finding_ids == ("GQ-1",)
-    assert receipt.anchored is False
-    # Empty findings exit clean (vacuous); input was not mutated by signing.
-    assert require_phase_exit([], key=_KEY).verified_finding_ids == ()
+    assert receipt.anchored is True
+    # Bindings are required: forgetting either refuses the exit.
+    with pytest.raises(GraphFindingGuardError):
+        require_phase_exit([signed], key=_KEY)
+    with pytest.raises(GraphFindingGuardError):
+        require_phase_exit([signed], key=_KEY, hitl_client=_FakeHitlClient(),
+                           approver="alice", approver_proof=_PROOF)
+    assert require_phase_exit([], key=_KEY, hitl_client=_FakeHitlClient(), approver="alice",
+                              approver_proof=_PROOF, expected_finding_ids=()).verified_finding_ids == ()
 
 
 def test_signing_does_not_mutate_input_and_strips_old_sig():
@@ -87,24 +98,55 @@ def test_weak_or_missing_key_fails_closed(monkeypatch):
 def test_env_key_is_the_dedicated_concept(monkeypatch):
     monkeypatch.setenv("SWARM_GRAPH_FINDING_KEY", _KEY.decode())
     signed = sign_finding(_finding())
-    assert require_phase_exit([signed]).verified_finding_ids == ("GQ-1",)
+    assert require_phase_exit([signed], hitl_client=_FakeHitlClient(), approver="alice",
+                              approver_proof=_PROOF, expected_finding_ids=("GQ-1",)).verified_finding_ids == ("GQ-1",)
+
+
+class _FakeStore:
+    def __init__(self, client: "_FakeHitlClient") -> None:
+        self.client = client
+    def _key(self) -> bytes:
+        return _LEDGER_KEY
+    def get_answer(self, item_id: str):
+        return self.client.decisions.get(item_id)
 
 
 class _FakeHitlClient:
-    """Records AnswerRequest calls through the real HITL client seam shape."""
+    """Records AnswerRequest calls and returns a verifiable persisted decision."""
 
     def __init__(self) -> None:
         self.requests: list[AnswerRequest] = []
+        self.decisions: dict[str, HitlDecision] = {}
+        self.store = _FakeStore(self)
+        self._seq = 0
+        self._prev = "0" * 64
 
-    def record_answer(self, request: AnswerRequest) -> AnswerRequest:
+    def record_answer(self, request: AnswerRequest) -> HitlDecision:
         self.requests.append(request)
-        return request
+        existing = next((d for d in self.decisions.values()
+                           if d.idempotency_key == request.idempotency_key), None)
+        if existing is not None:
+            self.decisions[request.item_id] = existing
+            return existing
+        self._seq += 1
+        att_payload = {"kind": "answer", "idempotency_key": request.idempotency_key,
+                       "item_id": request.item_id, "answer": request.answer,
+                       "approver": request.approver}
+        att = _attestation(_LEDGER_KEY, request.approver.strip(), att_payload)
+        body = {"seq": self._seq, "prev_hash": self._prev, **att_payload, "attestation": att}
+        decision = HitlDecision(request.item_id, request.answer, request.approver,
+                                request.idempotency_key, self._seq, self._prev,
+                                _record_hash(body, _LEDGER_KEY))
+        self._prev = decision.hash
+        self.decisions[request.item_id] = decision
+        return decision
 
 
 def test_verified_findings_anchor_through_hitl_client_seam():
     signed = sign_finding(_finding(), key=_KEY)
     client = _FakeHitlClient()
-    receipt = require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice")
+    receipt = require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice",
+                                 approver_proof=_PROOF, expected_finding_ids=("GQ-1",))
     assert receipt.anchored is True
     assert len(client.requests) == 1
     request = client.requests[0]
@@ -153,7 +195,8 @@ def test_partial_anchoring_failure_names_anchored_ids():
     findings = [sign_finding(_finding("GQ-1"), key=_KEY), sign_finding(_finding("GQ-2"), key=_KEY)]
     client = _FailSecondClient()
     with pytest.raises(GraphFindingGuardError) as excinfo:
-        require_phase_exit(findings, key=_KEY, hitl_client=client, approver="alice")
+        require_phase_exit(findings, key=_KEY, hitl_client=client, approver="alice",
+                           approver_proof=_PROOF, expected_finding_ids=("GQ-1", "GQ-2"))
     assert excinfo.value.reason == "anchor-failed"
     assert excinfo.value.finding_id == "GQ-2"
     assert excinfo.value.anchored_finding_ids == ("GQ-1",)
@@ -181,7 +224,8 @@ class _StaleRecordClient(_FakeHitlClient):
 
 def test_empty_batch_is_never_anchored():
     client = _FakeHitlClient()
-    receipt = require_phase_exit([], key=_KEY, hitl_client=client, approver="alice")
+    receipt = require_phase_exit([], key=_KEY, hitl_client=client, approver="alice",
+                                 approver_proof=_PROOF, expected_finding_ids=())
     assert receipt.anchored is False
     assert client.requests == []
 
@@ -192,7 +236,8 @@ def test_unproven_anchor_outcomes_refuse_phase_exit():
     signed = sign_finding(_finding(), key=_KEY)
     for client in (_NoRecordClient(), _StaleRecordClient()):
         with pytest.raises(GraphFindingGuardError) as excinfo:
-            require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice")
+            require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice",
+                               approver_proof=_PROOF, expected_finding_ids=("GQ-1",))
         assert excinfo.value.reason == "anchor-failed"
         assert excinfo.value.finding_id == "GQ-1"
         assert excinfo.value.anchored_finding_ids == ()
@@ -223,7 +268,8 @@ def test_unbound_anchor_outcomes_are_not_proof():
     signed = sign_finding(_finding(), key=_KEY)
     for client in (_BareTrueClient(), _StatusStringClient(), _FlagOnlyClient()):
         with pytest.raises(GraphFindingGuardError) as excinfo:
-            require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice")
+            require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice",
+                               approver_proof=_PROOF, expected_finding_ids=("GQ-1",))
         assert excinfo.value.reason == "anchor-failed"
         assert excinfo.value.anchored_finding_ids == ()
 
@@ -257,7 +303,8 @@ def test_expected_ids_bind_completeness():
     with pytest.raises(GraphFindingGuardError) as excinfo:
         require_phase_exit(findings, key=_KEY, expected_finding_ids=("GQ-1",))
     assert excinfo.value.reason == "incomplete-findings"
-    receipt = require_phase_exit(findings, key=_KEY, expected_finding_ids=("GQ-2", "GQ-1"))
+    receipt = require_phase_exit(findings, key=_KEY, hitl_client=_FakeHitlClient(), approver="alice",
+                                 approver_proof=_PROOF, expected_finding_ids=("GQ-2", "GQ-1"))
     assert receipt.verified_finding_ids == ("GQ-1", "GQ-2")
 
 
@@ -266,7 +313,9 @@ def test_phase_and_repository_binding():
     # fields) refuse when the caller binds phase/repository.
     body = {"id": "GQ-1", "severity": "info", "summary": "s", "phase": "build", "repository": "swarm"}
     signed = sign_finding(body, key=_KEY)
-    receipt = require_phase_exit([signed], key=_KEY, phase="build", repository="swarm")
+    receipt = require_phase_exit([signed], key=_KEY, phase="build", repository="swarm",
+                                 hitl_client=_FakeHitlClient(), approver="alice",
+                                 approver_proof=_PROOF, expected_finding_ids=("GQ-1",))
     assert receipt.verified_finding_ids == ("GQ-1",)
     with pytest.raises(GraphFindingGuardError) as excinfo:
         require_phase_exit([signed], key=_KEY, phase="release")
@@ -288,8 +337,11 @@ def test_anchor_signed_finding_validates_approver_and_generates_proof():
             anchor_signed_finding(signed, client=client, approver=bad_approver, key=_KEY)
         assert excinfo.value.reason == "missing-approver"
     assert client.requests == []
-    anchor_signed_finding(signed, client=client, approver="alice", key=_KEY)
-    assert client.requests[0].approver_proof
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        anchor_signed_finding(signed, client=client, approver="alice", key=_KEY)
+    assert excinfo.value.reason == "bad-approver-proof"
+    anchor_signed_finding(signed, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
+    assert client.requests[0].approver_proof == _PROOF
     with pytest.raises(GraphFindingGuardError) as excinfo:
         anchor_signed_finding(signed, client=client, approver="alice",
                               approver_proof="bogus-proof", key=_KEY,
@@ -316,9 +368,9 @@ def test_idempotency_key_uses_full_signature_and_distinguishes_resigned():
         {"id": "GQ-1", "severity": "info", "summary": "changed"}, key=_KEY)
     assert first["sig"] != resigned["sig"]
     client = _FakeHitlClient()
-    anchor_signed_finding(first, client=client, approver="alice", key=_KEY)
-    anchor_signed_finding(resigned, client=client, approver="alice", key=_KEY)
-    anchor_signed_finding(first, client=client, approver="alice", key=_KEY)
+    anchor_signed_finding(first, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
+    anchor_signed_finding(resigned, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
+    anchor_signed_finding(first, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
     keys = [r.idempotency_key for r in client.requests]
     assert keys[0] == f"graph-finding:GQ-1:{first['sig']}"
     assert keys[1] == f"graph-finding:GQ-1:{resigned['sig']}"
@@ -349,6 +401,8 @@ def test_anchoring_with_separated_ledger_key(tmp_path):
     signed = sign_finding(_finding(), key=_KEY)
     client = _FakeHitlClient()
     receipt = require_phase_exit([signed], key=_KEY, hitl_client=client, approver="alice",
+                                 approver_proof=approval_token(ledger_key, "alice"),
+                                 expected_finding_ids=("GQ-1",),
                                  ledger_signing_key=ledger_key)
     assert receipt.anchored is True
     assert client.requests[0].approver_proof == approval_token(ledger_key, "alice")
