@@ -1,151 +1,38 @@
 {
-  "briefHash": "f9e299a2b5f044bf881410e4b2d6b5af2c32364fa01ba3a5bca073ced3bba418",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "f9e299a2b5f044bf881410e4b2d6b5af2c32364fa01ba3a5bca073ced3bba418",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 201,
-    "headSha": "298c7816381acdf06fffe5eea43c6d5aa27879ef",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 0.5,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
-      "openMinors": 3,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1.5,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "298c7816381acdf06fffe5eea43c6d5aa27879ef",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/foreign_dispatch.py ForeignReceiver: timeout_grace_s and _abandon_after_monotonic are dead - admission in receive() never reads the abandon time, contradicting the F-1 comment stating the worker",
-        "body": "swarm/foreign_dispatch.py ForeignReceiver: timeout_grace_s and _abandon_after_monotonic are dead - admission in receive() never reads the abandon time, contradicting the F-1 comment stating the worker blocks later dispatches only until the abandon time; the parameter has no effect and a permanently wedged capability bricks the receiver indefinitely.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "298c7816381acdf06fffe5eea43c6d5aa27879ef",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/foreign_dispatch.py _secret_bytes: a non-empty str secret containing a lone surrogate raises UnicodeEncodeError from encode('utf-8') instead of the intended SwarmError E_INPUT, on both the Forei",
-        "body": "swarm/foreign_dispatch.py _secret_bytes: a non-empty str secret containing a lone surrogate raises UnicodeEncodeError from encode('utf-8') instead of the intended SwarmError E_INPUT, on both the ForeignReceiver constructor and receive_signature paths.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "298c7816381acdf06fffe5eea43c6d5aa27879ef",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/foreign_dispatch.py _validate_receive_envelope/receive: source and operation have no length bound before _canonical_receive_message runs json.dumps().encode(); the MAX_CANONICAL_RECEIVE_BYTES ch",
-        "body": "swarm/foreign_dispatch.py _validate_receive_envelope/receive: source and operation have no length bound before _canonical_receive_message runs json.dumps().encode(); the MAX_CANONICAL_RECEIVE_BYTES check happens only after full encoding and after the payload freeze, so a known-source spoof with a huge operation string forces unbounded canonical-message allocation pre-auth/pre-policy despite the payload aggregate bounds.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "298c7816381acdf06fffe5eea43c6d5aa27879ef",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/foreign_dispatch.py"
-        },
-        "title": "Known-source envelopes are frozen and canonicalised before HMAC verification, so an unauthenticated network peer naming a valid source can force maximum-size payload processing on every call and enume",
-        "body": "Known-source envelopes are frozen and canonicalised before HMAC verification, so an unauthenticated network peer naming a valid source can force maximum-size payload processing on every call and enumerate valid sources from the error/timing difference.\n\nChain: 1. Attacker without any secret submits an envelope naming a guessed source. 2. For an unknown source the receiver refuses before freezing, but for a known source it runs _freeze_json_like over up to MAX_PAYLOAD_ELEMENTS/MAX_PAYLOAD_TOTAL_CHARS and builds the canonical JSON message (size-checked only after dumps) before comparing the HMAC. 3. An oversized/aliased payload therefore yields E-CONTRACT for a known source versus E-POLICY auth refusal for an unknown source, confirming valid source names. 4. Repeating maximum-bound payloads under a confirmed source saturates the receive-path CPU pre-authentication, delaying legitimate signed envelopes past their deadlines.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal in the diff itself: the _validate_receive_envelope docstring acknowledges a caller spoofing a known source can force one bounded freeze per call before signature verification with no in-process rate limit, and test_unknown_source_refused_before_payload_freeze confirms only unknown sources skip the freeze.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "298c7816381acdf06fffe5eea43c6d5aa27879ef",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/foreign_dispatch.py"
-        },
-        "title": "A capability that hangs bricks the receiver permanently: two-argument capabilities receive no cancellation event at all, and even cooperative-channel timeouts only set an abandon timestamp that admiss",
-        "body": "A capability that hangs bricks the receiver permanently: two-argument capabilities receive no cancellation event at all, and even cooperative-channel timeouts only set an abandon timestamp that admission never honours, so all later dispatches are refused E-CAPACITY until the zombie thread exits on its own.\n\nChain: 1. A validly signed envelope dispatches a capability that loops or blocks (triggerable by payload content, or a source trusted for one operation but not for availability). 2. The deadline passes, receive() sets the cancel event (never passed to two-argument capabilities) and records _abandon_after_monotonic. 3. Admission checks only whether the previous daemon worker is_alive() and never reads the abandon timestamp, so the timed-out worker blocks every subsequent receive with E-CAPACITY indefinitely. 4. One hung dispatch thus converts a bounded timeout into permanent denial of the foreign-dispatch service while the zombie keeps running.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal: _run passes cancel only when _accepts_cancel_argument binds three arguments, the timeout path writes _abandon_after_monotonic under the lock but no admission code reads it, and test_uncooperative_timeout_blocks_next_until_worker_exits asserts refusal persists after timeout_grace_s until actual worker exit.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "298c7816381acdf06fffe5eea43c6d5aa27879ef",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/foreign_dispatch.py"
-        },
-        "title": "Accepted envelopes have no nonce, invocation identifier, or seen-signature cache, so a captured validly signed envelope can be replayed verbatim until its deadline and the capability side effect execu",
-        "body": "Accepted envelopes have no nonce, invocation identifier, or seen-signature cache, so a captured validly signed envelope can be replayed verbatim until its deadline and the capability side effect executes again each time.\n\nChain: 1. Attacker captures one legitimate signed envelope (source, operation, payload, deadline, signature) in transit or from logs. 2. The HMAC covers only those replayable fields, with no single-use marker checked by ForeignReceiver.receive. 3. Re-submitting the identical envelope within the receiver horizon re-passes validation, authentication, policy, and deadline checks. 4. The capability is invoked again per replay, duplicating whatever state-changing operation (e.g. lane.attach/checkpoint.pair) the original dispatch performed, without the attacker ever knowing the secret.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second signal: RECEIVE_FIELDS is exactly {source, operation, payload, deadline, signature} with no nonce field permitted, and receive() contains no replay/seen-envelope state between authentication and dispatch.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 6 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 4 confidence 0.8"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -155,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "3 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -165,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -274,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1798042433893,
-    "signature": "59fbddef6f5059df746b9303fefbd6996e6f78a686fb3fb24fcc504fc276a850"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 0.5,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1.5,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 7,
-    "openNits": 1,
-    "minorDeduction": 2,
+    "openMajors": 0,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -316,34 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "swarm/foreign_dispatch.py|security|A capability that hangs bricks the receiver permanently: two-argument capabilities receive no cancellation event at all,",
-      "swarm/foreign_dispatch.py|security|Accepted envelopes have no nonce, invocation identifier, or seen-signature cache, so a captured validly signed envelope ",
-      "swarm/foreign_dispatch.py|security|Known-source envelopes are frozen and canonicalised before HMAC verification, so an unauthenticated network peer naming ",
-      "|correctness|swarm/foreign_dispatch.py ForeignReceiver: timeout_grace_s and _abandon_after_monotonic are dead - admission in receive(",
-      "|correctness|swarm/foreign_dispatch.py _secret_bytes: a non-empty str secret containing a lone surrogate raises UnicodeEncodeError fr",
-      "|correctness|swarm/foreign_dispatch.py _validate_receive_envelope/receive: source and operation have no length bound before _canonica"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "scripts/ts/orch_scorecard_v2.ts|correctness|process.exit() inside the try block: process.exit never returns in Node/Bun, but if passthrough() itself calls process.e",
-      "swarm/foreign_dispatch.py|correctness|Race on timeout discard: when the worker finishes just before the loop observes deadline expiry, the code clears _active",
-      "swarm/foreign_dispatch.py|runtime|_abandon_after_monotonic is written on timeout but never read anywhere: admission only checks active.is_alive(). The fie",
-      "swarm/foreign_dispatch.py|security|Deadline ordering leak: _validate_receive_envelope normalises the deadline (including ISO parsing) and raises ForeignEnv",
-      "swarm/foreign_dispatch.py|security|ForeignReceiver has no replay protection: the signed envelope contains no nonce, message id, or idempotency key, and rec",
-      "swarm/foreign_dispatch.py|security|One timed-out, uncooperative capability permanently blocks the shared receiver for all sources: admission is a single gl",
-      "swarm/foreign_dispatch.py|security|Unauthenticated CPU exhaustion via freeze-before-verify for a known source name: receive() looks up the secret by caller",
-      "swarm/foreign_dispatch.py|security|_freeze_json_like charges the aggregate character budget for int values using bit_length, but bit_length() on a bool-sub",
-      "tests/test_redact.py|test-quality|The linear-time guard is vacuous for fast runs: t_big < t_small*8 + 1.0 passes even under quadratic scaling when t_small"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -356,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -370,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -384,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-201-298c7816381a",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
