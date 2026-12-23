@@ -1,0 +1,342 @@
+{
+  "briefHash": "4cdc3efec62fd8a50a68f72e843ced7d56a0013992e41c969131293a3b77bd27",
+  "verdict": {
+    "briefHash": "4cdc3efec62fd8a50a68f72e843ced7d56a0013992e41c969131293a3b77bd27",
+    "repo": "swcstudiospace/swarm",
+    "pr": 189,
+    "headSha": "f17a9288089836f3bcfd06b15d455acf1dfb0b3d",
+    "round": 7,
+    "score": {
+      "score": 1.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 3,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "f17a9288089836f3bcfd06b15d455acf1dfb0b3d",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _recover_pending_locked/_check_recovery_target_locked: pending, record, head and init MACs bind only resolved path/seq/hashes with no incarnation or parent/boot identity, an",
+        "body": "swarm/hitl_ledger_store.py _recover_pending_locked/_check_recovery_target_locked: pending, record, head and init MACs bind only resolved path/seq/hashes with no incarnation or parent/boot identity, and recovery accepts lagging init/external anchors; a captured MAC-valid .pending plus its record from a previous incarnation at the same path (identical deterministic prefix) is re-anchored via _write_anchor_locked, resurrecting a rolled-back ANSWERED decision.",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "f17a9288089836f3bcfd06b15d455acf1dfb0b3d",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _recover_pending_locked torn-append branch truncates the file at pending start before _check_recovery_target_locked runs; a stale valid pending (e.g. seq 1/start 0) combined",
+        "body": "swarm/hitl_ledger_store.py _recover_pending_locked torn-append branch truncates the file at pending start before _check_recovery_target_locked runs; a stale valid pending (e.g. seq 1/start 0) combined with later corruption therefore destroys committed records before the external/init-ahead check can fail closed.",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "f17a9288089836f3bcfd06b15d455acf1dfb0b3d",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _bootstrap_locked/_write_head_locked/_check_external_anchor_locked: a crash after the local seq-0 .head write but before the external anchor write leaves an empty chain with",
+        "body": "swarm/hitl_ledger_store.py _bootstrap_locked/_write_head_locked/_check_external_anchor_locked: a crash after the local seq-0 .head write but before the external anchor write leaves an empty chain with a local sidecar and no external anchor, which _check_external_anchor_locked rejects as rollback, contradicting the bootstrap comment that this crash still verifies and bricking the empty store until manual sidecar deletion.",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "f17a9288089836f3bcfd06b15d455acf1dfb0b3d",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Replay of a captured MAC-valid .pending marker legitimises a record from a previous incarnation of the store at the same resolved path: _pending_mac binds only (purpose, store path string, seq, head, ",
+        "body": "Replay of a captured MAC-valid .pending marker legitimises a record from a previous incarnation of the store at the same resolved path: _pending_mac binds only (purpose, store path string, seq, head, prev_hash, start) with no incarnation/generation or parent dev+inode identity, the landed-record branch of _recover_pending_locked never verifies obj[start] against the record's actual offset in the current file, and _check_recovery_target_locked accepts merely lagging init/external anchors, so recovery re-MACs all anchors for the resurrected head as if appended through the new incarnation's API.\n\nChain: 1) In a previous incarnation at path P under the same signing key, a record N (e.g. an ANSWERED item snapshot or an answer) is appended; an attacker with store-directory write/watch access but no signing key archives the transient .pending file (present between the record write and anchor advance/clear) plus record N's line. 2) The store is reset and recreated at the same resolved path P with the same key (same _key() lowered identity) and the same deterministic migration recreates logically identical prefix records 1..N-1 with identical hashes/attestations and byte offsets, while the new .init/.head/external anchors lag at N-1 (plain reads would fail closed on that lag). 3) Attacker appends the archived record-N line to the new JSONL and plants the archived .pending. 4) Next locked read enters _recover_pending_locked: the pending MAC verifies because (store path, seq, head, prev_hash, start) are unchanged across incarnations, _parse accepts the transplanted record (canonical-hash and store-bound attestation unchanged for same path/key), and the landed branch matches on seq/head/prev_hash without checking the actual offset. 5) _check_recovery_target_locked passes because init/external anchors are only lagging at N-1, never ahead or divergent for target N. 6) _write_anchor_locked advances .init/.head/external to the resurrected head and clears the marker; _winners/ledger_view then fold the resurrected ANSWERED/answer record, gate() passes, and record_answer returns it as the already-recorded winner to the legitimate approver, masking the forgery.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: the landed-record branch of _recover_pending_locked never checks obj[start] against the record's actual offset in the current file and _pending_mac contains no incarnation or parent dev+inode term unlike _external_mac's parent binding, while _check_recovery_target_locked permits lagging anchors and _write_anchor_locked then re-MACs init/head/external anchors\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 7
+        },
+        "roundRaised": 7,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 4 confidence 0.75"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798045360821,
+    "signature": "6bc7dc4e5c8ace872f7ffe732f88f5fea6d19dd89f5e83004c5118232d2e2f81"
+  },
+  "panelScore": {
+    "score": 1.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 3,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 2.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 1,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (11 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/hitl_ledger_store.py|security|Replay of a captured MAC-valid .pending marker legitimises a record from a previous incarnation of the store at the same",
+      "|correctness|swarm/hitl_ledger_store.py _bootstrap_locked/_write_head_locked/_check_external_anchor_locked: a crash after the local s",
+      "|correctness|swarm/hitl_ledger_store.py _recover_pending_locked torn-append branch truncates the file at pending start before _check_",
+      "|correctness|swarm/hitl_ledger_store.py _recover_pending_locked/_check_recovery_target_locked: pending, record, head and init MACs bi"
+    ],
+    "incumbentOnly": [
+      "scripts/ts/orch_scorecard_v2.ts|correctness|The success path accepts any integer returned by passthrough() and calls process.exit(code) without the 0..255 bounds ch",
+      "swarm/hitl_ledger_store.py|correctness|approval_token()/approver_token()/migrator_token() HMAC with the signing key verbatim (only the approver is stripped), b",
+      "swarm/hitl_ledger_store.py|security|Cross-incarnation .pending replay resurrects a retired ANSWERED decision: _pending_mac, record hashes and attestations b",
+      "swarm/hitl_ledger_store.py|security|_pending_mac binds only the resolved path string, seq, head, prev_hash and start - no store incarnation/generation or pa"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-189-f17a92880898",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

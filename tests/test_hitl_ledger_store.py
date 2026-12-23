@@ -1129,3 +1129,58 @@ def test_divergent_valid_pending_does_not_let_chain_pass_silently(tmp_path: Path
     with pytest.raises(HitlStoreCorruptError):
         store.records()
     assert (tmp_path / "hitl.jsonl.pending").is_file()  # not silently cleared
+
+
+def test_mixed_case_padded_key_proofs_verify_end_to_end(tmp_path: Path):
+    # F-40: tokens minted with the same mixed-case/padded key given to the store must verify.
+    key = "  AbC9dEf0MixedCaseKey0123456789  "
+    path = tmp_path / "hitl.jsonl"
+    store = HitlLedgerStore(path, signing_key=key, authorized_approvers=_APPROVERS)
+    ledger = default_ledger()
+    migrator_payload = {"store": _store_id(path), "ledger_digest": _ledger_content_digest(ledger)}
+    assert store.migrate_ledger(
+        ledger, migrator="alice",
+        migrator_proof=migrator_token(key, "alice", payload=migrator_payload)) > 0
+    answer_payload = {"kind": "answer", "idempotency_key": "k-mixed", "item_id": "HITL-01",
+                      "answer": "yes", "approver": "alice", "store": _store_id(path)}
+    # str and bytes spellings of the same padded/mixed-case key mint identical proofs.
+    assert approval_token(key, "alice", payload=answer_payload) == \
+        approval_token(key.encode(), "alice", payload=answer_payload)
+    decision = store.record_answer(
+        "HITL-01", "yes", "alice", "k-mixed",
+        approver_proof=approval_token(key, "alice", payload=answer_payload))
+    assert not decision.already_recorded
+    assert store.get_answer("HITL-01") is not None
+
+
+def test_replayed_pending_from_previous_incarnation_not_legitimised(tmp_path: Path):
+    # F-41: a pending marker + record captured in a prior incarnation at the same
+    # path must not be re-anchored after reset + identical re-migration.
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "yes", "alice", "k-replay", approver_proof=_proof("alice"))
+    path = tmp_path / "hitl.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    ans = store.records()[-1]
+    start = sum(len(x) for x in lines[: ans.seq - 1])
+    store._atomic_write_json_locked(store._pending_path, {
+        "seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash, "start": start,
+        "mac": store._pending_mac(ans.seq, ans.hash, ans.prev_hash, start)})
+    captured_line = lines[-1]
+    captured_pending = (tmp_path / "hitl.jsonl.pending").read_bytes()
+    ext_path = store._external_anchor_path
+    for p in tmp_path.glob("hitl.jsonl*"):
+        p.unlink()
+    ext_path.unlink(missing_ok=True)
+    fresh = _store(tmp_path)
+    fresh.migrate_ledger(default_ledger())
+    anchors_before = {
+        p: p.read_bytes() for p in (
+            tmp_path / "hitl.jsonl.head", tmp_path / "hitl.jsonl.init", fresh._external_anchor_path)
+    }
+    with path.open("ab") as fh:
+        fh.write(captured_line)
+    (tmp_path / "hitl.jsonl.pending").write_bytes(captured_pending)
+    with pytest.raises(HitlStoreCorruptError):
+        fresh.records()
+    assert all(p.read_bytes() == b for p, b in anchors_before.items())

@@ -81,6 +81,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import stat as _stat
 import tempfile
 import threading
@@ -263,6 +264,9 @@ def approval_token(
     returns the legacy bare static HMAC, which stores no longer accept as a proof.
     """
     key = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
+    # Match HitlLedgerStore._key(): strip + lowercase, so a proof minted with the
+    # same mixed-case/padded key the store was given verifies (F-40).
+    key = key.strip().lower()
     if payload is None and expires_at is None:
         return _record_hash({"approver": approver.strip(), "purpose": purpose}, key)
     exp = int(time.time()) + _PROOF_TTL_SECONDS if expires_at is None else int(expires_at)
@@ -566,6 +570,10 @@ class HitlLedgerStore:
     @property
     def _init_path(self) -> Path:
         return self.path.with_name(self.path.name + ".init")
+
+    @property
+    def _generation_path(self) -> Path:
+        return self.path.with_name(self.path.name + ".gen")
 
     @property
     def _external_anchor_path(self) -> Path:
@@ -894,12 +902,59 @@ class HitlLedgerStore:
         self._write_init_marker_locked(record.seq, record.hash)
         self._write_head_locked(record.seq, record.hash)
 
+    def _generation_mac(self, generation: str) -> str:
+        return _record_hash(
+            {"purpose": "hitl-generation", "store": self._store_identity(), "gen": generation},
+            self._key())
+
+    def _generation_locked(self) -> str:
+        # Random per-incarnation identity, planted at bootstrap (lazily on first
+        # pending mint for pre-existing stores) and never rewritten in place, so
+        # a marker captured in a previous incarnation at this path cannot verify
+        # after the store is reset/recreated with fresh anchors (F-41).
+        gen_path = self._generation_path
+        if gen_path.is_file():
+            try:
+                obj = json.loads(gen_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HitlStoreCorruptError(f"{gen_path}: unreadable generation marker ({exc})") from exc
+            mac = obj.get("mac") if isinstance(obj, dict) else None
+            if (
+                not isinstance(obj, dict) or set(obj) != {"gen", "mac"}
+                or not isinstance(obj.get("gen"), str) or not obj["gen"]
+                or not _is_hex_digest(mac)
+                or not hmac.compare_digest(mac, self._generation_mac(obj["gen"]))
+            ):
+                raise HitlStoreCorruptError(f"{gen_path}: invalid generation marker (tampered?)")
+            return obj["gen"]
+        generation = secrets.token_hex(16)
+        self._atomic_write_json_locked(
+            gen_path, {"gen": generation, "mac": self._generation_mac(generation)})
+        return generation
+
     def _pending_mac(self, seq: int, head: str, prev_hash: str, start: int) -> str:
-        # Bound to this store's resolved path: a pending marker copied from a
-        # sibling store sharing key+prefix must not authorise an advance here.
+        # Bound to this store's resolved path, parent + data-file identity and
+        # incarnation generation: a marker copied from a sibling store, or
+        # captured in a previous incarnation of this store at the same path,
+        # must not authorise an advance here (F-41).
+        try:
+            parent_dev, parent_ino = self._parent_identity()
+        except OSError:
+            parent_dev = parent_ino = 0
+        try:
+            file_stat = os.stat(self.path)
+            file_dev, file_ino = file_stat.st_dev, file_stat.st_ino
+        except OSError:
+            file_dev = file_ino = 0
+        try:
+            generation = self._generation_locked()
+        except OSError:
+            generation = ""
         return _record_hash(
             {"purpose": "hitl-pending", "store": str(self.path.resolve()), "seq": seq, "head": head,
-             "prev_hash": prev_hash, "start": start}, self._key())
+             "prev_hash": prev_hash, "start": start, "parent_dev": parent_dev,
+             "parent_ino": parent_ino, "file_dev": file_dev, "file_ino": file_ino,
+             "gen": generation}, self._key())
 
     def _clear_pending_locked(self) -> None:
         try:
@@ -1079,9 +1134,29 @@ class HitlLedgerStore:
             fh.seek(obj["start"])
             fh.flush()
             os.fsync(fh.fileno())
+        actual_start = None
+        if len(records) >= obj["seq"]:
+            _lines = data.split(b"\n")[:-1]
+            actual_start = sum(len(line) + 1 for line in _lines[: obj["seq"] - 1])
         if len(records) == obj["seq"] and records[-1].hash == obj["head"] \
                 and records[-1].prev_hash == obj["prev_hash"]:
+            # The landed record must sit exactly at the marker's start offset in
+            # the current file, and init/external anchors may only lag at the
+            # previous head (or already be at the target) -- never older (F-41).
+            if actual_start != obj["start"]:
+                raise HitlStoreCorruptError(
+                    f"{self.path}: pending record offset desynchronised from pending append (tampered?)")
             self._check_recovery_target_locked(obj["seq"], obj["head"])
+            _allowed = {(obj["seq"] - 1, obj["prev_hash"]), (obj["seq"], obj["head"])}
+            _init = self._read_init_locked()
+            if _init is not None and (_init["seq"], _init["head"]) not in _allowed:
+                raise HitlStoreCorruptError(
+                    f"{self.path}: init marker lagging pending recovery target (rollback?)")
+            _raw_ext = self._read_external_anchor_raw_locked()
+            if _raw_ext is not None and _raw_ext["store"] == self._store_identity() \
+                    and (_raw_ext["seq"], _raw_ext["head"]) not in _allowed:
+                raise HitlStoreCorruptError(
+                    f"{self.path}: external anchor lagging pending recovery target (rollback?)")
             self._write_anchor_locked(records[-1])
         elif len(records) == obj["seq"] - 1 and (
                 (records and records[-1].hash == obj["prev_hash"])

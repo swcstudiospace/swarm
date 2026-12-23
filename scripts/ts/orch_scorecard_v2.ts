@@ -58,8 +58,10 @@ try {
   const code = passthrough("orch_scorecard_v2") as unknown;
   if (code === undefined || code === null) {
     process.exit(0);
-  } else if (Number.isInteger(code)) {
+  } else if (Number.isInteger(code) && (code as number) >= 0 && (code as number) <= 255) {
     process.exit(code as number);
+  } else if (Number.isInteger(code)) {
+    throw new Error(`passthrough returned out-of-range exit code: ${String(code)}`);
   } else {
     throw new Error(`passthrough returned non-integer exit code: ${String(code)}`);
   }

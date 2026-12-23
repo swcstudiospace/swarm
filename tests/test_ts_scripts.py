@@ -39,6 +39,18 @@ def test_ts_dry_run_json(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
+@pytest.mark.parametrize("code,expected", [(256, 2), (512, 2), (-1, 2), (3, 3), (0, 0)])
+def test_orch_scorecard_v2_rejects_out_of_range_passthrough_code(tmp_path, code, expected):
+    # F-42: out-of-0..255 passthrough codes must route through E-DEP, not truncate to success.
+    (tmp_path / "passthrough.ts").write_text(f"export function passthrough(): number {{ return {code}; }}\n")
+    shutil.copy(ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts", tmp_path / "orch_scorecard_v2.ts")
+    r = subprocess.run([BUN, str(tmp_path / "orch_scorecard_v2.ts")], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == expected, f"code={code} rc={r.returncode}\n{r.stderr[-800:]}\n{r.stdout[-400:]}"
+    if expected == 2:
+        assert json.loads(r.stderr)["error"]["code"] == "E-DEP"
+
+
+@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
 def test_ts_twin_without_git_on_path(tmp_path):
     env = {k: v for k, v in os.environ.items() if k != "SWARM_DIR"} | {"PATH": "/nonexistent"}
     r = subprocess.run([BUN, str(ROOT / "scripts" / "ts" / "req_lint.ts"), "--dry-run", "--json", "--root", str(tmp_path)],
