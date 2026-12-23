@@ -36,6 +36,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { userInfo } from 'node:os';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -47,21 +48,23 @@ import { fileURLToPath } from 'node:url';
 // Token handling: capture the caller token, then strip both token names
 // from this process's environment so no child (bendsql/python publisher)
 // or /proc/<pid>/environ reader inherits the shared secret.
-// F-1: expected secrets are read ONLY from operator-owned token files
-// (~/.continuum/*.token, or *_TOKEN_FILE overrides), never from the
-// invoker-supplied environment. A direct invoker can set every env pair
-// to equal strings; it cannot read the expected-secret files unless it
-// already holds the verifier/adapter credentials. Caller presentation
-// still arrives via CONTINUUM_BRIDGE_CALLER_* env (adapter forwards).
+// F-1/F-2: expected secrets are read ONLY from operator-owned token
+// files pinned to the passwd home (~/.continuum/*.token), never from
+// invoker-supplied environment (CONTINUUM_SECRETS_DIR, *_TOKEN_FILE and
+// HOME are all ignored for expected locations). A direct invoker can
+// set every env pair to equal strings; it cannot place expected files
+// in the operator's home unless it already holds those credentials.
+// Caller presentation still arrives via CONTINUUM_BRIDGE_CALLER_* env.
 function readSecretFile(p) { try { return readFileSync(p, 'utf8').trim(); } catch { return ''; } }
-const SECRETS_DIR = process.env.CONTINUUM_SECRETS_DIR || `${process.env.HOME}/.continuum`;
-const BRIDGE_TOKEN = readSecretFile(process.env.CONTINUUM_BRIDGE_TOKEN_FILE || `${SECRETS_DIR}/bridge.token`);
+const OPERATOR_HOME = (() => { try { return userInfo().homedir || ''; } catch { return ''; } })();
+const SECRETS_DIR = OPERATOR_HOME ? `${OPERATOR_HOME}/.continuum` : '';
+const BRIDGE_TOKEN = readSecretFile(`${SECRETS_DIR}/bridge.token`);
 const CALLER_TOKEN = process.env.CONTINUUM_BRIDGE_CALLER_TOKEN;
 // Per-tool seed tokens, likewise file-backed expected secrets.
 const TOOL_SEED_TOKENS = {
-  'swarm-phase-verifier': readSecretFile(process.env.CONTINUUM_PHASE_VERIFIER_TOKEN_FILE || `${SECRETS_DIR}/phase-verifier.token`),
-  'swarm-task-gate-verdicts': readSecretFile(process.env.CONTINUUM_TASK_VERDICT_TOKEN_FILE || `${SECRETS_DIR}/task-verdict.token`),
-  'swarm-ruling': readSecretFile(process.env.CONTINUUM_RULING_TOKEN_FILE || `${SECRETS_DIR}/ruling.token`),
+  'swarm-phase-verifier': readSecretFile(`${SECRETS_DIR}/phase-verifier.token`),
+  'swarm-task-gate-verdicts': readSecretFile(`${SECRETS_DIR}/task-verdict.token`),
+  'swarm-ruling': readSecretFile(`${SECRETS_DIR}/ruling.token`),
 };
 const TOOL_CALLER_TOKENS = {
   'swarm-phase-verifier': process.env.CONTINUUM_BRIDGE_CALLER_PHASE_VERIFIER_TOKEN,
@@ -565,10 +568,10 @@ function seedReceipt(receiptId, tool, outcome, detail, correlation = '') {
   if (!receiptId || !detail) throw new Error('seed-receipt: receipt_id and detail required');
   // Insert-only (F-1/F-11): never DELETE+replace an existing receipt; an
   // identical replay is a no-op, a conflicting one is refused.
-  const existing = sqlRows(`SELECT tool, outcome, detail FROM continuum_receipts WHERE receipt_id = ${lit(receiptId)}`);
+  const existing = sqlRows(`SELECT tool, outcome, detail, correlation_id FROM continuum_receipts WHERE receipt_id = ${lit(receiptId)}`);
   if (existing.length) {
-    const [t, o, d] = existing[0];
-    if (t === tool && o === outcome && d === detail) return;
+    const [t, o, d, c] = existing[0];
+    if (t === tool && o === outcome && d === detail && (c ?? '') === (correlation ?? '')) return;
     throw new Error(`seed-receipt: receipt '${receiptId}' already exists with different contents`);
   }
   sql(`INSERT INTO continuum_receipts (receipt_id, ts, correlation_id, caller, tool, outcome, detail) VALUES (${lit(receiptId)}, ${lit(now())}, ${lit(correlation)}, ${lit(TOOL_CALLERS[tool])}, ${lit(tool)}, ${lit(outcome)}, ${lit(detail)})`);

@@ -26,6 +26,7 @@ is printed.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -200,8 +201,50 @@ def receipts_ok(node_id: str) -> bool:
                 return False
             if not prefix and not any(rid.endswith(d[:32]) for d in digests):
                 return False
-        if tool == "swarm-task-gate-verdicts" and not re.search(r"[0-9a-f]{64}", detail or ""):
-            return False
+            # F-5: repeat bridge template checks: exact adapter template
+            # naming THIS subject and THIS correlation, id recomputed
+            # from the template digest (not any cited 64-hex).
+            tmpl = re.match(r"^swarm phase verifier digest ([0-9a-f]{64}) \(64-hex\); phase (.+?); correlation (.+?); verdict (\S+)(?:;.*)?$", detail or "")
+            if not tmpl:
+                return False
+            if tmpl.group(2) not in (subject_raw, subject_san):
+                return False
+            if tmpl.group(3) != correlation:
+                return False
+            if prefix and rid != expected_prefix + tmpl.group(1)[:32]:
+                return False
+        if tool == "swarm-task-gate-verdicts":
+            det = detail or ""
+            if prefix:
+                # F-5: repeat bridge episode binding: correlation token,
+                # transition/verdicts_since/attempt/rework_loops, and
+                # receipt-id recomputation from the cited digests.
+                if not _delimited(det, correlation):
+                    return False
+                bind = re.search(r"transition ([^;]+); verdicts_since ([^;]+); attempt ([^;]+); rework_loops (\S+)", det)
+                if not bind:
+                    return False
+                binding = (f"transition {bind.group(1)}; verdicts_since "
+                           f"{bind.group(2)}; attempt {bind.group(3)}; "
+                           f"rework_loops {bind.group(4)}")
+                seed = None
+                app = re.search(r"envelope digests: ([0-9a-f]{64}(?:, [0-9a-f]{64})*)", det)
+                if det.startswith("signed gate verdict envelopes"):
+                    if not app:
+                        return False
+                    seed = f"{','.join(app.group(1).split(', '))};{binding}"
+                else:
+                    done = re.search(r"verdict envelope digests: ([0-9a-f]{64}(?:, [0-9a-f]{64})*)", det)
+                    if not done:
+                        return False
+                    res = re.search(r"; recorded result digest ([0-9a-f]{64})", det)
+                    seed = (f"verdict envelope digests: {done.group(1)};"
+                            f"{binding}" + (f";recorded result digest {res.group(1)}" if res else ""))
+                short = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
+                if rid != expected_prefix + short:
+                    return False
+            elif not re.search(r"[0-9a-f]{64}", det):
+                return False
     # Approval evidence_refs: same binding as bridge resolveApprovalForNode.
     for idx, r in enumerate(ledger_rows):
         if len(r) < 3 or r[1] not in ("GATE_APPROVE", "RESUME", "REPROPOSE", "ACTIVATE"):

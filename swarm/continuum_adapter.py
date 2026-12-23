@@ -633,6 +633,21 @@ def _bridge(args: list[str], timeout: int = 60) -> tuple[int, dict, str]:
             return v
         return ""  # F-1/F-6: env caller token only; never read expected-secret token files
     env.pop("CONTINUUM_BRIDGE_TOKEN", None)
+    # F-2: never forward invoker-controlled expected-secret LOCATIONS;
+    # the bridge pins them to the operator's passwd home. Strip every
+    # location override so a caller cannot point the expected files at
+    # files it wrote (HOME is likewise reset to the passwd home).
+    for _n in ("CONTINUUM_SECRETS_DIR", "CONTINUUM_BRIDGE_TOKEN_FILE",
+               "CONTINUUM_PHASE_VERIFIER_TOKEN_FILE",
+               "CONTINUUM_TASK_VERDICT_TOKEN_FILE",
+               "CONTINUUM_RULING_TOKEN_FILE",
+               "CONTINUUM_OWNER_TOKEN_FILE"):
+        env.pop(_n, None)
+    try:
+        import pwd as _pwd
+        env["HOME"] = _pwd.getpwuid(os.getuid()).pw_dir
+    except Exception:
+        pass
     for _n in _TOOL_TOKEN_ENVS:
         env.pop(_n, None)
     caller = _caller_token("CONTINUUM_BRIDGE_CALLER_TOKEN", "CONTINUUM_BRIDGE_TOKEN")
@@ -812,6 +827,59 @@ def board(prefix: str) -> list[dict]:
     return payload.get("results", [])
 
 
+def _drive_land_bound(node_id: str, receipt_id: str) -> bool:
+    """F-3: direct LAND must bind to the CURRENT episode exactly as the
+    mirrors do — the committed phase row's verifier_digest (phases) or
+    the current transition's verified envelope digests / verdicts_since
+    / attempt binding (tasks) — never merely a self-consistent receipt
+    minted for an earlier episode of the same node/correlation."""
+    _g, _, _seg = str(node_id).partition("/")
+    _desan = lambda s: re.sub(r"-([0-9a-f]{4})-",
+                              lambda m: chr(int(m.group(1), 16)), s or "")
+    _is_phase = _g.startswith("swarm-phases-")
+    _is_task = _g.startswith("swarm-tasks-")
+    if not (_is_phase or _is_task):
+        return _land_receipt_resolves(receipt_id, node_id)
+    _corr_san = _g[len("swarm-phases-"):] if _is_phase else _g[len("swarm-tasks-"):]
+    _corr, _subj = _desan(_corr_san), _desan(re.sub(r"^(phase|task)-", "", _seg))
+    db = _swarm_dir() / "tasks.db"
+    try:
+        if _is_phase:
+            cur = _reread_phase_row(db, {"phase_id": _subj,
+                                         "correlation_id": _corr})
+            if cur is None:
+                return False
+            digest = (_evidence_of(cur)).get("verifier_digest")
+            if not _valid_digest(digest):
+                return False
+            exp, _d = _phase_receipt(cur, str(digest))
+            if receipt_id != exp:
+                return False
+            lr = _phase_land_receipt(receipt_id, _corr, node_id)
+            return lr is not None and str(digest) in str(lr.get("detail") or "")
+        cur = _reread_task_row(db, {"task_id": _subj,
+                                    "correlation_id": _corr})
+        if cur is None:
+            return False
+        conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT from_state FROM transitions WHERE task_id=? "
+                "ORDER BY id DESC LIMIT 1", (_subj,)).fetchone()
+        finally:
+            conn.close()
+        if not row or not row[0]:
+            return False
+        got = _task_receipt_with_digests(cur, None, db, {"state": row[0]})
+        if got is None:
+            return False
+        exp, _detail, digests = got
+        return receipt_id == exp and _task_land_receipt_ok(
+            receipt_id, digests, _corr, node_id)
+    except Exception:
+        return False
+
+
 def drive_event(node_id: str, title: str, owner: str,
                 event_dict: dict) -> dict:
     """Drive one raw kernel event on a node (scenario / operator use).
@@ -844,7 +912,7 @@ def drive_event(node_id: str, title: str, owner: str,
     if _t == "LAND":
         _ref = str(event_dict.get("evidenceRef") or "")
         _rid = _ref[len("ledger://receipts/"):] if _ref.startswith("ledger://receipts/") else ""
-        if not _rid or not _land_receipt_resolves(_rid, node_id):
+        if not _rid or not _drive_land_bound(node_id, _rid):
             return {"refused": True, "why": "LAND refused: evidenceRef ledger receipt required"}
     if _t == "REPROPOSE":
         _st = node_state(node_id)
@@ -1080,11 +1148,13 @@ def _replay_store_candidates(entry: dict,
     env_store = os.environ.get("SWARM_CONTINUUM_TRUSTED_STORE") or ""
     if env_store:
         raw.append(Path(env_store).expanduser())
-    raw.append(_swarm_dir() / "tasks.db")
+    # F-4: never trust _swarm_dir()/tasks.db beside the outbox (the
+    # normal deployment has outbox_dir == swarm dir, so that DB is in
+    # the attacker-writable home); only an operator-configured
+    # SWARM_CONTINUUM_TRUSTED_STORE outside the outbox home counts.
     ob = Path(outbox_dir) if outbox_dir else _swarm_dir()
     try:
         ob_res = ob.resolve()
-        sw_res = _swarm_dir().resolve()
     except Exception:
         return raw
     out: list[Path] = []
@@ -1094,7 +1164,7 @@ def _replay_store_candidates(entry: dict,
         except Exception:
             cr = cand
         inside_ob = cr == ob_res or ob_res in cr.parents
-        if inside_ob and not (ob_res == sw_res and cr == sw_res / "tasks.db"):
+        if inside_ob:
             continue
         if cr not in out:
             out.append(cr)
@@ -1415,6 +1485,30 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                     return {"mirrored": False, "refused": True,
                             "retryable": True, "why": why,
                             "node_id": node, "driven": driven}
+            elif event["type"] in ("REPROPOSE", "ACTIVATE"):
+                # F-1: rework re-entry from a gated-origin hold needs the
+                # resolving approvalRef attached (bridge refused bare
+                # REPROPOSE/ACTIVATE there, non-retryably, stranding the
+                # node). Attach an unconsumed marker when presented; from
+                # a gated hold with none, refuse retryably so replay can
+                # succeed once evidence is recorded in the committed row.
+                approval_marker = _phase_approval_marker(
+                    from_row, to_row, ruling_ref, exclude=consumed_approvals)
+                if approval_marker and ruling_note and approval_marker != ruling_note \
+                        and ruling_note not in consumed_approvals:
+                    approval_marker = ruling_note
+                if not approval_marker:
+                    _st = node_state(node)
+                    if _st.get("hold_origin") == "gated" \
+                            or _st.get("gated_unapproved_repropose"):
+                        why = (f"{event['type']} refused: no unconsumed "
+                               f"approval/ruling evidence for gated-origin "
+                               f"rework re-entry")
+                        _adapter_log({"kind": "gate_refusal", "node_id": node,
+                                      "why": why}, outbox_dir)
+                        return {"mirrored": False, "refused": True,
+                                "retryable": True, "why": why,
+                                "node_id": node, "driven": driven}
             if approval_marker:
                 event = {**event, "approvalRef": approval_marker}
             if event["type"] == "RESUME" and ruling_note:
@@ -1422,10 +1516,11 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
             result = _bridge_step(node, title, OWNER_PHASE, event)
             driven.append({"event": event["type"], "result": result})
             if result.get("refused"):
-                # F-4: a step refusal on an approval-bearing event is a
-                # retryable gate refusal, never a burned (dropped) entry.
+                # F-4/F-1: refusal on approval-bearing/gated-rework event
+                # is retryable, never a burned (dropped) entry.
                 return {"mirrored": False, "refused": True,
-                        **({"retryable": True} if approval_marker else {}),
+                        **({"retryable": True} if approval_marker
+                           or event["type"] in ("REPROPOSE", "ACTIVATE") else {}),
                         "why": result.get("why", ""),
                         "node_id": node, "driven": driven}
             if approval_marker:
@@ -1788,6 +1883,24 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                     return {"mirrored": False, "refused": True,
                             "retryable": True, "why": why,
                             "node_id": node, "driven": driven}
+            elif event["type"] in ("REPROPOSE", "ACTIVATE"):
+                # F-1: as for phases — attach the resolving approval for
+                # gated-origin rework, else retryable refusal (never a
+                # bare bridge refusal the outbox flush would drop).
+                task_marker = _task_approval_marker(
+                    before, after, exclude=consumed_task_approvals)
+                if not task_marker:
+                    _st = node_state(node)
+                    if _st.get("hold_origin") == "gated" \
+                            or _st.get("gated_unapproved_repropose"):
+                        why = (f"{event['type']} refused: no unconsumed "
+                               f"approval/ruling evidence for gated-origin "
+                               f"rework re-entry")
+                        _adapter_log({"kind": "gate_refusal", "node_id": node,
+                                      "why": why}, outbox_dir)
+                        return {"mirrored": False, "refused": True,
+                                "retryable": True, "why": why,
+                                "node_id": node, "driven": driven}
             if task_marker:
                 event = {**event, "approvalRef": task_marker}
             result = _bridge_step(node, title, OWNER_TASK, event)
@@ -1797,7 +1910,8 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
             driven.append({"event": event["type"], "result": result})
             if result.get("refused"):
                 return {"mirrored": False, "refused": True,
-                        **({"retryable": True} if task_marker else {}),
+                        **({"retryable": True} if task_marker
+                           or event["type"] in ("REPROPOSE", "ACTIVATE") else {}),
                         "why": result.get("why", ""),
                         "node_id": node, "driven": driven}
             state = _state_after_step(result, node) or state
