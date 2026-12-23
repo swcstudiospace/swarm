@@ -569,9 +569,9 @@ def validate_registry(registry: dict[str, Any] | None = None) -> None:
             raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row {task} is not a mapping", table="mapping")
         if task not in task_states:
             raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row names unknown task state {task!r}", table="mapping")
-        if row.get("run") not in run_states:
+        if not isinstance(row.get("run"), str) or row.get("run") not in run_states:
             raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row {task} names unknown run state {row.get('run')!r}", table="mapping")
-        if row.get("stage") not in stage_states:
+        if not isinstance(row.get("stage"), str) or row.get("stage") not in stage_states:
             raise SwarmError(ErrorCode.E_CONTRACT, f"mapping row {task} names unknown stage {row.get('stage')!r}", table="mapping")
     for combo in mapping.get("impossible") or []:
         if len(combo) != 4 or combo[0] not in task_states or combo[1] not in run_states or combo[2] not in stage_states:
@@ -653,7 +653,7 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
                            gate_ref: str | None = None,
                            evidence: Any = None,
                            wait_kind: str | None = None,
-                           attempt: Any = None) -> dict[str, Any]:
+                           attempt: Any = None, episode: Any = None) -> dict[str, Any]:
     """Build one F1 transition event. ``frm=None`` is an entry event
     (creation, not a transition — the fsm.py convention). The event
     pins the table's ``(version, digest)`` from the registry so a
@@ -686,6 +686,8 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
         ev["wait_kind"] = wait_kind
     if attempt is not None:
         ev["attempt"] = attempt
+    if episode is not None:
+        ev["episode"] = episode
     return ev
 
 
@@ -755,19 +757,17 @@ def _load_wait_kind_key() -> bytes:
                     except (OSError, ValueError):
                         key = b""
                     if len(key) >= 16:
-                        # Pre-existing file: only trusted when pinned by
-                        # fingerprint (SWARM_WAIT_KIND_KEY_FINGERPRINT =
-                        # sha256 hex of the key), so a same-uid step that
-                        # plants wait-kind.key before first load cannot
-                        # choose a known shared key. A key this process
-                        # created via O_EXCL above is trusted without pin.
+                        # Racer loser (or later process): converge on the
+                        # O_EXCL-created key after the 0600/ownership checks
+                        # above. A supplied fingerprint pin, when present,
+                        # must still match.
                         pin = (os.environ.get("SWARM_WAIT_KIND_KEY_FINGERPRINT") or "").strip().lower()
                         actual = hashlib.sha256(key).hexdigest()
-                        if not pin or not hmac.compare_digest(actual, pin):
+                        if pin and not hmac.compare_digest(actual, pin):
                             raise SwarmError(ErrorCode.E_CONTRACT,
-                                             "pre-existing wait-kind key file is not pinned by "
+                                             "pre-existing wait-kind key file does not match "
                                              "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key); "
-                                             "refusing to trust an unpinned key file")
+                                             "refusing to trust it")
                         _WAIT_KIND_KEY = key
                         return key
                     time.sleep(0.02)
@@ -925,7 +925,7 @@ def _mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None
             raise SwarmError(ErrorCode.E_INPUT, "evidence verifier_digest must be 64 hex chars")
         dig = str(verifier_digest).strip().removeprefix("sha256:").lower()
         _actual = _bounded_file_digest(path) if path else None
-        if _actual is not None and _actual != dig:
+        if _actual is None or _actual != dig:
             raise SwarmError(ErrorCode.E_INPUT, "evidence verifier_digest does not match the file at path; refusing to mint")
     else:
         dig_or_none = _bounded_file_digest(path)
@@ -1154,6 +1154,11 @@ def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     ev_att = ev.get("attempt")
     if ev_att is not None and ev_att != att:
         return False
+    # Bind to the current episode carried in the event (when present):
+    # a proof minted for an earlier waiting episode must not replay.
+    ev_ep = ev.get("episode")
+    if ev_ep is not None and ev_ep != episode:
+        return False
     try:
         expected = _wait_kind_digest(entity.get("id"), ev.get("event"), required,
                                      issued_at=issued, nonce=nonce, episode=episode, attempt=att)
@@ -1303,7 +1308,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                     gate_ref: str | None = None,
                     evidence: Any = None,
                     wait_kind: str | None = None,
-                    attempt: Any = None,
+                    attempt: Any = None, episode: Any = None,
                     root: str | Path | None = None, state_dir: str | Path | None = None) -> dict[str, Any] | None:
     """Build, validate and emit one F1 transition event. Sink/registry
     build failures are fail-open (counted, ``None`` returned), but a
@@ -1324,7 +1329,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                                     frm=frm, to=to, event=event, graph_id=graph_id,
                                     correlation_id=correlation_id, guards=guards,
                                     ledger_key=_ledger_key(root, state_dir), gate_ref=gate_ref,
-                                    evidence=evidence, wait_kind=wait_kind, attempt=attempt)
+                                    evidence=evidence, wait_kind=wait_kind, attempt=attempt, episode=episode)
     except Exception:  # noqa: BLE001 - build failures are fail-open (legacy contract):
         _dropped += 1  # emission must never break the caller's transition; counted.
         return None  # Guarded callers pre-validate (workbook) or rely on validate below.

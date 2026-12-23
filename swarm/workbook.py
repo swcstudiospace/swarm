@@ -84,10 +84,6 @@ def transition(step_state_from: str, to: str, *, gate_ref: Any = None, entity_id
         # Preferred: same signed attestation as the real emit path.
         # entity_id/attempt may be omitted when the envelope itself
         # carries them (payload entity_id, attempt default 0).
-        # Compatibility: a legacy non-empty string gate_ref (the
-        # pre-envelope contract) is still accepted when no signed
-        # envelope is supplied, so existing callers do not break;
-        # new callers should pass the signed attestation dict.
         if isinstance(gate_ref, dict):
             from . import loop_contract as _lc_gate
 
@@ -103,7 +99,7 @@ def transition(step_state_from: str, to: str, *, gate_ref: Any = None, entity_id
                     ErrorCode.E_CONTRACT,
                     f"workbook step {step_state_from} -> waived-by-gate requires a gate ref: a signed gate-verdict attestation",
                 )
-        elif not (isinstance(gate_ref, str) and gate_ref.strip()):
+        else:
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"workbook step {step_state_from} -> waived-by-gate requires a gate ref: a signed gate-verdict attestation bound to entity_id",
@@ -345,8 +341,7 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
         entry = merged[key]
         state = entry.get("state")
         if (key in before_states and before_states.get(key) == state
-                and key not in result_keys
-                and (attempt is None or before_attempts.get(key) == attempt)):
+                and key not in result_keys):
             continue  # not re-submitted by this result: keep the recorded verdict.
             # A step re-submitted in this result (even at the same state) is
             # re-attested below: fresh evidence/gate + current attempt.

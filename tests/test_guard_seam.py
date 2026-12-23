@@ -588,3 +588,52 @@ def test_f76_f78_f79_f80_f81_round8_regressions(monkeypatch):
             loop_contract._load_wait_kind_key()
     finally:
         loop_contract._WAIT_KIND_KEY = orig
+
+
+def test_round1_f1_f6_regressions(tmp_path, monkeypatch):
+    import copy, os
+    from swarm import workbook as _wb
+    # F-1: supplied verifier_digest fail-opens when path is un-digestible.
+    with pytest.raises(SwarmError):
+        loop_contract._mint_evidence_attestation("s1", "/dev/zero", verifier_digest="ab" * 32, attempt=0)
+    with pytest.raises(SwarmError):
+        loop_contract._mint_evidence_attestation("s1", str(tmp_path / "missing"), verifier_digest="ab" * 32, attempt=0)
+    # F-5: unhashable mapping run/stage -> SwarmError, not bare TypeError.
+    crafted = copy.deepcopy(loop_contract.load_registry())
+    _task = next(iter(crafted["mapping"]["rows"]))
+    crafted["mapping"]["rows"][_task]["run"] = []
+    with pytest.raises(SwarmError):
+        loop_contract.validate_registry(crafted)
+    crafted["mapping"]["rows"][_task]["run"] = crafted["mapping"]["rows"][_task]["stage"]
+    crafted["mapping"]["rows"][_task]["stage"] = {}
+    with pytest.raises(SwarmError):
+        loop_contract.validate_registry(crafted)
+    # F-3: proof from earlier episode cannot replay into a later episode.
+    proof = loop_contract._mint_wait_kind_proof("r1", "deps_satisfied", "dependency", episode=1, attempt=0)
+    loop_contract.validate_event(loop_contract.build_transition_event(
+        table="swarm.lifecycle", entity_kind="run", entity_id="r1", frm="waiting", to="queued",
+        event="deps_satisfied", wait_kind="dependency", attempt=0, episode=1, evidence=proof))
+    with pytest.raises(SwarmError):
+        loop_contract.validate_event(loop_contract.build_transition_event(
+            table="swarm.lifecycle", entity_kind="run", entity_id="r1", frm="waiting", to="queued",
+            event="deps_satisfied", wait_kind="dependency", attempt=0, episode=2, evidence=proof))
+    # F-4: racer loser converges on pre-existing 0600 key without a pin.
+    kf = tmp_path / "wait-kind.key"
+    kf.write_text("cd" * 32)
+    os.chmod(kf, 0o600)
+    monkeypatch.setenv("SWARM_WAIT_KIND_KEY_FILE", str(kf))
+    monkeypatch.delenv("SWARM_WAIT_KIND_KEY", raising=False)
+    monkeypatch.delenv("SWARM_WAIT_KIND_KEY_FINGERPRINT", raising=False)
+    orig = loop_contract._WAIT_KIND_KEY
+    try:
+        loop_contract._WAIT_KIND_KEY = None
+        assert loop_contract._load_wait_kind_key() == bytes.fromhex("cd" * 32)
+    finally:
+        loop_contract._WAIT_KIND_KEY = orig
+    # F-6: legacy string gate_ref no longer waives via workbook.transition.
+    with pytest.raises(SwarmError):
+        _wb.transition("active", "waived-by-gate", gate_ref="quality")
+    # F-2: unrelated delta with task attempt does not re-attest legacy recorded step.
+    recorded = {"d" * 8 + ":s1": {"step_id": "s1", "state": "check-passed", "evidence": "legacy", "digest": "d" * 8, "guards": []}}
+    merged = _wb.validate_workbook_steps([{"step_id": "s2", "state": "started"}], recorded, digest="d" * 8, attempt=5)
+    assert merged["d" * 8 + ":s1"]["state"] == "check-passed"

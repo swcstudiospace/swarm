@@ -737,6 +737,7 @@ class Telemetry:
                           episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
                       if before is RunState.WAITING and current_kind else None),
             attempt=run.attempt,
+            episode=getattr(run, "wait_episode", 0),
             root=self.root,
         )
         run.state = after
