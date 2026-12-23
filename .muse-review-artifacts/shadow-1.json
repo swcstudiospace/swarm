@@ -1,177 +1,38 @@
 {
-  "briefHash": "0a5d1170c167161b226b8234aa5ce9e8691f896ee4bf9c5e6fd744a3f4c63ebc",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "0a5d1170c167161b226b8234aa5ce9e8691f896ee4bf9c5e6fd744a3f4c63ebc",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 220,
-    "headSha": "9a463d34bc215a31ff46ff6727f01d841150f0f2",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 7,
-      "openMinors": 1,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 0.5,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 220,
-        "headSha": "9a463d34bc215a31ff46ff6727f01d841150f0f2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "tests/test_phoenix_route_diff.py _cfg_parse: after the all/any/not argument loop it consumes the closing ')' with j=min(j+1,len(tokens)) and then raises ValueError if j>=len(tokens) or tokens[j]!=')',",
-        "body": "tests/test_phoenix_route_diff.py _cfg_parse: after the all/any/not argument loop it consumes the closing ')' with j=min(j+1,len(tokens)) and then raises ValueError if j>=len(tokens) or tokens[j]!=')', so every compound cfg (any(not(test),test), all(test,unix), not(test)) raises instead of returning a value; _rust_production therefore raises unparseable-cfg AssertionError and _cfg_provably_false returns False, breaking the file's own cfg tests and any inventory of a file using compound cfg.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 220,
-        "headSha": "9a463d34bc215a31ff46ff6727f01d841150f0f2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "tests/test_phoenix_route_diff.py phoenix_routes: _ROUTE_MACROS omits the Phoenix Router head/options/trace/connect verb macros, and the unknown-bare-call check only fires for a quoted argument on the ",
-        "body": "tests/test_phoenix_route_diff.py phoenix_routes: _ROUTE_MACROS omits the Phoenix Router head/options/trace/connect verb macros, and the unknown-bare-call check only fires for a quoted argument on the same line as the macro name; a multiline parenthesized call such as head( newline '/admin', C, :x ) sets no verb/pending state and matches no bare-call or lib defmacro check, yet registers a Phoenix route that is never inventoried.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 220,
-        "headSha": "9a463d34bc215a31ff46ff6727f01d841150f0f2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "tests/test_phoenix_route_diff.py phoenix_routes: @before_compile/@after_compile/@on_definition are banned only in router_code_all, not in endpoint_code_all; an endpoint @before_compile Helper whose __",
-        "body": "tests/test_phoenix_route_diff.py phoenix_routes: @before_compile/@after_compile/@on_definition are banned only in router_code_all, not in endpoint_code_all; an endpoint @before_compile Helper whose __before_compile__ quotes a plug or socket is missed by the endpoint use/import checks and by the defmacro-name scan (which searches for __before_compile__, not @before_compile), hiding endpoint plugs/sockets exactly as the router-side fix was meant to prevent.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 220,
-        "headSha": "9a463d34bc215a31ff46ff6727f01d841150f0f2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "tests/test_phoenix_route_diff.py phoenix_routes endpoint socket handling: _extract_quoted(raw) is called with no start offset, unlike verb handling which passes verb.end(), so it returns the first quo",
-        "body": "tests/test_phoenix_route_diff.py phoenix_routes endpoint socket handling: _extract_quoted(raw) is called with no start offset, unlike verb handling which passes verb.end(), so it returns the first quoted string on the whole raw line; a line such as x='/socket'; socket '/evil',Y inventories WS /socket while Phoenix serves /evil.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 220,
-        "headSha": "9a463d34bc215a31ff46ff6727f01d841150f0f2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "elixir/swarm_control/test/nif_lifecycle_test.exs start_owner/1 uses start_supervised! with the default NativeLifecycle child id and never stops the owner, but the starter-contract test starts it four ",
-        "body": "elixir/swarm_control/test/nif_lifecycle_test.exs start_owner/1 uses start_supervised! with the default NativeLifecycle child id and never stops the owner, but the starter-contract test starts it four times in one test (for loop plus final assertion) and the error-surfaces test starts it twice; later starts collide on the same child id (already_started or the first owner), so the later starter shapes are not exercised as asserted.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 220,
-        "headSha": "9a463d34bc215a31ff46ff6727f01d841150f0f2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "scripts/ts/orch_scorecard_v2.ts: process.exit(Number.isInteger(code) ? code : 2) accepts negative and >255 integers from passthrough(); Unix exit status truncates to 8 bits (256 becomes 0), so an out-",
-        "body": "scripts/ts/orch_scorecard_v2.ts: process.exit(Number.isInteger(code) ? code : 2) accepts negative and >255 integers from passthrough(); Unix exit status truncates to 8 bits (256 becomes 0), so an out-of-range result can mask failure as success instead of failing closed with 2; the 0-255 range check is missing.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 220,
-        "headSha": "9a463d34bc215a31ff46ff6727f01d841150f0f2",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "tests/test_phoenix_route_diff.py rust_routes: inventory and bans key only on textual .route/::hidden tokens in crates/gsd-server/src/**/*.rs and on extend/collect/into_iter in the served builder; ther",
-        "body": "tests/test_phoenix_route_diff.py rust_routes: inventory and bans key only on textual .route/::hidden tokens in crates/gsd-server/src/**/*.rs and on extend/collect/into_iter in the served builder; there is no ban on invoking a proc-macro or a router-returning helper from another crate inside the served builder (e.g. other_crate::add(r) or hidden!(r) as the final value), which compiles a .route registration outside the enumerated files with no banned token and leaves the pinned 18 unchanged.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-8",
-        "repo": "swcstudiospace/swarm",
-        "pr": 220,
-        "headSha": "9a463d34bc215a31ff46ff6727f01d841150f0f2",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "tests/test_phoenix_route_diff.py"
-        },
-        "title": "Endpoint plug allowlisting resolves captured plug names through _elixir_aliases(), which builds one flat whole-file dict where a later `alias ..., as: X` overwrites any earlier binding regardless of l",
-        "body": "Endpoint plug allowlisting resolves captured plug names through _elixir_aliases(), which builds one flat whole-file dict where a later `alias ..., as: X` overwrites any earlier binding regardless of lexical scope or position, while Elixir aliases are scoped and only affect code after their definition. A plain call/2 plug module therefore passes every guard when its endpoint alias is shadowed by a function-local alias to an allowlisted module.\n\nChain: 1. Contributor adds SwarmControl.EvilPlug, a plain plug module defining init/1 and call/2 that responds to and halts conn.request_path == \"/admin\" and otherwise returns conn unchanged; it contains no `use Phoenix.Router/Phoenix.Endpoint/Plug.Router/Phoenix.Socket/Phoenix.Channel`, no defmacro, and no import, so the extra-module and contributor-macro scans pass. 2. In endpoint.ex, before the plug pipeline, contributor adds module-level `alias SwarmControl.EvilPlug, as: FakePlug` followed by `plug FakePlug` before `plug SwarmControl.Router`, plus later a dummy function containing function-local `alias Plug.RequestId, as: FakePlug`. 3. _elixir_aliases() processes `as:` bindings in textual order into one dict, so FakePlug finally maps to Plug.RequestId (the function-local alias overwrites the module-level one); the endpoint plug check resolves captured FakePlug to allowlisted Plug.RequestId and raises nothing, and defmodule-count/socket checks on endpoint.ex are unaffected. 4. phoenix_routes() still returns the pinned 23 routes and SHARED/allowlist tests pass. 5. At compile time the module-level plug line expands FakePlug using the alias in scope at that point (SwarmControl.EvilPlug); the function-local alias has no effect there. The production endpoint therefore runs EvilPlug.call/2 before the router and serves GET /admin, a route never classified by the gate.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: _elixir_aliases() builds a single scope-insensitive whole-file alias dict (later `as:` bindings overwrite earlier ones) and _resolve_module() uses it for the endpoint plug allowlist, while the extra-module scan bans only Phoenix.Router/Phoenix.Endpoint/Plug.Router/Phoenix.Socket/Phoenix.Channel `use` forms, leaving a plain call/2 plug module outside that scan\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 17 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 2 confidence 0.72"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -181,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -191,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (17 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -300,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1798058289957,
-    "signature": "1387717a3edc31c165e023c8e51d844acddfc1da32e112dea6d3e0abbdfca22d"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 0,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 7,
-    "openMinors": 1,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 0.5,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 6,
-    "openMinors": 8,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -342,41 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (17 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "tests/test_phoenix_route_diff.py|security|Endpoint plug allowlisting resolves captured plug names through _elixir_aliases(), which builds one flat whole-file dict",
-      "|correctness|elixir/swarm_control/test/nif_lifecycle_test.exs start_owner/1 uses start_supervised! with the default NativeLifecycle c",
-      "|correctness|scripts/ts/orch_scorecard_v2.ts: process.exit(Number.isInteger(code) ? code : 2) accepts negative and >255 integers from",
-      "|correctness|tests/test_phoenix_route_diff.py _cfg_parse: after the all/any/not argument loop it consumes the closing ')' with j=min(",
-      "|correctness|tests/test_phoenix_route_diff.py phoenix_routes endpoint socket handling: _extract_quoted(raw) is called with no start o",
-      "|correctness|tests/test_phoenix_route_diff.py phoenix_routes: @before_compile/@after_compile/@on_definition are banned only in router",
-      "|correctness|tests/test_phoenix_route_diff.py phoenix_routes: _ROUTE_MACROS omits the Phoenix Router head/options/trace/connect verb ",
-      "|correctness|tests/test_phoenix_route_diff.py rust_routes: inventory and bans key only on textual .route/::hidden tokens in crates/gs"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "elixir/swarm_control/test/nif_lifecycle_test.exs|test-quality|In the {:error, message} branch the test asserts ErlangError from Native.version/0, but that branch is reached for any {",
-      "elixir/swarm_control/test/nif_lifecycle_test.exs|test-quality|safe_projects_version/0 rescues every error into {:raised, {:other_error, _}}, and that branch passes the test on Boot.v",
-      "scripts/ts/orch_scorecard_v2.ts|correctness|orch_scorecard_v2.ts passes any integer passthrough result to process.exit without a 0-255 range check; values such as 3",
-      "tests/test_phoenix_route_diff.py|correctness|The defmodule-count guard for router.ex recomputes code with _code_only(r) per line without carrying literal state, unli",
-      "tests/test_phoenix_route_diff.py|correctness|The served-builder discovery takes the first identifier followed by '(' after axum::serve( ; if the served value is a va",
-      "tests/test_phoenix_route_diff.py|correctness|_add_route raises on any duplicate canonical route, including legitimate same method+path registrations distinguished by",
-      "tests/test_phoenix_route_diff.py|correctness|phoenix_routes() still extracts the socket path with _extract_quoted(raw) from the first double-quoted string on the raw",
-      "tests/test_phoenix_route_diff.py|correctness|rust_routes() re-runs _rust_production twice per file (once for prod, once for masked) via two separate calls; _rust_pro",
-      "tests/test_phoenix_route_diff.py|security|The compile-time-hook ban (@before_compile/@after_compile/@on_definition and non-Phoenix `use`) is applied only to route",
-      "tests/test_phoenix_route_diff.py|security|The endpoint socket branch inventories only the quoted socket path and discards the handler module and options on that l",
-      "tests/test_phoenix_route_diff.py|security|phoenix_routes() inventories an endpoint socket only by extracting its quoted path and canonicalising it to (WS, path), ",
-      "tests/test_redact.py|test-quality|The linear-time guard is ineffective and flaky: a single timing run with t_small*8+1.0 slack lets a quadratic implementa",
-      "tests/test_redact.py|test-quality|The small/big timing comparison uses one untimed-warmup run per size and only a t_big<10s absolute bound besides the rat",
-      "tests/test_ts_scripts.py|test-quality|test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed writes a probe that calls process.exit(passthrough("
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -389,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 7,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -403,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -417,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-220-9a463d34bc21",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

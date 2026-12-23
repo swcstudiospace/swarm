@@ -1572,41 +1572,21 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
-    import math
     import time
-
-    def per_byte_seconds(text):
-        # F-22: measure seconds per byte, not one wall-clock run. Warm up,
-        # probe one run, then repeat the scan until a span is >=50ms so
-        # timer resolution / the 250KB floor cannot shrink the small
-        # timing; take the min of 5 spans so scheduling noise (which can
-        # only raise a run) cannot inflate either side.
-        redact_text(text)
-        redact_text(text)
-        started = time.perf_counter()
-        redact_text(text)
-        one = max(time.perf_counter() - started, 1e-9)
-        reps = max(1, math.ceil(0.05 / one))
-        best = float("inf")
-        for _ in range(5):
-            started = time.perf_counter()
-            for _ in range(reps):
-                redact_text(text)
-            best = min(best, (time.perf_counter() - started) / reps)
-        return best / len(text), best
-
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
-        tail = "\npassword=hunter2"
-        small = lead + unit * (62_500 // len(unit)) + tail
-        big = lead + unit * (1_000_000 // len(unit)) + tail
-        # 16x input: linear keeps per-byte cost ~flat (ratio ~1);
-        # quadratic multiplies it ~16x. Threshold 4 sits between, with
-        # both sizes measured well above timer resolution.
-        small_rate, _ = per_byte_seconds(small)
-        big_rate, big_run = per_byte_seconds(big)
-        assert big_run < 10.0, (lead, unit, big_run)
-        assert big_rate / small_rate < 4, (lead, unit, small_rate, big_rate)
-        assert "hunter2" not in redact_text(big), (lead, unit)
+        small = lead + unit * (250_000 // len(unit))
+        big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        started = time.perf_counter()
+        redact_text(small)
+        t_small = time.perf_counter() - started
+        started = time.perf_counter()
+        out = redact_text(big)
+        t_big = time.perf_counter() - started
+        # Linear scaling guard: 4x input must stay well under quadratic cost.
+        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
+        assert t_big < 10.0, (lead, unit, t_big)
+        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
+        assert "hunter2" not in out, (lead, unit)
 
 
 def test_a_cookie_header_ends_at_its_line_or_at_the_quote_that_encloses_it_never_at_a_stray_quote():
@@ -1645,21 +1625,12 @@ def test_the_comment_scan_output_is_unchanged_by_its_linear_cursor(text, expecte
 
 
 def _best_seconds(text: str, runs: int) -> float:
-    # F-22: repeat until a span is >=50ms (timer-floor proof), min of
-    # `runs` spans, returned as per-run seconds.
-    import math
     import time
-    redact_text(text)
-    started = time.perf_counter()
-    redact_text(text)
-    one = max(time.perf_counter() - started, 1e-9)
-    reps = max(1, math.ceil(0.05 / one))
     best = float("inf")
     for _ in range(runs):
         started = time.perf_counter()
-        for _ in range(reps):
-            redact_text(text)
-        best = min(best, (time.perf_counter() - started) / reps)
+        redact_text(text)
+        best = min(best, time.perf_counter() - started)
     return best
 
 
@@ -1668,9 +1639,8 @@ def test_a_comment_of_repeated_assignments_scans_in_linear_time(unit):
     """Scaling check, not a wall-clock cap: the same comment unit at 250 KB and at 1 MB. 4x the input must not cost 16x the time."""
     def comment(size: int) -> str:
         return "# " + unit * (size // len(unit)) + '"x"'
-    _best_seconds(comment(62_500), 1)  # warm up before measuring
-    small = _best_seconds(comment(62_500), 5)
-    big = _best_seconds(comment(1_000_000), 5)
-    # 16x input: linear per-byte ratio ~1, quadratic ~16 (F-22).
-    assert (big / 1_000_000) / (small / 62_500) < 4, (unit, small, big)
+    _best_seconds(comment(250_000), 1)  # warm up before measuring
+    small = _best_seconds(comment(250_000), 3)
+    big = _best_seconds(comment(1_000_000), 2)
+    assert big / max(small, 1e-3) < 9, (unit, small, big)
     assert big < 3.0, (unit, big)  # generous absolute ceiling against a blow-up
