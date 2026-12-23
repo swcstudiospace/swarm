@@ -63,7 +63,30 @@ defmodule SwarmControl.NifLifecycleTest do
   defp valid_payload, do: %{"api" => Boot.api_version(), "crate" => "gsd-nif-test"}
 
   defp start_owner(starter) do
-    start_supervised!({NativeLifecycle, name: nil, retry_interval_ms: 60_000, starter: starter})
+    # Unique child id per call (F-18): the default `NativeLifecycle` id
+    # collides on the second start in one test (`already_started`), so
+    # later starter shapes would silently reuse the first owner. Each
+    # owner is stopped with stop_supervised/1 when the test exits.
+    id = :"native_lifecycle_owner_#{System.unique_integer([:positive])}"
+
+    pid =
+      start_supervised!(%{
+        id: id,
+        start:
+          {NativeLifecycle, :start_link,
+           [[name: nil, retry_interval_ms: 60_000, starter: starter]]},
+        restart: :temporary
+      })
+
+    on_exit(fn ->
+      try do
+        stop_supervised(id)
+      rescue
+        _ -> :ok
+      end
+    end)
+
+    pid
   end
 
   defp wait_until(fun, attempts \\ 600)

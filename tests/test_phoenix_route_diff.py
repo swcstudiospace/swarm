@@ -53,19 +53,36 @@ def _norm_module(name: str) -> str:
 
 
 def _elixir_aliases(code: str) -> dict[str, str]:
+    # Ordered single pass (F-21): a later alias may not silently overwrite
+    # an earlier one -- the same key bound to two different targets in one
+    # file (module-level vs function-local shadowing) is ambiguous and
+    # fails closed instead of resolving a plug to whichever came last.
     aliases: dict[str, str] = {}
-    for m in re.finditer(rf"\balias\s+({_MODULE})(?=\s*(?:,|\n|;|$))", code):
-        target = _norm_module(m.group(1))
-        aliases[target.split(".")[-1]] = target
-    for m in re.finditer(rf"\balias\s+({_MODULE})\s*,\s*as:\s*({_MODULE})", code):
-        aliases[_norm_module(m.group(2))] = _norm_module(m.group(1))
-    for m in re.finditer(rf"\balias\s+({_MODULE})\s*\.\s*\{{([^}}]*)\}}", code):
-        base = _norm_module(m.group(1))
-        for item in m.group(2).split(","):
-            item = _norm_module(item)
-            if re.fullmatch(_MODULE, item):
-                aliases[item.split(".")[-1]] = f"{base}.{item}"
+
+    def _put(key: str, target: str) -> None:
+        if key in aliases and aliases[key] != target:
+            raise AssertionError(f"ambiguous Elixir alias {key!r} bound to both {aliases[key]!r} and {target!r} in one file; shadowing aliases make plug resolution scope-dependent and cannot be inventoried")
+        aliases[key] = target
+
+    for m in re.finditer(rf"\balias\s+(?:({_MODULE})\s*\.\s*\{{([^}}]*)\}}|({_MODULE})(?:\s*,\s*as:\s*({_MODULE}))?)", code):
+        if m.group(2) is not None:
+            base = _norm_module(m.group(1))
+            for item in m.group(2).split(","):
+                item = _norm_module(item)
+                if re.fullmatch(_MODULE, item):
+                    _put(item.split(".")[-1], f"{base}.{item}")
+        elif m.group(4):
+            _put(_norm_module(m.group(4)), _norm_module(m.group(3)))
+        else:
+            target = _norm_module(m.group(3))
+            _put(target.split(".")[-1], target)
     return aliases
+
+
+def _elixir_aliases_upto(code: str, pos: int) -> dict[str, str]:
+    # Aliases in effect before `pos` (F-21): a plug resolves against the
+    # aliases preceding it, never ones declared after it.
+    return _elixir_aliases(code[:pos])
 
 
 def _resolve_module(name: str, aliases: dict[str, str]) -> str:
@@ -81,7 +98,11 @@ def _resolve_module(name: str, aliases: dict[str, str]) -> str:
 
 
 # Phoenix route macros that carry a quoted path (`live` is a GET).
-_ROUTE_MACROS = r"(get|post|delete|put|patch|live)"
+_ROUTE_MACROS = r"(get|post|delete|put|patch|head|options|trace|connect|live)"
+# Channel topics pinned inside SwarmControl.Socket (F-19): the socket
+# handler module serves exactly these topics on the (WS, /socket) route;
+# adding a `channel` line there changes the served surface and must fail.
+_SOCKET_CHANNEL_TOPICS: frozenset[str] = frozenset()
 # Macros that expand to many routes without a single quoted verb+path line;
 # seeing one must fail loudly instead of silently under-counting.
 _UNPARSED_ROUTE_MACROS = ("resources", "forward", "match")
@@ -197,6 +218,51 @@ def _extract_quoted(raw: str, start: int = 0) -> str:
     if "#{" in path or "\\" in path:
         raise AssertionError(f"unparsed Phoenix route path with interpolation/escapes cannot be inventoried literally: {raw.strip()}")
     return path
+
+
+def _socket_topics() -> set[str]:
+    # F-19: inventory the `channel` topics inside SwarmControl.Socket and
+    # pin them exactly; a new topic hides behind the pinned (WS, /socket).
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for base in (ROOT / "elixir/swarm_control/lib", ENDPOINT.parent):
+        if base.exists():
+            for p in sorted(base.rglob("*.ex")):
+                rp = p.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    candidates.append(p)
+    hits: list[tuple[Path, str]] = []
+    for p in candidates:
+        st: dict = {}
+        code = "\n".join(_code_only(r, st) for r in p.read_text().splitlines())
+        if st:
+            raise AssertionError(f"unterminated Elixir literal in {p} cannot be inventoried")
+        if re.search(r"\bdefmodule\s+SwarmControl\.Socket\b", code):
+            hits.append((p, code))
+    if len(hits) != 1:
+        raise AssertionError(f"socket handler SwarmControl.Socket must be defined in exactly one lib file to inventory its channel topics (found {len(hits)}: {[str(p) for p, _ in hits]!r})")
+    path, code = hits[0]
+    if re.search(r"\b(?:import|require)\s+", code) or re.search(r"\bdefmacro(?:p)?\b", code):
+        raise AssertionError(f"unparsed import/require/defmacro in socket handler {path} hides channel topics from this inventory; use textual channel macros in SwarmControl.Socket")
+    for use_m in re.finditer(rf"\buse\s*\(?\s*({_MODULE})", code):
+        if _resolve_module(use_m.group(1), _elixir_aliases(code)) != "Phoenix.Socket":
+            raise AssertionError(f"unparsed `use {use_m.group(1)}` in socket handler {path} hides channel topics from this inventory; use only Phoenix.Socket in SwarmControl.Socket")
+    topics: set[str] = set()
+    for line in code.splitlines():
+        cm = re.search(r"\bchannel\b", line)
+        if not cm:
+            continue
+        ch = re.match(r'\s*channel\s+(?:\(\s*)?""', line)
+        if not ch:
+            raise AssertionError(f"unparsed socket channel in {path} (variable/interpolated/multi-line channel topic cannot be inventoried): {line.strip()!r}")
+        hm = re.match(rf'\s*,?\s*({_MODULE})\b', line[ch.end() :])
+        if not hm:
+            raise AssertionError(f"unparsed socket channel handler in {path} (expected a plain handler module): {line.strip()!r}")
+        topics.add(_extract_quoted(line, cm.start()))
+    if topics != set(_SOCKET_CHANNEL_TOPICS):
+        raise AssertionError(f"socket channel topics {sorted(topics)!r} in {path} differ from the pinned {_SOCKET_CHANNEL_TOPICS!r} behind the (WS, /socket) route; update the pin deliberately")
+    return topics
 
 
 def phoenix_routes() -> set[tuple[str, str]]:
@@ -344,7 +410,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
                 raise AssertionError(f"unparsed contributor-defined route macro {_mm.group(1)!r} defined in {_extra} and invoked in router.ex hides routes from this inventory; use textual Phoenix verb macros")
             if re.search(rf"\b{re.escape(_mm.group(1))}\b", _endpoint_code_all):
                 raise AssertionError(f"unparsed contributor-defined macro {_mm.group(1)!r} defined in {_extra} and invoked in endpoint.ex hides plugs/sockets/routes from this inventory; use textual plug/socket macros in endpoint.ex")
-    _allowed_bare = {"pipeline", "plug", "scope", "pipe_through", "get", "post", "delete", "put", "patch", "live", "use"}
+    _allowed_bare = {"pipeline", "plug", "scope", "pipe_through", "get", "post", "delete", "put", "patch", "head", "options", "trace", "connect", "live", "use"}
     for _code_line in router_code_lines:
         _bare = re.match(r'\s*([a-z_]\w*)\s*\(?\s*""', _code_line)
         if _bare and _bare.group(1) not in _allowed_bare:
@@ -366,7 +432,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
         _captured_r = _cap_r.group(1)
         if re.match(r"\.\s*[a-z_]\w*", _rest[_cap_r.end() :].lstrip()):
             raise AssertionError(f"unparsed plug form in router.ex serves routes outside this inventory (dotted-function plug cannot be inventoried): {_rest.strip()[:60]!r}")
-        _resolved_r = _captured_r if _captured_r.startswith(":") else _resolve_module(_captured_r, _router_aliases)
+        _resolved_r = _captured_r if _captured_r.startswith(":") else _resolve_module(_captured_r, _elixir_aliases_upto(_router_code_all, _plug_m.start()))
         if _resolved_r not in ("Plug.Parsers", "SwarmControl.Auth", "SwarmControl.NativeGuard"):
             raise AssertionError(f"unparsed plug {_resolved_r!r} in router.ex serves routes outside this inventory/pipeline allowlist: {_plug_m.group(0).strip()!r} {_captured_r!r}")
     # Any other Phoenix.Router/Endpoint module would serve uninventoried
@@ -374,6 +440,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
     _primary = {
         (ROOT / "elixir/swarm_control/lib/swarm_control/router.ex").resolve(): "Phoenix.Router",
         (ROOT / "elixir/swarm_control/lib/swarm_control/endpoint.ex").resolve(): "Phoenix.Endpoint",
+        (ROOT / "elixir/swarm_control/lib/swarm_control/socket.ex").resolve(): "Phoenix.Socket",
     }
     for extra in sorted((ROOT / "elixir/swarm_control/lib").rglob("*.ex")):
         extra_state: dict = {}
@@ -422,6 +489,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
             _handler = _resolve_module(_handler_m.group(1), endpoint_aliases)
             if _handler != "SwarmControl.Socket":
                 raise AssertionError(f"unparsed socket handler {_handler!r} in endpoint.ex serves different channel topics on the (WS, /socket) route; pin the expected SwarmControl.Socket handler: {raw.strip()!r}")
+            _socket_topics()  # F-19: pin the handler's channel topics too
             _add_route(routes, ("WS", _canon(_extract_quoted(raw, _sock.start()), "/api")))
     for plug_m in re.finditer(r"\bplug\b", endpoint_code):
         rest = endpoint_code[plug_m.end() :]
@@ -436,7 +504,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
         if not _cap:
             raise AssertionError(f"unparsed plug form in endpoint.ex serves routes outside router.ex (variable/dynamic/capture plugs cannot be inventoried): {rest.strip()[:60]!r}")
         captured = _cap.group(1)
-        resolved_plug = captured if captured.startswith(":") else _resolve_module(captured, endpoint_aliases)
+        resolved_plug = captured if captured.startswith(":") else _resolve_module(captured, _elixir_aliases_upto(endpoint_code, plug_m.start()))
         if resolved_plug not in ("Plug.RequestId", "SwarmControl.Router"):
             raise AssertionError(f"unparsed plug {resolved_plug!r} in endpoint.ex serves routes outside router.ex: {plug_m.group(0).strip()!r} {captured!r}")
     return routes
@@ -541,9 +609,9 @@ def _cfg_parse(tokens: list[str], i: int) -> tuple[bool | None, int]:
                 continue
             val, j = _cfg_parse(tokens, j)
             vals.append(val)
-        j = min(j + 1, len(tokens))  # consume `)`
-        if j >= len(tokens) or tokens[j] != ")":
+        if j >= len(tokens):
             raise ValueError("unbalanced cfg expression")
+        j += 1  # consume the `)` the loop stopped at
         if tok == "not":
             if len(vals) != 1:
                 raise ValueError("cfg not() takes one argument")
@@ -792,6 +860,26 @@ def rust_routes() -> set[tuple[str, str]]:
         raise AssertionError(f"unparsed axum registration token {_hm.group(0)!r} hides routes from this inventory; use .route(...) in the served builder")
     if re.search(r"\.\s*(extend|collect|into_iter)\s*\(", _body):
         raise AssertionError(f"Rust route inventory: served builder {_served.group(1)!r} builds routes via extend/collect/into_iter, which this inventory cannot tie to literal .route(...) calls")
+    # F-20: a helper call inside the builder (`extra::add(r)`, `add(r)`,
+    # a nested `fn helper(r) { other::add(r) }`) can register routes with
+    # no .route token in the builder. Only inventoried calls may appear:
+    # Router::new, .route/.layer/.with_state chains, verb handlers, and
+    # the builder's own config/state plumbing.
+    if re.search(r"\bfn\s+[A-Za-z_]\w*\s*(?:<[^>]*>)?\s*\(", _body):
+        raise AssertionError(f"Rust route inventory: served builder {_served.group(1)!r} defines a nested helper fn, which can register routes outside the inventoried .route(...) chain; inline routes with .route(...) in the builder")
+    _verb_calls = {"get", "post", "put", "delete", "patch", "head", "options", "trace", "connect", "any"}
+    _allowed_methods = _verb_calls | {"route", "layer", "with_state", "validate", "expect", "is_some", "clone", "on"}
+    for _cm in re.finditer(r"(?:([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+)|\.\s*([A-Za-z_]\w*)|(?<![\w.:>])([A-Za-z_]\w*))\s*\(", _body):
+        _qual, _meth, _bare = _cm.group(1), _cm.group(2), _cm.group(3)
+        if _qual:
+            if _qual.endswith("Router::new") or _qual.split("::")[-1] in ("from_fn_with_state", "from_fn"):
+                continue
+            raise AssertionError(f"Rust route inventory: served builder {_served.group(1)!r} calls helper {_qual!r}(...), which can register routes outside the inventoried .route(...) chain; register routes with .route(...) in the builder")
+        if _meth:
+            if _meth not in _allowed_methods:
+                raise AssertionError(f"Rust route inventory: served builder {_served.group(1)!r} calls .{_meth}(...), which this inventory cannot tie to literal .route(...) calls")
+        elif _bare and _bare not in _verb_calls and _bare not in ("if", "while", "match", "return", "Some", "Ok"):
+            raise AssertionError(f"Rust route inventory: served builder {_served.group(1)!r} calls helper {_bare!r}(...), which can register routes outside the inventoried .route(...) chain; register routes with .route(...) in the builder")
     _roots = re.findall(r"([A-Za-z_]\w*)\s*=\s*(?:[A-Za-z_]\w*\s*::\s*)*Router\s*::\s*new\s*\(\s*\)", _body)
     if not _roots:
         raise AssertionError(f"Rust route inventory: served builder {_served.group(1)!r} never roots a Router::new() chain to inventory")
@@ -1120,6 +1208,11 @@ def test_phoenix_contributor_macro_and_import_raise(monkeypatch, tmp_path):
 
 
 def test_endpoint_socket_variable_multiline_interpolated_raise(monkeypatch, tmp_path):
+    import sys
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    _sockdir = tmp_path / "elixir/swarm_control/lib/swarm_control"
+    _sockdir.mkdir(parents=True)
+    (_sockdir / "socket.ex").write_text("defmodule SwarmControl.Socket do\n  use Phoenix.Socket\nend\n")
     _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', "defmodule E do\n  socket \"/socket\", SwarmControl.Socket\n  plug SwarmControl.Router\nend\n")
     assert ("WS", "/socket") in phoenix_routes()
     for ep in ("defmodule E do\n  socket @path, X\n  plug SwarmControl.Router\nend\n", "defmodule E do\n  socket\n    \"/admin\", X\n  plug SwarmControl.Router\nend\n", 'defmodule E do\n  socket "/#{x}", X\n  plug SwarmControl.Router\nend\n'):

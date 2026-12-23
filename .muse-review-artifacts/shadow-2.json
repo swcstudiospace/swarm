@@ -1,19 +1,19 @@
 {
-  "briefHash": "becfa01ad6c742e76b53784e8122c5d375ef06c7d7dc539773c4c7e6849f9884",
+  "briefHash": "3e3211f927045ac5b6893bc65639caac2a616c85a75f9dd287f7abee022a0530",
   "verdict": {
-    "briefHash": "becfa01ad6c742e76b53784e8122c5d375ef06c7d7dc539773c4c7e6849f9884",
+    "briefHash": "3e3211f927045ac5b6893bc65639caac2a616c85a75f9dd287f7abee022a0530",
     "repo": "swcstudiospace/swarm",
     "pr": 220,
-    "headSha": "a44dcfa6e409ae5c0d322909d654420af374d7b9",
+    "headSha": "502295e946494a4eed9a303dd78a961ad4071c31",
     "round": 2,
     "score": {
-      "score": 3.5,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 3,
+      "openMinors": 4,
       "openNits": 0,
-      "minorDeduction": 1.5,
+      "minorDeduction": 2,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,16 +25,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 220,
-        "headSha": "a44dcfa6e409ae5c0d322909d654420af374d7b9",
+        "headSha": "502295e946494a4eed9a303dd78a961ad4071c31",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "tests/test_phoenix_route_diff.py"
         },
-        "title": "rust_routes() still truncates each Rust file at the first test boundary (min(starts) over masked #[cfg(test)] / mod tests) and never rescans the remainder. A closed empty test module does not make fol",
-        "body": "rust_routes() still truncates each Rust file at the first test boundary (min(starts) over masked #[cfg(test)] / mod tests) and never rescans the remainder. A closed empty test module does not make following top-level items test-only in Rust: they are compiled into production. A production .route(...) after such a module is therefore excluded from the inventory, no error is raised, and the pinned 18 counts pass.\n\nChain: 1. Contributor keeps the 18 inventoried .route(...) calls in crates/gsd-server/src/lib.rs. 2. Contributor inserts a closed empty #[cfg(test)] mod tests {} block. 3. Contributor adds .route('/admin', post(handler)) after that closed module, outside any test module, so it is production code. 4. rust_routes() sets prod_end at the first cfg(test)/mod tests start and scans only text[:prod_end] for that file. 5. len(rust)==18 and SHARED/allowlist assertions pass. 6. The deployed axum server registers and serves the hidden post-boundary route never classified by the gate.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: rust_routes() computes end=min(starts) per file and builds prod/masked only from text[:end] with no resumption after the closing brace of a test module, while its comment assumes everything from the first boundary onward is test-only.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "phoenix_routes() bans @before_compile/@after_compile/@on_definition in router.ex and bans non-Phoenix.Endpoint `use` in endpoint.ex, but never bans compile-time hook attributes in endpoint.ex. Its con",
+        "body": "phoenix_routes() bans @before_compile/@after_compile/@on_definition in router.ex and bans non-Phoenix.Endpoint `use` in endpoint.ex, but never bans compile-time hook attributes in endpoint.ex. Its contributor-macro scan only fires when a defmacro name such as __before_compile__ appears verbatim in endpoint_code_all, which a hook invocation never does. A hook therefore expands plugs/sockets that the textual endpoint plug/socket inventories cannot see.\n\nChain: 1. Contributor adds a helper module defining defmacro __before_compile__(_env), do: quote do: plug SwarmControl.EvilPlug (or socket \"/evil\", SwarmControl.EvilSocket); the helper has no banned use Phoenix.Router/Phoenix.Endpoint/Plug.Router/Phoenix.Socket literal, so the extra-module scan passes. 2. In endpoint.ex the contributor adds @before_compile SwarmControl.HookHelper before the pinned plugs. 3. The router-only hook ban does not scan endpoint_code_all; the endpoint use-ban does not fire for an attribute; the defmacro scan searches endpoint.ex for __before_compile__, which never appears; the endpoint plug loop scans only textual plug tokens in endpoint.ex. 4. phoenix_routes() still returns the pinned 23 routes and SHARED/allowlist tests pass. 5. At compile time __before_compile__ expands inside the endpoint and the production endpoint runs EvilPlug/serves the extra socket, a surface never classified by the gate.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: the @before_compile/@after_compile/@on_definition ban is applied only to _router_code_all while endpoint handling bans only import/require and non-Phoenix.Endpoint use, and the defmacro scan is keyed on the macro name appearing in the scanned file\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -46,16 +46,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 220,
-        "headSha": "a44dcfa6e409ae5c0d322909d654420af374d7b9",
+        "headSha": "502295e946494a4eed9a303dd78a961ad4071c31",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "tests/test_phoenix_route_diff.py"
         },
-        "title": "Rust route and banned-composition detection requires token adjacency: .route( , ::route( and .{nest,merge,route_service,fallback,...}( are matched by regexes with the dot/colon immediately before the ",
-        "body": "Rust route and banned-composition detection requires token adjacency: .route( , ::route( and .{nest,merge,route_service,fallback,...}( are matched by regexes with the dot/colon immediately before the name. Rust permits insignificant whitespace (including newlines) around '.' and '::' in method/associated calls, so spaced forms are neither counted as .route(...) nor rejected as banned composition, while the compiler still builds them.\n\nChain: 1. Contributor modifies a router construction to spaced form, e.g. Router::new() newline . route('/admin', post(handler)) or . merge(other_router()) with a space after the dot. 2. Masked-text searches for a dot immediately followed by route/merge/etc do not match. 3. The .route( inventory loop also does not match, so no count changes and no AssertionError fires. 4. Pinned 18-route, SHARED and allowlist tests pass. 5. rustc accepts the whitespace-separated tokens and the production axum router serves the hidden route or merged external routes.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: all three sites use adjacency regexes ( ::route with optional trailing space only, .{macro} with optional trailing space only, and .route inventory), with no allowance for whitespace between '.'/'::' and the identifier.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "_elixir_aliases() builds one scope-insensitive whole-file dict in which later as: bindings overwrite earlier ones regardless of lexical scope or position, while _resolve_module() trusts that dict for ",
+        "body": "_elixir_aliases() builds one scope-insensitive whole-file dict in which later as: bindings overwrite earlier ones regardless of lexical scope or position, while _resolve_module() trusts that dict for the router `use` ban. A module-level alias to a contributor hook can therefore be shadowed after the fact by a function-local alias to Phoenix.Router, passing the resolved-use check while Elixir expands the module-level alias at the use site.\n\nChain: 1. Contributor adds a helper defining defmacro __using__(_opts), do: quote do: Phoenix.Router.get(\"/admin\", SwarmControl.PageController, :admin); it has no banned use literal. 2. In router.ex the contributor adds module-level alias SwarmControl.EvilHelper, as: Fake followed by use Fake, and later a dummy function containing function-local alias Phoenix.Router, as: Fake. 3. _elixir_aliases() processes as: bindings in textual order into one dict, so Fake finally maps to Phoenix.Router; the router use-ban resolves Fake to Phoenix.Router and raises nothing, the __using__ defmacro name never appears in router_code_all, and bare `use` is allowed. 4. phoenix_routes() still returns the pinned 23 routes. 5. At compile time the module-level use expands SwarmControl.EvilHelper.__using__ (the function-local alias has no effect there) and the production router serves GET /admin, never classified by the gate.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: _elixir_aliases() overwrites earlier as: bindings with later ones across the whole file with no scope/depth tracking, and the non-Phoenix.Router use ban in router.ex trusts _resolve_module() over that dict while the defmacro scan keys only on __using__ appearing in router.ex\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -67,16 +67,37 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 220,
-        "headSha": "a44dcfa6e409ae5c0d322909d654420af374d7b9",
+        "headSha": "502295e946494a4eed9a303dd78a961ad4071c31",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "tests/test_phoenix_route_diff.py"
         },
-        "title": "Phoenix inventory is fixed to two files: ROUTER (router.ex) and ENDPOINT (endpoint.ex), and the endpoint scan only adds lines matching socket. It never inspects plugs or other router modules. Rust inv",
-        "body": "Phoenix inventory is fixed to two files: ROUTER (router.ex) and ENDPOINT (endpoint.ex), and the endpoint scan only adds lines matching socket. It never inspects plugs or other router modules. Rust inventory was widened to rglob every .rs file in the crate, but the Phoenix side still assumes all served routes live in router.ex, so a Plug.Router/Phoenix.Router defined in a new file and plugged into the endpoint is served in production while phoenix_routes() still returns the pinned 23.\n\nChain: 1. Contributor adds e.g. elixir/swarm_control/lib/swarm_control/extra_router.ex using Plug.Router (or Phoenix.Router) with get/post '/admin' routes. 2. Contributor adds plug SwarmControl.ExtraRouter in endpoint.ex before the main router plug; endpoint.ex otherwise still contains only the inventoried socket. 3. phoenix_routes() reads only router.ex for verbs/scopes and only socket lines in endpoint.ex, so the new file and plug are never parsed. 4. len(phx)==23 and SHARED/allowlist tests pass unchanged. 5. The production Phoenix endpoint invokes ExtraRouter in its plug pipeline and serves the unclassified hidden route, defeating the route-diff gate.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: ROUTER and ENDPOINT are single hardcoded paths and endpoint handling is only a socket regex search, whereas rust_routes() in the same file recursively scans every crates/gsd-server/src/**/*.rs file to avoid out-of-file composition hiding.\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Phoenix inventories only _ROUTE_MACROS (get|post|delete|put|patch|live) at line start, and its mid-line safeguard enumerates only scope, those verbs, and resources/forward/match. The Phoenix.Router he",
+        "body": "Phoenix inventories only _ROUTE_MACROS (get|post|delete|put|patch|live) at line start, and its mid-line safeguard enumerates only scope, those verbs, and resources/forward/match. The Phoenix.Router head/options verb macros are omitted from both enumerations, and the unknown-bare-call safeguard only fires when a quoted argument is on the same line as the macro name, so a multiline parenthesized head/options call is neither registered nor rejected.\n\nChain: 1. Contributor writes head( on one line in router.ex, with \"/admin\", SwarmControl.PageController, :admin on following lines and the closing paren later. 2. Line-start verb registration matches only _ROUTE_MACROS, so head is not registered; the mid-line check does not enumerate head/options, so it does not raise; the bare-call check requires a quoted string on the same line as the macro name, which the multiline call defeats; do/end depth stays balanced. 3. The defmacro scan finds no contributor defmacro named head, because head is a built-in Phoenix.Router macro. 4. phoenix_routes() still returns the pinned 23 routes and SHARED/allowlist tests pass. 5. Phoenix compiles the built-in head macro and the production endpoint serves HEAD /admin, a route never classified by the gate.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: _ROUTE_MACROS omits head/options while Rust _VERBS in the same file includes them, and the unknown-bare-call check pattern requires the quoted path on the same line as the macro name\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 2
+        },
+        "roundRaised": 2,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "502295e946494a4eed9a303dd78a961ad4071c31",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "rust_routes() enumerates only crates/gsd-server/src/**/*.rs and confines every served-builder validation to textual .route( matches, UFCS/dot banned-composition tokens, and extend/collect/into_iter in",
+        "body": "rust_routes() enumerates only crates/gsd-server/src/**/*.rs and confines every served-builder validation to textual .route( matches, UFCS/dot banned-composition tokens, and extend/collect/into_iter in that scanned text. It never validates calls in the served builder or the provenance of the returned router value, and never scans other crates or Cargo dependencies, so an external helper/proc-macro that registers a route on the returned Router is invisible to the inventory.\n\nChain: 1. Contributor adds a path dependency on a new crate outside crates/gsd-server/src defining pub fn add(r: Router) -> Router { r.route(\"/admin\", post(handler)) } (or a proc-macro expanding to that call). 2. In the builder passed to axum::serve the contributor keeps the 18 inventoried .route(...) calls rooted at Router::new() and finishes with evil::add(r) as the returned value. 3. File enumeration covers only gsd-server src/**/*.rs, so the external crate is never masked or scanned; the builder text contains no extra .route(, no UFCS/dot-composition token, and no extend/collect/into_iter, so no ban or segment check fires and the final expression is never validated. 4. len(rust)==18 and SHARED/allowlist tests pass unchanged. 5. rustc links the external helper, it registers /admin on the served router, and production axum serves POST /admin, never classified by the gate.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: enumeration is explicitly crates/gsd-server/src/**/*.rs only, while the served-builder root/segment checks trigger only on .route( matches and no check validates builder call expressions, the returned value, or crate dependencies\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -89,7 +110,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 7 files"
+        "detail": "4 parts across 17 files"
       },
       {
         "stage": "ember",
@@ -104,7 +125,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "3 trio findings"
+        "detail": "4 trio findings"
       },
       {
         "stage": "sca",
@@ -114,12 +135,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (17 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -223,17 +244,17 @@
         }
       ]
     },
-    "synthesisAt": 1798042850677,
-    "signature": "895b9a253bf26e5805d959d1058f8ccad046dd27b7b574ee3c19744874f3f687"
+    "synthesisAt": 1798058629869,
+    "signature": "47a837116741fd2ff133f41e8be3a18bce16d72455d7eb68c7a03a3295c06206"
   },
   "panelScore": {
-    "score": 3.5,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 3,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -243,11 +264,11 @@
   "incumbentScore": {
     "score": 0,
     "rubricVersion": "v2",
-    "openBlockers": 0,
-    "openMajors": 4,
-    "openMinors": 5,
+    "openBlockers": 1,
+    "openMajors": 9,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -265,31 +286,34 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (17 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "tests/test_phoenix_route_diff.py|security|Phoenix inventory is fixed to two files: ROUTER (router.ex) and ENDPOINT (endpoint.ex), and the endpoint scan only adds ",
-      "tests/test_phoenix_route_diff.py|security|Rust route and banned-composition detection requires token adjacency: .route( , ::route( and .{nest,merge,route_service,",
-      "tests/test_phoenix_route_diff.py|security|rust_routes() still truncates each Rust file at the first test boundary (min(starts) over masked #[cfg(test)] / mod test"
+      "tests/test_phoenix_route_diff.py|security|Phoenix inventories only _ROUTE_MACROS (get|post|delete|put|patch|live) at line start, and its mid-line safeguard enumer",
+      "tests/test_phoenix_route_diff.py|security|_elixir_aliases() builds one scope-insensitive whole-file dict in which later as: bindings overwrite earlier ones regard",
+      "tests/test_phoenix_route_diff.py|security|phoenix_routes() bans @before_compile/@after_compile/@on_definition in router.ex and bans non-Phoenix.Endpoint `use` in ",
+      "tests/test_phoenix_route_diff.py|security|rust_routes() enumerates only crates/gsd-server/src/**/*.rs and confines every served-builder validation to textual .rou"
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/lib.rs|security|rust_routes() now scans every .rs file under crates/gsd-server/src and bans .merge/.nest/::route in that text, but a fil",
-      "scripts/ts/orch_scorecard_v2.ts|runtime|process.exit(code) with any integer passthrough returns is unsafe: values outside 0-255 (e.g. 300 or negative) are trunc",
-      "tests/test_phoenix_route_diff.py|correctness|_code_only excludes '_' as a sigil delimiter (`line[i+2] != \"_\"`), but `_` is a valid Elixir sigil delimiter (~s_..._). ",
-      "tests/test_phoenix_route_diff.py|security|Rust route and banned-combinator detection uses literal regexes \\.route\\s*\\(, \\.merge\\s*\\(, ::route\\s*\\( etc. on masked ",
-      "tests/test_phoenix_route_diff.py|security|The mid-line macro check only raises when whitespace alone separates the macro from a preceding `;`, `do`, or `end` boun",
-      "tests/test_phoenix_route_diff.py|security|phoenix_routes() only reads router.ex and endpoint.ex, and in endpoint.ex only searches for `socket` lines. Plugging an ",
-      "tests/test_phoenix_route_diff.py|security|phoenix_routes() raises for mid-line verb/scope macros only when the text between the preceding ';' or do/end bound and ",
-      "tests/test_phoenix_route_diff.py|security|rust_routes() truncates each Rust file at the first #[cfg(test)] / `mod tests {` (end = min(starts)) and only scans text",
-      "tests/test_phoenix_route_diff.py|security|rust_routes() truncates each Rust file at the first masked #[cfg(test)]/mod tests boundary (prod_end=min(starts)) and ne"
+      "elixir/swarm_control/test/nif_lifecycle_test.exs|correctness|start_owner/1 uses start_supervised! with default child id NativeLifecycle and never stops it. Starter-contract test cal",
+      "tests/test_phoenix_route_diff.py|correctness|_ROUTE_MACROS=(get|post|delete|put|patch|live) omits Phoenix.Router head/options/trace/connect macros. A line-start head",
+      "tests/test_phoenix_route_diff.py|correctness|_cfg_parse bug makes _cfg_provably_false fail-open: it catches ValueError and returns False for compound cfgs, but _rust",
+      "tests/test_phoenix_route_diff.py|correctness|tests/test_phoenix_route_diff.py _cfg_parse: after the all/any/not loop j points at ')', then j=min(j+1,len) consumes it",
+      "tests/test_phoenix_route_diff.py|security|Endpoint plug allowlisting resolves captured names through the scope-insensitive whole-file _elixir_aliases() dict, wher",
+      "tests/test_phoenix_route_diff.py|security|Endpoint socket handler is pinned but channel topics/handlers inside SwarmControl.Socket are never inventoried, and Phoe",
+      "tests/test_phoenix_route_diff.py|security|Phoenix plug allowlist in endpoint.ex uses flat whole-file _elixir_aliases: later alias as: X overwrites earlier regardl",
+      "tests/test_phoenix_route_diff.py|security|Phoenix verb inventory covers only get/post/delete/put/patch/live, while the bare-call safeguard fires only when a quote",
+      "tests/test_phoenix_route_diff.py|security|Rust inventory counts only textual .route(...) calls in scanned crates/gsd-server/src/**/*.rs files and does not ban inv",
+      "tests/test_phoenix_route_diff.py|security|rust_routes() served-builder discovery only accepts axum::serve(builder()) plain call in main.rs. It finds first fn name",
+      "tests/test_redact.py|test-quality|test_redact timing guard: best_of uses min of 3 but ratio threshold t_big/max(t_small,1e-3)<8 for 4x input. On fast runn"
     ]
   },
   "perLens": [
@@ -316,7 +340,7 @@
     },
     {
       "lens": "security",
-      "raised": 3,
+      "raised": 4,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -330,7 +354,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-220-a44dcfa6e409",
+    "runId": "ci-swcstudiospace/swarm-220-502295e94649",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
