@@ -1,0 +1,326 @@
+{
+  "briefHash": "2f450911e81d7b02d164647a664795fff474f8b240bb09bc095f7915094abb5b",
+  "verdict": {
+    "briefHash": "2f450911e81d7b02d164647a664795fff474f8b240bb09bc095f7915094abb5b",
+    "repo": "swcstudiospace/swarm",
+    "pr": 193,
+    "headSha": "73b2011981f543235ef6b5c1183ed2ec8b39cce0",
+    "round": 14,
+    "score": {
+      "score": 2.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 2,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "73b2011981f543235ef6b5c1183ed2ec8b39cce0",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/graph_library.py PriorGraphClient.history: post-transport mutation check `type(request.source) is not str` always rejects a legitimate str-subclass source (e.g. StrEnum) that PriorGraphHistoryRe",
+        "body": "swarm/graph_library.py PriorGraphClient.history: post-transport mutation check `type(request.source) is not str` always rejects a legitimate str-subclass source (e.g. StrEnum) that PriorGraphHistoryRequest.__post_init__/_check_history_request accept via isinstance, raising E-CONTRACT even without mutation; compare against type(requested_source) as list_priors does for limit.",
+        "disposition": {
+          "status": "open",
+          "round": 14
+        },
+        "roundRaised": 14,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "73b2011981f543235ef6b5c1183ed2ec8b39cce0",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/graph_library.py PriorGraphClient.list_priors/history/similarity pass the caller's live frozen request to the untrusted transport and never copy or restore it; a transport's object.__setattr__ m",
+        "body": "swarm/graph_library.py PriorGraphClient.list_priors/history/similarity pass the caller's live frozen request to the untrusted transport and never copy or restore it; a transport's object.__setattr__ mutation is detected on the first call but persists on the caller's object (limit/source directly, or archetype_mix/_validated_mix for similarity), so retrying/reusing the same request through a benign transport re-snapshots and trusts the mutated limit/source/mix instead of the originally validated request.",
+        "disposition": {
+          "status": "open",
+          "round": 14
+        },
+        "roundRaised": 14,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "73b2011981f543235ef6b5c1183ed2ec8b39cce0",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "PriorGraphClient passes the caller's live frozen request object to the untrusted transport and only detects mutation afterwards, without restoring or copying it. Mutations detected on the first call t",
+        "body": "PriorGraphClient passes the caller's live frozen request object to the untrusted transport and only detects mutation afterwards, without restoring or copying it. Mutations detected on the first call therefore persist in the caller-owned request; reusing/retrying that same request through a benign or fallback transport silently applies the attacker's limit/source/mix/band as if it were the originally validated request, because entry checks snapshot whatever values are present at the start of the second call. This affects list_priors (limit), history (source), and similarity (archetype_mix/_validated_mix/size_band/limit).\n\nChain: 1. Caller builds a validated request, e.g. PriorGraphListRequest(limit=1), PriorGraphHistoryRequest('victim'), or PriorGraphSimilarityRequest({'req':1}, 's'). 2. PriorGraphClient.list_priors/history/similarity passes that same object to transport.*(request). 3. Transport uses object.__setattr__ to rewrite limit to a larger valid value, source to an attacker source, or size_band/archetype_mix/_validated_mix to attacker values, then returns a response. 4. Post-transport snapshot comparison detects the change and raises PriorGraphRecordError, so the first call is refused. 5. The mutated fields remain on the caller-owned request: no copy is passed to the transport and no restore occurs on detection, and the similarity snapshot itself is stored on the request via object.__setattr__. 6. Caller retries or falls back with the same request object through a benign/fixture transport (the documented deferred-transport fallback pattern in _deferred_message). 7. On the second call the snapshot/checks re-validate the mutated-but-well-formed values (limit within _MAX_LIMIT, non-empty source, _validated_stored_mix matching the mutated plain Counter, valid _strict_band_range), so they pass; the response for the attacker's limit/source/mix/band is returned and trusted as the answer for the original request: silent limit inflation, wrong-source history poisoning, or similarity query redirection.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: list_priors/history snapshot limit/source from the same live request at call entry and similarity stores its validated snapshot on the request object itself (_validated_mix via object.__setattr__ in PriorGraphSimilarityRequest.__post_init__/_snapshot_similarity_checked), while all three client methods pass the identical object to the transport and never copy or restore it after a detected mutation\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 14
+        },
+        "roundRaised": 14,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 3 confidence 0.8"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798045815373,
+    "signature": "441f63fbce43de3c5030dbbe9004cab7bd9d8eea10060c8e9867d23b169246c7"
+  },
+  "panelScore": {
+    "score": 2.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 2,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 1,
+    "openMinors": 5,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (18 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [
+      "swarm/graph_library.py|security|PriorGraphClient passes the caller's live frozen request object to the untrusted transport and only detects mutation aft"
+    ],
+    "panelOnly": [
+      "|correctness|swarm/graph_library.py PriorGraphClient.history: post-transport mutation check `type(request.source) is not str` always ",
+      "|correctness|swarm/graph_library.py PriorGraphClient.list_priors/history/similarity pass the caller's live frozen request to the untr"
+    ],
+    "incumbentOnly": [
+      "swarm/graph_library.py|correctness|PriorGraphClient.history mutation check uses `type(request.source) is not str`, which rejects legitimate str-subclass so",
+      "swarm/graph_library.py|security|PriorGraphClient.list_priors/history detect transport mutation of the caller's live frozen request (limit/source) but ne",
+      "swarm/graph_library.py|security|PriorGraphSimilarityRequest carries its own trust anchor: the validated _validated_mix snapshot is stored on the request",
+      "swarm/graph_library.py|security|_shape_sort_key builds outcome_key via sorted((str(k), _safe_repr(v)) for k, v in outcome.items()) inside try/except Exc",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time asserts t_big/max(t_small,1e-9) < 9 using medians of amplified blocks"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 1,
+      "precision": 1,
+      "recall": 0.16666666666666666
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-193-73b2011981f5",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
