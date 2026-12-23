@@ -1,7 +1,7 @@
 {
  "contract": "loop-contract",
  "contract_version": "1",
- "digest": "e7c79bbbd8d870adb882182b5684065828822e9c69937e7091da7a6d2acaed3e",
+ "digest": "1a5f83a5ec04566bdb6c7f52e758502b3eb5bd112558b665436c1b8dff7b0eea",
  "guards": {
   "fsm.fail-closed": {
    "description": "Unknown states and unlisted (from, to) pairs are refused with no state change (swarm.fsm.allowed / require_legal; every table's callers).",
@@ -156,7 +156,7 @@
  "project": "agent-swarm",
  "tables": {
   "swarm.lifecycle": {
-   "digest": "b583a20aee1d7d333cc981b9caa681e38ac7894c782460292343b0ed66c32766",
+   "digest": "af02a8eefb1357092d2978774f7117d34329a7778f0dd2793e23a6b4001335c8",
    "edge_guards": [
     {
      "event": "deps_satisfied",
@@ -172,7 +172,12 @@
     }
    ],
    "events": [
+    "await_bus",
+    "await_dependency",
+    "await_foreign",
     "await_input",
+    "await_plane",
+    "await_realm",
     "begin_handoff",
     "bus_resolved",
     "cancel",
@@ -198,7 +203,13 @@
     "running",
     "starting",
     "timed_out",
-    "waiting"
+    "waiting",
+    "waiting_bus",
+    "waiting_dependency",
+    "waiting_foreign",
+    "waiting_input",
+    "waiting_plane",
+    "waiting_realm"
    ],
    "terminal": [
     "cancelled",
@@ -293,6 +304,36 @@
      "to": "running"
     },
     {
+     "event": "await_bus",
+     "from": "waiting",
+     "to": "waiting_bus"
+    },
+    {
+     "event": "await_dependency",
+     "from": "waiting",
+     "to": "waiting_dependency"
+    },
+    {
+     "event": "await_foreign",
+     "from": "waiting",
+     "to": "waiting_foreign"
+    },
+    {
+     "event": "await_input",
+     "from": "waiting",
+     "to": "waiting_input"
+    },
+    {
+     "event": "await_plane",
+     "from": "waiting",
+     "to": "waiting_plane"
+    },
+    {
+     "event": "await_realm",
+     "from": "waiting",
+     "to": "waiting_realm"
+    },
+    {
      "event": "bus_resolved",
      "from": "waiting",
      "to": "running"
@@ -336,8 +377,168 @@
      "event": "realm_resolved",
      "from": "waiting",
      "to": "running"
+    },
+    {
+     "event": "bus_resolved",
+     "from": "waiting_bus",
+     "to": "running"
+    },
+    {
+     "event": "cancel",
+     "from": "waiting_bus",
+     "to": "cancelled"
+    },
+    {
+     "event": "deadline_exceeded",
+     "from": "waiting_bus",
+     "to": "timed_out"
+    },
+    {
+     "event": "finish_error",
+     "from": "waiting_bus",
+     "to": "failed"
+    },
+    {
+     "event": "cancel",
+     "from": "waiting_dependency",
+     "to": "cancelled"
+    },
+    {
+     "event": "deadline_exceeded",
+     "from": "waiting_dependency",
+     "to": "timed_out"
+    },
+    {
+     "event": "deps_satisfied",
+     "from": "waiting_dependency",
+     "to": "queued"
+    },
+    {
+     "event": "finish_error",
+     "from": "waiting_dependency",
+     "to": "failed"
+    },
+    {
+     "event": "cancel",
+     "from": "waiting_foreign",
+     "to": "cancelled"
+    },
+    {
+     "event": "deadline_exceeded",
+     "from": "waiting_foreign",
+     "to": "timed_out"
+    },
+    {
+     "event": "finish_error",
+     "from": "waiting_foreign",
+     "to": "failed"
+    },
+    {
+     "event": "foreign_resolved",
+     "from": "waiting_foreign",
+     "to": "running"
+    },
+    {
+     "event": "cancel",
+     "from": "waiting_input",
+     "to": "cancelled"
+    },
+    {
+     "event": "deadline_exceeded",
+     "from": "waiting_input",
+     "to": "timed_out"
+    },
+    {
+     "event": "finish_error",
+     "from": "waiting_input",
+     "to": "failed"
+    },
+    {
+     "event": "input_received",
+     "from": "waiting_input",
+     "to": "running"
+    },
+    {
+     "event": "cancel",
+     "from": "waiting_plane",
+     "to": "cancelled"
+    },
+    {
+     "event": "deadline_exceeded",
+     "from": "waiting_plane",
+     "to": "timed_out"
+    },
+    {
+     "event": "finish_error",
+     "from": "waiting_plane",
+     "to": "failed"
+    },
+    {
+     "event": "plane_resolved",
+     "from": "waiting_plane",
+     "to": "running"
+    },
+    {
+     "event": "cancel",
+     "from": "waiting_realm",
+     "to": "cancelled"
+    },
+    {
+     "event": "deadline_exceeded",
+     "from": "waiting_realm",
+     "to": "timed_out"
+    },
+    {
+     "event": "finish_error",
+     "from": "waiting_realm",
+     "to": "failed"
+    },
+    {
+     "event": "realm_resolved",
+     "from": "waiting_realm",
+     "to": "running"
     }
    ],
+   "version": "1"
+  },
+  "swarm.sync-queue": {
+   "digest": "915a2e02a77067b2e3c4e603c3bc0a545b875be9b4d41e0c5cbb677905a66346",
+   "kind": "state-successors",
+   "states": [
+    "dead_lettered",
+    "delivered",
+    "discarded",
+    "enqueued",
+    "failed_transient",
+    "pending_redrive",
+    "redriven"
+   ],
+   "terminal": [
+    "delivered",
+    "discarded",
+    "redriven"
+   ],
+   "transitions": {
+    "dead_lettered": [
+     "enqueued"
+    ],
+    "delivered": [],
+    "discarded": [],
+    "enqueued": [
+     "dead_lettered",
+     "delivered",
+     "failed_transient"
+    ],
+    "failed_transient": [
+     "dead_lettered",
+     "delivered"
+    ],
+    "pending_redrive": [
+     "discarded",
+     "redriven"
+    ],
+    "redriven": []
+   },
    "version": "1"
   },
   "swarm.taskstore": {
@@ -429,6 +630,51 @@
      "BLOCKED",
      "CANCELLED",
      "PLANNED"
+    ]
+   },
+   "version": "1"
+  },
+  "swarm.tracker-sync": {
+   "digest": "e9af8ce344b61d185448a2a08b0b88a744e885bcaa11091d28ec35d671ce2597",
+   "kind": "state-successors",
+   "states": [
+    "conflict",
+    "failed",
+    "pending",
+    "skipped_unavailable",
+    "synced"
+   ],
+   "terminal": [],
+   "transitions": {
+    "conflict": [
+     "failed",
+     "pending",
+     "skipped_unavailable",
+     "synced"
+    ],
+    "failed": [
+     "conflict",
+     "pending",
+     "skipped_unavailable",
+     "synced"
+    ],
+    "pending": [
+     "conflict",
+     "failed",
+     "skipped_unavailable",
+     "synced"
+    ],
+    "skipped_unavailable": [
+     "conflict",
+     "failed",
+     "pending",
+     "synced"
+    ],
+    "synced": [
+     "conflict",
+     "failed",
+     "pending",
+     "skipped_unavailable"
     ]
    },
    "version": "1"
