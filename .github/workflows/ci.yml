@@ -15,10 +15,10 @@ permissions:
 
 jobs:
   test:
-    # Every job runs on a GitHub-hosted runner (ubuntu-24.04). The repository is public, so hosted
-    # standard runners are free. The fork-PR condition on each job below is unchanged.
+    # Jobs run on the runner label in the CI_RUNNER variable (the self-hosted pool while it is set),
+    # otherwise on GitHub-hosted ubuntu-24.04. The fork-PR condition on each job below is unchanged.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     # The full suite takes about 65-70 minutes (64 min on GitHub-hosted, 69 min on the old pool). Bound it well
     # above that, so a stuck test fails the job instead of holding a runner for GitHub's 6-hour default.
     timeout-minutes: 120
@@ -103,7 +103,7 @@ jobs:
   # links it). scripts/ci_rust_toolchain.sh installs the toolchain pinned in rust-toolchain.toml.
   rust:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -223,7 +223,7 @@ jobs:
         run: GSD_ENGINE_BIN="$RUNNER_TEMP/gsd_engine-default" python3 -m pytest tests/test_write_faults.py -p no:cacheprovider
   clippy:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -246,7 +246,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
   parity-rust:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -276,7 +276,7 @@ jobs:
   # (the plan's release rule) and writes its reports to scheduler-out/. Every leg's children must be witnessed on that leg's engine.
   scheduler:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -323,7 +323,7 @@ jobs:
   # turns the job off without a code change.
   browser:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BROWSER_GATE != 'skip'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -342,7 +342,7 @@ jobs:
         run: python3 scripts/_ci_browser_gate.py
   supply-chain:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -365,7 +365,7 @@ jobs:
 
   elixir:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 30
     env:
       GSD_NIF_CALLER_PROJECTS: "*"
