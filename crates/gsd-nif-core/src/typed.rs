@@ -116,7 +116,7 @@ impl std::error::Error for NifError {}
 /// characters are escaped and the total output (including the truncation marker) is
 /// capped at 64 bytes of the *escaped* form, so escapes such as `\n` or `\u{...}`
 /// cannot expand past the cap.
-fn echo_for_error(value: &str) -> String {
+pub(crate) fn echo_for_error(value: &str) -> String {
     const MAX_ECHO_BYTES: usize = 64;
     const MARKER: &str = "...(truncated)";
     // Collect escaped units only until the cap is exceeded (bounded work/memory):
@@ -330,6 +330,13 @@ mod tests {
                 r#"{"api":"swarm.nif.v1","api":"swarm.nif.v1","crate":"1"}"#,
                 "duplicate key in JSON object: api",
             ),
+            // Duplicate empty-string key must not collapse last-wins (F-1).
+            (r#"{"":1,"":2}"#, "duplicate key in JSON object"),
+            // "\u+061pi" is invalid JSON (F-2): scanner must not decode '+' as hex, so serde rejects it.
+            (
+                "{\"\\u+061pi\":\"evil\",\"api\":\"swarm.nif.v1\",\"crate\":\"1\"}",
+                "invalid json",
+            ),
             // Escaped spelling of the same key still collides after decoding.
             (
                 "{\"\\u0061pi\":\"evil\",\"api\":\"swarm.nif.v1\",\"crate\":\"1\"}",
@@ -403,6 +410,17 @@ mod tests {
             assert!(echo.ends_with("...(truncated)"), "{echo:?}");
             assert!(!echo.contains('\n'), "newline must be escaped: {echo:?}");
         }
+    }
+
+    #[test]
+    fn duplicate_key_echo_is_byte_capped() {
+        // F-3: control-char keys escape to multiple bytes; echo must stay <=64 bytes with marker.
+        let key_json = serde_json::to_string(&"\u{1}".repeat(64)).expect("key json");
+        let wire = format!("{{{key_json}:1,{key_json}:2}}");
+        let err = VersionPayload::decode(&wire).expect_err("duplicate must reject");
+        let echo = err.to_string().strip_prefix("E-INPUT: duplicate key in JSON object: ").expect("prefix").to_string();
+        assert!(echo.len() <= 64, "echo must be byte-capped: {echo:?}");
+        assert!(echo.ends_with("...(truncated)"), "{echo:?}");
     }
 
     #[test]

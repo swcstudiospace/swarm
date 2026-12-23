@@ -175,12 +175,16 @@ pub fn check_json_depth(input: &str) -> Result<(), String> {
 /// `"\\u0061pi"` collide as they do after parsing. Runs after the depth cap, so its
 /// recursion is bounded by [`MAX_INPUT_DEPTH`].
 fn duplicate_json_key(input: &str) -> Option<String> {
+    enum ScanError { Malformed, Duplicate(String) }
     struct Scan<'a> { b: &'a [u8], i: usize }
     impl Scan<'_> {
         fn ws(&mut self) { while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) { self.i += 1; } }
         fn peek(&mut self) -> Option<u8> { self.ws(); self.b.get(self.i).copied() }
         fn hex4(&mut self) -> Option<u32> {
-            let s = std::str::from_utf8(self.b.get(self.i..self.i + 4)?).ok()?;
+            // Validate hex digits first: from_str_radix accepts a leading '+', which JSON forbids.
+            let digits = self.b.get(self.i..self.i + 4)?;
+            if !digits.iter().all(|b| b.is_ascii_hexdigit()) { return None; }
+            let s = std::str::from_utf8(digits).ok()?;
             let v = u32::from_str_radix(s, 16).ok()?;
             self.i += 4;
             Some(v)
@@ -223,22 +227,22 @@ fn duplicate_json_key(input: &str) -> Option<String> {
                 }
             }
         }
-        fn value(&mut self) -> Result<(), String> {
+        fn value(&mut self) -> Result<(), ScanError> {
             match self.peek() {
                 Some(b'{') => {
                     self.i += 1;
                     let mut seen = std::collections::HashSet::new();
                     if self.peek() == Some(b'}') { self.i += 1; return Ok(()); }
                     loop {
-                        let key = self.string().ok_or(()) .map_err(|_| String::new())?;
-                        if !seen.insert(key.clone()) { return Err(key); }
-                        if self.peek() != Some(b':') { return Err(String::new()); }
+                        let key = self.string().ok_or(ScanError::Malformed)?;
+                        if !seen.insert(key.clone()) { return Err(ScanError::Duplicate(key)); }
+                        if self.peek() != Some(b':') { return Err(ScanError::Malformed); }
                         self.i += 1;
                         self.value()?;
                         match self.peek() {
                             Some(b',') => { self.i += 1; }
                             Some(b'}') => { self.i += 1; return Ok(()); }
-                            _ => return Err(String::new()),
+                            _ => return Err(ScanError::Malformed),
                         }
                     }
                 }
@@ -250,21 +254,21 @@ fn duplicate_json_key(input: &str) -> Option<String> {
                         match self.peek() {
                             Some(b',') => { self.i += 1; }
                             Some(b']') => { self.i += 1; return Ok(()); }
-                            _ => return Err(String::new()),
+                            _ => return Err(ScanError::Malformed),
                         }
                     }
                 }
-                Some(b'"') => { self.string().ok_or_else(|| String::new())?; Ok(()) }
+                Some(b'"') => { self.string().ok_or(ScanError::Malformed)?; Ok(()) }
                 Some(_) => {
                     while matches!(self.b.get(self.i), Some(c) if !matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')) { self.i += 1; }
                     Ok(())
                 }
-                None => Err(String::new()),
+                None => Err(ScanError::Malformed),
             }
         }
     }
     match Scan { b: input.as_bytes(), i: 0 }.value() {
-        Err(key) if !key.is_empty() => Some(key),
+        Err(ScanError::Duplicate(key)) => Some(key),
         _ => None,
     }
 }
@@ -284,8 +288,10 @@ pub fn parse_bounded_json(input: &str) -> Result<Value, String> {
     }
     check_json_depth(input)?;
     if let Some(key) = duplicate_json_key(input) {
-        let escaped: String = key.escape_debug().take(64).collect();
-        return Err(format!("E-INPUT: duplicate key in JSON object: {escaped}"));
+        return Err(format!(
+            "E-INPUT: duplicate key in JSON object: {}",
+            typed::echo_for_error(&key)
+        ));
     }
     let value: Value =
         serde_json::from_str(input).map_err(|e| format!("E-INPUT: invalid json: {e}"))?;
