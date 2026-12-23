@@ -352,7 +352,7 @@ MAX_DEADLINE_HORIZON_S = float(MAX_TTL_S)
 #: Cap on still-live timed-out workers retained after abandonment
 #: (see ``receive``): a detached worker may be abandoned once
 #: ``abandon_grace_s`` has elapsed, up to this many live zombies.
-MAX_ABANDONED_WORKERS = 1
+MAX_ABANDONED_WORKERS = 4
 
 #: Pre-authentication work budget, PER CALLER when the transport
 #: supplies a ``caller`` identity to ``receive``: the bounds scan +
@@ -1218,13 +1218,25 @@ class ForeignReceiver:
         self._preauth_buckets: dict[tuple[str, str], list[float]] = {}
         self._preauth_lock = threading.Lock()
 
-    def _consume_preauth_token(self, key: tuple[str, str]) -> bool:
+    def _consume_preauth_token(self, key: tuple[str, str]) -> tuple[bool, tuple[str, str]]:
+        """Charge ``key``; return (charged, effective_key). The effective
+        key is the bucket actually charged (shared bucket when the table
+        is full and no idle bucket can be evicted), so refunds match."""
+        _presets = {_SHARED_UNKNOWN_PREAUTH_KEY, _MALFORMED_PREAUTH_KEY, _GLOBAL_PREAUTH_KEY}
         with self._preauth_lock:
             bucket = self._preauth_buckets.get(key)
             if bucket is None:
                 if len(self._preauth_buckets) >= MAX_PREAUTH_BUCKETS:
-                    key = _SHARED_UNKNOWN_PREAUTH_KEY
-                    bucket = self._preauth_buckets.get(key)
+                    # Evict the idlest non-preset bucket; rotating invented
+                    # identities then cannot pin every new caller to the
+                    # shared bucket, and the table stays bounded.
+                    evictable = [k for k in self._preauth_buckets if k not in _presets]
+                    if evictable:
+                        oldest = min(evictable, key=lambda k: self._preauth_buckets[k][1])
+                        del self._preauth_buckets[oldest]
+                    else:
+                        key = _SHARED_UNKNOWN_PREAUTH_KEY
+                bucket = self._preauth_buckets.get(key)
                 if bucket is None:
                     bucket = [float(PREAUTH_BURST_TOKENS), time.monotonic()]
                     self._preauth_buckets[key] = bucket
@@ -1234,9 +1246,9 @@ class ForeignReceiver:
             bucket[0] = min(float(PREAUTH_BURST_TOKENS),
                             bucket[0] + elapsed * PREAUTH_REFILL_PER_S)
             if bucket[0] < 1.0:
-                return False
+                return False, key
             bucket[0] -= 1.0
-            return True
+            return True, key
 
     def _refund_preauth_token(self, key: tuple[str, str]) -> None:
         with self._preauth_lock:
@@ -1299,13 +1311,17 @@ class ForeignReceiver:
         Refusals are typed and pre-dispatch (the capability is untouched).
         The capability runs on a daemon worker bounded by the deadline:
         on timeout cancel is set and ``E-TIMEOUT`` is raised promptly.
-        A timed-out still-live worker blocks admission until it
-        exits: it is never abandoned/overwritten while alive
-        (``abandon_grace_s``/``max_abandoned_workers`` are retained
-        for compatibility and do not admit concurrent dispatches),
-        because a concurrent dispatch would race the zombie against
-        the same capability/external state. A permanently hanging
-        capability therefore blocks the receiver until it exits.
+        A timed-out still-live worker blocks admission until
+        ``abandon_grace_s`` has elapsed since detachment; only then may
+        it be abandoned (not overwritten concurrently before grace),
+        up to ``max_abandoned_workers`` live zombies. Beyond that cap
+        admission blocks until a zombie exits, so a permanently hanging
+        capability eventually blocks the receiver again rather than
+        growing live workers without bound. A 2-arg capability receives
+        no cancel and its zombie may still commit after timeout; the
+        timed-out logical-key refusal below prevents re-executing that
+        same logical dispatch, while abandonment lets other dispatches
+        proceed after grace.
         For capabilities that cannot receive an
         idempotency key (<4 args), a fresh-deadline retry of the same
         logical dispatch after a discarded timeout is refused
@@ -1325,7 +1341,7 @@ class ForeignReceiver:
         # identity is hashed/bounded; absent caller -> shared bucket for
         # dummy work, and known-pair verification is never bucket-gated.
         _caller_key: tuple[str, str] | None = None
-        if isinstance(caller, str) and caller.strip():
+        if isinstance(caller, str) and len(caller) <= 1024 and caller.strip():
             _caller_key = ("caller", hashlib.sha256(caller.strip().encode("utf-8", "surrogatepass")).hexdigest()[:32])
         _dummy_key = _caller_key or _SHARED_UNKNOWN_PREAUTH_KEY
         _token_charged = False
@@ -1335,17 +1351,19 @@ class ForeignReceiver:
         except ForeignEnvelopeError:
             # Uniform full dummy work on every refusal path (token state
             # must not be timing-visible); the bucket is accounting only.
-            self._consume_preauth_token(_caller_key or _MALFORMED_PREAUTH_KEY)
-            d_source, d_operation, d_payload, d_deadline, d_signature = _best_effort_fields(envelope)
-            self._run_dummy_verification(_DUMMY_SECRET, d_source, d_operation,
-                                         d_payload, d_deadline, d_signature)
+            _charged, _ = self._consume_preauth_token(_caller_key or _MALFORMED_PREAUTH_KEY)
+            if _charged:
+                d_source, d_operation, d_payload, d_deadline, d_signature = _best_effort_fields(envelope)
+                self._run_dummy_verification(_DUMMY_SECRET, d_source, d_operation,
+                                             d_payload, d_deadline, d_signature)
             raise ForeignAuthError(_refusal) from None
         secret = self._secrets.get(source)
         known_pair = secret is not None and operation in self._allowed.get(source, frozenset())
         if not known_pair:
-            self._consume_preauth_token(_dummy_key)
-            self._run_dummy_verification(_DUMMY_SECRET, source, operation,
-                                         raw_payload, raw_deadline, signature)
+            _charged, _ = self._consume_preauth_token(_dummy_key)
+            if _charged:
+                self._run_dummy_verification(_DUMMY_SECRET, source, operation,
+                                             raw_payload, raw_deadline, signature)
             raise ForeignAuthError(_refusal)
         # Charge the per-caller bucket when a transport caller is
         # supplied; for anonymous calls use a per-(source, operation)
@@ -1360,7 +1378,11 @@ class ForeignReceiver:
         # transports must rate-limit call rate.
         _bucket_key = _caller_key or ("pair", hashlib.sha256(
             f"{source}\x00{operation}".encode("utf-8")).hexdigest()[:32])
-        _token_charged = self._consume_preauth_token(_bucket_key)
+        _token_charged, _bucket_key = self._consume_preauth_token(_bucket_key)
+        if not _token_charged:
+            # Bucket empty: cheap generic refusal (no bounds/freeze/HMAC
+            # work) so a flooder cannot force unlimited verification cost.
+            raise ForeignAuthError(_refusal)
         try:
             deadline = _deadline_epoch(raw_deadline)
             _check_payload_bounds(raw_payload)
@@ -1464,6 +1486,7 @@ class ForeignReceiver:
             # BEFORE claim() so a claim refusal/exception mutates no
             # worker accounting and consumes no signature.
             _active = self._active_worker
+            _pending_abandon: threading.Thread | None = None
             self._abandoned_workers = [w for w in self._abandoned_workers if w.is_alive()]
             if _active is not None and (_active.is_alive() or not self._active_detached):
                 abandonable = False
@@ -1473,7 +1496,10 @@ class ForeignReceiver:
                     elif self._active_detached_at is not None:
                         abandonable = now - self._active_detached_at >= self._abandon_grace_s
                 if abandonable and len(self._abandoned_workers) < self._max_abandoned_workers:
-                    self._abandoned_workers.append(_active)
+                    # Defer accounting until admission actually succeeds
+                    # (below, after claim/timed-out checks): appending now
+                    # would consume the slot even if claim() then refuses.
+                    _pending_abandon = _active
                 else:
                     raise SwarmError(ErrorCode.E_CAPACITY,
                                      "ForeignReceiver: a previous capability is still running; "
@@ -1508,6 +1534,8 @@ class ForeignReceiver:
                 self._seen_signatures[signature] = float(deadline)
             if float(deadline) < self._replay_next_prune_at:
                 self._replay_next_prune_at = float(deadline)
+            if _pending_abandon is not None:
+                self._abandoned_workers.append(_pending_abandon)
             self._active_worker = worker
             self._active_detached = False
             self._active_detached_at = None
@@ -1604,8 +1632,16 @@ class ForeignReceiver:
             raise
         if "error" in outcome:
             # Signature retained until deadline (single-use on all paths):
-            # a faulting capability may have partially side-effected.
+            # a faulting capability may have partially side-effected, so
+            # record its logical key exactly like a discarded timeout:
+            # a fresh-deadline retry must not re-execute a partial effect
+            # (permanent refusal for <4-arg capabilities, key dedup otherwise).
             exc = outcome["error"]
+            with self._worker_lock:
+                _tk = _idempotency_key_for(source, operation, payload)
+                self._timed_out_workers[_tk] = worker
+                self._timed_out_keys[_tk] = (math.inf if not self._accepts_idempotency
+                                             else float(deadline) + self._max_deadline_s)
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise exc
             if isinstance(exc, SwarmError):

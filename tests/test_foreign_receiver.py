@@ -727,18 +727,12 @@ def test_replay_refusal_does_not_consume_abandon_slot():
         with pytest.raises(fd.ForeignAuthError):
             recv.receive(first)
         fresh = _envelope(payload={"lane": "c"}, deadline=time.time() + 30.0)
-        with pytest.raises(SwarmError) as ei:  # zombie still alive: no overwrite (F-69)
-            recv.receive(fresh)
-        _assert_code(ei.value, ErrorCode.E_CAPACITY)
+        # Replay refusal above must not consume the abandon slot: past
+        # grace the zombie is abandoned (bounded) and fresh proceeds,
+        # matching test_uncooperative_timeout_blocks_next_until_worker_exits.
+        assert recv.receive(fresh)["status"] == "completed"
         release.set()
-        for _ in range(100):
-            try:
-                assert recv.receive(fresh)["status"] == "completed"
-                break
-            except SwarmError:
-                time.sleep(0.02)
-        else:
-            raise AssertionError("receiver never recovered after worker exit")
+        assert recv.receive(_envelope(payload={"lane": "recovered"}, deadline=time.time() + 30.0))["status"] == "completed"
     finally:
         release.set()
 
