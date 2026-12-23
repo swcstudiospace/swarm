@@ -525,7 +525,9 @@ class PhaseStateStore:
                         "raw put cannot plant/change holds; holds are owned "
                         "by transition_phase/apply_verdict", field="holds")
             return
-        if mapped is not None and _existing_stage == mapped:
+        if mapped is not None and _existing_stage == mapped \
+                and _existing_verdict is not None \
+                and _existing_verdict.value in _REST_VERDICTS:
             raise SwarmError(
                 ErrorCode.E_POLICY,
                 "stage of a verdict-parked row is bound to its verdict; "

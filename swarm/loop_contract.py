@@ -590,7 +590,18 @@ def resolve_replay_for_record(table_id: str | None = None, record: dict[str, Any
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"replay record must be a mapping, got {type(record).__name__}",
                          table=table_id)
-    state = record.get("to_state") or record.get("state") or record.get("to")
+    state = None
+    for _state_key in ("to_state", "state", "to"):
+        if _state_key in record:
+            state = record[_state_key]
+            break
+    if _state_key in record and not state:
+        # Present-but-falsy state (absent keys alone fall through): fail
+        # loud rather than replaying under a substitute later key (F-37).
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"replay record carries a present-but-empty {_state_key!r} state; "
+                         "refusing to replay under a substitute state",
+                         table=table_id)
     resolved = resolve_replay_table(table_id, record.get("table_version"), registry)
     return {**resolved, "state": state}
 
@@ -1032,9 +1043,12 @@ def _require_mint_authority() -> None:
         # No SWARM_SIGNING_KEY: bind the caller token to a trusted secret
         # the caller did not merely self-assert (F-25). The token must
         # equal the provisioned HMAC signing secret when one is loaded
-        # (env or owner-provisioned source), or, for Ed25519-only
-        # deployments, an HMAC over the owner-custodied wait-kind key
-        # (0600 key file / owner-set env). The global
+        # (env or owner-provisioned source). Never derive it from the
+        # wait-kind key: that key is same-uid-readable by worker processes
+        # (env or the shared 0600 key file, trusted without a fingerprint
+        # pin by default), so deriving the mint token from it would let
+        # the very workers the separation excludes compute the token and
+        # mint proofs themselves (F-38). The global
         # real_key_configured() property alone authenticates no caller.
         from . import envelope
 
@@ -1044,9 +1058,6 @@ def _require_mint_authority() -> None:
             _secret = _hmac_mat[0].decode("utf-8", "surrogateescape")
             if not envelope._is_public_dev_value(_secret):  # noqa: SLF001
                 _trusted = _secret
-        if _trusted is None and envelope._ed25519_key() is not None:  # noqa: SLF001
-            _trusted = hmac.new(_load_wait_kind_key(),
-                                b"swarm-attestation-mint", hashlib.sha256).hexdigest()
         if _trusted is None or not hmac.compare_digest(tok, _trusted):
             raise SwarmError(ErrorCode.E_POLICY,
                              "attestation mint requires owner authority: "

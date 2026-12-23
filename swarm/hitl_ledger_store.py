@@ -584,13 +584,25 @@ class HitlLedgerStore:
         return True
 
     def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
+        _exp = (len(records), records[-1].hash if records else _GENESIS)
+        _local = self._hwm_last_locked()
+        if _local is not None and (_local[0], _local[1]) != _exp:
+            raise HitlStoreCorruptError(
+                f"{self.path}: high-water mark ({_local[0]}, {_local[1]!r}) does not "
+                f"match chain head {_exp!r} (rollback/truncation?)")
+        if _local is None and (records or self._genesis_path.is_file()):
+            raise HitlStoreCorruptError(
+                f"{self.path}: high-water log missing for an established chain (deleted/truncated .hwm?)")
         _ext = self._external_hwm_last_locked()
         if _ext is not None:
-            _exp = (len(records), records[-1].hash if records else _GENESIS)
             if (_ext[0], _ext[1]) != _exp:
                 raise HitlStoreCorruptError(
                     f"{self.path}: external high-water anchor ({_ext[0]}, {_ext[1]!r}) does not "
                     f"match chain head {_exp!r} (rollback/truncation?)")
+        elif _local is not None and _local[0] > 0:
+            raise HitlStoreCorruptError(
+                f"{self.path}: external high-water anchor missing for an established chain "
+                "(deleted external anchor?)")
         genesis_present = self._check_genesis_marker_locked()
         anchor = self._anchor_path
         if records and not genesis_present:
@@ -721,8 +733,10 @@ class HitlLedgerStore:
             ext = self._external_hwm_path
             ext.parent.mkdir(parents=True, exist_ok=True)
             self._hwm_append_at(ext, seq, head)
-        except OSError:
-            pass  # external anchor unavailable: local HWM still enforced
+        except OSError as exc:
+            raise HitlStoreError(ErrorCode.E_DEP,
+                f"{self._external_hwm_path}: external high-water anchor unavailable ({exc}); "
+                "refusing to commit without the external monotonic anchor") from exc
 
     def _hwm_append_at(self, hwm: Path, seq: int, head: str) -> None:
         last = self._hwm_last_at(hwm)
@@ -745,9 +759,13 @@ class HitlLedgerStore:
             pass
 
     def _write_head_locked(self, seq: int, head: str) -> None:
-        self._hwm_append_locked(seq, head)
+        # Anchor first, HWM second: a crash between them leaves the HWM at
+        # the predecessor, which pending recovery (still present until both
+        # writes land) completes; HWM-first would leave an append-only HWM
+        # ahead of a rolled-back predecessor and brick the store (F-34).
         self._atomic_write_json_locked(
             self._anchor_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
+        self._hwm_append_locked(seq, head)
 
     def _write_anchor_locked(self, record: HitlRecord) -> None:
         self._write_genesis_marker_locked()
@@ -824,7 +842,11 @@ class HitlLedgerStore:
         # a higher recorded maximum proves the chain advanced past this
         # append, so re-anchoring it would silently erase later records.
         _hwm = self._hwm_last_locked()
-        if _hwm is not None and (_hwm[0], _hwm[1]) not in {
+        if _hwm is None:
+            raise HitlStoreCorruptError(
+                f"{self.path}: high-water log missing during pending recovery "
+                "(deleted/truncated .hwm?); refusing recovery")
+        if (_hwm[0], _hwm[1]) not in {
                 (obj["seq"] - 1, obj["prev_hash"]), (obj["seq"], obj["head"])}:
             raise HitlStoreCorruptError(
                 f"{self.path}: high-water mark ({_hwm[0]}, {_hwm[1]!r}) is beyond "
