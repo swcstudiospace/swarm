@@ -16,7 +16,7 @@
 //! `DirtyCpu`, and thread/queue operations that may wait use `DirtyIo`.
 
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod telemetry;
 
@@ -49,22 +49,25 @@ static REGISTRY: OnceLock<Arc<ProjectRegistry>> = OnceLock::new();
 
 /// Runs `body` inside the existing [`tagged`] panic guard, timing it with
 /// [`Instant`] and recording the duration under its bounded
-/// `(operation, scheduler)` labels. Recording happens inside the same guard
-/// (F-4) so a panic there (e.g. `LazyLock` initialisation on first use)
-/// becomes `E-INTERNAL` instead of unwinding across the FFI boundary;
-/// `record` itself never blocks (try-lock/drop, F-3), so this stays bounded
-/// on the normal scheduler too. Return values and error strings pass
-/// through unchanged; see [`telemetry`] for the budget and label sets.
+/// `(operation, scheduler)` labels.
+///
+/// Recording is best-effort and off the result path (F-4/F-5/F-6): it runs
+/// from [`telemetry::RecordOnDrop`]'s `Drop`, which also fires while
+/// unwinding a panicking body (so failures are counted), and only calls
+/// `record_best_effort`, which catches its own panics — a telemetry fault
+/// can never turn a successful (already-committed) body into `E-INTERNAL`.
+/// The const-initialised histogram table needs no first-use init (F-5) and
+/// `record` never blocks (try-lock/drop, F-3), so this stays bounded on the
+/// normal scheduler too. Return values and error strings pass through
+/// unchanged; see [`telemetry`] for the budget and label sets.
 fn timed<T>(
     operation: Operation,
     scheduler: SchedulerClass,
     body: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     tagged(|| {
-        let started = Instant::now();
-        let result = body();
-        telemetry::record(operation, scheduler, started.elapsed());
-        result
+        let _recording = telemetry::RecordOnDrop::new(operation, scheduler);
+        body()
     })
 }
 

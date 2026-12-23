@@ -490,6 +490,19 @@ def _timed(s: str) -> float:
     return time.perf_counter() - t0
 
 
+def _median_seconds(s: str, runs: int) -> float:
+    """Median wall time over `runs` scans (F-7): repeated measurements, not
+    best-of, so a few contended runs neither hide a blow-up nor flake."""
+    import statistics
+    import time
+    samples = []
+    for _ in range(runs):
+        started = time.perf_counter()
+        redact_text(s)
+        samples.append(time.perf_counter() - started)
+    return statistics.median(samples)
+
+
 @pytest.mark.parametrize("name", ["dot", "dash", "plus", "scheme_colons", "dashes", "b64url", "eyj_dash", "bearer", "pem",
                                   "quote_eq", "pairs", "kv", "flags", "userinfo", "backslashes", "colon_pairs"])
 def test_adversarial_200kb_inputs_scan_in_bounded_time(name):
@@ -1577,23 +1590,15 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
         redact_text(small)  # warm up: first-scan costs must not inflate t_small
-        t_small = float("inf")
-        for _ in range(3):
-            started = time.perf_counter()
-            redact_text(small)
-            t_small = min(t_small, time.perf_counter() - started)
-        t_big = float("inf")
-        out = ""
-        for _ in range(2):
-            started = time.perf_counter()
-            out = redact_text(big)
-            t_big = min(t_big, time.perf_counter() - started)
+        t_small = _median_seconds(small, 5)
+        t_big = _median_seconds(big, 3)
+        out = redact_text(big)
         # Linear scaling guard: 4x input must stay well under quadratic cost (16x).
-        # Best-of runs are the anti-flake protection on loaded runners, so the
-        # bounds stay tight: 3.0s absolute, and a pure ratio (1ms timer-noise
-        # floor, no +1.0s slack for a sub-second t_small to hide a 1-2s blow-up in).
+        # Median-of-repeated (F-7), noise-aware: the +0.5s slack absorbs timer/
+        # scheduler noise when t_small is tiny instead of a 1ms floor that made
+        # the ratio an effective 8ms cap; a quadratic blow-up (~16x) still trips it.
         assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big / max(t_small, 1e-3) < 8, (lead, unit, t_small, t_big)
+        assert t_big < 8 * t_small + 0.5, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
@@ -1647,8 +1652,8 @@ def test_a_comment_of_repeated_assignments_scans_in_linear_time(unit):
     """Scaling check, not a wall-clock cap: the same comment unit at 250 KB and at 1 MB. 4x the input must not cost 16x the time."""
     def comment(size: int) -> str:
         return "# " + unit * (size // len(unit)) + '"x"'
-    _best_seconds(comment(250_000), 1)  # warm up before measuring
-    small = _best_seconds(comment(250_000), 3)
-    big = _best_seconds(comment(1_000_000), 2)
-    assert big / max(small, 1e-3) < 9, (unit, small, big)
+    _median_seconds(comment(250_000), 1)  # warm up before measuring
+    small = _median_seconds(comment(250_000), 5)
+    big = _median_seconds(comment(1_000_000), 3)
+    assert big < 9 * small + 0.5, (unit, small, big)  # median, noise-aware slack (F-7)
     assert big < 3.0, (unit, big)  # generous absolute ceiling against a blow-up

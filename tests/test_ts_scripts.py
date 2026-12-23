@@ -45,8 +45,10 @@ def test_orch_scorecard_v2_twin_and_python_target_exist():
     assert 'passthrough("orch_scorecard_v2")' in twin
 
 
-@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
 def test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed(tmp_path):
+    # Bun-required (F-8): never skip — a lane without bun must fail loudly
+    # here instead of merging a broken twin green on the existence check alone.
+    assert HAS_BUN, "bun is required to run this test; install bun in lanes exercising TS twins instead of skipping"
     twin_run = subprocess.run(
         [BUN, str(ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts"), "--dry-run", "--json"],
         cwd=ROOT, capture_output=True, text=True, env={**os.environ, "SWARM_DIR": str(tmp_path / ".swarm")},

@@ -19,9 +19,15 @@
 //! from spinning to yielding under sustained contention (F-2); a cell that
 //! cannot be read consistently within the bounded snapshot budget is dropped
 //! from the snapshot rather than emitted torn (F-2/F-3).
+//!
+//! Recording is best-effort and off the result path (F-4/F-5/F-6): the table
+//! is const-initialised (no `LazyLock` first-use init that could block a
+//! `Normal`-scheduler caller or poison later calls), [`record_best_effort`]
+//! swallows any recording panic, and [`RecordOnDrop`] records on both the
+//! return and unwind paths so panicking bodies are not excluded.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// Mean instrumentation-overhead budget per timed call, in microseconds.
@@ -156,7 +162,7 @@ impl Drop for WriteGuard<'_> {
 }
 
 impl HistogramCell {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             version: AtomicU64::new(0),
             write_lock: AtomicBool::new(false),
@@ -257,19 +263,27 @@ impl HistogramCell {
     }
 }
 
-/// All cells, indexed `[operation][scheduler]`; built once on first use.
-static HISTOGRAMS: LazyLock<[[HistogramCell; 3]; 12]> = LazyLock::new(|| {
-    let mut rows: Vec<[HistogramCell; 3]> = Vec::with_capacity(Operation::ALL.len());
-    for _ in Operation::ALL {
-        rows.push([
-            HistogramCell::new(),
-            HistogramCell::new(),
-            HistogramCell::new(),
-        ]);
-    }
-    rows.try_into()
-        .unwrap_or_else(|_| panic!("histogram table must have exactly 12 rows"))
-});
+/// All cells, indexed `[operation][scheduler]`.
+///
+/// Const-initialised (F-5) rather than built lazily on first use: no
+/// one-time initialisation runs on any caller thread, so a cold-start
+/// `Normal`-scheduler call (e.g. `version`) can never block waiting for
+/// another thread to build the table, and a hypothetical init panic can
+/// never poison every later recording (F-4).
+static HISTOGRAMS: [[HistogramCell; 3]; 12] = [
+    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+    [HistogramCell::new(), HistogramCell::new(), HistogramCell::new()],
+];
 
 fn histograms() -> &'static [[HistogramCell; 3]; 12] {
     &HISTOGRAMS
@@ -294,6 +308,37 @@ pub fn record(operation: Operation, scheduler: SchedulerClass, duration: Duratio
     cell.add_sum_saturating(ns);
     cell.max_ns.fetch_max(ns, Ordering::Relaxed);
     cell.buckets[bucket].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Best-effort [`record`]: any panic (allocation failure, poisoned state in
+/// a future storage change) is caught and dropped (F-4) so a telemetry
+/// fault can never convert a successful operation — whose side effects may
+/// already be committed — into `E-INTERNAL`, nor recur on later calls.
+pub fn record_best_effort(operation: Operation, scheduler: SchedulerClass, duration: Duration) {
+    let _ = catch_unwind(AssertUnwindSafe(|| record(operation, scheduler, duration)));
+}
+
+/// Drop guard that records exactly once when it goes out of scope —
+/// including while unwinding from a panicking body (F-6), so panic /
+/// `E-INTERNAL` latencies are counted like any other call. Its `Drop`
+/// only calls [`record_best_effort`], so dropping during unwind cannot
+/// itself panic (which would abort).
+pub struct RecordOnDrop {
+    operation: Operation,
+    scheduler: SchedulerClass,
+    started: Instant,
+}
+
+impl RecordOnDrop {
+    pub fn new(operation: Operation, scheduler: SchedulerClass) -> Self {
+        Self { operation, scheduler, started: Instant::now() }
+    }
+}
+
+impl Drop for RecordOnDrop {
+    fn drop(&mut self) {
+        record_best_effort(self.operation, self.scheduler, self.started.elapsed());
+    }
 }
 
 /// A point-in-time read of one bounded series.
@@ -576,6 +621,22 @@ mod tests {
             .expect("released cell must read consistently");
         assert_eq!(after, before, "no writer committed while the guard was held");
         assert_eq!(after.3.iter().sum::<u64>(), after.0);
+    }
+
+    #[test]
+    fn drop_guard_records_on_unwind_and_best_effort_records() {
+        // F-6: a panicking body is recorded (guard drops during unwind);
+        // F-4: record_best_effort records on the normal path without panicking.
+        let before = sample("circuit_status", "dirty_io").count;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = RecordOnDrop::new(Operation::CircuitStatus, SchedulerClass::DirtyIo);
+            panic!("simulated body panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(sample("circuit_status", "dirty_io").count, before + 1);
+        let before = sample("circuit_reset", "normal").count;
+        record_best_effort(Operation::CircuitReset, SchedulerClass::Normal, Duration::from_micros(3));
+        assert_eq!(sample("circuit_reset", "normal").count, before + 1);
     }
 
     #[test]
