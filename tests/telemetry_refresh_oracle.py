@@ -319,7 +319,14 @@ def derive_snapshot(root: str | Path | None = None, *, clock: Clock = SYSTEM_CLO
     for t in tasks:
         deps: list[str] = _loads(t.get("depends_on"), [])
         deps_met = all((by_id.get(d) or {}).get("state") in SATISFIED_STATES for d in deps)
-        state = from_task_state(t["state"], deps_met=deps_met)
+        try:
+            state = from_task_state(t["state"], deps_met=deps_met)
+        except Exception:  # noqa: BLE001 - F-42: retry with the bound kind; legacy WAITING only for unknown states
+            try:
+                state = from_task_state(t["state"], deps_met=deps_met,
+                                        wait_kind="input" if t["state"] == "CHANGES_REQUESTED" else "dependency")
+            except Exception:  # noqa: BLE001
+                state = RunState.WAITING
         attempt = max(int(t.get("attempt") or 0), 1)
         run_id = f"{t['task_id']}.a{attempt}"
         if state is RunState.FAILED and finished.get(run_id) == RunState.TIMED_OUT.value:
