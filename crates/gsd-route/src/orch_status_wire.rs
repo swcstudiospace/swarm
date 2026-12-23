@@ -702,13 +702,23 @@ fn wall_text_int(wall: f64, was_int: bool, int_value: Option<i64>) -> Result<Str
             Ok(number.to_string())
         }
         None if was_int => {
-            // Sole bound: abs < 2^53 makes the cast below exact and in
-            // range (2^53 << i64::MAX), so no wider i64 checks are needed.
-            // NaN/inf fail fract/abs here too.
-            if wall.fract() != 0.0 || wall.abs() >= 9007199254740992.0 {
+            // abs < 2^53 bounds the cast below to i64 range, and -0.0 is
+            // rejected explicitly: it passes fract/abs and casts to 0,
+            // silently changing the spelling. The exact round-trip check
+            // verifies the cast really names this wall (0.0 == -0.0, hence
+            // the sign check above cannot be folded into it). NaN/inf
+            // fail fract/abs here too.
+            if wall.fract() != 0.0
+                || wall.abs() >= 9007199254740992.0
+                || (wall == 0.0 && wall.is_sign_negative())
+            {
                 return Err(inconsistent());
             }
-            Ok((wall as i64).to_string())
+            let cast = wall as i64;
+            if cast as f64 != wall {
+                return Err(inconsistent());
+            }
+            Ok(cast.to_string())
         }
         None => Ok(py_float(wall)),
     }
@@ -1789,6 +1799,7 @@ mod tests {
             (5.0, false, Some(5)),
             (5.0, true, Some(999)),
             (5.5, true, None),
+            (-0.0, true, None),
         ] {
             let mut typed = base.clone();
             typed.now_wall = wall;

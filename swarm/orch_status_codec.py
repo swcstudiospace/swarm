@@ -434,8 +434,12 @@ def _check_finite_at(value: Any, depth: int) -> None:
             if not math.isfinite(item):
                 raise _NonFinite()
         elif isinstance(item, Mapping):
-            if not isinstance(item, dict):
-                raise OverflowError("non-JSON mapping")
+            # Classify every Mapping alike, exactly as _check_i64 does:
+            # rejecting non-dict mappings only here made encode and decode
+            # disagree on the same nested MappingProxy value. Nested
+            # non-dict mappings inside a row are rejected at the row stage
+            # (_has_nested_non_dict_mapping / _check_row_values), so this
+            # walk only judges finiteness, depth, integers and keys.
             marker = (id(item), item_depth)
             if marker in seen:
                 continue
@@ -967,34 +971,65 @@ def encode_request(request: OrchStatusRequest) -> bytes:
     try:
         # The pruned checks above validate a shared DAG in linear time, but
         # json.dumps expands sharing: [dag, dag] repeated ~60 levels would
-        # hang/OOM exponentially. Bound the expanded node count, computed
-        # once per distinct container (saturating early), before rendering.
+        # hang/OOM exponentially. Bound the expanded *byte* count (string
+        # and key lengths included, not just node count: one shared 1MB
+        # string under ~18 doubling levels is ~262k leaves but ~262GB of
+        # output), computed once per distinct container (saturating
+        # early), before rendering.
         _memo: dict[int, int] = {}
         _active: set[int] = set()
+        _str_costs: dict[int, tuple[str, int]] = {}
+
+        def _str_bytes(text: str) -> int:
+            hit = _str_costs.get(id(text))
+            if hit is not None and hit[0] is text:
+                return hit[1]
+            cost = 2
+            for char in text:
+                code = ord(char)
+                if char in '"\\' or code < 0x20 or code > 0xFFFF:
+                    cost += 12 if code > 0xFFFF else 6
+                elif code < 0x7F:
+                    cost += 1
+                else:
+                    cost += 6
+            _str_costs[id(text)] = (text, cost)
+            return cost
 
         def _expanded(item: Any, depth: int) -> int:
             if depth > _MAX_DEPTH:
                 raise OverflowError("expanded size")
+            if isinstance(item, str):
+                return _str_bytes(item)
             if isinstance(item, Mapping):
-                source: Any = item
                 try:
-                    children: Any = list(source.values())
+                    entries = list(item.items())
                 except Exception:
                     raise OverflowError("expanded size") from None
-                is_container = True
+                children: Any = entries
             elif isinstance(item, (list, tuple)):
                 children = list(item)
-                is_container = True
+            elif isinstance(item, bool) or item is None:
+                return 5
+            elif isinstance(item, (int, float)):
+                return 24
             else:
-                return 1
+                return 8
             if key_in_memo := (key := id(item)) in _memo:
                 return _memo[key]
             if key in _active:
                 raise OverflowError("expanded size")
             _active.add(key)
-            total = 1
+            total = 2
             for child in children:
-                total += _expanded(child, depth + 1)
+                if isinstance(item, Mapping):
+                    key_text, child_value = child
+                    total += _str_bytes(key_text) if isinstance(key_text, str) else 8
+                    total += _expanded(child_value, depth + 1)
+                else:
+                    total += _expanded(child, depth + 1)
+                # Separator plus the newline+indent json.dumps emits.
+                total += 2 * depth + 4
                 if total > 1_000_000:
                     raise OverflowError("expanded size")
             _active.discard(key)

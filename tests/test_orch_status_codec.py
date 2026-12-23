@@ -267,6 +267,50 @@ def test_encode_rejects_exponentially_shared_dag_but_allows_small_sharing():
     assert decode_request(encode_request(ok)).tasks[0] == {"a": [1, 2], "b": [1, 2]}
 
 
+def test_encode_rejects_string_amplification_dag():
+    # Byte amplification, not node count: ~262k leaves under the node
+    # bound, but each leaf is one shared long string (value and key forms).
+    base = decode_request(LIST_REQUEST)
+    big = "x" * 100_000
+    for leaf in ([big], [{big: 1}]):
+        dag: object = leaf
+        for _ in range(18):
+            dag = [dag, dag]
+        bad = OrchStatusRequest(**{**base.__dict__, "tasks": ({"n": dag},)})
+        with pytest.raises(OrchStatusCodecError) as excinfo:
+            encode_request(bad)
+        assert str(excinfo.value) == "E-INPUT: invalid JSON"
+
+
+def test_nested_mapping_proxy_fault_precedes_duplicate_verdict_on_both_paths():
+    from types import MappingProxyType
+
+    proxy = MappingProxyType({"a": 1})
+    payload = {
+        **LIST_REQUEST,
+        "verdicts": [
+            {"task_id": "T-A", "rows": [{"n": proxy}]},
+            {"task_id": "T-A", "rows": []},
+        ],
+    }
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        decode_request(payload)
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"
+    base = decode_request(LIST_REQUEST)
+    bad = OrchStatusRequest(
+        **{
+            **base.__dict__,
+            "verdicts": (
+                VerdictEntry(task_id="T-A", rows=({"n": proxy},)),
+                VerdictEntry(task_id="T-A", rows=()),
+            ),
+        }
+    )
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_request(bad)
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"
+
+
 def test_decode_rejects_non_json_row_values():
     import datetime
     from decimal import Decimal
@@ -398,6 +442,9 @@ def test_schema_qualifies_unknown_keys_for_wire_checks():
     assert "for field validation only" not in request
     assert "Whole-value wire checks run first" in request
     assert "1e999" in request and "'invalid JSON'" in request
+    assert "cannot express those wire checks" in schema["description"]
+    assert "cannot express those wire checks" in request
+    assert "not a substitute for the codecs" in schema["description"]
 
 
 def test_encode_rejects_invalid_scalar_field_types():
