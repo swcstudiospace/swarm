@@ -1575,17 +1575,21 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
-        big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        big = lead + unit * (2_000_000 // len(unit)) + "\npassword=hunter2"
         started = time.perf_counter()
         redact_text(small)
         t_small = time.perf_counter() - started
         started = time.perf_counter()
         out = redact_text(big)
         t_big = time.perf_counter() - started
-        # Linear scaling guard: 4x input must stay well under quadratic cost.
-        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
+        # Linear scaling guard: 8x input (250k -> 2M) costs ~8x linear but
+        # ~64x quadratic. No additive slack: a fixed +seconds term dominates
+        # a fast runner's small-input time and masks quadratic behaviour.
+        # The 16x ratio bound leaves 2x noise headroom over linear while
+        # still rejecting quadratic growth; ratio (not absolute seconds)
+        # keeps shared/loaded runners from flaking it.
         assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
+        assert t_big < t_small * 16, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

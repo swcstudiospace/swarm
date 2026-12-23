@@ -84,14 +84,24 @@ def derive_swarm_state(root: str | Path | None = None, *, corr: str | None = Non
     Task Store is ERROR. Lazy TaskStore import (observability's pattern) avoids
     the taskstore -> envelope -> state_store cycle.
 
-    Historical scopes, restored: ``corr=None`` (the default) is the global
-    aggregate over every correlation (``correlation_id`` None), as
-    build_swarm_state() always derived before U36; ``corr=''`` is the
+    ``corr=None`` (the default) is fail-closed: it names no scope, so it
+    derives an EMPTY zero-progress view for correlation None and never
+    aggregates over every correlation (a global aggregate persisted to the
+    single fossil would clobber a real correlation's projection, and a
+    no-corr parity check must not certify a view get() would not return).
+    Callers that need a scope pass it explicitly; get(corr=None) resolves
+    to the fossil's own correlation before deriving. ``corr=''`` is the
     distinct empty-string scope, counting only rows whose correlation_id
     is '' and reporting ``correlation_id`` ''.
     """
-    scope = corr
     done = total = active = 0
+    if corr is None:
+        return {
+            "version": "1.0",
+            "correlation_id": None,
+            "swarm_state": "EMPTY",
+            "progress": {"done": 0, "total": 0, "active": 0},
+        }
     try:
         from .taskstore import TaskStore
 
@@ -110,19 +120,16 @@ def derive_swarm_state(root: str | Path | None = None, *, corr: str | None = Non
                     pass
             raise
         try:
-            if corr is None:
-                # Global scope (historical default): every row counts.
-                tasks = ts.list()
-            else:
-                # Strict equality for a named scope ('' included): rows
-                # with a missing/NULL/other correlation must not count
-                # toward `corr`, even if a list implementation returns
-                # them (TaskStore.list treats '' as unfiltered).
-                try:
-                    listed = ts.list(correlation_id=corr)
-                except TypeError:
-                    listed = ts.list()
-                tasks = [t for t in listed if t.get("correlation_id") == corr]
+            # Strict equality for a named scope ('' included): rows
+            # with a missing/NULL/other correlation must not count
+            # toward `corr`, even if a list implementation returns
+            # them (TaskStore.list treats '' as unfiltered). corr=None
+            # returned fail-closed above and never reaches the store.
+            try:
+                listed = ts.list(correlation_id=corr)
+            except TypeError:
+                listed = ts.list()
+            tasks = [t for t in listed if t.get("correlation_id") == corr]
         finally:
             try:
                 ts.close()
@@ -176,21 +183,6 @@ def _consolidated_metrics(derived: dict[str, Any]) -> dict[str, Any]:
             "completion": (done / total * 100) if total else 0}
 
 
-#: Fossil extras naming the fossil correlation's slice/subagent: identity,
-#: not generic payload. Carrying them onto a view for another correlation
-#: would attach the fossil's slice/subagent to the requested scope.
-_FOSSIL_IDENTITY_KEYS = frozenset({
-    "slice_id", "subagent_id", "task_slice", "error_partial", "error_agg",
-})
-
-
-def _fossil_extras(fossil: dict[str, Any]) -> dict[str, Any]:
-    """Extras safe to carry onto another correlation's view: non-state,
-    non-identity fossil keys only."""
-    return {k: v for k, v in fossil.items()
-            if k not in _FOSSIL_STATE_KEYS and k not in _FOSSIL_IDENTITY_KEYS}
-
-
 def parity_report(root: str | Path | None = None, *, corr: str | None = None) -> dict[str, Any]:
     """Exact legacy-vs-derived diff over the parity keys (U36 G2 proof).
 
@@ -208,6 +200,18 @@ def parity_report(root: str | Path | None = None, *, corr: str | None = None) ->
     derived_full = derive_swarm_state(root, corr=effective_corr)
     legacy = {k: legacy_full.get(k) for k in _PARITY_KEYS}
     derived = {k: derived_full.get(k) for k in _PARITY_KEYS}
+    if effective_corr is None:
+        # No-scope (no corr supplied and the fossil carries none): there is
+        # no explicit correlation to certify parity for, so fail closed as
+        # incomparable rather than comparing against a global aggregate.
+        return {
+            "ok": False,
+            "comparable": False,
+            "reason": "no correlation supplied and fossil carries no correlation_id; parity requires an explicit corr",
+            "diff": {},
+            "legacy": legacy,
+            "derived": derived,
+        }
     if fossil_corr != effective_corr:
         return {
             "ok": False,
@@ -261,12 +265,16 @@ class TriggerStore:
         ``correlation_id=None`` stores SQL NULL and ``''`` stores '';
         the column is nullable and the insert binds the value as given,
         so the None/'' distinction is preserved, never coerced.
-        ``trigger_id`` binds the same way: ``''`` stores '' (first call
-        fires, repeats are seen), and None stores SQL NULL, which
-        ``WHERE id=NULL`` never matches, so every None call inserts a
-        fresh row and fires. That nullable behaviour is the historical
-        contract for callers propagating a missing id as None/''.
+        ``trigger_id=None`` raises TypeError and ``''`` raises ValueError:
+        None binds SQL NULL, which ``WHERE id=NULL`` never matches (every
+        call would insert a fresh row and refire), and '' would coalesce
+        distinct empty-id triggers into one row. Both are rejected like
+        an absent trigger_id instead of being recorded.
         """
+        if trigger_id is None:
+            raise TypeError("trigger_id must be a non-empty string, not None")
+        if trigger_id == "":
+            raise ValueError("trigger_id must be a non-empty string")
         conn = sqlite3.connect(self.path)
         try:
             with _tx(conn):
@@ -286,9 +294,10 @@ class TriggerStore:
 
         Accepts the historical keyword spellings (``corr=``, ``id=``) via
         ``**kw`` and delegates the atomic check-set to seen_trigger.
-        An explicit ``trigger_id=None``/``''`` delegates like any other
-        value (nullable binding, as in seen_trigger); only an absent
-        trigger_id, or a duplicate value via an alias, raises TypeError.
+        An explicit ``trigger_id=None`` raises TypeError and ``''`` raises
+        ValueError (validated before the deprecation warning, like an
+        absent trigger_id), as in seen_trigger; a duplicate value via an
+        alias also raises TypeError.
         Absent ``brief_hash`` resolves to None, exactly like seen_trigger.
         """
         # Validate before warn(): under warnings-as-errors the
@@ -311,6 +320,10 @@ class TriggerStore:
                 trigger_id = tid_kw
         if trigger_id is _ABSENT:
             raise TypeError("record() missing required argument: 'trigger_id'")
+        if trigger_id is None:
+            raise TypeError("record() trigger_id must be a non-empty string, not None")
+        if trigger_id == "":
+            raise ValueError("record() trigger_id must be a non-empty string")
         if kw:
             raise TypeError(f"record() got an unexpected keyword argument '{next(iter(kw))}'")
         if correlation_id is not _ABSENT and corr_kw is not _missing:
@@ -437,9 +450,10 @@ class SwarmStateStore:
         Derived mode overlays the TaskStore-derived view
         (swarm_state/progress win; fossil extras, version and updated_at are
         preserved on a matched read). On a mismatched-corr read the
-        derived state/progress/correlation win and fossil state,
-        provenance and identity extras (slice_id/subagent_id/task_slice,
-        ...) never leak; generic non-state extras are preserved.
+        derived state/progress/correlation win and the bare derived view
+        is returned: no fossil extras of any kind (state, provenance,
+        identity, or generic keys such as note/custom payloads) leak
+        across the correlation boundary.
         With no corr the derivation is scoped to the fossil's own
         correlation_id (None = historical global, '' = empty-string scope).
         When the Task Store is unreadable (derived ERROR with no rows) or
@@ -451,9 +465,9 @@ class SwarmStateStore:
         if state_source() != "derived":
             if corr is None or fossil_corr == corr:
                 return fossil
-            return {**_fossil_extras(fossil), **derive_swarm_state(self.root, corr=corr)}
+            return derive_swarm_state(self.root, corr=corr)
         if corr is not None and fossil_corr != corr:
-            return {**_fossil_extras(fossil), **derive_swarm_state(self.root, corr=corr)}
+            return derive_swarm_state(self.root, corr=corr)
         effective_corr = corr if corr is not None else fossil_corr
         derived = derive_swarm_state(self.root, corr=effective_corr)
         merged = {**fossil, **derived}

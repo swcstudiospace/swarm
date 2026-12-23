@@ -1,0 +1,355 @@
+{
+  "briefHash": "50ec34b25258c19d5803c796f706908ff7d49760bbe4b3702b4c942291777a6d",
+  "verdict": {
+    "briefHash": "50ec34b25258c19d5803c796f706908ff7d49760bbe4b3702b4c942291777a6d",
+    "repo": "swcstudiospace/swarm",
+    "pr": 199,
+    "headSha": "7f96a6ff78a182ff51bd4daa91efdd2875d3ed79",
+    "round": 9,
+    "score": {
+      "score": 2.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 1,
+      "openMinors": 3,
+      "openNits": 0,
+      "minorDeduction": 1.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 199,
+        "headSha": "7f96a6ff78a182ff51bd4daa91efdd2875d3ed79",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "tests/test_redact.py: linear-time guard uses t_big < t_small*8 + 1.0 with t_small measured on 250k and t_big on 1M; on a fast machine the +1.0s slack dominates the bound, so a quadratic implementation",
+        "body": "tests/test_redact.py: linear-time guard uses t_big < t_small*8 + 1.0 with t_small measured on 250k and t_big on 1M; on a fast machine the +1.0s slack dominates the bound, so a quadratic implementation (16x t_small asymptotically but well under 1s in absolute terms at these scales) can pass undetected — the guard does not reliably distinguish linear from quadratic scaling.",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 199,
+        "headSha": "7f96a6ff78a182ff51bd4daa91efdd2875d3ed79",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/observability.py"
+        },
+        "title": "build_swarm_state() with its corr=None default derives a global COMPLETED view and unconditionally persists it to the single fossil via store.update(corr=None), which SwarmStateStore.get() in legacy m",
+        "body": "build_swarm_state() with its corr=None default derives a global COMPLETED view and unconditionally persists it to the single fossil via store.update(corr=None), which SwarmStateStore.get() in legacy mode then returns verbatim for corr=None and, in derived mode, scopes to the fossil's corr=None global derivation. Parity also treats fossil_corr=None == effective_corr=None as comparable, certifying the poisoned global fossil as ok, so unrelated correlations that are predominantly DONE make a victim scope with no correlation appear COMPLETED and can gate downstream completion logic.\n\nChain: 1. Attacker or buggy caller with a missing correlation calls build_swarm_state() (corr=None by default). 2. derive_swarm_state(root, corr=None) takes the global branch ts.list() over every correlation in the shared Task Store. 3. If unrelated correlations are predominantly DONE, derived state is COMPLETED with global done/total/active. 4. build_swarm_state unconditionally persists that view via store.update(..., corr=None, extra={consolidated_metrics, slice_id, ...}) into the single swarm-state.json fossil, clobbering a prior real-correlation fossil. 5. Legacy-mode get() returns the fossil verbatim for corr=None (and matched reads), while derived-mode get() with corr=None and fossil_corr=None derives globally again instead of fail-closed EMPTY. 6. parity_report(corr=None) compares fossil_corr=None to effective_corr=None as comparable and can report ok=True, certifying the global aggregate as authoritative; downstream code gating on swarm_state/progress proceeds as if the intended scope were complete and aggregate counts of unrelated correlations are disclosed.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: derive_swarm_state docstring restores corr=None as the historical global aggregate and test_derive_none_corr_is_global_and_parity_both_none_comparable codifies global derivation plus parity ok for corr=None, while SwarmStateStore.get() legacy branch returns the fossil for corr=None and build_swarm_state passes its corr=None default straight to derive_swarm_state before persisting.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 199,
+        "headSha": "7f96a6ff78a182ff51bd4daa91efdd2875d3ed79",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/state_store.py"
+        },
+        "title": "TriggerStore.record() delegates explicit trigger_id=None/'' to seen_trigger(), where SQL NULL never matches equality so every None call fires again, and '' check-sets one shared row suppressing later ",
+        "body": "TriggerStore.record() delegates explicit trigger_id=None/'' to seen_trigger(), where SQL NULL never matches equality so every None call fires again, and '' check-sets one shared row suppressing later distinct empty-id triggers. Combined with the deprecated-alias delegation returning seen_trigger's bool and callers treating False as fire, a missing trigger id propagated as None defeats idempotency and allows unbounded respawn; '' does the opposite availability loss.\n\nChain: 1. A trigger source propagates a missing trigger id as explicit None (record sentinel distinguishes absent from explicit None only to detect alias conflicts, then delegates) or as ''. 2. record(None) warns and calls seen_trigger(None) binding SQL NULL: SELECT WHERE id=NULL matches no row, inserts a fresh row and returns False (fire) on every call. 3. Downstream spawn/execution that gates on the record/seen_trigger return repeats indefinitely for the same logical trigger, exhausting resources and defeating dedup. 4. Symmetrically record('') binds '' and check-sets a single shared empty-id row, so the first empty-id trigger suppresses all later distinct empty-id triggers (lost firings).",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: seen_trigger docstring explicitly states None stores SQL NULL which WHERE id=NULL never matches so every None call fires, record docstring states explicit None/'' delegates like any other value, and test_record_empty_and_none_id_restore_nullable_binding codifies record(None) is always False while record('') becomes seen after first call.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 199,
+        "headSha": "7f96a6ff78a182ff51bd4daa91efdd2875d3ed79",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/state_store.py"
+        },
+        "title": "Legacy-mode (default) get(corr=None) and get(corr=matching fossil) return the single global fossil verbatim, while mismatched-corr reads in both modes merge _fossil_extras (generic extras only after i",
+        "body": "Legacy-mode (default) get(corr=None) and get(corr=matching fossil) return the single global fossil verbatim, while mismatched-corr reads in both modes merge _fossil_extras (generic extras only after identity/state keys are dropped) over the derived view. A generic fossil extra written for correlation A (e.g. attacker-controlled note or other non-state payload via update(extra=...)) therefore survives onto correlation B's derived EMPTY view, attaching A's payload to B's scope, and parity_report only compares swarm_state/correlation_id/progress so the leak is never flagged.\n\nChain: 1. build_swarm_state(corr=A) or store.update(corr=A, extra={...}) persists generic extras into the single global fossil. 2. A victim reader calls get(corr=B) in derived mode or legacy mismatched mode; _fossil_extras returns all keys not in _FOSSIL_STATE_KEYS/_FOSSIL_IDENTITY_KEYS. 3. The result is {**_fossil_extras(fossil), **derive_swarm_state(corr=B)}: swarm_state/progress are correctly B's, but A's generic extras survive verbatim under B's correlation. 4. parity_report compares only _PARITY_KEYS (swarm_state, correlation_id, progress), so it can report ok/comparable while extras disagree. 5. Downstream consumers trusting those extras for B act on A's data across the correlation boundary the derived mode was meant to enforce.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: _fossil_extras/_FOSSIL_STATE_KEYS/_FOSSIL_IDENTITY_KEYS define extras as everything except state/identity keys, test_derived_mismatched_and_noscope_drop_identity_extras_not_state codifies note='keep-me' surviving mismatched and '' reads, while _PARITY_KEYS in parity_report excludes extras from comparison and legacy get() returns fossil verbatim for corr=None/matching corr.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 14 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 4 confidence 0.75"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798056722993,
+    "signature": "e333bc8acb7b69f995d76c9544f59c1057379d495b6fca33c5a84889de39fdb3"
+  },
+  "panelScore": {
+    "score": 2.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 1,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 5,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine pinned-download)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/observability.py|security|build_swarm_state() with its corr=None default derives a global COMPLETED view and unconditionally persists it to the si",
+      "swarm/state_store.py|security|Legacy-mode (default) get(corr=None) and get(corr=matching fossil) return the single global fossil verbatim, while misma",
+      "swarm/state_store.py|security|TriggerStore.record() delegates explicit trigger_id=None/'' to seen_trigger(), where SQL NULL never matches equality so ",
+      "|correctness|tests/test_redact.py: linear-time guard uses t_big < t_small*8 + 1.0 with t_small measured on 250k and t_big on 1M; on a"
+    ],
+    "incumbentOnly": [
+      "swarm/observability.py|correctness|build_swarm_state() unconditionally persists via store.update() even when corr is None or '' (the default / no-scope cas",
+      "swarm/observability.py|security|build_swarm_state() defaults to corr=None, derive_swarm_state(corr=None) aggregates every correlation via ts.list(), and",
+      "swarm/state_store.py|correctness|TriggerStore.record() delegating explicit trigger_id=None to seen_trigger binds SQL NULL, so WHERE id=NULL never matches",
+      "swarm/state_store.py|correctness|derive_swarm_state(corr=None) (the default, used by build_swarm_state() and parity_report with a corr=None fossil) aggre",
+      "swarm/state_store.py|security|Mismatched-corr reads merge {**_fossil_extras(fossil), **derive(corr)} where _fossil_extras is a denylist (drops _FOSSIL",
+      "swarm/state_store.py|security|TriggerStore.record() delegates explicit trigger_id=None to seen_trigger(), which binds SQL NULL so WHERE id=NULL never ",
+      "swarm/state_store.py|security|_fossil_extras() preserves every non-state/non-identity fossil key verbatim onto a mismatched/no-scope derived view. Gen",
+      "tests/test_redact.py|test-quality|Linear-scaling guard in test_quote_noise_floods_are_scanned_in_linear_time is too weak to catch quadratic behaviour: t_b",
+      "tests/test_ts_scripts.py|test-quality|Test-quality: the new orch_scorecard_v2 twin test that asserts passthrough fail-closed behaviour is skipped when bun is "
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-199-7f96a6ff78a1",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
