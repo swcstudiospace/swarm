@@ -1570,10 +1570,19 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
     assert a == [b[1], b[0]]
 
 
-@pytest.mark.parametrize("unit", ["'", "-p'", "mysql -p'a' ", "echo \"it's\"; "])
+@pytest.mark.parametrize("unit", ["'", "-p'", "mysql -p'a' ", "echo \"it's\"; ", '"', 'sshpass -p"', "don't", "it's", 'x" y', "'cause", "rock 'n' roll", "# sshpass -p'", 'a"b"c', 'mysql -p"'])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import statistics
     import time
+
+    def _best(text):
+        _timed(text)
+        best = float("inf")
+        for _ in range(3):
+            t0 = time.perf_counter()
+            _timed(text)
+            best = min(best, time.perf_counter() - t0)
+        return best
 
     def _per_run(text):
         # Repeat until each window is >=250ms so timer resolution/warm-up
@@ -1595,11 +1604,11 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
             avgs.append(elapsed / reps)
         return statistics.median(avgs)
 
-    for lead in ("", "mysql -p"):
-        small = lead + unit * (250_000 // len(unit))
-        big = lead + unit * (2_000_000 // len(unit)) + "\npassword=hunter2"
-        t_small = _per_run(small)
-        t_big = _per_run(big)
+    for lead in ("", "mysql -p", "sshpass -p", "DB_PASSWORD="):
+        small = lead + unit * (100_000 // len(unit))
+        big = lead + unit * (800_000 // len(unit)) + "\npassword=hunter2"
+        t_small = _best(small)
+        t_big = _best(big)
         out = redact_text(big)
         assert t_small >= 0.002, (lead, unit, t_small)  # absolute floor: ratio is meaningless near timer noise
         assert t_big < t_small * 10, (lead, unit, t_small, t_big)

@@ -91,7 +91,7 @@ def transition(step_state_from: str, to: str, *, gate_ref: Any = None, entity_id
         from . import loop_contract as _lc_gate
 
         if not _lc_gate.gate_attested(gate_ref, entity_id=entity_id, workbook_digest=workbook_digest,
-                                      step_id=step_id, from_state=step_state_from, attempt=attempt):
+                                      step_id=step_id, from_state=step_state_from, attempt=attempt if attempt is not None else 0):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"workbook step {step_state_from} -> waived-by-gate requires a gate ref: a signed gate-verdict attestation",
@@ -336,11 +336,14 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
             from . import loop_contract as _lc_gate2
 
             _wb_dig, _wb_step = _lc_gate2._entity_gate_binding(key)
+            _auth_dig = digest or _wb_dig
+            if digest and entry.get("digest") and str(entry.get("digest")) != str(digest):
+                raise SwarmError(ErrorCode.E_CONTRACT, f"workbook step {entry.get('step_id')} digest does not match authoritative workbook digest")
             if not _lc_gate2.gate_attested(entry.get("gate_ref"), entity_id=key,
-                                            workbook_digest=entry.get("digest") or digest or _wb_dig,
-                                            step_id=entry.get("step_id") or _wb_step,
+                                            workbook_digest=_auth_dig,
+                                            step_id=_wb_step or entry.get("step_id"),
                                             from_state=before_states.get(key),
-                                            attempt=entry.get("attempt")):
+                                            attempt=entry.get("attempt") if entry.get("attempt") is not None else 0):
                 raise SwarmError(
                     ErrorCode.E_CONTRACT,
                     f"workbook step {entry.get('step_id')} requires a signed gate-verdict attestation for state waived-by-gate",
@@ -359,10 +362,12 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
         from . import loop_contract as _lc_ev
 
         _ev_wb, _ev_step = _lc_ev._entity_gate_binding(key)
+        if digest and entry.get("digest") and str(entry.get("digest")) != str(digest):
+            raise SwarmError(ErrorCode.E_CONTRACT, f"workbook step {entry.get('step_id')} digest does not match authoritative workbook digest")
         if not _lc_ev.evidence_attested(entry.get("evidence"), entity_id=key,
-                                         workbook_digest=entry.get("digest") or digest or _ev_wb,
-                                         step_id=entry.get("step_id") or _ev_step,
-                                         attempt=entry.get("attempt")):
+                                         workbook_digest=digest or _ev_wb,
+                                         step_id=_ev_step or entry.get("step_id"),
+                                         attempt=entry.get("attempt") if entry.get("attempt") is not None else 0):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"workbook step {entry.get('step_id')} requires evidence for state {state}",
@@ -422,7 +427,8 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
         if before_states.get(key) != new_state:
             # Fail-closed: a SwarmError from emit_transition surfaces and
             # the merged state is not returned as accepted.
-            loop_contract.emit_transition(
+            _drop_before = loop_contract.dropped_events()
+            _emitted = loop_contract.emit_transition(
                 table="swarm.workbook", entity_kind="workbook-step", entity_id=key,
                 frm=before_states.get(key), to=new_state,
                 evidence=entry.get("evidence"),
@@ -431,6 +437,8 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
                 guards=("workbook.evidence-required", "workbook.sequential-order")
                 if new_state in PASS_STATES else (),
             )
+            if _emitted is None or loop_contract.dropped_events() != _drop_before:
+                raise SwarmError(ErrorCode.E_CONTRACT, f"workbook step {key} transition audit event was dropped; refusing to record merged state without audit trail")
     return merged
 
 

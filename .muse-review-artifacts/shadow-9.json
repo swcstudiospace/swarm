@@ -1,0 +1,362 @@
+{
+  "briefHash": "82cac2d38f92a4f3052308be0206d8205f47f38df32df230e5a3e6bf5dcad593",
+  "verdict": {
+    "briefHash": "82cac2d38f92a4f3052308be0206d8205f47f38df32df230e5a3e6bf5dcad593",
+    "repo": "swcstudiospace/swarm",
+    "pr": 187,
+    "headSha": "586481fca8410e683e442c211fcb75c858eb0ad5",
+    "round": 9,
+    "score": {
+      "score": 3,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 4,
+      "openNits": 0,
+      "minorDeduction": 2,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "586481fca8410e683e442c211fcb75c858eb0ad5",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "evidence_attested has no freshness bound and binds attempt only by str(payload.get('attempt'))==str(caller attempt), while validate_workbook_steps forwards attacker-controlled entry.get('attempt') and",
+        "body": "evidence_attested has no freshness bound and binds attempt only by str(payload.get('attempt'))==str(caller attempt), while validate_workbook_steps forwards attacker-controlled entry.get('attempt') and skips re-attestation entirely for steps unchanged from recorded state; gate_attested likewise accepts str(None)==str(None) when both sides omit attempt, subject only to its TTL. Combined, an old signed envelope for a benign file (kept in place so its digest still matches) or an attempt-less gate envelope can be replayed for a later failed/reworked attempt indefinitely on the evidence side.\n\nChain: 1. Attacker obtains a legitimately signed evidence envelope minted without an attempt field for a benign file bound to the target step, and leaves that file at the attested path. 2. The step later fails/reworks (check-failed -> active/started) or a new check attempt fails. 3. Attacker resubmits it as check-passed/evidence-attached copying the old envelope and omitting attempt in the workbook entry, so str(payload attempt)=str(None) equals str(caller attempt); evidence_attested performs no issued_at/TTL check unlike gate_attested/_gate_fresh, and workbook_digest/step_id/entity binding, signature, and unchanged file digest all pass. 4. Workbook then records it check-passed; on every later unrelated result the unchanged-step skip (before_states equal state -> continue in both the guard loop and the emit loop) preserves the forged pass without ever re-demanding live evidence, freshness, or attempt binding. 5. Downstream trusting the persisted check-passed state advances a step no verifier attested for this attempt.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: evidence_attested compares str(payload.get('attempt')) to str(caller attempt) with no issued_at check and requires entity_id, while workbook.py forwards omittable entry.get('attempt') and skips re-attestation for unchanged recorded steps in validate_workbook_steps\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "586481fca8410e683e442c211fcb75c858eb0ad5",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "_load_wait_kind_key accepts any pre-existing readable >=16-byte hex key in a 0600 euid-owned regular file at SWARM_WAIT_KIND_KEY_FILE or <swarm_dir>/wait-kind.key on first load, with no fingerprint pi",
+        "body": "_load_wait_kind_key accepts any pre-existing readable >=16-byte hex key in a 0600 euid-owned regular file at SWARM_WAIT_KIND_KEY_FILE or <swarm_dir>/wait-kind.key on first load, with no fingerprint pinning to a legitimate key-generation event; telemetry._mint_wait_kind_proof delegates to the same _wait_kind_digest, proving proofs are bearer HMACs over public (entity_id,event,wait_kind). A same-uid attacker step/task in the shared swarm dir can plant a known key before first load, after which every worker/peer trusting that file will accept attacker-forged waiting->queued/running proofs.\n\nChain: 1. Before any worker first calls _load_wait_kind_key, attacker code running as the worker uid with write access to the shared swarm_dir plants wait-kind.key via O_EXCL (0600, owned by euid, containing an attacker-known >=16-byte hex key) or controls the SWARM_WAIT_KIND_KEY_FILE target. 2. Worker _load_wait_kind_key FileExistsError branch sees a regular 0600 euid-owned file, reads the hex key, and registers it process-wide; peer workers sharing the dir load the same planted key. 3. Attacker harvests a waiting run's entity_id from live.json/runlog in the same dir and computes hmac-sha256 with the planted key over {entity_id,event,wait_kind} locally. 4. Attacker builds evidence={wait_kind:'dependency',digest:forged} with wait_kind='dependency' and emits waiting->queued (deps_satisfied); validate_event/_wait_attested recomputes with the planted key and admits it although dependencies are not satisfied. 5. Downstream execution trusting the wait-kind guard runs the work prematurely, before its dependencies/input arrive.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: _load_wait_kind_key only rejects insecure mode/ownership on the pre-existing file and _register_wait_kind_key only rejects a different key later in the same process, while telemetry.py _mint_wait_kind_proof delegates to the same _wait_kind_digest over public fields\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "586481fca8410e683e442c211fcb75c858eb0ad5",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "gate_attested calls _gate_fresh(env,payload,...) before verify_envelope, and _gate_fresh derives the allowed age from the caller-supplied outer envelope field env.get('ttl_s') (float(env.get('ttl_s') ",
+        "body": "gate_attested calls _gate_fresh(env,payload,...) before verify_envelope, and _gate_fresh derives the allowed age from the caller-supplied outer envelope field env.get('ttl_s') (float(env.get('ttl_s') or 300)); the subsequent binding checks also treat omitted caller attempt/from_state leniently (str(None) equality, from_state skipped when caller passes None from the workbook creation path before_states.get(key)). If ttl_s is not covered by the envelope signature, a captured signed waive envelope's freshness window is attacker-extendable, and combined with attempt/from_state omission it becomes a long-lived replayable waiver.\n\nChain: 1. Attacker captures one legitimate signed gate waive envelope for a step (verdict waive, correctly bound entity/workbook/step) near issuance. 2. Long after its intended 300s TTL, attacker presents a copy to gate_attested with the outer envelope ttl_s rewritten to a huge numeric value; _gate_fresh runs before verify_envelope and accepts age <= attacker-chosen ttl_s as fresh. 3. Attacker submits via a path where from_state/attempt are omitted or None (workbook creation-style caller values, or entry omitting attempt), so the from_state check is skipped and str(payload attempt)==str(None) matches an attempt-less payload or omitted entry attempt. 4. Binding and (if ttl_s is unsigned) signature pass, validate_event/validate_workbook_steps admit check-failed/active -> waived-by-gate. 5. Downstream treats the failed step as legitimately gate-waived although the gate's waiver window expired and no gate waived this attempt/from-state.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: _gate_fresh computes limit from float(env.get('ttl_s') or 300) and gate_attested invokes it before envelope.verify_envelope, while workbook.py supplies from_state=before_states.get(key) and validate_event/workbook forward omittable attempt\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 187,
+        "headSha": "586481fca8410e683e442c211fcb75c858eb0ad5",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "In-process mint callables loop_contract._mint_evidence_attestation and _mint_gate_attestation (and telemetry._mint_wait_kind_proof via _wait_kind_digest) remain importable module functions with no cal",
+        "body": "In-process mint callables loop_contract._mint_evidence_attestation and _mint_gate_attestation (and telemetry._mint_wait_kind_proof via _wait_kind_digest) remain importable module functions with no caller authorization/capability check, and signing refuses only without a configured key; they are merely underscore-private and removed from __all__. Any code execution inside the worker/agent process (a task step, tool, or plugin running in-process) can therefore mint perfectly bound signed evidence and gate-waive envelopes for arbitrary entities, collapsing the verifier/gate trust boundary the signed-envelope design assumes.\n\nChain: 1. Attacker achieves code execution in a swarm step/tool running in the worker process (same interpreter that imports swarm.loop_contract) but without possessing the gate/verifier authority. 2. Attacker calls loop_contract._mint_evidence_attestation(victim_entity, attacker_file) and/or loop_contract._mint_gate_attestation('quality','waive',victim_entity,from_state='check-failed',attempt=<current>) with the process's configured signing key. 3. Attacker submits the minted envelopes as workbook evidence/gate_ref; validate_workbook_steps and validate_event verify only entity/workbook/step/from_state/attempt binding, freshness, file digest, and envelope signature — all satisfied by the self-minted envelopes. 4. check-passed/evidence-attached and check-failed->waived-by-gate transitions validate and sink with fully valid provenance. 5. Downstream orchestration trusting signed provenance advances failed/unverified work although no independent verifier or gate ever attested it.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in diff: _mint_evidence_attestation/_mint_gate_attestation are defined in loop_contract.py and called throughout tests, with no authorization parameter, while evidence_attested/gate_attested trust only envelope.verify_envelope signature and payload bindings\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 12 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "4 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798045313028,
+    "signature": "5b27ce3a978137a6aa38ecef53d4d94cae0d14490f216652e34d32395e58bec7"
+  },
+  "panelScore": {
+    "score": 3,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 4,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 8,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (20 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/loop_contract.py|security|In-process mint callables loop_contract._mint_evidence_attestation and _mint_gate_attestation (and telemetry._mint_wait_",
+      "swarm/loop_contract.py|security|_load_wait_kind_key accepts any pre-existing readable >=16-byte hex key in a 0600 euid-owned regular file at SWARM_WAIT_",
+      "swarm/loop_contract.py|security|evidence_attested has no freshness bound and binds attempt only by str(payload.get('attempt'))==str(caller attempt), whi",
+      "swarm/loop_contract.py|security|gate_attested calls _gate_fresh(env,payload,...) before verify_envelope, and _gate_fresh derives the allowed age from th"
+    ],
+    "incumbentOnly": [
+      ".muse-review-artifacts/shadow-3.json|correctness|Stale shadow review artifacts are committed: shadow-3.json verdict headSha 0d92e802..., shadow-4 f673e445..., shadow-5 f",
+      "scripts/ts/orch_scorecard_v2.ts|correctness|orch_scorecard_v2.ts uses top-level await import inside try but in catch writes a fixed 'passthrough unavailable' messag",
+      "swarm/loop_contract.py|correctness|emit_transition still fails open for non-SwarmError sink failures and non-contract build paths in a way callers ignore: ",
+      "swarm/loop_contract.py|security|_load_wait_kind_key trusts any pre-existing >=16-byte hex key in SWARM_WAIT_KIND_KEY_FILE or <swarm_dir>/wait-kind.key a",
+      "swarm/loop_contract.py|security|_load_wait_kind_key trusts any pre-existing >=16-byte hex key in SWARM_WAIT_KIND_KEY_FILE or <swarm_dir>/wait-kind.key t",
+      "swarm/loop_contract.py|security|_mint_evidence_attestation/_mint_gate_attestation are private by name only but remain callable by any in-process/importi",
+      "swarm/loop_contract.py|security|evidence_attested has no freshness/TTL check (unlike gate_attested/_gate_fresh) and its attempt binding compares the sig",
+      "swarm/loop_contract.py|security|evidence_attested has no freshness/TTL check and attempt binding is omittable: str(payload.get('attempt'))==str(attempt)",
+      "swarm/loop_contract.py|security|gate_attested accepts a waive verdict within its TTL based on entity, workbook/step and from_state binding, but attempt ",
+      "swarm/workbook.py|security|validate_event entry-event path (frm is None) still admits creation into check-passed/evidence-attached with evidence_at",
+      "swarm/workbook.py|security|validate_workbook_steps pre-check for waived-by-gate uses workbook_digest=entry.get('digest') or digest or _wb_dig and s",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time timing guard t_big < t_small*10 with median-of-averages still masks q"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 4,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-187-586481fca841",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

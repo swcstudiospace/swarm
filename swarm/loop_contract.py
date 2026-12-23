@@ -755,6 +755,8 @@ def _load_wait_kind_key() -> bytes:
                     except (OSError, ValueError):
                         key = b""
                     if len(key) >= 16:
+                        if os.environ.get("SWARM_WAIT_KIND_KEY_TRUSTED") != "1":
+                            raise SwarmError(ErrorCode.E_CONTRACT, "refusing to trust pre-existing wait-kind key file (possible planted key); set SWARM_WAIT_KIND_KEY_TRUSTED=1 only for an operator-provisioned key, or remove the file to generate one")
                         _WAIT_KIND_KEY = key
                         return key
                     time.sleep(0.02)
@@ -853,6 +855,9 @@ def _mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None
     the file's sha256. Signing refuses without a configured signing key."""
     from . import envelope
 
+    if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
+        raise SwarmError(ErrorCode.E_POLICY, "evidence attestation mint requires a configured signing key (owner capability)")
+
     if verifier_digest:
         if not _digest64(verifier_digest):
             raise SwarmError(ErrorCode.E_INPUT, "evidence verifier_digest must be 64 hex chars")
@@ -873,8 +878,8 @@ def _mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None
                                "path": str(path), "verifier_digest": dig}
     if _wb:
         payload["workbook_digest"] = _wb
-    if attempt is not None:
-        payload["attempt"] = attempt
+    payload["attempt"] = attempt if attempt is not None else 0
+    payload["issued_at"] = time.time()
     env = envelope.build_envelope(source="swarm.evidence", target="swarm.workbook",
                                   msg_type="evidence.attested", payload=payload)
     envelope.sign_envelope(env, audit=False)
@@ -882,7 +887,8 @@ def _mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None
 
 
 def evidence_attested(evidence: Any, entity_id: Any = None, *,
-                      workbook_digest: Any = None, step_id: Any = None, attempt: Any = None) -> bool:
+                      workbook_digest: Any = None, step_id: Any = None, attempt: Any = None,
+                      now: float | None = None, max_age_s: float | None = None) -> bool:
     """Requires ``entity_id``: a signed evidence envelope bound to that
     entity/step whose (bounded) file digest matches — an
     attacker-supplied {path, sha256(file)} reusing a known file, or
@@ -908,7 +914,9 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
             return False
         if _exp_step is not None and not _exact and str(payload.get("step_id") or "") != _exp_step:
             return False
-        if str(payload.get("attempt")) != str(attempt):
+        if "attempt" not in payload or str(payload.get("attempt")) != str(attempt if attempt is not None else 0):
+            return False
+        if not _gate_fresh(env, payload, now, max_age_s):
             return False
         if evidence.get("verifier_digest") and payload.get("verifier_digest") and str(evidence.get("verifier_digest")).removeprefix("sha256:").lower() != str(payload.get("verifier_digest")).removeprefix("sha256:").lower():
             return False
@@ -935,6 +943,9 @@ def _mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
         raise SwarmError(ErrorCode.E_INPUT, f"gate attestation names unknown gate/verdict {gate!r}/{verdict!r}")
     from . import envelope
 
+    if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
+        raise SwarmError(ErrorCode.E_POLICY, "gate attestation mint requires a configured signing key (owner capability)")
+
     payload: dict[str, Any] = {"gate": gate, "verdict": verdict}
     _dwb, _dstep = _entity_gate_binding(entity_id)
     _wb = str(workbook_digest) if workbook_digest is not None else _dwb
@@ -948,8 +959,7 @@ def _mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
         payload["step_id"] = _step
     if from_state is not None:
         payload["from_state"] = str(from_state)
-    if attempt is not None:
-        payload["attempt"] = attempt
+    payload["attempt"] = attempt if attempt is not None else 0
     payload["issued_at"] = issued_at if issued_at is not None else time.time()
     env = envelope.build_envelope(source="swarm.gate", target="swarm.workbook",
                                   msg_type="gate.verdict", payload=payload)
@@ -1025,9 +1035,9 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
         return False
     if _exp_step is not None and str(payload.get("step_id") or "") != _exp_step:
         return False
-    if from_state is not None and (payload.get("from_state") is None or str(payload.get("from_state")) != str(from_state)):
+    if payload.get("from_state") is None or (from_state is not None and str(payload.get("from_state")) != str(from_state)):
         return False
-    if str(payload.get("attempt")) != str(attempt):
+    if "attempt" not in payload or str(payload.get("attempt")) != str(attempt if attempt is not None else 0):
         return False
     try:
         from . import envelope
@@ -1214,9 +1224,9 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
     except SwarmError:
         _dropped += 1
         raise  # fail-closed: build/table_entry contract errors surface like validate errors
-    except Exception:  # noqa: BLE001 - non-contract build failures fail open by contract
+    except Exception as exc:  # noqa: BLE001 - build faults fail closed, never indistinguishable from sink outage
         _dropped += 1
-        return None
+        raise SwarmError(ErrorCode.E_CONTRACT, f"loop transition build failed: {exc}", table=table) from exc
     try:
         validate_event(ev)
     except SwarmError:
