@@ -46,12 +46,13 @@ NATS_CONF = os.environ.get(
 
 def sql_rows(query: str) -> list[list[str]]:
     pw = Path(PASS_FILE).read_text(encoding="utf-8").strip()
-    dsn = f"databend://omega_prime:{pw}@127.0.0.1:18000/default?sslmode=disable"
-    # The DSN carries the password, so it goes in the environment, not on the argv.
+    # The password goes in the environment, not on the argv, and not through a URL; an inherited DSN would override.
+    env = {k: v for k, v in os.environ.items() if k != "BENDSQL_DSN"}
+    env["BENDSQL_PASSWORD"] = pw
     out = subprocess.run(
-        [BENDSQL, f"--query=SET ROLE omega_plane; USE {DB}; {query}"],
-        capture_output=True, text=True, check=True,
-        env={**os.environ, "BENDSQL_DSN": dsn}).stdout.strip()
+        [BENDSQL, "--host", "127.0.0.1", "--port", "18000", "--user", "omega_prime",
+         "--database", "default", "--tls", "false", f"--query=SET ROLE omega_plane; USE {DB}; {query}"],
+        capture_output=True, text=True, check=True, env=env).stdout.strip()
     return [line.split("\t") for line in out.split("\n")] if out else []
 
 
@@ -134,7 +135,8 @@ def main(argv: list[str]) -> int:
             hist, snap_state = snapshot_history(node_id)
             led, last_state = ledger(node_id)
             fl = flow.get(node_id, 0)
-            match = hist == led == fl and snap_state == last_state
+            # A node with no transition yet is still where create put it.
+            match = hist == led == fl and snap_state == (last_state if hist else "proposed")
             report["all_match"] = report["all_match"] and match
             nodes[node_id] = {
                 "history": hist, "ledger": led, "flow": fl,

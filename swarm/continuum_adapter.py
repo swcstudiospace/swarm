@@ -64,12 +64,13 @@ Standard library only.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
-import sqlite3
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -159,8 +160,9 @@ def task_kernel_state_for(state: str) -> str:
 # --- node identity ---------------------------------------------------------
 
 def sanitise(part: str) -> str:
-    """Node ids carry no dots or whitespace (flow taxonomy)."""
-    return re.sub(r"[.\s]", "-", str(part))
+    """Node ids carry no dots, whitespace or "/" (flow taxonomy). Every other character outside [A-Za-z0-9_-] is
+    written as "~" and its hex, so distinct identifiers never share a node and none can shift the graph/node split."""
+    return re.sub(r"[^A-Za-z0-9_-]", lambda m: "~" + m.group().encode("utf-8").hex(), str(part))
 
 
 def phase_node_id(correlation_id: str, phase_id: str) -> str:
@@ -414,6 +416,17 @@ def _outbox_path(outbox_dir: Path | None = None) -> Path:
     return (outbox_dir or _swarm_dir()) / "continuum-outbox.jsonl"
 
 
+def _outbox_key() -> bytes:
+    """Keyed on the plane password: only a process that may write the ledger can queue a replay for it."""
+    path = Path(os.environ.get("CONTINUUM_PASS_FILE") or Path.home() / ".continuum/databend-omega.pass")
+    return hashlib.sha256(b"swarm-continuum-outbox\0" + path.read_bytes().strip()).digest()
+
+
+def _outbox_mac(entry: dict[str, Any], key: bytes) -> str:
+    body = json.dumps({k: v for k, v in entry.items() if k != "mac"}, sort_keys=True, separators=(",", ":"))
+    return hmac.new(key, body.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def _adapter_log(entry: dict[str, Any], outbox_dir: Path | None = None) -> None:
     """Append to the adapter log (refusals and notable no-lands)."""
     try:
@@ -478,15 +491,23 @@ def seed_receipt(receipt_id: str, tool: str, outcome: str, detail: str,
 
 
 def node_state(node_id: str) -> dict[str, Any]:
-    """Current snapshot summary; {"exists": False} when unknown or the
-    plane cannot be reached (never raises)."""
+    """Current snapshot summary. {"exists": False} when unknown, with "unreachable": True and the error when the
+    plane could not be asked (never raises)."""
     try:
-        code, payload, _err = _bridge(["state", node_id])
-    except Exception:
-        return {"exists": False, "node_id": node_id}
+        code, payload, err = _bridge(["state", node_id])
+    except Exception as exc:
+        return {"exists": False, "unreachable": True, "error": str(exc), "node_id": node_id}
     if code != 0:
-        return {"exists": False, "node_id": node_id}
+        return {"exists": False, "unreachable": True, "error": err or str(payload), "node_id": node_id}
     return payload
+
+
+def _read_state(node_id: str) -> dict[str, Any]:
+    """node_state for the mirror loops: an unreachable plane is a failure to retry, not a missing node."""
+    state = node_state(node_id)
+    if state.get("unreachable"):
+        raise BridgeError(f"bridge state failed for {node_id}: {state.get('error')}")
+    return state
 
 
 def board(prefix: str) -> list[dict[str, Any]]:
@@ -521,8 +542,10 @@ def _append_outbox(entry: dict[str, Any], outbox_dir: Path | None) -> bool:
     try:
         path = _outbox_path(outbox_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {**entry, "queued_at": _now()}
+        entry["mac"] = _outbox_mac(entry, _outbox_key())
         with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({**entry, "queued_at": _now()}) + "\n")
+            handle.write(json.dumps(entry) + "\n")
         return True
     except OSError:
         return False
@@ -539,41 +562,64 @@ def flush_outbox(outbox_dir: Path | None = None) -> dict[str, Any]:
 
     A replay the machine refuses counts as replayed: the refusal means
     the node's history already carries the transition (or can never
-    carry it), so the entry has done its work.
+    carry it), so the entry has done its work. An entry this adapter did
+    not sign is never replayed; it is set aside in
+    continuum-outbox.rejected.jsonl.
     """
     path = _outbox_path(outbox_dir)
     if not path.exists():
-        return {"replayed": 0, "remaining": 0}
-    entries = [json.loads(line) for line in
-               path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    remaining: list[dict[str, Any]] = []
+        return {"replayed": 0, "remaining": 0, "rejected": 0}
+    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    try:
+        key = _outbox_key()
+    except OSError as exc:
+        return {"replayed": 0, "remaining": len(lines), "rejected": 0, "error": str(exc)}
+    remaining: list[str] = []
+    rejected: list[str] = []
     replayed = 0
-    for entry in entries:
-        result = _replay(entry)
+    for line in lines:
+        try:
+            entry = json.loads(line)
+            signed = isinstance(entry, dict) and hmac.compare_digest(str(entry.get("mac", "")), _outbox_mac(entry, key))
+        except ValueError:
+            signed = False
+        if not signed:
+            rejected.append(line)
+            continue
+        result = _replay(entry, path.parent)
         if result.get("mirrored") or result.get("refused") \
                 or result.get("noop") or result.get("done"):
             replayed += 1
         else:
-            remaining.append(entry)
+            remaining.append(line)
+    if rejected:
+        with path.with_name("continuum-outbox.rejected.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write("".join(line + "\n" for line in rejected))
     if remaining:
-        path.write_text("".join(json.dumps(e) + "\n" for e in remaining),
-                        encoding="utf-8")
+        path.write_text("".join(line + "\n" for line in remaining), encoding="utf-8")
     else:
         path.unlink(missing_ok=True)
-    return {"replayed": replayed, "remaining": len(remaining)}
+    return {"replayed": replayed, "remaining": len(remaining), "rejected": len(rejected)}
 
 
-def _replay(entry: dict[str, Any]) -> dict[str, Any]:
+def _replay(entry: dict[str, Any], outbox_dir: Path) -> dict[str, Any]:
     op = entry.get("op")
     if op == "phase_transition":
         return _mirror_phase(entry["from_row"], entry["to_row"],
                              evidence_digest=entry.get("evidence_digest"),
                              ruling_ref=entry.get("ruling_ref"),
-                             outbox_dir=None, _replay=True)
+                             outbox_dir=outbox_dir, _replay=True)
     if op == "task_transition":
-        return _mirror_task(entry["before"], entry["after"],
-                            reason=entry.get("reason", ""), store=None,
-                            outbox_dir=None, _replay=True)
+        from .taskstore import TaskStore
+
+        db = entry.get("db")
+        if not db or not Path(db).is_file():
+            return {"mirrored": False, "error": f"task store {db!r} is not there"}
+        # The original store: its verdicts are the evidence for a landing.
+        with TaskStore(db, read_only=True) as store:
+            return _mirror_task(entry["before"], entry["after"],
+                                reason=entry.get("reason", ""), store=store,
+                                outbox_dir=outbox_dir, _replay=True)
     return {"mirrored": False, "error": f"unknown outbox op {op!r}"}
 
 
@@ -618,7 +664,7 @@ def _mirror_phase(from_row: dict[str, Any], to_row: dict[str, Any], *,
     title = f"swarm phase {to_row.get('phase_id')}"
     driven: list[dict[str, Any]] = []
     try:
-        state = node_state(node)
+        state = _read_state(node)
         if not state.get("exists"):
             created = _bridge_create(node, title, OWNER_PHASE)
             driven.append({"create": created})
@@ -634,7 +680,7 @@ def _mirror_phase(from_row: dict[str, Any], to_row: dict[str, Any], *,
                     return {"mirrored": False, "refused": True,
                             "why": result.get("why", ""),
                             "node_id": node, "driven": driven}
-                state = node_state(node)
+                state = _read_state(node)
             if driven and any(d.get("event") for d in driven):
                 return {"mirrored": True, "node_id": node, "driven": driven}
             return {"mirrored": False, "noop": True,
@@ -703,7 +749,7 @@ def _mirror_phase(from_row: dict[str, Any], to_row: dict[str, Any], *,
                 return {"mirrored": False, "refused": True,
                         "why": result.get("why", ""),
                         "node_id": node, "driven": driven}
-            state = node_state(node)
+            state = _read_state(node)
         return {"mirrored": False, "node_id": node, "driven": driven,
                 "why": "drive-toward did not converge in 6 steps"}
     except Exception as exc:
@@ -734,24 +780,16 @@ def mirror_phase_transition(store: Any, from_row: dict[str, Any], to_row: dict[s
 
 # --- task mirror ----------------------------------------------------------------
 
-def _task_verdict_rows(store: Any, task_id: str) -> list[dict[str, Any]]:
-    """Signed gate verdict rows for a task (verdicts table)."""
+def _task_verdict_rows(store: Any, after: dict[str, Any]) -> list[dict[str, Any]]:
+    """Verdict rows whose signed envelope verifies for this task: only these are evidence for a landing."""
+    if store is None:
+        return []
     try:
-        if store is not None and getattr(store, "conn", None) is not None:
-            rows = store.conn.execute(
-                "SELECT * FROM verdicts WHERE task_id=? ORDER BY id",
-                (task_id,)).fetchall()
-            return [dict(r) for r in rows]
-        db = _swarm_dir() / "tasks.db"
-        conn = sqlite3.connect(db)
-        conn.row_factory = sqlite3.Row
-        try:
-            rows = conn.execute(
-                "SELECT * FROM verdicts WHERE task_id=? ORDER BY id",
-                (task_id,)).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+        rows = [dict(r) for r in store.conn.execute(
+            "SELECT * FROM verdicts WHERE task_id=? ORDER BY id", (after.get("task_id") or "",)).fetchall()]
+        now = time.time()
+        # "expired" verified when it was given; a replay can run after it lapsed.
+        return [r for r in rows if store._check_row(after, str(r.get("gate")), r, now) in ("ok", "expired")]
     except Exception:
         return []
 
@@ -771,7 +809,7 @@ def _task_receipt(after: dict[str, Any], store: Any) -> tuple[str, str] | None:
     nothing resolvable exists (the caller records a refusal instead)."""
     task_id = after.get("task_id") or ""
     corr = after.get("correlation_id") or ""
-    rows = _task_verdict_rows(store, task_id)
+    rows = _task_verdict_rows(store, after)
     digests = _envelope_digests(rows)
     notes = after.get("notes_json") or {}
     result = notes.get("result")
@@ -816,7 +854,7 @@ def _mirror_task(before: dict[str, Any], after: dict[str, Any], *, reason: str =
     title = f"swarm task {after.get('task_id')}"
     driven: list[dict[str, Any]] = []
     try:
-        state = node_state(node)
+        state = _read_state(node)
         if not state.get("exists"):
             created = _bridge_create(node, title, OWNER_TASK)
             driven.append({"create": created})
@@ -868,14 +906,15 @@ def _mirror_task(before: dict[str, Any], after: dict[str, Any], *, reason: str =
                 return {"mirrored": False, "refused": True,
                         "why": result.get("why", ""),
                         "node_id": node, "driven": driven}
-            state = node_state(node)
+            state = _read_state(node)
         return {"mirrored": False, "node_id": node, "driven": driven,
                 "why": "drive-toward did not converge in 6 steps"}
     except Exception as exc:
         if _replay:
             return {"mirrored": False, "error": str(exc)}
+        db = str(store.path) if store is not None and getattr(store, "path", None) is not None else None
         return _outboxed({"op": "task_transition", "before": before,
-                          "after": after, "reason": reason}, exc, outbox_dir)
+                          "after": after, "reason": reason, "db": db}, exc, outbox_dir)
 
 
 def mirror_task_transition(task_row_before: dict[str, Any], task_row_after: dict[str, Any], *,

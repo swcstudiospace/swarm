@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """JetStream publisher for the Swarm continuum bridge (adapted from Core, Wave 4).
 
-Usage: continuum_publish.py <subject> <json-file>
+Usage: continuum_publish.py <subject> <json-file> [<msg-id>]
 
 Publishes the file's bytes to the JetStream subject and prints the
-ack (stream + seq). The NATS token is extracted at runtime from the
+ack (stream + seq). The message id (Nats-Msg-Id) lets JetStream drop a
+retried publish inside its duplicate window. The NATS token is extracted at runtime from the
 authorization block of CONTINUUM_NATS_CONF (default
 /etc/omega-plane-nats/nats-server.conf) — or read from
 CONTINUUM_NATS_TOKEN_FILE when that is set — and is never printed.
@@ -33,6 +34,7 @@ def _token() -> str:
 
 async def main() -> None:
     subject, path = sys.argv[1], sys.argv[2]
+    headers = {"Nats-Msg-Id": sys.argv[3]} if len(sys.argv) > 3 else None
     data = Path(path).read_bytes()
     import nats  # nats-py, from the continuum-tools venv
 
@@ -44,7 +46,7 @@ async def main() -> None:
     )
     try:
         js = nc.jetstream()
-        ack = await js.publish(subject, data)
+        ack = await js.publish(subject, data, headers=headers)
         print(f"published {subject} seq={ack.seq} stream={ack.stream}")
     finally:
         await nc.close()

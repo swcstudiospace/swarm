@@ -11,7 +11,7 @@
  *   (4) insert one row into continuum_transitions (seq = history length);
  *   (5) publish the transition JSON to JetStream subject
  *       continuum.machine.<node_id> on stream CONTINUUM_MACHINES;
- *   (6) persist the snapshot (DELETE + INSERT into continuum_snapshots).
+ *   (6) persist the snapshot (REPLACE INTO continuum_snapshots).
  *
  * Modes:
  *   ensure-schema                          apply continuum_schema.sql (idempotent)
@@ -49,28 +49,31 @@ const KERNEL_VERSION = '1.0.0';
 const BENDSQL = process.env.CONTINUUM_BENDSQL || 'bendsql';
 const PASS_FILE = process.env.CONTINUUM_PASS_FILE || `${HOME}/.continuum/databend-omega.pass`;
 const PW = readFileSync(PASS_FILE, 'utf8').trim();
-const DSN = `databend://omega_prime:${PW}@127.0.0.1:18000/default?sslmode=disable`;
+const CONNECTION = ['--host', '127.0.0.1', '--port', '18000', '--user', 'omega_prime', '--database', 'default', '--tls', 'false'];
 const DB = process.env.CONTINUUM_LEDGER_DB || 'kanbanos_bridge';
 const PY = process.env.CONTINUUM_PYTHON || 'python3';
 const PUBLISH = process.env.CONTINUUM_PUBLISH_PY || `${HERE}/continuum_publish.py`;
 
-// The DSN carries the password, so it goes in the environment: an argv is readable by every local user.
+// The password goes in the environment (an argv is readable by every local user), and in its own variable so no
+// character of it has to survive URL parsing. A DSN inherited from the caller would override the flags.
+const BENDSQL_ENV = { ...process.env, BENDSQL_PASSWORD: PW };
+delete BENDSQL_ENV.BENDSQL_DSN;
 function sql(q) {
-  return execFileSync(BENDSQL, [`--query=SET ROLE omega_plane; USE ${DB}; ${q}`], {
+  return execFileSync(BENDSQL, [...CONNECTION, `--query=SET ROLE omega_plane; USE ${DB}; ${q}`], {
     encoding: 'utf8',
-    env: { ...process.env, BENDSQL_DSN: DSN },
+    env: BENDSQL_ENV,
   });
 }
 function sqlRows(q) {
   const out = sql(q).trim();
   return out ? out.split('\n').map((l) => l.split('\t')) : [];
 }
-function publish(subject, obj) {
+function publish(subject, obj, msgId) {
   const dir = mkdtempSync(join(tmpdir(), 'swarm-continuum-pub-'));
   try {
     const f = join(dir, 'payload.json');
     writeFileSync(f, JSON.stringify(obj));
-    return execFileSync(PY, [PUBLISH, subject, f], { encoding: 'utf8', env: { ...process.env } }).trim();
+    return execFileSync(PY, [PUBLISH, subject, f, msgId], { encoding: 'utf8', env: { ...process.env } }).trim();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -92,18 +95,22 @@ function mirrorTransition(actor, nodeId, ev) {
   actor.send(ev);
   const h = actor.getSnapshot().context.history;
   if (h.length === before) return null;
-  const rec = h[h.length - 1];
+  // A resume carries the ruling receipt in its note; the machine does not copy it, so it is added here.
+  const last = h[h.length - 1];
+  const rec = last.note === undefined && ev.note ? { ...last, note: ev.note } : last;
   const origin = rec.origin ?? '';
   const evidenceRef = rec.event === 'LAND' ? (ev.evidenceRef ?? '') : '';
-  sql(`INSERT INTO continuum_transitions (node_id, graph_id, seq, from_state, to_state, event, origin_state, evidence_ref, at, note) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${h.length}, ${lit(rec.from)}, ${lit(rec.to)}, ${lit(rec.event)}, ${origin ? lit(origin) : 'NULL'}, ${evidenceRef ? lit(evidenceRef) : 'NULL'}, ${lit(rec.at)}, ${lit(rec.note ?? ev.note ?? '')})`);
-  publish(`continuum.machine.${nodeId}`, { node_id: nodeId, seq: h.length, ...rec });
+  // DELETE then INSERT: a step retried after a later failure rewrites its (node, seq) row instead of doubling it.
+  sql(`DELETE FROM continuum_transitions WHERE node_id = ${lit(nodeId)} AND seq = ${h.length}`);
+  sql(`INSERT INTO continuum_transitions (node_id, graph_id, seq, from_state, to_state, event, origin_state, evidence_ref, at, note) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${h.length}, ${lit(rec.from)}, ${lit(rec.to)}, ${lit(rec.event)}, ${origin ? lit(origin) : 'NULL'}, ${evidenceRef ? lit(evidenceRef) : 'NULL'}, ${lit(rec.at)}, ${lit(rec.note ?? '')})`);
+  publish(`continuum.machine.${nodeId}`, { node_id: nodeId, seq: h.length, ...rec }, `${nodeId}:${h.length}`);
   return rec;
 }
 function persistSnapshot(actor, nodeId) {
   const snap = actor.getSnapshot();
   const ctx = snap.context;
-  sql(`DELETE FROM continuum_snapshots WHERE node_id = ${lit(nodeId)}`);
-  sql(`INSERT INTO continuum_snapshots (node_id, graph_id, state, gate_question, hold_reason, hold_origin, snapshot, kernel_version, saved_at) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${lit(snap.value)}, ${lit(ctx.gateQuestion)}, ${lit(ctx.holdReason)}, ${lit(ctx.holdOrigin)}, ${lit(JSON.stringify(actor.getPersistedSnapshot()))}, ${lit(`${KERNEL_VERSION}/${PHASE_MACHINE_VERSION}`)}, ${lit(now())})`);
+  // One statement, so a failure can never leave the node without its snapshot (which would restart its history).
+  sql(`REPLACE INTO continuum_snapshots (node_id, graph_id, state, gate_question, hold_reason, hold_origin, snapshot, kernel_version, saved_at) ON (node_id) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${lit(snap.value)}, ${lit(ctx.gateQuestion)}, ${lit(ctx.holdReason)}, ${lit(ctx.holdOrigin)}, ${lit(JSON.stringify(actor.getPersistedSnapshot()))}, ${lit(`${KERNEL_VERSION}/${PHASE_MACHINE_VERSION}`)}, ${lit(now())})`);
 }
 function snapshotRow(nodeId) {
   const rows = sqlRows(`SELECT snapshot FROM continuum_snapshots WHERE node_id = ${lit(nodeId)}`);

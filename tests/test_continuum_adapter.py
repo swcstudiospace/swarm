@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from swarm import continuum_adapter as adapter
+from swarm.gates import make_verdict
 from swarm.scheduler_ports import (
     HOLD_TRANSITIONS,
     LEGAL_TRANSITIONS,
@@ -22,6 +23,7 @@ from swarm.scheduler_ports import (
     PhaseVerdict,
     WorkflowStage,
 )
+from swarm.taskstore import TaskStore
 
 REPO = Path(adapter.__file__).resolve().parent.parent
 CONTRACT = json.loads(
@@ -87,10 +89,12 @@ def test_unknown_task_state_refused_loudly():
 
 def test_phase_node_identity_and_sanitising():
     assert adapter.phase_node_id("corr.1 x", "14.4") == \
-        "swarm-phases-corr-1-x/phase-14-4"
+        "swarm-phases-corr~2e1~20x/phase-14~2e4"
     assert adapter.task_node_id("corr 2", "T.7") == \
-        "swarm-tasks-corr-2/task-T-7"
-    assert adapter.sanitise("a.b c\td") == "a-b-c-d"
+        "swarm-tasks-corr~202/task-T~2e7"
+    # Distinct identifiers stay distinct, and none can move the graph/node boundary.
+    assert len({adapter.sanitise(s) for s in ("a.b", "a-b", "a b", "a~2eb", "a/b")}) == 5
+    assert "/" not in adapter.sanitise("a/b") and "." not in adapter.sanitise("a.b")
 
 
 # --- phase planner -------------------------------------------------------------
@@ -281,3 +285,64 @@ def test_enabled_mirror_keeps_the_password_off_argv_and_quotes_literals(monkeypa
     assert "pw-only-in-env" not in argv
     # The quote is doubled and the trailing backslash escaped, so the literal stays closed.
     assert "'g/o''brien\\\\'" in argv
+
+
+# --- store, outbox and evidence ------------------------------------------------
+
+def _mirroring(monkeypatch, tmp_path):
+    (tmp_path / "pass").write_text("pw")
+    monkeypatch.setenv("SWARM_CONTINUUM_MIRROR", "1")
+    monkeypatch.setenv("CONTINUUM_PASS_FILE", str(tmp_path / "pass"))
+
+
+def test_mirror_runs_only_after_the_enclosing_transaction_commits(monkeypatch, tmp_path):
+    store = TaskStore(tmp_path / "tasks.db")
+    calls = []
+    monkeypatch.setattr(adapter, "mirror_task_transition", lambda before, after, **kw: calls.append(
+        (before["state"], after["state"], store.conn.in_transaction)))
+    store.create(task_id="t1", correlation_id="c1", capability="code.backend")
+    with pytest.raises(RuntimeError), store.transaction():
+        store.transition("t1", "VALIDATED")
+        raise RuntimeError("abort")
+    assert calls == []
+    with store.transaction():
+        store.transition("t1", "VALIDATED")
+        assert calls == []
+    assert calls == [("CREATED", "VALIDATED", False)]
+
+
+def test_unreachable_plane_outboxes_instead_of_recreating(monkeypatch, tmp_path):
+    _mirroring(monkeypatch, tmp_path)
+    seen = []
+    monkeypatch.setattr(adapter, "_bridge", lambda args, timeout=60: seen.append(args[0]) or (1, {}, "refused"))
+    result = adapter._mirror_task(trow("CREATED"), trow("CLAIMED"), outbox_dir=tmp_path)
+    assert result["outboxed"] is True
+    assert seen == ["state"]
+
+
+def test_flush_replays_only_signed_entries_against_their_store(monkeypatch, tmp_path):
+    _mirroring(monkeypatch, tmp_path)
+    store = TaskStore(tmp_path / "tasks.db")
+    forged = {"op": "task_transition", "before": trow("IN_REVIEW"), "after": trow("DONE"), "db": str(store.path)}
+    (tmp_path / "continuum-outbox.jsonl").write_text(json.dumps(forged) + "\n")
+    assert adapter._append_outbox({"op": "task_transition", "before": trow("CREATED"), "after": trow("CLAIMED"),
+                                   "db": str(store.path)}, tmp_path)
+    replayed = []
+    monkeypatch.setattr(adapter, "_mirror_task", lambda before, after, **kw: replayed.append(
+        (after["state"], kw["store"].path)) or {"mirrored": True})
+    assert adapter.flush_outbox(tmp_path) == {"replayed": 1, "remaining": 0, "rejected": 1}
+    assert replayed == [("CLAIMED", store.path)]
+    assert "DONE" in (tmp_path / "continuum-outbox.rejected.jsonl").read_text()
+
+
+def test_only_verified_verdicts_are_landing_evidence(monkeypatch, tmp_path):
+    monkeypatch.setenv("SWARM_SIGNING_KEY", "unit-test-signing-key-0123456789abcdef")
+    store = TaskStore(tmp_path / "tasks.db")
+    store.create(task_id="t1", correlation_id="c1", capability="code.backend")
+    signed = make_verdict(gate="review", task_id="t1", agent_id="A09", correlation_id="c1")
+    forged = {**signed, "sig": "hmac:AAAA"}
+    for env in (signed, forged):
+        store.conn.execute("INSERT INTO verdicts (task_id, gate, verdict, envelope_json) VALUES (?,?,?,?)",
+                           ("t1", "review", env["payload"]["verdict"], json.dumps(env)))
+    rows = adapter._task_verdict_rows(store, store.get("t1"))
+    assert [json.loads(r["envelope_json"])["sig"] for r in rows] == [signed["sig"]]
