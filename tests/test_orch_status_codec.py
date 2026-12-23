@@ -334,6 +334,23 @@ def test_schema_rejects_nonempty_opposite_mode_field():
     assert "ignored entirely" not in schema["$defs"]["request"]["properties"]["tasks"]["description"]
 
 
+def test_schema_qualifies_unknown_keys_for_wire_checks():
+    from pathlib import Path
+
+    schema = json.loads(
+        (Path(__file__).parent.parent / "schemas" / "orch_status_invoke.v1.json").read_text()
+    )
+    # "unknown keys ignored" is field-validation semantics only; the
+    # whole-value wire checks (depth, duplicate keys, oversize ints,
+    # non-finite floats) still cover unknown values, as decode does.
+    assert "unknown keys ignored." not in schema["description"]
+    request = schema["$defs"]["request"]["description"]
+    assert "unknown keys are ignored." not in request
+    assert "for field validation only" in request
+    assert "Whole-value wire checks run first" in request
+    assert "1e999" in request and "'invalid JSON'" in request
+
+
 def test_encode_rejects_invalid_scalar_field_types():
     list_base = decode_request(LIST_REQUEST)
     history_base = decode_request(HISTORY_REQUEST)

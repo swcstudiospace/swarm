@@ -120,6 +120,11 @@ fn has_duplicate_keys(value: &Json) -> bool {
 /// [`MAX_JSON_DEPTH`] and every non-finite float, anywhere in the value, is
 /// ``invalid JSON``, so a programmatic value Python's ``decode_request``
 /// refuses upfront is refused here instead of failing later at encode time.
+/// The scan covers the whole value, unknown fields included, and callers run
+/// it before field validation: "unknown keys ignored" in the schema means
+/// ignored for field semantics only, never exempt from this wire check (or
+/// the duplicate-key check likewise). An overflow literal such as ``1e999``
+/// parses to a non-finite float, so it is rejected here too.
 fn reject_deep_or_nonfinite(value: &Json) -> Result<(), SeamError> {
     let invalid = || SeamError::new(ErrorCode::Input, "invalid JSON");
     let mut stack: Vec<(&Json, usize)> = vec![(value, 0)];
