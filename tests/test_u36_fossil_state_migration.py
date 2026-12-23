@@ -391,12 +391,13 @@ def test_record_empty_and_none_id_are_rejected(tmp_path: Path) -> None:
             triggers.seen_trigger("")
         with pytest.raises(TypeError):
             triggers.seen_trigger(None)
-        # record() delegates strict validation to seen_trigger (F-67):
-        # '' raises ValueError, None raises TypeError, nothing recorded.
-        with pytest.raises(ValueError):
-            triggers.record("")
-        with pytest.raises(TypeError):
-            triggers.record(None)
+        # record() is the deprecated alias and keeps historical
+        # trigger_id semantics (F-74): '' dedupes, None stores SQL
+        # NULL and always fires; strict rejection stays on seen_trigger.
+        assert triggers.record("") is False
+        assert triggers.record("") is True
+        assert triggers.record(None) is False
+        assert triggers.record(None) is False
         assert triggers.record("tid-ok") is False
     assert triggers.seen_trigger("tid-ok") is True
 
@@ -564,7 +565,7 @@ def test_derived_mismatched_and_noscope_drop_identity_extras_not_state(
     assert "per_id_partial" not in mismatched
     for key in ("slice_id", "subagent_id", "task_slice"):
         assert key not in mismatched, key
-    assert "note" not in mismatched
+    assert mismatched["note"] == "keep-me"  # F-75: generic extras survive
 
     no_scope = store.get(corr="")
     assert no_scope["swarm_state"] == "EMPTY"
@@ -575,16 +576,16 @@ def test_derived_mismatched_and_noscope_drop_identity_extras_not_state(
     assert "per_id_partial" not in no_scope
     for key in ("slice_id", "subagent_id", "task_slice"):
         assert key not in no_scope, key
-    assert "note" not in no_scope
+    assert no_scope["note"] == "keep-me"  # F-75: generic extras survive
 
     matched = store.get(corr=CORR)
     assert matched["consolidated_metrics"] == {"done": 1, "total": 2, "active": 1, "completion": 50.0}
     assert "per_id_partial" not in matched
-    assert "note" not in matched  # F-69: arbitrary generic extras dropped
+    assert matched["note"] == "keep-me"  # F-75: matched reads preserve generic extras
     for key in ("slice_id", "subagent_id", "task_slice"):
         assert matched[key] == extras[key], key
     implicit = store.get()
-    assert implicit["correlation_id"] == CORR and "note" not in implicit and "slice_id" not in implicit
+    assert implicit["correlation_id"] == CORR and implicit["note"] == "keep-me" and implicit["slice_id"] == "slice-1"
 
     # No corr with a corr=None fossil: no-scope fail-closed (F-62) --
     # bare EMPTY, no fossil extras/metrics leak onto it.
@@ -596,8 +597,9 @@ def test_derived_mismatched_and_noscope_drop_identity_extras_not_state(
     assert unscoped["progress"] == {"done": 0, "total": 0, "active": 0}
     assert "consolidated_metrics" not in unscoped
     assert "per_id_partial" not in unscoped
-    for key in extras:
+    for key in ("slice_id", "subagent_id", "task_slice"):
         assert key not in unscoped, key
+    assert unscoped["note"] == "keep-me"  # F-75: generic extras survive, identity does not
 
 
 def test_build_swarm_state_no_scope_error_partial_carries_subagent_id(tmp_path: Path) -> None:

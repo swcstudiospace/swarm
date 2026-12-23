@@ -1572,39 +1572,43 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
+    import statistics
     import time
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
-        small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (2_000_000 // len(unit)) + "\npassword=hunter2"
-        # Per-size calibration (F-70): warm up each size, repeat calls in
-        # a batch until the batch alone takes >=50ms (well above timer
-        # noise/floor for either size), then take the median per-call time
-        # over 3 equal batches. No min-of-N, no 1ms floor on a raw ratio.
-        def _median_per_call(text: str) -> float:
-            import statistics
-            redact_text(text)  # warm up this size
-            reps = 1
-            while reps < 64:
-                started = time.perf_counter()
-                for _ in range(reps):
-                    redact_text(text)
-                if time.perf_counter() - started >= 0.05:
-                    break
-                reps *= 2
-            samples = []
-            for _ in range(3):
-                started = time.perf_counter()
-                for _ in range(reps):
-                    redact_text(text)
-                samples.append((time.perf_counter() - started) / reps)
-            return statistics.median(samples)
-        t_small = _median_per_call(small)
-        t_big = _median_per_call(big)
-        out = redact_text(big)
-        # 8x input: ~8x linear vs ~64x quadratic; bound 24 leaves 3x
-        # headroom over linear while rejecting quadratic growth.
-        assert t_big < t_small * 24, (lead, unit, t_small, t_big)
-        assert "hunter2" not in out, (lead, unit)
+        assert "hunter2" not in redact_text(big), (lead, unit)
+    # Timing guard (F-76), once per unit: calibration doubles reps
+    # (uncapped to 8192) until each batch takes >=100ms, then the
+    # median per-call time over 5 such batches. Both sizes are measured
+    # at the same calibrated batch duration, so timer noise cannot
+    # dominate the ratio on a fast machine or under parallel CI load.
+    def _median_per_call(text: str) -> tuple[float, float]:
+        redact_text(text)  # warm up this size
+        reps = 1
+        batch = 0.0
+        while reps <= 8192:
+            started = time.perf_counter()
+            for _ in range(reps):
+                redact_text(text)
+            batch = time.perf_counter() - started
+            if batch >= 0.1:
+                break
+            reps *= 2
+        assert batch >= 0.1, (unit, reps, batch)  # calibrated, not noise
+        samples = []
+        for _ in range(5):
+            started = time.perf_counter()
+            for _ in range(reps):
+                redact_text(text)
+            samples.append((time.perf_counter() - started) / reps)
+        return statistics.median(samples), reps
+    small = "DB_PASSWORD=" + unit * (250_000 // len(unit))
+    big = "DB_PASSWORD=" + unit * (2_000_000 // len(unit)) + "\npassword=hunter2"
+    t_small, reps_small = _median_per_call(small)
+    t_big, reps_big = _median_per_call(big)
+    # 8x input: ~8x linear vs ~64x quadratic; bound 16 leaves 2x
+    # headroom over linear while rejecting quadratic growth.
+    assert t_big < t_small * 16, (unit, t_small, t_big, reps_small, reps_big)
 
 
 def test_a_cookie_header_ends_at_its_line_or_at_the_quote_that_encloses_it_never_at_a_stray_quote():

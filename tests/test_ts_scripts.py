@@ -61,10 +61,17 @@ def test_orch_scorecard_v2_passthrough_fail_closed_static():
     assert not (ROOT / "scripts" / "no_such_stem_xyz.py").exists()
 
 
-@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
 def test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed(tmp_path):
+    # Behavioural half (F-77): run for real, never silently skipped.
+    # Bun is preferred; node --experimental-strip-types and then a loud
+    # failure (not a skip) cover runners without bun, so the runtime
+    # fail-closed contract is always exercised or visibly absent.
+    node = shutil.which("node")
+    runtime = [BUN] if HAS_BUN else ([node, "--experimental-strip-types"] if node else None)
+    if runtime is None:
+        pytest.fail("no JS runtime (bun or node) to exercise the passthrough fail-closed contract")
     twin_run = subprocess.run(
-        [BUN, str(ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts"), "--dry-run", "--json"],
+        [*runtime, str(ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts"), "--dry-run", "--json"],
         cwd=ROOT, capture_output=True, text=True, env={**os.environ, "SWARM_DIR": str(tmp_path / ".swarm")},
     )
     assert twin_run.returncode == 0, f"rc={twin_run.returncode}\n{twin_run.stderr[-800:]}\n{twin_run.stdout[-400:]}"
@@ -76,7 +83,7 @@ def test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed(tmp_pat
         'process.exit(passthrough("no_such_stem_xyz"));\n',
         encoding="utf-8",
     )
-    r = subprocess.run([BUN, str(probe)], cwd=ROOT, capture_output=True, text=True)
+    r = subprocess.run([*runtime, str(probe)], cwd=ROOT, capture_output=True, text=True)
     assert r.returncode == 2, r.stdout + r.stderr
 
 
