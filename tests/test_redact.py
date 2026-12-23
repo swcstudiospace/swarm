@@ -1570,13 +1570,17 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
     assert a == [b[1], b[0]]
 
 
-def _best_seconds(text: str, runs: int) -> float:
+def _best_seconds(text: str, runs: int, reps: int = 1) -> float:
+    """Best per-call seconds over `runs` batches of `reps` calls each:
+    batching makes a fast scan's timing span long enough that timer
+    jitter is amortised over the batch instead of dominating it."""
     import time
     best = float("inf")
     for _ in range(runs):
         started = time.perf_counter()
-        redact_text(text)
-        best = min(best, time.perf_counter() - started)
+        for _ in range(reps):
+            redact_text(text)
+        best = min(best, (time.perf_counter() - started) / reps)
     return best
 
 
@@ -1587,18 +1591,23 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
         redact_text(small)  # warm-up: a first-call t_small is inflated and weakens the ratio bound
-        t_small = _best_seconds(small, 3)
-        t_big = _best_seconds(big, 3)
+        t_once = _best_seconds(small, 3)
+        # Batch both sizes so one timing spans ~50ms (the Rust scaling
+        # tests' FLOOR idea): on a fast machine a single 250KB scan is
+        # near zero, and any absolute slack added to the ratio bound
+        # then swamps it — with t_small under ~0.06s a quadratic scan
+        # at 16x still passed an 8x + 0.5s bound (F54). With batched
+        # best-of timings the per-call estimates are precise enough
+        # for the bare ratio bound below, whatever the machine speed.
+        reps = max(1, min(64, int(0.05 / t_once) + 1)) if t_once > 0 else 64
+        t_small = _best_seconds(small, 3, reps)
+        t_big = _best_seconds(big, 3, reps)
         out = redact_text(big)
-        # Linear scaling guard: 4x input costs ~4x linear, ~16x quadratic.
-        # Best-of timings for BOTH sizes (no single-run big, no inflated
-        # small). Absolute slack must be generous relative to the small
-        # input's runtime (near zero at 250KB on a fast machine): 0.05s
-        # made the ratio flaky on loaded CI, while a quadratic scan at
-        # 4x still breaches 8x by a wide margin. The absolute cap bounds
-        # the big scan outright.
+        # Linear scaling guard: 4x input costs ~4x linear, ~16x
+        # quadratic; 8x sits between them with a 2x margin each way.
+        # The absolute cap bounds the big scan outright.
         assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 0.5, (lead, unit, t_small, t_big)
+        assert t_big < t_small * 8, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

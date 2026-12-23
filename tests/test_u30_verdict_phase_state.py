@@ -373,6 +373,21 @@ def test_fresh_raw_put_cannot_manufacture_verdict_row(store):
     assert store.get_phase_state("9")["verdict"] == "not_run"
 
 
+def test_f53_fresh_raw_put_verdict_spelled_stages_canonicalise_mapped(store):
+    # F53: 'unverified'/'not_run' as a fresh stage spelling must seat
+    # the row at its mapped stage (verification/undiscussed), never at
+    # the illegal stage='unverified'/'not_run' itself.
+    got = store.put_phase_state({"phase_id": "9", "stage": "unverified",
+                                 "verdict": "unverified", "correlation_id": "seed"})
+    assert got["stage"] == "verification" and got["verdict"] == "unverified"
+    # The seeded row can proceed through the legal-edge verdict writer.
+    got = store.apply_verdict("9", PhaseVerdict.GAPS_FOUND, correlation_id="c1")
+    assert got["stage"] == "gaps_found"
+    got = store.put_phase_state({"phase_id": "10", "stage": "not_run",
+                                 "verdict": "not_run", "correlation_id": "seed"})
+    assert got["stage"] == "undiscussed" and got["verdict"] == "not_run"
+
+
 def test_redelivery_hold_exit_ruling_and_strict_evidence(store):
     # Verdict reached by leaving blocked_hold: the ruling is recorded in
     # evidence and must be re-supplied (and match) on redelivery (F5).

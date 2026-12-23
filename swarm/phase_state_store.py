@@ -109,9 +109,18 @@ def _resolve_verdict(verdict: PhaseVerdict | str) -> PhaseVerdict | None:
 
 def _canonical_stage(stage: str) -> str:
     """Mapped stage for a verdict-as-state/alias stage spelling (F16);
-    ordinary stage labels pass through unchanged."""
+    ordinary stage labels pass through unchanged. The pre-verdict
+    verdict spellings 'unverified'/'not_run' likewise canonicalise to
+    their mapped stages (F17/F53), so no writer can seat a row at
+    stage='unverified'/'not_run' — neither its mapped stage nor a
+    legal stage, from which apply_verdict could never proceed."""
     v = _STAGE_TO_VERDICT.get(stage)
-    return VERDICT_TO_PHASE_STATE[v] if v is not None else stage
+    if v is not None:
+        return VERDICT_TO_PHASE_STATE[v]
+    rv = _resolve_verdict(stage)
+    if rv in (PhaseVerdict.UNVERIFIED, PhaseVerdict.NOT_RUN):
+        return VERDICT_TO_PHASE_STATE[rv]
+    return stage
 
 
 def phase_state_for_verdict(verdict: PhaseVerdict | str) -> str:
