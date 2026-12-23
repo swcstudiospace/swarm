@@ -589,6 +589,25 @@ def _swarm_dir() -> Path:
         return HERE.parent / ".swarm"
 
 
+def _trusted_land_db() -> Path:
+    """Canonical store for LAND/episode binding (F-2): the operator-pinned
+    SWARM_CONTINUUM_TRUSTED_STORE when set, else paths.swarm_dir() computed
+    WITHOUT the invoker-controlled SWARM_DIR env (a drive_event caller must
+    not repoint episode binding at a scratch DB it planted)."""
+    env_store = os.environ.get("SWARM_CONTINUUM_TRUSTED_STORE") or ""
+    if env_store:
+        return Path(env_store).expanduser()
+    saved = os.environ.pop("SWARM_DIR", None)
+    try:
+        from .paths import swarm_dir
+        return swarm_dir(HERE.parent) / "tasks.db"
+    except Exception:
+        return HERE.parent / ".swarm" / "tasks.db"
+    finally:
+        if saved is not None:
+            os.environ["SWARM_DIR"] = saved
+
+
 def _outbox_path(outbox_dir: Path | None = None) -> Path:
     return (outbox_dir or _swarm_dir()) / "continuum-outbox.jsonl"
 
@@ -637,7 +656,11 @@ def _bridge(args: list[str], timeout: int = 60) -> tuple[int, dict, str]:
     # the bridge pins them to the operator's passwd home. Strip every
     # location override so a caller cannot point the expected files at
     # files it wrote (HOME is likewise reset to the passwd home).
-    for _n in ("CONTINUUM_SECRETS_DIR", "CONTINUUM_BRIDGE_TOKEN_FILE",
+    env.pop("SWARM_DIR", None)  # F-2: bridge/local-check never follow invoker SWARM_DIR; canonical store is pinned via _trusted_land_db
+    if os.environ.get("CONTINUUM_BRIDGE_TEST_SECRETS") != "1":
+        env.pop("CONTINUUM_BRIDGE_TEST_SECRETS", None)
+        env.pop("CONTINUUM_SECRETS_DIR", None)
+    for _n in ("CONTINUUM_BRIDGE_TOKEN_FILE",
                "CONTINUUM_PHASE_VERIFIER_TOKEN_FILE",
                "CONTINUUM_TASK_VERDICT_TOKEN_FILE",
                "CONTINUUM_RULING_TOKEN_FILE",
@@ -842,7 +865,7 @@ def _drive_land_bound(node_id: str, receipt_id: str) -> bool:
         return _land_receipt_resolves(receipt_id, node_id)
     _corr_san = _g[len("swarm-phases-"):] if _is_phase else _g[len("swarm-tasks-"):]
     _corr, _subj = _desan(_corr_san), _desan(re.sub(r"^(phase|task)-", "", _seg))
-    db = _swarm_dir() / "tasks.db"
+    db = _trusted_land_db()  # F-2: pinned canonical store, never SWARM_DIR
     try:
         if _is_phase:
             cur = _reread_phase_row(db, {"phase_id": _subj,
@@ -890,6 +913,65 @@ def _drive_land_bound(node_id: str, receipt_id: str) -> bool:
         exp, _detail, digests = got
         return receipt_id == exp and _task_land_receipt_ok(
             receipt_id, digests, _corr, node_id)
+    except Exception:
+        return False
+
+
+def local_episode_ok(node_id: str, ev_type: str, ref: str = "") -> bool:
+    """F-1: the committed local row must be in the episode this kernel
+    event claims — checked by the bridge (continuum_local_check.py) for
+    direct step invocations, and reusable by direct callers. LAND reuses
+    _drive_land_bound; GATE_APPROVE/RESUME require a resolving approval
+    ref present in the committed row and the local gating stage exited;
+    REPROPOSE/ACTIVATE require the local re-entry target stage (and a
+    resolving, row-present ref when one is carried). Fail closed."""
+    _g, _, _seg = str(node_id).partition("/")
+    _desan = lambda s: re.sub(r"-([0-9a-f]{4})-", lambda m: chr(int(m.group(1), 16)), s or "")
+    _is_phase = _g.startswith("swarm-phases-")
+    _is_task = _g.startswith("swarm-tasks-")
+    if not (_is_phase or _is_task):
+        return True
+    _corr_san = _g[len("swarm-phases-"):] if _is_phase else _g[len("swarm-tasks-"):]
+    _corr, _subj = _desan(_corr_san), _desan(re.sub(r"^(phase|task)-", "", _seg))
+    _rid = ref[len("ledger://receipts/"):] if ref.startswith("ledger://receipts/") else ""
+    try:
+        if ev_type == "LAND":
+            return bool(_rid) and _drive_land_bound(node_id, _rid)
+        db = _trusted_land_db()
+        if _is_phase:
+            cur = _reread_phase_row(db, {"phase_id": _subj, "correlation_id": _corr})
+            if cur is None:
+                return False
+            stage = cur.get("stage", "")
+            present = ref in _raw_values([_evidence_of(cur), cur]) if ref else False
+            if ev_type == "GATE_APPROVE":
+                return bool(ref and present and stage != "human_needed"
+                            and _receipt_resolves(ref, _corr, _subj, node_id))
+            if ev_type == "RESUME":
+                return bool(ref and present and stage not in HOLD_STAGES
+                            and stage not in ("gaps_found", "failed", "held", "done-hold", "paused_user_choice")
+                            and _receipt_resolves(ref, _corr, _subj, node_id))
+            if ev_type in ("REPROPOSE", "ACTIVATE"):
+                if stage not in ("verification", "executing", "discussing", "planning", "planned"):
+                    return False
+                return (not ref) or (present and _receipt_resolves(ref, _corr, _subj, node_id))
+            return False
+        cur = _reread_task_row(db, {"task_id": _subj, "correlation_id": _corr})
+        if cur is None:
+            return False
+        state = cur.get("state", "")
+        present = ref in _raw_values([cur.get("notes_json") or {}, cur]) if ref else False
+        if ev_type == "GATE_APPROVE":
+            return bool(ref and present and state != "ESCALATED"
+                        and _receipt_resolves(ref, _corr, _subj, node_id))
+        if ev_type == "RESUME":
+            return bool(ref and present and state not in ("BLOCKED", "CHANGES_REQUESTED", "FAILED", "RETRY", "CANCELLED", "ESCALATED")
+                        and _receipt_resolves(ref, _corr, _subj, node_id))
+        if ev_type in ("REPROPOSE", "ACTIVATE"):
+            if state not in ("IN_PROGRESS", "CLAIMED", "IN_REVIEW", "VALIDATED", "PLANNED"):
+                return False
+            return (not ref) or (present and _receipt_resolves(ref, _corr, _subj, node_id))
+        return False
     except Exception:
         return False
 
@@ -1102,10 +1184,12 @@ def _reread_phase_row(store_path: Any, queued_to_row: dict) -> dict | None:
         # transitions already committed); _replay then mirrors the
         # queued episode. Only when current IS the queued episode must
         # queued fields equal the committed row (F-4).
-        if cur.get("stage") == queued_to_row.get("stage"):
-            for _k in ("verdict", "holds", "awaiting", "debt", "evidence"):
-                if _k in queued_to_row and queued_to_row.get(_k) != cur.get(_k):
-                    return None
+        # F-3: field equality is unconditional — a queued backlog entry
+        # whose payload differs from the committed row in any carried
+        # field is fabricated/stale and never trusted, whatever its stage.
+        for _k in ("verdict", "holds", "awaiting", "debt", "evidence"):
+            if _k in queued_to_row and queued_to_row.get(_k) != cur.get(_k):
+                return None
         return cur
     except Exception:
         return None
@@ -1129,10 +1213,10 @@ def _reread_task_row(store_path: Any, queued_after: dict) -> dict | None:
         if q_corr and cur.get("correlation_id") != q_corr:
             return None
         # F-6: see phase re-read; field equality only for the queued episode.
-        if cur.get("state") == queued_after.get("state"):
-            for _k in ("attempt", "rework_loops", "notes_json", "created_at", "updated_at"):
-                if _k in queued_after and queued_after.get(_k) != cur.get(_k):
-                    return None
+        # F-3: see phase re-read — unconditional field equality.
+        for _k in ("attempt", "rework_loops", "notes_json", "created_at", "updated_at"):
+            if _k in queued_after and queued_after.get(_k) != cur.get(_k):
+                return None
         return cur
     except Exception:
         return None
@@ -1206,6 +1290,14 @@ def _task_transition_occurred(store_path: Any, before: dict, after: dict) -> boo
         try:
             # F-6: any logged occurrence, not only the latest, so a
             # queued backlog of several transitions can replay in order.
+            # F-3: correlation-bound via the tasks row (transitions has no
+            # correlation column): the queued correlation must be the
+            # committed task's correlation.
+            _corr = after.get("correlation_id") or before.get("correlation_id")
+            _trow = conn.execute("SELECT correlation_id FROM tasks WHERE task_id=?",
+                                 (after.get("task_id") or "",)).fetchone()
+            if _corr and _trow and _trow[0] != _corr:
+                return False
             row = conn.execute(
                 "SELECT 1 FROM transitions WHERE task_id=? AND from_state=? AND to_state=? LIMIT 1",
                 (after.get("task_id") or "", before.get("state"), after.get("state"))).fetchone()
@@ -1227,10 +1319,17 @@ def _phase_transition_occurred(store_path: Any, from_row: dict, to_row: dict) ->
                 has = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phase_transitions'").fetchone()
                 if has:
                     # F-6: any logged occurrence, not only the latest.
-                    row = conn.execute(
-                        "SELECT 1 FROM phase_transitions WHERE phase_id=? AND from_stage=? AND to_stage=? LIMIT 1",
-                        (to_row.get("phase_id") or "", from_row.get("stage"),
-                         to_row.get("stage"))).fetchone()
+                    _cols = {r[1] for r in conn.execute("PRAGMA table_info(phase_transitions)")}
+                    if "correlation_id" in _cols:
+                        row = conn.execute(
+                            "SELECT 1 FROM phase_transitions WHERE phase_id=? AND from_stage=? AND to_stage=? AND correlation_id=? LIMIT 1",
+                            (to_row.get("phase_id") or "", from_row.get("stage"),
+                             to_row.get("stage"), to_row.get("correlation_id") or from_row.get("correlation_id") or "")).fetchone()
+                    else:
+                        row = conn.execute(
+                            "SELECT 1 FROM phase_transitions WHERE phase_id=? AND from_stage=? AND to_stage=? LIMIT 1",
+                            (to_row.get("phase_id") or "", from_row.get("stage"),
+                             to_row.get("stage"))).fetchone()
                     if row:
                         return True
             finally:
@@ -1276,8 +1375,11 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
         # backlog), mirror the queued episode, not the final state.
         # F-5(outbox): consumed-approval tracking/logs use the replay
         # outbox home, not the default swarm dir.
-        target = current if current.get("stage") == queued_to.get("stage") else queued_to
-        ev = queued_to.get("evidence") or {}
+        # F-3: never mirror queued field payload — backlog target takes
+        # only its stage from the queue; every other field is the
+        # committed row's (already equality-checked in _reread_phase_row).
+        target = current if current.get("stage") == queued_to.get("stage") else {**current, "stage": queued_to.get("stage")}
+        ev = target.get("evidence") or {}
         return _mirror_phase(from_row, target,
                              evidence_digest=ev.get("verifier_digest"),
                              ruling_ref=ev.get("ruling_ref"),
@@ -1300,7 +1402,7 @@ def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
                     "why": "outbox task entry does not match committed "
                            "task row / logged transition on re-read (F-4)"}
         # F-6/F-5(outbox): as for phases above.
-        target = current if current.get("state") == queued_after.get("state") else queued_after
+        target = current if current.get("state") == queued_after.get("state") else {**current, "state": queued_after.get("state")}
         reason = entry.get("reason", "")
         return _mirror_task(before, target,
                             reason=reason if isinstance(reason, str) else "",

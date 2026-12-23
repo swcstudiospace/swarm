@@ -30,43 +30,20 @@ CONTRACT = json.loads(
 
 
 @pytest.fixture
-def operator_token_files():
-    # F-2: the bridge pins expected secrets to the passwd home
-    # (~/.continuum/*.token); CONTINUUM_SECRETS_DIR/HOME env overrides
-    # are stripped/ignored by design. Executed-bridge tests therefore
-    # place tokens in the real operator home, backing up and restoring
-    # any pre-existing files. Same values across tests keep it benign
-    # if tests run consecutively in one home.
-    import os
-    try:
-        import pwd
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-    except Exception:
-        home = Path.home()
-    secrets = home / ".continuum"
-    created_dir = not secrets.exists()
+def operator_token_files(tmp_path, monkeypatch):
+    # F-6: executed-bridge tests use an isolated secrets dir under
+    # tmp_path (bridge test-secrets mode) — never the real operator
+    # home ~/.continuum/*.token, so no production credential file is
+    # mutated, raced, or left weakened by a killed test.
+    secrets = tmp_path / "continuum-secrets"
     secrets.mkdir(parents=True, exist_ok=True)
-    tokens = {"bridge.token": "tok",
-              "owner-swarm-phase-store.token": "ownertok",
-              "owner-swarm-taskstore.token": "ownertok"}
-    saved = {}
-    for name, value in tokens.items():
-        p = secrets / name
-        saved[p] = p.read_bytes() if p.exists() else None
-        p.write_text(value)
-    try:
-        yield secrets
-    finally:
-        for p, orig in saved.items():
-            if orig is None:
-                p.unlink(missing_ok=True)
-            else:
-                p.write_bytes(orig)
-        if created_dir:
-            try:
-                secrets.rmdir()
-            except OSError:
-                pass
+    for name, value in {"bridge.token": "tok",
+                        "owner-swarm-phase-store.token": "ownertok",
+                        "owner-swarm-taskstore.token": "ownertok"}.items():
+        (secrets / name).write_text(value)
+    monkeypatch.setenv("CONTINUUM_SECRETS_DIR", str(secrets))
+    monkeypatch.setenv("CONTINUUM_BRIDGE_TEST_SECRETS", "1")
+    yield secrets
 
 
 def row(stage, **kw):
@@ -1223,3 +1200,90 @@ def test_drive_land_bound_phase_debt_and_stage_guards(monkeypatch):
     state["detail"] = f"digest {digest}"
     exp, _ = adapter._phase_receipt(cur, digest)
     assert adapter._drive_land_bound(node, exp) is True
+
+
+# --- Round-6 review findings (F-1..F-6) -------------------------------------
+
+def test_trusted_land_db_ignores_invoker_swarm_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("SWARM_CONTINUUM_TRUSTED_STORE", raising=False)
+    scratch = tmp_path / "scratch"; scratch.mkdir()
+    monkeypatch.setenv("SWARM_DIR", str(scratch))
+    assert adapter._trusted_land_db() != scratch / "tasks.db"
+    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(scratch / "pinned.db"))
+    assert adapter._trusted_land_db() == scratch / "pinned.db"
+
+
+def test_bridge_strips_swarm_dir_and_checks_local_episode(monkeypatch):
+    from types import SimpleNamespace
+    seen = []
+    monkeypatch.setenv("SWARM_DIR", "/tmp/scratch-swarm")
+    monkeypatch.setattr(adapter.subprocess, "run",
+                        lambda argv, **kw: seen.append(dict(kw.get("env") or {}))
+                        or SimpleNamespace(returncode=0, stdout="{}", stderr=""))
+    adapter._bridge(["state", "g/n"])
+    assert "SWARM_DIR" not in seen[0]
+    bridge = (Path(adapter.__file__).parent / "continuum_bridge.mjs").read_text()
+    assert "localEpisodeOk(nodeId, ev)" in bridge
+    assert "continuum_local_check.py" in bridge
+    assert "local_episode_ok" in (
+        Path(adapter.__file__).parent / "continuum_local_check.py").read_text()
+
+
+def test_replay_fabricated_queued_fields_refused(tmp_path, monkeypatch):
+    import sqlite3
+    trusted = tmp_path / "trusted"; trusted.mkdir()
+    db = trusted / "tasks.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE phase_state (phase_id TEXT PRIMARY KEY, "
+        "stage TEXT NOT NULL, verdict TEXT NOT NULL, "
+        "holds_json TEXT NOT NULL DEFAULT '[]', awaiting_json TEXT, "
+        "debt_json TEXT NOT NULL DEFAULT '[]', "
+        "evidence_json TEXT NOT NULL DEFAULT '{}', "
+        "updated_at TEXT NOT NULL, correlation_id TEXT NOT NULL)")
+    conn.execute(
+        "INSERT INTO phase_state VALUES ('9.1', 'verification', '', "
+        "'[]', NULL, '[]', '{}', 'now', 'corr-1')")
+    conn.execute(
+        "CREATE TABLE phase_transitions (id INTEGER PRIMARY KEY "
+        "AUTOINCREMENT, phase_id TEXT, from_stage TEXT, to_stage TEXT, "
+        "correlation_id TEXT, ts TEXT)")
+    conn.execute(
+        "INSERT INTO phase_transitions (phase_id, from_stage, to_stage,"
+        " correlation_id, ts) VALUES ('9.1', 'executing',"
+        " 'human_needed', 'corr-1', 't1')")
+    conn.commit(); conn.close()
+    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(db))
+    forged = row("human_needed", holds=[{"kind": "blocked_hold"}],
+                 evidence={"verifier_digest": "f" * 64})
+    entry = {"op": "phase_transition", "from_row": row("executing"),
+             "to_row": forged}
+    assert adapter._replay(entry, tmp_path / "outbox")["refused"] is True
+
+
+def test_reconcile_local_episode_ok_against_local_store(tmp_path, monkeypatch):
+    import sqlite3
+    from swarm import continuum_reconcile as rec
+    db = tmp_path / "tasks.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE phase_state (phase_id TEXT PRIMARY KEY, "
+        "stage TEXT NOT NULL, verdict TEXT NOT NULL, "
+        "holds_json TEXT NOT NULL DEFAULT '[]', awaiting_json TEXT, "
+        "debt_json TEXT NOT NULL DEFAULT '[]', "
+        "evidence_json TEXT NOT NULL DEFAULT '{}', "
+        "updated_at TEXT NOT NULL, correlation_id TEXT NOT NULL)")
+    conn.execute(
+        "INSERT INTO phase_state VALUES ('9.1', 'human_needed', '', "
+        "'[]', '{}', '[]', '{}', 'now', 'corr-1')")
+    conn.commit(); conn.close()
+    monkeypatch.setenv("SWARM_CONTINUUM_TRUSTED_STORE", str(db))
+    node = adapter.phase_node_id("corr-1", "9.1")
+    assert rec.local_episode_ok(node, "gated") is True
+    assert rec.local_episode_ok(node, "landed") is False  # kernel landed, local gated: divergence
+
+
+def test_operator_token_files_never_touch_real_home(operator_token_files, tmp_path):
+    # F-6: isolated tmp secrets dir only.
+    assert operator_token_files.parent == tmp_path
+    assert (operator_token_files / "bridge.token").read_text() == "tok"

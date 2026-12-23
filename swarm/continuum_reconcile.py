@@ -296,7 +296,93 @@ def receipts_ok(node_id: str) -> bool:
             f"WHERE evidence_ref = {_lit(ref)}")
         if len(global_rows) != 1:
             return False
+    # F-4: when a canonical local store exists, kernel final state must
+    # agree with the committed local row (absent store: legacy kernel-only
+    # callers keep prior behaviour; main() below fails closed regardless).
+    if _trusted_db().exists():
+        _last = ledger_rows[-1][1] if ledger_rows and len(ledger_rows[-1]) > 1 else "proposed"
+        if not local_episode_ok(node_id, _last or "proposed"):
+            return False
     return True
+
+
+_PHASE_KERNEL = {}
+for _s in ("undiscussed", "not_run"):
+    _PHASE_KERNEL[_s] = "proposed"
+for _s in ("discussing", "discussed", "planning", "planned", "executing", "verification"):
+    _PHASE_KERNEL[_s] = "active"
+_PHASE_KERNEL.update({"human_needed": "gated", "passed": "landed",
+                      "passed_with_recorded_debt": "landed"})
+for _s in ("blocked_hold", "conflict_hold", "gaps_found", "failed", "held",
+           "paused_user_choice", "done-hold"):
+    _PHASE_KERNEL[_s] = "held"
+_TASK_KERNEL = {"CREATED": "proposed", "VALIDATED": "proposed", "PLANNED": "proposed",
+                "CLAIMED": "active", "IN_PROGRESS": "active", "IN_REVIEW": "active",
+                "ESCALATED": "gated", "APPROVED": "landed", "DONE": "landed"}
+for _s in ("CHANGES_REQUESTED", "BLOCKED", "FAILED", "RETRY", "CANCELLED"):
+    _TASK_KERNEL[_s] = "held"
+
+
+def _trusted_db() -> Path:
+    """F-4: canonical local store — operator-pinned trusted store, else
+    <repo>/.swarm/tasks.db (SWARM_DIR deliberately not honoured)."""
+    env_store = os.environ.get("SWARM_CONTINUUM_TRUSTED_STORE") or ""
+    if env_store:
+        return Path(env_store).expanduser()
+    return Path(__file__).resolve().parent.parent / ".swarm" / "tasks.db"
+
+
+def local_episode_ok(node_id: str, kernel_state: str) -> bool:
+    """F-4: kernel final state must agree with the committed local
+    PhaseStateStore/TaskStore row (correlation + expected kernel state;
+    landed phases need a valid verifier digest, debt-accepted when
+    passed_with_recorded_debt, landed tasks a landed task state).
+    Fail closed on missing store/row."""
+    import sqlite3
+    graph = node_id.split("/")[0] if node_id else ""
+    seg = node_id.split("/")[1] if "/" in node_id else ""
+    is_phase = graph.startswith("swarm-phases-")
+    is_task = graph.startswith("swarm-tasks-")
+    if not (is_phase or is_task):
+        return True
+    prefix = "swarm-phases-" if is_phase else "swarm-tasks-"
+    subject = _desanitise(re.sub(r"^(phase|task)-", "", seg))
+    db = _trusted_db()
+    if not db.exists():
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            if is_phase:
+                r = conn.execute("SELECT * FROM phase_state WHERE phase_id=?", (subject,)).fetchone()
+                if r is None or _sanitise(r["correlation_id"]) != graph[len(prefix):]:
+                    return False
+                exp = _PHASE_KERNEL.get(r["stage"])
+                if exp is None:
+                    return False
+                holds = json.loads(r["holds_json"] or "[]")
+                if exp == "active" and holds:
+                    exp = "held"
+                if exp != kernel_state:
+                    return False
+                if kernel_state == "landed":
+                    ev = json.loads(r["evidence_json"] or "{}")
+                    if not re.match(r"^[0-9a-f]{64}$", str(ev.get("verifier_digest") or "")):
+                        return False
+                    if r["stage"] == "passed_with_recorded_debt":
+                        debt = json.loads(r["debt_json"] or "[]")
+                        if not debt or not all(isinstance(d, dict) and d.get("accepted_by") == "user" for d in debt):
+                            return False
+                return True
+            r = conn.execute("SELECT * FROM tasks WHERE task_id=?", (subject,)).fetchone()
+            if r is None or _sanitise(r["correlation_id"]) != graph[len(prefix):]:
+                return False
+            return _TASK_KERNEL.get(r["state"]) == kernel_state
+        finally:
+            conn.close()
+    except Exception:
+        return False
 
 
 def _token() -> str:
@@ -356,13 +442,14 @@ def main(argv: list[str]) -> int:
             led, last_state = ledger(node_id)
             fl = flow.get(node_id, 0)
             rcpts = receipts_ok(node_id)
-            match = hist == led == fl and states_match(snap_state, last_state) and rcpts
+            local_ok = local_episode_ok(node_id, snap_state)  # F-4: fail closed without canonical local row
+            match = hist == led == fl and states_match(snap_state, last_state) and rcpts and local_ok
             report["all_match"] = report["all_match"] and match
             nodes[node_id] = {
                 "history": hist, "ledger": led, "flow": fl,
                 "final_state_snapshot": snap_state,
                 "final_state_ledger": last_state, "receipts_ok": rcpts,
-                "match": match}
+                "local_ok": local_ok, "match": match}
             g_hist += hist
             g_led += led
             g_flow += fl

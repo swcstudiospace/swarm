@@ -57,7 +57,9 @@ import { fileURLToPath } from 'node:url';
 // Caller presentation still arrives via CONTINUUM_BRIDGE_CALLER_* env.
 function readSecretFile(p) { try { return readFileSync(p, 'utf8').trim(); } catch { return ''; } }
 const OPERATOR_HOME = (() => { try { return userInfo().homedir || ''; } catch { return ''; } })();
-const SECRETS_DIR = OPERATOR_HOME ? `${OPERATOR_HOME}/.continuum` : '';
+const SECRETS_DIR = (process.env.CONTINUUM_BRIDGE_TEST_SECRETS === '1' && process.env.CONTINUUM_SECRETS_DIR)
+  ? process.env.CONTINUUM_SECRETS_DIR  // F-6: isolated test secrets dir (adapter strips this unless test flag set)
+  : (OPERATOR_HOME ? `${OPERATOR_HOME}/.continuum` : '');
 const BRIDGE_TOKEN = readSecretFile(`${SECRETS_DIR}/bridge.token`);
 const CALLER_TOKEN = process.env.CONTINUUM_BRIDGE_CALLER_TOKEN;
 // Per-tool seed tokens, likewise file-backed expected secrets.
@@ -119,7 +121,20 @@ function swarmOwnerOk(nodeId, owner) {
 function childEnv(extra = {}) {
   const env = { ...process.env, ...extra };
   for (const name of TOKEN_ENV_NAMES) delete env[name];
+  delete env.SWARM_DIR;  // F-2: children/local-check never follow invoker SWARM_DIR
   return env;
+}
+const LOCAL_CHECK = `${dirname(fileURLToPath(import.meta.url))}/continuum_local_check.py`;
+// F-1: direct step must also bind to the committed local episode —
+// receipt self-consistency alone never lands/approves a swarm node.
+function localEpisodeOk(nodeId, ev) {
+  const g = graphOf(nodeId ?? '');
+  if (!g.startsWith('swarm-phases-') && !g.startsWith('swarm-tasks-')) return true;
+  const ref = ev.evidenceRef ?? ev.approvalRef ?? '';
+  try {
+    const out = execFileSync(PY, [LOCAL_CHECK, nodeId, ev.type ?? '', ref], { encoding: 'utf8', env: childEnv() });
+    return JSON.parse(out.trim()).ok === true;
+  } catch { return false; }
 }
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -666,6 +681,14 @@ if (mode === 'ensure-schema') {
   if ((ev.type === 'REPROPOSE' || ev.type === 'ACTIVATE') && gatedBypassBlocked(nodeId, ev)
       && !resolveApprovalForNode(ev.approvalRef, nodeId, ev)) {
     console.log(JSON.stringify({ refused: true, why: `approval ref does not resolve for ${ev.type} from gated hold: ${ev.approvalRef ?? '(empty)'}` }));
+    process.exit(3);
+  }
+  // F-1: local-episode binding for every direct swarm step that can
+  // land/approve/resume/re-enter — a genuine receipt for another
+  // episode, or a gated/unpassed committed row, refuses here.
+  if (['LAND', 'GATE_APPROVE', 'RESUME', 'REPROPOSE', 'ACTIVATE'].includes(ev.type)
+      && !localEpisodeOk(nodeId, ev)) {
+    console.log(JSON.stringify({ refused: true, why: `local episode does not bind for ${ev.type}: committed PhaseStateStore/TaskStore row not in claimed episode` }));
     process.exit(3);
   }
   assertMachine();
