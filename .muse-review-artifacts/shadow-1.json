@@ -1,19 +1,19 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "4c1bae29b5e3148259de42ff9af56aa794f3fdea909a3f2dfd80db6ba7e1dce2",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "4c1bae29b5e3148259de42ff9af56aa794f3fdea909a3f2dfd80db6ba7e1dce2",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 208,
+    "headSha": "0988ef2554fda99613522a279cd536f1ac4bfd36",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +22,34 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 208,
+        "headSha": "0988ef2554fda99613522a279cd536f1ac4bfd36",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/phase_state_store.py"
+        },
+        "title": "phase_state_store fences raw put_phase_state, but the owner writers apply_verdict/transition_phase perform no caller authentication and _check_guards validates evidence_digest/ruling_ref only by shape",
+        "body": "phase_state_store fences raw put_phase_state, but the owner writers apply_verdict/transition_phase perform no caller authentication and _check_guards validates evidence_digest/ruling_ref only by shape (hex64 / non-empty string), never against a verifier or ruling authority. Any principal able to call the store—or any lower-privilege agent able to seed phase rows—can therefore manufacture a passed/passed_with_recorded_debt verdict end-to-end (fresh raw put may seat any pre-verdict stage such as verification/verdict=unverified with an attacker-chosen correlation_id because the fresh-put fence checks only REST stages/verdicts, holds, debt, awaiting and digest/ruling planting, not LEGAL_TRANSITIONS or correlation_id ownership; supplying an invented ruling_ref likewise exits blocked_hold/conflict_hold).\n\nChain: 1. Attacker uses the still-permitted fresh raw put_phase_state to seat a row at stage=verification, verdict=unverified with an attacker-chosen correlation_id, bypassing the undiscussed->...->verification legal predecessor chain (fresh-put fence does not check LEGAL_TRANSITIONS or correlation_id ownership). 2. Attacker calls apply_verdict(phase_id, PASSED, correlation_id=<chosen>, evidence_digest=<any 64-char hex string>) (or transition_phase exit from a hold with ruling_ref=<any string>); _check_guards checks only the hex64 shape/non-emptiness, authenticity against a verifier/ruling authority is never checked, and verification->passed (or hold-exit) is a legal edge because step 1 seeded the predecessor. 3. apply_verdict rebuilds evidence solely from attacker-supplied parameters, inserts the canonically parked stage=passed/verdict=passed row, freezes it against raw-put correction via the verdict-parked fence, and flushes a loop_contract phase transition carrying the phase.evidence-digest-required guard as if verification evidence had been presented. 4. Downstream consumers trusting phase_state and the emitted transition as authoritative orchestration state treat the phase as verified/passed and proceed with dependent work, although no verifier ever ran.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"independent second signal in same diff: fresh-put path in put_phase_state omits LEGAL_TRANSITIONS/correlation_id ownership check while apply_verdict's only digest check is _check_guards' _HEX64_RE shape test and hold-exit requires only a non-empty ruling_ref\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "4 parts across 17 files"
       },
       {
         "stage": "ember",
@@ -42,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +74,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (17 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +183,17 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798056986273,
+    "signature": "0b5c917a151acd3027b02347f43afe59bef502af1a8f81c6e2f645f5f97ad596"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +203,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 1,
+    "openMajors": 1,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,19 +227,25 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (17 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/phase_state_store.py|security|phase_state_store fences raw put_phase_state, but the owner writers apply_verdict/transition_phase perform no caller aut"
+    ],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      ".muse-review-artifacts/shadow-11.json|correctness|Commits a full verdict artifact that is incomplete and stale by this diff's own contract: verdict.headSha is 6ec173148e5",
+      ".muse-review-artifacts/shadow-2.json|correctness|preservedProvenance and the note state the prior verdict had pr=208, but the removed verdict in this diff (round 2, brie",
+      "swarm/phase_state_store.py|correctness|The fresh raw-put fence rejects REST stages/verdicts and planted digest/ruling/debt/awaiting/holds but never validates s",
+      "swarm/phase_state_store.py|correctness|_check_put_fence canonicalises stage spellings only through _STAGE_TO_VERDICT, which by construction excludes unverified",
+      "swarm/phase_state_store.py|security|Hardening fences raw put_phase_state but leaves owner writers apply_verdict/transition_phase unauthenticated and evidenc"
     ]
   },
   "perLens": [
@@ -244,9 +272,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -258,7 +286,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-208-0988ef2554fd",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

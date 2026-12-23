@@ -161,6 +161,13 @@ _FRESH_PUT_REST_VERDICTS = _REST_VERDICTS
 #: (hold seeding), because the mapped verdict stage is not claimed.
 _HOLD_STAGES = frozenset({"blocked_hold", "conflict_hold"})
 
+#: Known phase stages: every stage named by the §4.3 legal-transition
+#: table, plus the hold stages this module treats as parked stages. A
+#: fresh raw put outside this set would seat a row no legal edge can
+#: leave (F3).
+_KNOWN_PHASE_STAGES = frozenset(
+    {s for _edge in LEGAL_TRANSITIONS for s in _edge} | _HOLD_STAGES)
+
 
 def _holds_preserved(existing_holds: list, new_holds: list) -> bool:
     """True iff every stored hold survives in ``new_holds`` with at
@@ -359,13 +366,13 @@ class PhaseStateStore:
                 "phase verdict changes must go through "
                 "PhaseStateStore.apply_verdict (single verdict writer)",
                 field="verdict")
-        # Canonicalize an alias stage spelling to its mapped stage so
-        # stage comparisons below see the same stage _STAGE_TO_VERDICT sees.
-        if stage in _STAGE_TO_VERDICT:
-            stage = VERDICT_TO_PHASE_STATE[_STAGE_TO_VERDICT[stage]]
-        _existing_stage = existing["stage"]
-        if _existing_stage in _STAGE_TO_VERDICT:
-            _existing_stage = VERDICT_TO_PHASE_STATE[_STAGE_TO_VERDICT[_existing_stage]]
+        # Canonicalize stage spellings (alias and pre-verdict verdict
+        # spellings alike) via _canonical_stage, as _insert_conn/
+        # apply_verdict/transition_phase do, so same-stage comparisons
+        # recognise unverified==verification / not_run==undiscussed on
+        # either side (F2).
+        stage = _canonical_stage(stage)
+        _existing_stage = _canonical_stage(existing["stage"])
         _existing_verdict = _resolve_verdict(existing["verdict"])
         mapped = VERDICT_TO_PHASE_STATE[_existing_verdict] if _existing_verdict else None
         if stage == _existing_stage:
@@ -657,6 +664,14 @@ class PhaseStateStore:
                     # a legal predecessor) or by the owner writer.
                     # F38: compare on the canonicalised stage.
                     _stage_c = _canonical_stage(stage)
+                    # F3: an unknown stage would seat a row no legal
+                    # edge (apply_verdict/transition_phase) can leave.
+                    if _stage_c not in _KNOWN_PHASE_STAGES:
+                        raise SwarmError(
+                            ErrorCode.E_POLICY,
+                            "raw put cannot create a fresh phase in unknown "
+                            f"stage {stage!r}; stage must be a known phase stage",
+                            field="stage")
                     if _stage_c in _FRESH_PUT_REST_STAGES or _is_rest_fresh:
                         raise SwarmError(
                             ErrorCode.E_POLICY,

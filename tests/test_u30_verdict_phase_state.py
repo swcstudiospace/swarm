@@ -821,3 +821,43 @@ def test_f64_flush_pending_lock_failure_not_masked_by_nameerror(store, monkeypat
     monkeypatch.setattr(PhaseStateStore, "_flush_locks", _ExplodingLocks())
     with pytest.raises(RuntimeError, match="setdefault boom"):
         store._flush_pending("9")
+
+
+def test_f2_same_stage_put_canonicalises_preverdict_stage_spellings(store):
+    # F2: 'unverified' on an existing verification row (and 'not_run' on
+    # an undiscussed row) is a same-stage put, not a stage move.
+    store.put_phase_state({"phase_id": "9", "stage": "verification",
+                           "verdict": "unverified", "correlation_id": "seed"})
+    got = store.put_phase_state({"phase_id": "9", "stage": "unverified",
+                                 "verdict": "unverified", "correlation_id": "seed2",
+                                 "evidence": {"units": {"T-1": "DONE"}}})
+    assert got["stage"] == "verification" and got["verdict"] == "unverified"
+    store.put_phase_state({"phase_id": "10", "stage": "undiscussed",
+                           "verdict": "not_run", "correlation_id": "seed"})
+    got = store.put_phase_state({"phase_id": "10", "stage": "not_run",
+                                 "verdict": "not_run", "correlation_id": "seed2",
+                                 "evidence": {"units": {"T-1": "DONE"}}})
+    assert got["stage"] == "undiscussed" and got["verdict"] == "not_run"
+    # Inverse: a canonical spelling on a legacy-seated row is same-stage.
+    from swarm.state_store import _tx
+
+    conn = store._conn()
+    try:
+        with _tx(conn):
+            conn.execute("UPDATE phase_state SET stage='unverified' WHERE phase_id='9'")
+    finally:
+        conn.close()
+    got = store.put_phase_state({"phase_id": "9", "stage": "verification",
+                                 "verdict": "unverified", "correlation_id": "seed3"})
+    assert got["stage"] == "verification"
+
+
+def test_f3_fresh_raw_put_unknown_stage_refused(store):
+    # F3: an unknown stage would seat a row no legal edge can leave.
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "not_a_stage",
+                               "verdict": "not_run", "correlation_id": "seed"})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert ei.value.details.get("field") == "stage"
+    assert store.get_phase_state("9")["stage"] == "undiscussed"
+    assert store.get_phase_state("9")["verdict"] == "not_run"
