@@ -1,185 +1,38 @@
 {
-  "briefHash": "c7f62ead2e2e6a5534920fabc5849d360d5b4b3e552efdad0f6edb23c1a62281",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "c7f62ead2e2e6a5534920fabc5849d360d5b4b3e552efdad0f6edb23c1a62281",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 201,
-    "headSha": "5b978883f0569d2b02175b87b032ce2a0f717c61",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 5,
-      "openMinors": 3,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1.5,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "5b978883f0569d2b02175b87b032ce2a0f717c61",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "tests/test_foreign_receiver.py _make (and tests passing plain dict/CountingStore replay_store) pass a non-durable mapping without allow_ephemeral_replay_store=True, but ForeignReceiver.__init__ requir",
-        "body": "tests/test_foreign_receiver.py _make (and tests passing plain dict/CountingStore replay_store) pass a non-durable mapping without allow_ephemeral_replay_store=True, but ForeignReceiver.__init__ requires DurableReplayStore/atomic claim or that flag, so nearly every new test fails E_INPUT at construction.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "5b978883f0569d2b02175b87b032ce2a0f717c61",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/foreign_dispatch.py _best_effort_fields/_run_dummy_verification: a malformed envelope with a non-ASCII signature string (e.g. lone surrogate or e-acute) reaches hmac.compare_digest(expected, sig",
-        "body": "swarm/foreign_dispatch.py _best_effort_fields/_run_dummy_verification: a malformed envelope with a non-ASCII signature string (e.g. lone surrogate or e-acute) reaches hmac.compare_digest(expected, signature) outside any try block; compare_digest raises TypeError for non-ASCII str, so receive() raises TypeError instead of the uniform ForeignAuthError.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "5b978883f0569d2b02175b87b032ce2a0f717c61",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/foreign_dispatch.py receive admission: the live detached worker is added to _abandoned_workers before the atomic replay claim(); if claim returns False (cross-process race) or raises E-CAPACITY,",
-        "body": "swarm/foreign_dispatch.py receive admission: the live detached worker is added to _abandoned_workers before the atomic replay claim(); if claim returns False (cross-process race) or raises E-CAPACITY, the refusal propagates with that worker already counted as abandoned, so the next admission exceeds MAX_ABANDONED_WORKERS and refuses all sources until the zombie exits.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "5b978883f0569d2b02175b87b032ce2a0f717c61",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/foreign_dispatch.py receive pre-auth: with the default caller=None the known-pair path never consumes a pre-auth token, so an unauthenticated peer can force unlimited bounds/freeze/canonical/HMA",
-        "body": "swarm/foreign_dispatch.py receive pre-auth: with the default caller=None the known-pair path never consumes a pre-auth token, so an unauthenticated peer can force unlimited bounds/freeze/canonical/HMAC work with max-size bad-signature envelopes, while unknown/malformed paths degrade to cheap refusals after their bucket drains, leaving a timing/token oracle and breaking test_bad_signature_burst_degrades_to_cheap_refusals and test_expired_valid_envelope_burst_burns_preauth_tokens.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "5b978883f0569d2b02175b87b032ce2a0f717c61",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/foreign_dispatch.py admission/_run vs shipped tests: after abandon_grace_s a still-live timed-out worker is overwritten and runs concurrently with its successor (2-arg capabilities never receive",
-        "body": "swarm/foreign_dispatch.py admission/_run vs shipped tests: after abandon_grace_s a still-live timed-out worker is overwritten and runs concurrently with its successor (2-arg capabilities never receive cancel), yet test_uncooperative_timeout_blocks_next_until_worker_exits and test_replay_refusal_does_not_consume_abandon_slot assert E-CAPACITY after the grace while the zombie is alive; the implementation admits the fresh dispatch, contradicting those tests and racing shared capability state.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "5b978883f0569d2b02175b87b032ce2a0f717c61",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/foreign_dispatch.py"
-        },
-        "title": "Known-pair verification is never bucket-gated when caller is None (the default), so unauthenticated max-cost payload work and a captured valid envelope can be repeated without limit, starving a legiti",
-        "body": "Known-pair verification is never bucket-gated when caller is None (the default), so unauthenticated max-cost payload work and a captured valid envelope can be repeated without limit, starving a legitimate worker past its deadline while its detached zombie may still commit its side effect after the caller receives E-TIMEOUT.\n\nChain: 1. Attacker without a secret (or with one passively captured valid envelope) floods receive() with maximum-bound payloads naming a known allowlisted pair; with caller=None no pre-auth token is consumed, yet bounds scan, freeze, canonicalisation and HMAC run before compare_digest on every call. 2. The flood saturates the shared host CPU/GIL. 3. A legitimate signed envelope admitted just before its deadline is starved in its worker and misses the deadline; receive() raises E-TIMEOUT and discards the result, while the detached worker (2-arg capabilities never received the cancel event) may already have committed its irreversible side effect. 4. The caller is told the dispatch failed although the state-changing effect landed late, and subsequent dispatches are delayed or refused while the zombie remains.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: the PREAUTH comment and receive() code state that with no caller identity known-pair verification always runs and is never bucket-gated, while _run passes cancel only to 3+-arg capabilities and the timeout path discards the result while detaching the worker.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "5b978883f0569d2b02175b87b032ce2a0f717c61",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/foreign_dispatch.py"
-        },
-        "title": "Abandon-grace admission plus the abandoned-worker cap of 1 compose into a permanent cross-source brick after two sequential hanging dispatches: the first zombie is abandoned to admit the second, and t",
-        "body": "Abandon-grace admission plus the abandoned-worker cap of 1 compose into a permanent cross-source brick after two sequential hanging dispatches: the first zombie is abandoned to admit the second, and the second hang then makes the cap refuse every later dispatch while the first zombie lives.\n\nChain: 1. A validly signed hanging envelope (e.g. a captured envelope) times out detached; a 2-arg capability never received cancel, so the daemon worker keeps running. 2. After abandon_grace_s a second dispatch is admitted concurrently and the first worker is added to _abandoned_workers (MAX_ABANDONED_WORKERS=1). 3. The second dispatch also hangs and times out detached. 4. On the next admission the first zombie is still alive, so len(_abandoned_workers)+1 > 1 and admission raises E-CAPACITY. 5. Every later dispatch for every source is refused the same way until the first zombie exits on its own, potentially indefinitely, converting a bounded grace period into a permanent receiver outage reachable with two hanging envelopes.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: admission adds the overwritten live worker to _abandoned_workers and checks len+1 against _max_abandoned_workers before starting a replacement, while the timeout path only marks workers detached and never stops 2-arg workers.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-8",
-        "repo": "swcstudiospace/swarm",
-        "pr": 201,
-        "headSha": "5b978883f0569d2b02175b87b032ce2a0f717c61",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/foreign_dispatch.py"
-        },
-        "title": "After abandon grace, a still-live timed-out zombie runs concurrently with its successor against the same capability/external state; the timed-out-key guard blocks only an identical-payload retry, so a",
-        "body": "After abandon grace, a still-live timed-out zombie runs concurrently with its successor against the same capability/external state; the timed-out-key guard blocks only an identical-payload retry, so a different-payload successor can race the zombie's late side effects.\n\nChain: 1. Attacker submits a captured validly signed hanging envelope; it passes all checks, its signature is consumed, the capability hangs past deadline, receive() raises E-TIMEOUT discarding the result, and the worker is detached (2-arg capabilities never received cancel). 2. After abandon_grace_s admission abandons the live zombie and overwrites the single slot. 3. Attacker or a legitimate caller submits a different valid envelope (different logical idempotency key, so the _timed_out_keys check does not block it); it is admitted and runs concurrently with the zombie. 4. Zombie and successor both mutate shared capability/external state (e.g. the same lane/checkpoint) with no ordering, corrupting or duplicating effects neither execution alone would cause, although the first caller was told E-TIMEOUT.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: admission overwrites _active_worker once monotonic elapsed >= _abandon_grace_s while active.is_alive(), the _timed_out_keys refusal is keyed to the identical (source, operation, payload) logical key only, and _run passes cancel only when the capability binds a third argument.\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 16 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 1 confidence 0.85"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -189,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "3 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -199,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (16 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -308,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1798056979934,
-    "signature": "2f06f8be4c184ecd91391ff37b6adfa4f0d9e757d7803158a415ad3196d1eef6"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 0,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 5,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1.5,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 8,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -350,38 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (16 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "swarm/foreign_dispatch.py|security|Abandon-grace admission plus the abandoned-worker cap of 1 compose into a permanent cross-source brick after two sequent",
-      "swarm/foreign_dispatch.py|security|After abandon grace, a still-live timed-out zombie runs concurrently with its successor against the same capability/exte",
-      "swarm/foreign_dispatch.py|security|Known-pair verification is never bucket-gated when caller is None (the default), so unauthenticated max-cost payload wor",
-      "|correctness|swarm/foreign_dispatch.py _best_effort_fields/_run_dummy_verification: a malformed envelope with a non-ASCII signature s",
-      "|correctness|swarm/foreign_dispatch.py admission/_run vs shipped tests: after abandon_grace_s a still-live timed-out worker is overwr",
-      "|correctness|swarm/foreign_dispatch.py receive admission: the live detached worker is added to _abandoned_workers before the atomic r",
-      "|correctness|swarm/foreign_dispatch.py receive pre-auth: with the default caller=None the known-pair path never consumes a pre-auth t",
-      "|correctness|tests/test_foreign_receiver.py _make (and tests passing plain dict/CountingStore replay_store) pass a non-durable mappin"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "swarm/foreign_dispatch.py|correctness|swarm/foreign_dispatch.py _best_effort_fields/_run_dummy_verification: a malformed envelope whose signature is a non-ASC",
-      "swarm/foreign_dispatch.py|correctness|swarm/foreign_dispatch.py admission with default MAX_ABANDONED_WORKERS=1: a first hanging dispatch is abandoned to admit",
-      "swarm/foreign_dispatch.py|correctness|swarm/foreign_dispatch.py admission: the live active worker is added to _abandoned_workers before the replay-store claim",
-      "swarm/foreign_dispatch.py|security|Abandon-grace admission runs a successor concurrently with a still-live timed-out zombie against the same capability/ext",
-      "swarm/foreign_dispatch.py|security|Two sequential hanging dispatches permanently brick the receiver: abandon-grace admits the second hang, then the abandon",
-      "swarm/foreign_dispatch.py|security|With caller=None (the default), known-pair verification is never bucket-gated, so an unauthenticated max-cost flood star",
-      "swarm/foreign_dispatch.py|security|swarm/foreign_dispatch.py ForeignReceiver.receive: with caller=None (the default) the known-pair path never consumes a p",
-      "swarm/foreign_dispatch.py|security|swarm/foreign_dispatch.py admission: after abandon_grace_s a still-live detached worker (two-argument capabilities never",
-      "tests/test_foreign_receiver.py|test-quality|tests/test_foreign_receiver.py _make/_receiver: the helper passes a plain dict as replay_store without allow_ephemeral_r",
-      "tests/test_foreign_receiver.py|test-quality|tests/test_foreign_receiver.py test_bad_signature_burst_degrades_to_cheap_refusals and test_expired_valid_envelope_burst",
-      "tests/test_foreign_receiver.py|test-quality|tests/test_foreign_receiver.py test_replay_refusal_does_not_consume_abandon_slot and test_uncooperative_timeout_blocks_n"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -394,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 5,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -408,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -422,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-201-5b978883f056",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
