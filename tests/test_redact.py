@@ -1574,18 +1574,20 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
-        small = lead + unit * (250_000 // len(unit))
-        big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        tail = "\npassword=hunter2"
+        small = lead + unit * (250_000 // len(unit)) + tail
+        big = lead + unit * (1_000_000 // len(unit)) + tail
         started = time.perf_counter()
         redact_text(small)
         t_small = time.perf_counter() - started
         started = time.perf_counter()
         out = redact_text(big)
         t_big = time.perf_counter() - started
-        # Linear scaling guard: 4x input must stay well under quadratic cost.
-        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
-        assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
+        # Linear scaling guard: the same-shaped 4x input must stay well under
+        # quadratic (16x) cost. The 50ms slack only absorbs timer jitter; at
+        # t_small=0.02s it allows 0.21s, so a quadratic 0.32s still fails.
+        assert t_big < 3.0, (lead, unit, t_big)
+        assert t_big < t_small * 8 + 0.05, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

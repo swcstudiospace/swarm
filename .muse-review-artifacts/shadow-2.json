@@ -1,19 +1,19 @@
 {
-  "briefHash": "25c0ef68f46f351e304befa997d1e42c839a1c72b4d5a8244de07f94708bb8dc",
+  "briefHash": "ff5cbeafae3b182745f50010b679831efa6ced7e784203a9d85c19106cd3185f",
   "verdict": {
-    "briefHash": "25c0ef68f46f351e304befa997d1e42c839a1c72b4d5a8244de07f94708bb8dc",
+    "briefHash": "ff5cbeafae3b182745f50010b679831efa6ced7e784203a9d85c19106cd3185f",
     "repo": "swcstudiospace/swarm",
     "pr": 197,
-    "headSha": "d2c22ab944e62c8b9ad945aeecf3b632916ab47a",
+    "headSha": "46f5b9adec7c28d71e2bd5a588577951136ca505",
     "round": 2,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 1,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 0.5,
+      "minorDeduction": 0,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,34 +22,12 @@
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 197,
-        "headSha": "d2c22ab944e62c8b9ad945aeecf3b632916ab47a",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-nif/src/telemetry.rs"
-        },
-        "title": "Timed telemetry recording runs on the Normal scheduler for `version`, and first use of those histograms initializes a `LazyLock` (allocating the 12x3 table) inside `timed`/`tagged`. Concurrent first c",
-        "body": "Timed telemetry recording runs on the Normal scheduler for `version`, and first use of those histograms initializes a `LazyLock` (allocating the 12x3 table) inside `timed`/`tagged`. Concurrent first calls can therefore block a normal BEAM scheduler thread waiting for another thread's one-time initialization, defeating the stated invariant that recording never blocks on Normal (F-3) and creating a bounded scheduler-stall primitive triggerable by simply racing `version` calls during cold start.\n\nChain: 1. Attacker (or any caller able to invoke the NIF) issues concurrent `version` calls at node cold start. 2. `version` runs via `timed(Operation::Version, SchedulerClass::Normal, ...)` on a normal scheduler. 3. `telemetry::record` dereferences the process-wide `HISTOGRAMS: LazyLock`, whose initialization allocates and constructs all 36 cells. 4. Losing threads block inside `LazyLock` initialization on that normal scheduler thread (unlike the documented try-lock-and-drop record path, which only applies after init), and if initialization panics the poisoned lock surfaces as `E-INTERNAL` for subsequent timed calls. 5. Result: a normally-nonblocking operation becomes a scheduler-blocking / availability-impacting call at exactly the cold-start moment the telemetry path is first exercised.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"code inspection of crates/gsd-nif/src/lib.rs timed()/version() (Normal scheduler) and crates/gsd-nif/src/telemetry.rs HISTOGRAMS LazyLock + record() dereferencing histograms() on every call; no deterministic finding this round, so minor per ceiling\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "5 parts across 10 files"
+        "detail": "5 parts across 12 files"
       },
       {
         "stage": "ember",
@@ -64,7 +42,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
@@ -74,17 +52,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -183,17 +161,17 @@
         }
       ]
     },
-    "synthesisAt": 1798056824279,
-    "signature": "bb648ffb029df30de0d3a321ee08611d931ceed3a150fd05109fa009c20f68fd"
+    "synthesisAt": 1798058127004,
+    "signature": "bf17ae81cc0f38b20b87250433aa5e21a5599a86f911d2c7f4d03c1c249bce68"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 1,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 0,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -203,13 +181,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 2,
+    "openMajors": 1,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -227,7 +205,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (12 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -237,12 +215,10 @@
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "crates/gsd-nif/src/telemetry.rs|security|Timed telemetry recording runs on the Normal scheduler for `version`, and first use of those histograms initializes a `L"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-nif/src/telemetry.rs|test-quality|Test helper sample() expects the requested series to be present in histogram_snapshot() with no retry, but histogram_sna",
-      "tests/test_redact.py|test-quality|The linear-time guard is weakened beyond what anti-flake protection requires: the absolute bound rises from 3.0s to 10.0"
+      "tests/test_redact.py|test-quality|The linear-time guard is weakened beyond anti-flake needs: t_big < t_small * 8 + 1.0 lets the +1.0s slack dominate on fa",
+      "tests/test_ts_scripts.py|correctness|The new assert uses Unicode smart quotes (f“...”) as the f-string delimiters instead of ASCII quotes; Python does not ac"
     ]
   },
   "perLens": [
@@ -269,9 +245,9 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -283,7 +259,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-197-d2c22ab944e6",
+    "runId": "ci-swcstudiospace/swarm-197-46f5b9adec7c",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
