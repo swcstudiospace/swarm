@@ -1,10 +1,10 @@
 {
-  "briefHash": "cd2b0b3b3b5177e8ff97e3a4e54767e80936f22891e3f5c4c511926ba5c6033d",
+  "briefHash": "81e9e42a6e9910f8a858827ef4259f7ed19e68ac73ee95e7455a1a3da59caffa",
   "verdict": {
-    "briefHash": "cd2b0b3b3b5177e8ff97e3a4e54767e80936f22891e3f5c4c511926ba5c6033d",
+    "briefHash": "81e9e42a6e9910f8a858827ef4259f7ed19e68ac73ee95e7455a1a3da59caffa",
     "repo": "swcstudiospace/swarm",
     "pr": 190,
-    "headSha": "ce3dee841429cd440a1d11884631c022ff6ad04c",
+    "headSha": "a25bfa59f2787b6d597c6f7c225026ee827a025f",
     "round": 3,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "6 parts across 10 files"
+        "detail": "6 parts across 11 files"
       },
       {
         "stage": "ember",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (11 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1798042899821,
-    "signature": "36d292162b2184105f60b4deae937a0e372b5fbd82c7b8ab3cac3d9d3f83ac10"
+    "synthesisAt": 1798044196982,
+    "signature": "35d310b51222157209103682a31a43ba0b5b2feeb7419287145dddf2cf07f76c"
   },
   "panelScore": {
     "score": 4,
@@ -181,13 +181,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 2,
-    "openNits": 1,
-    "minorDeduction": 1,
+    "openMajors": 1,
+    "openMinors": 7,
+    "openNits": 0,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +205,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (11 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -217,9 +217,14 @@
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "crates/gsd-route/src/orch_status_wire.rs|correctness|encode_request validates duplicate keys, non-finite/deep values, duplicate verdict task ids/lanes and mode/opposite fiel",
-      "crates/gsd-route/src/orch_status_wire.rs|correctness|ensure_finite_at returns the non-finite-number error when depth exceeds MAX_JSON_DEPTH, even when every float is finite,",
-      "swarm/orch_status_codec.py|correctness|_request_value checks opposite fields only in the list and history branches; any other mode value falls through and is e"
+      "crates/gsd-route/src/lib.rs|correctness|parse_json_no_duplicates rejects duplicate keys at parse time by returning None from Parser::object, which parse_json_ch",
+      "crates/gsd-route/src/orch_status_wire.rs|correctness|Rust wall_text_int: when was_int is true but int_value is None and wall is finite integral within i64 range it casts wal",
+      "crates/gsd-route/src/orch_status_wire.rs|correctness|encode_request renders verdict rows and task rows via write_value but never validates that tasks/verdicts rows themselve",
+      "crates/gsd-route/src/orch_status_wire.rs|runtime|has_duplicate_keys uses an explicit stack extending with all children without a depth bound. reject_duplicate_keys is ca",
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts catches all errors and exits 2 with E-DEP, but String(err) on a non-Error thrown value t",
+      "swarm/orch_status_codec.py|correctness|Python _list_of requires isinstance(value, list) but decode_request accepts mappings where verdicts rows/tasks may be tu",
+      "swarm/orch_status_codec.py|correctness|Python _request_value validates mode/opposite fields and duplicate verdicts/lanes, but encode_request then calls _check_",
+      "tests/test_redact.py|test-quality|tests/test_redact.py weakens the linear-time guard: the old assert t<3.0s on 1MB input is replaced with t_big < t_small*"
     ]
   },
   "perLens": [
@@ -260,7 +265,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-190-ce3dee841429",
+    "runId": "ci-swcstudiospace/swarm-190-a25bfa59f278",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

@@ -85,9 +85,18 @@ fn list_of_named<'a>(
     }
 }
 
-fn has_duplicate_keys(value: &Json) -> bool {
-    let mut stack: Vec<&Json> = vec![value];
-    while let Some(item) = stack.pop() {
+fn has_duplicate_keys_at(value: &Json, depth: usize) -> bool {
+    // Depth-bounded like the parser: branches deeper than MAX_JSON_DEPTH are
+    // pruned, not descended, so a programmatically built 100k-deep value costs
+    // O(MAX_JSON_DEPTH) here instead of a full traversal before the depth
+    // check in ensure_finite_at runs. Pruning (not erroring) preserves
+    // decode_request's acceptance of deep rows, which encode_request then
+    // rejects by depth; wire-parsed values never exceed the bound anyway.
+    let mut stack: Vec<(&Json, usize)> = vec![(value, depth)];
+    while let Some((item, depth)) = stack.pop() {
+        if depth > MAX_JSON_DEPTH {
+            continue;
+        }
         match item {
             Json::Obj(fields) => {
                 let mut seen = std::collections::HashSet::new();
@@ -95,21 +104,25 @@ fn has_duplicate_keys(value: &Json) -> bool {
                     if !seen.insert(key.as_str()) {
                         return true;
                     }
-                    stack.push(child);
+                    stack.push((child, depth + 1));
                 }
             }
-            Json::Arr(items) => stack.extend(items.iter()),
+            Json::Arr(items) => stack.extend(items.iter().map(|item| (item, depth + 1))),
             _ => {}
         }
     }
     false
 }
 
-fn reject_duplicate_keys(value: &Json) -> Result<(), SeamError> {
-    if has_duplicate_keys(value) {
+fn reject_duplicate_keys_at(value: &Json, depth: usize) -> Result<(), SeamError> {
+    if has_duplicate_keys_at(value, depth) {
         return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
     }
     Ok(())
+}
+
+fn reject_duplicate_keys(value: &Json) -> Result<(), SeamError> {
+    reject_duplicate_keys_at(value, 0)
 }
 
 /// A wall-clock number as `(value, was_int, original_int)`: the int spelling must
@@ -591,18 +604,24 @@ fn ensure_finite(value: &Json) -> Result<(), SeamError> {
     ensure_finite_at(value, 0)
 }
 
-fn wall_text(wall: f64, was_int: bool) -> String {
+fn wall_text(wall: f64, was_int: bool) -> Result<String, SeamError> {
     wall_text_int(wall, was_int, None)
 }
 
-fn wall_text_int(wall: f64, was_int: bool, int_value: Option<i64>) -> String {
+fn wall_text_int(wall: f64, was_int: bool, int_value: Option<i64>) -> Result<String, SeamError> {
     if let Some(number) = int_value {
-        return number.to_string();
+        return Ok(number.to_string());
     }
     if was_int && wall.fract() == 0.0 && wall >= i64::MIN as f64 && wall < 9223372036854775808.0 {
-        (wall as i64).to_string()
+        // At or beyond 2^53 an f64 cannot name the original int (9007199254740993
+        // rounds to ...992), so casting would silently change the value. The
+        // caller must supply now_wall_int/event_walls_int in that range.
+        if wall.abs() >= 9007199254740992.0 {
+            return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
+        }
+        Ok((wall as i64).to_string())
     } else {
-        py_float(wall)
+        Ok(py_float(wall))
     }
 }
 
@@ -662,14 +681,19 @@ fn write_fields_obj(fields: &[(String, Json)], level: usize, out: &mut String) {
 /// Fails with `E-INPUT` when `now_wall`, an `event_walls` entry, or any
 /// row float is non-finite, since that would render non-JSON `NaN`/`Infinity` tokens.
 pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamError> {
+    // Wire depths (mirroring Parser::value and Python _check_i64): the request
+    // object is depth 0, tasks[] rows depth 2, verdicts[]entry>rows[] rows
+    // depth 4, history task values and transitions[] rows depth 3. Every
+    // check below uses that same counting, so encode, the Rust parser and
+    // the Python decoder accept/reject boundary rows identically.
     for row in request.tasks {
         object_of(row, "tasks")?;
-        reject_duplicate_keys(row)?;
+        reject_duplicate_keys_at(row, 2)?;
     }
     for entry in &request.verdicts {
         for row in entry.rows {
             object_of(row, "verdicts rows")?;
-            reject_duplicate_keys(row)?;
+            reject_duplicate_keys_at(row, 4)?;
         }
     }
     if let Some(history) = &request.history {
@@ -681,12 +705,12 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
                 }
             }
             for (_, value) in task {
-                reject_duplicate_keys(value)?;
+                reject_duplicate_keys_at(value, 3)?;
             }
         }
         for row in history.transitions {
             object_of(row, "history.transitions")?;
-            reject_duplicate_keys(row)?;
+            reject_duplicate_keys_at(row, 3)?;
         }
     }
     {
@@ -837,7 +861,7 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
         request.now_wall,
         request.now_wall_is_int,
         request.now_wall_int,
-    ));
+    )?);
     field_sep(&mut out, &mut first, 1);
     out.push_str("\"event_walls\": ");
     if request.event_walls.is_empty() {
@@ -876,7 +900,7 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
                         .and_then(|(_, values)| values.get(j))
                         .copied()
                         .flatten();
-                    out.push_str(&wall_text_int(*wall, was_int, original));
+                    out.push_str(&wall_text_int(*wall, was_int, original)?);
                 }
                 out.push('\n');
                 push_indent(&mut out, 2);

@@ -481,3 +481,44 @@ def test_large_int_walls_round_trip_byte_identical():
     payload = {**LIST_REQUEST, "now_wall": 9007199254740993, "event_walls": {"T-A": [2**63 - 1]}}
     raw = _wire(payload)
     assert encode_request(decode_request(raw)) == raw
+
+
+def test_non_string_mapping_keys_are_invalid_json_on_encode_and_decode():
+    base = decode_request(LIST_REQUEST)
+    bad_row = OrchStatusRequest(**{**base.__dict__, "tasks": ({1: "x"},)})
+    with pytest.raises(OrchStatusCodecError) as enc:
+        encode_request(bad_row)
+    assert str(enc.value) == "E-INPUT: invalid JSON"
+    with pytest.raises(OrchStatusCodecError) as dec:
+        decode_request({**LIST_REQUEST, "tasks": [{1: "x"}]})
+    assert str(dec.value) == "E-INPUT: invalid JSON"
+
+
+def test_decode_accepts_tuple_and_mapping_rows():
+    from types import MappingProxyType
+
+    payload = {
+        **LIST_REQUEST,
+        "tasks": tuple(MappingProxyType(row) for row in LIST_REQUEST["tasks"]),
+        "verdicts": ({"task_id": "T-A", "rows": tuple(LIST_REQUEST["verdicts"][0]["rows"])},),
+        "event_walls": MappingProxyType({"T-A": (7, 2.5)}),
+    }
+    request = decode_request(payload)
+    assert isinstance(request.tasks[0], dict) and request.tasks[0]["task_id"] == "T-A"
+    assert request.verdicts[0].rows[0]["gate"] == "review"
+    assert request.event_walls == (("T-A", (7, 2.5)),)
+
+
+def test_scalar_at_depth_129_is_invalid_json():
+    def nested(layers: int) -> object:
+        value: object = 1
+        for _ in range(layers):
+            value = [value]
+        return value
+
+    # Root object is depth 0 and the unknown value sits at depth 1, so 127
+    # lists put the scalar at depth 128 (accepted) and 128 at depth 129.
+    decode_request({**LIST_REQUEST, "unknown": nested(127)})
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        decode_request({**LIST_REQUEST, "unknown": nested(128)})
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"

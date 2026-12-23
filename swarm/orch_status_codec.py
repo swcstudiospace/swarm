@@ -135,6 +135,11 @@ def _check_i64(value: Any) -> Any:
     stack: list[tuple[Any, int]] = [(value, 0)]
     while stack:
         item, depth = stack.pop()
+        # Same counting as Rust Parser::value / ensure_finite_at: every node
+        # (scalars included) deeper than _MAX_DEPTH is refused, so boundary
+        # rows are accepted/rejected identically on all three paths.
+        if depth > _MAX_DEPTH:
+            raise _TooDeep()
         if _is_int(item):
             if not (_I64_MIN <= item <= _I64_MAX):
                 raise OverflowError(item)
@@ -142,12 +147,12 @@ def _check_i64(value: Any) -> Any:
             if not math.isfinite(item):
                 raise OverflowError(item)
         elif isinstance(item, Mapping):
-            if depth > _MAX_DEPTH:
-                raise _TooDeep()
+            # JSON objects have string keys; json.dumps would silently coerce
+            # e.g. {1: "x"} to {"1": "x"}, which the Rust guest never emits.
+            if any(not isinstance(key, str) for key in item):
+                raise OverflowError("non-string key")
             stack.extend((child, depth + 1) for child in item.values())
         elif isinstance(item, (list, tuple)):
-            if depth > _MAX_DEPTH:
-                raise _TooDeep()
             stack.extend((child, depth + 1) for child in item)
     return value
 
@@ -197,16 +202,20 @@ def _int_of(fields: Mapping[str, Any], key: str) -> int:
 
 def _list_of(fields: Mapping[str, Any], key: str, name: str | None = None) -> list[Any]:
     value = fields.get(key)
-    if not isinstance(value, list):
+    # Accept tuples too: the natural programmatic shape mirroring the
+    # dataclasses (OrchStatusRequest.tasks is a tuple), as _check_i64 does.
+    if not isinstance(value, (list, tuple)):
         raise _bad_field(name or key)
-    return value
+    return list(value)
 
 
-def _rows_of(items: list[Any], name: str) -> tuple[dict[str, Any], ...]:
+def _rows_of(items: Any, name: str) -> tuple[dict[str, Any], ...]:
+    rows: list[dict[str, Any]] = []
     for item in items:
-        if not isinstance(item, dict):
+        if not isinstance(item, Mapping) or any(not isinstance(k, str) for k in item):
             raise _bad_field(name)
-    return tuple(items)
+        rows.append(item if isinstance(item, dict) else dict(item))
+    return tuple(rows)
 
 
 def _now_wall_of(fields: Mapping[str, Any]) -> float | int:
@@ -224,11 +233,11 @@ def _event_walls_of(
     value = fields.get("event_walls", None)
     if value is None:
         return ()
-    if not isinstance(value, dict):
+    if not isinstance(value, Mapping):
         raise _bad_field("event_walls")
     walls: list[tuple[str, tuple[int | float, ...]]] = []
     for lane, entries in value.items():
-        if not isinstance(entries, list) or not all(_is_number(item) for item in entries):
+        if not isinstance(entries, (list, tuple)) or not all(_is_number(item) for item in entries):
             raise _bad_field("event_walls")
         walls.append((lane, tuple(entries)))
     return tuple(walls)
@@ -279,7 +288,7 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
     verdicts: list[VerdictEntry] = []
     seen: set[str] = set()
     for entry in _list_of(fields, "verdicts"):
-        if not isinstance(entry, dict):
+        if not isinstance(entry, Mapping):
             raise _bad_field("verdicts")
         task_id = _str_of(entry, "task_id")
         rows = _rows_of(_list_of(entry, "rows"), "verdicts rows")
@@ -297,11 +306,11 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
     elif mode_text == "history":
         mode = "history"
         tasks_value = fields.get("tasks", [])
-        if not isinstance(tasks_value, list) or tasks_value:
+        if not isinstance(tasks_value, (list, tuple)) or tasks_value:
             raise _bad_field("tasks")
         tasks = ()
         history_value = fields.get("history")
-        if not isinstance(history_value, dict):
+        if not isinstance(history_value, Mapping):
             raise _bad_field("history")
         task_id = _str_of(history_value, "task_id", "history.task_id")
         if "task" not in history_value:
@@ -309,8 +318,8 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
         task_value = history_value.get("task")
         if task_value is None:
             task: dict[str, Any] | None = None
-        elif isinstance(task_value, dict):
-            task = task_value
+        elif isinstance(task_value, Mapping) and all(isinstance(k, str) for k in task_value):
+            task = task_value if isinstance(task_value, dict) else dict(task_value)
         else:
             raise _bad_field("history.task")
         transitions = _rows_of(
@@ -362,13 +371,34 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         seen_lanes.add(lane)
         if not all(_is_number(wall) for wall in walls):
             raise ValueError("event_walls entries must be numbers")
+    def _rows(rows: Any, name: str) -> tuple[dict[str, Any], ...]:
+        # Rust encode rejects a non-object row with bad-field; non-string keys
+        # inside a row are caught by _check_i64 in encode_request as invalid
+        # JSON (json.dumps would otherwise silently coerce them).
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise _bad_field(name)
+            out.append(row if isinstance(row, dict) else dict(row))
+        return tuple(out)
+
+    tasks_value = _rows(request.tasks, "tasks")
+    verdicts_value = [
+        {"task_id": entry.task_id, "rows": _rows(entry.rows, "verdicts rows")}
+        for entry in request.verdicts
+    ]
     if request.history is None:
         history_value: Any = None
     else:
+        task_row = request.history.task
+        if task_row is not None:
+            if not isinstance(task_row, Mapping):
+                raise _bad_field("history.task")
+            task_row = task_row if isinstance(task_row, dict) else dict(task_row)
         history_value = {
             "task_id": request.history.task_id,
-            "task": request.history.task,
-            "transitions": request.history.transitions,
+            "task": task_row,
+            "transitions": _rows(request.history.transitions, "history.transitions"),
         }
     return {
         "mode": request.mode,
@@ -378,10 +408,8 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         "db_path": request.db_path,
         "swarm_dir": request.swarm_dir,
         "events": request.events,
-        "tasks": request.tasks,
-        "verdicts": [
-            {"task_id": entry.task_id, "rows": entry.rows} for entry in request.verdicts
-        ],
+        "tasks": tasks_value,
+        "verdicts": verdicts_value,
         "history": history_value,
         "now_wall": request.now_wall,
         "event_walls": {lane: list(walls) for lane, walls in request.event_walls},

@@ -1,12 +1,21 @@
 import { passthrough } from "./passthrough.ts";
 
+// Never emit a thrown value verbatim: String(err) honors a hostile toString and
+// an Error's message/stack can carry secrets. A fixed message only.
+function fail(): never {
+  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: "passthrough failed" } }));
+  process.exit(2);
+}
+
 try {
   if (typeof passthrough !== "function") {
-    throw new Error("passthrough unavailable");
+    fail();
   }
-  const code = passthrough("orch_scorecard_v2");
-  process.exit(Number.isInteger(code) ? code : 2);
-} catch (err) {
-  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: String(err) } }));
-  process.exit(2);
+  const code: unknown = passthrough("orch_scorecard_v2");
+  if (typeof code !== "number" || !Number.isInteger(code) || code < 0 || code > 255) {
+    fail();
+  }
+  process.exit(code);
+} catch {
+  fail();
 }

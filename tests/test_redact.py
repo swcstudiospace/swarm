@@ -1576,16 +1576,18 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        redact_text(small)  # warmup, untimed
         started = time.perf_counter()
         redact_text(small)
         t_small = time.perf_counter() - started
         started = time.perf_counter()
         out = redact_text(big)
         t_big = time.perf_counter() - started
-        # Linear scaling guard: 4x input must stay well under quadratic cost.
-        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
-        assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
+        # Absolute bound (as the other 1 MB floods above): a ratio against one
+        # t_small sample is non-deterministic and a single inflated sample
+        # silently masks a quadratic regression. 1 MB linear scan is well
+        # under this even on a loaded runner; quadratic takes far longer.
+        assert t_big < 3.0, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
