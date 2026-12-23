@@ -1,38 +1,92 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "549cb4c15ee2cd44601f1d5eac57c5ce3f2ab1d77b519bccbb2e1e246bc24773",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "549cb4c15ee2cd44601f1d5eac57c5ce3f2ab1d77b519bccbb2e1e246bc24773",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 189,
+    "headSha": "f870c69c31eaae3aea2e011334d6b47dda2a4440",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 2.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
-      "openMinors": 0,
+      "openMajors": 2,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 0.5,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "f870c69c31eaae3aea2e011334d6b47dda2a4440",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py: the _locked bootstrap guard and _has_local_sidecar_locked omit the .gen file, and _plant_generation_locked reuses an existing generation instead of rotating it on bootstrap",
+        "body": "swarm/hitl_ledger_store.py: the _locked bootstrap guard and _has_local_sidecar_locked omit the .gen file, and _plant_generation_locked reuses an existing generation instead of rotating it on bootstrap; truncating the JSONL in place (same inode), deleting .head/.genesis/.init/.pending and the external anchor but leaving .gen, re-migrating the identical deterministic prefix, then planting a captured .pending plus its record passes _pending_mac (store path, parent, file dev+inode and generation all unchanged) and _recover_pending_locked re-anchors a rolled-back ANSWERED record as if appended through the new incarnation.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "f870c69c31eaae3aea2e011334d6b47dda2a4440",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _check_external_anchor_locked tolerates a missing external anchor when the chain is empty and the head anchor is the genesis anchor; restoring a captured bootstrap snapshot ",
+        "body": "swarm/hitl_ledger_store.py _check_external_anchor_locked tolerates a missing external anchor when the chain is empty and the head anchor is the genesis anchor; restoring a captured bootstrap snapshot (emptied JSONL plus genesis .head, with .init/.genesis removed) and deleting the external anchor therefore verifies as a fresh empty store instead of failing closed, silently rolling back all recorded decisions, and _write_head_locked now writes the external anchor before the local head so the crash interleaving this tolerance excuses is unreachable for stores written by this code.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "f870c69c31eaae3aea2e011334d6b47dda2a4440",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Generation is not rotated on (re)bootstrap when a .gen file survives a store reset: _bootstrap_locked->_plant_generation_locked returns the existing generation, and neither _locked's bootstrap guard n",
+        "body": "Generation is not rotated on (re)bootstrap when a .gen file survives a store reset: _bootstrap_locked->_plant_generation_locked returns the existing generation, and neither _locked's bootstrap guard nor _has_local_sidecar_locked treats _generation_path as prior-incarnation evidence. Combined with parent/file identity in _pending_mac, a captured pending marker from the previous incarnation can verify again if the recreated data file reuses the freed inode, resurrecting a rolled-back ANSWERED record.\n\nChain: 1) During incarnation 1 at path P, an attacker with store-directory write/watch access (no signing key) captures the transient MAC-valid .pending plus its record line N during a legitimate append; _pending_mac binds (store path, seq, head, prev_hash, start, parent dev+ino, file dev+ino, gen). 2) Attacker deletes the JSONL, .head/.init/.genesis/.pending and the external anchor (deleting the external anchor is required, otherwise _locked's raw-anchor check blocks bootstrap), but deliberately leaves .gen planted. 3) Attacker recreates the data file at P hoping for inode reuse of the just-freed inode (same parent directory, so parent dev+ino unchanged), and the legitimate deterministic re-migration recreates identical records 1..N-1 at identical byte offsets. 4) _locked bootstraps because the guard checks only .head/.genesis/.pending/.init on an empty file, and _bootstrap_locked->_plant_generation_locked returns the surviving old generation instead of minting a fresh one, so the generation, parent and file-identity terms of _pending_mac all match the captured marker again. 5) Attacker appends captured record N and plants the captured .pending; _recover_pending_locked's landed-record branch verifies the MAC, actual_start matches, and _check_recovery_target_locked accepts init/external anchors lagging at exactly N-1. 6) _write_anchor_locked re-MACs .init/.head/external anchors to the resurrected head and clears the marker; _winners/ledger_view fold the resurrected ANSWERED snapshot and gate() passes as if appended through the new incarnation's API.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent in-diff signals: _locked bootstrap condition checks only anchor/genesis/pending/init files (omits _generation_path), _has_local_sidecar_locked checks only .init/.head/.genesis, and _plant_generation_locked returns existing generation without rotation unlike a fresh bootstrap\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "4 parts across 14 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 2 confidence 0.7"
       },
       {
         "stage": "claude",
@@ -42,7 +96,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +106,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,33 +215,31 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798056548827,
+    "signature": "96f5d7d39f5c57e7ab59b750b38ec108a2d2806d06a62bde2861b2e0f5f1d7af"
   },
   "panelScore": {
-    "score": 4,
+    "score": 2.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 0,
+    "openMajors": 2,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 0.5,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 1,
+    "openMajors": 3,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,19 +257,29 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/hitl_ledger_store.py|security|Generation is not rotated on (re)bootstrap when a .gen file survives a store reset: _bootstrap_locked->_plant_generation",
+      "|correctness|swarm/hitl_ledger_store.py _check_external_anchor_locked tolerates a missing external anchor when the chain is empty and",
+      "|correctness|swarm/hitl_ledger_store.py: the _locked bootstrap guard and _has_local_sidecar_locked omit the .gen file, and _plant_gen"
+    ],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      ".muse-review-artifacts/shadow-6.json|correctness|.muse-review-artifacts/shadow-6.json, shadow-7.json and shadow-8.json are added as live signed verdicts bound to stale h",
+      "scripts/ts/orch_scorecard_v2.ts|correctness|The twin-success path validates only Number.isInteger(code); there is no validation that code is a valid process exit co",
+      "scripts/ts/orch_scorecard_v2.ts|correctness|orch_scorecard_v2.ts exits with any integer returned by passthrough() (process.exit(code)) with no 0..255 bounds check, ",
+      "swarm/hitl_ledger_store.py|security|Cross-incarnation .pending replay remains possible when the .gen marker survives a store reset: _plant_generation_locked",
+      "swarm/hitl_ledger_store.py|security|HitlLedgerStore._pending_mac binds generation via _generation_locked() result at call time, but _locked bootstrap/recove",
+      "tests/test_hitl_ledger_store.py|test-quality|_TestStore in tests/test_hitl_ledger_store.py auto-translates missing or legacy bare-static proofs into valid payload-bo",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time measures t_small including the first (cold) redact_text(small) call a"
     ]
   },
   "perLens": [
@@ -230,9 +292,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 2,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -244,9 +306,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -258,7 +320,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-189-f870c69c31ea",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

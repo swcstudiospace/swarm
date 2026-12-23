@@ -967,19 +967,26 @@ class HitlLedgerStore:
         # incarnation generation: a marker copied from a sibling store, or
         # captured in a previous incarnation of this store at the same path,
         # must not authorise an advance here (F-41).
+        # Fail closed (never coerce to gen="" / 0,0): a marker captured in an
+        # incarnation where generation was missing or a stat failed must not
+        # verify here under the same coerced identity. A legitimate mint always
+        # plants generation first (_append_locked) and the data file/parent
+        # exist under the lock, so a failure here means tampering or teardown.
         try:
             parent_dev, parent_ino = self._parent_identity()
-        except OSError:
-            parent_dev = parent_ino = 0
+        except OSError as exc:
+            raise HitlStoreCorruptError(
+                f"{self.path}: cannot stat store parent for pending MAC ({exc})") from exc
         try:
             file_stat = os.stat(self.path)
             file_dev, file_ino = file_stat.st_dev, file_stat.st_ino
-        except OSError:
-            file_dev = file_ino = 0
-        try:
-            generation = self._generation_locked()
-        except OSError:
-            generation = ""
+        except OSError as exc:
+            raise HitlStoreCorruptError(
+                f"{self.path}: cannot stat data file for pending MAC ({exc})") from exc
+        generation = self._generation_locked()
+        if not generation:
+            raise HitlStoreCorruptError(
+                f"{self.path}: generation marker missing; refusing to mint or verify a pending MAC")
         return _record_hash(
             {"purpose": "hitl-pending", "store": str(self.path.resolve()), "seq": seq, "head": head,
              "prev_hash": prev_hash, "start": start, "parent_dev": parent_dev,
@@ -1142,8 +1149,14 @@ class HitlLedgerStore:
             and _is_hex_digest(obj.get("head")) and _is_hex_digest(obj.get("prev_hash"))
             and type(obj.get("start")) is int and obj["start"] >= 0
         )
-        if not valid_shape or not _is_hex_digest(mac) or not hmac.compare_digest(
-                mac, self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"])):
+        try:
+            expected_pending_mac = (
+                self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"])
+                if valid_shape else None)
+        except HitlStoreCorruptError:
+            expected_pending_mac = None  # e.g. generation marker gone: fail closed below
+        if not valid_shape or not _is_hex_digest(mac) or expected_pending_mac is None \
+                or not hmac.compare_digest(mac, expected_pending_mac):
             # Torn/forged marker must not brick intact history: repair from the
             # MAC-valid chain + anchor if possible, then drop the marker.
             self._recover_without_valid_pending_locked(fh)

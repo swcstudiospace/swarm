@@ -825,6 +825,58 @@ def test_empty_store_with_genesis_sidecars_and_deleted_external_fails_closed(tmp
     assert path.read_bytes() == b"corrupt-bytes-not-json\n"  # never truncated to a fresh chain
 
 
+def test_raw_store_rejects_missing_and_bare_static_proofs(tmp_path: Path):
+    # F-5: the raw store (no _TestStore translation) must reject a missing
+    # proof and a legacy bare static token on both paths, appending nothing.
+    path = tmp_path / "hitl.jsonl"
+    raw = HitlLedgerStore(path, signing_key=_KEY, authorized_approvers=_APPROVERS)
+    ledger = default_ledger()
+    for proof in (None, _migrator_proof("alice")):
+        with pytest.raises(SwarmError) as excinfo:
+            raw.migrate_ledger(ledger, migrator="alice", migrator_proof=proof)
+        assert excinfo.value.code is ErrorCode.E_POLICY
+    assert raw.records() == ()
+    proof = _bound_migrator_proof("alice", ledger, store=_store_id(path))
+    raw.migrate_ledger(ledger, migrator="alice", migrator_proof=proof)
+    n0 = len(raw.records())
+    for bad in (None, _proof("alice")):
+        with pytest.raises(SwarmError) as excinfo:
+            raw.record_answer("HITL-01", "yes", "alice", "raw-k", approver_proof=bad)
+        assert excinfo.value.code is ErrorCode.E_POLICY
+    assert len(raw.records()) == n0
+    # Control: the payload-bound proof is accepted by the raw store.
+    good = _bound_proof("alice", "HITL-01", "yes", "raw-k", store=_store_id(path))
+    assert not raw.record_answer("HITL-01", "yes", "alice", "raw-k", approver_proof=good).already_recorded
+
+
+def test_pending_marker_from_missing_generation_incarnation_is_not_legitimised(tmp_path: Path):
+    # F-4: a marker minted when generation was missing (gen="") must not
+    # verify after the .gen marker is deleted, even at the same path/inodes.
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    lagging = (tmp_path / "hitl.jsonl.head").read_bytes()
+    store.record_answer("HITL-01", "yes", "alice", "k-gen", approver_proof=_proof("alice"))
+    recs = store.records()
+    ans = recs[-1]
+    lines = (tmp_path / "hitl.jsonl").read_bytes().splitlines(keepends=True)
+    start = sum(len(x) for x in lines[: ans.seq - 1])
+    parent_dev, parent_ino = store._parent_identity()
+    fst = (tmp_path / "hitl.jsonl").stat()
+    coerced = _record_hash(
+        {"purpose": "hitl-pending", "store": _store_id(tmp_path / "hitl.jsonl"),
+         "seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash, "start": start,
+         "parent_dev": parent_dev, "parent_ino": parent_ino,
+         "file_dev": fst.st_dev, "file_ino": fst.st_ino, "gen": ""},
+        _KEY.strip().lower().encode())
+    (tmp_path / "hitl.jsonl.pending").write_text(
+        json.dumps({"seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash,
+                    "start": start, "mac": coerced}, sort_keys=True) + "\n", encoding="utf-8")
+    (tmp_path / "hitl.jsonl.head").write_bytes(lagging)  # anchor one-behind, as after a crash
+    store._generation_path.unlink()
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+
+
 def test_static_and_replayed_and_expired_proofs_are_rejected(tmp_path: Path):
     plain = HitlLedgerStore(tmp_path / "hitl.jsonl", signing_key=_KEY, authorized_approvers=_APPROVERS)
     plain.migrate_ledger(default_ledger(), migrator="alice",

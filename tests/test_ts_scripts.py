@@ -43,6 +43,9 @@ def test_orch_scorecard_v2_twin_and_python_target_exist():
     assert py.exists(), f"missing python passthrough target: {py}"
     twin = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
     assert 'passthrough("orch_scorecard_v2")' in twin
+    # Fail-closed wrapper: only 0..255 reaches process.exit, and a thrown
+    # object's intended exit code is preserved rather than flattened to 2.
+    assert "<= 255" in twin and "exitCode" in twin and "exit_code" in twin
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
