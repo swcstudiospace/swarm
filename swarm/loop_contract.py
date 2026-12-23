@@ -293,6 +293,19 @@ def _digest(obj: Any) -> str:
     return hashlib.sha256(_canon(obj)).hexdigest()
 
 
+_EXTRACT_CACHE: dict[str, dict[str, Any]] | None = None
+
+
+def _extract_tables_cached() -> dict[str, dict[str, Any]]:
+    """Cached extract_tables() for hot validation paths (emit per
+    transition). Tables are immutable per process; validate_registry
+    still calls extract_tables() fresh for drift detection."""
+    global _EXTRACT_CACHE
+    if _EXTRACT_CACHE is None:
+        _EXTRACT_CACHE = extract_tables()
+    return copy.deepcopy(_EXTRACT_CACHE)
+
+
 def _val(x: Any) -> str:
     return x.value if hasattr(x, "value") else str(x)
 
@@ -768,9 +781,10 @@ def _load_wait_kind_key() -> bytes:
                         # must still match.
                         pin = (os.environ.get("SWARM_WAIT_KIND_KEY_FINGERPRINT") or "").strip().lower()
                         actual = hashlib.sha256(key).hexdigest()
-                        if pin and not hmac.compare_digest(actual, pin):
+                        if not pin or not hmac.compare_digest(actual, pin):
                             raise SwarmError(ErrorCode.E_CONTRACT,
-                                             "pre-existing wait-kind key file does not match "
+                                             "pre-existing wait-kind key file not created by this "
+                                             "process requires a matching "
                                              "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key); "
                                              "refusing to trust it")
                         _WAIT_KIND_KEY = key
@@ -870,6 +884,12 @@ def _require_mint_authority() -> None:
         raise SwarmError(ErrorCode.E_POLICY,
                          "attestation mint requires owner authority: "
                          "SWARM_ATTESTATION_MINT_TOKEN is not configured in this process")
+    from . import envelope as _envelope
+
+    if not _envelope.real_key_configured():
+        raise SwarmError(ErrorCode.E_POLICY,
+                         "attestation mint requires a real signing key; "
+                         "dev-key mode provides no attestation security (fail closed)")
     _signing = os.environ.get("SWARM_SIGNING_KEY") or ""
     if _signing and not hmac.compare_digest(tok, _signing):
         raise SwarmError(ErrorCode.E_POLICY,
@@ -929,8 +949,8 @@ def _mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None
     attempt = _norm_attempt(attempt)
     from . import envelope
 
-    if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
-        raise SwarmError(ErrorCode.E_POLICY, "evidence attestation mint requires a configured signing key (owner capability)")
+    if envelope.signing_config_error() is not None or not envelope.real_key_configured():
+        raise SwarmError(ErrorCode.E_POLICY, "evidence attestation mint requires a real configured signing key (owner capability); dev-key mode provides no attestation security")
 
     if verifier_digest:
         if not _digest64(verifier_digest):
@@ -1027,8 +1047,8 @@ def _mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
         raise SwarmError(ErrorCode.E_INPUT, f"gate attestation names unknown gate/verdict {gate!r}/{verdict!r}")
     from . import envelope
 
-    if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
-        raise SwarmError(ErrorCode.E_POLICY, "gate attestation mint requires a configured signing key (owner capability)")
+    if envelope.signing_config_error() is not None or not envelope.real_key_configured():
+        raise SwarmError(ErrorCode.E_POLICY, "gate attestation mint requires a real configured signing key (owner capability); dev-key mode provides no attestation security")
 
     payload: dict[str, Any] = {"gate": gate, "verdict": verdict}
     _dwb, _dstep = _entity_gate_binding(entity_id)
@@ -1198,12 +1218,15 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     if ev["contract"] != CONTRACT_NAME or ev["kind"] != "transition":
         raise SwarmError(ErrorCode.E_CONTRACT, f"not a {CONTRACT_NAME} transition event: {ev.get('contract')!r}/{ev.get('kind')!r}")
     entry = table_entry(str(ev["table"]), registry)
-    fresh_entry = extract_tables().get(str(ev["table"]))
+    fresh_entry = _extract_tables_cached().get(str(ev["table"]))
     if fresh_entry is None:
         raise SwarmError(ErrorCode.E_CONTRACT, f"unknown table {ev['table']}", table=str(ev["table"]))
     if registry is not None and registry.get("guards") is not None and registry.get("guards") != GUARD_CATALOGUE:
         raise SwarmError(ErrorCode.E_CONTRACT, "registry guards drifted from GUARD_CATALOGUE", table=str(ev["table"]))
-    if entry != fresh_entry:
+    # Canonical (JSON) comparison + digest, not raw object equality:
+    # JSON-loaded registries carry lists where fresh tables may carry
+    # tuples/ordered structures with identical canonical content.
+    if _canon(entry) != _canon(fresh_entry) or entry.get("digest") != fresh_entry.get("digest") or entry.get("version") != fresh_entry.get("version"):
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"registry table {ev['table']} drifted from code; refusing to validate",
                          table=str(ev["table"]))
@@ -1406,7 +1429,11 @@ def evaluate_guard(name: str, context: dict[str, Any],
     rule = spec["rule"]
     if rule == "evidence-required":
         state = context.get("state")
-        if state not in spec["states"]:
+        # Edge evaluation (simulate_walk passes from/to): a guarded edge
+        # requires evidence even when its target is outside spec["states"]
+        # (e.g. ->evidence-attached), mirroring validate_event's direct check.
+        _edge_ctx = context.get("from") is not None or context.get("to") is not None
+        if state not in spec["states"] and not _edge_ctx:
             return {"guard": name, "verdict": "pass",
                     "reason": f"state {state} does not require evidence"}
         if evidence_attested(context.get("evidence"),
@@ -1513,7 +1540,7 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
     (``max_steps`` exhausted at a non-terminal state)."""
     if registry is not None:
         entry: dict[str, Any] = table_entry(table_id, registry)  # rejects non-TABLE_IDS
-        fresh_entry = extract_tables().get(table_id)
+        fresh_entry = _extract_tables_cached().get(table_id)
         if fresh_entry is None:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              f"unknown loop-contract table {table_id!r}; known: {sorted(TABLE_IDS)}",
@@ -1522,13 +1549,13 @@ def simulate_walk(table_id: str, start: str, context: dict[str, Any] | None = No
         # row-level ``guard`` keys, states, terminal, edge_guards with
         # all keys) and the normalised edges must match code — keeping
         # the correct digest/version strings alone is not sufficient.
-        if entry != fresh_entry or _normalised_edges(entry) != _normalised_edges(fresh_entry):
+        if _canon(entry) != _canon(fresh_entry) or _normalised_edges(entry) != _normalised_edges(fresh_entry):
             raise SwarmError(ErrorCode.E_CONTRACT,
                              f"registry table {table_id} drifted from code (entry/edge_guards/transitions); "
                              "refusing to simulate against an unverified registry",
                              table=table_id)
     else:
-        found = extract_tables().get(table_id)
+        found = _extract_tables_cached().get(table_id)
         if found is None:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              f"unknown loop-contract table {table_id!r}; known: {sorted(TABLE_IDS)}",

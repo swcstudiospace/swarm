@@ -164,30 +164,6 @@ def test_run_and_stage_edges_reference_known_values():
     assert fsm_map.LIFECYCLES - used_lifecycles == {"paused", "cleaned-up"}
 
 
-# U2: the reverse projection is total over both enums. The pin above is the
-# MAPPING-granularity run gap (canonical rows unchanged); RUN_TASK_EQUIVALENTS
-# accounts for every RunState explicitly on top of it.
-_EXPECTED_RUN_TASK_EQUIVALENTS = {
-    "cancelled": ("CANCELLED",),
-    "completed": ("APPROVED", "DONE", "IN_REVIEW"),
-    "failed": ("ESCALATED", "FAILED"),
-    "handing_off": ("IN_PROGRESS",),
-    "queued": ("PLANNED", "RETRY"),
-    "running": ("IN_PROGRESS",),
-    "starting": ("CLAIMED",),
-    "timed_out": ("FAILED",),
-    "waiting": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
-    "waiting_bus": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
-    "waiting_dependency": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
-    "waiting_foreign": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
-    "waiting_input": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
-    "waiting_plane": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
-    "waiting_realm": ("BLOCKED", "CHANGES_REQUESTED", "CREATED", "VALIDATED"),
-}
-
-
-# F-79: RUN_TASK_EQUIVALENTS totality test removed (F-60 not in
-# production); re-add with F-60 instead of an unconditional skip.
 
 
 def test_seeded_legal_walks_never_produce_an_impossible_combo():

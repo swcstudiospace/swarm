@@ -63,6 +63,7 @@ import hmac
 import json
 import os
 import threading
+import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -654,10 +655,35 @@ class HitlLedgerStore:
         self._write_genesis_marker_locked()
         self._write_head_locked(record.seq, record.hash)
 
-    def _pending_mac(self, seq: int, head: str, prev_hash: str, start: int) -> str:
+    _PENDING_MAX_AGE_S = 300.0
+
+    def _pending_mac(self, seq: int, head: str, prev_hash: str, start: int,
+                     anchor_seq: int, anchor_head: str, issued_at: float) -> str:
         return _record_hash(
             {"purpose": "hitl-pending", "seq": seq, "head": head,
-             "prev_hash": prev_hash, "start": start}, self._key())
+             "prev_hash": prev_hash, "start": start, "store": str(self.path),
+             "anchor_seq": anchor_seq, "anchor_head": anchor_head,
+             "issued_at": issued_at}, self._key())
+
+    def _pending_anchor_ok(self, obj: dict[str, Any]) -> bool:
+        """Current .head anchor must be exactly the pending predecessor
+        (or, for a crash after the anchor write, the landed head)."""
+        if obj.get("anchor_seq") != obj["seq"] - 1 or obj.get("anchor_head") != obj["prev_hash"]:
+            return False
+        anchor = self._anchor_path
+        if not anchor.is_file():
+            return False
+        try:
+            a = json.loads(anchor.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        if not isinstance(a, dict) or set(a) != {"seq", "head", "mac"}:
+            return False
+        for seq, head in ((obj["seq"] - 1, obj["prev_hash"]), (obj["seq"], obj["head"])):
+            if a.get("seq") == seq and a.get("head") == head and _is_hex_digest(a.get("mac")) \
+                    and hmac.compare_digest(a["mac"], self._head_mac(seq, head)):
+                return True
+        return False
 
     def _clear_pending_locked(self) -> None:
         try:
@@ -684,14 +710,26 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(f"{pending}: unreadable pending marker ({exc})") from exc
         mac = obj.get("mac") if isinstance(obj, dict) else None
         valid_shape = (
-            isinstance(obj, dict) and set(obj) == {"seq", "head", "prev_hash", "start", "mac"}
+            isinstance(obj, dict) and set(obj) == {"seq", "head", "prev_hash", "start", "mac",
+                                                    "anchor_seq", "anchor_head", "issued_at"}
             and type(obj.get("seq")) is int and obj["seq"] >= 1
             and _is_hex_digest(obj.get("head")) and _is_hex_digest(obj.get("prev_hash"))
             and type(obj.get("start")) is int and obj["start"] >= 0
+            and type(obj.get("anchor_seq")) is int
+            and _is_hex_digest(obj.get("anchor_head"))
+            and isinstance(obj.get("issued_at"), (int, float)) and not isinstance(obj.get("issued_at"), bool)
         )
+        if valid_shape:
+            _age = time.time() - float(obj["issued_at"])
+            valid_shape = 0.0 <= _age <= self._PENDING_MAX_AGE_S
         if not valid_shape or not _is_hex_digest(mac) or not hmac.compare_digest(
-                mac, self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"])):
+                mac, self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"],
+                                        obj["anchor_seq"], obj["anchor_head"], float(obj["issued_at"]))):
             raise HitlStoreCorruptError(f"{pending}: invalid pending marker (tampered?)")
+        if not self._pending_anchor_ok(obj):
+            raise HitlStoreCorruptError(
+                f"{self.path}: head anchor is not the pending predecessor; "
+                "refusing to re-anchor (replay/truncation?)")
         fh.seek(0)
         data = fh.read()
         # start must be an exact record boundary (0 or just past a newline)
@@ -811,7 +849,6 @@ class HitlLedgerStore:
                 # Surviving sidecars likewise block bootstrap.
                 if (
                     fh.tell() == 0
-                    and not existed
                     and not self._anchor_path.is_file()
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()
@@ -852,9 +889,12 @@ class HitlLedgerStore:
         try:
             # Intent marker first: a crash after this point is recoverable by
             # _recover_pending_locked instead of bricking the store on desync.
+            _issued = time.time()
             self._atomic_write_json_locked(self._pending_path, {
                 "seq": seq, "head": record.hash, "prev_hash": prev_hash, "start": start,
-                "mac": self._pending_mac(seq, record.hash, prev_hash, start)})
+                "anchor_seq": len(records), "anchor_head": prev_hash, "issued_at": _issued,
+                "mac": self._pending_mac(seq, record.hash, prev_hash, start,
+                                         len(records), prev_hash, _issued)})
             fh.write((json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
             fh.flush()
             os.fsync(fh.fileno())

@@ -827,7 +827,13 @@ class PhaseStateStore:
 
                 last_ev: dict[str, Any] | None = None
                 for entry_id, payload in entries:
-                    ev = loop_contract.emit_transition(**payload)
+                    try:
+                        ev = loop_contract.emit_transition(**payload)
+                    except SwarmError:
+                        # Row+outbox already committed by the caller; leave
+                        # payload pending for redelivery, never surface a
+                        # failed emit as a failed committed write.
+                        return last_ev
                     if ev is None:
                         return last_ev
                     last_ev = ev
@@ -1133,6 +1139,16 @@ class PhaseStateStore:
                 if (from_state, to_stage) not in LEGAL_TRANSITIONS:
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"illegal transition {from_state} -> {to_stage}", field="to_stage")
+                # A verdict-parked row (REST verdict at its mapped stage)
+                # must not be laundered into a pre-verdict stage here;
+                # verdict changes go through apply_verdict.
+                _cur_v = _resolve_verdict(current.get("verdict", ""))
+                if (_cur_v is not None and _cur_v.value in _REST_VERDICTS
+                        and VERDICT_TO_PHASE_STATE.get(_cur_v) == from_state):
+                    raise SwarmError(ErrorCode.E_POLICY,
+                                     "cannot move a verdict-parked row via the "
+                                     "non-verdict path; use apply_verdict",
+                                     field="verdict")
                 if from_state in ("blocked_hold", "conflict_hold") and not ruling_ref:
                     raise SwarmError(ErrorCode.E_CONTRACT, "leaving hold requires ruling_ref", field="ruling_ref")
                 # F37: a ruling_ref is only meaningful on a hold exit;

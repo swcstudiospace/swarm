@@ -724,23 +724,31 @@ class Telemetry:
         now = self.clock.monotonic()
         from . import loop_contract
 
-        # Fail-closed before any mutation: emit/validate first, so a
-        # SwarmError leaves run state untouched (ledger and state agree).
-        _emitted = loop_contract.emit_transition(
-            table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
-            frm=before.value, to=after.value, event=ev.value,
-            correlation_id=self.correlation_id,
-            guards=("lifecycle.wait-kind",) if before is RunState.WAITING else (),
-            wait_kind=current_kind,
-            evidence=(loop_contract._mint_wait_kind_proof(
-                          run.run_id, ev.value, current_kind,
-                          episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
-                      if before is RunState.WAITING and current_kind else None),
-            attempt=run.attempt,
-            episode=getattr(run, "wait_episode", 0),
-            root=self.root,
-        )
-        if _emitted is None:
+        # Guarded (waiting-exit) transitions fail closed before mutation.
+        # Unguarded transitions are fail-open: an audit/registry/key fault
+        # must not stall the run state machine (legacy Telemetry contract).
+        _guarded = before is RunState.WAITING
+        try:
+            _emitted = loop_contract.emit_transition(
+                table="swarm.lifecycle", entity_kind="run", entity_id=run.run_id,
+                frm=before.value, to=after.value, event=ev.value,
+                correlation_id=self.correlation_id,
+                guards=("lifecycle.wait-kind",) if _guarded else (),
+                wait_kind=current_kind,
+                evidence=(loop_contract._mint_wait_kind_proof(
+                              run.run_id, ev.value, current_kind,
+                              episode=getattr(run, "wait_episode", 0), attempt=run.attempt)
+                          if _guarded and current_kind else None),
+                attempt=run.attempt,
+                episode=getattr(run, "wait_episode", 0),
+                root=self.root,
+            )
+        except SwarmError:
+            if _guarded:
+                raise
+            log.warning("loop transition audit failed; proceeding fail-open", exc_info=True)
+            _emitted = None
+        if _emitted is None and _guarded:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              "loop transition audit event was dropped; refusing to mutate run state without audit trail")
         run.state = after

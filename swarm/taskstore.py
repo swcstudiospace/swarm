@@ -107,6 +107,9 @@ def _canonical_retry_edge(edge: object) -> tuple[TaskState, TaskState]:
 def _validate_retry_budget(partial: Mapping[str, Any], *, edge: tuple[TaskState, TaskState]) -> dict[str, Any]:
     """Validate one budget field-set (partial overrides allowed); loud on
     unknown fields or invalid values, mirroring `swarm.retry.backoff_s`."""
+    if not isinstance(partial, Mapping):
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"retry budget for {edge[0].value}->{edge[1].value} must be a mapping, got {type(partial).__name__}")
     bad = [k for k in partial if k not in _RETRY_BUDGET_FIELDS]
     if bad:
         raise SwarmError(ErrorCode.E_CONTRACT,
