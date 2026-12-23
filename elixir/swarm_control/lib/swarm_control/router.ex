@@ -33,6 +33,7 @@ defmodule SwarmControl.Router do
 
     get "/version", ProjectController, :version
     get "/hitl/queue", ProjectController, :hitl_queue
+    post "/hitl/queue/:item_id/answer", ProjectController, :hitl_answer_queue_item
     get "/projects", ProjectController, :list_projects
     post "/projects", ProjectController, :create_project
     get "/projects/:project/workpool", ProjectController, :project_workpool

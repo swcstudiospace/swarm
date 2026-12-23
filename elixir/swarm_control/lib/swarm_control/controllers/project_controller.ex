@@ -149,6 +149,92 @@ defmodule SwarmControl.ProjectController do
     end
   end
 
+  @doc """
+  Answers one HITL queue item through the append-only ledger client.
+
+  The write itself is delegated to `python3 -m swarm.hitl_queue_answer`
+  (run from the swarm root): the python store is the single writer and the
+  approver-authorization authority, so this action only forwards the item id,
+  answer and approver and maps the helper's typed reply. Unconfigured store
+  path or swarm root fails closed with `E-DEP` (503) before any append.
+  """
+  @spec hitl_answer_queue_item(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  def hitl_answer_queue_item(conn, %{"item_id" => item_id}) do
+    with {:ok, body} <- body(conn),
+         {:ok, answer} <- required_string(body, "answer"),
+         {:ok, approver} <- required_string(body, "approver") do
+      case {hitl_store_path(), swarm_root()} do
+        {store, root} when is_binary(store) and is_binary(root) ->
+          args = [
+            "-m",
+            "swarm.hitl_queue_answer",
+            "--store",
+            store,
+            "--item-id",
+            item_id,
+            "--answer",
+            answer,
+            "--approver",
+            approver
+          ]
+
+          args =
+            case hitl_ledger_path() do
+              nil -> args
+              path -> args ++ ["--json", path]
+            end
+
+          run_hitl_answer(conn, root, args)
+
+        _other ->
+          error(conn, "E-DEP: HITL queue answering is not configured (no ledger store path or swarm root)")
+      end
+    else
+      {:error, message} -> bad_request(conn, message)
+    end
+  end
+
+  defp run_hitl_answer(conn, root, args) do
+    case System.cmd("python3", args, cd: root, stderr_to_stdout: false) do
+      {output, _exit_status} ->
+        case Jason.decode(String.trim(output)) do
+          {:ok, %{"error" => message}} when is_binary(message) ->
+            error(conn, message)
+
+          {:ok, %{"item_id" => _item_id, "seq" => seq} = decision} when is_integer(seq) ->
+            json(conn, decision)
+
+          _other ->
+            error(conn, "E-DEP: malformed HITL answer response")
+        end
+    end
+  rescue
+    exc -> error(conn, "E-DEP: HITL answer helper unavailable: #{Exception.message(exc)}")
+  catch
+    kind, reason -> error(conn, "E-DEP: HITL answer helper unavailable: #{kind}: #{inspect(reason)}")
+  end
+
+  defp hitl_store_path do
+    configured =
+      Application.get_env(:swarm_control, :hitl_ledger_store_path) ||
+        System.get_env("SWARM_HITL_LEDGER_STORE")
+
+    case configured do
+      path when is_binary(path) and path != "" -> path
+      _other -> nil
+    end
+  end
+
+  defp swarm_root do
+    configured =
+      Application.get_env(:swarm_control, :swarm_root) || System.get_env("SWARM_ROOT")
+
+    case configured do
+      path when is_binary(path) and path != "" -> path
+      _other -> nil
+    end
+  end
+
   defp hitl_ledger_path do
     configured =
       Application.get_env(:swarm_control, :hitl_ledger_path) ||
