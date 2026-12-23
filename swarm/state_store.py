@@ -38,6 +38,9 @@ def gsd_state_path() -> Path | None:
 
 _LOG = logging.getLogger(__name__)
 
+#: Sentinel for "argument absent", distinct from an explicit None (record()).
+_ABSENT = object()
+
 #: U36 fossil surface: the persisted swarm-state.json projection. Its canonical
 #: writer (observability.build_swarm_state) already derives swarm_state+progress
 #: from TaskStore rows and then persists them here, so the file is a projection
@@ -143,8 +146,9 @@ def parity_report(root: str | Path | None = None, *, corr: str | None = None) ->
     `ok` is True iff the fossil view and the derived view agree on every key.
     The fossil file is a single global projection, so it is only comparable
     for the correlation it was written under: with no `corr` the fossil's own
-    correlation scopes the derivation, and a `corr` different from the
-    fossil's makes the report incomparable (`comparable` False, empty diff)
+    correlation scopes the derivation, a non-empty `corr` different from the
+    fossil's makes the report incomparable (`comparable` False, empty diff),
+    and `corr=''` keeps its legacy falsy global scope (as in get/derive)
     instead of a spurious correlation_id/state diff against unrelated tasks.
     """
     legacy_full = SwarmStateStore(root=root)._read_fossil()
@@ -153,7 +157,7 @@ def parity_report(root: str | Path | None = None, *, corr: str | None = None) ->
     derived_full = derive_swarm_state(root, corr=effective_corr)
     legacy = {k: legacy_full.get(k) for k in _PARITY_KEYS}
     derived = {k: derived_full.get(k) for k in _PARITY_KEYS}
-    if corr is not None and fossil_corr != corr:
+    if corr and fossil_corr != corr:
         return {
             "ok": False,
             "comparable": False,
@@ -216,7 +220,7 @@ class TriggerStore:
         finally:
             conn.close()
 
-    def record(self, trigger_id: str | None = None, *, correlation_id: str | None = None, brief_hash: str | None = None, **kw: Any) -> bool:
+    def record(self, trigger_id: Any = _ABSENT, *, correlation_id: Any = _ABSENT, brief_hash: str | None = None, **kw: Any) -> bool:
         """Deprecated alias for seen_trigger (kept for external/script/hook callers).
 
         Accepts the historical keyword spellings (``corr=``, ``id=``) via
@@ -225,29 +229,29 @@ class TriggerStore:
         # Validate before warn(): under warnings-as-errors the
         # DeprecationWarning would otherwise mask the intended TypeError,
         # and unknown kwargs must be rejected here, not delegated.
-        # Sentinel distinguishes "kwarg absent" from an explicit ''/None,
-        # so empty-string ids delegate exactly as positional '' did.
+        # Sentinels distinguish "absent" from an explicit ''/None, so an
+        # explicit None plus its alias is a duplicate, while '' delegates.
         _missing = object()
         id_kw = kw.pop("id", _missing)
         tid_kw = kw.pop("trigger_id", _missing)
         corr_kw = kw.pop("corr", _missing)
-        if trigger_id is not None and (id_kw is not _missing or tid_kw is not _missing):
+        if trigger_id is not _ABSENT and (id_kw is not _missing or tid_kw is not _missing):
             raise TypeError("record() got multiple values for argument 'trigger_id'")
         if id_kw is not _missing and tid_kw is not _missing:
             raise TypeError("record() got multiple values for argument 'trigger_id'")
-        if trigger_id is None:
+        if trigger_id is _ABSENT:
             if id_kw is not _missing:
                 trigger_id = id_kw
             elif tid_kw is not _missing:
                 trigger_id = tid_kw
-        if trigger_id is None:
+        if trigger_id is _ABSENT or trigger_id is None:
             raise TypeError("record() missing required argument: 'trigger_id'")
         if kw:
             raise TypeError(f"record() got an unexpected keyword argument '{next(iter(kw))}'")
-        if correlation_id is not None and corr_kw is not _missing:
+        if correlation_id is not _ABSENT and corr_kw is not _missing:
             raise TypeError("record() got multiple values for argument 'correlation_id'")
-        if correlation_id is None and corr_kw is not _missing:
-            correlation_id = corr_kw
+        if correlation_id is _ABSENT:
+            correlation_id = corr_kw if corr_kw is not _missing else None
         # Like SwarmStateStore.update(): a warnings-as-errors filter must
         # not abort the (still-supported) delegation/dedup record.
         try:
@@ -364,7 +368,8 @@ class SwarmStateStore:
         before (rollback); derived mode overlays the TaskStore-derived view
         (swarm_state/progress win; fossil extras, version and updated_at are
         preserved). With no corr the derivation is scoped to the fossil's own
-        correlation_id, never silently global over unrelated correlations.
+        correlation_id, never silently global over unrelated correlations;
+        with no fossil correlation either, it reports EMPTY/ERROR for no scope.
         When the Task Store is unreadable (derived ERROR with no rows) or
         empty, the derived ERROR/EMPTY wins (never masked by a stale fossil
         state); the fossil divergence is named in
@@ -379,6 +384,12 @@ class SwarmStateStore:
             # Fossil is a single global projection for fossil_corr only; a
             # different corr must not inherit its extras/version/state.
             return derive_swarm_state(self.root, corr=corr)
+        if corr is None and fossil_corr is None:
+            # No scope to derive under (fresh/lost/corrupt fossil): derive
+            # under an impossible correlation (EMPTY/ERROR), never global.
+            derived = derive_swarm_state(self.root, corr="\x00swarm-state:no-correlation-scope\x00")
+            derived["correlation_id"] = None
+            return derived
         effective_corr = corr if corr is not None else fossil_corr
         derived = derive_swarm_state(self.root, corr=effective_corr)
         merged = {**fossil, **derived}

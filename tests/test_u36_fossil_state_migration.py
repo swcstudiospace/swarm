@@ -358,8 +358,14 @@ def test_record_conflicting_kwargs_raise_and_do_not_record(tmp_path: Path) -> No
             triggers.record("tid-a", correlation_id="c1", corr="c2")
         with pytest.raises(TypeError):
             triggers.record(trigger_id="tid-a", id="tid-b")
+        # Explicit None is a supplied value, not absence: alias must not win.
+        with pytest.raises(TypeError):
+            triggers.record(None, id="tid-b")
+        with pytest.raises(TypeError):
+            triggers.record("tid-c", correlation_id=None, corr="c2")
     assert triggers.seen_trigger("tid-a") is False
     assert triggers.seen_trigger("tid-b") is False
+    assert triggers.seen_trigger("tid-c") is False
 
 
 def test_record_empty_string_id_delegates_consistently(tmp_path: Path) -> None:
@@ -371,3 +377,29 @@ def test_record_empty_string_id_delegates_consistently(tmp_path: Path) -> None:
         assert triggers.record("") is True
         assert triggers.record(trigger_id="") is True
     assert triggers.seen_trigger("") is True
+
+
+def test_derived_get_without_any_corr_is_empty_not_global(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # F-1: corr=None and no fossil correlation (fresh root: init fossil has
+    # none; lost/corrupt fossil likewise) must not aggregate all correlations.
+    monkeypatch.setenv("SWARM_STATE_SOURCE", "derived")
+    root = _fixture_root(tmp_path)
+    store = SwarmStateStore(root=root)
+    got = store.get()
+    assert got["swarm_state"] == "EMPTY"
+    assert got["correlation_id"] is None
+    assert got["progress"] == {"done": 0, "total": 0, "active": 0}
+    store.claude_path.write_text("not json")
+    assert store.get()["swarm_state"] == "EMPTY"
+
+
+def test_parity_report_empty_corr_is_comparable_global(tmp_path: Path) -> None:
+    # F-3: corr='' keeps legacy falsy global scope in parity too, even when
+    # the fossil was written under a real correlation.
+    root = _fixture_root(tmp_path)
+    build_swarm_state(corr=CORR, root=root)
+    report = parity_report(root, corr="")
+    assert report["comparable"] is True
+    assert report["derived"]["progress"] == {"done": 1, "total": 2, "active": 1}

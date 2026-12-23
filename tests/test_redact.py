@@ -1576,6 +1576,7 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        redact_text(small)  # untimed warm-up: never inflate the t_small baseline
         started = time.perf_counter()
         redact_text(small)
         t_small = time.perf_counter() - started
@@ -1583,9 +1584,10 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         out = redact_text(big)
         t_big = time.perf_counter() - started
         # Linear scaling guard: 4x input must stay well under quadratic cost.
-        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
+        # Pure ratio bound (no absolute slack, which would mask a quadratic
+        # scan at these small scales) so the ratio actually binds.
         assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
+        assert t_big < t_small * 8, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
