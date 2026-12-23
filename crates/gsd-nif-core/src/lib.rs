@@ -233,10 +233,15 @@ fn duplicate_json_key(input: &str) -> Option<String> {
         fn primitive(&mut self) -> bool {
             let start = self.i;
             let digit = |s: &Scan<'_>, j: usize| matches!(s.b.get(j), Some(c) if c.is_ascii_digit());
+            // A number/literal token is only valid when followed by a delimiter
+            // (whitespace, ',', ']', '}' or end of input): reject `01`, `1x`,
+            // `truex` here instead of relying on each caller to notice the
+            // trailing junk (F-14).
+            let at_delim = |s: &Scan<'_>, j: usize| matches!(s.b.get(j), None | Some(b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}'));
             match self.b.get(start) {
-                Some(b't') => { if self.b.get(start..start + 4) == Some(b"true".as_slice()) { self.i = start + 4; true } else { false } }
-                Some(b'f') => { if self.b.get(start..start + 5) == Some(b"false".as_slice()) { self.i = start + 5; true } else { false } }
-                Some(b'n') => { if self.b.get(start..start + 4) == Some(b"null".as_slice()) { self.i = start + 4; true } else { false } }
+                Some(b't') => { if self.b.get(start..start + 4) == Some(b"true".as_slice()) && at_delim(self, start + 4) { self.i = start + 4; true } else { false } }
+                Some(b'f') => { if self.b.get(start..start + 5) == Some(b"false".as_slice()) && at_delim(self, start + 5) { self.i = start + 5; true } else { false } }
+                Some(b'n') => { if self.b.get(start..start + 4) == Some(b"null".as_slice()) && at_delim(self, start + 4) { self.i = start + 4; true } else { false } }
                 Some(b'-' | b'0'..=b'9') => {
                     let mut j = start;
                     if self.b.get(j) == Some(&b'-') { j += 1; }
@@ -256,6 +261,7 @@ fn duplicate_json_key(input: &str) -> Option<String> {
                         if !digit(self, j) { return false; }
                         while digit(self, j) { j += 1; }
                     }
+                    if !at_delim(self, j) { return false; }
                     self.i = j;
                     true
                 }

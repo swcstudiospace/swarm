@@ -348,6 +348,18 @@ mod tests {
             (r#"{"api":truX,"api":"x","crate":"1"}"#, "invalid json"),
             (r#"{"api":"evil","api":truX,"crate":"1"}"#, "invalid json"),
             (r#"{"api":01,"api":"x","crate":"1"}"#, "invalid json"),
+            // Invalid numbers/literals (F-14): a token not followed by a
+            // delimiter (`01`, `1x`, `truex`, ...) is malformed even when a
+            // repeated key precedes it, in object and array positions alike.
+            (r#"{"api":"evil","api":01,"crate":"1"}"#, "invalid json"),
+            (r#"{"api":"evil","api":1x,"crate":"1"}"#, "invalid json"),
+            (r#"{"api":"evil","api":truex,"crate":"1"}"#, "invalid json"),
+            (r#"{"api":"evil","api":falsey,"crate":"1"}"#, "invalid json"),
+            (r#"{"api":"evil","api":nul,"crate":"1"}"#, "invalid json"),
+            (r#"{"api":"evil","api":1.,"crate":"1"}"#, "invalid json"),
+            (r#"{"api":"evil","api":1e,"crate":"1"}"#, "invalid json"),
+            (r#"{"api":"evil","api":[01],"crate":"1"}"#, "invalid json"),
+            (r#"{"api":"evil","api":[truex],"crate":"1"}"#, "invalid json"),
             (
                 "{\"api\":\"swarm.nif.v1\",\"crate\":\"1\",\"api\":\"a\u{1}b\"}",
                 "invalid json",
