@@ -71,6 +71,10 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
     extra: dict[str, Any] = {"consolidated_metrics": consolidated, "slice_id": slice_id}
     if subagent_id and state in ("FAILED", "ERROR"):
         extra["per_id_partial"] = {"subagent_id": subagent_id, "state": state, "partial": True}
+        # F-47: store.update reads top-level extra["subagent_id"] for
+        # error_partial; mirror it here so the no-scope branch (and the
+        # scoped update) see the same value instead of None.
+        extra["subagent_id"] = subagent_id
     # No-scope (corr=None/'') is fail-closed EMPTY (F-72): it must not
     # persist to the single fossil, where it would clobber a real
     # correlation's projection (legacy get() would then return it and
@@ -83,7 +87,8 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "progress": progress}
         if state in ("FAILED", "ERROR") and extra.get("per_id_partial"):
-            data["error_partial"] = {"subagent_id": extra.get("subagent_id"),
+            _partial = extra.get("per_id_partial") if isinstance(extra.get("per_id_partial"), dict) else {}
+            data["error_partial"] = {"subagent_id": extra.get("subagent_id") or _partial.get("subagent_id"),
                                      "agg": extra.get("error_agg")}
         if extra.get("error_agg"):
             data["error_agg"] = extra["error_agg"]

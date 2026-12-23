@@ -1,8 +1,389 @@
 {
-  "superseded": true,
-  "reason": "Stale shadow review artifact for an earlier head (headSha/signature no longer describe the current head); regenerate a verdict bound to the current head instead of consuming these scores (F-37).",
-  "repo": "swcstudiospace/swarm",
-  "pr": 189,
-  "headSha": "b2196a678af2e1c1ef26acdbdb3db9470c50c96c",
-  "supersededHeadSha": "92c5ae0591a4859c8783cdf7784e40fe5876641b"
+  "briefHash": "bc9d14821708d3c26c54a80520a1f959aad5a43d771d963650c0a0fd44dce157",
+  "verdict": {
+    "briefHash": "bc9d14821708d3c26c54a80520a1f959aad5a43d771d963650c0a0fd44dce157",
+    "repo": "swcstudiospace/swarm",
+    "pr": 216,
+    "headSha": "f5e80b5a8733c75c6417871ba2788073f66979e5",
+    "round": 5,
+    "score": {
+      "score": 0,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 5,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 216,
+        "headSha": "f5e80b5a8733c75c6417871ba2788073f66979e5",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": ".muse-review-artifacts/shadow-4.json is added as a full signed verdict artifact with panelComplete=false, gateEligible=false, stagesComplete=false, missing incumbent stage, failed claude/adversary sta",
+        "body": ".muse-review-artifacts/shadow-4.json is added as a full signed verdict artifact with panelComplete=false, gateEligible=false, stagesComplete=false, missing incumbent stage, failed claude/adversary stages, and headSha 90ab0b5e7aad2bacb350e968cd759e8701ba2e87 rather than reviewed head f5e80b5a8733c75c6417871ba2788073f66979e5; this reintroduces the incomplete-artifact-as-evidence defect the shadow-1/2/3/9-14 tombstones in the same diff remove.",
+        "disposition": {
+          "status": "open",
+          "round": 5
+        },
+        "roundRaised": 5,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 216,
+        "headSha": "f5e80b5a8733c75c6417871ba2788073f66979e5",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/observability.py no-scope branch builds error_partial from extra.get('subagent_id') and extra.get('error_agg'), but extra carries subagent_id only inside extra['per_id_partial'] and never sets e",
+        "body": "swarm/observability.py no-scope branch builds error_partial from extra.get('subagent_id') and extra.get('error_agg'), but extra carries subagent_id only inside extra['per_id_partial'] and never sets error_agg, so error_partial subagent_id/agg are always None and diverge from the store.update shape it claims to mirror.",
+        "disposition": {
+          "status": "open",
+          "round": 5
+        },
+        "roundRaised": 5,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 216,
+        "headSha": "f5e80b5a8733c75c6417871ba2788073f66979e5",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/loop_contract.py _wait_attested accepts any fresh HMAC proof for the shared wait-kind key, while _load_wait_kind_key and _wait_kind_digest remain importable and load the same-uid env/file key wi",
+        "body": "swarm/loop_contract.py _wait_attested accepts any fresh HMAC proof for the shared wait-kind key, while _load_wait_kind_key and _wait_kind_digest remain importable and load the same-uid env/file key without _require_mint_authority; a direct emit_transition caller can compute a proof digest itself and bypass the unconditional mint gate added to _mint_wait_kind_proof.",
+        "disposition": {
+          "status": "open",
+          "round": 5
+        },
+        "roundRaised": 5,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 216,
+        "headSha": "f5e80b5a8733c75c6417871ba2788073f66979e5",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _check_anchor_locked defaults a missing external high-water file to seq 0 even for non-empty chains, and _highwater_path is a deterministic same-user path under ~/.local/sta",
+        "body": "swarm/hitl_ledger_store.py _check_anchor_locked defaults a missing external high-water file to seq 0 even for non-empty chains, and _highwater_path is a deterministic same-user path under ~/.local/state/swarm/hitl-anchors/ or SWARM_HITL_EXTERNAL_ANCHOR_DIR; deleting it plus restoring a snapshot .head/genesis with truncated JSONL passes the rollback check without the signing key.",
+        "disposition": {
+          "status": "open",
+          "round": 5
+        },
+        "roundRaised": 5,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 216,
+        "headSha": "f5e80b5a8733c75c6417871ba2788073f66979e5",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/phase_state_store.py raw puts on an existing pre-verdict row may move stage stepwise along LEGAL_TRANSITIONS (the fresh-put fence only bars seeding at verification/executing) and queue no pendin",
+        "body": "swarm/phase_state_store.py raw puts on an existing pre-verdict row may move stage stepwise along LEGAL_TRANSITIONS (the fresh-put fence only bars seeding at verification/executing) and queue no pending emit; apply_verdict then accepts any caller-supplied 64-hex evidence_digest with format-only _check_guards validation, so a passed verdict-parked row can be manufactured without verifier attestation by walking undiscussed through verification.",
+        "disposition": {
+          "status": "open",
+          "round": 5
+        },
+        "roundRaised": 5,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 216,
+        "headSha": "f5e80b5a8733c75c6417871ba2788073f66979e5",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/phase_state_store.py"
+        },
+        "title": "Raw put_phase_state can unaudited-walk a pre-verdict row to verification, then apply_verdict accepts a format-only fabricated digest as a passed verdict.",
+        "body": "Raw put_phase_state can unaudited-walk a pre-verdict row to verification, then apply_verdict accepts a format-only fabricated digest as a passed verdict.\n\nChain: 1. Attacker with PhaseStateStore write access seeds a fresh row via put_phase_state at stage=undiscussed, verdict=not_run, attacker correlation_id, and no digest/ruling/debt/awaiting/holds (the fresh-put fence only bars seeding verification/executing/REST stages directly). 2. Attacker repeatedly raw-puts the same pre-verdict verdict, moving stage along LEGAL_TRANSITIONS (undiscussed->discussing->...->executing->verification); _check_put_fence's existing-row stage-change branch permits legal edges on pre-verdict rows provided digest/ruling/debt/awaiting/holds are unchanged, and put_phase_state queues no pending_emit for these moves, so the progression is unaudited. 3. Attacker calls apply_verdict(phase_id, PASSED, evidence_digest=<any 64-hex string>); the legal verification->passed edge passes and _check_guards validates only the digest format, with no signed evidence envelope required. 4. The row is persisted passed/verdict-parked and locked against raw revision; downstream consumers trusting the passed phase saw no discussing/executing/verification audit events and no verifier attestation.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Independent second signal in the same diff: _FRESH_PUT_REST_STAGES bars verification/executing only in the fresh-row branch while the existing-row stage-change branch explicitly permits moves to pre-verdict mapped stages via legal edges with no emit; apply_verdict/_check_guards require only a caller-supplied 64-hex digest\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 5
+        },
+        "roundRaised": 5,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 27 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 2 confidence 0.8"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (27 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798069373552,
+    "signature": "8ae81b3a48584b0300d6b131c933b176f1858db30153401cf18ddeb697043f2a"
+  },
+  "panelScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 5,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 6,
+    "openMinors": 9,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (27 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/phase_state_store.py|security|Raw put_phase_state can unaudited-walk a pre-verdict row to verification, then apply_verdict accepts a format-only fabri",
+      "|correctness|.muse-review-artifacts/shadow-4.json is added as a full signed verdict artifact with panelComplete=false, gateEligible=f",
+      "|correctness|swarm/hitl_ledger_store.py _check_anchor_locked defaults a missing external high-water file to seq 0 even for non-empty ",
+      "|correctness|swarm/loop_contract.py _wait_attested accepts any fresh HMAC proof for the shared wait-kind key, while _load_wait_kind_k",
+      "|correctness|swarm/observability.py no-scope branch builds error_partial from extra.get('subagent_id') and extra.get('error_agg'), bu",
+      "|correctness|swarm/phase_state_store.py raw puts on an existing pre-verdict row may move stage stepwise along LEGAL_TRANSITIONS (the "
+    ],
+    "incumbentOnly": [
+      ".muse-review-artifacts/shadow-4.json|correctness|Committed shadow-4 is a full live signed verdict artifact with panelComplete=false, gateEligible=false, stagesComplete=f",
+      ".muse-review-artifacts/shadow-4.json|security|This PR tombstones shadow-1/2/3 and shadow-9..14 for committing incomplete signed verdict artifacts as evidence, but sim",
+      "swarm/hitl_ledger_store.py|security|High-water rollback protection fails open when missing: _check_anchor_locked defaults a missing external .highwater to s",
+      "swarm/hitl_ledger_store.py|security|The HITL ledger rollback defence still fails open when the external high-water file is absent: _check_anchor_locked read",
+      "swarm/loop_contract.py|correctness|emit_transition now fail-closed on sink failure for lifecycle/workbook/guarded transitions (raises SwarmError after stat",
+      "swarm/loop_contract.py|runtime|_record_applied retains every dedupe key in _APPLIED_KEYS for process lifetime while only the ring is bounded to 512 (co",
+      "swarm/loop_contract.py|runtime|validate_event now does exact entry != fresh_entry comparison on every call plus extract_tables() reconstruction, and em",
+      "swarm/loop_contract.py|security|Wait-kind mint gate is still bypassable by design asymmetry: _require_mint_authority only compares mint token to SWARM_S",
+      "swarm/loop_contract.py|security|evidence_attested/gate_attested still call _norm_attempt(attempt) after the None check is bypassable in effect: _mint_* ",
+      "swarm/observability.py|correctness|Observability no-scope branch builds error_partial from extra.get('subagent_id')/extra.get('error_agg'), but extra never",
+      "swarm/phase_state_store.py|correctness|_check_redelivery/apply_verdict strips unsupplied debt/awaiting/holds to empty and rebuilds evidence from only digest/ru",
+      "swarm/phase_state_store.py|security|A raw put_phase_state writer can walk a fresh pre-verdict row along LEGAL_TRANSITIONS to verification without any loop-c",
+      "swarm/phase_state_store.py|security|Fresh-row fence only bars seeding verification/executing for new rows, but an existing pre-verdict row can be walked wit",
+      "tests/test_loop_contract.py|test-quality|test_omitted_attempt_attests_nothing sets mint token to SWARM_SIGNING_KEY or 'x'*32 and relies on _mint_* defaults; if S",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time was weakened from absolute <3.0s on 1M input to ratio t_big < t_small"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 5,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-216-f5e80b5a8733",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
 }

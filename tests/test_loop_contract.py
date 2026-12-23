@@ -40,6 +40,16 @@ def _capture_sink():
     loop_contract.set_sink(None)
 
 
+@pytest.fixture(autouse=True)
+def _mint_authority(monkeypatch):
+    # F-52: mint authority is the conftest ephemeral signing key itself,
+    # never an arbitrary self-set token (which passes only when the
+    # signing key is unset — the self-mint bypass in F-49).
+    signing = os.environ.get("SWARM_SIGNING_KEY")
+    if signing:
+        monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", signing)
+
+
 def test_wait_kind_mint_requires_owner_authority_without_signing_key(monkeypatch):
     # F-34: unconditional owner gate, even with no SWARM_SIGNING_KEY set.
     monkeypatch.delenv("SWARM_SIGNING_KEY", raising=False)
@@ -49,8 +59,17 @@ def test_wait_kind_mint_requires_owner_authority_without_signing_key(monkeypatch
 
 
 def test_omitted_attempt_attests_nothing(monkeypatch):
-    # F-35: an omitted attempt must not default to attempt 0.
-    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", os.environ.get("SWARM_SIGNING_KEY") or "x" * 32)
+    # F-35/F-48/F-52: an omitted attempt must not default to attempt 0.
+    # Mint authority is bound to the configured signing key; with no
+    # signing key an arbitrary token must not mint at all, and minting
+    # itself refuses an omitted attempt instead of defaulting it.
+    signing = os.environ.get("SWARM_SIGNING_KEY")
+    assert signing
+    monkeypatch.setenv("SWARM_ATTESTATION_MINT_TOKEN", signing)
+    with pytest.raises(SwarmError):
+        loop_contract._mint_evidence_attestation("walk", Path(__file__))
+    with pytest.raises(SwarmError):
+        loop_contract._mint_gate_attestation("quality", "waive", "walk", from_state="pending")
     ev = _attested()
     assert loop_contract.evidence_attested(ev, entity_id="walk", attempt=0) is True
     assert loop_contract.evidence_attested(ev, entity_id="walk", attempt=None) is False

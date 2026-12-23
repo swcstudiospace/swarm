@@ -615,6 +615,14 @@ class HitlLedgerStore:
             ):
                 raise HitlStoreCorruptError(f"{_hw_path}: invalid high-water anchor (tampered?)")
             _hw_seq = _hw_obj["seq"]
+        elif records or genesis_present or anchor.is_file():
+            # F-44: a store that ever anchored (records, genesis marker or
+            # head anchor present) has raised the external mark; a missing
+            # mark must fail closed, never default to seq 0 — deleting the
+            # mark plus restoring a prefix .head/genesis and truncating
+            # JSONL to that prefix must not pass both anchor checks.
+            raise HitlStoreCorruptError(f"{_hw_path}: high-water anchor missing for an "
+                "anchored store (deleted high-water mark; truncation/rollback?)")
         if records and not genesis_present:
             raise HitlStoreCorruptError(f"{self.path}: genesis marker missing for a non-empty "
                 "chain (deleted genesis sidecar; truncation/rollback?)")

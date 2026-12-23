@@ -545,6 +545,16 @@ class PhaseStateStore:
                 f"raw put cannot move stage to verdict-as-state {stage!r} "
                 "without the matching verdict; use apply_verdict",
                 field="stage")
+        # F-46: a raw put queues no pending emit, so walking an existing
+        # pre-verdict row along LEGAL_TRANSITIONS into verification/
+        # executing would seat the apply_verdict predecessor unaudited;
+        # those stages are reachable only via the audited owner writers.
+        if stage in ("verification", "executing"):
+            raise SwarmError(
+                ErrorCode.E_POLICY,
+                f"raw put cannot move stage {existing['stage']} -> {stage} "
+                "unaudited; use transition_phase/apply_verdict",
+                field="stage")
         if (_existing_stage, stage) not in LEGAL_TRANSITIONS:
             raise SwarmError(
                 ErrorCode.E_POLICY,
@@ -1001,7 +1011,11 @@ class PhaseStateStore:
                         nxt["awaiting"] = None
                     if "holds" not in fields:
                         nxt["holds"] = []
-                    _ev = {}
+                    # F-54: preserve pre-verdict evidence keys other than
+                    # the owner-written digest/ruling (e.g. unit states)
+                    # instead of discarding them on a fresh verdict write.
+                    _ev = {k: v for k, v in (current.get("evidence") or {}).items()
+                           if k not in ("verifier_digest", "ruling_ref")}
                     if evidence_digest:
                         _ev["verifier_digest"] = evidence_digest
                     if ruling_ref:
@@ -1049,15 +1063,10 @@ class PhaseStateStore:
         value = _resolved.value if _resolved is not None else current["verdict"]
         candidate = dict(current)
         candidate.update(fields)
-        # Mirror apply_verdict fresh-write stripping: unsupplied verdict
-        # payload never inherits the stored row, so redelivery binds
-        # identically (stored empty-but-required payloads fail guards).
-        if "debt" not in fields:
-            candidate["debt"] = []
-        if "awaiting" not in fields:
-            candidate["awaiting"] = None
-        if "holds" not in fields:
-            candidate["holds"] = []
+        # F-54: do not strip unsupplied stored payload on redelivery —
+        # the stored row is the verdict of record; supplied values are
+        # match-checked below and verdict-required payload is checked
+        # explicitly. Stripping made stored rows un-redeliverable.
         if evidence_digest is not None:
             ev = dict(candidate.get("evidence") or {})
             ev["verifier_digest"] = evidence_digest
@@ -1090,25 +1099,10 @@ class PhaseStateStore:
             raise SwarmError(ErrorCode.E_CONTRACT,
                              "redelivered ruling_ref does not match stored verdict evidence",
                              field="ruling_ref")
-        # F45: stored payload that was supplied at verdict time must be
-        # re-supplied (and match, per the loop below); unsupplied stored
-        # debt/awaiting/holds cannot be canonised by redelivery alone.
-        # Extra evidence keys beyond digest/ruling can never be
-        # re-supplied here, so their presence fails redelivery.
-        for _k in ("debt", "holds"):
-            if current.get(_k) and _k not in fields:
-                raise SwarmError(ErrorCode.E_CONTRACT,
-                                 f"redelivery requires the stored {_k}",
-                                 field=_k)
-        if current.get("awaiting") is not None and "awaiting" not in fields:
-            raise SwarmError(ErrorCode.E_CONTRACT,
-                             "redelivery requires the stored awaiting",
-                             field="awaiting")
-        if set(stored) - {"verifier_digest", "ruling_ref"}:
-            raise SwarmError(ErrorCode.E_CONTRACT,
-                             "stored verdict evidence carries keys not "
-                             "supplied by the verdict writer",
-                             field="evidence")
+        # F-54: extra stored evidence keys (e.g. preserved unit states)
+        # and unsupplied stored debt/awaiting/holds do not make a stored
+        # row un-redeliverable; verdict-required payload re-supply is
+        # enforced above and supplied values must match below.
         for key, val in fields.items():
             if current.get(key) != val:
                 raise SwarmError(ErrorCode.E_CONTRACT,
