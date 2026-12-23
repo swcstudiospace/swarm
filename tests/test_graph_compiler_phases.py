@@ -146,9 +146,26 @@ def test_digest_covers_node_kinds():
     assert understand["digest"] != compare["digest"]
 
 
+def test_compiler_version_bumped_for_digest_formula_change():
+    from swarm.graph_compiler import COMPILER_VERSION
+
+    # v2 digest binds graph_id/origin/waves/phases; v1 (id+depends_on)
+    # digests in plan records do not recompute, so the bump is the signal.
+    assert COMPILER_VERSION == "2"
+    assert compile_graph([{"id": "a"}])["compiler_version"] == "2"
+
+
+def test_native_lazy_iterables_accepted_document_path_unchanged():
+    # Native path previously passed lazy iterables through to validate_graph.
+    assert compile_graph((t for t in [{"id": "a"}, {"id": "b", "depends_on": ["a"]}]))["waves"] == [["a"], ["b"]]
+    assert compile_graph(iter([{"id": "a"}]))["nodes"] == ["a"]
+    with pytest.raises(SwarmError):
+        compile_graph({"nodes": (t for t in [{"id": "a"}])})
+
+
 @pytest.mark.parametrize(
     "bad",
-    [None, 42, "n1", (t for t in [{"id": "a"}]), [42], {"nodes": [42]}, {"nodes": "a"}],
+    [None, 42, "n1", [42], {"nodes": [42]}, {"nodes": "a"}],
 )
 def test_malformed_sources_refuse_with_typed_bad_shape(bad):
     with pytest.raises(SwarmError) as ei:

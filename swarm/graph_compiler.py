@@ -69,7 +69,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -87,7 +87,11 @@ __all__ = [
     "parse_step_criteria",
 ]
 
-COMPILER_VERSION = "1"
+# "2": the digest formula now binds graph_id, origin, waves and phases
+# (previously id+depends_on only), so v1 digests in plan records / SW-3
+# corpus citations do not recompute under v2 — verifiers must dispatch
+# on compiler_version instead of assuming the prior formula.
+COMPILER_VERSION = "2"
 
 _DEP_KEYS = ("depends_on", "deps", "after", "dependencies")
 
@@ -144,15 +148,20 @@ def _node_deps(node: Mapping[str, Any]) -> list[str]:
     return []
 
 
-def _materialise_tasks(nodes: Any) -> list[dict[str, Any]]:
+def _materialise_tasks(nodes: Any, *, allow_lazy: bool = False) -> list[dict[str, Any]]:
     """One shape gate for both paths: a non-str/bytes sequence of mappings.
 
-    Lists, tuples and other sequences are accepted on both the document
-    and native paths; generators/iterators, strings and non-mapping
-    items refuse with ``graph-bad-shape`` before ``validate_graph`` (and
-    before ``_node_kinds``/``_phase_graph`` can silently skip an item).
+    The document path requires a sequence (as before); the native path
+    (``allow_lazy``) also accepts any other iterable — generators,
+    iterators, sets — materialising it once, preserving the pre-existing
+    pass-through contract with ``validate_graph`` for lazy callers.
+    Strings/bytes and non-mapping items refuse with ``graph-bad-shape``
+    before ``validate_graph`` (and before ``_node_kinds``/``_phase_graph``
+    can silently skip an item).
     """
-    if isinstance(nodes, (str, bytes)) or not isinstance(nodes, Sequence):
+    if isinstance(nodes, (str, bytes)) or not (
+        isinstance(nodes, Sequence) or (allow_lazy and isinstance(nodes, Iterable))
+    ):
         raise _bad_shape(f"graph tasks must be a list, got {type(nodes).__name__}")
     out: list[dict[str, Any]] = []
     for node in nodes:
@@ -465,7 +474,7 @@ def compile_graph(source: Any, *, origin: str = "swarm") -> dict[str, Any]:
             raise _bad_shape("document carries neither 'tasks' nor 'nodes'")
         tasks = _normalise_document_nodes(nodes)
     else:
-        tasks = _materialise_tasks(source)
+        tasks = _materialise_tasks(source, allow_lazy=True)
     validate_graph(tasks)
     kinds = _node_kinds(tasks)
     waves = schedule_waves(tasks)

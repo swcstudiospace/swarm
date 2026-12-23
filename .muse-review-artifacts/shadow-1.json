@@ -1,10 +1,10 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "382d3f8487e362d2d85a6cdc07ac9f847f589da8378c7cdd8cfd4b53c5bbc4f4",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "382d3f8487e362d2d85a6cdc07ac9f847f589da8378c7cdd8cfd4b53c5bbc4f4",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 196,
+    "headSha": "41c0fd27c215d3cb3311a07283b1f1679c7e9564",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798042404970,
+    "signature": "80c28667463e95811ce12373ae7e5d6008603c965d7936bcdd76be7951d3698d"
   },
   "panelScore": {
     "score": 4,
@@ -181,10 +181,10 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 1.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 3,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
@@ -205,7 +205,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -217,7 +217,10 @@
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      "scripts/ts/orch_scorecard_v2.ts|correctness|process.exit awaits nothing: if passthrough(\"orch_scorecard_v2\") returns a Promise (async passthrough in neighbouring wr",
+      "swarm/graph_compiler.py|correctness|Digest formula changed for every graph (now binds graph_id, origin, waves and phases), so digests previously recorded/ci",
+      "swarm/graph_compiler.py|correctness|_materialise_tasks now refuses any non-Sequence native input (e.g. generators/iterators/sets) that compile_graph previou",
+      "tests/test_redact.py|test-quality|Timing guard weakened: the 1s slack in t_big < t_small*8+1.0 dominates at the measured scales (250k vs 1M chars redact i"
     ]
   },
   "perLens": [
@@ -258,7 +261,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-196-41c0fd27c215",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
