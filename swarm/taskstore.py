@@ -1439,7 +1439,16 @@ class TaskStore:
             self._apply(task_id, from_state, to_state, actor, reason,
                         correlation_id=task["correlation_id"], **extra)
         self._notify_committed()
-        return self.get(task_id)
+        after = self.get(task_id)
+        # Wave 4 continuum mirror (additive, fail-soft, post-commit, off unless enabled):
+        # dual-write the transition onto the continuum ledger/flow. `task` is the row read under the write lock.
+        try:
+            from . import continuum_adapter
+
+            continuum_adapter.mirror_task_transition(task, after, reason=reason, store=self)
+        except Exception:  # noqa: BLE001 - mirror never breaks the transition
+            pass
+        return after
 
     def _notify_committed(self) -> None:
         """Post-commit observer: refresh `live.json` (best effort). Skipped inside an enclosing transaction() (not yet

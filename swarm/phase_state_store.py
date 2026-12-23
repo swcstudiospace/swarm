@@ -244,6 +244,16 @@ class PhaseStateStore:
             frm=from_state, to=to_stage, correlation_id=correlation_id, guards=guards,
             state_dir=self.path.parent,
         )
+        # Wave 4 continuum mirror (additive, fail-soft, off unless enabled):
+        # dual-write the transition onto the continuum ledger/flow via the adapter.
+        try:
+            from . import continuum_adapter
+
+            continuum_adapter.mirror_phase_transition(
+                self, current, result,
+                evidence_digest=evidence_digest, ruling_ref=ruling_ref)
+        except Exception:  # noqa: BLE001 - mirror never breaks the transition
+            pass
         return result
 
     def list_phase_states(self) -> list[dict[str, Any]]:
