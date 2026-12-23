@@ -41,7 +41,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, MutableMapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -351,6 +351,19 @@ MAX_DEADLINE_HORIZON_S = float(MAX_TTL_S)
 #: Cap on live abandoned (timed-out, grace-expired) worker threads.
 #: Repeated hangs cannot accumulate unbounded daemon threads/deepcopies.
 MAX_ABANDONED_WORKERS = 1
+
+#: Pre-authentication work budget for known (allowlisted) pairs: the
+#: bounds scan + freeze + canonicalise + HMAC needed to verify a
+#: signature is the expensive part of ``receive`` and runs before
+#: authentication succeeds, so unauthenticated callers claiming a
+#: known pair could otherwise force it per call at maximum payload
+#: size. Failed attempts burn tokens from a small burst bucket
+#: (refilled over time); verified attempts refund theirs, so a burst
+#: of bad-signature envelopes degrades to cheap generic refusals
+#: instead of saturating the host CPU. Unknown pairs never enter the
+#: expensive path at all (see ``receive``).
+PREAUTH_BURST_TOKENS = 16
+PREAUTH_REFILL_PER_S = 4.0
 
 
 class ForeignReceiveError(SwarmError):
@@ -834,6 +847,15 @@ class ForeignReceiver:
             raise SwarmError(ErrorCode.E_INPUT,
                              "ForeignReceiver: secrets must cover exactly the allowlisted sources "
                              f"(allowlisted={sorted(frozen)}, secret_for={sorted(frozen_secrets)})")
+        if replay_store is None or not isinstance(replay_store, MutableMapping):
+            # Single-use protection must survive restarts/replicas: a
+            # per-instance default would let a captured envelope replay
+            # against a fresh receiver with the same secrets. Like the
+            # per-source secrets above, the store is REQUIRED and the
+            # deployment injects one shared/persisted mapping.
+            raise SwarmError(ErrorCode.E_INPUT,
+                             "ForeignReceiver: a replay_store mapping is required "
+                             "(single-use replay protection must be shared/persisted by the deployment)")
         self._allowed = frozen
         self._capability = capability
         self._secrets = frozen_secrets
@@ -852,11 +874,29 @@ class ForeignReceiver:
         # admission once their deadline has passed; only authenticated
         # envelopes are ever inserted, so size is bounded by valid sends
         # within the deadline horizon).
-        # Replay store: per-instance by default. A deployment spanning
-        # restarts/replicas MUST inject a shared/persisted mapping here
-        # (same mapping object across instances) or a captured envelope
-        # replayed to a fresh receiver will re-execute.
-        self._seen_signatures: Any = replay_store if replay_store is not None else {}
+        # Replay store: required (validated above) — same mapping object
+        # across instances/restarts, or a captured envelope replayed to a
+        # fresh receiver would re-execute.
+        self._seen_signatures: Any = replay_store
+        self._preauth_tokens = float(PREAUTH_BURST_TOKENS)
+        self._preauth_last_refill = time.monotonic()
+        self._preauth_lock = threading.Lock()
+
+    def _consume_preauth_token(self) -> bool:
+        with self._preauth_lock:
+            now_t = time.monotonic()
+            elapsed = max(0.0, now_t - self._preauth_last_refill)
+            self._preauth_last_refill = now_t
+            self._preauth_tokens = min(float(PREAUTH_BURST_TOKENS),
+                                        self._preauth_tokens + elapsed * PREAUTH_REFILL_PER_S)
+            if self._preauth_tokens < 1.0:
+                return False
+            self._preauth_tokens -= 1.0
+            return True
+
+    def _refund_preauth_token(self) -> None:
+        with self._preauth_lock:
+            self._preauth_tokens = min(float(PREAUTH_BURST_TOKENS), self._preauth_tokens + 1.0)
 
     def _now(self) -> float:
         try:
@@ -877,10 +917,15 @@ class ForeignReceiver:
         daemon worker thread bounded by the deadline: on timeout the
         cancellation event handed to a three-parameter capability is set
         and ``E-TIMEOUT`` is raised promptly (a Python thread cannot be
-        force-killed, so an uncooperative capability may keep running —
-        therefore further ``receive`` calls are refused ``E-CAPACITY``
-        while a timed-out worker is still alive, so it cannot race later
-        dispatches). ``BaseException`` faults from the capability are
+        force-killed, so an uncooperative capability may keep running).
+        Further ``receive`` calls are refused ``E-CAPACITY`` while a
+        timed-out worker is alive and within ``abandon_grace_s`` of being
+        detached; after that grace the slot is abandoned (bounded by
+        ``max_abandoned_workers``) and the next dispatch may run
+        CONCURRENTLY with the abandoned zombie, which may still commit
+        side effects — the single-slot guarantee therefore does not hold
+        for a capability that never received, or ignores, cancellation.
+        ``BaseException`` faults from the capability are
         captured and propagated/mapped on the caller thread, never
         silently converted to a completed result.
         """
@@ -904,19 +949,30 @@ class ForeignReceiver:
             raise ForeignAuthError(_refusal) from None
         secret = self._secrets.get(source)
         known_pair = secret is not None and operation in self._allowed.get(source, frozenset())
-        effective_secret = secret if secret is not None else b"\x00" * 32
+        if not known_pair:
+            # Unknown/non-allowlisted pair: refuse cheaply with only a
+            # bounded dummy HMAC — never run deadline/bounds/freeze/
+            # canonical work for an unauthenticated caller.
+            dummy = hmac.new(b"\x00" * 32, b"foreign-dispatch-refusal", hashlib.sha256).digest()
+            hmac.compare_digest(dummy, dummy)
+            raise ForeignAuthError(_refusal)
+        if not self._consume_preauth_token():
+            dummy = hmac.new(secret, b"foreign-dispatch-refusal", hashlib.sha256).digest()
+            hmac.compare_digest(dummy, dummy)
+            raise ForeignAuthError(_refusal)
         try:
             deadline = _deadline_epoch(raw_deadline)
             _check_payload_bounds(raw_payload)
             payload = _freeze_json_like(raw_payload, "payload")
-            expected = hmac.new(effective_secret, _canonical_receive_message(source, operation, payload, deadline),
+            expected = hmac.new(secret, _canonical_receive_message(source, operation, payload, deadline),
                                 hashlib.sha256).hexdigest()
         except (ForeignEnvelopeError, RecursionError):
-            dummy = hmac.new(effective_secret, b"foreign-dispatch-refusal", hashlib.sha256).hexdigest()
+            dummy = hmac.new(secret, b"foreign-dispatch-refusal", hashlib.sha256).hexdigest()
             hmac.compare_digest(dummy, signature)
             raise ForeignAuthError(_refusal) from None
-        if not known_pair or not hmac.compare_digest(expected, signature):
+        if not hmac.compare_digest(expected, signature):
             raise ForeignAuthError(_refusal)
+        self._refund_preauth_token()
         now = self._now()
         if now > deadline:
             raise ForeignTimeoutError(
@@ -963,6 +1019,15 @@ class ForeignReceiver:
         # denial a single validly signed hang can cause.
         with self._worker_lock:
             self._abandoned_workers = {t for t in self._abandoned_workers if t.is_alive()}
+            # Replay check FIRST: refusing a seen signature must not
+            # mutate abandon accounting (adding the still-active worker
+            # to _abandoned_workers and then raising would double-count
+            # it on the next admission and brick the receiver).
+            for seen_sig, seen_deadline in list(self._seen_signatures.items()):
+                if seen_deadline < now:
+                    del self._seen_signatures[seen_sig]
+            if signature in self._seen_signatures:
+                raise ForeignAuthError(_refusal)
             active = self._active_worker
             if active is not None and (active.is_alive() or not self._active_detached):
                 abandoned = (
@@ -980,17 +1045,11 @@ class ForeignReceiver:
                                      "ForeignReceiver: abandoned worker capacity exhausted; "
                                      "refusing a concurrent dispatch that could race it")
                 self._abandoned_workers.add(active)
-            # Replay protection, checked+reserved atomically at admission:
-            # prune expired signatures, refuse a seen one, else consume it.
-            # The signature is retained until its deadline on EVERY path
-            # (success, error, timeout, BaseException): popped only on
-            # worker-start failure below (capability never ran). This
-            # makes single-use consistent and blocks verbatim replay.
-            for seen_sig, seen_deadline in list(self._seen_signatures.items()):
-                if seen_deadline < now:
-                    del self._seen_signatures[seen_sig]
-            if signature in self._seen_signatures:
-                raise ForeignAuthError(_refusal)
+            # Consume the signature atomically at admission (seen-check
+            # already done above, before any abandon mutation). Retained
+            # until its deadline on EVERY path (success, error, timeout,
+            # BaseException): popped only on worker-start failure below
+            # (capability never ran). Blocks verbatim replay.
             self._seen_signatures[signature] = float(deadline)
             self._active_worker = worker
             self._active_detached = False

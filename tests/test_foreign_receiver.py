@@ -34,6 +34,7 @@ class FixtureCapability:
 def _make(capability, *, allowed=None, clock=None, **kw) -> fd.ForeignReceiver:
     allowed = {"realm-host": {"lane.attach", "checkpoint.pair"}} if allowed is None else allowed
     secrets = kw.pop("secrets", {src: SECRET for src in allowed})
+    kw.setdefault("replay_store", {})
     return fd.ForeignReceiver(allowed=allowed, capability=capability, secrets=secrets,
                              clock=(lambda: NOW) if clock is None else clock, **kw)
 
@@ -693,3 +694,85 @@ def test_four_arg_capability_receives_idempotency_key():
     env = _envelope()
     assert recv.receive(env)["status"] == "completed"
     assert seen["key"] == env["signature"]
+
+
+# ---- Round-6 findings (F-54..F-57) ------------------------------------------
+
+def test_replay_refusal_does_not_consume_abandon_slot():
+    release = threading.Event()
+    calls = {"n": 0}
+    lock = threading.Lock()
+
+    def cap(op, payload, cancel):
+        with lock:
+            calls["n"] += 1
+            n = calls["n"]
+        if n == 2:
+            release.wait(5.0)
+        return {"ok": True}
+
+    recv = _make(cap, allowed={"realm-host": {"lane.attach"}}, clock=time.time)
+    try:
+        first = _envelope(payload={"lane": "a"}, deadline=time.time() + 30.0)
+        assert recv.receive(first)["status"] == "completed"
+        with pytest.raises(fd.ForeignTimeoutError):
+            recv.receive(_envelope(payload={"lane": "b"}, deadline=time.time() + 0.05))
+        time.sleep(0.7)  # past abandon grace, `first` signature still future-dated
+        with pytest.raises(fd.ForeignAuthError):
+            recv.receive(first)
+        fresh = _envelope(payload={"lane": "c"}, deadline=time.time() + 30.0)
+        assert recv.receive(fresh)["status"] == "completed"
+    finally:
+        release.set()
+
+
+def test_receiver_without_replay_store_refused_at_construction():
+    with pytest.raises(SwarmError) as ei:
+        fd.ForeignReceiver(allowed={"realm-host": {"lane.attach"}},
+                          capability=FixtureCapability(), secrets={"realm-host": SECRET},
+                          clock=lambda: NOW)
+    _assert_code(ei, ErrorCode.E_INPUT)
+
+
+def test_receive_docstring_does_not_promise_single_slot_after_abandon():
+    doc = fd.ForeignReceiver.receive.__doc__ or ""
+    assert "cannot race later dispatches" not in doc
+    assert "abandon_grace_s" in doc
+
+
+def test_unknown_source_skips_payload_freeze(monkeypatch):
+    freezes = {"n": 0}
+    real = fd._freeze_json_like
+
+    def counting(*args, **kwargs):
+        freezes["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(fd, "_freeze_json_like", counting)
+    cap = FixtureCapability()
+    with pytest.raises(fd.ForeignAuthError):
+        _receiver(cap).receive(_envelope(source="unknown-host",
+                                         payload={"big": "x" * 100_000,
+                                                  "items": list(range(9_000))}))
+    assert freezes["n"] == 0
+    assert cap.calls == []
+
+
+def test_bad_signature_burst_degrades_to_cheap_refusals(monkeypatch):
+    freezes = {"n": 0}
+    real = fd._freeze_json_like
+
+    def counting(*args, **kwargs):
+        freezes["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(fd, "_freeze_json_like", counting)
+    cap = FixtureCapability()
+    recv = _receiver(cap)
+    env = _envelope()
+    env["signature"] = "0" * 64
+    for _ in range(40):
+        with pytest.raises(fd.ForeignAuthError):
+            recv.receive(dict(env))
+    assert freezes["n"] < 40
+    assert cap.calls == []
