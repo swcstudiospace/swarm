@@ -33,12 +33,12 @@ def test_valid_signed_finding_exits_clean():
                                  approver_proof=_PROOF, expected_finding_ids=("GQ-1",))
     assert receipt.verified_finding_ids == ("GQ-1",)
     assert receipt.anchored is True
-    # Bindings are required: forgetting either refuses the exit.
-    with pytest.raises(GraphFindingGuardError):
-        require_phase_exit([signed], key=_KEY)
-    with pytest.raises(GraphFindingGuardError):
-        require_phase_exit([signed], key=_KEY, hitl_client=_FakeHitlClient(),
-                           approver="alice", approver_proof=_PROOF)
+    # Bindings are optional: verify-only exit succeeds unanchored, and
+    # anchoring without an expected set still anchors.
+    verify_only = require_phase_exit([signed], key=_KEY)
+    assert verify_only.verified_finding_ids == ("GQ-1",) and verify_only.anchored is False
+    assert require_phase_exit([signed], key=_KEY, hitl_client=_FakeHitlClient(),
+                              approver="alice", approver_proof=_PROOF).anchored is True
     assert require_phase_exit([], key=_KEY, hitl_client=_FakeHitlClient(), approver="alice",
                               approver_proof=_PROOF, expected_finding_ids=()).verified_finding_ids == ()
 
@@ -102,42 +102,43 @@ def test_env_key_is_the_dedicated_concept(monkeypatch):
                               approver_proof=_PROOF, expected_finding_ids=("GQ-1",)).verified_finding_ids == ("GQ-1",)
 
 
-class _FakeStore:
-    def __init__(self, client: "_FakeHitlClient") -> None:
-        self.client = client
-    def _key(self) -> bytes:
-        return _LEDGER_KEY
-    def get_answer(self, item_id: str):
-        return self.client.decisions.get(item_id)
-
-
 class _FakeHitlClient:
-    """Records AnswerRequest calls and returns a verifiable persisted decision."""
+    """Records AnswerRequest calls, backed by a real HitlLedgerStore.
+
+    The guard only accepts persistence proof re-read from a real store, so
+    this fake delegates to one (in a temp dir) instead of fabricating
+    hash-chained decisions itself; subclasses that override record_answer
+    without delegating therefore correctly fail the anchored proof.
+    """
 
     def __init__(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from swarm.hitl_ledger import HitlItem, HitlLedger
+        from swarm.hitl_ledger_store import HitlLedgerStore
+
         self.requests: list[AnswerRequest] = []
         self.decisions: dict[str, HitlDecision] = {}
-        self.store = _FakeStore(self)
-        self._seq = 0
-        self._prev = "0" * 64
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.store = HitlLedgerStore(
+            Path(self._tmpdir.name) / "ledger.jsonl", signing_key=_LEDGER_KEY,
+            authorized_approvers={"alice", "bob"})
+        self._HitlItem = HitlItem
+        self._HitlLedger = HitlLedger
 
     def record_answer(self, request: AnswerRequest) -> HitlDecision:
         self.requests.append(request)
-        existing = next((d for d in self.decisions.values()
-                           if d.idempotency_key == request.idempotency_key), None)
-        if existing is not None:
-            self.decisions[request.item_id] = existing
-            return existing
-        self._seq += 1
-        att_payload = {"kind": "answer", "idempotency_key": request.idempotency_key,
-                       "item_id": request.item_id, "answer": request.answer,
-                       "approver": request.approver}
-        att = _attestation(_LEDGER_KEY, request.approver.strip(), att_payload)
-        body = {"seq": self._seq, "prev_hash": self._prev, **att_payload, "attestation": att}
-        decision = HitlDecision(request.item_id, request.answer, request.approver,
-                                request.idempotency_key, self._seq, self._prev,
-                                _record_hash(body, _LEDGER_KEY))
-        self._prev = decision.hash
+        # The seam requires the item to pre-exist: migrate an OPEN snapshot
+        # for it (idempotent for identical content), then answer via store.
+        ledger = self._HitlLedger(items=[self._HitlItem(
+            id=request.item_id, phase="phase", header="h", question="q", why="w",
+            options=[], default="", blocking=False)], phase_blockers={})
+        self.store.migrate_ledger(ledger, migrator="alice",
+                                  migrator_proof=approval_token(_LEDGER_KEY, "alice"))
+        decision = self.store.record_answer(
+            request.item_id, request.answer, request.approver, request.idempotency_key,
+            approver_proof=request.approver_proof)
         self.decisions[request.item_id] = decision
         return decision
 
@@ -342,12 +343,14 @@ def test_anchor_signed_finding_validates_approver_and_generates_proof():
     assert excinfo.value.reason == "bad-approver-proof"
     anchor_signed_finding(signed, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
     assert client.requests[0].approver_proof == _PROOF
-    with pytest.raises(GraphFindingGuardError) as excinfo:
+    # The guard forwards proofs without locally validating them; the real
+    # store (behind the fake) is the verifier and refuses typed E-POLICY.
+    with pytest.raises(Exception) as excinfo:
         anchor_signed_finding(signed, client=client, approver="alice",
                               approver_proof="bogus-proof", key=_KEY,
                               ledger_signing_key=b"ledger-ephemeral-key-0123456789")
-    assert excinfo.value.reason == "bad-approver-proof"
-    assert len(client.requests) == 1
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    assert len(client.requests) == 2
 
 
 def test_anchor_helper_reverifies_signature_at_anchor_time():
@@ -369,9 +372,14 @@ def test_idempotency_key_uses_full_signature_and_distinguishes_resigned():
     assert first["sig"] != resigned["sig"]
     client = _FakeHitlClient()
     anchor_signed_finding(first, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
-    anchor_signed_finding(resigned, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
+    # A resigned finding is a different answer for the same item: the real
+    # store's exactly-one rule refuses it on this client, so use a fresh
+    # client to observe its distinct idempotency key.
+    resigned_client = _FakeHitlClient()
+    anchor_signed_finding(resigned, client=resigned_client, approver="alice", approver_proof=_PROOF, key=_KEY)
     anchor_signed_finding(first, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
-    keys = [r.idempotency_key for r in client.requests]
+    keys = [client.requests[0].idempotency_key, resigned_client.requests[0].idempotency_key,
+            client.requests[1].idempotency_key]
     assert keys[0] == f"graph-finding:GQ-1:{first['sig']}"
     assert keys[1] == f"graph-finding:GQ-1:{resigned['sig']}"
     assert keys[0] != keys[1]

@@ -1,0 +1,356 @@
+{
+  "briefHash": "21afb5dcbfabdef7cb52613d2f8e8860d5040d6c1350d75fddd8a793f03ce040",
+  "verdict": {
+    "briefHash": "21afb5dcbfabdef7cb52613d2f8e8860d5040d6c1350d75fddd8a793f03ce040",
+    "repo": "swcstudiospace/swarm",
+    "pr": 202,
+    "headSha": "be411b53bda1824c82fac08cd722c8ebcee9c3b6",
+    "round": 3,
+    "score": {
+      "score": 2,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 2,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 202,
+        "headSha": "be411b53bda1824c82fac08cd722c8ebcee9c3b6",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/graph_finding_guard.py _ledger_key_bytes/_anchor_verified_finding/_record_anchors_finding: when the client has no store and no explicit ledger_signing_key is passed, _ledger_key_bytes returns No",
+        "body": "swarm/graph_finding_guard.py _ledger_key_bytes/_anchor_verified_finding/_record_anchors_finding: when the client has no store and no explicit ledger_signing_key is passed, _ledger_key_bytes returns None (it never consults SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY itself, contrary to its docstring), so any non-empty approver_proof is accepted locally; and when the client also exposes no get_answer read-back, _record_anchors_finding accepts a client-fabricated outcome with matching answer/idempotency_key, a positive seq and arbitrary hex64 prev_hash/hash without hash/attestation recomputation or a persistence check, so a stub/transport client can obtain anchored=True with no ledger record and no valid approver token.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 202,
+        "headSha": "be411b53bda1824c82fac08cd722c8ebcee9c3b6",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/hitl_ledger_store.py _proof_matches (used by record_answer/migrate_ledger): the provided proof is stripped and UTF-8 encoded with only TypeError caught, and record_answer never encodable-checks ",
+        "body": "swarm/hitl_ledger_store.py _proof_matches (used by record_answer/migrate_ledger): the provided proof is stripped and UTF-8 encoded with only TypeError caught, and record_answer never encodable-checks approver_proof, so a proof string containing lone surrogates raises UnicodeEncodeError instead of the typed E-POLICY refusal; the same uncaught encode path exists via approval_token for surrogate approver strings in swarm/graph_finding_guard.py _anchor_verified_finding, where only TypeError is caught around the token comparison.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 202,
+        "headSha": "be411b53bda1824c82fac08cd722c8ebcee9c3b6",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_finding_guard.py"
+        },
+        "title": "require_phase_exit can return anchored=True for a finding never persisted in HitlLedgerStore when the caller supplies a keyless fake HITL client: _ledger_key_bytes returns None without a .store/explic",
+        "body": "require_phase_exit can return anchored=True for a finding never persisted in HitlLedgerStore when the caller supplies a keyless fake HITL client: _ledger_key_bytes returns None without a .store/explicit key, _anchor_verified_finding then accepts any non-empty approver_proof, and _record_anchors_finding skips record-hash/attestation recomputation when ledger_key is None and skips the persisted get_answer check when the client exposes none, accepting any fabricated seq/prev_hash/hash with the right answer/idempotency fields. Combined with caller-supplied expected_finding_ids/phase/repository bindings, a worker-controlled invocation can present only benign self-signed findings and a self-declared complete set.\n\nChain: 1) Attacker/worker with access to SWARM_GRAPH_FINDING_KEY (sign_finding resolves it from env) signs only a benign finding and suppresses critical findings. 2) Attacker calls require_phase_exit with expected_finding_ids set to just the benign id, matching phase/repository, and hitl_client=fake client with no .store and no get_answer. 3) Guard resolves ledger_key=None, so any non-empty approver_proof string passes to the fake. 4) Fake record_answer returns a fabricated HitlDecision-like object with answer=sig:<sig>, idempotency_key=graph-finding:<id>:<sig>, seq>=1 and arbitrary 64-hex prev_hash/hash (and arbitrary hex attestation if present); with ledger_key=None _record_anchors_finding does not recompute _record_hash/_attestation and with no get_answer does not verify persistence. 5) require_phase_exit returns PhaseExitReceipt(anchored=True). 6) Downstream trusting the receipt admits the phase with critical findings dropped and no ledger record exists for auditors to detect the omission.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in swarm/hitl_ledger_store.py: real HitlDecision/HitlRecord hashes and attestations are HMACs under the store key (_record_hash/_attestation in _append_locked/_validate_record) and get_answer/ledger_view are the persisted winners, neither of which the keyless fake path ever consults.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 202,
+        "headSha": "be411b53bda1824c82fac08cd722c8ebcee9c3b6",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_finding_guard.py"
+        },
+        "title": "The approver proof forwarded through the anchoring seam is a permanent, item-unbound credential: approval_token(signing_key, approver) is HMAC over only {approver, purpose} with no item, answer, findi",
+        "body": "The approver proof forwarded through the anchoring seam is a permanent, item-unbound credential: approval_token(signing_key, approver) is HMAC over only {approver, purpose} with no item, answer, finding, nonce or expiry binding, and _anchor_verified_finding places the caller-presented proof into AnswerRequest.approver_proof handed to whatever duck-typed client/transport was supplied. Anyone who observes/captures that AnswerRequest (malicious or compromised transport/client that legitimately receives it during anchoring) can replay the same token as approver_proof to HitlLedgerStore.record_answer for arbitrary items or as migrator_proof to migrate_ledger, because both verify the identical approval_token construction.\n\nChain: 1) Legitimate anchoring calls anchor_signed_finding/require_phase_exit with a victim allowlisted approver and valid approver_proof; guard forwards AnswerRequest(approver_proof=proof) to the supplied client/transport. 2) Attacker operating or compromising that client/transport (or reading stored request objects/logs) captures the deterministic proof. 3) Attacker replays it directly to HitlLedgerStore.record_answer for an arbitrary known itemId/answer, or to migrate_ledger as migrator_proof with a crafted ledger whose items are ANSWERED. 4) Store checks _proof_matches(proof, approval_token(self._key(), actor)) which passes for any item/answer/migration, and record attestations are derived from that same token, so forged records validate on read. 5) ledger_view/get_answer surface the forged ANSWERED records as winners, admitting HITL/phase-gated work the real approver never approved for those items.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in swarm/hitl_ledger_store.py: approval_token() hashes only {approver, purpose}, and both record_answer and migrate_ledger accept that same token via _proof_matches against approval_token(self._key(), approver/migrator), with _attestation derived from it.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 7 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 4 confidence 0.8"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798043142646,
+    "signature": "f0c5877a839fa076206b416a1aacaa7560cb6dfa2ef193a3cf229525b5b14202"
+  },
+  "panelScore": {
+    "score": 2,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 10,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (8 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/graph_finding_guard.py|security|The approver proof forwarded through the anchoring seam is a permanent, item-unbound credential: approval_token(signing_",
+      "swarm/graph_finding_guard.py|security|require_phase_exit can return anchored=True for a finding never persisted in HitlLedgerStore when the caller supplies a ",
+      "|correctness|swarm/graph_finding_guard.py _ledger_key_bytes/_anchor_verified_finding/_record_anchors_finding: when the client has no ",
+      "|correctness|swarm/hitl_ledger_store.py _proof_matches (used by record_answer/migrate_ledger): the provided proof is stripped and UTF"
+    ],
+    "incumbentOnly": [
+      ".muse-review-artifacts/shadow-1.json|pattern-consistency|Committed .muse-review-artifacts/shadow-1.json and shadow-2.json embed prior review verdicts for PRs 164/157 rewritten t",
+      "scripts/ts/orch_scorecard_v2.ts|runtime|scripts/ts/orch_scorecard_v2.ts catches all errors and exits 2 with E-DEP, and coerces any non-integer passthrough retur",
+      "swarm/graph_finding_guard.py|correctness|In require_phase_exit, _anchor_verified_finding is called per finding (which already calls _record_anchors_finding with ",
+      "swarm/graph_finding_guard.py|correctness|_ledger_key_bytes: when client has a store attribute, it requires store._key() and fail-closes on any exception; when cl",
+      "swarm/graph_finding_guard.py|correctness|require_phase_exit now unconditionally requires expected_finding_ids and hitl_client, raising E_INPUT if either is omitt",
+      "swarm/graph_finding_guard.py|security|_anchor_verified_finding requires a caller-supplied approver_proof but does not authenticate the approver, and when the ",
+      "swarm/graph_finding_guard.py|security|_record_anchors_finding trusts fields on the object returned by client.record_answer plus an optional get_answer re-read",
+      "swarm/graph_finding_guard.py|security|require_phase_exit/anchor_signed_finding accept any duck-typed hitl_client. When the client has no .store attribute, _le",
+      "swarm/hitl_ledger_store.py|correctness|HitlLedgerStore._check_anchor_locked: for records==[] and no anchor/genesis/pending, it raises E-CONTRACT ('rollback to ",
+      "swarm/hitl_ledger_store.py|correctness|HitlLedgerStore.record_answer: idempotency replay and answer-winner returns check item_id/answer/approver equality and r",
+      "swarm/hitl_ledger_store.py|correctness|migrate_ledger validates ids with `not i.strip()` (via invalid_ids any(not isinstance or not i.strip())), but snapshot _",
+      "swarm/hitl_ledger_store.py|runtime|HitlLedgerStore._recover_pending_locked truncates the data file to obj['start'] on torn-write recovery without re-valida",
+      "swarm/hitl_ledger_store.py|security|approval_token(signing_key, approver) is an HMAC over only {approver, purpose:'hitl-approval-token'} — no item, answer, ",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time weakens the original absolute <3.0s bound to t_big <10.0s and t_big <"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-202-be411b53bda1",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

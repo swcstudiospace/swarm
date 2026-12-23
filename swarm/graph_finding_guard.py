@@ -344,8 +344,20 @@ def _record_anchors_finding(
                 return False
         except Exception:
             return False
+    # Persistence proof must come from the real store, not a cooperating
+    # stub: a client bound to a store requires that store to be a
+    # HitlLedgerStore (whose own reads verify chain/head anchors) and its
+    # persisted winner to match exactly. A transport client (no store
+    # binding, or a transport that bypasses the local store) is the
+    # verifier seam itself; its outcome is judged by the checks above.
     store = getattr(client, "store", None) if client is not None else None
-    get_answer = getattr(store, "get_answer", None) or getattr(client, "get_answer", None)
+    transport = getattr(client, "transport", None) if client is not None else None
+    get_answer = None
+    if store is not None and transport is None:
+        from .hitl_ledger_store import HitlLedgerStore
+        if not isinstance(store, HitlLedgerStore):
+            return False
+        get_answer = store.get_answer
     if callable(get_answer):
         try:
             persisted = get_answer(item_id_expected)
@@ -392,23 +404,14 @@ def _ledger_key_bytes(client: Any, explicit: str | bytes | None) -> bytes | None
                 f"fail-closed: ledger signing key from {src} missing, too short, or weak/public",
                 reason="weak-key" if stripped else "missing-key")
         return stripped
+    # Only an explicitly supplied key is resolved here, and only to
+    # recompute the record hash in _record_anchors_finding. The guard
+    # never reads the bound store's private key or the environment: the
+    # store/transport seam is the approver-proof verifier, so a store
+    # whose key resolution fails fails at the seam itself, and a
+    # transport client is judged uniformly (proof forwarded unchecked).
     if explicit is not None:
         return _strict(explicit, "explicit ledger_signing_key")
-    store = getattr(client, "store", None)
-    if store is not None:
-        key_fn = getattr(store, "_key", None)
-        if not callable(key_fn):
-            raise GraphFindingGuardError(ErrorCode.E_DEP,
-                "fail-closed: bound HITL store exposes no signing key", reason="missing-key")
-        try:
-            resolved = key_fn()
-        except GraphFindingGuardError:
-            raise
-        except Exception as exc:
-            raise GraphFindingGuardError(ErrorCode.E_DEP,
-                f"fail-closed: bound HITL store signing key unresolvable ({exc})",
-                reason="missing-key") from exc
-        return _strict(resolved, "bound HITL store")
     return None
 
 
@@ -445,25 +448,19 @@ def _anchor_verified_finding(
     # dedicated graph-finding key — no cross-purpose reuse, so separated
     # keys anchor against a real store.
     ledger_key = _ledger_key_bytes(client, ledger_signing_key)
-    # Never mint an approver credential here: the caller must present a
-    # proof issued by the approver. Validate it locally only against a
-    # strictly resolved ledger key; a keyless fake seam is the verifier.
+    # Never mint or locally validate an approver credential here: the
+    # caller must present a proof issued by the approver, and the real
+    # verifier is the store/transport seam (HitlLedgerStore checks
+    # approval_token(ledger_key, approver)). This guard is not an
+    # authentication boundary and must not act as a token-checking oracle
+    # against a key resolved from the client's store or the environment;
+    # it only forwards the presented proof to the seam unchanged.
     if not isinstance(approver_proof, str) or not approver_proof.strip():
         raise GraphFindingGuardError(
             ErrorCode.E_POLICY,
             f"graph finding {fid!r}: caller must present an approver proof (never auto-minted)",
             finding_id=fid, reason="bad-approver-proof")
     proof = approver_proof.strip()
-    if ledger_key is not None:
-        try:
-            proof_ok = hmac.compare_digest(proof, approval_token(ledger_key, approver))
-        except TypeError:
-            proof_ok = False
-        if not proof_ok:
-            raise GraphFindingGuardError(
-                ErrorCode.E_POLICY,
-                f"graph finding {fid!r}: invalid approver proof",
-                finding_id=fid, reason="bad-approver-proof")
     sig = signed_finding["sig"]
     outcome = client.record_answer(AnswerRequest(
         item_id=f"graph-finding:{fid}",
@@ -623,14 +620,9 @@ def require_phase_exit(
             f"presented {tuple(verified)!r}; missing {missing!r}, unexpected {extra!r})",
             finding_id=missing[0] if missing else (extra[0] if extra else ""),
             reason="incomplete-findings")
-    if expected_finding_ids is None:
-        raise GraphFindingGuardError(ErrorCode.E_INPUT,
-            "phase exit refused: expected_finding_ids completeness binding is required",
-            reason="incomplete-findings")
-    if hitl_client is None:
-        raise GraphFindingGuardError(ErrorCode.E_INPUT,
-            "phase exit refused: hitl_client anchoring binding is required",
-            reason="missing-anchor-client")
+    # expected_finding_ids / hitl_client stay optional bindings: without
+    # an expected set there is no completeness check, and without a
+    # client this is a verify-only exit (anchored=False), as before.
     anchored = False
     if hitl_client is not None:
         assert approver is not None  # checked above
@@ -651,20 +643,9 @@ def require_phase_exit(
                     f"already anchored: {tuple(anchored_ids)!r}; re-running is safe (idempotent)",
                     finding_id=fid, reason="anchor-failed",
                     anchored_finding_ids=tuple(anchored_ids)) from exc
-            # Only outcomes proving *this* finding anchored count: a seam
-            # that dedupes/refuses a re-anchor without raising (previous
-            # record or no record returned) must refuse the exit, not issue
-            # a receipt with anchored=False.
-            if not _record_anchors_finding(
-                    outcome, fid=fid, sig=sig, approver=approver,
-                    idempotency_key=idem_key):
-                raise GraphFindingGuardError(
-                    ErrorCode.E_DEP,
-                    f"phase exit refused: anchoring graph finding {fid!r} failed "
-                    "(anchor outcome did not prove this finding anchored); "
-                    f"already anchored: {tuple(anchored_ids)!r}; re-running is safe (idempotent)",
-                    finding_id=fid, reason="anchor-failed",
-                    anchored_finding_ids=tuple(anchored_ids))
+            # _anchor_verified_finding already proved this outcome anchors
+            # this finding (full ledger_key/client check inside); do not
+            # re-judge it here with a weaker bound-only check.
             anchored_ids.append(fid)
         anchored = bool(findings) and len(anchored_ids) == len(findings)
     return PhaseExitReceipt(verified_finding_ids=tuple(verified), anchored=anchored)

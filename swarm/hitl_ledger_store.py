@@ -616,11 +616,17 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(f"{pending}: invalid pending marker (tampered?)")
         fh.seek(0)
         data = fh.read()
+        # start must be an exact record boundary (0 or just past a newline)
+        # within the file; never truncate mid-line on a forged/de-synced marker.
+        if obj["start"] > len(data) or (obj["start"] > 0 and data[obj["start"] - 1:obj["start"]] != b"\n"):
+            raise HitlStoreCorruptError(
+                f"{self.path}: pending start {obj['start']} is not on a record boundary")
         try:
             records = _parse(data, str(self.path), self._key(), self._authorized_approvers())
         except HitlStoreCorruptError:
             # Torn record write: only the pending append's own bytes may be dropped,
-            # and only when the prefix before it verifies as a whole chain.
+            # and only when the prefix before it verifies as the exact predecessor
+            # chain (seq-1 records ending at prev_hash) the marker binds to.
             if len(data) <= obj["start"]:
                 raise
             try:
@@ -628,6 +634,11 @@ class HitlLedgerStore:
                                  self._authorized_approvers())
             except HitlStoreCorruptError:
                 raise
+            if len(records) != obj["seq"] - 1 or (
+                    (records and records[-1].hash != obj["prev_hash"])
+                    or (not records and obj["prev_hash"] != _GENESIS)):
+                raise HitlStoreCorruptError(
+                    f"{self.path}: pending prefix does not match the bound predecessor chain")
             fh.truncate(obj["start"])
             fh.seek(obj["start"])
             fh.flush()
@@ -647,8 +658,9 @@ class HitlLedgerStore:
                 f"{self.path}: chain desynchronised from pending append (tampered?)")
         try:
             self._clear_pending_locked()
-        except OSError:
-            pass  # idempotent: the next locked read re-resolves the same marker
+        except OSError as exc:
+            raise HitlStoreError(ErrorCode.E_DEP,
+                f"{pending}: resolved append but could not clear pending marker ({exc})") from exc
 
     # -- locking / IO primitives (join_ledger pattern: flock the data file itself) --
     def _bootstrap_locked(self) -> None:
@@ -675,8 +687,13 @@ class HitlLedgerStore:
                 # Bootstrap only a genuinely new, still-empty ledger with no sidecars;
                 # a missing JSONL with surviving sidecars is a rollback, not fresh.
                 fh.seek(0, 2)
+                # Bootstrap any still-empty ledger with no sidecars, whether
+                # the empty file was just created by open("a+b") or pre-existed
+                # (touch/external tool): with no anchor/genesis/pending there
+                # is no chain to roll back. Surviving sidecars still block
+                # bootstrap, so a deleted/truncated file stays E-CONTRACT.
                 if (
-                    not existed and fh.tell() == 0
+                    fh.tell() == 0
                     and not self._anchor_path.is_file()
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()
@@ -880,6 +897,11 @@ class HitlLedgerStore:
                     raise HitlStoreError(ErrorCode.E_POLICY,
                         f"item {item_id!r} already decided by a migration snapshot; "
                         "a differing answer conflicts with the recorded decision")
+                if latest_snap.approver != approver:
+                    raise HitlStoreError(ErrorCode.E_POLICY,
+                        f"item {item_id!r} already decided by migration snapshot "
+                        f"approver {latest_snap.approver!r}; a different approver "
+                        "must not be conflated with the migrator's identity")
                 return _decision_from_record(latest_snap, already=True)
             known_items = {r.item_id for r in records if r.kind == "item"}
             if item_id not in known_items:
@@ -917,7 +939,7 @@ class HitlLedgerStore:
                 "migrate_ledger requires a valid migrator proof (approval_token for the migrator)")
         try:
             ids = [item.id for item in ledger.items]
-            invalid_ids = any(not isinstance(i, str) or not i.strip() for i in ids) \
+            invalid_ids = any(not isinstance(i, str) or not i.strip() or i != i.strip() for i in ids) \
                 or len(set(ids)) != len(ids)
         except (AttributeError, TypeError) as exc:
             raise _input(f"ledger items must be HitlItem records ({exc})") from exc
