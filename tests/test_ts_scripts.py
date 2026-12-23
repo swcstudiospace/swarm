@@ -45,6 +45,11 @@ def test_orch_scorecard_v2_twin_and_python_target_exist():
     assert 'passthrough("orch_scorecard_v2")' in twin
 
 
+def test_orch_scorecard_v2_twin_passthrough_target_text_unconditional():
+    twin = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
+    assert 'passthrough("orch_scorecard_v2")' in twin
+
+
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
 def test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed(tmp_path):
     twin_run = subprocess.run(

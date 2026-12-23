@@ -1,38 +1,147 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "c000f21217c59622f56fc909b07a55f6de11ae3fdeae0accce8491501cf7dd16",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "c000f21217c59622f56fc909b07a55f6de11ae3fdeae0accce8491501cf7dd16",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 193,
+    "headSha": "7a307a392494860a1d0df6246ba4ede13a23107d",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 0,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
-      "openMinors": 0,
+      "openMajors": 4,
+      "openMinors": 2,
       "openNits": 0,
-      "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 1,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "7a307a392494860a1d0df6246ba4ede13a23107d",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/graph_library.py _ensure_similarity_unmutated: final `current_band != band or request.limit != limit` is outside the try block with no type check, unlike list_priors/history. A transport that le",
+        "body": "swarm/graph_library.py _ensure_similarity_unmutated: final `current_band != band or request.limit != limit` is outside the try block with no type check, unlike list_priors/history. A transport that leaves mix/band unchanged and sets cloned.limit (or size_band elements) to an object whose __eq__/__ne__ raises makes PriorGraphClient.similarity/find_nearest raise a bare exception instead of PriorGraphRecordError/E-CONTRACT.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "7a307a392494860a1d0df6246ba4ede13a23107d",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/graph_library.py PriorGraphClient.history: transport-controlled response source is checked with unwrapped `source.strip()` and `source != requested_source`, and per-shape `shape.source != reques",
+        "body": "swarm/graph_library.py PriorGraphClient.history: transport-controlled response source is checked with unwrapped `source.strip()` and `source != requested_source`, and per-shape `shape.source != requested_source` uses a retained str-subclass source. A forged str-subclass source with raising strip/__ne__ escapes as a bare exception instead of PriorGraphRecordError/E-CONTRACT, unlike the wrapped request-mutation check above it.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "7a307a392494860a1d0df6246ba4ede13a23107d",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/graph_library.py _validate_shape_strict: the (TypeError, ValueError, AttributeError) handler builds PriorGraphRecordError with f-string formatting of {exc}, invoking exc.__str__ on a transport-t",
+        "body": "swarm/graph_library.py _validate_shape_strict: the (TypeError, ValueError, AttributeError) handler builds PriorGraphRecordError with f-string formatting of {exc}, invoking exc.__str__ on a transport-triggered exception. A forged shape raising an exception subclass with raising __str__ (e.g. via dict() keys()) replaces the typed refusal with a bare exception; adjacent handlers correctly use type(exc).__name__.",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "7a307a392494860a1d0df6246ba4ede13a23107d",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "scripts/ts/orch_scorecard_v2.ts: static import of ./passthrough.ts is outside try/catch, so a missing/broken module crashes before the fail-closed E-DEP JSON handler; inside catch, String(err) is unco",
+        "body": "scripts/ts/orch_scorecard_v2.ts: static import of ./passthrough.ts is outside try/catch, so a missing/broken module crashes before the fail-closed E-DEP JSON handler; inside catch, String(err) is unconditional and throws for thrown values with missing/throwing toString (e.g. null-prototype objects), escaping the handler instead of process.exit(2).",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "7a307a392494860a1d0df6246ba4ede13a23107d",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "PriorGraphClient.similarity's post-transport mutation defense does not cover its final limit comparison: _ensure_similarity_unmutated extracts current_band and computes mutated inside try/except conve",
+        "body": "PriorGraphClient.similarity's post-transport mutation defense does not cover its final limit comparison: _ensure_similarity_unmutated extracts current_band and computes mutated inside try/except converting failures to PriorGraphRecordError, but the concluding `request.limit != limit` check sits outside the try with no type check. A transport that leaves mix and band untouched and sets only cloned.limit to an int-subclass whose __eq__/__ne__ raises therefore escapes as a bare exception instead of the typed PriorGraphRecordError/E-CONTRACT, crashing callers that handle only the documented SwarmError contract.\n\nChain: 1. Caller builds a valid PriorGraphSimilarityRequest; PriorGraphClient.similarity snapshots (mix, band, limit) via _snapshot_similarity_checked and hands the transport a clone. 2. Malicious/broken transport leaves archetype_mix/_validated_mix and size_band unchanged so every guarded check in _ensure_similarity_unmutated passes, and sets only object.__setattr__(cloned, 'limit', EvilEq) where EvilEq is an int subclass whose __ne__/__eq__ raises RuntimeError. 3. The guarded try block passes and mutated is False, current_band equals the snapshot band. 4. Execution reaches the unwrapped final line and evaluating request.limit != limit invokes attacker-controlled equality code, raising bare RuntimeError outside the except block. 5. The bare exception escapes PriorGraphClient.similarity instead of PriorGraphRecordError/E-CONTRACT, bypassing SwarmError-only handling despite the clone/mutation defense.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: sibling list_priors/history mutation checks in the same diff type-check and compare limit/source inside try/except with short-circuit on type mismatch, while _ensure_similarity_unmutated performs its final limit comparison outside its try block with no type check\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "7a307a392494860a1d0df6246ba4ede13a23107d",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "PriorGraphClient.history guards the cloned request source comparison but not the transport-controlled response source validation: after the guarded mutation check, it calls source.strip() and source !",
+        "body": "PriorGraphClient.history guards the cloned request source comparison but not the transport-controlled response source validation: after the guarded mutation check, it calls source.strip() and source != requested_source unwrapped. A str-subclass response source whose strip() or __eq__/__ne__ raises escapes as a bare exception instead of PriorGraphRecordError/E-CONTRACT even though isinstance(source, str) passes.\n\nChain: 1. Caller requests PriorGraphHistoryRequest for a valid source; the client passes a clone to transport.history and the transport leaves cloned.source untouched, so the wrapped type-and-equality mutation check passes. 2. Transport returns PriorGraphHistoryResponse(source=EvilStr(...), shapes=...) where EvilStr subclasses str (passing the isinstance check) but overrides strip() or __ne__ to raise RuntimeError. 3. Client reaches `not source.strip()` (or, if strip is benign, `source != requested_source`) with no try/except, invoking attacker-controlled string methods. 4. The bare RuntimeError propagates out of PriorGraphClient.history instead of the typed PriorGraphRecordError/E-CONTRACT that malformed plain-string sources produce, crashing a caller that reasonably handles only SwarmError.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: the cloned-request mutation check directly above wraps type/eq comparison of cloned.source in try/except converting any exception to PriorGraphRecordError, while the response-source strip and inequality checks immediately below have no equivalent guard\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "4 parts across 20 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 3 confidence 0.8"
       },
       {
         "stage": "claude",
@@ -42,7 +151,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "2 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +161,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (20 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,33 +270,31 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798058358063,
+    "signature": "a8a3751e21d0b93de3362ac10503f0e17d026d70054a8a9b8b746167ea79616a"
   },
   "panelScore": {
-    "score": 4,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 0,
+    "openMajors": 4,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 1,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 1,
+    "openMajors": 2,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,19 +312,31 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (20 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/graph_library.py|security|PriorGraphClient.history guards the cloned request source comparison but not the transport-controlled response source va",
+      "swarm/graph_library.py|security|PriorGraphClient.similarity's post-transport mutation defense does not cover its final limit comparison: _ensure_similar",
+      "|correctness|scripts/ts/orch_scorecard_v2.ts: static import of ./passthrough.ts is outside try/catch, so a missing/broken module cras",
+      "|correctness|swarm/graph_library.py PriorGraphClient.history: transport-controlled response source is checked with unwrapped `source.",
+      "|correctness|swarm/graph_library.py _ensure_similarity_unmutated: final `current_band != band or request.limit != limit` is outside t",
+      "|correctness|swarm/graph_library.py _validate_shape_strict: the (TypeError, ValueError, AttributeError) handler builds PriorGraphReco"
+    ],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      "scripts/ts/orch_scorecard_v2.ts|runtime|orch_scorecard_v2.ts catch handler calls String(err) unconditionally; String() can itself throw for thrown values with t",
+      "swarm/graph_library.py|correctness|PriorGraphClient.history validates transport response source with unwrapped `not source.strip()` and `source != requeste",
+      "swarm/graph_library.py|correctness|_ensure_similarity_unmutated performs final `current_band != band or request.limit != limit` outside its try block with ",
+      "swarm/graph_library.py|security|PriorGraphClient._validated_ranked enforces transport ranking by comparing exact_keys built from _shape_sort_key(validat",
+      "swarm/graph_library.py|security|PriorGraphClient.history re-validates the transport response using polymorphic != on transport-controlled strings, while",
+      "tests/test_ts_scripts.py|test-quality|New twin-text test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text a"
     ]
   },
   "perLens": [
@@ -230,9 +349,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 4,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -244,9 +363,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 2,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -258,7 +377,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-193-7a307a392494",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

@@ -1035,11 +1035,23 @@ def _ensure_similarity_unmutated(
             mutated = stored != mix or (plain is not None and plain != mix)
         else:
             mutated = _normalize_mix(request.archetype_mix) != mix
+        # Exact-type checks short-circuit before ==/!=, so a forged
+        # subclass with raising comparisons is never invoked; any
+        # raising comparison on a same-type value is caught below.
+        current_limit = request.limit
+        mutated = (
+            mutated
+            or type(current_band[0]) is not type(band[0])
+            or type(current_band[1]) is not type(band[1])
+            or current_band != band
+            or type(current_limit) is not type(limit)
+            or current_limit != limit
+        )
     except Exception as exc:
         raise PriorGraphRecordError(
             f"similarity: transport mutated the request: {type(exc).__name__}"
         ) from exc
-    if mutated or current_band != band or request.limit != limit:
+    if mutated:
         raise PriorGraphRecordError("similarity: transport mutated the request")
 
 
@@ -1266,13 +1278,21 @@ class PriorGraphClient:
             raise PriorGraphRecordError("history: transport mutated the request") from exc
         if mutated:
             raise PriorGraphRecordError("history: transport mutated the request")
-        source = getattr(response, "source", None)
-        if not isinstance(source, str) or not source.strip():
-            raise PriorGraphRecordError(f"history: transport returned malformed source {_safe_repr(source)}")
-        if source != requested_source:
+        source = None
+        try:
+            source = getattr(response, "source", None)
+            if not isinstance(source, str) or not source.strip():
+                raise PriorGraphRecordError(f"history: transport returned malformed source {_safe_repr(source)}")
+            if source != requested_source:
+                raise PriorGraphRecordError(
+                    f"history: transport returned source {_safe_repr(source)} for request source {_safe_repr(requested_source)}"
+                )
+        except PriorGraphRecordError:
+            raise
+        except Exception as exc:
             raise PriorGraphRecordError(
-                f"history: transport returned source {_safe_repr(source)} for request source {_safe_repr(requested_source)}"
-            )
+                f"history: transport returned malformed source {_safe_repr(source)}"
+            ) from exc
         # PriorGraphHistoryRequest has no limit field, so limit=None caps
         # at _MAX_TRANSPORT_ITEMS: exactly that many shapes is accepted,
         # one more is refused loudly by _materialize (never truncated).
