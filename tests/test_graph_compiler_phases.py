@@ -55,6 +55,16 @@ def test_compile_yields_verdict_bearing_phases():
     assert phases[1]["depends_on"] == ["n1"]
 
 
+def test_native_node_id_and_step_id_kinds_resolve():
+    for key in ("node_id", "step_id"):
+        record = compile_graph([{key: "a", "kind": "critique"}])
+        assert record["phases"][0]["kind"] == "critique"
+        assert record["phases"][0]["phase_kind"] == "verification"
+    with pytest.raises(SwarmError) as ei:
+        compile_graph([{"node_id": "a", "kind": "explore"}])
+    assert "graph-unknown-node-kind" in str(ei.value) and "a" in str(ei.value)
+
+
 def test_unknown_kind_refused_loudly():
     doc = {"nodes": [{"id": "n1", "kind": "explore", "depends_on": []}]}
     with pytest.raises(SwarmError) as ei:
@@ -118,9 +128,16 @@ def test_digest_binds_phases_graph_id_origin_and_coerced_ids():
     # pre-existing plan records/corpus citations still recompute for
     # verifiers that never dispatch on compiler_version.
     v1 = hashlib.sha256(json.dumps(
-        {"nodes": [{"id": "1", "depends_on": []}]}, sort_keys=True, separators=(",", ":")
+        [{"id": "1", "depends_on": []}], sort_keys=True, separators=(",", ":")
     ).encode("utf-8")).hexdigest()
     assert base["digest"] == v1 == _digest_v1([{"id": "1", "depends_on": []}])
+    # Legacy order is preserved (no sorting): deps in view order digest as-is.
+    ordered = compile_graph([{"id": "a"}, {"id": "c"}, {"id": "b", "depends_on": ["c", "a"]}])
+    legacy = hashlib.sha256(json.dumps(
+        [{"id": "a", "depends_on": []}, {"id": "c", "depends_on": []},
+         {"id": "b", "depends_on": ["c", "a"]}], sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
+    assert ordered["digest"] == legacy
     assert base["digest"] == compile_graph([{"id": 1}], origin="ultrathink")["digest"]
     assert base["digest"] == compile_graph(
         [{"id": 1, "kind": "critique"}], origin="swarm"

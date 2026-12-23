@@ -1,0 +1,286 @@
+{
+  "briefHash": "ebb9b9ab1d04721eb87b526ab41764fb13244d97bca70e78ea5a97a77f4ef09f",
+  "verdict": {
+    "briefHash": "ebb9b9ab1d04721eb87b526ab41764fb13244d97bca70e78ea5a97a77f4ef09f",
+    "repo": "swcstudiospace/swarm",
+    "pr": 196,
+    "headSha": "3dc4c1b7340b240f6d2eed8a4f58ecd4ff54f0ce",
+    "round": 3,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 1,
+      "openMinors": 0,
+      "openNits": 0,
+      "minorDeduction": 0,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 196,
+        "headSha": "3dc4c1b7340b240f6d2eed8a4f58ecd4ff54f0ce",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/graph_compiler.py _digest_v1 hashes {\"nodes\": [...]} whereas the pre-change _digest hashed the bare list [...], so the cited digest changes for every graph and no longer recomputes for existing ",
+        "body": "swarm/graph_compiler.py _digest_v1 hashes {\"nodes\": [...]} whereas the pre-change _digest hashed the bare list [...], so the cited digest changes for every graph and no longer recomputes for existing plan records/SW-3 citations as claimed; test_digest_binds_phases_graph_id_origin_and_coerced_ids encodes the wrapped formula as the expected v1 value, masking the break. Pass the bare list to _canon_digest.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 3 confidence 0.9"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "0 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798042848614,
+    "signature": "00497e36edd72db6010c1d4f85b96b65ec0b8d86b419258ece25b19d832868d8"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 1,
+    "openMinors": 0,
+    "openNits": 0,
+    "minorDeduction": 0,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 2,
+    "rubricVersion": "v2",
+    "openBlockers": 1,
+    "openMajors": 1,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [
+      "1 open blocker(s): capped at 2/5"
+    ],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "|correctness|swarm/graph_compiler.py _digest_v1 hashes {\"nodes\": [...]} whereas the pre-change _digest hashed the bare list [...], so"
+    ],
+    "incumbentOnly": [
+      "swarm/graph_compiler.py|correctness|_digest_v1 does not keep the v1 formula: legacy _digest hashed the top-level list [{'id':..., 'depends_on':...}], new co",
+      "swarm/graph_compiler.py|correctness|_node_kinds keys by str(task.get('id')) only, unlike _node_id in the same file which resolves id/node_id/step_id. Native",
+      "tests/test_graph_compiler_phases.py|test-quality|Test pins the new wrong v1 formula: the expected digest is built as {'nodes':[{'id':'1','depends_on':[]}]} instead of th",
+      "tests/test_redact.py|test-quality|Ratio guard t_big < max(t_small,0.02)*8+0.1 has a minimum bound of 0.26s: at fast scales a quadratic 16x run (e.g. 0.16s"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-196-3dc4c1b7340b",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

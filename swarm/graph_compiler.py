@@ -206,16 +206,18 @@ def _canon_digest(body: Any) -> str:
 def _digest_v1(view: list[dict[str, Any]]) -> str:
     """The cited ``digest``: the v1 formula (id + depends_on only).
 
-    Kept byte-identical in shape to the pre-phases compiler so plan
-    records / corpus citations recorded under v1 still recompute for
-    verifiers that never look at ``compiler_version``. Ids are coerced
-    with ``str()`` exactly as ``_native_view`` and graph_intake's
-    ``_tid`` already coerce them, so int ids digest as their string.
+    Kept byte-identical to the pre-phases compiler so plan records /
+    corpus citations recorded under v1 still recompute for verifiers
+    that never look at ``compiler_version``: the legacy digest hashed
+    the top-level list ``[{"id": ..., "depends_on": ...}, ...]`` (not
+    a ``{"nodes": [...]}`` mapping), in view order, with deps in view
+    order — ``_native_view`` has already ``str()``-coerced ids/deps,
+    so they are hashed as-is here.
     """
-    return _canon_digest({"nodes": [
-        {"id": str(task["id"]), "depends_on": sorted(str(d) for d in task["depends_on"])}
+    return _canon_digest([
+        {"id": task["id"], "depends_on": list(task["depends_on"])}
         for task in view
-    ]})
+    ])
 
 
 def _digest(
@@ -280,20 +282,27 @@ def _node_kinds(tasks: list[dict[str, Any]]) -> dict[str, str | None]:
     A present, non-None ``kind`` that is not in
     :data:`NODE_KIND_TO_PHASE_KIND` (including non-string/blank values)
     refuses with ``graph-unknown-node-kind`` — never a silent drop.
-    Non-mapping tasks refuse with ``graph-bad-shape`` (never skipped);
-    ids are keyed by ``str(task.get("id"))``, exactly as ``_native_view``
-    keys the view, so coerced (e.g. int) ids cannot miss the lookup.
+    Non-mapping tasks refuse with ``graph-bad-shape`` (never skipped).
+    Ids resolve like ``_node_id`` (``id`` / ``node_id`` / ``step_id``),
+    falling back to the legacy ``str(task.get("id"))`` key for idless
+    native tasks (the oracle view/wave keying, preserved for parity).
+    The kind is also registered under that legacy wave key: wave ids
+    come from graph_intake's ``_tid`` (``str(task.get("id"))``), so a
+    native ``node_id``/``step_id`` task schedules as ``"None"`` and
+    ``_phase_graph`` must still find its kind there.
     """
     kinds: dict[str, str | None] = {}
     for task in tasks:
         if not isinstance(task, Mapping):
             raise _bad_shape(f"node is not a mapping: {task!r}")
-        node_id = str(task.get("id"))
+        raw_id = task.get("id") or task.get("node_id") or task.get("step_id")
+        node_id = str(raw_id) if raw_id else str(task.get("id"))
+        wave_id = str(task.get("id"))
         raw = task.get("kind")
         if raw is None:
-            kinds[node_id] = None
+            kind: str | None = None
         elif isinstance(raw, str) and raw in NODE_KIND_TO_PHASE_KIND:
-            kinds[node_id] = raw
+            kind = raw
         else:
             mapped = ", ".join(sorted(NODE_KIND_TO_PHASE_KIND))
             raise SwarmError(
@@ -302,6 +311,8 @@ def _node_kinds(tasks: list[dict[str, Any]]) -> dict[str, str | None]:
                 f"mapped Ultrathink node-kind (mapped: {mapped}; name a mapped "
                 f"kind or drop 'kind' — no phase was guessed)",
             )
+        kinds[node_id] = kind
+        kinds[wave_id] = kind
     return kinds
 
 

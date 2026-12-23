@@ -1591,15 +1591,24 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
         _median(small, 1)  # warm up before measuring
         t_small = _median(small, 3)
-        t_big = _median(big, 3)
-        out = redact_text(big)
+        # Two big runs only (not four): the first timed run also yields
+        # `out`; taking the best big time keeps a loaded-runner spike
+        # from flaking a linear scan, while the median small baseline
+        # above keeps the denominator from shrinking to a fluke.
+        samples = []
+        out = None
+        for _ in range(2):
+            started = time.perf_counter()
+            out = redact_text(big)
+            samples.append(time.perf_counter() - started)
+        t_big = min(samples)
         # Linear scaling guard: 4x input must stay well under quadratic
-        # (16x) cost. The absolute ceiling stays at the 3.0s used by the
-        # sibling 1 MB scans — a relaxed 10s bound let a quadratic run
-        # at these scales pass. The ratio guard floors the baseline so
-        # a near-zero median cannot make it flaky.
+        # (16x) cost. Pure 8x ratio with no floor/slack (a floored
+        # minimum bound masked a fast quadratic run and, when the
+        # small baseline under-measured, flaked a linear one); the
+        # absolute ceiling stays at the sibling scans' 3.0s.
         assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big < max(t_small, 0.02) * 8 + 0.1, (lead, unit, t_small, t_big)
+        assert t_big < t_small * 8, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
