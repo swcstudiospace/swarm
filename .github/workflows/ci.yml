@@ -338,6 +338,17 @@ jobs:
       - name: install web dependencies (no lifecycle scripts)
         working-directory: web
         run: npm ci --ignore-scripts
+      # GitHub-hosted images ship Chrome; a self-hosted runner may not.
+      - name: install Chrome when the runner has none
+        run: |
+          set -euo pipefail
+          if command -v google-chrome >/dev/null; then exit 0; fi
+          curl -fsSL --proto '=https' --proto-redir '=https' https://dl.google.com/linux/linux_signing_key.pub |
+            sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/google-chrome.gpg
+          echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main' |
+            sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y google-chrome-stable
       - name: browser acceptance
         run: python3 scripts/_ci_browser_gate.py
   supply-chain:
