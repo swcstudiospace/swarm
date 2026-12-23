@@ -124,9 +124,6 @@ def test_expired_deadline_refused_e_timeout_pre_dispatch():
         _envelope(payload={"bad": {"nested": object()}}),
         _envelope(payload={"bad": math.inf}),
         _envelope(payload={1: "non-string key"}),
-        _envelope(deadline="not-a-date"),
-        _envelope(deadline=math.inf),
-        _envelope(deadline=True),
     ],
 )
 def test_malformed_envelopes_refused_e_contract(env):
@@ -134,6 +131,14 @@ def test_malformed_envelopes_refused_e_contract(env):
     with pytest.raises(fd.ForeignEnvelopeError) as ei:
         _receiver(cap).receive(env)
     _assert_code(ei, ErrorCode.E_CONTRACT)
+    assert cap.calls == []
+
+
+@pytest.mark.parametrize("deadline", ["not-a-date", math.inf, True])
+def test_malformed_deadline_collapses_to_auth_error_pre_auth(deadline):
+    cap = FixtureCapability()
+    with pytest.raises(fd.ForeignAuthError):
+        _receiver(cap).receive(_envelope(deadline=deadline))
     assert cap.calls == []
 
 
@@ -381,8 +386,7 @@ def test_uncooperative_timeout_blocks_next_until_worker_exits():
             release.wait(5.0)
         return {"ok": True}
 
-    recv = _make(stubborn, allowed={"realm-host": {"lane.attach"}}, clock=time.time,
-                 timeout_grace_s=0.3)
+    recv = _make(stubborn, allowed={"realm-host": {"lane.attach"}}, clock=time.time)
     try:
         with pytest.raises(fd.ForeignTimeoutError):
             recv.receive(_envelope(deadline=time.time() + 0.05))
