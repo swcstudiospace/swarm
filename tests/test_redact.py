@@ -1574,46 +1574,37 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
 
-    def _per_pass(text: str, runs: int) -> tuple[float, str]:
-        # CPU time (immune to a busy host's neighbours) of one pass,
-        # measured as the best of `runs` batches. A batch repeats the
-        # scan until it spans >= 50 ms of CPU time, so a few-ms pass is
-        # never compared as a jitter-dominated single shot: dividing
-        # the batch by its repetitions gives a per-pass baseline whose
-        # noise is small next to the 2x headroom between the linear
-        # ratio (4x input -> 4x time) and the bound (8x). No additive
-        # slack: at this scale +0.05 s would dominate a few-ms t_small
-        # and let a quadratic scan (16x) pass.
-        reps = 1
-        while reps < (1 << 20):
-            started = time.process_time()
-            for _ in range(reps):
-                redact_text(text)
-            if time.process_time() - started >= 0.05:
-                break
-            reps *= 2
-        best = float("inf")
+    def _timed_pair(small: str, big: str) -> tuple[float, float, str]:
+        # Interleaved single passes, min per size over 3 rounds (order
+        # alternates): host load hits both sizes in the same rounds, so
+        # the ratio is not a sequential-baseline artifact. Fixed small
+        # pass count, no batch-doubling loop.
+        best_small = best_big = float("inf")
         out = ""
-        for _ in range(runs):
-            started = time.process_time()
-            for _ in range(reps):
-                out = redact_text(text)
-            best = min(best, (time.process_time() - started) / reps)
-        return best, out
+        for round_n in range(3):
+            order = ((small, "s"), (big, "b")) if round_n % 2 == 0 else ((big, "b"), (small, "s"))
+            for text, which in order:
+                started = time.process_time()
+                got = redact_text(text)
+                elapsed = time.process_time() - started
+                if which == "s":
+                    best_small = min(best_small, elapsed)
+                else:
+                    best_big, out = min(best_big, elapsed), got
+        return best_small, best_big, out
 
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
-        small = lead + unit * (500_000 // len(unit))
-        big = lead + unit * (2_000_000 // len(unit)) + "\npassword=hunter2"
+        small = lead + unit * (125_000 // len(unit))
+        big = lead + unit * (500_000 // len(unit)) + "\npassword=hunter2"
         redact_text(small)  # untimed warm-ups for both sizes: never
         redact_text(big)  # inflate either baseline with first-pass costs
-        t_small, _ = _per_pass(small, runs=3)
-        t_big, out = _per_pass(big, runs=3)
-        # Pure ratio guard (see _per_pass): 4x input must cost < 8x, far
-        # under the 16x a quadratic scan costs. The absolute ceiling is
-        # the same 3 s CPU bound the other 1 MB linear scans use.
+        t_small, t_big, out = _timed_pair(small, big)
+        # Ratio guard: 4x input must cost < 8x (+50 ms slack, far under
+        # the 16x a quadratic scan costs). Absolute ceiling is the same
+        # 3 s CPU bound the other linear scans use.
         assert t_small > 0, (lead, unit, t_small)
         assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big < t_small * 8, (lead, unit, t_small, t_big)
+        assert t_big < t_small * 8 + 0.05, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

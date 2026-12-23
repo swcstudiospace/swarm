@@ -72,7 +72,7 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
     if subagent_id and state in ("FAILED", "ERROR"):
         extra["per_id_partial"] = {"subagent_id": subagent_id, "state": state, "partial": True}
     try:
-        data = store.update(state, corr=None if corr == "" else corr, progress=progress, extra=extra)
+        data = store.update(state, corr=corr, progress=progress, extra=extra)
     except Exception:
         data = {"swarm_state": state, "progress": progress}
     # gsd append extended
