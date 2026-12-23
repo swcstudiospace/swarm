@@ -322,6 +322,48 @@ def test_find_template_tolerates_non_mapping_outcome():
         assert result.score == pytest.approx(0.6)
 
 
+def test_forged_mapping_items_typed_or_tolerated_neutrally():
+    from collections.abc import Mapping
+
+    from swarm.graph_library import find_template
+
+    class ForgedItems(Mapping):
+        def __init__(self, items):
+            self._items = items
+
+        def __len__(self):
+            return len(self._items)
+
+        def __iter__(self):
+            return iter(self._items)
+
+        def __getitem__(self, key):
+            raise KeyError(key)
+
+        def items(self):
+            return iter(self._items)
+
+    class ExplodingItems(ForgedItems):
+        def items(self):
+            raise RuntimeError("boom")
+
+    base = {"source": "ok", "size": 1, "archetypes": {"req": 1}, "wave_sizes": [1], "depth": 1, "outcome": {"status": "unknown"}}
+    for mutated in (
+        {**base, "archetypes": ForgedItems([("req",)])},
+        {**base, "archetypes": ForgedItems([("req", 1, 2)])},
+        {**base, "outcome": ForgedItems([("passed",)])},
+        {**base, "outcome": ForgedItems([(["passed"], 1)])},
+    ):
+        with pytest.raises(PriorGraphRecordError) as excinfo:
+            record_to_shape(mutated)
+        assert excinfo.value.code == ErrorCode.E_CONTRACT
+    for outcome in (ForgedItems([("passed",)]), ForgedItems([(["passed"], 1)]), ExplodingItems([])):
+        shape = GraphShape(source="ok", size=1, archetypes=(("req", 1),), wave_sizes=(1,), depth=1, outcome=outcome)
+        result = find_template({"req": 1}, "s", [shape])
+        assert result.found is True
+        assert result.score == pytest.approx(0.6)
+
+
 def test_transport_limit_and_max_enforced():
     shape = _shape("ok", ["req.spec"])
     class OverLimit:

@@ -648,7 +648,11 @@ def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
     if len(archetype_items) > _MAX_TRANSPORT_ITEMS:
         raise PriorGraphRecordError("prior-graph record: archetypes exceeds the maximum item count")
     archetypes: dict[str, int] = {}
-    for key, value in archetype_items:
+    for item in archetype_items:
+        try:
+            key, value = item
+        except (TypeError, ValueError) as exc:
+            raise PriorGraphRecordError("prior-graph record: archetypes must be a mapping") from exc
         if not _is_bounded_token(key, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
             raise PriorGraphRecordError(
                 f"prior-graph record: archetype key must be a string of at most "
@@ -686,7 +690,10 @@ def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
         raise PriorGraphRecordError("prior-graph record: outcome must be a mapping with string keys") from exc
     if len(outcome_items) > _MAX_TRANSPORT_ITEMS:
         raise PriorGraphRecordError("prior-graph record: outcome exceeds the maximum item count")
-    outcome_dict = dict(outcome_items)
+    try:
+        outcome_dict = dict(outcome_items)
+    except (TypeError, ValueError) as exc:
+        raise PriorGraphRecordError("prior-graph record: outcome must be a mapping with string keys") from exc
     if not all(isinstance(k, str) for k in outcome_dict):
         raise PriorGraphRecordError("prior-graph record: outcome must be a mapping with string keys")
     if set(outcome_dict) == {"status"} and outcome_dict["status"] == "unknown":
@@ -786,11 +793,15 @@ def _shape_sort_key(shape: GraphShape) -> tuple[Any, ...]:
     outcome = shape.outcome
     # Legacy find_template shapes may carry a non-Mapping outcome, which
     # _outcome_bonus scores neutrally; sort those as empty rather than crash.
-    outcome_key = (
-        tuple(sorted((str(k), _safe_repr(v)) for k, v in outcome.items()))
-        if isinstance(outcome, Mapping)
-        else ()
-    )
+    # A forged Mapping whose items() yields non-pairs or raises is likewise
+    # malformed-but-tolerated here: sort it as empty, matching _outcome_bonus.
+    if isinstance(outcome, Mapping):
+        try:
+            outcome_key = tuple(sorted((str(k), _safe_repr(v)) for k, v in outcome.items()))
+        except Exception:
+            outcome_key = ()
+    else:
+        outcome_key = ()
     return (
         shape.source,
         shape.size,
