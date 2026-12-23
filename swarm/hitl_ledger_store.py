@@ -563,28 +563,43 @@ class HitlLedgerStore:
             return None  # stale anchor from a previous incarnation of this path
         return obj
 
-    def _check_external_anchor_locked(self, records: list[HitlRecord]) -> None:
+    def _check_external_anchor_locked(
+        self, records: list[HitlRecord], *, repair_lagging: bool = False,
+    ) -> None:
         ext = self._read_external_anchor_locked()
         if ext is None:
             return
-        expected = (len(records), records[-1].hash if records else _GENESIS)
-        if (ext["seq"], ext["head"]) != expected:
-            raise HitlStoreCorruptError(
-                f"{self.path}: chain desynchronised from external anchor (rollback?)")
+        expected_seq = len(records)
+        expected_head = records[-1].hash if records else _GENESIS
+        if (ext["seq"], ext["head"]) == (expected_seq, expected_head):
+            return
+        if repair_lagging and ext["seq"] < expected_seq:
+            # Lagging-by-crash mirror: only the prefix head may be repaired, and
+            # the caller (``_check_anchor_locked``) has already verified the
+            # MAC-valid local chain, .init and .head agree on ``records``.
+            prefix_head = records[ext["seq"] - 1].hash if ext["seq"] >= 1 else _GENESIS
+            if ext["head"] == prefix_head:
+                try:
+                    self._write_external_anchor_locked(expected_seq, expected_head)
+                except (OSError, UnicodeEncodeError, ValueError):
+                    pass  # local anchors remain authoritative; retry next read
+                return
+        raise HitlStoreCorruptError(
+            f"{self.path}: chain desynchronised from external anchor (rollback?)")
 
     def _write_external_anchor_locked(self, seq: int, head: str) -> None:
-        try:
-            parent_dev, parent_ino = self._parent_identity()
-            payload: dict[str, Any] = {
-                "store": str(self.path.resolve()), "parent_dev": parent_dev,
-                "parent_ino": parent_ino, "seq": seq, "head": head,
-            }
-            payload["mac"] = self._external_mac(payload)
-            target = self._external_anchor_path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            self._atomic_write_json_locked(target, payload)
-        except (OSError, UnicodeEncodeError, ValueError):
-            pass  # best-effort mirror; the local head anchor remains authoritative
+        # Failures propagate: an append must not return a decision while the
+        # external anchor still records the previous seq (the next read would
+        # then brick). ``_append_locked`` rolls the record back on failure.
+        parent_dev, parent_ino = self._parent_identity()
+        payload: dict[str, Any] = {
+            "store": str(self.path.resolve()), "parent_dev": parent_dev,
+            "parent_ino": parent_ino, "seq": seq, "head": head,
+        }
+        payload["mac"] = self._external_mac(payload)
+        target = self._external_anchor_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self._atomic_write_json_locked(target, payload)
 
     def _init_mac(self, seq: int = 0, head: str = _GENESIS) -> str:
         return _record_hash({"purpose": "hitl-init", "seq": seq, "head": head}, self._key())
@@ -674,7 +689,8 @@ class HitlLedgerStore:
         return True
 
     def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
-        self._check_external_anchor_locked(records)
+        # Local init/head/genesis verify first; the external check runs last so
+        # a lagging external anchor is only repaired once they all agree.
         init = self._read_init_locked()
         expected_seq = len(records)
         expected_head = records[-1].hash if records else _GENESIS
@@ -723,9 +739,10 @@ class HitlLedgerStore:
             # (a genuinely new file is bootstrapped with both in _locked before any read).
             raise HitlStoreCorruptError(f"{self.path}: empty chain but head anchor and genesis "
                 "marker both missing (rollback to genesis?)")
+        self._check_external_anchor_locked(records, repair_lagging=True)
 
-    def _fsync_dir_locked(self) -> None:
-        dir_fd = os.open(str(self.path.parent), os.O_RDONLY)
+    def _fsync_dir_locked(self, dir_path: Path | None = None) -> None:
+        dir_fd = os.open(str(dir_path if dir_path is not None else self.path.parent), os.O_RDONLY)
         try:
             os.fsync(dir_fd)
         finally:
@@ -749,7 +766,7 @@ class HitlLedgerStore:
             except OSError:
                 pass
             raise
-        self._fsync_dir_locked()
+        self._fsync_dir_locked(target.parent)
 
     def _write_genesis_marker_locked(self) -> None:
         if self._genesis_path.is_file():
@@ -793,6 +810,23 @@ class HitlLedgerStore:
             return False
         return True
 
+    def _read_head_anchor_locked(self) -> tuple[int, str] | None:
+        anchor = self._anchor_path
+        if not anchor.is_file():
+            return None
+        try:
+            obj = json.loads(anchor.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}:
+            return None
+        seq, head, mac = obj.get("seq"), obj.get("head"), obj.get("mac")
+        if type(seq) is not int or seq < 0 or not _is_hex_digest(head) or not _is_hex_digest(mac):
+            return None
+        if not hmac.compare_digest(mac, self._head_mac(seq, head)):
+            return None
+        return (seq, head)
+
     def _anchor_matches_locked(self, records: list[HitlRecord]) -> bool:
         # MAC-verified: a seq/head match without a valid MAC is a forged anchor
         # (e.g. planted after a clean truncation); recovery must never re-MAC it
@@ -833,30 +867,42 @@ class HitlLedgerStore:
         try:
             records = _parse(data, str(self.path), self._key(), self._authorized_approvers())
         except HitlStoreCorruptError:
-            boundaries = [i + 1 for i, b in enumerate(data) if b == 10]
-            for end in reversed(boundaries):
-                try:
-                    prefix = _parse(data[:end], str(self.path), self._key(),
-                                    self._authorized_approvers())
-                except HitlStoreCorruptError:
-                    continue
-                if self._anchor_matches_locked(prefix):
-                    # Anchor already MAC-matches the prefix: verify external/init
-                    # agree before truncating, and never rewrite anchors here —
-                    # re-MACing would legitimise a rollback past those markers.
-                    self._check_anchor_locked(prefix)
-                    fh.truncate(end)
-                    fh.seek(end)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                    return
-            if self._anchor_matches_locked([]):
+            # Only the MAC-verified anchor's own (seq, head) can match a prefix,
+            # so parse at most that one prefix (O(n)) instead of every boundary.
+            anchor = self._read_head_anchor_locked()
+            if anchor is None:
+                raise HitlStoreCorruptError(
+                    f"{self.path}: chain corrupt and pending marker invalid (no repair possible)")
+            anchor_seq, anchor_head = anchor
+            if anchor_seq == 0:
                 self._check_anchor_locked([])
                 fh.truncate(0)
                 fh.seek(0)
                 fh.flush()
                 os.fsync(fh.fileno())
                 return
+            end = 0
+            for _ in range(anchor_seq):
+                nl = data.find(b"\n", end)
+                if nl < 0:
+                    break
+                end = nl + 1
+            else:
+                if end < len(data):
+                    try:
+                        prefix = _parse(data[:end], str(self.path), self._key(),
+                                        self._authorized_approvers())
+                    except HitlStoreCorruptError:
+                        prefix = []
+                    if len(prefix) == anchor_seq and prefix[-1].hash == anchor_head:
+                        # Anchor MAC-matches the prefix: verify external/init
+                        # agree before truncating, never rewrite anchors here.
+                        self._check_anchor_locked(prefix)
+                        fh.truncate(end)
+                        fh.seek(end)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                        return
             raise HitlStoreCorruptError(
                 f"{self.path}: chain corrupt and pending marker invalid (no repair possible)")
         if self._try_check_anchor_locked(records):
@@ -1013,6 +1059,8 @@ class HitlLedgerStore:
                 if fcntl is not None:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
                 self._ensure_data_file_linked_locked(fh)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fh.fileno(), 0o600)
                 fh.seek(0, 2)
                 if (
                     fh.tell() == 0

@@ -1,19 +1,19 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "c586c6b7b2ce33543e557a6c23ea6a941100debe0ad32056242b12e370822086",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "c586c6b7b2ce33543e557a6c23ea6a941100debe0ad32056242b12e370822086",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 189,
+    "headSha": "b9f75a60a70e0008c885423d64893c6e15ebc95a",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +22,34 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "b9f75a60a70e0008c885423d64893c6e15ebc95a",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "External-anchor rollback protection fails open: _write_external_anchor_locked silently swallows write failures, and _read_external_anchor_locked returns None (treated as no anchor) when the external f",
+        "body": "External-anchor rollback protection fails open: _write_external_anchor_locked silently swallows write failures, and _read_external_anchor_locked returns None (treated as no anchor) when the external file is missing or its parent dev+inode no longer matches. All remaining anchors (.head/.init/.genesis) are local files whose MACs are valid for any earlier snapshot state, so a snapshot restore verifies cleanly.\n\nChain: 1) Attacker with write access to the store directory (but not the signing key) copies the whole store directory at a moment when a blocking item carries a superseded ANSWERED migration snapshot. 2) A legitimate OPEN snapshot later supersedes it and reopens the gate. 3) The external anchor is absent because its best-effort write previously failed silently, or the attacker deletes ~/.local/state/swarm/hitl-anchors/<digest>.json (or recreates the store parent directory, changing its inode so the stale-anchor check returns None). 4) Attacker restores the copied JSONL plus .head/.init/.genesis sidecars: every MAC is genuine for that earlier seq/head, _check_anchor_locked passes, and _check_external_anchor_locked is a no-op with no external anchor. 5) ledger_view() folds the restored snapshot, the item reads ANSWERED again, and gate() passes for a phase that should still be blocked — a gate bypass with no signing key, no approver/migrator proof, and no chain forgery.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: local monotonic .init and .head anchors are snapshot-restorable files written by _write_anchor_locked, while the only non-restorable copy (external anchor) is explicitly best-effort with errors swallowed in _write_external_anchor_locked; no deterministic D-ref this round, so minor per the ceiling.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
@@ -42,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +74,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +183,17 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798042675327,
+    "signature": "4c98533097016df05e603cd09f1783604310cf564bb698e42c225582242e324e"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +203,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
-    "openMinors": 1,
+    "openMajors": 1,
+    "openMinors": 5,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,19 +227,26 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/hitl_ledger_store.py|security|External-anchor rollback protection fails open: _write_external_anchor_locked silently swallows write failures, and _rea"
+    ],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      "swarm/hitl_ledger_store.py|correctness|External-anchor write failures are swallowed as best-effort in _write_external_anchor_locked, so an append can succeed a",
+      "swarm/hitl_ledger_store.py|correctness|_atomic_write_json_locked always calls _fsync_dir_locked, which fsyncs self.path.parent rather than target.parent. For s",
+      "swarm/hitl_ledger_store.py|runtime|_recover_without_valid_pending_locked re-parses the entire chain prefix for every newline boundary from the end backward",
+      "swarm/hitl_ledger_store.py|security|A file-writer without the signing key can silently roll the store back to a fresh genesis chain by removing the external",
+      "swarm/hitl_ledger_store.py|security|Static approver and migrator proofs are not bound to an item, answer, ledger content, or expiry, so a single observed pr",
+      "swarm/hitl_ledger_store.py|security|_locked opens the data file with mode 0o600, but that mode only applies at creation and the file is never fchmodded. A p"
     ]
   },
   "perLens": [
@@ -244,9 +273,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -258,7 +287,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-189-b9f75a60a70e",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

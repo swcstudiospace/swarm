@@ -694,3 +694,72 @@ def test_predictable_tmp_symlink_not_followed(tmp_path: Path):
     (tmp_path / f".hitl.jsonl.head.tmp.{os.getpid()}").symlink_to(victim)
     _store(tmp_path).migrate_ledger(default_ledger())
     assert victim.read_text(encoding="utf-8") == "keep me"
+
+
+def test_lagging_external_anchor_is_repaired_on_read(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    ext = store._external_anchor_path
+    lagging = ext.read_bytes()
+    store.record_answer("HITL-01", "yes", "alice", "k-lag", approver_proof=_proof("alice"))
+    ext.write_bytes(lagging)  # simulate crash/power-loss revert to previous seq
+    records = store.records()  # must not brick with E-CONTRACT
+    assert store._read_external_anchor_locked()["seq"] == len(records)
+
+
+def test_external_anchor_failure_rolls_back_append(tmp_path: Path, monkeypatch):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    original = store._write_external_anchor_locked
+
+    def fail(seq, head):
+        raise OSError("simulated external anchor failure")
+
+    monkeypatch.setattr(store, "_write_external_anchor_locked", fail)
+    with pytest.raises(OSError):
+        store.record_answer("HITL-01", "yes", "alice", "k-extfail", approver_proof=_proof("alice"))
+    monkeypatch.setattr(store, "_write_external_anchor_locked", original)
+    assert not [r for r in store.records() if r.kind == "answer"]  # rolled back, not bricked
+
+
+def test_atomic_write_fsyncs_target_dir(tmp_path: Path, monkeypatch):
+    store = _store(tmp_path)
+    seen: list[object] = []
+    monkeypatch.setattr(store, "_fsync_dir_locked", lambda d=None: seen.append(d))
+    target = tmp_path / "elsewhere" / "anchor.json"
+    target.parent.mkdir()
+    store._atomic_write_json_locked(target, {"seq": 0})
+    assert seen == [target.parent]  # not the store dir
+
+
+def test_corrupt_chain_recovery_parses_at_most_anchor_prefix(tmp_path: Path, monkeypatch):
+    import swarm.hitl_ledger_store as mod
+
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    path = tmp_path / "hitl.jsonl"
+    path.write_bytes(b"X" + path.read_bytes()[1:])  # corrupt first record
+    (tmp_path / "hitl.jsonl.pending").write_bytes(b'{"seq": torn')
+    calls = 0
+    real_parse = mod._parse
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "_parse", counting)
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+    assert calls <= 3  # full parse + anchor prefix, not one per line boundary (O(n^2))
+
+
+def test_preexisting_file_permissions_tightened_to_0600(tmp_path: Path):
+    path = tmp_path / "hitl.jsonl"
+    path.touch()
+    path.chmod(0o644)
+    store = _store(tmp_path)
+    store.records()
+    assert path.stat().st_mode & 0o777 == 0o600
+    store.migrate_ledger(default_ledger())
+    assert path.stat().st_mode & 0o777 == 0o600
