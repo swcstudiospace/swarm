@@ -22,6 +22,13 @@ defmodule SwarmControl.Projects do
 
   @retry_after_regex ~r/retry after\s+(\d+)\s*ms/i
 
+  # F-22: closed allowlists mirroring telemetry.rs Operation/SchedulerClass.
+  # Any other (empty/oversized/free-form) label from a malformed or future
+  # native payload is rejected here, never emitted as :telemetry metadata,
+  # so downstream cardinality stays bounded by construction.
+  @operations ~w(start version list_projects project_summary open_thread submit poll cancel_thread delete_thread circuit_status circuit_reset remove_project)
+  @schedulers ~w(normal dirty_cpu dirty_io)
+
   @doc """
   Starts the native control plane.
 
@@ -138,6 +145,8 @@ defmodule SwarmControl.Projects do
   @doc """
   Returns the native latency histograms (decoded JSON list) and emits each
   series to `:telemetry` as `[:swarm_control, :nif, :telemetry_snapshot]`.
+  `count` may under-report timed calls under write-lock contention; the
+  per-series `dropped` measurement (F-21) distinguishes that from low volume.
   """
   @spec telemetry_snapshot() :: {:ok, list()} | {:error, error()}
   def telemetry_snapshot do
@@ -158,6 +167,7 @@ defmodule SwarmControl.Projects do
                   # travels as metadata instead of a measurement.
                   %{
                     count: sample["count"],
+                    dropped: sample["dropped"],
                     sum_ns: sample["sum_ns"],
                     max_ns: sample["max_ns"]
                   },
@@ -226,8 +236,9 @@ defmodule SwarmControl.Projects do
   defp validate_samples(samples) do
     valid? =
       Enum.all?(samples, fn sample ->
-        is_map(sample) and is_binary(sample["operation"]) and is_binary(sample["scheduler"]) and
+        is_map(sample) and sample["operation"] in @operations and sample["scheduler"] in @schedulers and
           is_integer(sample["count"]) and sample["count"] >= 0 and
+          is_integer(sample["dropped"]) and sample["dropped"] >= 0 and
           is_integer(sample["sum_ns"]) and sample["sum_ns"] >= 0 and
           is_integer(sample["max_ns"]) and sample["max_ns"] >= 0 and
           is_list(sample["buckets"]) and length(sample["buckets"]) == 10 and

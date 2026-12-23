@@ -23,7 +23,9 @@ mod telemetry;
 use telemetry::{Operation, SchedulerClass};
 
 /// Bounded-cardinality latency histograms for this edge (see [`telemetry`]).
-pub use telemetry::{histogram_snapshot, HistogramSample, NIF_TELEMETRY_OVERHEAD_BUDGET_US};
+pub use telemetry::{
+    histogram_snapshot, HistogramSample, HISTOGRAM_SNAPSHOT_DEADLINE, NIF_TELEMETRY_OVERHEAD_BUDGET_US,
+};
 
 use gsd_failure::BreakerConfig;
 use gsd_nif_core::{
@@ -398,8 +400,10 @@ pub fn remove_project(project_name: &str) -> Result<bool, String> {
 }
 
 /// Returns the bounded-cardinality NIF latency histograms as a JSON array
-/// (always all 36 series; `operation`, `scheduler`, `count`, `sum_ns`,
-/// `max_ns`, `buckets` per series). This is the production emission route
+/// (always all 36 series or an `E-INTERNAL` deadline error; `operation`,
+/// `scheduler`, `count`, `dropped`, `sum_ns`, `max_ns`, `buckets` per
+/// series — `dropped` counts samples lost to write-lock contention).
+/// This is the production emission route
 /// for [`histogram_snapshot`]:
 /// the Elixir side (`SwarmControl.Projects.telemetry_snapshot/0`) decodes it
 /// and emits each series to `:telemetry`. Runs on a dirty scheduler because
@@ -409,13 +413,14 @@ pub fn remove_project(project_name: &str) -> Result<bool, String> {
 pub fn telemetry_snapshot() -> Result<String, String> {
     tagged(|| {
         authorize_global_telemetry()?;
-        let samples: Vec<_> = histogram_snapshot()
+        let samples: Vec<_> = histogram_snapshot()?
             .into_iter()
             .map(|s| {
                 json!({
                     "operation": s.operation,
                     "scheduler": s.scheduler,
                     "count": s.count,
+                    "dropped": s.dropped,
                     "sum_ns": s.sum_ns,
                     "max_ns": s.max_ns,
                     "buckets": s.buckets,

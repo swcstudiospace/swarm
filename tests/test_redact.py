@@ -1593,7 +1593,10 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         # Linear scaling guard on min-of-N times: the same-shaped 4x input
         # must stay well under quadratic (16x) cost.
         assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 0.05, (lead, unit, t_small, t_big)
+        # F-24: slack scales with t_small (0.5*t_small, i.e. an 8.5x limit),
+        # not a fixed 50ms that alone permits 10-20x on few-ms inputs and
+        # can mask quadratic behaviour; 8.5x stays well under quadratic (16x).
+        assert t_big < t_small * 8 + t_small * 0.5, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

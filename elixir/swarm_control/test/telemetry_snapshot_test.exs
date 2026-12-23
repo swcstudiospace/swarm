@@ -46,10 +46,11 @@ defmodule SwarmControl.TelemetrySnapshotTest do
 
     for sample <- samples do
       assert is_map(sample)
-      assert Map.keys(sample) |> Enum.sort() == ["buckets", "count", "max_ns", "operation", "scheduler", "sum_ns"]
-      assert is_binary(sample["operation"])
-      assert is_binary(sample["scheduler"])
-      assert is_integer(sample["count"]) and is_integer(sample["sum_ns"]) and is_integer(sample["max_ns"])
+      assert Map.keys(sample) |> Enum.sort() == ["buckets", "count", "dropped", "max_ns", "operation", "scheduler", "sum_ns"]
+      # F-22: labels are closed allowlists, never free-form native strings.
+      assert sample["operation"] in ~w(start version list_projects project_summary open_thread submit poll cancel_thread delete_thread circuit_status circuit_reset remove_project)
+      assert sample["scheduler"] in ~w(normal dirty_cpu dirty_io)
+      assert is_integer(sample["count"]) and is_integer(sample["dropped"]) and sample["dropped"] >= 0 and is_integer(sample["sum_ns"]) and is_integer(sample["max_ns"])
       assert is_list(sample["buckets"]) and length(sample["buckets"]) == 10
       assert Enum.all?(sample["buckets"], &(is_integer(&1) and &1 >= 0))
       assert sample["count"] >= 0 and sample["sum_ns"] >= 0 and sample["max_ns"] >= 0
@@ -66,7 +67,7 @@ defmodule SwarmControl.TelemetrySnapshotTest do
     assert length(metadata.buckets) == 10
     assert is_binary(metadata.operation)
     assert is_binary(metadata.scheduler)
-    assert Map.keys(measurements) |> Enum.sort() == [:count, :max_ns, :sum_ns]
+    assert Map.keys(measurements) |> Enum.sort() == [:count, :dropped, :max_ns, :sum_ns]
     assert_receive {:telemetry, @event, _, _}, 0
   end
 end
