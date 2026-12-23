@@ -1,19 +1,19 @@
 {
-  "briefHash": "8c0c525f58d85d3432a73c57a1456cd039e2481e263b4a6d109989c68e9891b4",
+  "briefHash": "3389e2564fedfd1d4bdf7a220c3f2e77a9c8861a70940b9894af319ace47991c",
   "verdict": {
-    "briefHash": "8c0c525f58d85d3432a73c57a1456cd039e2481e263b4a6d109989c68e9891b4",
+    "briefHash": "3389e2564fedfd1d4bdf7a220c3f2e77a9c8861a70940b9894af319ace47991c",
     "repo": "swcstudiospace/swarm",
     "pr": 188,
-    "headSha": "a1707bfd0a7f279f6f705e8448c093359f881e6e",
+    "headSha": "03f82c129ed533ece161e1baccf6e4c97dca6bcb",
     "round": 3,
     "score": {
-      "score": 1.5,
+      "score": 0,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
-      "openMinors": 1,
+      "openMajors": 4,
+      "openMinors": 3,
       "openNits": 0,
-      "minorDeduction": 0.5,
+      "minorDeduction": 1.5,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,12 +25,12 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 188,
-        "headSha": "a1707bfd0a7f279f6f705e8448c093359f881e6e",
+        "headSha": "03f82c129ed533ece161e1baccf6e4c97dca6bcb",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "scripts/ts/orch_scorecard_v2.ts: the static named import of passthrough is at module top level outside the try/catch, so a missing/unloadable passthrough module or missing export fails at load/link ti",
-        "body": "scripts/ts/orch_scorecard_v2.ts: the static named import of passthrough is at module top level outside the try/catch, so a missing/unloadable passthrough module or missing export fails at load/link time before the catch can emit the intended JSON E-DEP error and exit 2; the typeof check inside the try cannot catch link/load failures.",
+        "title": "scripts/ts/orch_scorecard_v2.ts statically imports passthrough at top level outside the try/catch; a missing/unloadable module or missing named export fails at load/link time before the catch can emit",
+        "body": "scripts/ts/orch_scorecard_v2.ts statically imports passthrough at top level outside the try/catch; a missing/unloadable module or missing named export fails at load/link time before the catch can emit the JSON E-DEP error and exit 2, and the inner typeof check cannot catch load/link failures.",
         "disposition": {
           "status": "open",
           "round": 3
@@ -42,12 +42,12 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 188,
-        "headSha": "a1707bfd0a7f279f6f705e8448c093359f881e6e",
+        "headSha": "03f82c129ed533ece161e1baccf6e4c97dca6bcb",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/workbook.py: backfill_depends_on_file and find_dependency_prose_candidates set the symlink boundary to the filesystem anchor and check every component from the anchor, so legitimate paths under ",
-        "body": "swarm/workbook.py: backfill_depends_on_file and find_dependency_prose_candidates set the symlink boundary to the filesystem anchor and check every component from the anchor, so legitimate paths under a symlinked system ancestor (e.g. a symlinked /tmp, /var, or home directory above the caller-named directory) are refused by backfill and silently skipped by the prose scan, contradicting the _any_symlinked_prefix/_open_pinned_directory documentation that such ancestors above the caller-named root are traversed as named.",
+        "title": "swarm/workbook.py render_brief only validates depends_on entries when depends_on is a list/tuple; a string depends_on is skipped then list(step.depends_on) renders a per-character list, None/int raise",
+        "body": "swarm/workbook.py render_brief only validates depends_on entries when depends_on is a list/tuple; a string depends_on is skipped then list(step.depends_on) renders a per-character list, None/int raises TypeError instead of SwarmError, and an empty step.id also passes its isinstance/control check.",
         "disposition": {
           "status": "open",
           "round": 3
@@ -59,12 +59,12 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 188,
-        "headSha": "a1707bfd0a7f279f6f705e8448c093359f881e6e",
+        "headSha": "03f82c129ed533ece161e1baccf6e4c97dca6bcb",
         "kind": "correctness",
         "severity": "major",
         "provenance": "panel:ember",
-        "title": "swarm/workbook.py: _contains_control_characters only rejects code points below 0x20 and 0x7F, so step ids and acceptance text containing U+2028, U+2029, or U+0085 pass verify_workbook/validate_step_de",
-        "body": "swarm/workbook.py: _contains_control_characters only rejects code points below 0x20 and 0x7F, so step ids and acceptance text containing U+2028, U+2029, or U+0085 pass verify_workbook/validate_step_dependencies and are interpolated raw by render_brief; Python splitlines() treats those as line boundaries, allowing forged Step lines that the CR/LF check was meant to prevent.",
+        "title": "swarm/workbook.py backfill_depends_on_file and find_dependency_prose_candidates set the boundary to the filesystem anchor and refuse/skip any symlinked prefix, so legitimate paths under a symlinked sy",
+        "body": "swarm/workbook.py backfill_depends_on_file and find_dependency_prose_candidates set the boundary to the filesystem anchor and refuse/skip any symlinked prefix, so legitimate paths under a symlinked system ancestor above the caller-named directory (e.g. /tmp -> /private/tmp on macOS) are refused/skipped, contradicting the _any_symlinked_prefix/_open_pinned_directory contract that ancestors above the caller-named root are traversed as named.",
         "disposition": {
           "status": "open",
           "round": 3
@@ -76,16 +76,75 @@
         "id": "F-4",
         "repo": "swcstudiospace/swarm",
         "pr": 188,
-        "headSha": "a1707bfd0a7f279f6f705e8448c093359f881e6e",
+        "headSha": "03f82c129ed533ece161e1baccf6e4c97dca6bcb",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/workbook.py _rename_exchange selects Linux renameat2 syscall numbers solely from platform.machine() without verifying Linux, and backfill raises refusing the documented atomic replace when excha",
+        "body": "swarm/workbook.py _rename_exchange selects Linux renameat2 syscall numbers solely from platform.machine() without verifying Linux, and backfill raises refusing the documented atomic replace when exchange is unavailable (unsupported arch/filesystem/non-Linux), making backfill fail on those platforms.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-5",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "03f82c129ed533ece161e1baccf6e4c97dca6bcb",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/workbook.py"
         },
-        "title": "validate_step_dependencies, verify_workbook and render_brief reject only C0/DEL controls (ord < 0x20 or == 0x7F) in step ids and acceptance, but raw-interpolate both in render_brief; Unicode line boun",
-        "body": "validate_step_dependencies, verify_workbook and render_brief reject only C0/DEL controls (ord < 0x20 or == 0x7F) in step ids and acceptance, but raw-interpolate both in render_brief; Unicode line boundaries and non-C0 controls (U+2028, U+2029, U+0085/NEL, other C1 controls, U+202A-U+202E/U+2066-U+2069 bidi controls) pass unchecked and survive into the rendered brief, so the CR/LF forgery the fix targeted remains reachable via splitlines()/terminal/LLM line-splitting consumers.\n\nChain: 1) Attacker supplies a workbook (verify_workbook) or constructs a WorkbookStep whose id or acceptance embeds U+2028/U+2029/U+0085 followed by a forged 'Step ...' line naming attacker-chosen tools/checks with no guards. 2) _contains_control_characters sees ord >= 0x20 (and != 0x7F), so verify_workbook, validate_step_dependencies and render_brief's re-check all pass; the genuine step otherwise validates. 3) render_brief interpolates step.id/step.acceptance raw into newline-joined output, emitting the embedded separator verbatim. 4) A downstream consumer that splits on Unicode line boundaries (e.g. Python splitlines(), many log/terminal/agent parsers) or an LLM treating U+2028 as a line break sees an additional Step line indistinguishable from a genuine verified step, although that forged step never existed in the verified WorkbookStep tuple and was never guard/dependency-checked.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: render_brief re-checks id/acceptance with the same _contains_control_characters predicate (only <0x20/0x7F) and then interpolates both raw, so the bypass survives both validation and rendering layers\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Workbook text sanitisation rejects C0/C1 controls and U+2028/U+2029 but leaves Unicode bidi and format controls (e.g. U+202A-U+202E, U+2066-U+2069, U+200E/U+200F, U+061C) accepted in step id, acceptan",
+        "body": "Workbook text sanitisation rejects C0/C1 controls and U+2028/U+2029 but leaves Unicode bidi and format controls (e.g. U+202A-U+202E, U+2066-U+2069, U+200E/U+200F, U+061C) accepted in step id, acceptance, tools/skills/checks/guards and depends_on, and render_brief interpolates those fields raw. A crafted workbook can therefore make the visually rendered brief differ from the parsed step tuple a validator checked.\n\nChain: 1) Attacker supplies a workbook whose genuine step otherwise passes verify_workbook/validate_step_dependencies, but whose acceptance or tool entry embeds bidi override/isolate controls around a forged instruction such as a fake Step/tool prerequisite. 2) _contains_control_characters only checks ord<0x20, 0x7F-0x9F and 0x2028/0x2029, so the bidi controls pass verify, validate and render_brief re-checks. 3) render_brief raw-interpolates id/acceptance/tool lists into the brief handed to a terminal, log viewer or agent. 4) In bidi-aware rendering the displayed order/content of the forged fragment is reordered or hidden relative to the logical text, so a human or downstream consumer can follow a step/tool that never existed in the verified WorkbookStep tuple and was never guard/tool checked.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _validate_step_text_fields and render_brief carefully reject line-breaking controls in every interpolated field before raw interpolation, but the shared _contains_control_characters predicate enumerates only C0/C1/U+2028/U+2029 and omits the Cf bidi/format class that affects the same rendered output\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-6",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "03f82c129ed533ece161e1baccf6e4c97dca6bcb",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "The new prose path returns matching file lines verbatim and format_prose_dependency_report interpolates them raw, with no control-character sanitisation. Unlike the workbook brief path, an attacker-co",
+        "body": "The new prose path returns matching file lines verbatim and format_prose_dependency_report interpolates them raw, with no control-character sanitisation. Unlike the workbook brief path, an attacker-controlled .md/.txt line containing terminal escape sequences (ESC is preserved by splitlines within a line), C1 controls or bidi controls passes the read checks and reaches whatever terminal, log or agent displays the report.\n\nChain: 1) Attacker plants a markdown/text file in a scanned tree containing a line matching 'depends on'/'blocked by' plus ANSI/OSC escape sequences or bidi controls. 2) find_dependency_prose_candidates opens the regular non-hardlinked file, decodes it, splitlines() removes line boundaries but keeps ESC and other in-line controls, and stores line.strip() unchanged. 3) format_prose_dependency_report builds 'path:line: text' by raw interpolation. 4) Victim displays or logs the report; the terminal interprets the escapes (clearing/rewriting output, hyperlink spoofing) or the bidi controls reorder the displayed line, forging the apparent provenance/content of the dependency report.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: the same module's render_brief path goes to lengths to reject control characters in every interpolated workbook field, while find_dependency_prose_candidates/format_prose_dependency_report apply no such check to the text they interpolate, despite the docstring warning not to log results verbatim\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-7",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "03f82c129ed533ece161e1baccf6e4c97dca6bcb",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "Length limits are applied inconsistently: tools/skills/checks/guards entries are capped at _MAX_STEP_ENTRY_LEN in validation, but step id, acceptance text and depends_on entries have no length cap in ",
+        "body": "Length limits are applied inconsistently: tools/skills/checks/guards entries are capped at _MAX_STEP_ENTRY_LEN in validation, but step id, acceptance text and depends_on entries have no length cap in verify_workbook, validate_step_dependencies or render_brief, and no total workbook size cap is applied in the parse path shown. A valid-digest attacker workbook with multi-megabyte acceptance/id or very many depends_on entries passes verification and is then raw-interpolated into the rendered agent brief.\n\nChain: 1) Attacker crafts a workbook with a genuine-looking step and an extremely large acceptance string (or huge id/depends_on list), computes its digest and delivers it. 2) verify_workbook checks digest, JSON strictness and control characters but imposes no size/length limit on acceptance, id or depends_on, so the step verifies. 3) render_brief interpolates acceptance, id and list(depends_on) verbatim into the brief given to the downstream agent. 4) The bloated brief exhausts agent context/tool budget or buries the genuine instruction, causing denial of the victim's automation run despite every structural check passing.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: _validate_step_text_fields and coerced_str_list explicitly enforce _MAX_STEP_ENTRY_LEN=1024 for tools/skills/checks/guards entries, showing a length-bound intent that acceptance/id/depends_on entirely escape\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 3
@@ -103,7 +162,7 @@
       {
         "stage": "ember",
         "status": "ran",
-        "detail": "score 4 confidence 0.7"
+        "detail": "score 3 confidence 0.7"
       },
       {
         "stage": "claude",
@@ -113,7 +172,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "1 trio findings"
+        "detail": "3 trio findings"
       },
       {
         "stage": "sca",
@@ -128,7 +187,7 @@
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -232,17 +291,17 @@
         }
       ]
     },
-    "synthesisAt": 1798056550061,
-    "signature": "0ad06fe3fdbed8c125703e5ee9258711c38e7bff297de646c6d551e7838a8912"
+    "synthesisAt": 1798057743784,
+    "signature": "6bb17603c47a2e8b926abda20961d389284b8b315d411460a7740f3d428f7c23"
   },
   "panelScore": {
-    "score": 1.5,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 1,
+    "openMajors": 4,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -250,12 +309,12 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 7,
-    "openNits": 1,
+    "openMajors": 3,
+    "openMinors": 4,
+    "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
@@ -279,27 +338,28 @@
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/workbook.py|security|validate_step_dependencies, verify_workbook and render_brief reject only C0/DEL controls (ord < 0x20 or == 0x7F) in step",
-      "|correctness|scripts/ts/orch_scorecard_v2.ts: the static named import of passthrough is at module top level outside the try/catch, so",
-      "|correctness|swarm/workbook.py: _contains_control_characters only rejects code points below 0x20 and 0x7F, so step ids and acceptance",
-      "|correctness|swarm/workbook.py: backfill_depends_on_file and find_dependency_prose_candidates set the symlink boundary to the filesys"
+      "swarm/workbook.py|security|Length limits are applied inconsistently: tools/skills/checks/guards entries are capped at _MAX_STEP_ENTRY_LEN in valida",
+      "swarm/workbook.py|security|The new prose path returns matching file lines verbatim and format_prose_dependency_report interpolates them raw, with n",
+      "swarm/workbook.py|security|Workbook text sanitisation rejects C0/C1 controls and U+2028/U+2029 but leaves Unicode bidi and format controls (e.g. U+",
+      "|correctness|scripts/ts/orch_scorecard_v2.ts statically imports passthrough at top level outside the try/catch; a missing/unloadable ",
+      "|correctness|swarm/workbook.py _rename_exchange selects Linux renameat2 syscall numbers solely from platform.machine() without verify",
+      "|correctness|swarm/workbook.py backfill_depends_on_file and find_dependency_prose_candidates set the boundary to the filesystem ancho",
+      "|correctness|swarm/workbook.py render_brief only validates depends_on entries when depends_on is a list/tuple; a string depends_on is"
     ],
     "incumbentOnly": [
-      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts uses a static top-level import { passthrough } from './passthrough.ts' outside the try b",
-      "swarm/workbook.py|correctness|_open_no_symlink_traversal opens the final file with O_NONBLOCK but find_dependency_prose_candidates then fstats and che",
-      "swarm/workbook.py|correctness|backfill_depends_on_file reads the file and computes insertions from raw_text, then re-checks identity (dev,ino,size,mti",
-      "swarm/workbook.py|correctness|validate_step_dependencies checks _contains_control_characters on step.id, step.acceptance (only if str) and depends_on ",
-      "swarm/workbook.py|correctness|verify_workbook's coerced_str_list accepts int entries for tools/skills/checks (legacy coercion) but rejects bool/None/f",
-      "swarm/workbook.py|security|Incomplete control-character rejection allows Unicode line separators to forge rendered brief lines. _contains_control_c",
-      "swarm/workbook.py|security|_open_pinned_directory follows symlinks at or above stop_at by opening each component without O_NOFOLLOW, and _open_no_s",
-      "swarm/workbook.py|security|render_brief validates only step.id and step.acceptance for control characters, but interpolates step.tools, step.skills",
-      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time weakens the original absolute 3s bound on 1M input to t_big < 10s plu"
+      "scripts/ts/orch_scorecard_v2.ts|correctness|Static top-level import { passthrough } from \"./passthrough.ts\" sits outside the try/catch. If passthrough.ts is missing",
+      "swarm/workbook.py|correctness|_rename_exchange selects Linux renameat2 syscall numbers solely from platform.machine() with no Linux/platform gate, and",
+      "swarm/workbook.py|correctness|render_brief substitutes () when depends_on is not a list/tuple, so its type is never validated: depends_on='ab' is sile",
+      "swarm/workbook.py|security|Post-exchange verification opens the swapped tmp_name with O_RDONLY|O_NOFOLLOW but no O_NONBLOCK, then reads it in an un",
+      "swarm/workbook.py|security|The rename-exchange verification path opens the exchanged old file with O_RDONLY|O_NOFOLLOW but without O_NONBLOCK (unli",
+      "swarm/workbook.py|security|_contains_control_characters rejects only ord<0x20, 0x7F-0x9F and U+2028/U+2029. Bidi controls (U+202A-U+202E, U+2066-U+",
+      "swarm/workbook.py|security|find_dependency_prose_candidates and format_prose_dependency_report never sanitize control or line-break characters in f"
     ]
   },
   "perLens": [
@@ -312,7 +372,7 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 4,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -326,7 +386,7 @@
     },
     {
       "lens": "security",
-      "raised": 1,
+      "raised": 3,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -340,7 +400,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-188-a1707bfd0a7f",
+    "runId": "ci-swcstudiospace/swarm-188-03f82c129ed5",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

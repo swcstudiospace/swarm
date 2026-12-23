@@ -429,7 +429,12 @@ def _nofollow_flag() -> int:
 def _rename_exchange(dir_fd: int, a: str, b: str) -> bool:
     """Atomically exchange two names in dir_fd via renameat2(RENAME_EXCHANGE); False if unavailable."""
     try:
-        import ctypes, platform
+        import ctypes, platform, sys
+        # renameat2 is Linux-only: syscall numbers/arch names are
+        # meaningless on macOS/other platforms, so refuse (the caller
+        # falls back to an atomic os.replace there).
+        if platform.system() != "Linux" or not sys.platform.startswith("linux"):
+            return False
         nr = {"x86_64": 316, "amd64": 316, "aarch64": 276, "arm64": 276, "riscv64": 276}.get(platform.machine().lower())
         if nr is None:
             return False
@@ -994,18 +999,42 @@ def backfill_depends_on_file(path: Any) -> bool:
             # identity and exact content before discarding it; on any
             # mismatch exchange back so the replacement is not kept.
             try:
-                _old_fd = os.open(tmp_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+                _old_fd = os.open(
+                    tmp_name,
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0),
+                    dir_fd=dir_fd,
+                )
                 try:
+                    # Validate type/nlink/identity/size from fstat before
+                    # reading: a FIFO swapped in must not block the open
+                    # read path, and a huge file must not grow memory.
                     _old_info = os.fstat(_old_fd)
-                    _old_chunks = []
-                    while True:
-                        _c = os.read(_old_fd, 65536)
-                        if not _c:
-                            break
-                        _old_chunks.append(_c)
+                    if (
+                        not stat.S_ISREG(_old_info.st_mode)
+                        or _old_info.st_nlink != 1
+                        or _old_info.st_size > _WORKBOOK_BACKFILL_MAX_BYTES
+                        or (_old_info.st_dev, _old_info.st_ino, _old_info.st_size, _old_info.st_mtime_ns) != identity
+                    ):
+                        _old_raw = None
+                    else:
+                        _old_chunks = []
+                        _old_total = 0
+                        while True:
+                            _c = os.read(
+                                _old_fd,
+                                min(65536, _WORKBOOK_BACKFILL_MAX_BYTES + 1 - _old_total),
+                            )
+                            if not _c:
+                                break
+                            _old_chunks.append(_c)
+                            _old_total += len(_c)
+                            if _old_total > _WORKBOOK_BACKFILL_MAX_BYTES:
+                                break
+                        _old_raw = b"".join(_old_chunks) if _old_total <= _WORKBOOK_BACKFILL_MAX_BYTES else None
                 finally:
                     os.close(_old_fd)
-                _old_raw = b"".join(_old_chunks)
             except OSError:
                 _old_info = None
                 _old_raw = None
@@ -1021,7 +1050,15 @@ def backfill_depends_on_file(path: Any) -> bool:
             os.unlink(tmp_name, dir_fd=dir_fd)
             tmp_name = None
         else:
-            raise OSError("rename_exchange unavailable; refusing non-atomic replace")
+            # Atomic fallback (e.g. non-Linux, unknown arch, or a
+            # filesystem without RENAME_EXCHANGE): os.replace via dirfds
+            # is an atomic rename on the same filesystem. The destination
+            # identity was re-checked immediately above.
+            try:
+                os.replace(tmp_name, write_target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except NotImplementedError as exc:
+                raise OSError("atomic replace unavailable on this platform") from exc
+            tmp_name = None
         try:
             os.fsync(dir_fd)
         except OSError:
@@ -1370,7 +1407,12 @@ def render_brief(workbook: Workbook | None, agents_manifest: Any) -> str:
                 f"workbook step id {step.id!r} must not contain control characters",
             )
         _validate_step_text_fields(step)
-        for _dep in step.depends_on if isinstance(step.depends_on, (list, tuple)) and not isinstance(step.depends_on, (str, bytes)) else ():
+        if isinstance(step.depends_on, (str, bytes)) or not isinstance(step.depends_on, (list, tuple)):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"workbook step {step.id} depends_on must be a list of step ids",
+            )
+        for _dep in step.depends_on:
             if not isinstance(_dep, str) or _contains_control_characters(_dep):
                 raise SwarmError(ErrorCode.E_CONTRACT, f"workbook step {step.id!r} depends_on entry {_dep!r} contains control characters")
         for tool in step.tools:
