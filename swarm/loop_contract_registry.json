@@ -1,7 +1,7 @@
 {
  "contract": "loop-contract",
  "contract_version": "1",
- "digest": "f081462ee42fc0f1b634b22ed721d6e36bbe404436a487118c2b9e084b9c6014",
+ "digest": "1a5f83a5ec04566bdb6c7f52e758502b3eb5bd112558b665436c1b8dff7b0eea",
  "guards": {
   "fsm.fail-closed": {
    "description": "Unknown states and unlisted (from, to) pairs are refused with no state change (swarm.fsm.allowed / require_legal; every table's callers).",
@@ -160,13 +160,13 @@
    "edge_guards": [
     {
      "event": "deps_satisfied",
-     "from": "waiting_dependency",
+     "from": "waiting",
      "guard": "lifecycle.wait-kind",
      "to": "queued"
     },
     {
      "event": "input_received",
-     "from": "waiting_input",
+     "from": "waiting",
      "guard": "lifecycle.wait-kind",
      "to": "running"
     }
@@ -254,34 +254,9 @@
      "to": "starting"
     },
     {
-     "event": "await_bus",
-     "from": "running",
-     "to": "waiting_bus"
-    },
-    {
-     "event": "await_dependency",
-     "from": "running",
-     "to": "waiting_dependency"
-    },
-    {
-     "event": "await_foreign",
-     "from": "running",
-     "to": "waiting_foreign"
-    },
-    {
      "event": "await_input",
      "from": "running",
-     "to": "waiting_input"
-    },
-    {
-     "event": "await_plane",
-     "from": "running",
-     "to": "waiting_plane"
-    },
-    {
-     "event": "await_realm",
-     "from": "running",
-     "to": "waiting_realm"
+     "to": "waiting"
     },
     {
      "event": "begin_handoff",
@@ -359,6 +334,11 @@
      "to": "waiting_realm"
     },
     {
+     "event": "bus_resolved",
+     "from": "waiting",
+     "to": "running"
+    },
+    {
      "event": "cancel",
      "from": "waiting",
      "to": "cancelled"
@@ -369,9 +349,34 @@
      "to": "timed_out"
     },
     {
+     "event": "deps_satisfied",
+     "from": "waiting",
+     "to": "queued"
+    },
+    {
      "event": "finish_error",
      "from": "waiting",
      "to": "failed"
+    },
+    {
+     "event": "foreign_resolved",
+     "from": "waiting",
+     "to": "running"
+    },
+    {
+     "event": "input_received",
+     "from": "waiting",
+     "to": "running"
+    },
+    {
+     "event": "plane_resolved",
+     "from": "waiting",
+     "to": "running"
+    },
+    {
+     "event": "realm_resolved",
+     "from": "waiting",
+     "to": "running"
     },
     {
      "event": "bus_resolved",
@@ -496,6 +501,46 @@
    ],
    "version": "1"
   },
+  "swarm.sync-queue": {
+   "digest": "915a2e02a77067b2e3c4e603c3bc0a545b875be9b4d41e0c5cbb677905a66346",
+   "kind": "state-successors",
+   "states": [
+    "dead_lettered",
+    "delivered",
+    "discarded",
+    "enqueued",
+    "failed_transient",
+    "pending_redrive",
+    "redriven"
+   ],
+   "terminal": [
+    "delivered",
+    "discarded",
+    "redriven"
+   ],
+   "transitions": {
+    "dead_lettered": [
+     "enqueued"
+    ],
+    "delivered": [],
+    "discarded": [],
+    "enqueued": [
+     "dead_lettered",
+     "delivered",
+     "failed_transient"
+    ],
+    "failed_transient": [
+     "dead_lettered",
+     "delivered"
+    ],
+    "pending_redrive": [
+     "discarded",
+     "redriven"
+    ],
+    "redriven": []
+   },
+   "version": "1"
+  },
   "swarm.taskstore": {
    "digest": "03699fab2952d55a7a5487936957cd2eba5c80e46d9ecc8420a9e344ff5d5c3f",
    "kind": "state-successors",
@@ -585,6 +630,51 @@
      "BLOCKED",
      "CANCELLED",
      "PLANNED"
+    ]
+   },
+   "version": "1"
+  },
+  "swarm.tracker-sync": {
+   "digest": "e9af8ce344b61d185448a2a08b0b88a744e885bcaa11091d28ec35d671ce2597",
+   "kind": "state-successors",
+   "states": [
+    "conflict",
+    "failed",
+    "pending",
+    "skipped_unavailable",
+    "synced"
+   ],
+   "terminal": [],
+   "transitions": {
+    "conflict": [
+     "failed",
+     "pending",
+     "skipped_unavailable",
+     "synced"
+    ],
+    "failed": [
+     "conflict",
+     "pending",
+     "skipped_unavailable",
+     "synced"
+    ],
+    "pending": [
+     "conflict",
+     "failed",
+     "skipped_unavailable",
+     "synced"
+    ],
+    "skipped_unavailable": [
+     "conflict",
+     "failed",
+     "pending",
+     "synced"
+    ],
+    "synced": [
+     "conflict",
+     "failed",
+     "pending",
+     "skipped_unavailable"
     ]
    },
    "version": "1"

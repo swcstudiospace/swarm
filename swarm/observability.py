@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from .atomic_file import write_text_atomic
 from .paths import swarm_dir
 from .runlog import emit
-from .state_store import claude_state_dir, get_swarm_state_store
+from .state_store import claude_state_dir, derive_swarm_state, get_swarm_state_store
 from .lifecycle import TRANSITIONS, RunState, from_task_state
 
 if TYPE_CHECKING:
@@ -60,30 +60,12 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
     States are counted from the Task Store rows only; a Task Store that cannot be read is ERROR, never derived from events.
     """
     store = get_swarm_state_store(root=root)
-    done = 0
-    total = 0
-    active = 0
-    try:
-        from .taskstore import TaskStore
-        ts = TaskStore(root=root)
-        tasks = ts.list(correlation_id=corr) if corr else ts.list()
-    except Exception:  # noqa: BLE001 - an unreadable Task Store is ERROR; the state is never derived from events
-        state = "ERROR"
-    else:
-        total = len(tasks)
-        done = sum(1 for t in tasks if t.get("state") in ("DONE", "APPROVED"))
-        failures = sum(1 for t in tasks if t.get("state") in ("FAILED", "ESCALATED"))
-        active = sum(1 for t in tasks if t.get("state") in ("PENDING", "RUNNING", "IN_PROGRESS"))
-        if total == 0:
-            state = "EMPTY"
-        elif done == total:
-            state = "COMPLETED"
-        elif failures > 0:
-            state = "PARTIAL_FAILURE" if done > 0 else "ERROR"
-        else:
-            state = "IN_PROGRESS"
-
-    progress = {"done": done, "total": total, "active": active}
+    # Derivation lives in state_store.derive_swarm_state (U36): single source
+    # for the TaskStore-rows -> state+progress mapping.
+    derived = derive_swarm_state(root, corr=corr)
+    state = derived["swarm_state"]
+    progress = derived["progress"]
+    done, total, active = progress["done"], progress["total"], progress["active"]
     # support consolidated metrics
     consolidated = {"done": done, "total": total, "active": active, "completion": (done / total * 100) if total else 0}
     extra: dict[str, Any] = {"consolidated_metrics": consolidated, "slice_id": slice_id}
@@ -225,18 +207,7 @@ def emit_inline_transition(store: TaskStore, task: dict[str, Any], from_state: s
     telemetry.py."""
     if (task.get("notes_json") or {}).get("running") is not None:
         return []
-    def _project(s: Any) -> RunState | None:
-        # F-48/F-49: known waiting rows derive their bound kind; legacy
-        # unsorted WAITING (unknown states) yields no projection here.
-        try:
-            state = from_task_state(s)
-        except Exception:  # noqa: BLE001 - unknown state: no projection, emit nothing
-            return None
-        return None if state is RunState.WAITING else state
-
-    before, after = _project(from_state), _project(to_state)
-    if before is None or after is None:
-        return []
+    before, after = from_task_state(from_state), from_task_state(to_state)
     event = next((ev for (src, ev), dst in TRANSITIONS.items() if src is before and dst is after), None)
     if before is after or event is None:
         return []

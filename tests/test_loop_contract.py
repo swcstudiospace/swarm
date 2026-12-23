@@ -56,11 +56,7 @@ def test_fsm_map_reads_the_registry():
     assert fsm_map.MAPPING == {k: dict(v) for k, v in doc["mapping"]["rows"].items()}
     assert fsm_map.impossible == frozenset(tuple(c) for c in doc["mapping"]["impossible"])
     # The W4 behaviour is unchanged by the move.
-    # F-46: CREATED binds to dependency; input refuses.
-    with pytest.raises(ValueError):
-        fsm_map.readiness("CREATED", wait_kind="input")
-    assert fsm_map.readiness("CREATED", wait_kind="dependency") == {"run": "waiting_dependency", "stage": "undiscussed", "lifecycle": "ready"}
-    assert fsm_map.readiness("CREATED")["run"] == "waiting_dependency"
+    assert fsm_map.readiness("CREATED") == {"run": "waiting", "stage": "undiscussed", "lifecycle": "ready"}
     assert fsm_map.is_possible(("DONE", "completed", "done-hold", "completed"))
     assert not fsm_map.is_possible(("DONE", "running", "executing", "executing"))
 
