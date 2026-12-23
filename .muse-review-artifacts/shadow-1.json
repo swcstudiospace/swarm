@@ -1,122 +1,38 @@
 {
-  "briefHash": "497f919f3ddc8734360be653190354584a71df4afe5cb2962d74a453b1ecdf17",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "497f919f3ddc8734360be653190354584a71df4afe5cb2962d74a453b1ecdf17",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 209,
-    "headSha": "72ce85075368a1abe4f6c91fcb4050282d559354",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 5,
+      "openMajors": 0,
       "openMinors": 0,
       "openNits": 0,
       "minorDeduction": 0,
-      "caps": [],
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 209,
-        "headSha": "72ce85075368a1abe4f6c91fcb4050282d559354",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py: _genesis_mac() changes the .genesis MAC to include purpose=genesis, but _check_anchor_locked() now expects only the new MAC with no legacy fallback or migration, so every H",
-        "body": "swarm/hitl_ledger_store.py: _genesis_mac() changes the .genesis MAC to include purpose=genesis, but _check_anchor_locked() now expects only the new MAC with no legacy fallback or migration, so every HITL ledger created before this diff will fail verification as HitlStoreCorruptError after upgrade.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 209,
-        "headSha": "72ce85075368a1abe4f6c91fcb4050282d559354",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/task_read.py _int_param(): text.lstrip('-').isdigit() accepts inputs such as '--5' and Unicode digit strings like superscript two, after which int(text) raises ValueError; overlong digit strings",
-        "body": "swarm/task_read.py _int_param(): text.lstrip('-').isdigit() accepts inputs such as '--5' and Unicode digit strings like superscript two, after which int(text) raises ValueError; overlong digit strings can also raise ValueError from Python's int conversion limit. main() catches only SwarmError, so these become a traceback/non-JSON exit and Elixir maps them to 503 E-DEP instead of typed 400 E-INPUT.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 209,
-        "headSha": "72ce85075368a1abe4f6c91fcb4050282d559354",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/hitl_ledger_store.py _proof_matches(): provided.strip().encode('utf-8') raises UnicodeEncodeError for lone-surrogate strings, but only TypeError is caught, so a malformed proof can raise instead",
-        "body": "swarm/hitl_ledger_store.py _proof_matches(): provided.strip().encode('utf-8') raises UnicodeEncodeError for lone-surrogate strings, but only TypeError is caught, so a malformed proof can raise instead of failing closed with False (the prior str compare_digest path raised TypeError and was caught).",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 209,
-        "headSha": "72ce85075368a1abe4f6c91fcb4050282d559354",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/task_read.py _open() embeds the absolute store path and sqlite error in the E-DEP message, and the Elixir controller forwards helper error messages verbatim to the client, leaking server filesys",
-        "body": "swarm/task_read.py _open() embeds the absolute store path and sqlite error in the E-DEP message, and the Elixir controller forwards helper error messages verbatim to the client, leaking server filesystem details to authenticated callers.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 209,
-        "headSha": "72ce85075368a1abe4f6c91fcb4050282d559354",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/task_read.py list_tasks() loads the entire filtered TaskStore.list() result into memory and only then slices rows[off:off+lim], so paginated reads have unbounded memory/time cost proportional to",
-        "body": "swarm/task_read.py list_tasks() loads the entire filtered TaskStore.list() result into memory and only then slices rows[off:off+lim], so paginated reads have unbounded memory/time cost proportional to the full filtered set rather than the requested page.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 9 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 2 confidence 0.82"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -136,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (9 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -145,8 +61,8 @@
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -245,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1797970574745,
-    "signature": "75b46acec2d352755f30b2880d8edfa6ad63922f6eb19dfd592c270490847da3"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 0,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 5,
+    "openMajors": 0,
     "openMinors": 0,
     "openNits": 0,
     "minorDeduction": 0,
-    "caps": [],
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1,
+    "score": 4.5,
     "rubricVersion": "v2",
-    "openBlockers": 1,
-    "openMajors": 2,
-    "openMinors": 6,
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -287,33 +205,19 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (9 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "|correctness|swarm/hitl_ledger_store.py _proof_matches(): provided.strip().encode('utf-8') raises UnicodeEncodeError for lone-surroga",
-      "|correctness|swarm/hitl_ledger_store.py: _genesis_mac() changes the .genesis MAC to include purpose=genesis, but _check_anchor_locked",
-      "|correctness|swarm/task_read.py _int_param(): text.lstrip('-').isdigit() accepts inputs such as '--5' and Unicode digit strings like ",
-      "|correctness|swarm/task_read.py _open() embeds the absolute store path and sqlite error in the E-DEP message, and the Elixir controll",
-      "|correctness|swarm/task_read.py list_tasks() loads the entire filtered TaskStore.list() result into memory and only then slices rows["
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|correctness|query_args/2 silently drops any non-binary param value (e.g. ?limit[]=1 or ?limit[x]=1 parses to a list/map in Plug), so",
-      "elixir/swarm_control/lib/swarm_control/controllers/project_controller.ex|runtime|run_task_read/4 ignores the helper exit status: a helper that crashes after printing a partial/valid-looking JSON error ",
-      "swarm/hitl_ledger_store.py|correctness|A torn-append recovery truncates the data file to obj['start'] before checking that the prefix record count/head matches",
-      "swarm/hitl_ledger_store.py|correctness|Existing .genesis markers brick on upgrade: _genesis_mac() now hashes {\"purpose\":\"genesis\",\"seq\":0,\"head\":_GENESIS} but ",
-      "swarm/hitl_ledger_store.py|correctness|The append exception handler clears the pending marker unconditionally even when restoring the previous anchor failed (t",
-      "swarm/hitl_ledger_store.py|correctness|_read_locked()/_recover_pending_locked() and the always-exclusive _locked() now mutate on reads, and _clear_pending_lock",
-      "swarm/hitl_ledger_store.py|security|A leftover .pending marker can legitimize rollback of an already-committed HITL append. _append_locked writes the pendin",
-      "swarm/task_read.py|optimisation|list_tasks() loads the entire filtered TaskStore.list() result into memory and slices in Python, so a GET /api/tasks req",
-      "swarm/task_read.py|security|Authenticated GET /api/tasks forces an unbounded full-store load before pagination: swarm.task_read.list_tasks calls sto"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -326,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 5,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -354,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-209-72ce85075368",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

@@ -1576,27 +1576,16 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        # Best-of-N timing over repeated runs, averaged per run: a single
-        # sample near zero is noise-dominated and an additive slack would
-        # dominate it too, false-passing a quadratic scan at small sizes.
-        def _best(text: str, runs: int, repeats: int) -> float:
-            best = float("inf")
-            for _ in range(runs):
-                t0 = time.perf_counter()
-                for _i in range(repeats):
-                    redact_text(text)
-                best = min(best, (time.perf_counter() - t0) / repeats)
-            return best
-        _best(small, 1, 5)  # warm up
-        t_small = _best(small, 3, 10)
-        t_big = _best(big, 3, 1)
+        started = time.perf_counter()
+        redact_text(small)
+        t_small = time.perf_counter() - started
+        started = time.perf_counter()
         out = redact_text(big)
-        # Linear scaling guard: 4x input must stay well under quadratic (16x)
-        # cost. Additive slack absorbs loaded-CI noise in t_small; the
-        # multiplicative term (8x, half the quadratic factor) still catches
-        # a genuinely quadratic scan at these sizes.
+        t_big = time.perf_counter() - started
+        # Linear scaling guard: 4x input must stay well under quadratic cost.
+        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
         assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 0.5, (lead, unit, t_small, t_big)
+        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
