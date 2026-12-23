@@ -565,7 +565,7 @@ def test_derived_mismatched_and_noscope_drop_identity_extras_not_state(
     assert "per_id_partial" not in mismatched
     for key in ("slice_id", "subagent_id", "task_slice"):
         assert key not in mismatched, key
-    assert mismatched["note"] == "keep-me"  # F-75: generic extras survive
+    assert "note" not in mismatched  # F-80: generic extras do not leak across scopes
 
     no_scope = store.get(corr="")
     assert no_scope["swarm_state"] == "EMPTY"
@@ -576,7 +576,7 @@ def test_derived_mismatched_and_noscope_drop_identity_extras_not_state(
     assert "per_id_partial" not in no_scope
     for key in ("slice_id", "subagent_id", "task_slice"):
         assert key not in no_scope, key
-    assert no_scope["note"] == "keep-me"  # F-75: generic extras survive
+    assert "note" not in no_scope  # F-80: generic extras do not leak to no-scope
 
     matched = store.get(corr=CORR)
     assert matched["consolidated_metrics"] == {"done": 1, "total": 2, "active": 1, "completion": 50.0}
@@ -599,7 +599,7 @@ def test_derived_mismatched_and_noscope_drop_identity_extras_not_state(
     assert "per_id_partial" not in unscoped
     for key in ("slice_id", "subagent_id", "task_slice"):
         assert key not in unscoped, key
-    assert unscoped["note"] == "keep-me"  # F-75: generic extras survive, identity does not
+    assert "note" not in unscoped  # F-80: generic extras do not leak to no-scope
 
 
 def test_build_swarm_state_no_scope_error_partial_carries_subagent_id(tmp_path: Path) -> None:
@@ -641,14 +641,36 @@ def test_derived_matched_get_drops_stale_state_keys(monkeypatch: pytest.MonkeyPa
 
 
 def test_legacy_no_corr_get_does_not_leak_fossil_corr(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    # F-68 historical contract: legacy get() returns the fossil verbatim.
+    # F-79: legacy get() returns the fossil verbatim only for its own
+    # scope; a no-arg read against a named-corr fossil is fail-closed
+    # no-scope (never that corr's state/progress/extras), while a
+    # corr=None fossil still serves a no-arg read verbatim (F-68).
     monkeypatch.setenv("SWARM_STATE_SOURCE", "legacy")
     root = _fixture_root(tmp_path)
     store = SwarmStateStore(root=root)
     store.update("FAILED", corr=CORR, progress={"done": 0, "total": 99, "active": 0}, extra={"note": "secret"})
     got = store.get()
-    assert got["correlation_id"] == CORR and got["swarm_state"] == "FAILED" and got["note"] == "secret"
-    assert store.get(corr=CORR)["swarm_state"] == "FAILED"
+    assert got["swarm_state"] == "EMPTY" and got["correlation_id"] is None
+    assert got["progress"] == {"done": 0, "total": 0, "active": 0} and "note" not in got
+    assert store.get(corr=CORR)["swarm_state"] == "FAILED" and store.get(corr=CORR)["note"] == "secret"
+    # build_swarm_state(corr=A) persisting A's COMPLETED must not leak
+    # to a pre-existing no-arg reader either.
+    ts = TaskStore(root=root)
+    try:
+        ts.update("t-done", state="DONE")
+    finally:
+        ts.close()
+    built = build_swarm_state(corr=CORR, root=root)
+    # t-active still IN_PROGRESS on CORR fixture; complete it via update
+    ts = TaskStore(root=root)
+    try:
+        ts.update("t-active", state="DONE")
+    finally:
+        ts.close()
+    built = build_swarm_state(corr=CORR, root=root)
+    assert built["swarm_state"] == "COMPLETED"
+    anon = store.get()
+    assert anon["swarm_state"] == "EMPTY" and anon["correlation_id"] is None and "consolidated_metrics" not in anon
     store.update("RUNNING", corr=None, extra={"omp_status": "active"})
     got_none = store.get()
     assert got_none["swarm_state"] == "RUNNING" and got_none["omp_status"] == "active"

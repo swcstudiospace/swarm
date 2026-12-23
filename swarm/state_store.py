@@ -463,9 +463,12 @@ class SwarmStateStore:
 
     def get(self, *, corr: str | None = None) -> dict[str, Any]:
         """Public read API. Legacy mode returns the fossil file as before
-        only for the scope it was written under (no corr, or a matching
-        corr): a named corr the fossil was not written for gets that
-        corr's derived view, never another correlation's fossil state.
+        only for the scope it was written under (an exactly matching
+        corr, including the historical corr=None fossil for a no-arg
+        read): a no-arg read against a fossil written under a named
+        correlation gets the fail-closed no-scope derived view, and a
+        named corr the fossil was not written for gets that corr's
+        derived view, never another correlation's fossil state.
         Derived mode overlays the TaskStore-derived view
         (swarm_state/progress win; fossil extras, version and updated_at are
         preserved on a matched read). On a mismatched-corr read the
@@ -482,32 +485,35 @@ class SwarmStateStore:
         fossil = self._read_fossil()
         fossil_corr = fossil.get("correlation_id")
         if state_source() != "derived":
-            # Historical contract (F-68/F-73): legacy mode is the rollback
-            # path and returns the fossil verbatim for a no-arg read and
-            # for an exactly matched corr -- including a corr=None or
-            # corr='' fossil written via update(corr=None/'') (e.g. a
-            # RUNNING fossil), which must not collapse to derived EMPTY.
-            # Only a named mismatched corr derives its own view.
-            if corr is None or fossil_corr == corr:
+            # Historical contract (F-68/F-73), narrowed (F-79): legacy
+            # mode is the rollback path and returns the fossil verbatim
+            # only for an exactly matched corr -- for a no-arg read
+            # (corr=None) that means a corr=None fossil (the historical
+            # global, e.g. a RUNNING fossil via update(corr=None)),
+            # which must not collapse to derived EMPTY. A no-arg read
+            # against a fossil written under a named correlation (e.g.
+            # build_swarm_state(corr=A) persisting A's COMPLETED) must
+            # not receive A's state/progress/extras: it gets the
+            # fail-closed no-scope derived view. A mismatched named
+            # corr likewise derives its own view.
+            if fossil_corr == corr:
                 return fossil
             return derive_swarm_state(self.root, corr=corr)
-        # Derived mode (F-75): state/provenance keys never leak across
-        # scopes; generic fossil extras (note/custom payloads) survive
-        # on both matched and mismatched reads, while the fossil
-        # correlation's identity keys (slice/subagent/task_slice) only
-        # survive a same-scope (matched) read.
-        _identity = ("slice_id", "subagent_id", "task_slice")
-        generic = {k: v for k, v in fossil.items()
-                   if k not in _FOSSIL_STATE_KEYS and k not in _identity}
+        # Derived mode (F-75/F-80): no fossil extras of any kind leak
+        # across scopes -- mismatched and no-scope reads return the
+        # bare derived view (generic extras such as note/custom
+        # payloads written under the fossil's correlation do not
+        # survive onto another correlation's or a no-scope view).
+        # Only a matched read (below) preserves fossil extras.
         if corr == "":
-            return {**generic, **derive_swarm_state(self.root, corr="")}
+            return derive_swarm_state(self.root, corr="")
         if corr is not None and fossil_corr != corr:
-            return {**generic, **derive_swarm_state(self.root, corr=corr)}
+            return derive_swarm_state(self.root, corr=corr)
         effective_corr = corr if corr is not None else fossil_corr
         if effective_corr is None or effective_corr == "":
-            # No-scope (no corr and no real fossil corr): derived EMPTY
-            # plus generic extras; no fossil state/identity leak.
-            return {**generic, **derive_swarm_state(self.root, corr=None)}
+            # No-scope (no corr and no real fossil corr): bare derived
+            # EMPTY; no fossil state/extras leak.
+            return derive_swarm_state(self.root, corr=None)
         derived = derive_swarm_state(self.root, corr=effective_corr)
         # Matched (explicit, or implicit resolving to the fossil's corr):
         # same scope, so all non-state fossil extras -- generic and
