@@ -788,3 +788,36 @@ def test_f44_f45_planted_payload_not_inherited_into_passed(store):
         store.apply_verdict("9", "passed", correlation_id="c1",
                             evidence_digest=DIGEST, debt=DEBT)
     assert ei.value.code is ErrorCode.E_CONTRACT
+
+
+def test_f63_raw_put_rest_verdict_over_unresolvable_stored_verdict_refused(store):
+    from swarm.state_store import _tx
+
+    store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    conn = store._conn()
+    try:
+        with _tx(conn):
+            conn.execute("UPDATE phase_state SET verdict='legacy-garbage' WHERE phase_id='9'")
+    finally:
+        conn.close()
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "verification",
+                               "verdict": "passed", "correlation_id": "seed",
+                               "evidence": {"verifier_digest": DIGEST}})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert ei.value.details.get("field") == "verdict"
+    assert store.get_phase_state("9")["verdict"] == "legacy-garbage"
+    got = store.put_phase_state({"phase_id": "9", "stage": "verification",
+                                 "verdict": "not_run", "correlation_id": "seed"})
+    assert got["verdict"] == "not_run"
+
+
+def test_f64_flush_pending_lock_failure_not_masked_by_nameerror(store, monkeypatch):
+    class _ExplodingLocks(dict):
+        def setdefault(self, *args, **kwargs):
+            raise RuntimeError("setdefault boom")
+
+    monkeypatch.setattr(PhaseStateStore, "_flush_locks", _ExplodingLocks())
+    with pytest.raises(RuntimeError, match="setdefault boom"):
+        store._flush_pending("9")

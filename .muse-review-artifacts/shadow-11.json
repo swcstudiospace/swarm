@@ -1,0 +1,294 @@
+{
+  "briefHash": "67d4040a0bf560b2ae377bb031a75b271ae35ed0afc98b917c7a93bceab0dd2e",
+  "verdict": {
+    "briefHash": "67d4040a0bf560b2ae377bb031a75b271ae35ed0afc98b917c7a93bceab0dd2e",
+    "repo": "swcstudiospace/swarm",
+    "pr": 208,
+    "headSha": "6ec173148e576398ddadd49db66cc066fbde44fb",
+    "round": 11,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 208,
+        "headSha": "6ec173148e576398ddadd49db66cc066fbde44fb",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/phase_state_store.py"
+        },
+        "title": "phase_state_store hardening fences raw put, but no caller authentication exists on the owner writers themselves, so any principal able to reach a phase-write surface can manufacture a passed verdict e",
+        "body": "phase_state_store hardening fences raw put, but no caller authentication exists on the owner writers themselves, so any principal able to reach a phase-write surface can manufacture a passed verdict end-to-end\n\nChain: 1. Attacker (or a compromised/lower-privilege agent allowed to seed phase rows but not to certify verification) uses the still-permitted fresh raw put_phase_state to seat a row at stage=verification/verdict=unverified with an attacker-chosen correlation_id: fresh-put fence only rejects REST stages/verdicts, verifier_digest, ruling_ref, debt, awaiting and holds, and does not check LEGAL_TRANSITIONS or any ownership of correlation_id. 2. Attacker calls apply_verdict(phase_id, PASSED, correlation_id=<chosen>, evidence_digest=<any 64-char hex string>): _check_guards validates only the hex64 shape, ruling_ref/digest authenticity is never checked against a verifier or ruling authority, and legal edge verification->passed is satisfied because step 1 seeded that predecessor. 3. In the same transaction apply_verdict discards any pre-existing payload and rebuilds evidence solely from attacker-supplied parameters, inserts the canonically parked stage=passed/verdict=passed row, freezes it against raw-put correction via the verdict-parked fence, and emits a loop_contract phase transition carrying the phase.evidence-digest-required guard as if verification evidence had been presented. 4. Downstream consumers trusting phase_state as authoritative orchestration state treat the phase as verified/passed and proceed executing/releasing dependent work, although no verifier ever ran.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"independent second signal in same diff: fresh-put path in put_phase_state omits LEGAL_TRANSITIONS check while apply_verdict's only digest check is _check_guards' _HEX64_RE shape test\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "ran",
+        "detail": "1 refutation runs"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798045533338,
+    "signature": "c3287e24f64cff4ebd87c9dd2f555d22ec1a06d72639b347431ed5f8034e5546"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 1.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (15 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/phase_state_store.py|security|adversary survived: phase_state_store hardening fences raw put, but no caller authentication exists on the owner writers",
+      "swarm/phase_state_store.py|security|phase_state_store hardening fences raw put, but no caller authentication exists on the owner writers themselves, so any "
+    ],
+    "incumbentOnly": [
+      ".muse-review-artifacts/shadow-1.json|correctness|Tombstone note misattributes provenance: it states the removed shadow-1 content carried signature a171b89488ef5402f57381",
+      ".muse-review-artifacts/shadow-10.json|correctness|shadow-10.json is itself a full incomplete verdict artifact bound to stale headSha 4002f4c0ddd100b80fe626c18ab9fc6d663b4",
+      ".muse-review-artifacts/shadow-2.json|correctness|Tombstone note is factually wrong about the removed content and discards recoverable provenance: the removed shadow-2 ve",
+      "swarm/phase_state_store.py|runtime|_flush_pending's outer finally references `lock` unconditionally, but `lock` is only bound inside the preceding `with ty",
+      "swarm/phase_state_store.py|security|_check_put_fence verdict-change check only fires when both old and new verdicts resolve (_new_v is not None and _old_v i"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-208-6ec173148e57",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

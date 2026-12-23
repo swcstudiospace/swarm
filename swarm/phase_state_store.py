@@ -344,11 +344,16 @@ class PhaseStateStore:
         # verdict change — _check_guards/_resolve_verdict treat them alike.
         _new_v = _resolve_verdict(verdict)
         _old_v = _resolve_verdict(existing["verdict"])
-        # F38: only a resolvable-vs-resolvable mismatch is a verdict
-        # change; a legacy garbage verdict on either side must not make
-        # every same-stage put fail (the new verdict is validated by
-        # _check_guards below in any case).
-        if _new_v is not None and _old_v is not None and _new_v != _old_v:
+        # F38/F63: a resolvable-vs-resolvable mismatch is a verdict
+        # change; a legacy garbage stored verdict must not make every
+        # same-stage put fail when the new verdict is pre-verdict (the
+        # new verdict is validated by _check_guards below in any case),
+        # but a resolvable REST verdict over an unresolvable stored
+        # verdict differs by construction and must go through
+        # apply_verdict like any other verdict change.
+        if _new_v is not None and (
+                (_old_v is not None and _new_v != _old_v) or
+                (_old_v is None and _new_v.value in _REST_VERDICTS)):
             raise SwarmError(
                 ErrorCode.E_POLICY,
                 "phase verdict changes must go through "
@@ -772,6 +777,7 @@ class PhaseStateStore:
         and evicted when the last flusher releases it (F3), so flushed
         phases do not leak lock entries for the life of the process."""
         key = (str(Path(self.path).resolve()), phase_id)
+        lock = None
         with type(self)._flush_locks_guard:
             lock = type(self)._flush_locks.setdefault(key, threading.Lock())
             type(self)._flush_lock_refs[key] = type(self)._flush_lock_refs.get(key, 0) + 1
@@ -833,14 +839,15 @@ class PhaseStateStore:
                         conn.close()
                 return last_ev
         finally:
-            with type(self)._flush_locks_guard:
-                refs = type(self)._flush_lock_refs.get(key, 0) - 1
-                if refs > 0:
-                    type(self)._flush_lock_refs[key] = refs
-                else:
-                    type(self)._flush_lock_refs.pop(key, None)
-                    if type(self)._flush_locks.get(key) is lock:
-                        type(self)._flush_locks.pop(key, None)
+            if lock is not None:
+                with type(self)._flush_locks_guard:
+                    refs = type(self)._flush_lock_refs.get(key, 0) - 1
+                    if refs > 0:
+                        type(self)._flush_lock_refs[key] = refs
+                    else:
+                        type(self)._flush_lock_refs.pop(key, None)
+                        if type(self)._flush_locks.get(key) is lock:
+                            type(self)._flush_locks.pop(key, None)
 
     def _pending_payload(self, phase_id: str, frm: str, to: str,
                          correlation_id: str, guards: list[str]) -> str:
