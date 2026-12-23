@@ -40,20 +40,6 @@ audit pass / `passed` verdicts are `LAND`, landing only behind a
 continuum receipt that cites the native evidence. Full state map and event
 rules: the JSON face of this contract.
 
-Node identity is **injective**: alphanumerics pass through and every other
-character is encoded as `-<4-hex>-` (`.` → `-002e-`, whitespace → `-0020-`),
-never a plain `-` replacement, so `14.4`, `14 4` and `14-4` never collide.
-
-Swarm phase `LAND` is **not adapter-seeded**: an independent
-`swarm-phase-verifier` writer must first mint a pre-existing receipt with id
-`rcpt-swarm-<sanitised correlation>-<sanitised phase>-<verifier_digest[:32]>`,
-`correlation_id` bound to the phase correlation, and `detail` citing the full
-64-hex `evidence.verifier_digest` (plus `accepted_by=user` for every `debt[]`
-entry on `passed_with_recorded_debt`). The adapter only verifies that receipt.
-`GATE_APPROVE`/`RESUME` likewise require a pre-existing, newly presented,
-single-use human/external ruling receipt bound to the node's
-correlation/subject and minted for the current gating episode.
-
 ## The two anti-patterns this contract kills
 
 1. **Blocked amnesia (Substrate).** `PHASE_BLOCKED` "does not remember

@@ -5,5 +5,8 @@
   "scripts": {
     "test": "bun test tests/ts",
     "build-agents": "bun scripts/ts/build_agents.ts"
+  },
+  "optionalDependencies": {
+    "xstate": "5.33.5"
   }
 }

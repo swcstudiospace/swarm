@@ -338,9 +338,7 @@ class TaskStore:
             self.conn = connect_readonly(self.path)
             self.conn.row_factory = sqlite3.Row
             self._tx_depth = 0
-            self._tx_owner: int | None = None
             self._live_dirty = False
-            self._mirror_pending: list[tuple[Any, Any, str]] = []
             return
         self.path = Path(path) if path else swarm_dir(root, create=True) / "tasks.db"
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -349,9 +347,7 @@ class TaskStore:
         self.conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False)  # contenders wait for the write lock, not "database is locked"
         self.conn.row_factory = sqlite3.Row
         self._tx_depth = 0
-        self._tx_owner: int | None = None  # F-9: thread owning the outermost tx; deferral is owner-keyed, not global-depth-keyed
         self._live_dirty = False  # a transition committed-in-intent inside transaction(): refresh live.json after the outermost commit
-        self._mirror_pending: list[tuple[Any, Any, str]] = []  # continuum mirrors deferred until the outermost commit
         self._tune_journal()
         self.conn.executescript(_SCHEMA)
         self._migrate_verdicts()
@@ -442,23 +438,13 @@ class TaskStore:
     @contextmanager
     def transaction(self) -> Iterator[TaskStore]:
         """All-or-nothing block: BEGIN IMMEDIATE (write lock) on outermost entry,
-        commit on success, rollback on exception. Nested entries join the outer one.
-
-        Parity contract (tests/parity corpus vectors depend on it): writes
-        made outside transaction() run in sqlite3's implicit transaction
-        and are expected to be committed by the NEXT transaction() entry
-        (the conn.commit() before BEGIN IMMEDIATE below) or an explicit
-        _commit(); do not drop that entry commit. Deferred continuum
-        mirrors are discarded only when this transaction itself rolls
-        back / its commit fails (the DB writes are rolled back, so
-        mirroring them would be phantom) -- and that discard is logged,
-        never silent. Implicit-write mirrors run immediately and are
-        not deferred, so the entry-commit path above is unchanged."""
-        to_mirror: list[tuple[Any, Any, str]] = []
+        commit on success, rollback on exception. Nested entries join the outer one."""
         with self._tx_lock:
             if self._tx_depth == 0:
-                self._tx_owner = threading.get_ident()
                 if self.conn.in_transaction:
+                    # Parity contract (tests/parity/_scheduler_corpus.py, reconcile vectors):
+                    # setup and verdict writes land in implicit transactions that the
+                    # next transaction() is expected to commit, not discard.
                     self.conn.commit()
                 self.conn.execute("BEGIN IMMEDIATE")
             self._tx_depth += 1
@@ -467,11 +453,7 @@ class TaskStore:
             except BaseException:
                 self._tx_depth -= 1
                 if self._tx_depth == 0:
-                    self._live_dirty = False
-                    self._tx_owner = None
-                    if self._mirror_pending:
-                        _LOG.warning("discarding %d deferred continuum mirror(s) on rollback", len(self._mirror_pending))
-                    self._mirror_pending.clear()  # rolled back: no phantom mirrors
+                    self._live_dirty = False  # rolled back: nothing to publish
                     self.conn.rollback()
                 raise
             self._tx_depth -= 1
@@ -479,46 +461,12 @@ class TaskStore:
                 try:
                     self.conn.commit()
                 except BaseException:
-                    self._live_dirty = False
-                    self._tx_owner = None
-                    if self._mirror_pending:
-                        _LOG.warning("discarding %d deferred continuum mirror(s) on commit failure", len(self._mirror_pending))
-                    self._mirror_pending.clear()
+                    self._live_dirty = False  # not committed: nothing to publish
                     self.conn.rollback()
                     raise
-                # Swap pending mirrors out BEFORE notifying (F-12): a notify
-                # failure must neither lose nor leak them into the next tx.
-                to_mirror, self._mirror_pending = self._mirror_pending, []
-                self._tx_owner = None
-                if self._live_dirty:
+                if self._live_dirty:  # after the write lock is released
                     self._live_dirty = False
-                    try:
-                        self._notify_committed()
-                    except Exception:
-                        _LOG.debug("post-commit notify failed", exc_info=True)
-        for before, after, reason in to_mirror:  # lock released, tx committed
-            self._run_continuum_mirror(before, after, reason)
-
-    def _run_continuum_mirror(self, before: Any, after: Any, reason: str) -> None:
-        try:
-            from . import continuum_adapter
-            continuum_adapter.mirror_task_transition(before, after, reason=reason, store=self)
-        except Exception:  # noqa: BLE001 - mirror never breaks the transition
-            pass
-
-    def _mirror_or_defer(self, before: Any, after: Any, reason: str) -> None:
-        """Mirror now, unless inside an enclosing transaction(): then defer
-        to the outermost commit (a rollback must not leave phantom rows,
-        and subprocess bridging must not run under the write lock)."""
-        with self._tx_lock:
-            # F-7: defer only when the CALLING thread owns the open
-            # transaction; a non-owner thread never enters the owner's
-            # pending list (its mirror would run/discard on the wrong
-            # transaction outcome), so it mirrors immediately.
-            if self._tx_depth and self._tx_owner == threading.get_ident():
-                self._mirror_pending.append((dict(before), dict(after), reason))
-                return
-        self._run_continuum_mirror(before, after, reason)
+                    self._notify_committed()
 
     # ---- CRUD -------------------------------------------------------------
     def create(
@@ -1493,8 +1441,13 @@ class TaskStore:
         self._notify_committed()
         after = self.get(task_id)
         # Wave 4 continuum mirror (additive, fail-soft, post-commit, off unless enabled):
-        # deferred to the outermost commit when inside an enclosing transaction().
-        self._mirror_or_defer(task, after, reason)
+        # dual-write the transition onto the continuum ledger/flow. `task` is the row read under the write lock.
+        try:
+            from . import continuum_adapter
+
+            continuum_adapter.mirror_task_transition(task, after, reason=reason, store=self)
+        except Exception:  # noqa: BLE001 - mirror never breaks the transition
+            pass
         return after
 
     def _notify_committed(self) -> None:

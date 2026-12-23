@@ -1,168 +1,38 @@
 {
-  "briefHash": "7598338e1214920a94acd083e8cf6383a17ea690e14cfebe47fb70896610682c",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "7598338e1214920a94acd083e8cf6383a17ea690e14cfebe47fb70896610682c",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 225,
-    "headSha": "4526edccc895fa3a6f107d656f9e876587ef72ca",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 4,
-      "openMinors": 3,
+      "openMajors": 0,
+      "openMinors": 0,
       "openNits": 0,
-      "minorDeduction": 1.5,
-      "caps": [],
+      "minorDeduction": 0,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [
-      {
-        "id": "F-1",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "4526edccc895fa3a6f107d656f9e876587ef72ca",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Major correctness: legitimate first-use GATE_APPROVE/RESUME is dead. swarm/continuum_adapter.py _receipt_resolves() calls bridge 'receipt' with node but no event type; swarm/continuum_bridge.mjs recei",
-        "body": "Major correctness: legitimate first-use GATE_APPROVE/RESUME is dead. swarm/continuum_adapter.py _receipt_resolves() calls bridge 'receipt' with node but no event type; swarm/continuum_bridge.mjs receipt mode then sets apprType='' when the receipt is not yet the node's last consumed ledger row, so approval_resolves is always false. _mirror_phase/_mirror_task/_phase_approval_markers/drive_event/local_episode_ok therefore refuse fresh approvals forever; only crash-replay of an already-consumed receipt can pass.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "4526edccc895fa3a6f107d656f9e876587ef72ca",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Major correctness: outbox backlog replay is unreachable. _replay() uses _reread_phase_row()/_reread_task_row() with require_full=True, but those unconditionally require queued verdict/holds/awaiting/d",
-        "body": "Major correctness: outbox backlog replay is unreachable. _replay() uses _reread_phase_row()/_reread_task_row() with require_full=True, but those unconditionally require queued verdict/holds/awaiting/debt/evidence/updated_at (phase) and attempt/rework_loops/notes_json/created_at/updated_at (task) to equal the CURRENT committed row. Once the row advances past the queued episode those fields differ, replay is refused non-retryably and dropped by flush_outbox(), contradicting the backlog branch that would mirror dict(queued_to)/dict(queued_after); the backlog test masks this by using identical 'now' fields.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "4526edccc895fa3a6f107d656f9e876587ef72ca",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Major security: privileged executable/loader hijack remains outside the adapter's allowlisted node spawn. swarm/continuum_bridge.mjs pins only bare BENDSQL='bendsql' and PY='python3' and childEnv() on",
-        "body": "Major security: privileged executable/loader hijack remains outside the adapter's allowlisted node spawn. swarm/continuum_bridge.mjs pins only bare BENDSQL='bendsql' and PY='python3' and childEnv() only deletes TOKEN_ENV_NAMES/PINNED_ENV_NAMES/SWARM_DIR; swarm/continuum_reconcile.py sql_rows() likewise uses bare 'bendsql' and filters only CONTINUUM_*/SWARM_DIR/SWARM_CONTINUUM_TRUSTED_STORE. PATH, LD_PRELOAD/LD_LIBRARY_PATH and PYTHONPATH are inherited, so a poisoned env for direct bridge/reconcile execution replaces bendsql/python3 or shadows nats, exfiltrating BENDSQL_DSN/NATS token or forging local-check/flow answers.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "4526edccc895fa3a6f107d656f9e876587ef72ca",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Minor correctness: _replay() 7d expiry only applies when queued_at is a parseable string; entries with missing or unparseable queued_at never expire (ValueError is swallowed), contrary to the stale-en",
-        "body": "Minor correctness: _replay() 7d expiry only applies when queued_at is a parseable string; entries with missing or unparseable queued_at never expire (ValueError is swallowed), contrary to the stale-entry expiry claim.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "4526edccc895fa3a6f107d656f9e876587ef72ca",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/continuum_reconcile.py"
-        },
-        "title": "The independent verifier is itself compromisable through its inherited environment, turning credential theft into a self-consistent forged ledger that a clean verifier accepts. continuum_reconcile.py ",
-        "body": "The independent verifier is itself compromisable through its inherited environment, turning credential theft into a self-consistent forged ledger that a clean verifier accepts. continuum_reconcile.py sql_rows() executes bare 'bendsql' with only CONTINUUM_*/SWARM_DIR/SWARM_CONTINUUM_TRUSTED_STORE filtered and adds BENDSQL_DSN containing the Databend password, while flow_counts() does a bare 'import nats' under retained PYTHONPATH and passes _token() read from the pinned NATS conf to nats.connect(token=...). Neither PATH, LD_PRELOAD/LD_LIBRARY_PATH, PYTHONPATH nor the nats module identity is pinned.\n\nChain: 1) Attacker with env influence (but no code execution) over an operator/cron/CI reconcile run sets PATH=/tmp/evil:$PATH and/or PYTHONPATH=/tmp/evil with a fake nats.py. 2) sql_rows() resolves the fake bendsql and hands it BENDSQL_DSN with the omega_prime Databend password, exfiltrating direct DB credentials that bypass every bridge caller/owner/per-tool token check; flow_counts() hands the same env's fake nats.connect the pinned-conf NATS token. 3) Attacker writes continuum_receipts/transitions/snapshots directly in Databend as omega_prime, computing template-valid receipt ids/details (phase digest[:32] template, task envelope-digest recomputation) from the local row, and publishes forged continuum.machine.* messages with the stolen NATS token. 4) A later clean reconcile recomputes history==ledger==flow and receipts_ok template/id/timing/single-use checks over attacker-consistent rows and reports all_match, so poisoned phases/tasks appear independently verified and landed/approved.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: sql_rows() keeps PATH/LD_*/PYTHONPATH (filters only CONTINUUM_*/SWARM_DIR/SWARM_CONTINUUM_TRUSTED_STORE) while injecting BENDSQL_DSN, and flow_counts() passes _token() to a bare PYTHONPATH-resolved 'import nats' with no sanitisation in the reconcile process\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "4526edccc895fa3a6f107d656f9e876587ef72ca",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/continuum_bridge.mjs"
-        },
-        "title": "When continuum_bridge.mjs is invoked outside the adapter's new allowlisted _bridge() env (direct operator/scenario/CLI use), loader/interpreter variables and bare child executables remain attacker-sel",
-        "body": "When continuum_bridge.mjs is invoked outside the adapter's new allowlisted _bridge() env (direct operator/scenario/CLI use), loader/interpreter variables and bare child executables remain attacker-selectable in the privileged bridge. childEnv() deletes only TOKEN_ENV_NAMES/PINNED_ENV_NAMES/SWARM_DIR; BENDSQL='bendsql' and PY='python3' are bare PATH-resolved names, localEpisodeOk() trusts the python3 child's JSON, and sql() injects BENDSQL_DSN into the bendsql child. NODE_OPTIONS/LD_PRELOAD execute at bridge startup before token handling.\n\nChain: 1) Attacker with env influence over a direct bridge invocation sets NODE_OPTIONS=--require=/tmp/evil.js or LD_PRELOAD=/tmp/evil.so, PATH=/tmp/evil:$PATH, PYTHONPATH=/tmp/evil. 2) The payload runs in the bridge as the swarm uid before/at token deletion, reading process.env caller/owner tokens and the pinned ~/.continuum/*.token and databend-omega.pass files, and can monkeypatch module/child loading. 3) Fake bendsql receives BENDSQL_DSN (direct omega_prime DB access) and fake python3 answers continuum_local_check.py with unconditional {\"ok\":true}, nullifying localEpisodeOk() episode binding; with stolen per-tool tokens the attacker seeds template-correct swarm-phase-verifier/swarm-task-gate-verdicts receipts citing digests from the local store. 4) GATE_APPROVE/RESUME/LAND then pass resolveApprovalForNode/resolveEvidence and the forged local check, are ledgered/snapshotted/published, and a clean reconcile accepts them because receipts, ledger, flow and the locally edited committed row are mutually consistent.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: BENDSQL/PY are bare names, childEnv() has no LD_*/NODE_OPTIONS/PYTHONPATH/PATH deletion, and localEpisodeOk() trusts JSON from that PATH/PYTHONPATH-resolved python3 child while sql() puts the Databend DSN in its env\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "4526edccc895fa3a6f107d656f9e876587ef72ca",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/taskstore.py"
-        },
-        "title": "A phantom-mirror race burns single-use human approvals permanently. TaskStore._mirror_or_defer() mirrors immediately when the calling thread is not the transaction owner, even though the write belongs",
-        "body": "A phantom-mirror race burns single-use human approvals permanently. TaskStore._mirror_or_defer() mirrors immediately when the calling thread is not the transaction owner, even though the write belongs to another thread's open transaction() on the shared connection; a later rollback discards only DB writes and deferred (owner) mirrors, never the already-driven bridge transition or the adapter's persisted consumed-approval log.\n\nChain: 1) Thread A opens transaction() and makes uncommitted task writes; thread B transitions the same/shared store, is not _tx_owner, so _mirror_or_defer() runs _run_continuum_mirror() immediately instead of deferring. 2) The mirror drives GATE_APPROVE/RESUME through the bridge (consuming the approval receipt as evidence_ref in continuum_transitions) and _mirror_task() appends that ref to continuum-consumed-approvals.jsonl via _record_consumed_approval(). 3) Thread A's transaction rolls back (or commit fails): local rows revert, but the Databend ledger row and the consumed-approvals file entry persist. 4) The legitimate retry re-presenting the same newly-presented approval ref is excluded by _persisted_consumed_approvals() in _task_approval_marker() and rejected as consumed by the bridge, so the gate can never be approved/resumed with that receipt — a permanent approval-burn/gate deadlock plus a phantom kernel transition with no committed local episode.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal: _mirror_task() records consumed approvals only after a successful bridge step with no transaction coupling, and _persisted_consumed_approvals() excludes those refs across invocations, while transaction() rollback clears only _mirror_pending\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      }
-    ],
+    "findings": [],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "5 parts across 14 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 1 confidence 0.88"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -172,27 +42,27 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "3 trio findings"
+        "detail": "0 trio findings"
       },
       {
         "stage": "sca",
         "status": "ran",
-        "detail": "0 introduced advisories (0 at head across 1 lockfile(s))"
+        "detail": "no dependency manifest or lockfile changes"
       },
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (14 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "failed",
-        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "0 refutation runs"
       }
     ],
     "panelComplete": false,
@@ -291,31 +161,33 @@
         }
       ]
     },
-    "synthesisAt": 1798055640714,
-    "signature": "be2ab1615c1d28157ca946e8ff62db732dece73cf173799306f25c4aea29568f"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
-    "score": 0,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 4,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 0,
     "openNits": 0,
-    "minorDeduction": 1.5,
-    "caps": [],
+    "minorDeduction": 0,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 0,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 5,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -328,39 +200,24 @@
     {
       "stage": "sca",
       "status": "ran",
-      "detail": "0 introduced advisories (0 at head across 1 lockfile(s))"
+      "detail": "no dependency manifest or lockfile changes"
     },
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (14 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [
-      "swarm/continuum_bridge.mjs|security|When continuum_bridge.mjs is invoked outside the adapter's new allowlisted _bridge() env (direct operator/scenario/CLI u",
-      "swarm/continuum_reconcile.py|security|The independent verifier is itself compromisable through its inherited environment, turning credential theft into a self",
-      "swarm/taskstore.py|security|A phantom-mirror race burns single-use human approvals permanently. TaskStore._mirror_or_defer() mirrors immediately whe",
-      "|correctness|Major correctness: legitimate first-use GATE_APPROVE/RESUME is dead. swarm/continuum_adapter.py _receipt_resolves() call",
-      "|correctness|Major correctness: outbox backlog replay is unreachable. _replay() uses _reread_phase_row()/_reread_task_row() with requ",
-      "|correctness|Major security: privileged executable/loader hijack remains outside the adapter's allowlisted node spawn. swarm/continuu",
-      "|correctness|Minor correctness: _replay() 7d expiry only applies when queued_at is a parseable string; entries with missing or unpars"
-    ],
+    "panelOnly": [],
     "incumbentOnly": [
-      "swarm/continuum_adapter.py|correctness|Outbox backlog replay for earlier episodes is unreachable: _reread_phase_row()/_reread_task_row() with require_full=True",
-      "swarm/continuum_bridge.mjs|correctness|Legitimate first-use GATE_APPROVE/RESUME approval resolution is dead: adapter._receipt_resolves() calls bridge 'receipt'",
-      "swarm/continuum_bridge.mjs|security|Privileged child processes are still PATH/loader hijackable: BENDSQL='bendsql' and PY='python3' are bare PATH-resolved n",
-      "swarm/continuum_bridge.mjs|security|When the bridge is invoked directly (the supported operator/scenario path, as in its tests) rather than through the adap",
-      "swarm/continuum_publish.py|security|continuum_publish.py does a bare function-level 'import nats' with no PYTHONPATH sanitisation, and the bridge spawns it ",
-      "swarm/continuum_reconcile.py|security|Reconcile verifier executes bare 'bendsql' and inherits almost all of os.environ (filtering only CONTINUUM_*/SWARM_DIR/S",
-      "swarm/continuum_reconcile.py|security|The independent verifier is itself compromisable by the same poisoned environment it is meant to check against: sql_rows",
-      "swarm/phase_state_store.py|correctness|Phase transition logging to phase_transitions is best-effort try/except pass on a separate connection after put_phase_st"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -373,9 +230,9 @@
     },
     {
       "lens": "ember",
-      "raised": 4,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -387,9 +244,9 @@
     },
     {
       "lens": "security",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -401,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-225-4526edccc895",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

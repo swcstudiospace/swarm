@@ -108,12 +108,6 @@ class PhaseStateStore:
                   updated_at TEXT NOT NULL, correlation_id TEXT NOT NULL
                 )
             """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS phase_transitions (
-                  id INTEGER PRIMARY KEY AUTOINCREMENT, phase_id TEXT NOT NULL,
-                  from_stage TEXT, to_stage TEXT, correlation_id TEXT, ts TEXT NOT NULL
-                )
-            """)
             conn.commit()
         finally:
             conn.close()
@@ -150,8 +144,7 @@ class PhaseStateStore:
         finally:
             conn.close()
 
-    def put_phase_state(self, state: dict[str, Any],
-                        _transition: tuple[str, str, str, str] | None = None) -> dict[str, Any]:
+    def put_phase_state(self, state: dict[str, Any]) -> dict[str, Any]:
         phase_id = _check_phase_id(state.get("phase_id", ""))
         stage = state.get("stage", "undiscussed")
         verdict = state.get("verdict", "not_run")
@@ -174,16 +167,6 @@ class PhaseStateStore:
                      json.dumps(state.get("evidence", {})),
                      state.get("updated_at") or _now(), corr),
                 )
-                if _transition is not None:
-                    # F-6 (Round 8): transition log in the SAME transaction
-                    # as the row write — if the log insert fails the whole
-                    # put rolls back; no committed transition can lack its
-                    # log row (which would strand outbox replay forever).
-                    _frm, _to, _corr, _ts = _transition
-                    conn.execute("CREATE TABLE IF NOT EXISTS phase_transitions (id INTEGER PRIMARY KEY AUTOINCREMENT, phase_id TEXT NOT NULL, from_stage TEXT, to_stage TEXT, correlation_id TEXT, ts TEXT NOT NULL)")
-                    conn.execute(
-                        "INSERT INTO phase_transitions (phase_id, from_stage, to_stage, correlation_id, ts) VALUES (?,?,?,?,?)",
-                        (phase_id, _frm, _to, _corr, _ts))
         finally:
             conn.close()
         return self.get_phase_state(phase_id)
@@ -248,11 +231,7 @@ class PhaseStateStore:
             ev["ruling_ref"] = ruling_ref
             nxt["evidence"] = ev
         nxt["updated_at"] = _now()
-        # F-6 (Round 8): log row commits atomically with the phase row
-        # (same _tx in put_phase_state); a log failure rolls the
-        # transition back instead of stranding its outbox replay.
-        result = self.put_phase_state(
-            nxt, _transition=(from_state, to_stage, correlation_id, nxt["updated_at"]))
+        result = self.put_phase_state(nxt)
         from . import loop_contract
 
         guards = []
