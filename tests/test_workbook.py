@@ -130,13 +130,17 @@ def test_passing_step_without_evidence_refused_naming_step(tmp_path):
 def test_steps_stored_in_notes_on_ingest(tmp_path):
     store = _leased_store(tmp_path, {"workbook_ref": {"digest": "a" * 64, "handle": "h"},
                                      "workbook_step_ids": ["s1", "s2"]})
+    ev_path = tmp_path / "evidence.log"
+    ev_path.write_text("evidence", encoding="utf-8")
+    from swarm import loop_contract as _lc
+    evidence = _lc._mint_evidence_attestation("a" * 64 + ":s1", ev_path, attempt=1)
     result = {"task_id": "T-1", "state": "IN_PROGRESS",
-              "workbook_steps": [{"step_id": "s1", "state": "check-passed", "evidence": "e1"},
+              "workbook_steps": [{"step_id": "s1", "state": "check-passed", "evidence": evidence},
                                  {"step_id": "s2", "state": "started"}]}
     assert _apply(store, result) == "IN_PROGRESS"
     steps = store.get("T-1")["notes_json"]["workbook_steps"]
     assert steps["a" * 64 + ":s1"]["state"] == "check-passed"
-    assert steps["a" * 64 + ":s1"]["evidence"] == "e1"
+    assert steps["a" * 64 + ":s1"]["evidence"] == evidence
 
 
 def test_rework_delta_keeps_passed_drops_failed():
