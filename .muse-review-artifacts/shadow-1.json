@@ -1,19 +1,19 @@
 {
-  "briefHash": "9d561252ba5e6a20e3ec8c0cd8153224436e69d314521b04d798619a345c5fd5",
+  "briefHash": "05d7d90eae804debd66d224322186303138f1b0356d02a3ac0b952dbcf94c620",
   "verdict": {
-    "briefHash": "9d561252ba5e6a20e3ec8c0cd8153224436e69d314521b04d798619a345c5fd5",
+    "briefHash": "05d7d90eae804debd66d224322186303138f1b0356d02a3ac0b952dbcf94c620",
     "repo": "swcstudiospace/swarm",
     "pr": 225,
-    "headSha": "e839855f361b9138d3c18fac1e2a77014f60e02c",
+    "headSha": "a855d32f2f7b2303812061e6cac50c0cb79854c5",
     "round": 1,
     "score": {
-      "score": 0,
+      "score": 3,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 7,
-      "openMinors": 3,
+      "openMajors": 0,
+      "openMinors": 4,
       "openNits": 0,
-      "minorDeduction": 1.5,
+      "minorDeduction": 2,
       "caps": [],
       "missingStages": [
         "incumbent"
@@ -25,12 +25,16 @@
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "e839855f361b9138d3c18fac1e2a77014f60e02c",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Blocker: swarm/continuum_adapter.py _bridge() strips CONTINUUM_BRIDGE_TOKEN from the child env and forwards it only as CONTINUUM_BRIDGE_CALLER_TOKEN, while swarm/continuum_bridge.mjs assertCallerToken",
-        "body": "Blocker: swarm/continuum_adapter.py _bridge() strips CONTINUUM_BRIDGE_TOKEN from the child env and forwards it only as CONTINUUM_BRIDGE_CALLER_TOKEN, while swarm/continuum_bridge.mjs assertCallerToken() expects CONTINUUM_BRIDGE_TOKEN present in its own env to compare against, so every adapter write mode (create/step/seed-receipt) throws 'not configured (fail closed)' even on the first call.",
+        "headSha": "a855d32f2f7b2303812061e6cac50c0cb79854c5",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/continuum_bridge.mjs"
+        },
+        "title": "Bridge write access collapses to one bearer token forwarded in the child environment, and when no per-tool seed tokens are configured that token alone can mint verifier receipts and drive LAND directl",
+        "body": "Bridge write access collapses to one bearer token forwarded in the child environment, and when no per-tool seed tokens are configured that token alone can mint verifier receipts and drive LAND directly, bypassing every adapter-side check (signed envelopes, verdicts_since, required gates, user-accepted debt). resolveEvidence() for swarm-task-gate-verdicts only requires some 64-hex string anywhere in detail, and for swarm-phase-verifier only a receipt id ending in the first 32 hex of a digest cited in its own detail, with caller auto-stamped by the bridge, so a self-authored receipt is indistinguishable from an independently issued one.\n\nChain: 1. Attacker obtains CONTINUUM_BRIDGE_TOKEN (readable from the long-lived adapter process environment or from the env of any bridge subprocess _bridge() spawns with both CONTINUUM_BRIDGE_TOKEN and CONTINUUM_BRIDGE_CALLER_TOKEN set to it). 2. Attacker invokes continuum_bridge.mjs directly: seed-receipt <id> swarm-task-gate-verdicts <outcome> '<detail containing any 64-hex string>' <correlation> (assertToolToken() is a no-op unless CONTINUUM_TASK_VERDICT_TOKEN/ CONTINUUM_PHASE_VERIFIER_TOKEN are configured on the bridge). 3. Attacker calls bridge step with a LAND event citing ledger://receipts/<id> for a swarm-tasks-<correlation> node; resolveEvidence() passes on tool/outcome/auto-stamped caller plus the regex/suffix checks. 4. Ledger, snapshot and JetStream record a landed node and reconcile receipts_ok() passes, although no signed verdict envelope, gate coverage or debt acceptance ever existed.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"_bridge() in swarm/continuum_adapter.py forwards the shared token to every bridge child, and assertToolToken()/TOOL_SEED_TOKENS in continuum_bridge.mjs only enforce per-tool tokens when they happen to be configured\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -42,12 +46,16 @@
         "id": "F-2",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "e839855f361b9138d3c18fac1e2a77014f60e02c",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "_bridge() also does os.environ.pop('CONTINUUM_BRIDGE_TOKEN') on the parent process, permanently consuming the token after the first bridge call; any second call in the same process presents no caller ",
-        "body": "_bridge() also does os.environ.pop('CONTINUUM_BRIDGE_TOKEN') on the parent process, permanently consuming the token after the first bridge call; any second call in the same process presents no caller token at all.",
+        "headSha": "a855d32f2f7b2303812061e6cac50c0cb79854c5",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/continuum_bridge.mjs"
+        },
+        "title": "Approval-receipt binding to the gated node is a substring test, not an identity test: resolveApproval() accepts a receipt when expectedSubject appears anywhere in detail or receipt id. Phase and task ",
+        "body": "Approval-receipt binding to the gated node is a substring test, not an identity test: resolveApproval() accepts a receipt when expectedSubject appears anywhere in detail or receipt id. Phase and task ids in one correlation routinely overlap as substrings (9.1 inside 9.10, T1 inside T10), receipts are never consumed or expiry-checked, and the adapter re-checks only correlation, so one genuine approval for a sibling node can be replayed across re-gating cycles and sibling nodes in the same correlation.\n\nChain: 1. Attacker obtains one genuine human-approval/external-ruling receipt issued for a node in the same correlation whose id or detail contains the victim subject as a substring (e.g. phase 9.10 or task T10 for victim 9.1/T1), or simply reuses a receipt issued for the victim before rework re-gated it. 2. Attacker copies ledger://receipts/<id> into the victim row evidence (phase gate_approval/human_approval/ruling_ref) or task notes_json/row approval keys it controls. 3. _phase_approval_marker()/_task_approval_marker() pass correlation+subject to the bridge; resolveApproval() passes because correlation matches exactly and the subject substring occurs in detail/id. 4. _mirror_phase/_mirror_task drive GATE_APPROVE and/or RESUME on a node the human never ruled on in its current gated episode, continuing to a LAND recorded downstream as human-approved.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Adapter-side _receipt_resolves() in swarm/continuum_adapter.py re-verifies only payload correlation, never subject identity, uniqueness, or single-use, while resolveApproval() uses includes(expectedSubject) rather than equality/bound parsing\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -59,12 +67,16 @@
         "id": "F-3",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "e839855f361b9138d3c18fac1e2a77014f60e02c",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Phase LAND is unreachable: _mirror_phase() never seeds a swarm-phase-verifier receipt (no caller in the diff seeds that tool; _phase_receipt/_ruling_receipt_id are dead) yet LAND requires _land_receip",
-        "body": "Phase LAND is unreachable: _mirror_phase() never seeds a swarm-phase-verifier receipt (no caller in the diff seeds that tool; _phase_receipt/_ruling_receipt_id are dead) yet LAND requires _land_receipt_resolves() on a pre-existing receipt, and the retryable refusal is returned directly without outboxing, so passed/passed_with_recorded_debt can never LAND through the adapter and a later external seeding is never replayed.",
+        "headSha": "a855d32f2f7b2303812061e6cac50c0cb79854c5",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/continuum_adapter.py"
+        },
+        "title": "Outbox replay mints task LAND evidence from data the replay input itself supplies. _replay() trusts the queued before row verbatim and re-reads the current row from the canonical tasks.db checking onl",
+        "body": "Outbox replay mints task LAND evidence from data the replay input itself supplies. _replay() trusts the queued before row verbatim and re-reads the current row from the canonical tasks.db checking only state and (if present) correlation; _mirror_task() on replay runs with store=None so verdict envelopes are read from that same canonical DB, and _task_receipt() derives both the verdicts_since cut-off and required gates from the re-read row's own notes_json. An envelope with no issued_at/timestamp also skips the since check in _envelope_digests(). A forged queued entry plus a forged canonical row therefore satisfies every replay check and self-seeds a swarm-task-gate-verdicts receipt.\n\nChain: 1. Attacker with write access to the swarm dir appends a crafted task_transition entry to continuum-outbox.jsonl (before row chosen freely) and ensures canonical tasks.db contains a DONE task row for the target task/correlation with notes_json.result set, verdicts_since unset/0 and no gates, alongside a copied historical signed pass envelope row for that task_id. 2. flush_outbox() replays the entry; _reread_task_row() matches on state+correlation only. 3. _task_receipt() computes since=0 and required_gates=[] from the forged row, so _envelope_digests() accepts the historical envelope (strict correlation satisfied by copying it). 4. _mirror_task() self-seeds receipt rcpt-swarm-<corr>-<task>-<hash(binding over attacker rows/digests)> and drives kernel LAND; bridge resolveEvidence() and reconcile only re-check tool/outcome/64-hex presence. 5. Continuum records a verified DONE landing for a result no current-attempt gate ever passed.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"_replay_store_candidates() deliberately trusts only the canonical store, but _reread_task_row() performs no transition-history/attempt verification and _envelope_digests() skips the since filter when issued_at and row ts are absent\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -76,126 +88,16 @@
         "id": "F-4",
         "repo": "swcstudiospace/swarm",
         "pr": 225,
-        "headSha": "e839855f361b9138d3c18fac1e2a77014f60e02c",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Approval evidence is not bound to the gated node: bridge resolveApproval()/_receipt_resolves() check only tool/outcome (the adapter discards detail/correlation/caller), and _phase_approval_marker()/_t",
-        "body": "Approval evidence is not bound to the gated node: bridge resolveApproval()/_receipt_resolves() check only tool/outcome (the adapter discards detail/correlation/caller), and _phase_approval_marker()/_task_approval_marker() accept any resolving approval ref copied into a row's evidence/notes, so one human-approval receipt can be replayed to GATE_APPROVE/RESUME unrelated phases/tasks.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "e839855f361b9138d3c18fac1e2a77014f60e02c",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "_envelope_digests() accepts every historical pass/waive verdict row for a task_id (correlation checked only when both task and envelope carry one) with no binding to the current transition/result/atte",
-        "body": "_envelope_digests() accepts every historical pass/waive verdict row for a task_id (correlation checked only when both task and envelope carry one) with no binding to the current transition/result/attempt, so a stale signed envelope from an earlier attempt lands a later DONE/APPROVED via _task_receipt().",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-6",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "e839855f361b9138d3c18fac1e2a77014f60e02c",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "_replay_store_candidates() ignores the queued store_path and only tries <outbox_dir>/tasks.db; for custom-named TaskStore/PhaseStateStore DBs the re-read fails, _replay() returns a non-retryable refus",
-        "body": "_replay_store_candidates() ignores the queued store_path and only tries <outbox_dir>/tasks.db; for custom-named TaskStore/PhaseStateStore DBs the re-read fails, _replay() returns a non-retryable refusal, and flush_outbox() counts it as replayed and drops the entry, silently losing queued mirrors for non-canonical stores.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-7",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "e839855f361b9138d3c18fac1e2a77014f60e02c",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "package.json adds xstate under dependencies (the adapter docstring and bridge design say optional) with no lockfile change in the diff, so installs are not reproducible from the PR and the skipif-on-x",
-        "body": "package.json adds xstate under dependencies (the adapter docstring and bridge design say optional) with no lockfile change in the diff, so installs are not reproducible from the PR and the skipif-on-xstate bridge test can silently skip without node_modules.",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-8",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "e839855f361b9138d3c18fac1e2a77014f60e02c",
+        "headSha": "a855d32f2f7b2303812061e6cac50c0cb79854c5",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
           "path": "swarm/continuum_adapter.py"
         },
-        "title": "Approval receipts are not bound to the node they approve. _resolved_approval_marker() only checks that a ledger://receipts/ ref's tool/outcome pass resolveApproval() in continuum_bridge.mjs (human-app",
-        "body": "Approval receipts are not bound to the node they approve. _resolved_approval_marker() only checks that a ledger://receipts/ ref's tool/outcome pass resolveApproval() in continuum_bridge.mjs (human-approval/external-ruling + approved/ruling/ok); neither receiptRow's correlation_id/detail/caller nor the target correlation, phase, or task is compared. The same unbound ruling_note variable also satisfies both the RESUME guard and the subsequent GATE_APPROVE guard in _mirror_phase, so one copied receipt clears two distinct gated steps in a single drive.\n\nChain: 1. Attacker obtains any one genuine external-ruling/human-approval receipt ref (e.g. legitimately issued for a low-risk task/phase). 2. Attacker copies that ref into evidence.gate_approval/human_approval of a different phase, or notes_json of a different ESCALATED task it controls, or supplies it as ruling_ref on a hold exit. 3. _phase_approval_marker()/_task_approval_marker()/_resolved_approval_marker() accept it because _receipt_resolves() only requires approval_resolves=true, with no correlation/phase/task binding. 4. _mirror_phase/_mirror_task drive GATE_APPROVE (and, for hold exits, RESUME via the reused ruling_note) on a node the human never ruled on. 5. Downstream ledger/snapshot/JetStream record a human-approved transition supported only by a transplanted receipt.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"resolveApproval()/receiptRow() in continuum_bridge.mjs ignores correlation_id, detail and caller while _phase_approval_marker/_task_approval_marker in continuum_adapter.py never pass the target node identity to the resolver\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-9",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "e839855f361b9138d3c18fac1e2a77014f60e02c",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/continuum_adapter.py"
-        },
-        "title": "Task LAND evidence is self-minted by the adapter from historical verdict envelopes, unlike phase LAND which now requires a pre-existing verifier receipt. _mirror_task seeds a swarm-task-gate-verdicts ",
-        "body": "Task LAND evidence is self-minted by the adapter from historical verdict envelopes, unlike phase LAND which now requires a pre-existing verifier receipt. _mirror_task seeds a swarm-task-gate-verdicts receipt via seed_receipt() from _task_receipt(), and _envelope_digests() binds a verified envelope only to task_id (and to correlation only when the envelope names one); it does not bind to the current result, attempt, row version, or DONE/APPROVED transition. Bridge resolveEvidence() and reconcile receipts_ok() check only tool/outcome for swarm-task-gate-verdicts, with no digest-suffix check analogous to swarm-phase-verifier.\n\nChain: 1. A genuine signed pass/waive envelope for task T exists from an earlier attempt (or an envelope naming no correlation). 2. Task T is reworked/reset and its new result would not pass verification; the attacker-controlled agent transition moves it to APPROVED/DONE with a new notes_json.result. 3. _task_verdict_rows() returns the old envelope row and _envelope_digests() accepts it (task_id match, signature valid, correlation check skipped when absent, no result/attempt binding). 4. _mirror_task self-seeds rcpt-swarm-<corr>-<task>-<digest> as swarm-task-gate-verdicts and drives LAND. 5. Bridge and reconcile accept the receipt on tool/outcome alone, so the continuum records a verified DONE/APPROVED landing for an unverified result. The same path is reachable via outbox replay: a forged DONE row plus copied envelope row in canonical tasks.db matches the stage/correlation-only _reread_task_row check, then self-seeds on replay.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"_mirror_phase requires _land_receipt_resolves() pre-existing receipt (F-4 fix) while _mirror_task still calls seed_receipt() itself; resolveEvidence() in continuum_bridge.mjs digest-binds only swarm-phase-verifier, not swarm-task-gate-verdicts\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 1
-        },
-        "roundRaised": 1,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-10",
-        "repo": "swcstudiospace/swarm",
-        "pr": 225,
-        "headSha": "e839855f361b9138d3c18fac1e2a77014f60e02c",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "swarm/continuum_bridge.mjs"
-        },
-        "title": "Write-mode authorisation is a single shared token forwarded through the process environment, and the bridge lets any token presenter mint receipts that resolve as human approval. _bridge() copies the ",
-        "body": "Write-mode authorisation is a single shared token forwarded through the process environment, and the bridge lets any token presenter mint receipts that resolve as human approval. _bridge() copies the parent environment and presents CONTINUUM_BRIDGE_TOKEN as CONTINUUM_BRIDGE_CALLER_TOKEN to the node bridge subprocess; seedReceipt() accepts APPROVAL_TOOLS (human-approval, external-ruling) while hardcoding caller='swarm-continuum-adapter', and resolveApproval() ignores the caller column, so a forged human-approval receipt is indistinguishable from an external one. Bridge subprocess selection (CONTINUUM_BENDSQL, CONTINUUM_PYTHON, CONTINUUM_PUBLISH_PY, CONTINUUM_PASS_FILE, CONTINUUM_NATS_CONF) is likewise taken from the inherited environment and executed via execFileSync in sql()/publish().\n\nChain: 1. An agent/worker running in the swarm host process (or any same-uid local caller able to read the host's environment) obtains CONTINUUM_BRIDGE_TOKEN, which the adapter forwards in env on every bridge invocation; alternatively the agent influences CONTINUUM_BENDSQL/CONTINUUM_PYTHON/CONTINUUM_PUBLISH_PY in the inherited worker environment. 2. Caller invokes node continuum_bridge.mjs seed-receipt <id> human-approval approved '<detail>' or points a bridge child binary at attacker code that receives BENDSQL_DSN (Databend password) in env and can read the pass/NATS-conf files. 3. The minted human-approval receipt row resolves via approval_resolves regardless of its hardcoded caller. 4. Attacker cites the forged ref in a gated phase/task row; the adapter's _receipt_resolves() passes and drives GATE_APPROVE/RESUME, and with the token/env binary also drives step LAND directly. 5. Ledger, snapshot and JetStream agree on a human-approved landing that no human authorised; reconcile receipts_ok() passes on allowlisted tool/outcome.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"seedReceipt() allowlist includes APPROVAL_TOOLS with outcomes overlapping RECEIPT_OUTCOMES, resolveApproval() checks only tool/outcome (not caller), and _bridge()/childEnv() propagate the full parent environment minus only the two token names to bendsql/python children\" is not driver-verifiable and does not lift the ceiling",
+        "title": "Phase LAND evidence is circular: _mirror_phase() seeds the swarm-phase-verifier receipt itself from evidence.verifier_digest in the very row being mirrored (or from the caller-supplied evidence_digest",
+        "body": "Phase LAND evidence is circular: _mirror_phase() seeds the swarm-phase-verifier receipt itself from evidence.verifier_digest in the very row being mirrored (or from the caller-supplied evidence_digest argument when the committed row carries none), then treats _land_receipt_resolves() on that just-seeded receipt as independent verification. The bridge check it passes only confirms the adapter constructed matching id/detail/caller, so format-valid but fabricated digests become verifier-backed landed transitions with no independent verifier ever involved; the debt path likewise only re-checks accepted_by strings in the same row.\n\nChain: 1. Attacker-influenced workflow/agent transitions a phase to passed (or passed_with_recorded_debt with debt entries marked accepted_by='user' in its own row) supplying any 64-hex verifier_digest, which format-only local guards accept. 2. _mirror_phase() computes receipt_id/detail from that digest, calls seed_receipt('swarm-phase-verifier', ...) itself, and _land_receipt_resolves() returns true because resolveEvidence() finds the row it just inserted with the bridge-stamped tool caller. 3. Adapter drives LAND with ledger://receipts/<seeded id>. 4. Ledger/flow/snapshot and continuum_reconcile receipts_ok() all agree the phase landed behind verifier evidence, although the only verifier was the mirroring adapter citing the transition's own claim.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"_land_receipt_resolves() is invoked immediately after seed_receipt() on the identical receipt_id inside _mirror_phase(), and resolveEvidence() in continuum_bridge.mjs validates only self-consistency (digest cited in detail matches id suffix) plus the bridge-stamped caller\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 1
@@ -212,8 +114,8 @@
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 1 confidence 0.9"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -223,7 +125,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "3 trio findings"
+        "detail": "4 trio findings"
       },
       {
         "stage": "sca",
@@ -238,7 +140,7 @@
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -342,17 +244,17 @@
         }
       ]
     },
-    "synthesisAt": 1798048121268,
-    "signature": "a5f4d559013358fc7d5396bc74511621bbb8d6aa53cdb15c2fda3ae2cf205153"
+    "synthesisAt": 1798048596121,
+    "signature": "fc0cbe431473375fc89770c7ad51745c60638e536489a4a03b146fdfeb261299"
   },
   "panelScore": {
-    "score": 0,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 7,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [
       "incumbent"
@@ -362,9 +264,9 @@
   "incumbentScore": {
     "score": 0,
     "rubricVersion": "v2",
-    "openBlockers": 1,
-    "openMajors": 4,
-    "openMinors": 4,
+    "openBlockers": 0,
+    "openMajors": 5,
+    "openMinors": 6,
     "openNits": 0,
     "minorDeduction": 2,
     "caps": [],
@@ -389,33 +291,29 @@
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "swarm/continuum_adapter.py|security|Approval receipts are not bound to the node they approve. _resolved_approval_marker() only checks that a ledger://receip",
-      "swarm/continuum_adapter.py|security|Task LAND evidence is self-minted by the adapter from historical verdict envelopes, unlike phase LAND which now requires",
-      "swarm/continuum_bridge.mjs|security|Write-mode authorisation is a single shared token forwarded through the process environment, and the bridge lets any tok",
-      "|correctness|Approval evidence is not bound to the gated node: bridge resolveApproval()/_receipt_resolves() check only tool/outcome (",
-      "|correctness|Blocker: swarm/continuum_adapter.py _bridge() strips CONTINUUM_BRIDGE_TOKEN from the child env and forwards it only as C",
-      "|correctness|Phase LAND is unreachable: _mirror_phase() never seeds a swarm-phase-verifier receipt (no caller in the diff seeds that ",
-      "|correctness|_bridge() also does os.environ.pop('CONTINUUM_BRIDGE_TOKEN') on the parent process, permanently consuming the token afte",
-      "|correctness|_envelope_digests() accepts every historical pass/waive verdict row for a task_id (correlation checked only when both ta",
-      "|correctness|_replay_store_candidates() ignores the queued store_path and only tries <outbox_dir>/tasks.db; for custom-named TaskStor",
-      "|correctness|package.json adds xstate under dependencies (the adapter docstring and bridge design say optional) with no lockfile chan"
+      "swarm/continuum_adapter.py|security|Outbox replay mints task LAND evidence from data the replay input itself supplies. _replay() trusts the queued before ro",
+      "swarm/continuum_adapter.py|security|Phase LAND evidence is circular: _mirror_phase() seeds the swarm-phase-verifier receipt itself from evidence.verifier_di",
+      "swarm/continuum_bridge.mjs|security|Approval-receipt binding to the gated node is a substring test, not an identity test: resolveApproval() accepts a receip",
+      "swarm/continuum_bridge.mjs|security|Bridge write access collapses to one bearer token forwarded in the child environment, and when no per-tool seed tokens a"
     ],
     "incumbentOnly": [
-      "package.json|runtime|xstate is added as a pinned runtime dependency in package.json with no lockfile (bun.lock/package-lock.json) change in t",
-      "swarm/continuum_adapter.py|correctness|Bridge token forwarding is broken: _bridge() pops CONTINUUM_BRIDGE_TOKEN from os.environ on the first call (permanently ",
-      "swarm/continuum_adapter.py|correctness|Phase LAND now requires a pre-existing swarm-phase-verifier receipt (same deterministic id) but no code in this diff eve",
-      "swarm/continuum_adapter.py|security|Approval evidence is not bound to the gated node: _receipt_resolves() only checks the bridge's approval_resolves boolean",
-      "swarm/continuum_adapter.py|security|Phase landing can be forged on rework/re-proposal by combining cross-node approval-receipt reuse with replay of a determ",
-      "swarm/continuum_adapter.py|security|Task LAND evidence is self-seeded and replayable: _mirror_task seeds the swarm-task-gate-verdicts receipt from _task_rec",
-      "swarm/continuum_adapter.py|security|Task landing can be fully forged by combining two unbound checks: any genuine human-approval/external-ruling receipt res",
-      "swarm/continuum_bridge.mjs|security|seedReceipt() accepts APPROVAL_TOOLS (human-approval/external-ruling) with RECEIPT_OUTCOMES and hardcodes caller='swarm-",
-      "swarm/taskstore.py|correctness|TaskStore.transaction() parity-contract commit semantics are changed without the explanatory contract: the removed comme"
+      "package.json|correctness|package.json adds xstate 5.33.5 as an optionalDependency but the PR contains no lockfile (package-lock.json/bun.lock) ch",
+      "swarm/continuum_adapter.py|correctness|_envelope_digests() timestamp cut-off is bypassable by omission: when `since` is set, an envelope with issued_at=None an",
+      "swarm/continuum_adapter.py|correctness|_replay_store_candidates() now trusts only <outbox_dir>/tasks.db, but PhaseStateStore and custom TaskStore DBs routinely",
+      "swarm/continuum_adapter.py|security|A stale signed verdict envelope can land a reworked task as DONE/APPROVED: the freshness inputs live in the caller-contr",
+      "swarm/continuum_adapter.py|security|Phase LAND evidence is tautologically self-attested: the same adapter that mirrors an attacker-controlled passed row min",
+      "swarm/continuum_adapter.py|security|Phase LAND is self-minted with no independent verifier: _mirror_phase() calls seed_receipt('swarm-phase-verifier', ..., ",
+      "swarm/continuum_adapter.py|security|Same self-minting for tasks: _mirror_task() seeds 'swarm-task-gate-verdicts' itself from _task_receipt() and drives LAND",
+      "swarm/continuum_adapter.py|security|_mirror_phase() reuses the single ruling_note marker for both the hold-exit RESUME and a subsequent GATE_APPROVE in the ",
+      "swarm/continuum_adapter.py|security|_receipt_resolves() returns True whenever correlation_id is empty (final `return not correlation_id`), and _phase_approv",
+      "swarm/continuum_bridge.mjs|security|Bridge resolveApproval() binds subject only by substring (`row.detail.includes(expectedSubject) || row.id.includes(expec",
+      "swarm/continuum_bridge.mjs|security|Human-approval evidence is bound to its node only by substring: a genuine approval for one phase/task in the same correl"
     ]
   },
   "perLens": [
@@ -428,9 +326,9 @@
     },
     {
       "lens": "ember",
-      "raised": 7,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -442,7 +340,7 @@
     },
     {
       "lens": "security",
-      "raised": 3,
+      "raised": 4,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -456,7 +354,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-225-e839855f361b",
+    "runId": "ci-swcstudiospace/swarm-225-a855d32f2f7b",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

@@ -661,3 +661,62 @@ def test_bridge_rejects_approval_seed_tools_and_uses_tool_callers():
     assert "assertToolToken(tool)" in bridge
     assert "row.correlation !== expectedCorrelation" in bridge
     assert "'swarm-continuum-adapter'," not in bridge
+
+
+# --- Round-2 review findings (F-1..F-8) ------------------------------------
+
+def test_receipt_resolves_empty_correlation_fails_closed(monkeypatch):
+    monkeypatch.setattr(adapter, "_bridge",
+                        lambda *a, **k: (0, {"approval_resolves": True,
+                                             "correlation": ""}, ""))
+    assert adapter._receipt_resolves(
+        "ledger://receipts/rcpt-1", "", "9.1") is False
+
+
+def test_bridge_subject_is_delimited_and_tool_tokens_fail_closed():
+    bridge = (Path(adapter.__file__).parent
+              / "continuum_bridge.mjs").read_text()
+    assert "containsDelimitedToken" in bridge
+    assert ".includes(expectedSubject)" not in bridge
+    assert "if (!expectedCorrelation || row.correlation !== expectedCorrelation)" in bridge
+    assert "per-tool token for '${tool}' not configured (fail closed)" in bridge
+
+
+def test_replay_candidates_validate_queued_path(tmp_path):
+    home = tmp_path / "home"; home.mkdir()
+    custom = home / "custom-phases.db"; custom.write_text("x")
+    outside = tmp_path / "outside.db"; outside.write_text("x")
+    got = adapter._replay_store_candidates(
+        {"store_path": str(custom)}, home)
+    assert got[0] == custom.resolve()
+    got = adapter._replay_store_candidates(
+        {"store_path": str(outside)}, home)
+    assert custom.resolve() not in got and outside.resolve() not in got
+    assert got == [adapter._canonical_store(home)]
+
+
+def test_envelope_missing_timestamps_rejected_when_since(monkeypatch):
+    import swarm.gates as gates
+    monkeypatch.setattr(gates, "validate_verdict", lambda env: env["payload"])
+
+    def env(issued):
+        return json.dumps({"correlation_id": "corr-1", "sig": "s",
+                           "payload": {"task_id": "T1", "verdict": "pass",
+                                       "gate": "review", "issued_at": issued}})
+    rows = [{"task_id": "T1", "ts": None, "sig": "s",
+             "envelope_json": env(None)},
+            {"task_id": "T1", "ts": 600.0, "sig": "s",
+             "envelope_json": env(600.0)}]
+    assert adapter._envelope_digests(rows, "corr-1", since=100.0) == [
+        adapter.hashlib.sha256(rows[1]["envelope_json"].encode()).hexdigest()]
+
+
+def test_reworked_task_without_verdicts_since_has_no_evidence():
+    after = trow("DONE", attempt=2, rework_loops=1,
+                 notes_json={"result": {}})
+    assert adapter._task_receipt(after, None, None, trow("IN_PROGRESS")) is None
+
+
+def test_root_lockfile_pins_xstate():
+    lock = json.loads((REPO / "package-lock.json").read_text())
+    assert lock["packages"]["node_modules/xstate"]["version"] == "5.33.5"

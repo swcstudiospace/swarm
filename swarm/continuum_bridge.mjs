@@ -318,19 +318,32 @@ function receiptRow(ref) {
 // gated node: when an expected correlation/subject is given, the
 // receipt must have been issued for exactly that correlation and must
 // name that phase/task in its id or detail.
+function containsDelimitedToken(text, needle) {
+  // F-2: exact delimited token, never a substring: '9.1' must not match
+  // inside '9.10'/'19.1', nor 'T1' inside 'T10'.
+  if (!needle) return false;
+  const esc = String(needle).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^A-Za-z0-9._-])${esc}(?![A-Za-z0-9._-])`).test(String(text ?? ''));
+}
 function resolveApproval(ref, expectedCorrelation = '', expectedSubject = '') {
   const row = receiptRow(ref);
   if (!row) return null;
   if (!APPROVAL_TOOLS.has(row.tool) || !APPROVAL_OUTCOMES.has(row.outcome)) return null;
-  if (expectedCorrelation && row.correlation !== expectedCorrelation) return null;
-  if (expectedSubject && !row.detail.includes(expectedSubject) && !row.id.includes(expectedSubject)) return null;
+  if (!expectedCorrelation || row.correlation !== expectedCorrelation) return null;
+  if (expectedSubject && !containsDelimitedToken(row.detail, expectedSubject)
+      && !containsDelimitedToken(row.id, expectedSubject)
+      && !containsDelimitedToken(row.id, sanitiseJs(expectedSubject))) return null;
   return row.id;
 }
 function assertToolToken(tool) {
-  // Per-tool auth: when a tool token is configured for this bridge,
-  // the generic bridge token alone never mints that tool's receipts.
+  // Per-tool auth (F-4/F-5): the generic bridge token alone never
+  // mints a verifier/verdict receipt. Fail closed when the per-tool
+  // token is not configured for this bridge.
   const expected = TOOL_SEED_TOKENS[tool];
-  if (expected && TOOL_CALLER_TOKENS[tool] !== expected) {
+  if (!expected) {
+    throw new Error(`seed-receipt: per-tool token for '${tool}' not configured (fail closed)`);
+  }
+  if (TOOL_CALLER_TOKENS[tool] !== expected) {
     throw new Error(`seed-receipt: caller not authorised for tool '${tool}' (per-tool token required)`);
   }
 }

@@ -647,6 +647,8 @@ def _receipt_resolves(marker: str, correlation_id: str = "",
     m = re.match(r"^ledger://receipts/(.+)$", marker or "")
     if not m:
         return False
+    if not correlation_id:
+        return False  # fail closed: unbound receipts never approve (F-1)
     try:
         code, payload, _err = _bridge(
             ["receipt", m.group(1), correlation_id, subject])
@@ -654,11 +656,7 @@ def _receipt_resolves(marker: str, correlation_id: str = "",
         return False
     if not (code == 0 and payload.get("approval_resolves") is True):
         return False
-    if correlation_id and payload.get("correlation"):
-        return payload["correlation"] == correlation_id
-    if correlation_id and "correlation" in payload:
-        return payload["correlation"] == correlation_id
-    return not correlation_id
+    return payload.get("correlation") == correlation_id
 
 
 def _land_receipt_resolves(receipt_id: str) -> bool:
@@ -915,11 +913,27 @@ def _replay_store_candidates(entry: dict,
     phase stores / custom-named TaskStore DBs resolve), then the
     canonical tasks.db. Re-reads are read-only and must match the
     queued row, so an absent/forged path simply fails closed."""
-    # F-6: a queued store_path is caller-writable JSONL and must never
-    # nominate an alternative DB. Only the canonical store derived from
-    # the flush's own outbox_dir is trusted; a queued path that resolves
-    # to that same file is harmless and accepted via the canonical entry.
-    return [_canonical_store(outbox_dir)]
+    # F-3/F-6: a queued store_path is caller-writable JSONL, so it is
+    # honoured only when validated -- resolved inside the outbox home
+    # (mirror_* derives that home from the live store's own directory,
+    # so legitimate phase/custom TaskStore DBs sit there) and an
+    # existing file. Anything else is ignored; the canonical store
+    # derived from outbox_dir is always a candidate.
+    canonical = _canonical_store(outbox_dir)
+    candidates: list[Path] = []
+    queued = entry.get("store_path") if isinstance(entry, dict) else None
+    if queued:
+        try:
+            q = Path(queued).resolve()
+            home = _outbox_path(outbox_dir).parent.resolve()
+            if q.is_file() and (q.parent == home
+                                or home in q.parents):
+                candidates.append(q)
+        except Exception:
+            pass
+    if canonical not in candidates:
+        candidates.append(canonical)
+    return candidates
 
 
 def _replay(entry: dict, outbox_dir: Path | None = None) -> dict:
@@ -1076,6 +1090,7 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                         from_row.get("phase_id") or "")):
             ruling_note = str(ruling_ref).strip()
 
+        consumed_approvals: set[str] = set()  # F-8: one receipt, one gate
         for _ in range(6):
             step = next_phase_event(state.get("state", "proposed"),
                                     from_row, to_row)
@@ -1139,16 +1154,19 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                             "node_id": node, "driven": driven}
                 return {"mirrored": True, "node_id": node, "driven": driven}
             event = step["event"]
-            if event["type"] in ("GATE_APPROVE", "RESUME") and not (
-                    ruling_note
-                    or _phase_approval_marker(from_row, to_row, ruling_ref)):
-                why = (f"{event['type']} refused: no approval/ruling "
-                       f"evidence in committed row")
-                _adapter_log({"kind": "gate_refusal", "node_id": node,
-                              "why": why}, outbox_dir)
-                return {"mirrored": False, "refused": True,
-                        "retryable": True, "why": why,
-                        "node_id": node, "driven": driven}
+            approval_marker = ""
+            if event["type"] in ("GATE_APPROVE", "RESUME"):
+                approval_marker = ruling_note or _phase_approval_marker(
+                    from_row, to_row, ruling_ref)
+                if not approval_marker \
+                        or approval_marker in consumed_approvals:
+                    why = (f"{event['type']} refused: no unconsumed "
+                           f"approval/ruling evidence in committed row")
+                    _adapter_log({"kind": "gate_refusal", "node_id": node,
+                                  "why": why}, outbox_dir)
+                    return {"mirrored": False, "refused": True,
+                            "retryable": True, "why": why,
+                            "node_id": node, "driven": driven}
             if event["type"] == "RESUME" and ruling_note:
                 event = {**event, "note": ruling_note}
             result = _bridge_step(node, title, OWNER_PHASE, event)
@@ -1157,6 +1175,10 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                 return {"mirrored": False, "refused": True,
                         "why": result.get("why", ""),
                         "node_id": node, "driven": driven}
+            if approval_marker:
+                consumed_approvals.add(approval_marker)
+                if approval_marker == ruling_note:
+                    ruling_note = ""
             state = _state_after_step(result, node) or state
         return {"mirrored": False, "node_id": node, "driven": driven,
                 "why": "drive-toward did not converge in 6 steps"}
@@ -1265,12 +1287,11 @@ def _envelope_digests(rows: list[dict], correlation_id: str = "",
         if payload.get("verdict") not in ("pass", "waive"):
             continue
         if since:
+            # F-6: missing/unparseable timestamps never pass a cut-off.
             try:
-                issued = payload.get("issued_at")
-                if issued is not None and float(issued) < since:
+                if float(payload.get("issued_at")) < since:  # type: ignore[arg-type]
                     continue
-                row_ts = row.get("ts")
-                if row_ts is not None and float(row_ts) < since:
+                if float(row.get("ts")) < since:  # type: ignore[arg-type]
                     continue
             except (TypeError, ValueError):
                 continue
@@ -1285,9 +1306,25 @@ def _envelope_digests(rows: list[dict], correlation_id: str = "",
     return digests
 
 
-def _task_receipt(after: dict, store: Any,
-                  store_path: Any = None,
-                  before: dict | None = None) -> tuple[str, str] | None:
+def _task_reworked(after: dict, before: dict | None = None) -> bool:
+    for src in (after, before or {}):
+        if not isinstance(src, dict):
+            continue
+        for key in ("attempt", "rework_loops"):
+            v = src.get(key)
+            try:
+                if float(v) > 0:  # type: ignore[arg-type]
+                    return True
+            except (TypeError, ValueError):
+                if v not in (None, ""):
+                    return True
+    return False
+
+
+def _task_receipt_with_digests(after: dict, store: Any,
+                               store_path: Any = None,
+                               before: dict | None = None
+                               ) -> tuple[str, str, list[str]] | None:
     """(receipt_id, detail) for an APPROVED/DONE landing, or None when
     nothing resolvable exists (the caller records a refusal instead).
     Bound to the current transition: correlation, verdicts_since
@@ -1296,10 +1333,15 @@ def _task_receipt(after: dict, store: Any,
     task_id = after.get("task_id") or ""
     corr = after.get("correlation_id") or ""
     notes = after.get("notes_json") or {}
+    raw_since = notes.get("verdicts_since")
+    have_since = raw_since is not None and raw_since != ""
     try:
-        since = float(notes.get("verdicts_since") or 0)
+        since = float(raw_since) if have_since else 0.0  # type: ignore[arg-type]
     except (TypeError, ValueError):
         since = 0.0
+        have_since = False
+    if _task_reworked(after, before) and not have_since:
+        return None  # F-6: no cut-off on a reworked task = no evidence
     required: list[str] = []
     try:
         from .taskstore import _gates_of
@@ -1322,7 +1364,8 @@ def _task_receipt(after: dict, store: Any,
         detail = (f"signed gate verdict envelopes for task {task_id} "
                   f"(correlation {corr}); {binding}; envelope digests: "
                   f"{', '.join(digests)}")
-        return f"rcpt-swarm-{sanitise(corr)}-{sanitise(task_id)}-{short}", detail
+        return (f"rcpt-swarm-{sanitise(corr)}-{sanitise(task_id)}-{short}",
+                detail, list(digests))
     # DONE: verified signed gate verdicts are required (F-4). Hashing a
     # caller-controlled result does not authenticate it, so a result-only
     # row can never LAND; the result digest is cited only alongside them.
@@ -1336,7 +1379,32 @@ def _task_receipt(after: dict, store: Any,
     seed = ";".join(parts)
     short = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
     detail = f"task {task_id} (correlation {corr}) completion evidence: {seed}"
-    return f"rcpt-swarm-{sanitise(corr)}-{sanitise(task_id)}-{short}", detail
+    return (f"rcpt-swarm-{sanitise(corr)}-{sanitise(task_id)}-{short}",
+            detail, list(digests))
+
+
+def _task_receipt(after: dict, store: Any,
+                  store_path: Any = None,
+                  before: dict | None = None) -> tuple[str, str] | None:
+    got = _task_receipt_with_digests(after, store, store_path, before)
+    return got[:2] if got is not None else None
+
+
+def _task_land_receipt_ok(receipt_id: str, digests: list[str]) -> bool:
+    """F-5: the seeded task receipt must resolve and its stored detail
+    must cite exactly the verified envelope digests before LAND."""
+    if not receipt_id or not digests:
+        return False
+    try:
+        code, payload, _err = _bridge(["receipt", receipt_id])
+    except Exception:
+        return _land_receipt_resolves(receipt_id)
+    if code == 0 and isinstance(payload, dict) and "detail" in payload:
+        if payload.get("resolves") is not True:
+            return False
+        detail = str(payload.get("detail") or "")
+        return all(d in detail for d in digests)
+    return _land_receipt_resolves(receipt_id)
 
 
 def _mirror_task(before: dict, after: dict, *, reason: str = "",
@@ -1365,6 +1433,7 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
             return {"mirrored": False, "noop": True,
                     "why": "no state change", "node_id": node,
                     "driven": driven}
+        consumed_task_approvals: set[str] = set()  # F-8, as for phases
         for _ in range(6):
             step = next_task_event(state.get("state", "proposed"),
                                    before, after, reason=reason)
@@ -1377,7 +1446,8 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                         "why": step.get("why", ""), "node_id": node,
                         "driven": driven}
             if step.get("land"):
-                receipt = _task_receipt(after, store, store_path, before)
+                receipt = _task_receipt_with_digests(
+                    after, store, store_path, before)
                 if receipt is None:
                     why = (f"LAND refused for task {after.get('task_id')}: "
                            f"no resolvable verdict/result evidence")
@@ -1386,13 +1456,22 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                     return {"mirrored": False, "refused": True,
                             "retryable": True, "why": why,
                             "node_id": node, "driven": driven}
-                receipt_id, detail = receipt
+                receipt_id, detail, digests = receipt
                 seeded = seed_receipt(
                     receipt_id, "swarm-task-gate-verdicts",
                     str(after.get("state", "")).lower(), detail,
                     correlation=after.get("correlation_id") or "")
                 driven.append({"seed_receipt": receipt_id,
                                "result": seeded})
+                if not _task_land_receipt_ok(receipt_id, digests):
+                    why = (f"LAND refused for task {after.get('task_id')}: "
+                           f"seeded task-verdict receipt does not resolve "
+                           f"with verified envelope digests")
+                    _adapter_log({"kind": "land_refusal", "node_id": node,
+                                  "why": why}, outbox_dir)
+                    return {"mirrored": False, "refused": True,
+                            "retryable": True, "why": why,
+                            "node_id": node, "driven": driven}
                 event = {"type": "LAND",
                          "evidenceRef": f"ledger://receipts/{receipt_id}"}
                 result = _bridge_step(node, title, OWNER_TASK, event)
@@ -1403,16 +1482,21 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                             "node_id": node, "driven": driven}
                 return {"mirrored": True, "node_id": node, "driven": driven}
             event = step["event"]
-            if event["type"] in ("GATE_APPROVE", "RESUME") and not \
-                    _task_approval_marker(before, after):
-                why = (f"{event['type']} refused: no approval/ruling "
-                       f"evidence in committed task row")
-                _adapter_log({"kind": "gate_refusal", "node_id": node,
-                              "why": why}, outbox_dir)
-                return {"mirrored": False, "refused": True,
-                        "retryable": True, "why": why,
-                        "node_id": node, "driven": driven}
+            task_marker = ""
+            if event["type"] in ("GATE_APPROVE", "RESUME"):
+                task_marker = _task_approval_marker(before, after)
+                if not task_marker \
+                        or task_marker in consumed_task_approvals:
+                    why = (f"{event['type']} refused: no unconsumed "
+                           f"approval/ruling evidence in committed task row")
+                    _adapter_log({"kind": "gate_refusal", "node_id": node,
+                                  "why": why}, outbox_dir)
+                    return {"mirrored": False, "refused": True,
+                            "retryable": True, "why": why,
+                            "node_id": node, "driven": driven}
             result = _bridge_step(node, title, OWNER_TASK, event)
+            if task_marker and not result.get("refused"):
+                consumed_task_approvals.add(task_marker)
             driven.append({"event": event["type"], "result": result})
             if result.get("refused"):
                 return {"mirrored": False, "refused": True,
