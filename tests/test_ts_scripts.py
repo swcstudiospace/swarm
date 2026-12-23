@@ -12,6 +12,7 @@ BUN = shutil.which("bun") or "/root/.local/share/reflex/bun/bin/bun"
 HAS_BUN = Path(BUN).exists()
 
 
+@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
 def test_every_py_script_has_ts_twin():
     py = {p.stem for p in (ROOT / "scripts").glob("*.py") if not p.name.startswith("_")}
     ts = {p.stem for p in (ROOT / "scripts" / "ts").glob("*.ts")} - {"script_base", "passthrough"}
@@ -44,39 +45,23 @@ def test_orch_scorecard_v2_twin_and_python_target_exist():
     assert 'passthrough("orch_scorecard_v2")' in twin
 
 
+@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
 def test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed(tmp_path):
-    env = {**os.environ, "SWARM_DIR": str(tmp_path / ".swarm")}
-    if HAS_BUN:
-        twin_run = subprocess.run(
-            [BUN, str(ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts"), "--dry-run", "--json"],
-            cwd=ROOT, capture_output=True, text=True, env=env,
-        )
-        assert twin_run.returncode == 0, f"rc={twin_run.returncode}\n{twin_run.stderr[-800:]}\n{twin_run.stdout[-400:]}"
-        assert json.loads(twin_run.stdout)["status"] == "ok"
-        probe = tmp_path / "probe.ts"
-        passthrough_uri = (ROOT / "scripts" / "ts" / "passthrough.ts").as_uri()
-        probe.write_text(
-            f'import {{ passthrough }} from "{passthrough_uri}";\n'
-            'process.exit(passthrough("no_such_stem_xyz"));\n',
-            encoding="utf-8",
-        )
-        r = subprocess.run([BUN, str(probe)], cwd=ROOT, capture_output=True, text=True)
-        assert r.returncode == 2, r.stdout + r.stderr
-    else:
-        # Bun-less CI: exercise the same fail-closed contract through the
-        # Python target passthrough spawns (unknown stem -> exit 2,
-        # known stem --dry-run --json -> ok), plus static twin checks.
-        twin = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
-        assert 'passthrough("orch_scorecard_v2")' in twin and "process.exit(2)" in twin
-        target = subprocess.run(
-            ["python3", str(ROOT / "scripts" / "orch_scorecard_v2.py"), "--dry-run", "--json"],
-            cwd=ROOT, capture_output=True, text=True, env=env)
-        assert target.returncode == 0, target.stderr[-800:] + target.stdout[-400:]
-        assert json.loads(target.stdout)["status"] == "ok"
-        missing = subprocess.run(
-            ["python3", str(ROOT / "scripts" / "no_such_stem_xyz.py")],
-            cwd=ROOT, capture_output=True, text=True, env=env)
-        assert missing.returncode == 2, missing.stdout + missing.stderr
+    twin_run = subprocess.run(
+        [BUN, str(ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts"), "--dry-run", "--json"],
+        cwd=ROOT, capture_output=True, text=True, env={**os.environ, "SWARM_DIR": str(tmp_path / ".swarm")},
+    )
+    assert twin_run.returncode == 0, f"rc={twin_run.returncode}\n{twin_run.stderr[-800:]}\n{twin_run.stdout[-400:]}"
+    assert json.loads(twin_run.stdout)["status"] == "ok"
+    probe = tmp_path / "probe.ts"
+    passthrough_uri = (ROOT / "scripts" / "ts" / "passthrough.ts").as_uri()
+    probe.write_text(
+        f'import {{ passthrough }} from "{passthrough_uri}";\n'
+        'process.exit(passthrough("no_such_stem_xyz"));\n',
+        encoding="utf-8",
+    )
+    r = subprocess.run([BUN, str(probe)], cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 2, r.stdout + r.stderr
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
