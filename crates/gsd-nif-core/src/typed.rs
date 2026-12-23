@@ -352,6 +352,10 @@ mod tests {
                 "{\"api\":\"swarm.nif.v1\",\"crate\":\"1\",\"api\":\"a\u{1}b\"}",
                 "invalid json",
             ),
+            // Trailing comma (F-9): malformed, not duplicate-key, even when the
+            // repeated key was already seen before the trailing comma.
+            (r#"{"a":1,"a":2,}"#, "invalid json"),
+            (r#"{"a":1,}"#, "invalid json"),
         ];
         for (input, needle) in cases {
             let err = VersionPayload::decode(input).expect_err("decode must reject");
