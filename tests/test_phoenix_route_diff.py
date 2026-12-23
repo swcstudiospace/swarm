@@ -2,9 +2,11 @@
 
 Enumerates both route inventories from source (no running servers):
 - Phoenix: ``router.ex`` verbs inside ``scope`` blocks + ``endpoint.ex`` socket.
-- Rust: axum ``.route(...)`` registrations in the production part of
-  ``crates/gsd-server/src/lib.rs`` (everything before the first ``#[cfg(test)]``;
-  the admission-test ``/slow``/``/hang`` routes are test-only and excluded).
+- Rust: axum ``.route(...)`` registrations in the production parts of every
+  ``crates/gsd-server/src/*.rs`` file, with ``#[cfg(test)]`` items and
+  ``mod tests`` blocks excised (the admission-test ``/slow``/``/hang``
+  routes are test-only and excluded); production code after a closed test
+  module is inventoried again.
 
 Canonical form: path params collapse positionally (``:thread`` and ``:id`` are
 the same segment), one leading ``/api`` (Phoenix) or ``/v1`` (Rust) prefix is
@@ -124,7 +126,6 @@ def _code_only(line: str, state: dict | None = None) -> str:
             and line[i + 1].isalpha()
             and not line[i + 2].isalnum()
             and not line[i + 2].isspace()
-            and line[i + 2] != "_"
         ):
             delim = line[i + 2]
             if delim in _SIGIL_PAIRED:
@@ -165,7 +166,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
         # Fail loudly on a mid-line route macro (after `;` or a `do`/`end`
         # on the same line, e.g. `scope "/api" do get "/x", ... end`): the
         # anchored registrations below would silently under-count it.
-        _bounds = [m.end() for m in re.finditer(r";|\b(?:do|end)\b", code)]
+        _bounds = [m.end() for m in re.finditer(r";|\bdo\s*:|\belse\s*:|->|\b(?:do|end)\b", code)]
         for _m in re.finditer(rf"\b(scope|{_ROUTE_MACROS}|{'|'.join(_UNPARSED_ROUTE_MACROS)})\b", code):
             _prev = [b for b in _bounds if b <= _m.start()]
             if _prev and not code[_prev[-1] : _m.start()].strip():
@@ -234,11 +235,27 @@ def phoenix_routes() -> set[tuple[str, str]]:
         raise AssertionError(f"unparsed Phoenix scope without a `do` block: {pending_scope[0]!r}")
     if scopes or depth != 0:
         raise AssertionError(f"unbalanced scope/do/end blocks in router.ex (depth={depth}, open scopes={scopes})")
+    # Any other Phoenix.Router/Endpoint module would serve uninventoried
+    # routes: fail loudly rather than only counting router.ex/endpoint.ex.
+    _known = {
+        (ROOT / "elixir/swarm_control/lib/swarm_control/router.ex").resolve(),
+        (ROOT / "elixir/swarm_control/lib/swarm_control/endpoint.ex").resolve(),
+    }
+    for extra in sorted((ROOT / "elixir/swarm_control/lib").rglob("*.ex")):
+        if extra.resolve() in _known:
+            continue
+        extra_state: dict = {}
+        for raw in extra.read_text().splitlines():
+            if re.search(r"\buse\s+Phoenix\.(Router|Endpoint)\b", _code_only(raw, extra_state)):
+                raise AssertionError(f"unparsed Phoenix router/endpoint module {extra} serves routes outside router.ex/endpoint.ex: {raw.strip()}")
     endpoint_state: dict = {}
     for raw in ENDPOINT.read_text().splitlines():
         code = _code_only(raw, endpoint_state)
         if re.search(r'\bsocket\s+""', code):
             routes.add(("WS", _canon(_extract_quoted(raw))))
+        for plug in re.finditer(r"\bplug\s+([A-Z][\w.]*|:\w+)", code):
+            if plug.group(1) not in ("Plug.RequestId", "SwarmControl.Router"):
+                raise AssertionError(f"unparsed plug {plug.group(1)!r} in endpoint.ex serves routes outside router.ex: {raw.strip()}")
     return routes
 
 
@@ -326,30 +343,64 @@ def _balanced_args(text: str, open_paren: int) -> str:
     raise AssertionError("unbalanced parentheses in a Rust .route(...) call")
 
 
+def _rust_production(text: str, text_masked: str) -> tuple[str, str]:
+    # Blank each #[cfg(test)] item and bare `mod tests {}` block (brace-
+    # matched on masked text, so braces in literals/comments cannot skew
+    # it), keeping same-length production text/mask around them: code
+    # after a closed early test module is production again, unlike a
+    # truncate-at-first boundary. A cfg(test) fn/impl/struct excises
+    # only that item; a `;`-terminated item excises through its `;`.
+    starts = [
+        m.start()
+        for m in re.finditer(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b|any\s*\([^)]*\btest\b)", text_masked)
+    ]
+    starts += [m.start() for m in re.finditer(r"\bmod\s+tests\s*\{", text_masked)]
+    prod, masked, spans = list(text), list(text_masked), []
+    for start in sorted(starts):
+        if any(a <= start < b for a, b in spans):
+            continue
+        brace, semi = text_masked.find("{", start), text_masked.find(";", start)
+        if semi != -1 and (brace == -1 or semi < brace):
+            end = semi + 1
+        elif brace == -1:
+            end = len(text)
+        else:
+            depth, end, i = 0, len(text), brace
+            while i < len(text_masked):
+                if text_masked[i] == "{":
+                    depth += 1
+                elif text_masked[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+                i += 1
+        spans.append((start, end))
+        for j in range(start, end):
+            if prod[j] != "\n":
+                prod[j] = " "
+            if masked[j] != "\n":
+                masked[j] = " "
+    return "".join(prod), "".join(masked)
+
+
 def rust_routes() -> set[tuple[str, str]]:
     # Production registrations only, across every Rust source file of the
     # gsd-server crate: a router built in any other module/file (then
     # merged, nested, or returned/assigned directly) must be inventoried
     # here, not hidden from the counts by living outside lib.rs. Per
-    # file, stop at the first test-only boundary found in the *masked*
-    # text, so a `#[cfg(test)]` mentioned inside a string/comment cannot
-    # truncate the inventory, and cfg spellings with spaces / `mod tests
-    # {` are still recognised as test code.
+    # file, test-only items/blocks are excised from the *masked* text
+    # (see _rust_production), so a `#[cfg(test)]` mentioned inside a
+    # string/comment cannot excise production code and production code
+    # after a closed test module is inventoried again.
     files = sorted((ROOT / "crates/gsd-server/src").rglob("*.rs"))
     if RUST_LIB not in files:
         raise AssertionError(f"Rust route inventory did not include {RUST_LIB}")
     prod_parts, masked_parts = [], []
     for path in files:
         text = path.read_text()
-        text_masked = _rust_masked(text)
-        starts = [
-            m.start()
-            for m in re.finditer(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\([^)]*\btest\b|any\s*\([^)]*\btest\b)", text_masked)
-        ]
-        starts += [m.start() for m in re.finditer(r"\bmod\s+tests\s*\{", text_masked)]
-        end = min(starts) if starts else len(text)
-        prod_parts.append(text[:end])
-        masked_parts.append(text_masked[:end])
+        prod_parts.append(_rust_production(text, _rust_masked(text))[0])
+        masked_parts.append(_rust_production(text, _rust_masked(text))[1])
     prod = "\n".join(prod_parts)
     masked = "\n".join(masked_parts)
     if re.search(r"::route\s*\(", masked):
@@ -471,3 +522,44 @@ def test_rust_masked_and_balanced_args_skip_literals_and_comments():
     assert ".nest" not in masked and ".route" in masked
     assert _balanced_args('f(r#")"# , \'(\', get(h))', 1) == 'r#")"# , \'(\', get(h)'
     assert _balanced_args('f(")", /* ) */ get(h))', 1) == '")", /* ) */ get(h)'
+
+
+def test_code_only_underscore_delimited_sigil():
+    assert re.findall(r"\b(?:do|end)\b", _code_only("x = ~s_do # end_ do")) == ["do"]
+
+
+def test_rust_production_resumes_after_closed_test_module():
+    src = '#[cfg(test)] mod tests { fn t() { .route("/evil", get(h)); } }\n.route("/real", get(h))\n#[cfg(test)] fn helper() { .route("/evil2", get(h)); }\n.route("/real2", get(h))'
+    prod, masked = _rust_production(src, _rust_masked(src))
+    assert len(prod) == len(src) == len(masked)
+    assert "/evil" not in prod and "/evil2" not in prod
+    assert "/real" in prod and "/real2" in prod and masked.count(".route") == 2
+
+
+def _patched_routes(monkeypatch, tmp_path, router_text, endpoint_text):
+    import sys
+    router, endpoint = tmp_path / "router.ex", tmp_path / "endpoint.ex"
+    router.write_text(router_text)
+    endpoint.write_text(endpoint_text)
+    monkeypatch.setattr(sys.modules[__name__], "ROUTER", router)
+    monkeypatch.setattr(sys.modules[__name__], "ENDPOINT", endpoint)
+
+
+def test_phoenix_do_keyword_midline_macro_raises(monkeypatch, tmp_path):
+    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  if true, do: get "/evil", C, :x\nend\n', "defmodule E do\n  plug SwarmControl.Router\nend\n")
+    try:
+        phoenix_routes()
+    except AssertionError as e:
+        assert "mid-line" in str(e)
+    else:
+        raise AssertionError("do: mid-line route was not rejected")
+
+
+def test_endpoint_unknown_plug_raises(monkeypatch, tmp_path):
+    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', "defmodule E do\n  plug EvilRouter\n  plug SwarmControl.Router\nend\n")
+    try:
+        phoenix_routes()
+    except AssertionError as e:
+        assert "plug" in str(e)
+    else:
+        raise AssertionError("unknown endpoint plug was not rejected")

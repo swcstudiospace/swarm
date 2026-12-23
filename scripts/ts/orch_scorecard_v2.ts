@@ -9,7 +9,7 @@ try {
     throw new Error("passthrough unavailable");
   }
   const result = passthrough("orch_scorecard_v2");
-  code = Number.isInteger(result) ? result : 2;
+  code = Number.isInteger(result) && result >= 0 && result <= 255 ? result : 2;
 } catch (err) {
   console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: String(err) } }));
   code = 2;
