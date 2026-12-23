@@ -73,7 +73,7 @@ def reference_evaluate(guards_doc: dict, name: str, context: dict) -> dict:
 
 _ENT = "d" * 8 + ":s1"
 def _attested() -> dict:
-    return loop_contract.mint_evidence_attestation(_ENT, Path(__file__))
+    return loop_contract._mint_evidence_attestation(_ENT, Path(__file__))
 
 
 CORPUS = [

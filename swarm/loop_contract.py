@@ -727,15 +727,19 @@ def _load_wait_kind_key() -> bytes:
         if raw:
             try:
                 key = bytes.fromhex(raw.strip())
-            except ValueError:
-                key = b""
-            if len(key) >= 16:
-                _WAIT_KIND_KEY = key
-                return key
+            except ValueError as exc:
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 "SWARM_WAIT_KIND_KEY is not valid hex; refusing ephemeral wait-kind key fallback") from exc
+            if len(key) < 16:
+                raise SwarmError(ErrorCode.E_CONTRACT,
+                                 "SWARM_WAIT_KIND_KEY is too short (<16 bytes); refusing ephemeral wait-kind key fallback")
+            _WAIT_KIND_KEY = key
+            return key
         try:
             from .paths import swarm_dir
 
             key_file = Path(os.environ["SWARM_WAIT_KIND_KEY_FILE"]) if os.environ.get("SWARM_WAIT_KIND_KEY_FILE") else swarm_dir() / "wait-kind.key"
+            key_file.parent.mkdir(parents=True, exist_ok=True)
             for _ in range(50):
                 try:
                     fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -761,16 +765,28 @@ def _load_wait_kind_key() -> bytes:
                     while view:
                         view = view[os.write(fd, view):]
                     os.fsync(fd)
-                finally:
+                except OSError as exc:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    try:
+                        key_file.unlink()
+                    except OSError:
+                        pass
+                    raise SwarmError(ErrorCode.E_CONTRACT,
+                                     f"cannot create wait-kind key file {key_file}: {exc}") from exc
+                else:
                     os.close(fd)
                 _WAIT_KIND_KEY = key
                 return key
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"wait-kind key file {key_file} stayed empty/invalid; refusing ephemeral per-process wait-kind key fallback")
         except SwarmError:
             raise
-        except Exception:  # noqa: BLE001 - read-only state dir: ephemeral per-process fallback
-            pass
-        _WAIT_KIND_KEY = secrets.token_bytes(32)
-        return _WAIT_KIND_KEY
+        except Exception as exc:  # noqa: BLE001 - fail loud: divergent ephemeral keys break cross-process proofs
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"cannot load wait-kind key: {exc}") from exc
 
 
 def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any) -> str:
@@ -830,7 +846,7 @@ def _file_digest_matches(path: Any, dig: Any) -> bool:
     return hmac.compare_digest(actual, str(dig).strip().removeprefix("sha256:").lower())
 
 
-def mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None,
+def _mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None,
                               verifier_digest: Any = None, workbook_digest: Any = None,
                               attempt: Any = None) -> dict[str, Any]:
     """Owner-side mint: signed evidence envelope binding entity/step to
@@ -908,7 +924,7 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
     return False  # entity_id is required (checked above); no content-only path
 
 
-def mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
+def _mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
                           workbook_digest: Any = None, step_id: Any = None,
                           from_state: Any = None, attempt: Any = None,
                           issued_at: Any = None) -> dict[str, Any]:
@@ -1029,9 +1045,13 @@ def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     except Exception:  # noqa: BLE001 - unserializable attacker fields attest nothing
         return False
     digest = proof.get("digest") if isinstance(proof, dict) else None
-    return (isinstance(proof, dict) and proof.get("wait_kind") == required and bool(expected)
-            and isinstance(digest, str)
-            and hmac.compare_digest(digest.encode("utf-8"), expected.encode("ascii")))
+    if not (isinstance(proof, dict) and proof.get("wait_kind") == required and bool(expected)
+            and isinstance(digest, str)):
+        return False
+    try:
+        return hmac.compare_digest(digest.encode("utf-8"), expected.encode("ascii"))
+    except (UnicodeEncodeError, ValueError):
+        return False
 
 
 def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
@@ -1068,6 +1088,26 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     if not isinstance(to, str) or to not in states:
         raise SwarmError(ErrorCode.E_CONTRACT, f"loop event names unknown 'to' state {to!r} for {ev['table']}", table=str(ev["table"]))
     if frm is None:
+        # Entry event: creation is not a transition, but creation directly
+        # into a guarded workbook state must still satisfy that state's
+        # guard on the real emit path (F-76/F-78).
+        if str(ev["table"]) == "swarm.workbook" and to in (entry.get("pass_states") or []):
+            _ent = ev.get("entity") if isinstance(ev.get("entity"), dict) else {}
+            _ewb, _estep = _entity_gate_binding(_ent.get("id"))
+            if not evidence_attested(ev.get("evidence"), entity_id=_ent.get("id"), workbook_digest=_ewb, step_id=_estep, attempt=ev.get("attempt")):
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"loop entry into {to!r} in {ev['table']} requires "
+                    f"entity-bound signed evidence (guard 'workbook.evidence-required')",
+                    table=str(ev["table"]), guard="workbook.evidence-required",
+                )
+        if str(ev["table"]) == "swarm.workbook" and to == "waived-by-gate":
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                "loop entry directly into 'waived-by-gate' in swarm.workbook is illegal: "
+                "a gate waives an existing step (guard 'workbook.waived-requires-gate-ref'), it does not create one waived",
+                table=str(ev["table"]), guard="workbook.waived-requires-gate-ref",
+            )
         return  # entry event: creation, not a transition
     if not isinstance(frm, str) or frm not in states:
         raise SwarmError(ErrorCode.E_CONTRACT, f"loop event names unknown 'from' state {frm!r} for {ev['table']}", table=str(ev["table"]))

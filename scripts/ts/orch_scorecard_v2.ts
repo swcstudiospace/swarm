@@ -7,11 +7,13 @@ try {
   // passthrough returning 0 on a non-success path shape, negative, float,
   // string, or >255) is a dependency failure, never silent success.
   if (!Number.isInteger(code) || (code as number) < 0 || (code as number) > 255) {
-    console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: `passthrough returned invalid exit code: ${String(code)}` } }));
+    const msg = JSON.stringify({ status: "error", error: { code: "E-DEP", message: `passthrough returned invalid exit code: ${String(code)}` } }) + "\n";
+    await new Promise<void>((resolve) => { process.stderr.write(msg, () => resolve()); });
     process.exit(2);
   }
   process.exit(code as number);
 } catch (_err) {
-  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: "passthrough unavailable" } }));
+  const msg = JSON.stringify({ status: "error", error: { code: "E-DEP", message: "passthrough unavailable" } }) + "\n";
+  await new Promise<void>((resolve) => { process.stderr.write(msg, () => resolve()); });
   process.exit(2);
 }

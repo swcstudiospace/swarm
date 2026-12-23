@@ -325,6 +325,13 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
     for key in keys:
         entry = merged[key]
         state = entry.get("state")
+        if key in before_states and before_states.get(key) == state:
+            continue  # unchanged by this result: do not re-attest (evidence/gate may have aged/moved)
+        if state == "waived-by-gate" and before_states.get(key) is None:
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"workbook step {entry.get('step_id')} cannot be created directly in waived-by-gate: a gate waives an existing step",
+            )
         if state == "waived-by-gate":
             from . import loop_contract as _lc_gate2
 
@@ -374,6 +381,8 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
 
     for key in keys:
         entry = merged[key]
+        if key in before_states and before_states.get(key) == entry.get("state"):
+            continue  # unchanged step: guard verdicts were settled when it was recorded
         cited = entry.get("guards") or []
         if not cited:
             continue
