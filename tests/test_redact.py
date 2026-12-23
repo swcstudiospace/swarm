@@ -1584,7 +1584,7 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         t_big = time.perf_counter() - started
         # Linear scaling guard: 4x input must stay well under quadratic cost.
         # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
-        assert t_big < 10.0, (lead, unit, t_big)
+        assert t_big < 3.0, (lead, unit, t_big)
         assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 

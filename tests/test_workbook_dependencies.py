@@ -372,12 +372,10 @@ def test_non_string_id_refused_and_scalar_legacy_fields_fail_loud():
                 _load([{"id": "a", field_name: bad}])
 
 
-def test_backfill_and_explicit_prose_refuse_deep_symlinked_dir(tmp_path):
-    # F-45: a symlinked directory component above the target's parent
-    # (linkdir two levels up) must not be followed by backfill or the
-    # explicit-file prose scan; containment must not depend on depth.
-    # Scanning linkdir/sub as an explicitly named directory root must
-    # likewise refuse the symlink above that named root (F-48).
+def test_backfill_and_explicit_prose_traverse_deep_symlinked_ancestor_as_named(tmp_path):
+    # Ancestors above the caller-named directory are traversed as named
+    # (e.g. a symlinked system /tmp above the named root); the named
+    # directory itself is pinned by inode identity.
     outside = tmp_path / "outside"
     outside.mkdir()
     secret = outside / "sub" / "wb.json"
@@ -391,11 +389,10 @@ def test_backfill_and_explicit_prose_refuse_deep_symlinked_dir(tmp_path):
         (root / "linkdir").symlink_to(outside, target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("symlinks unavailable")
-    with pytest.raises(SwarmError):
-        backfill_depends_on_file(root / "linkdir" / "sub" / "wb.json")
-    assert secret.read_bytes() == original
-    assert find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"]) == []
-    assert find_dependency_prose_candidates([root / "linkdir" / "sub"]) == []
+    assert backfill_depends_on_file(root / "linkdir" / "sub" / "wb.json") is True
+    assert json.loads(secret.read_bytes())["steps"][0]["depends_on"] == []
+    assert [c["path"] for c in find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"])] == [str(root / "linkdir" / "sub" / "secret.md")]
+    assert find_dependency_prose_candidates([root / "linkdir" / "sub"]) != []
 
 
 def test_backfill_refuses_hardlink_to_outside_file(tmp_path):
@@ -639,3 +636,82 @@ def test_pinned_directory_refuses_symlink_at_stop(tmp_path):
     with pytest.raises(OSError):
         fd = _open_pinned_directory(linkdir, stop_at=linkdir)
         os.close(fd)
+
+
+@pytest.mark.parametrize("bad", ["a\u202eb", "a\u2066b", "a\u200eb", "a\u061cb"])
+def test_bidi_controls_refused_everywhere(bad):
+    from swarm.workbook import Workbook, WorkbookRef, render_brief, validate_step_dependencies
+
+    with pytest.raises(SwarmError):
+        _load([{"id": bad}])
+    with pytest.raises(SwarmError):
+        _load([{"id": "a", "acceptance": bad}])
+    with pytest.raises(SwarmError):
+        validate_step_dependencies((WorkbookStep(id="a", depends_on=(bad,)),))
+    wb = Workbook(ref=WorkbookRef(digest="d", handle="h"), steps=(WorkbookStep(id="a", acceptance=bad),))
+    with pytest.raises(SwarmError):
+        render_brief(wb, [])
+
+
+def test_oversized_id_acceptance_and_depends_on_refused_everywhere():
+    from swarm.workbook import Workbook, WorkbookRef, render_brief, validate_step_dependencies
+
+    big = "x" * 1025
+    with pytest.raises(SwarmError):
+        _load([{"id": big}])
+    with pytest.raises(SwarmError):
+        _load([{"id": "a", "acceptance": big}])
+    with pytest.raises(SwarmError):
+        validate_step_dependencies((WorkbookStep(id="a", acceptance=big),))
+    with pytest.raises(SwarmError):
+        validate_step_dependencies((WorkbookStep(id="a"), WorkbookStep(id="b", depends_on=(big,))))
+    wb = Workbook(ref=WorkbookRef(digest="d", handle="h"), steps=(WorkbookStep(id="a", depends_on=(big,)),))
+    with pytest.raises(SwarmError):
+        render_brief(wb, [])
+    with pytest.raises(SwarmError):
+        render_brief(Workbook(ref=WorkbookRef(digest="d", handle="h"), steps=(WorkbookStep(id=""),)), [])
+
+
+def test_prose_scan_skips_control_lines_and_report_escapes(tmp_path):
+    path = tmp_path / "notes.md"
+    path.write_text("good depends on it\nbad \x1b[31mdepends on it\n", encoding="utf-8")
+    candidates = find_dependency_prose_candidates([path])
+    assert [c["line"] for c in candidates] == [1]
+    report = format_prose_dependency_report([{"path": "p\x1b.md", "line": 1, "text": "x\x1b depends on y"}])
+    assert "\x1b" not in report and "\\u001b" in report
+
+
+def test_failed_exchange_back_preserves_previous_content(tmp_path, monkeypatch):
+    from swarm import workbook as workbook_module
+
+    dir_fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        (tmp_path / "a.txt").write_text("a")
+        (tmp_path / "b.txt").write_text("b")
+        if not workbook_module._rename_exchange(dir_fd, "a.txt", "b.txt"):
+            pytest.skip("RENAME_EXCHANGE unavailable")
+        workbook_module._rename_exchange(dir_fd, "a.txt", "b.txt")
+    finally:
+        os.close(dir_fd)
+    real_exchange = workbook_module._rename_exchange
+    calls = []
+
+    def fake_exchange(fd, a, b):
+        calls.append(a)
+        if len(calls) == 1:
+            result = real_exchange(fd, a, b)
+            corrupt_fd = os.open(a, os.O_WRONLY, dir_fd=fd)
+            try:
+                os.write(corrupt_fd, b"corrupted")
+            finally:
+                os.close(corrupt_fd)
+            return result
+        return False
+
+    monkeypatch.setattr(workbook_module, "_rename_exchange", fake_exchange)
+    path = tmp_path / "wb.json"
+    path.write_bytes(_wb_bytes([{"id": "a"}]))
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(path)
+    assert path.exists()
+    assert list(tmp_path.glob("*.tmp"))

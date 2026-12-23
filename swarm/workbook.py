@@ -156,8 +156,21 @@ _MAX_STEP_ENTRY_LEN = 1024
 def _contains_control_characters(value: str) -> bool:
     # C0/C1 controls and Unicode line/paragraph separators break lines in
     # splitlines() and downstream parsers, so they are refused like CR/LF.
+    # Bidi/format controls (Cf) can make rendered text differ from the
+    # verified bytes, so they are refused on the same terms.
     return any(
-        ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ord(ch) in (0x2028, 0x2029)
+        ord(ch) < 0x20
+        or 0x7F <= ord(ch) <= 0x9F
+        or ord(ch) in (0x061C, 0x200E, 0x200F, 0x2028, 0x2029)
+        or 0x202A <= ord(ch) <= 0x202E
+        or 0x2066 <= ord(ch) <= 0x2069
+        for ch in value
+    )
+
+
+def _escape_control_characters(value: str) -> str:
+    return "".join(
+        f"\\u{ord(ch):04x}" if _contains_control_characters(ch) else ch
         for ch in value
     )
 
@@ -179,6 +192,11 @@ def _validate_step_text_fields(step: Any) -> None:
         raise SwarmError(
             ErrorCode.E_CONTRACT,
             f"workbook step {step.id!r} acceptance contains control characters",
+        )
+    if len(step.acceptance) > _MAX_STEP_ENTRY_LEN:
+        raise SwarmError(
+            ErrorCode.E_CONTRACT,
+            f"workbook step {step.id!r} acceptance exceeds {_MAX_STEP_ENTRY_LEN} characters",
         )
     for field_name in ("tools", "skills", "checks", "guards"):
         values = getattr(step, field_name, ())
@@ -226,6 +244,11 @@ def validate_step_dependencies(steps: Any) -> None:
                 ErrorCode.E_CONTRACT,
                 f"workbook step id {step.id!r} contains control characters",
             )
+        if len(step.id) > _MAX_STEP_ENTRY_LEN:
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"workbook step id exceeds {_MAX_STEP_ENTRY_LEN} characters",
+            )
         _validate_step_text_fields(step)
         if step.id in seen:
             raise SwarmError(
@@ -251,6 +274,11 @@ def validate_step_dependencies(steps: Any) -> None:
                     ErrorCode.E_INPUT,
                     f"workbook step {step.id!r} depends_on entries must not "
                     f"contain control characters, got {dep!r}",
+                )
+            if len(dep) > _MAX_STEP_ENTRY_LEN:
+                raise SwarmError(
+                    ErrorCode.E_INPUT,
+                    f"workbook step {step.id!r} depends_on entries must be at most {_MAX_STEP_ENTRY_LEN} characters",
                 )
     ids = seen
     for step in steps:
@@ -683,12 +711,11 @@ def backfill_depends_on_file(path: Any) -> bool:
     # collapse a symlinked directory component (e.g. linkdir -> /outside)
     # into its target, making the resolved file look contained.
     _allowed_parent = Path(os.path.abspath(target)).parent
-    # Refuse a symlinked directory component anywhere in the containing
-    # directory's path (boundary at the anchor): deriving the boundary
-    # from the target's own parent/grandparent would follow a symlink
-    # at or above that boundary (e.g. root/linkdir/sub/wb.json with
-    # linkdir -> /outside), making containment depend on symlink depth.
-    _allowed_boundary = Path(_allowed_parent.anchor)
+    # Boundary at the caller-named containing directory: ancestors above
+    # it (e.g. a symlinked system /tmp) are traversed as named and pinned
+    # by inode identity below, while the named directory itself and
+    # anything below it are opened NOFOLLOW.
+    _allowed_boundary = _allowed_parent
     if _any_symlinked_prefix(_allowed_parent, stop_at=_allowed_boundary):
         raise SwarmError(
             ErrorCode.E_INPUT,
@@ -1045,7 +1072,10 @@ def backfill_depends_on_file(path: Any) -> bool:
                 or (_old_info.st_dev, _old_info.st_ino, _old_info.st_size, _old_info.st_mtime_ns) != identity
                 or _old_raw != raw
             ):
-                _rename_exchange(dir_fd, tmp_name, write_target.name)
+                if not _rename_exchange(dir_fd, tmp_name, write_target.name):
+                    preserved_name = tmp_name
+                    tmp_name = None
+                    raise SwarmError(ErrorCode.E_INPUT, f"cannot backfill workbook {target}: changed before replace; failed to restore original file, previous content preserved at {preserved_name}")
                 raise SwarmError(ErrorCode.E_INPUT, f"cannot backfill workbook {target}: changed before replace")
             os.unlink(tmp_name, dir_fd=dir_fd)
             tmp_name = None
@@ -1110,11 +1140,10 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
             continue
         absolute = Path(os.path.abspath(candidate))
         if candidate.is_dir():
-            # Refuse any symlinked component in the caller-named root's
-            # path (boundary at the anchor), matching the explicit-file
-            # case: a parent-derived boundary would follow a planted
-            # linkdir at/above the named root (e.g. root/linkdir/sub).
-            _boundary = Path(absolute.anchor)
+            # Boundary at the caller-named root: ancestors above it
+            # (e.g. a symlinked system /tmp) are traversed as named;
+            # the root itself and below are opened NOFOLLOW.
+            _boundary = absolute
             if _any_symlinked_prefix(absolute, stop_at=_boundary):
                 continue
             stop_at = _boundary
@@ -1137,11 +1166,10 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
             for p in sorted(walked):
                 files.append((p, Path(os.path.abspath(p)), stop_at))
         else:
-            # Explicitly named file: refuse a symlinked directory
-            # component anywhere in its path (boundary at the anchor);
-            # a grandparent-derived boundary would follow symlinks at
-            # or above it regardless of depth (e.g. linkdir/sub/file).
-            _boundary = Path(absolute.anchor)
+            # Explicitly named file: boundary at its containing
+            # directory; ancestors above it are traversed as named,
+            # the directory itself and below are opened NOFOLLOW.
+            _boundary = absolute.parent
             if _any_symlinked_prefix(absolute, stop_at=_boundary):
                 continue
             files.append((candidate, absolute, _boundary))
@@ -1181,10 +1209,13 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
         for lineno, line in enumerate(text.splitlines(), start=1):
             match = _DEPENDENCY_PROSE.search(line)
             if match:
+                stripped = line.strip()
+                if _contains_control_characters(stripped):
+                    continue
                 candidates.append({
                     "path": str(source),
                     "line": lineno,
-                    "text": line.strip(),
+                    "text": stripped,
                     "match": match.group(1).lower(),
                 })
     return candidates
@@ -1193,7 +1224,8 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
 def format_prose_dependency_report(candidates: Any) -> str:
     """One ``path:line: text`` line per prose candidate."""
     return "\n".join(
-        f"{c['path']}:{c['line']}: {c['text']}" for c in candidates
+        f"{_escape_control_characters(str(c['path']))}:{c['line']}: {_escape_control_characters(str(c['text']))}"
+        for c in candidates
     )
 
 
@@ -1252,6 +1284,8 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 )
             if _contains_control_characters(item):
                 raise SwarmError(ErrorCode.E_INPUT, f"workbook step {step.get('id')!r} field {field_name!r} entries must not contain control characters, got {item!r}")
+            if len(item) > _MAX_STEP_ENTRY_LEN:
+                raise SwarmError(ErrorCode.E_INPUT, f"workbook step {step.get('id')!r} field {field_name!r} entries must be at most {_MAX_STEP_ENTRY_LEN} characters")
             result.append(item)
         return tuple(result)
 
@@ -1301,6 +1335,11 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 ErrorCode.E_INPUT,
                 f"workbook step id {raw_id!r} must not contain control characters",
             )
+        if len(raw_id) > _MAX_STEP_ENTRY_LEN:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"workbook step id exceeds {_MAX_STEP_ENTRY_LEN} characters",
+            )
         step_id = raw_id
         raw_acceptance = s.get("acceptance", "")
         if raw_acceptance is None:
@@ -1318,6 +1357,11 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 ErrorCode.E_INPUT,
                 f"workbook step {step_id!r} field 'acceptance' must not "
                 "contain control characters",
+            )
+        if len(acceptance) > _MAX_STEP_ENTRY_LEN:
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"workbook step {step_id!r} field 'acceptance' must be at most {_MAX_STEP_ENTRY_LEN} characters",
             )
         parsed_steps.append(
             WorkbookStep(
@@ -1401,7 +1445,7 @@ def render_brief(workbook: Workbook | None, agents_manifest: Any) -> str:
     # When the manifest names no tools at all there is no policy to check against.
     lines = []
     for step in workbook.steps:
-        if not isinstance(step.id, str) or _contains_control_characters(step.id):
+        if not isinstance(step.id, str) or not step.id or _contains_control_characters(step.id) or len(step.id) > _MAX_STEP_ENTRY_LEN:
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"workbook step id {step.id!r} must not contain control characters",
@@ -1413,7 +1457,7 @@ def render_brief(workbook: Workbook | None, agents_manifest: Any) -> str:
                 f"workbook step {step.id} depends_on must be a list of step ids",
             )
         for _dep in step.depends_on:
-            if not isinstance(_dep, str) or _contains_control_characters(_dep):
+            if not isinstance(_dep, str) or _contains_control_characters(_dep) or len(_dep) > _MAX_STEP_ENTRY_LEN:
                 raise SwarmError(ErrorCode.E_CONTRACT, f"workbook step {step.id!r} depends_on entry {_dep!r} contains control characters")
         for tool in step.tools:
             if tools_ok and tool not in tools_ok:

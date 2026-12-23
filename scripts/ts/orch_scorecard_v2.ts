@@ -1,6 +1,6 @@
-import { passthrough } from "./passthrough.ts";
-
 try {
+  const mod = await import("./passthrough.ts");
+  const passthrough = mod.passthrough;
   if (typeof passthrough !== "function") {
     throw new Error("passthrough unavailable");
   }
