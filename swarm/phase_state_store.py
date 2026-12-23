@@ -639,6 +639,15 @@ class PhaseStateStore:
         corr = state.get("correlation_id") or ""
         if not corr:
             raise SwarmError(ErrorCode.E_INPUT, "correlation_id required", field="correlation_id")
+        if not isinstance(stage, str):
+            raise SwarmError(ErrorCode.E_INPUT, f"stage must be a string, got {type(stage).__name__}", field="stage")
+        if "holds" in state:
+            if not isinstance(state["holds"], list):
+                raise SwarmError(ErrorCode.E_INPUT, "holds must be a list", field="holds")
+            try:
+                json.dumps(state["holds"], sort_keys=True)
+            except (TypeError, ValueError) as exc:
+                raise SwarmError(ErrorCode.E_INPUT, f"holds must be JSON-serializable: {exc}", field="holds") from exc
         # Read-fence-guards-write in ONE BEGIN IMMEDIATE transaction, so
         # concurrent writers cannot both pass the checks (no
         # last-writer-wins on separate connections).

@@ -668,7 +668,7 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
                            guards: tuple[str, ...] | list[str] = (),
                            registry: dict[str, Any] | None = None,
                            ledger_key: str | None = None,
-                           gate_ref: str | None = None,
+                           gate_ref: dict[str, Any] | None = None,
                            evidence: Any = None,
                            wait_kind: str | None = None,
                            attempt: Any = None, episode: Any = None) -> dict[str, Any]:
@@ -1289,13 +1289,24 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     # dodge a guarded edge nor borrow another edge's guard. Eventless
     # tables normalise the event to None, so a spoofed event there
     # cannot bypass the guard either.
+    _edges = _normalised_edges(entry)
     if kind == "event-transitions" and ev.get("event") is None:
         _matching = {r["event"] for r in transitions if r["from"] == frm and r["to"] == to}
         effective_event = _matching.pop() if len(_matching) == 1 else None
+        if effective_event is None:
+            _guarded = [r for r in _edges if r["from"] == frm and r["to"] == to and r["guard"]]
+            if _guarded:
+                raise SwarmError(
+                    ErrorCode.E_CONTRACT,
+                    f"loop transition {frm!r} -> {to!r} in {ev['table']} matches multiple "
+                    f"events and at least one is guarded (guard {_guarded[0]['guard']!r}); "
+                    "an explicit 'event' is required",
+                    table=str(ev["table"]), guard=str(_guarded[0]["guard"]),
+                )
     else:
         effective_event = ev.get("event") if kind == "event-transitions" else None
     edge_guard = next(
-        (r["guard"] for r in _normalised_edges(entry)
+        (r["guard"] for r in _edges
          if r["from"] == frm and r["to"] == to and r["event"] == effective_event),
         None,
     )
@@ -1345,7 +1356,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                     frm: str | None, to: str, event: str | None = None,
                     graph_id: str | None = None, correlation_id: str | None = None,
                     guards: tuple[str, ...] | list[str] = (),
-                    gate_ref: str | None = None,
+                    gate_ref: dict[str, Any] | None = None,
                     evidence: Any = None,
                     wait_kind: str | None = None,
                     attempt: Any = None, episode: Any = None,

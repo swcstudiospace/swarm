@@ -848,7 +848,8 @@ class HitlLedgerStore:
                 # refusal instead of being silently re-bootstrapped as fresh.
                 # Surviving sidecars likewise block bootstrap.
                 if (
-                    fh.tell() == 0
+                    not existed
+                    and fh.tell() == 0
                     and not self._anchor_path.is_file()
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()

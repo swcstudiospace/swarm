@@ -1744,12 +1744,22 @@ class TaskStore:
                 counts[key] = int(n)
         # Exact, case-sensitive match on the RETRY->ESCALATED exhaustion step only:
         # `=` (BINARY) avoids SQLite LIKE's ASCII case-insensitivity and prefix spoofing.
-        xclauses, xargs = ["from_state=?", "to_state=?", "reason=?"], [S.RETRY.value, RETRY_EXHAUSTION_STATE.value, RETRY_EXHAUSTION_REASON]
+        # The exact reason alone is caller-suppliable on a manual RETRY->ESCALATED
+        # transition, so also require the budget path's immediately preceding row:
+        # the ->RETRY audit row whose reason carries the structured
+        # "<reason> for <FROM>->RETRY (<used>/<max>); ..." discriminator that
+        # transition() writes in the same transaction before escalating.
+        _prefix = f"{RETRY_EXHAUSTION_REASON} for "
+        xclauses = ["t.from_state=?", "t.to_state=?", "t.reason=?",
+                    "EXISTS (SELECT 1 FROM transitions p WHERE p.id=t.id-1 "
+                    "AND p.task_id=t.task_id AND p.to_state=? AND substr(p.reason,1,?)=?)"]
+        xargs: list[Any] = [S.RETRY.value, RETRY_EXHAUSTION_STATE.value, RETRY_EXHAUSTION_REASON,
+                            S.RETRY.value, len(_prefix), _prefix]
         if task_id is not None:
-            xclauses.append("task_id=?")
+            xclauses.append("t.task_id=?")
             xargs.append(task_id)
         exhausted = int(self.conn.execute(
-            f"SELECT COUNT(*) FROM transitions WHERE {' AND '.join(xclauses)}", xargs
+            f"SELECT COUNT(*) FROM transitions t WHERE {' AND '.join(xclauses)}", xargs
         ).fetchone()[0])
         return {"attempts_by_edge": counts, "exhausted": exhausted}
 
