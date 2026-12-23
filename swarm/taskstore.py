@@ -442,7 +442,18 @@ class TaskStore:
     @contextmanager
     def transaction(self) -> Iterator[TaskStore]:
         """All-or-nothing block: BEGIN IMMEDIATE (write lock) on outermost entry,
-        commit on success, rollback on exception. Nested entries join the outer one."""
+        commit on success, rollback on exception. Nested entries join the outer one.
+
+        Parity contract (tests/parity corpus vectors depend on it): writes
+        made outside transaction() run in sqlite3's implicit transaction
+        and are expected to be committed by the NEXT transaction() entry
+        (the conn.commit() before BEGIN IMMEDIATE below) or an explicit
+        _commit(); do not drop that entry commit. Deferred continuum
+        mirrors are discarded only when this transaction itself rolls
+        back / its commit fails (the DB writes are rolled back, so
+        mirroring them would be phantom) -- and that discard is logged,
+        never silent. Implicit-write mirrors run immediately and are
+        not deferred, so the entry-commit path above is unchanged."""
         to_mirror: list[tuple[Any, Any, str]] = []
         with self._tx_lock:
             if self._tx_depth == 0:
@@ -458,6 +469,8 @@ class TaskStore:
                 if self._tx_depth == 0:
                     self._live_dirty = False
                     self._tx_owner = None
+                    if self._mirror_pending:
+                        _LOG.warning("discarding %d deferred continuum mirror(s) on rollback", len(self._mirror_pending))
                     self._mirror_pending.clear()  # rolled back: no phantom mirrors
                     self.conn.rollback()
                 raise
@@ -468,6 +481,8 @@ class TaskStore:
                 except BaseException:
                     self._live_dirty = False
                     self._tx_owner = None
+                    if self._mirror_pending:
+                        _LOG.warning("discarding %d deferred continuum mirror(s) on commit failure", len(self._mirror_pending))
                     self._mirror_pending.clear()
                     self.conn.rollback()
                     raise

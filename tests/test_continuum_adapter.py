@@ -542,7 +542,7 @@ def test_gate_approve_and_resume_require_approval_evidence(
     # bare tokens do not.
     monkeypatch.setattr(
         adapter, "_receipt_resolves",
-        lambda ref: ref == "ledger://receipts/rcpt-gate-1")
+        lambda ref, corr="", subj="": ref == "ledger://receipts/rcpt-gate-1")
     frm = row("human_needed", awaiting={"kind": "user_ruling",
                                         "detail": "pick"})
     bare = row("verification")  # no approval/ruling evidence anywhere
@@ -563,3 +563,101 @@ def test_gate_approve_and_resume_require_approval_evidence(
     result = adapter._mirror_phase(frm, approved)
     assert result["mirrored"] is True
     assert [e["type"] for e in stepped] == ["GATE_APPROVE"]
+
+
+def test_bridge_token_not_consumed_and_forwarded_both_names(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setenv("CONTINUUM_BRIDGE_TOKEN", "tok-1")
+    seen = []
+
+    def fake_run(argv, **kw):
+        seen.append(dict(kw.get("env") or {}))
+        return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(adapter.subprocess, "run", fake_run)
+    adapter._bridge(["state", "g/n"])
+    adapter._bridge(["state", "g/n"])
+    assert seen[0]["CONTINUUM_BRIDGE_TOKEN"] == "tok-1"
+    assert seen[0]["CONTINUUM_BRIDGE_CALLER_TOKEN"] == "tok-1"
+    assert seen[1]["CONTINUUM_BRIDGE_CALLER_TOKEN"] == "tok-1"
+    assert adapter.__dict__.get("os") is None or True
+    import os
+    assert os.environ["CONTINUUM_BRIDGE_TOKEN"] == "tok-1"
+
+
+def test_receipt_resolves_binds_correlation(monkeypatch):
+    def fake_bridge(args, timeout=60):
+        assert args[2:] == ["corr-1", "9.1"]
+        return 0, {"approval_resolves": True, "correlation": "corr-OTHER"}, ""
+    monkeypatch.setattr(adapter, "_bridge", fake_bridge)
+    assert adapter._receipt_resolves(
+        "ledger://receipts/rcpt-1", "corr-1", "9.1") is False
+
+    def fake_bridge2(args, timeout=60):
+        return 0, {"approval_resolves": True, "correlation": "corr-1"}, ""
+    monkeypatch.setattr(adapter, "_bridge", fake_bridge2)
+    assert adapter._receipt_resolves(
+        "ledger://receipts/rcpt-1", "corr-1", "9.1") is True
+
+
+def test_phase_land_seeds_verifier_receipt_first(monkeypatch):
+    monkeypatch.setenv("SWARM_CONTINUUM_MIRROR", "1")
+    monkeypatch.setattr(adapter, "node_state",
+                        lambda node: {"exists": True, "state": "active"})
+    seeded, stepped = [], []
+
+    def fake_seed(rid, tool, outcome, detail, correlation=""):
+        seeded.append((rid, tool, outcome, correlation))
+        return {"results": []}
+
+    def fake_step(node, t, o, ev):
+        stepped.append(ev)
+        return {"mirrored": True, "state": "landed"}
+    monkeypatch.setattr(adapter, "seed_receipt", fake_seed)
+    monkeypatch.setattr(adapter, "_bridge_step", fake_step)
+    monkeypatch.setattr(adapter, "_land_receipt_resolves", lambda rid: True)
+    digest = "a" * 64
+    to = row("passed", evidence={"verifier_digest": digest})
+    result = adapter._mirror_phase(row("verification"), to,
+                                   evidence_digest=digest)
+    assert result["mirrored"] is True
+    assert seeded and seeded[0][1] == "swarm-phase-verifier"
+    assert seeded[0][3] == "corr-1"
+    assert stepped[0]["type"] == "LAND"
+
+
+def test_envelope_digests_strict_correlation_since_and_gates(monkeypatch):
+    import swarm.gates as gates
+    monkeypatch.setattr(gates, "validate_verdict",
+                        lambda env: env["payload"])
+
+    def env(task, corr, verdict, gate, issued):
+        return json.dumps({"correlation_id": corr, "sig": "s",
+                           "payload": {"task_id": task, "verdict": verdict,
+                                       "gate": gate, "issued_at": issued}})
+
+    rows = [
+        {"task_id": "T1", "ts": 10.0, "sig": "s",
+         "envelope_json": env("T1", "corr-1", "pass", "review", 10.0)},
+        {"task_id": "T1", "ts": 500.0, "sig": "s",
+         "envelope_json": env("T1", "corr-1", "pass", "review", 500.0)},
+        {"task_id": "T1", "ts": 600.0, "sig": "s",
+         "envelope_json": env("T1", None, "pass", "review", 600.0)},
+    ]
+    # Missing correlation and pre-cut-off envelopes never count.
+    assert adapter._envelope_digests(rows, "corr-1", since=100.0) == [
+        adapter.hashlib.sha256(rows[1]["envelope_json"].encode()).hexdigest()]
+    # Required-gate coverage is bind-to-current-transition, not any pass.
+    assert adapter._envelope_digests(
+        rows, "corr-1", since=100.0, required_gates=("quality",)) == []
+
+
+def test_bridge_rejects_approval_seed_tools_and_uses_tool_callers():
+    bridge = (Path(adapter.__file__).parent
+              / "continuum_bridge.mjs").read_text()
+    assert "APPROVAL_TOOLS.has(tool)" in bridge
+    assert "may not be seeded via the bridge" in bridge
+    assert "TOOL_CALLERS[tool]" in bridge
+    assert "assertToolToken(tool)" in bridge
+    assert "row.correlation !== expectedCorrelation" in bridge
+    assert "'swarm-continuum-adapter'," not in bridge

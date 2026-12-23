@@ -48,8 +48,36 @@ import { fileURLToPath } from 'node:url';
 // or /proc/<pid>/environ reader inherits the shared secret.
 const BRIDGE_TOKEN = process.env.CONTINUUM_BRIDGE_TOKEN;
 const CALLER_TOKEN = process.env.CONTINUUM_BRIDGE_CALLER_TOKEN;
-delete process.env.CONTINUUM_BRIDGE_TOKEN;
-delete process.env.CONTINUUM_BRIDGE_CALLER_TOKEN;
+// Per-tool seed tokens: when CONTINUUM_<TOOL>_TOKEN is configured for
+// the bridge, only a caller presenting that tool's token (forwarded by
+// the adapter as CONTINUUM_BRIDGE_CALLER_<TOOL>_TOKEN) may seed that
+// tool's receipts. Captured here and stripped from the environment.
+const TOOL_SEED_TOKENS = {
+  'swarm-phase-verifier': process.env.CONTINUUM_PHASE_VERIFIER_TOKEN,
+  'swarm-task-gate-verdicts': process.env.CONTINUUM_TASK_VERDICT_TOKEN,
+  'swarm-ruling': process.env.CONTINUUM_RULING_TOKEN,
+};
+const TOOL_CALLER_TOKENS = {
+  'swarm-phase-verifier': process.env.CONTINUUM_BRIDGE_CALLER_PHASE_VERIFIER_TOKEN,
+  'swarm-task-gate-verdicts': process.env.CONTINUUM_BRIDGE_CALLER_TASK_VERDICT_TOKEN,
+  'swarm-ruling': process.env.CONTINUUM_BRIDGE_CALLER_RULING_TOKEN,
+};
+// Authenticated caller identity recorded per tool (never one generic
+// caller for every tool, so a forged receipt is attributable).
+const TOOL_CALLERS = {
+  'swarm-phase-verifier': 'swarm-phase-verifier',
+  'swarm-task-gate-verdicts': 'swarm-task-gate-verdicts',
+  'swarm-ruling': 'swarm-ruling',
+};
+const TOKEN_ENV_NAMES = [
+  'CONTINUUM_BRIDGE_TOKEN', 'CONTINUUM_BRIDGE_CALLER_TOKEN',
+  'CONTINUUM_PHASE_VERIFIER_TOKEN', 'CONTINUUM_TASK_VERDICT_TOKEN',
+  'CONTINUUM_RULING_TOKEN',
+  'CONTINUUM_BRIDGE_CALLER_PHASE_VERIFIER_TOKEN',
+  'CONTINUUM_BRIDGE_CALLER_TASK_VERDICT_TOKEN',
+  'CONTINUUM_BRIDGE_CALLER_RULING_TOKEN',
+];
+for (const name of TOKEN_ENV_NAMES) delete process.env[name];
 let createActor = null;
 let phaseStateMachine = null;
 let PHASE_MACHINE_VERSION = '1.1.0';
@@ -65,8 +93,7 @@ function assertMachine() {
 }
 function childEnv(extra = {}) {
   const env = { ...process.env, ...extra };
-  delete env.CONTINUUM_BRIDGE_TOKEN;
-  delete env.CONTINUUM_BRIDGE_CALLER_TOKEN;
+  for (const name of TOKEN_ENV_NAMES) delete env[name];
   return env;
 }
 
@@ -251,41 +278,69 @@ function restoreActor(nodeId) {
   return createActor(phaseStateMachine, { snapshot: JSON.parse(raw) }).start();
 }
 // Guard §4.1: a LAND ref must resolve to a real continuum_receipts row.
-function resolveEvidence(ref) {
+const sanitiseJs = (s) => [...String(s ?? '')].map((ch) => (/^[A-Za-z0-9]$/.test(ch) && ch.length === 1 && ch.charCodeAt(0) < 128 ? ch : `-${ch.codePointAt(0).toString(16).padStart(4, '0')}-`)).join('') || '-0000-';
+function resolveEvidence(ref, nodeId = '') {
   if (!ref) return null;
   const m = /^ledger:\/\/receipts\/(.+)$/.exec(ref);
   if (!m) return null;
-  // F-5: existence alone is not authenticity -- tool/outcome must be an
-  // adapter verifier, and a phase-verifier receipt must cite the 64-hex
-  // digest its id binds (digest[:16]).
-  const rows = sqlRows(`SELECT receipt_id, tool, outcome, detail FROM continuum_receipts WHERE receipt_id = ${lit(m[1])}`);
+  // Existence alone is not authenticity -- tool/outcome must be an
+  // adapter verifier tool, caller must be that tool's authenticated
+  // caller, a phase-verifier receipt must cite the 64-hex digest its
+  // id binds, a task-verdicts receipt must cite envelope digests, and
+  // for swarm nodes the receipt correlation must bind to the node's graph.
+  const rows = sqlRows(`SELECT receipt_id, tool, outcome, detail, caller, correlation_id FROM continuum_receipts WHERE receipt_id = ${lit(m[1])}`);
   if (!rows.length) return null;
-  const [id, tool, outcome, detail] = rows[0];
+  const [id, tool, outcome, detail, caller, correlation] = rows[0];
   if (!RECEIPT_TOOLS.has(tool) || !RECEIPT_OUTCOMES.has(outcome)) return null;
+  if (TOOL_CALLERS[tool] && (caller ?? '') !== TOOL_CALLERS[tool]) return null;
   if (tool === 'swarm-phase-verifier') {
     const dm = /([0-9a-f]{64})/.exec(detail ?? '');
     if (!dm || !id.endsWith(dm[1].slice(0, 32))) return null;
+  }
+  if (tool === 'swarm-task-gate-verdicts' && !/[0-9a-f]{64}/.test(detail ?? '')) return null;
+  const graph = graphOf(nodeId ?? '');
+  for (const prefix of ['swarm-phases-', 'swarm-tasks-']) {
+    if (graph.startsWith(prefix)) {
+      if (!correlation || sanitiseJs(correlation) !== graph.slice(prefix.length)) return null;
+    }
   }
   return id;
 }
 function receiptRow(ref) {
   const m = /^ledger:\/\/receipts\/(.+)$/.exec(ref ?? '');
   if (!m || !RECEIPT_ID_RE.test(m[1])) return null;
-  const rows = sqlRows(`SELECT receipt_id, tool, outcome, detail, caller FROM continuum_receipts WHERE receipt_id = ${lit(m[1])}`);
+  const rows = sqlRows(`SELECT receipt_id, tool, outcome, detail, caller, correlation_id FROM continuum_receipts WHERE receipt_id = ${lit(m[1])}`);
   if (!rows.length) return null;
-  const [id, tool, outcome, detail, caller] = rows[0];
-  return { id, tool, outcome: outcome ?? '', detail: detail ?? '', caller: caller ?? '' };
+  const [id, tool, outcome, detail, caller, correlation] = rows[0];
+  return { id, tool, outcome: outcome ?? '', detail: detail ?? '', caller: caller ?? '', correlation: correlation ?? '' };
 }
-// F-2: approval resolution stricter than LAND resolution.
-function resolveApproval(ref) {
+// Approval resolution stricter than LAND resolution, and bound to the
+// gated node: when an expected correlation/subject is given, the
+// receipt must have been issued for exactly that correlation and must
+// name that phase/task in its id or detail.
+function resolveApproval(ref, expectedCorrelation = '', expectedSubject = '') {
   const row = receiptRow(ref);
   if (!row) return null;
   if (!APPROVAL_TOOLS.has(row.tool) || !APPROVAL_OUTCOMES.has(row.outcome)) return null;
+  if (expectedCorrelation && row.correlation !== expectedCorrelation) return null;
+  if (expectedSubject && !row.detail.includes(expectedSubject) && !row.id.includes(expectedSubject)) return null;
   return row.id;
+}
+function assertToolToken(tool) {
+  // Per-tool auth: when a tool token is configured for this bridge,
+  // the generic bridge token alone never mints that tool's receipts.
+  const expected = TOOL_SEED_TOKENS[tool];
+  if (expected && TOOL_CALLER_TOKENS[tool] !== expected) {
+    throw new Error(`seed-receipt: caller not authorised for tool '${tool}' (per-tool token required)`);
+  }
 }
 function seedReceipt(receiptId, tool, outcome, detail, correlation = '') {
   validateReceiptId(receiptId);
-  if (!RECEIPT_TOOLS.has(tool) && !APPROVAL_TOOLS.has(tool)) throw new Error(`seed-receipt: tool '${tool}' not allowed`);
+  // Human-approval/external-ruling receipts are minted only by their
+  // external writers, never by any holder of a bridge/seed token.
+  if (APPROVAL_TOOLS.has(tool)) throw new Error(`seed-receipt: approval tool '${tool}' may not be seeded via the bridge`);
+  if (!RECEIPT_TOOLS.has(tool)) throw new Error(`seed-receipt: tool '${tool}' not allowed`);
+  assertToolToken(tool);
   if (!RECEIPT_OUTCOMES.has(outcome)) throw new Error(`seed-receipt: outcome '${outcome}' not allowed`);
   if (!receiptId || !detail) throw new Error('seed-receipt: receipt_id and detail required');
   // Insert-only (F-1/F-11): never DELETE+replace an existing receipt; an
@@ -296,7 +351,7 @@ function seedReceipt(receiptId, tool, outcome, detail, correlation = '') {
     if (t === tool && o === outcome && d === detail) return;
     throw new Error(`seed-receipt: receipt '${receiptId}' already exists with different contents`);
   }
-  sql(`INSERT INTO continuum_receipts (receipt_id, ts, correlation_id, caller, tool, outcome, detail) VALUES (${lit(receiptId)}, ${lit(now())}, ${lit(correlation)}, 'swarm-continuum-adapter', ${lit(tool)}, ${lit(outcome)}, ${lit(detail)})`);
+  sql(`INSERT INTO continuum_receipts (receipt_id, ts, correlation_id, caller, tool, outcome, detail) VALUES (${lit(receiptId)}, ${lit(now())}, ${lit(correlation)}, ${lit(TOOL_CALLERS[tool])}, ${lit(tool)}, ${lit(outcome)}, ${lit(detail)})`);
 }
 function ensureGraph(graphId, title, owner) {
   const existing = sqlRows(`SELECT graph_id, owner FROM continuum_graphs WHERE graph_id = ${lit(graphId)}`);
@@ -372,7 +427,7 @@ if (mode === 'ensure-schema') {
   const ev = { ...JSON.parse(readFileSync(eventFile, 'utf8')) };
   ev.at = ev.at ?? now();
   // Guard §4.1 / discipline step (3): LAND resolves evidence BEFORE the actor.
-  if (ev.type === 'LAND' && !resolveEvidence(ev.evidenceRef)) {
+  if (ev.type === 'LAND' && !resolveEvidence(ev.evidenceRef, nodeId)) {
     console.log(JSON.stringify({ refused: true, why: `evidence ref does not resolve: ${ev.evidenceRef ?? '(empty)'}` }));
     process.exit(3);
   }
@@ -400,8 +455,10 @@ if (mode === 'ensure-schema') {
   // Read-only resolution check (F-6): does this receipt id resolve
   // under the same rules LAND evidence must pass?
   const id = process.argv[3];
+  const expectedCorrelation = process.argv[4] ?? '';
+  const expectedSubject = process.argv[5] ?? '';
   const row = receiptRow(`ledger://receipts/${id}`);
-  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(`ledger://receipts/${id}`)), approval_resolves: Boolean(resolveApproval(`ledger://receipts/${id}`)), tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '' }));
+  console.log(JSON.stringify({ receipt_id: id, resolves: Boolean(resolveEvidence(`ledger://receipts/${id}`)), approval_resolves: Boolean(resolveApproval(`ledger://receipts/${id}`, expectedCorrelation, expectedSubject)), tool: row?.tool ?? '', outcome: row?.outcome ?? '', caller: row?.caller ?? '', correlation: row?.correlation ?? '', detail: row?.detail ?? '' }));
 } else if (mode === 'state') {
   const nodeId = process.argv[3];
   validateNodeId(nodeId);

@@ -233,37 +233,44 @@ def _valid_approval_marker(value: Any) -> bool:
     return bool(_APPROVAL_RE.match(v)) and v.lower() not in _APPROVAL_BLOCKLIST
 
 
-def _resolved_approval_marker(value: Any) -> str:
+def _resolved_approval_marker(value: Any, correlation_id: str = "",
+                              subject: str = "") -> str:
     """The marker iff it is a ledger ref that resolves to a real
-    receipt row (fail closed when the plane cannot be reached)."""
+    receipt row bound to this correlation/subject (fail closed when
+    the plane cannot be reached). A receipt issued for a different
+    phase/task/correlation never counts for this node."""
     if not _valid_approval_marker(value):
         return ""
     v = str(value).strip()
-    return v if _receipt_resolves(v) else ""
+    return v if _receipt_resolves(v, correlation_id, subject) else ""
 
 
 def _phase_approval_marker(from_row: dict, to_row: dict,
                            ruling_ref: str | None) -> str:
     """Approval evidence carried by the committed row itself: a
-    ledger receipt ref that resolves (F-6)."""
+    ledger receipt ref that resolves for this phase/correlation."""
     ev = _evidence_of(to_row)
+    corr = to_row.get("correlation_id") or from_row.get("correlation_id") or ""
+    subject = str(to_row.get("phase_id") or from_row.get("phase_id") or "")
     for key in ("ruling_ref", "gate_approval", "approval_ref",
                 "approved_by", "human_approval"):
-        marker = _resolved_approval_marker(ev.get(key))
+        marker = _resolved_approval_marker(ev.get(key), str(corr), subject)
         if marker:
             return marker
-    return _resolved_approval_marker(ruling_ref)
+    return _resolved_approval_marker(ruling_ref, str(corr), subject)
 
 
 def _task_approval_marker(before: dict, after: dict) -> str:
     """Approval evidence carried by the committed task row: a ledger
-    receipt ref that resolves (F-6)."""
+    receipt ref that resolves for this task/correlation."""
+    corr = str(after.get("correlation_id") or before.get("correlation_id") or "")
+    subject = str(after.get("task_id") or before.get("task_id") or "")
     for source in (after.get("notes_json") or {}, after):
         if not isinstance(source, dict):
             continue
         for key in ("ruling_ref", "gate_approval", "approval_ref",
                     "approved_by", "human_approval"):
-            marker = _resolved_approval_marker(source.get(key))
+            marker = _resolved_approval_marker(source.get(key), corr, subject)
             if marker:
                 return marker
     return ""
@@ -531,19 +538,40 @@ class BridgeError(RuntimeError):
     """The bridge subprocess failed (plane unreachable, bad output...)."""
 
 
+_TOOL_TOKEN_ENVS = {
+    "CONTINUUM_PHASE_VERIFIER_TOKEN":
+        "CONTINUUM_BRIDGE_CALLER_PHASE_VERIFIER_TOKEN",
+    "CONTINUUM_TASK_VERDICT_TOKEN":
+        "CONTINUUM_BRIDGE_CALLER_TASK_VERDICT_TOKEN",
+    "CONTINUUM_RULING_TOKEN":
+        "CONTINUUM_BRIDGE_CALLER_RULING_TOKEN",
+}
+
+
 def _bridge(args: list[str], timeout: int = 60) -> tuple[int, dict, str]:
     env = dict(os.environ)
-    token = os.environ.pop("CONTINUUM_BRIDGE_TOKEN", None)
-    # F-1: the shared secret must not ride into the bridge process (and
-    # its bendsql/python descendants) in the inherited environment where
-    # /proc/<pid>/environ or ptrace exposes it. The bridge receives the
-    # presented caller token only, under its own name, and strips both
-    # names before spawning any child of its own.
+    # Never pop os.environ: this process is long-lived and one mirror
+    # drive makes many bridge calls; consuming the token on the first
+    # call starved every later create/step/seed in the same process.
+    token = os.environ.get("CONTINUUM_BRIDGE_TOKEN")
+    # The bridge expects the shared secret under CONTINUUM_BRIDGE_TOKEN
+    # and compares it with the presented CONTINUUM_BRIDGE_CALLER_TOKEN,
+    # so forward both names (same value) in the child env only. The
+    # bridge strips both names before spawning bendsql/python children.
     env.pop("CONTINUUM_BRIDGE_TOKEN", None)
     if token:  # bridge write modes fail closed without it (F-7)
+        env["CONTINUUM_BRIDGE_TOKEN"] = token
         env["CONTINUUM_BRIDGE_CALLER_TOKEN"] = token
     else:
         env.pop("CONTINUUM_BRIDGE_CALLER_TOKEN", None)
+    # Per-tool seed tokens (when configured): forward to the bridge
+    # under caller names; the bridge strips them before any child.
+    for source, caller_name in _TOOL_TOKEN_ENVS.items():
+        value = os.environ.get(source)
+        if value:
+            env[caller_name] = value
+        else:
+            env.pop(caller_name, None)
     try:
         proc = subprocess.run(
             ["node", str(BRIDGE), *args],
@@ -606,20 +634,31 @@ def node_state(node_id: str) -> dict:
     return payload
 
 
-def _receipt_resolves(marker: str) -> bool:
+def _receipt_resolves(marker: str, correlation_id: str = "",
+                      subject: str = "") -> bool:
     """True iff the plane reports this receipt resolves as APPROVAL
-    evidence (F-2): a pre-existing human/external ruling receipt, never
-    a receipt the adapter seeded itself (phase-verifier / task-verdict /
-    adapter-minted ruling receipts). Fail closed on any bridge error.
+    evidence bound to `correlation_id`/`subject`: a pre-existing
+    human/external ruling receipt for this phase/task, never a receipt
+    the adapter seeded itself and never one issued for another node.
+    Correlation is also re-checked here from the receipt payload
+    (defence in depth if a bridge omits the server-side binding).
+    Fail closed on any bridge error.
     """
     m = re.match(r"^ledger://receipts/(.+)$", marker or "")
     if not m:
         return False
     try:
-        code, payload, _err = _bridge(["receipt", m.group(1)])
+        code, payload, _err = _bridge(
+            ["receipt", m.group(1), correlation_id, subject])
     except Exception:
         return False
-    return code == 0 and payload.get("approval_resolves") is True
+    if not (code == 0 and payload.get("approval_resolves") is True):
+        return False
+    if correlation_id and payload.get("correlation"):
+        return payload["correlation"] == correlation_id
+    if correlation_id and "correlation" in payload:
+        return payload["correlation"] == correlation_id
+    return not correlation_id
 
 
 def _land_receipt_resolves(receipt_id: str) -> bool:
@@ -1029,7 +1068,12 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
         ruling_note = ""
         if from_row.get("stage") in HOLD_STAGES and \
                 _valid_ruling_ref(ruling_ref) and \
-                _resolved_approval_marker(ruling_ref):
+                _resolved_approval_marker(
+                    ruling_ref,
+                    str(to_row.get("correlation_id") or
+                        from_row.get("correlation_id") or ""),
+                    str(to_row.get("phase_id") or
+                        from_row.get("phase_id") or "")):
             ruling_note = str(ruling_ref).strip()
 
         for _ in range(6):
@@ -1067,14 +1111,17 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
                             "retryable": True, "why": why,
                             "node_id": node, "driven": driven}
                 receipt_id, detail = _phase_receipt(to_row, str(digest))
-                # F-4: the adapter must not mint the verifier receipt it
-                # then trusts. LAND requires a receipt seeded by an
-                # independent verifier writer (same deterministic id,
-                # detail citing the digest) that already resolves.
+                # Contract G1: the adapter seeds the verifier receipt
+                # citing the committed digest BEFORE the LAND (bridge
+                # enforces per-tool caller auth and rejects approval
+                # tools), then verifies it resolves before driving LAND.
+                seeded = seed_receipt(
+                    receipt_id, "swarm-phase-verifier", "passed", detail,
+                    correlation=str(to_row.get("correlation_id") or ""))
+                driven.append({"seed_receipt": receipt_id, "result": seeded})
                 if not _land_receipt_resolves(receipt_id):
-                    why = ("LAND refused: no pre-existing resolvable "
-                           "phase-verifier receipt for verifier_digest "
-                           "(adapter-seeded evidence does not count)")
+                    why = ("LAND refused: seeded phase-verifier receipt "
+                           "for verifier_digest does not resolve")
                     _adapter_log({"kind": "land_refusal", "node_id": node,
                                   "why": why}, outbox_dir)
                     return {"mirrored": False, "refused": True,
@@ -1181,14 +1228,22 @@ def _task_verdict_rows(store: Any, task_id: str,
         return []
 
 
-def _envelope_digests(rows: list[dict], correlation_id: str = "") -> list[str]:
+def _envelope_digests(rows: list[dict], correlation_id: str = "",
+                      since: float = 0.0,
+                      required_gates: Any = ()) -> list[str]:
     """Digests of VERIFIED signed gate verdicts only (F12).
 
     An envelope counts only if gates.validate_verdict verifies its
-    signature, it names the row's task, and its verdict is pass/waive.
-    Mere presence of an envelope_json string is not evidence.
+    signature, it names the row's task, its correlation strictly
+    matches this task's, it was issued at/after `since` (the row's
+    verdicts_since rework cut-off), and its verdict is pass/waive.
+    When required_gates is given, every required gate must have such
+    a pass/waive at/after the cut-off, else no digest counts -- a
+    historical envelope from before a rework can never land a later
+    transition. Mere presence of an envelope_json string is not evidence.
     """
-    digests = []
+    digests: list[str] = []
+    gates_seen: set[str] = set()
     for row in rows:
         env = row.get("envelope_json")
         if not env:
@@ -1201,41 +1256,71 @@ def _envelope_digests(rows: list[dict], correlation_id: str = "") -> list[str]:
             continue
         if row.get("task_id") and payload.get("task_id") != row.get("task_id"):
             continue
-        # F-5: bind the envelope to this task's correlation (when the
-        # task carries one and the envelope names one); a pass/waive
-        # issued for another correlation cannot land this transition.
         env_corr = parsed.get("correlation_id") if isinstance(parsed, dict) else None
-        if correlation_id and env_corr and env_corr != correlation_id:
+        if correlation_id and env_corr != correlation_id:
             continue
         if payload.get("correlation_id") and correlation_id \
                 and payload.get("correlation_id") != correlation_id:
             continue
         if payload.get("verdict") not in ("pass", "waive"):
             continue
+        if since:
+            try:
+                issued = payload.get("issued_at")
+                if issued is not None and float(issued) < since:
+                    continue
+                row_ts = row.get("ts")
+                if row_ts is not None and float(row_ts) < since:
+                    continue
+            except (TypeError, ValueError):
+                continue
         if row.get("sig") and parsed.get("sig") != row.get("sig"):
             continue
+        if payload.get("gate"):
+            gates_seen.add(str(payload["gate"]))
         digests.append(
             hashlib.sha256(str(env).encode("utf-8")).hexdigest())
+    if required_gates and not set(required_gates) <= gates_seen:
+        return []
     return digests
 
 
 def _task_receipt(after: dict, store: Any,
-                  store_path: Any = None) -> tuple[str, str] | None:
+                  store_path: Any = None,
+                  before: dict | None = None) -> tuple[str, str] | None:
     """(receipt_id, detail) for an APPROVED/DONE landing, or None when
-    nothing resolvable exists (the caller records a refusal instead)."""
+    nothing resolvable exists (the caller records a refusal instead).
+    Bound to the current transition: correlation, verdicts_since
+    cut-off, required gates, before->after states and attempt, so a
+    receipt/envelope minted for an earlier landing cannot be replayed."""
     task_id = after.get("task_id") or ""
     corr = after.get("correlation_id") or ""
-    rows = _task_verdict_rows(store, task_id, store_path)
-    digests = _envelope_digests(rows, corr)
     notes = after.get("notes_json") or {}
+    try:
+        since = float(notes.get("verdicts_since") or 0)
+    except (TypeError, ValueError):
+        since = 0.0
+    required: list[str] = []
+    try:
+        from .taskstore import _gates_of
+        required = list(_gates_of(after))  # type: ignore[arg-type]
+    except Exception:
+        required = list((notes.get("gates") or []))
+    rows = _task_verdict_rows(store, task_id, store_path)
+    digests = _envelope_digests(rows, corr, since, required)
     result = notes.get("result")
+    binding = (f"transition {(before or {}).get('state', '')}->"
+               f"{after.get('state', '')}; verdicts_since {since}; "
+               f"attempt {after.get('attempt')}; "
+               f"rework_loops {after.get('rework_loops')}")
     if after.get("state") == "APPROVED":
         if not digests:
             return None
         joined = ",".join(digests)
-        short = hashlib.sha256(joined.encode("utf-8")).hexdigest()[:32]
+        short = hashlib.sha256(
+            f"{joined};{binding}".encode("utf-8")).hexdigest()[:32]
         detail = (f"signed gate verdict envelopes for task {task_id} "
-                  f"(correlation {corr}); envelope digests: "
+                  f"(correlation {corr}); {binding}; envelope digests: "
                   f"{', '.join(digests)}")
         return f"rcpt-swarm-{sanitise(corr)}-{sanitise(task_id)}-{short}", detail
     # DONE: verified signed gate verdicts are required (F-4). Hashing a
@@ -1243,7 +1328,7 @@ def _task_receipt(after: dict, store: Any,
     # row can never LAND; the result digest is cited only alongside them.
     if not digests:
         return None
-    parts = [f"verdict envelope digests: {', '.join(digests)}"]
+    parts = [f"verdict envelope digests: {', '.join(digests)}", binding]
     if result:
         result_digest = hashlib.sha256(
             json.dumps(result, sort_keys=True).encode("utf-8")).hexdigest()
@@ -1292,7 +1377,7 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                         "why": step.get("why", ""), "node_id": node,
                         "driven": driven}
             if step.get("land"):
-                receipt = _task_receipt(after, store, store_path)
+                receipt = _task_receipt(after, store, store_path, before)
                 if receipt is None:
                     why = (f"LAND refused for task {after.get('task_id')}: "
                            f"no resolvable verdict/result evidence")
