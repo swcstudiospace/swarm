@@ -572,7 +572,8 @@ def _replay(entry: dict) -> dict:
     if op == "task_transition":
         return _mirror_task(entry["before"], entry["after"],
                             reason=entry.get("reason", ""), store=None,
-                            outbox_dir=None, _replay=True)
+                            outbox_dir=None, _replay=True,
+                            store_path=entry.get("store_path") or None)
     return {"mirrored": False, "error": f"unknown outbox op {op!r}"}
 
 
@@ -623,10 +624,18 @@ def _mirror_phase(from_row: dict, to_row: dict, *,
             driven.append({"create": created})
             state = {"state": "proposed"}
 
-        # Holds-list change at an unchanged stage: single-shot events.
+        # Holds-list change at an unchanged stage. Replan from the
+        # re-read kernel state after each step: the first BLOCK/HOLD
+        # moves the node to held, so any remaining precomputed events
+        # would be refused; replanning yields [] once held (additions)
+        # or after RESUME (clearances), and the mirror succeeds.
         if from_row.get("stage") == to_row.get("stage"):
-            for event in holds_change_events(state.get("state", "proposed"),
-                                             from_row, to_row):
+            for _ in range(6):
+                events = holds_change_events(state.get("state", "proposed"),
+                                             from_row, to_row)
+                if not events:
+                    break
+                event = events[0]
                 result = _bridge_step(node, title, OWNER_PHASE, event)
                 driven.append({"event": event["type"], "result": result})
                 if result.get("refused"):
@@ -733,16 +742,30 @@ def mirror_phase_transition(store: Any, from_row: dict, to_row: dict, *,
 
 # --- task mirror ----------------------------------------------------------------
 
-def _task_verdict_rows(store: Any, task_id: str) -> list[dict]:
-    """Signed gate verdict rows for a task (verdicts table)."""
+def _task_verdict_rows(store: Any, task_id: str,
+                       store_path: Any = None) -> list[dict]:
+    """Signed gate verdict rows for a task (verdicts table).
+
+    Prefers the live store connection, then the store's own db path
+    (the same path mirror_task_transition uses for the outbox home),
+    then an explicit store_path carried on outbox entries (replay
+    passes store=None), and only lastly the default swarm dir. The
+    filesystem fallback opens read-only and never creates a db."""
     try:
         if store is not None and getattr(store, "conn", None) is not None:
             rows = store.conn.execute(
                 "SELECT * FROM verdicts WHERE task_id=? ORDER BY id",
                 (task_id,)).fetchall()
             return [dict(r) for r in rows]
-        db = _swarm_dir() / "tasks.db"
-        conn = sqlite3.connect(db)
+        if store is not None and getattr(store, "path", None) is not None:
+            db = Path(store.path)
+        elif store_path is not None:
+            db = Path(store_path)
+        else:
+            db = _swarm_dir() / "tasks.db"
+        if not db.exists():
+            return []
+        conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
@@ -765,12 +788,13 @@ def _envelope_digests(rows: list[dict]) -> list[str]:
     return digests
 
 
-def _task_receipt(after: dict, store: Any) -> tuple[str, str] | None:
+def _task_receipt(after: dict, store: Any,
+                  store_path: Any = None) -> tuple[str, str] | None:
     """(receipt_id, detail) for an APPROVED/DONE landing, or None when
     nothing resolvable exists (the caller records a refusal instead)."""
     task_id = after.get("task_id") or ""
     corr = after.get("correlation_id") or ""
-    rows = _task_verdict_rows(store, task_id)
+    rows = _task_verdict_rows(store, task_id, store_path)
     digests = _envelope_digests(rows)
     notes = after.get("notes_json") or {}
     result = notes.get("result")
@@ -801,7 +825,7 @@ def _task_receipt(after: dict, store: Any) -> tuple[str, str] | None:
 
 def _mirror_task(before: dict, after: dict, *, reason: str = "",
                  store: Any = None, outbox_dir: Path | None = None,
-                 _replay: bool = False) -> dict:
+                 _replay: bool = False, store_path: Any = None) -> dict:
     if not _mirroring_enabled():
         return {"mirrored": False, "disabled": True}
     try:
@@ -836,7 +860,7 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
                         "why": step.get("why", ""), "node_id": node,
                         "driven": driven}
             if step.get("land"):
-                receipt = _task_receipt(after, store)
+                receipt = _task_receipt(after, store, store_path)
                 if receipt is None:
                     why = (f"LAND refused for task {after.get('task_id')}: "
                            f"no resolvable verdict/result evidence")
@@ -874,7 +898,11 @@ def _mirror_task(before: dict, after: dict, *, reason: str = "",
         if _replay:
             return {"mirrored": False, "error": str(exc)}
         return _outboxed({"op": "task_transition", "before": before,
-                          "after": after, "reason": reason}, exc, outbox_dir)
+                          "after": after, "reason": reason,
+                          "store_path": str(store_path or (
+                              store.path if store is not None
+                              and getattr(store, "path", None) is not None
+                              else ""))}, exc, outbox_dir)
 
 
 def mirror_task_transition(task_row_before: dict, task_row_after: dict, *,

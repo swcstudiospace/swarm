@@ -44,7 +44,14 @@ async def main() -> None:
     )
     try:
         js = nc.jetstream()
-        ack = await js.publish(subject, data)
+        msg_id = sys.argv[3] if len(sys.argv) > 3 else None
+        try:
+            if msg_id:  # per-seq dedup: bridge crash-replay republishes safely
+                ack = await js.publish(subject, data, headers={"Nats-Msg-Id": msg_id})
+            else:
+                ack = await js.publish(subject, data)
+        except TypeError:  # older nats-py without headers support
+            ack = await js.publish(subject, data)
         print(f"published {subject} seq={ack.seq} stream={ack.stream}")
     finally:
         await nc.close()

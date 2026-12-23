@@ -339,6 +339,7 @@ class TaskStore:
             self.conn.row_factory = sqlite3.Row
             self._tx_depth = 0
             self._live_dirty = False
+            self._mirror_pending: list[tuple[Any, Any, str]] = []
             return
         self.path = Path(path) if path else swarm_dir(root, create=True) / "tasks.db"
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -348,6 +349,7 @@ class TaskStore:
         self.conn.row_factory = sqlite3.Row
         self._tx_depth = 0
         self._live_dirty = False  # a transition committed-in-intent inside transaction(): refresh live.json after the outermost commit
+        self._mirror_pending: list[tuple[Any, Any, str]] = []  # continuum mirrors deferred until the outermost commit
         self._tune_journal()
         self.conn.executescript(_SCHEMA)
         self._migrate_verdicts()
@@ -439,12 +441,10 @@ class TaskStore:
     def transaction(self) -> Iterator[TaskStore]:
         """All-or-nothing block: BEGIN IMMEDIATE (write lock) on outermost entry,
         commit on success, rollback on exception. Nested entries join the outer one."""
+        to_mirror: list[tuple[Any, Any, str]] = []
         with self._tx_lock:
             if self._tx_depth == 0:
                 if self.conn.in_transaction:
-                    # Parity contract (tests/parity/_scheduler_corpus.py, reconcile vectors):
-                    # setup and verdict writes land in implicit transactions that the
-                    # next transaction() is expected to commit, not discard.
                     self.conn.commit()
                 self.conn.execute("BEGIN IMMEDIATE")
             self._tx_depth += 1
@@ -453,7 +453,8 @@ class TaskStore:
             except BaseException:
                 self._tx_depth -= 1
                 if self._tx_depth == 0:
-                    self._live_dirty = False  # rolled back: nothing to publish
+                    self._live_dirty = False
+                    self._mirror_pending.clear()  # rolled back: no phantom mirrors
                     self.conn.rollback()
                 raise
             self._tx_depth -= 1
@@ -461,12 +462,33 @@ class TaskStore:
                 try:
                     self.conn.commit()
                 except BaseException:
-                    self._live_dirty = False  # not committed: nothing to publish
+                    self._live_dirty = False
+                    self._mirror_pending.clear()
                     self.conn.rollback()
                     raise
-                if self._live_dirty:  # after the write lock is released
+                if self._live_dirty:
                     self._live_dirty = False
                     self._notify_committed()
+                to_mirror, self._mirror_pending = self._mirror_pending, []
+        for before, after, reason in to_mirror:  # lock released, tx committed
+            self._run_continuum_mirror(before, after, reason)
+
+    def _run_continuum_mirror(self, before: Any, after: Any, reason: str) -> None:
+        try:
+            from . import continuum_adapter
+            continuum_adapter.mirror_task_transition(before, after, reason=reason, store=self)
+        except Exception:  # noqa: BLE001 - mirror never breaks the transition
+            pass
+
+    def _mirror_or_defer(self, before: Any, after: Any, reason: str) -> None:
+        """Mirror now, unless inside an enclosing transaction(): then defer
+        to the outermost commit (a rollback must not leave phantom rows,
+        and subprocess bridging must not run under the write lock)."""
+        with self._tx_lock:
+            if self._tx_depth:
+                self._mirror_pending.append((dict(before), dict(after), reason))
+                return
+        self._run_continuum_mirror(before, after, reason)
 
     # ---- CRUD -------------------------------------------------------------
     def create(
@@ -1441,13 +1463,8 @@ class TaskStore:
         self._notify_committed()
         after = self.get(task_id)
         # Wave 4 continuum mirror (additive, fail-soft, post-commit, off unless enabled):
-        # dual-write the transition onto the continuum ledger/flow. `task` is the row read under the write lock.
-        try:
-            from . import continuum_adapter
-
-            continuum_adapter.mirror_task_transition(task, after, reason=reason, store=self)
-        except Exception:  # noqa: BLE001 - mirror never breaks the transition
-            pass
+        # deferred to the outermost commit when inside an enclosing transaction().
+        self._mirror_or_defer(task, after, reason)
         return after
 
     def _notify_committed(self) -> None:

@@ -85,6 +85,14 @@ def ledger(node_id: str) -> tuple[int, str]:
     return len(rows), rows[-1][1]
 
 
+def states_match(snap_state: str, last_state: str) -> bool:
+    """Final-state agreement. A node with zero transitions has snapshot
+    state 'proposed' and no ledger row (last_state ''), which agree."""
+    if snap_state == last_state:
+        return True
+    return not last_state and snap_state == "proposed"
+
+
 def _token() -> str:
     text = Path(NATS_CONF).read_text(encoding="utf-8")
     match = re.search(r"authorization\s*\{\s*token:\s*\"?([^\"\s}]+)\"?", text)
@@ -133,7 +141,7 @@ def main(argv: list[str]) -> int:
             hist, snap_state = snapshot_history(node_id)
             led, last_state = ledger(node_id)
             fl = flow.get(node_id, 0)
-            match = hist == led == fl and snap_state == last_state
+            match = hist == led == fl and states_match(snap_state, last_state)
             report["all_match"] = report["all_match"] and match
             nodes[node_id] = {
                 "history": hist, "ledger": led, "flow": fl,

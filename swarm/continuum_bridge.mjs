@@ -65,12 +65,14 @@ function sqlRows(q) {
   const out = sql(q).trim();
   return out ? out.split('\n').map((l) => l.split('\t')) : [];
 }
-function publish(subject, obj) {
+function publish(subject, obj, msgId) {
   const dir = mkdtempSync(join(tmpdir(), 'swarm-continuum-pub-'));
   try {
     const f = join(dir, 'payload.json');
     writeFileSync(f, JSON.stringify(obj));
-    return execFileSync(PY, [PUBLISH, subject, f], { encoding: 'utf8', env: { ...process.env } }).trim();
+    const args = [PUBLISH, subject, f];
+    if (msgId) args.push(msgId); // JetStream dedup id: republishing a seq is a no-op
+    return execFileSync(PY, args, { encoding: 'utf8', env: { ...process.env } }).trim();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -87,23 +89,81 @@ function validateNodeId(nodeId) {
 }
 
 // ---- mirror machinery (SPEC §6, as the reference driver) ----
+// Idempotency: ledger insert is skipped when the seq row already exists,
+// flow publishes carry a per-seq JetStream dedup id, and step mode first
+// reconciles snapshot vs ledger (replaying ledger rows the snapshot has
+// not yet persisted, or completing ledger rows for a snapshot ahead of
+// the ledger) so a crash between insert/publish/persist replays cleanly.
+function ledgerRows(nodeId) {
+  return sqlRows(`SELECT seq, from_state, to_state, event, evidence_ref, at, note FROM continuum_transitions WHERE node_id = ${lit(nodeId)} ORDER BY seq`).map(([seq, from_state, to_state, event, evidence_ref, at, note]) => ({ seq: Number(seq), from_state, to_state, event, evidence_ref: evidence_ref ?? '', at: at ?? '', note: note ?? '' }));
+}
+function eventFromLedgerRow(row) {
+  const ev = { type: row.event, at: row.at };
+  if (row.event === 'GATE') ev.question = row.note;
+  else if (row.event === 'GATE_REJECT' || row.event === 'HOLD' || row.event === 'BLOCK') ev.reason = row.note;
+  else if (row.event === 'LAND') ev.evidenceRef = row.evidence_ref;
+  else if (row.note) ev.note = row.note;
+  return ev;
+}
+function rowMatchesEvent(row, ev) {
+  if (!row || row.event !== ev.type) return false;
+  if (ev.type === 'LAND') return row.evidence_ref === (ev.evidenceRef ?? '');
+  if (ev.type === 'GATE') return row.note === (ev.question ?? '');
+  if (ev.type === 'GATE_REJECT' || ev.type === 'HOLD' || ev.type === 'BLOCK') return row.note === (ev.reason ?? '');
+  if (ev.type === 'RESUME' || ev.type === 'REPROPOSE' || ev.type === 'GATE_APPROVE') return !ev.note || row.note === ev.note;
+  return true;
+}
+function insertLedgerRow(nodeId, seq, rec, note, evidenceRef) {
+  const existing = sqlRows(`SELECT seq FROM continuum_transitions WHERE node_id = ${lit(nodeId)} AND seq = ${seq}`);
+  if (existing.length) return false;
+  const origin = rec.origin ?? '';
+  sql(`INSERT INTO continuum_transitions (node_id, graph_id, seq, from_state, to_state, event, origin_state, evidence_ref, at, note) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${seq}, ${lit(rec.from)}, ${lit(rec.to)}, ${lit(rec.event)}, ${origin ? lit(origin) : 'NULL'}, ${evidenceRef ? lit(evidenceRef) : 'NULL'}, ${lit(rec.at)}, ${lit(note ?? '')})`);
+  return true;
+}
+function publishFlow(nodeId, seq, rec) {
+  publish(`continuum.machine.${nodeId}`, { node_id: nodeId, seq, ...rec }, `${nodeId}#${seq}`);
+}
+function reconcileActor(actor, nodeId) {
+  const rows = ledgerRows(nodeId);
+  const hist = actor.getSnapshot().context.history;
+  const replayed = [];
+  if (rows.length > hist.length) {
+    for (const row of rows.slice(hist.length)) {
+      actor.send(eventFromLedgerRow(row));
+      const h = actor.getSnapshot().context.history;
+      if (h.length !== row.seq) throw new Error(`ledger replay refused ${row.event} at seq ${row.seq} for ${nodeId}`);
+      replayed.push(row);
+    }
+    persistSnapshot(actor, nodeId);
+  } else if (rows.length < hist.length) {
+    for (let i = rows.length; i < hist.length; i++) {
+      const rec = hist[i];
+      insertLedgerRow(nodeId, i + 1, rec, rec.note ?? '', rec.event === 'LAND' ? (rec.note ?? '') : '');
+      publishFlow(nodeId, i + 1, rec);
+    }
+  }
+  return replayed;
+}
 function mirrorTransition(actor, nodeId, ev) {
   const before = actor.getSnapshot().context.history.length;
   actor.send(ev);
   const h = actor.getSnapshot().context.history;
   if (h.length === before) return null;
   const rec = h[h.length - 1];
-  const origin = rec.origin ?? '';
   const evidenceRef = rec.event === 'LAND' ? (ev.evidenceRef ?? '') : '';
-  sql(`INSERT INTO continuum_transitions (node_id, graph_id, seq, from_state, to_state, event, origin_state, evidence_ref, at, note) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${h.length}, ${lit(rec.from)}, ${lit(rec.to)}, ${lit(rec.event)}, ${origin ? lit(origin) : 'NULL'}, ${evidenceRef ? lit(evidenceRef) : 'NULL'}, ${lit(rec.at)}, ${lit(rec.note ?? ev.note ?? '')})`);
-  publish(`continuum.machine.${nodeId}`, { node_id: nodeId, seq: h.length, ...rec });
+  insertLedgerRow(nodeId, h.length, rec, rec.note ?? ev.note ?? '', evidenceRef);
+  publishFlow(nodeId, h.length, rec);
   return rec;
 }
 function persistSnapshot(actor, nodeId) {
   const snap = actor.getSnapshot();
   const ctx = snap.context;
-  sql(`DELETE FROM continuum_snapshots WHERE node_id = ${lit(nodeId)}`);
-  sql(`INSERT INTO continuum_snapshots (node_id, graph_id, state, gate_question, hold_reason, hold_origin, snapshot, kernel_version, saved_at) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${lit(snap.value)}, ${lit(ctx.gateQuestion)}, ${lit(ctx.holdReason)}, ${lit(ctx.holdOrigin)}, ${lit(JSON.stringify(actor.getPersistedSnapshot()))}, ${lit(`${KERNEL_VERSION}/${PHASE_MACHINE_VERSION}`)}, ${lit(now())})`);
+  // One sql() call in one transaction: no window where the only
+  // snapshot row is deleted and the replacement not yet inserted.
+  sql(`BEGIN TRANSACTION; DELETE FROM continuum_snapshots WHERE node_id = ${lit(nodeId)}; INSERT INTO continuum_snapshots (node_id, graph_id, state, gate_question, hold_reason, hold_origin, snapshot, kernel_version, saved_at) VALUES (${lit(nodeId)}, ${lit(graphOf(nodeId))}, ${lit(snap.value)}, ${lit(ctx.gateQuestion)}, ${lit(ctx.holdReason)}, ${lit(ctx.holdOrigin)}, ${lit(JSON.stringify(actor.getPersistedSnapshot()))}, ${lit(`${KERNEL_VERSION}/${PHASE_MACHINE_VERSION}`)}, ${lit(now())}); COMMIT`);
+}
+function freshActor(nodeId, title, owner) {
+  return createActor(phaseStateMachine, { input: { nodeId, title: title ?? nodeId, owner: owner ?? '' } }).start();
 }
 function snapshotRow(nodeId) {
   const rows = sqlRows(`SELECT snapshot FROM continuum_snapshots WHERE node_id = ${lit(nodeId)}`);
@@ -158,9 +218,14 @@ if (mode === 'ensure-schema') {
   if (existing) {
     console.log(JSON.stringify({ node_id: nodeId, state: String(existing.getSnapshot().value), history: existing.getSnapshot().context.history.length, created: false }));
   } else {
-    const actor = createActor(phaseStateMachine, { input: { nodeId, title: title ?? nodeId, owner: owner ?? '' } }).start();
-    persistSnapshot(actor, nodeId);
-    console.log(JSON.stringify({ node_id: nodeId, state: String(actor.getSnapshot().value), history: 0, created: true }));
+    const actor = freshActor(nodeId, title, owner);
+    const replayed = reconcileActor(actor, nodeId); // rebuild from ledger if snapshot was lost
+    if (replayed.length) {
+      console.log(JSON.stringify({ node_id: nodeId, state: String(actor.getSnapshot().value), history: actor.getSnapshot().context.history.length, created: false }));
+    } else {
+      persistSnapshot(actor, nodeId);
+      console.log(JSON.stringify({ node_id: nodeId, state: String(actor.getSnapshot().value), history: 0, created: true }));
+    }
   }
 } else if (mode === 'step') {
   const [, , , nodeId, title, owner, eventFile] = process.argv;
@@ -173,16 +238,25 @@ if (mode === 'ensure-schema') {
     console.log(JSON.stringify({ refused: true, why: `evidence ref does not resolve: ${ev.evidenceRef ?? '(empty)'}` }));
     process.exit(3);
   }
-  const actor = restoreActor(nodeId)
-    ?? createActor(phaseStateMachine, { input: { nodeId, title: title ?? nodeId, owner: owner ?? '' } }).start();
+  const actor = restoreActor(nodeId) ?? freshActor(nodeId, title, owner);
+  const replayed = reconcileActor(actor, nodeId);
   const stateBefore = String(actor.getSnapshot().value);
-  const rec = mirrorTransition(actor, nodeId, ev);
-  if (!rec) {
-    console.log(JSON.stringify({ refused: true, why: `machine refused ${ev.type} in state ${stateBefore} (illegal transition or empty-evidence guard)` }));
-    process.exit(3);
+  const lastRow = replayed[replayed.length - 1];
+  if (lastRow && rowMatchesEvent(lastRow, ev)) {
+    // Crash after ledger insert/publish but before persist, replayed:
+    // snapshot rebuilt above; republish (deduped by seq id) and succeed.
+    const rec = actor.getSnapshot().context.history[actor.getSnapshot().context.history.length - 1];
+    publishFlow(nodeId, lastRow.seq, rec);
+    console.log(JSON.stringify({ state: String(actor.getSnapshot().value), history: actor.getSnapshot().context.history.length, record: rec }));
+  } else {
+    const rec = mirrorTransition(actor, nodeId, ev);
+    if (!rec) {
+      console.log(JSON.stringify({ refused: true, why: `machine refused ${ev.type} in state ${stateBefore} (illegal transition or empty-evidence guard)` }));
+      process.exit(3);
+    }
+    persistSnapshot(actor, nodeId);
+    console.log(JSON.stringify({ state: String(actor.getSnapshot().value), history: actor.getSnapshot().context.history.length, record: rec }));
   }
-  persistSnapshot(actor, nodeId);
-  console.log(JSON.stringify({ state: String(actor.getSnapshot().value), history: actor.getSnapshot().context.history.length, record: rec }));
 } else if (mode === 'state') {
   const nodeId = process.argv[3];
   const rows = sqlRows(`SELECT state, gate_question, hold_reason, hold_origin, kernel_version, saved_at FROM continuum_snapshots WHERE node_id = ${lit(nodeId)}`);

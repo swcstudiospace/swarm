@@ -281,3 +281,58 @@ def test_enabled_mirror_keeps_the_password_off_argv_and_quotes_literals(monkeypa
     assert "pw-only-in-env" not in argv
     # The quote is doubled and the trailing backslash escaped, so the literal stays closed.
     assert "'g/o''brien\\\\'" in argv
+
+
+# --- regression: Round-1 review findings -----------------------------------
+
+def test_holds_additions_replanned_after_first_hold(monkeypatch):
+    monkeypatch.setenv("SWARM_CONTINUUM_MIRROR", "1")
+    states = iter([{"exists": True, "state": "active"},
+                   {"exists": True, "state": "held"}])
+    monkeypatch.setattr(adapter, "node_state", lambda node: next(states))
+    monkeypatch.setattr(adapter, "_bridge_create",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("create")))
+    stepped = []
+    monkeypatch.setattr(adapter, "_bridge_step",
+                        lambda node, t, o, ev: stepped.append(ev) or {"mirrored": True})
+    frm = row("executing")
+    to = row("executing", holds=[{"kind": "blocked_hold"},
+                                 {"kind": "conflict_hold"}])
+    result = adapter._mirror_phase(frm, to)
+    assert result["mirrored"] is True
+    assert stepped == [{"type": "BLOCK", "reason": "hold added: blocked_hold"}]
+
+
+def test_task_verdict_rows_uses_store_path_and_creates_nothing(tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    real_dir = tmp_path / "real"; real_dir.mkdir()
+    db = real_dir / "tasks.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE verdicts (id INTEGER PRIMARY KEY, task_id TEXT, envelope_json TEXT)")
+    conn.execute("INSERT INTO verdicts VALUES (1, 'T1', 'env')"); conn.commit(); conn.close()
+    default_dir = tmp_path / "default"; default_dir.mkdir()
+    monkeypatch.setenv("SWARM_DIR", str(default_dir))
+    store = SimpleNamespace(path=db)  # no conn, non-default path
+    rows = adapter._task_verdict_rows(store, "T1")
+    assert [r["envelope_json"] for r in rows] == ["env"]
+    assert adapter._task_verdict_rows(None, "T1", tmp_path / "missing.db") == []
+    assert not (default_dir / "tasks.db").exists()
+
+
+def test_reconcile_zero_transition_proposed_matches():
+    from swarm import continuum_reconcile as rec
+    assert rec.states_match("proposed", "")
+    assert rec.states_match("held", "held")
+    assert not rec.states_match("active", "")
+
+
+def test_resume_actions_record_note():
+    machine = (Path(adapter.__file__).parent / "continuum" / "phase-state.machine.mjs").read_text()
+    assert machine.count('event.type === "RESUME" && event.note') == 2
+
+
+def test_persist_snapshot_is_one_transaction():
+    bridge = (Path(adapter.__file__).parent / "continuum_bridge.mjs").read_text()
+    assert "BEGIN TRANSACTION; DELETE FROM continuum_snapshots" in bridge
+    assert bridge.count("DELETE FROM continuum_snapshots") == 1
