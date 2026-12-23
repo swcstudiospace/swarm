@@ -20,10 +20,8 @@ from __future__ import annotations
 
 import ast
 import importlib
-import importlib.util
 import re
 import sys
-from importlib.machinery import EXTENSION_SUFFIXES, ExtensionFileLoader
 from pathlib import Path
 from types import ModuleType
 
@@ -371,31 +369,15 @@ def check_stub(path: Path = STUB_PATH) -> list[str]:
 def _load_runtime_module() -> ModuleType | None:
     """Load the built extension for ``dir()`` probing, or None when unavailable.
 
-    The normal import path is preferred. Only if it fails (e.g. a stale
-    binary failing ``swarm/__init__``'s handshake) is a ``swarm/_native*.so``
-    next to the stub loaded directly as ``_native``, and then only the
-    first file matching this interpreter's ``EXTENSION_SUFFIXES`` — a
-    wrong-ABI candidate is never exec'd, and a failed exec does not fall
-    through to further candidates (partial PyO3 side effects may persist)."""
+    Uses only the normal ``swarm._native`` import (which runs the package
+    import and ``_native_loader`` version handshake); any failure is
+    treated as unavailable — a ``swarm/_native*.so`` beside the stub is
+    never exec'd directly, so a stale or planted binary that
+    ``load_native`` would refuse is not executed here either."""
     try:
         return importlib.import_module("swarm._native")
     except Exception:
-        pass
-    for suffix in EXTENSION_SUFFIXES:
-        candidate = STUB_PATH.parent / f"_native{suffix}"
-        if not candidate.exists():
-            continue
-        try:
-            loader = ExtensionFileLoader("_native", str(candidate))
-            spec = importlib.util.spec_from_loader("_native", loader)
-            if spec is None:
-                return None
-            module = importlib.util.module_from_spec(spec)
-            loader.exec_module(module)
-            return module
-        except Exception:
-            return None
-    return None
+        return None
 
 
 def probe_runtime_names() -> frozenset[str] | None:

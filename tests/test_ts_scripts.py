@@ -38,7 +38,6 @@ def test_ts_dry_run_json(tmp_path, monkeypatch):
         assert "agent" in data and "script" in data
 
 
-@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
 def test_orch_scorecard_v2_twin_and_python_target_exist():
     py = ROOT / "scripts" / "orch_scorecard_v2.py"
     assert py.exists(), f"missing python passthrough target: {py}"

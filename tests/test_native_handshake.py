@@ -210,3 +210,19 @@ def test_load_runtime_module_prefers_normal_import(monkeypatch: pytest.MonkeyPat
     (tmp_path / "_native.bogus.so").write_bytes(b"not a real extension")
     monkeypatch.setattr(gen.importlib, "import_module", lambda _name: sentinel)
     assert gen._load_runtime_module() is sentinel
+
+
+def test_load_runtime_module_returns_none_on_import_failure_despite_so_beside_stub(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from importlib.machinery import EXTENSION_SUFFIXES
+
+    gen = _load_generator()
+    monkeypatch.setattr(gen, "STUB_PATH", tmp_path / "_native.pyi")
+    (tmp_path / f"_native{EXTENSION_SUFFIXES[0]}").write_bytes(b"not a real extension")
+
+    def _fail(_name: str) -> None:
+        raise ImportError("no module named 'swarm._native'")
+
+    monkeypatch.setattr(gen.importlib, "import_module", _fail)
+    assert gen._load_runtime_module() is None
