@@ -163,12 +163,24 @@ def read_archive(root: str | Path) -> list[GraphShape]:
     return shapes
 
 
-def _normalize_mix(archetype_mix: Mapping[str, int] | Counter[str] | list[str] | tuple[str, ...]) -> Counter[str]:
+def _coerce_mix_token(token: Any) -> str:
+    try:
+        return str(token)
+    except Exception as exc:
+        raise PriorGraphInputError(
+            f"similarity: archetype_mix token must be a string: {type(exc).__name__}"
+        ) from exc
+
+
+def _normalize_mix(archetype_mix: Any, *, allow_any_iterable: bool = False) -> Counter[str]:
     # Bounded and validated: an attacker-controlled mix is never iterated
     # beyond _MAX_TRANSPORT_ITEMS items (len() is not trusted -- islice is
     # authoritative), tokens are bounded archetype strings, and mapping
     # counts are finite non-negative integers at most _MAX_COUNT. Raises
     # PriorGraphInputError (resolved at call time; defined below).
+    # allow_any_iterable restores the pre-existing find_template contract
+    # (any iterable, Counter-style, with non-str keys/tokens coerced via
+    # str()); the strict default is for the new transport request seam.
     if isinstance(archetype_mix, Mapping):
         try:
             items = tuple(itertools.islice(archetype_mix.items(), _MAX_TRANSPORT_ITEMS + 1))
@@ -186,6 +198,8 @@ def _normalize_mix(archetype_mix: Mapping[str, int] | Counter[str] | list[str] |
                 key, value = item
             except (TypeError, ValueError) as exc:
                 raise PriorGraphInputError("similarity: archetype_mix must be a mapping of archetype counts") from exc
+            if not isinstance(key, str) and allow_any_iterable:
+                key = _coerce_mix_token(key)
             if not _is_bounded_token(key, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
                 raise PriorGraphInputError(
                     f"similarity: archetype_mix key must be a string of at most {_MAX_ARCHETYPE_LENGTH} "
@@ -202,7 +216,9 @@ def _normalize_mix(archetype_mix: Mapping[str, int] | Counter[str] | list[str] |
                     f"similarity: archetype_mix count for {_safe_repr(key)} must be at most {_MAX_COUNT}"
                 )
         return mix
-    if isinstance(archetype_mix, (str, bytes)) or not isinstance(archetype_mix, (list, tuple)):
+    if isinstance(archetype_mix, (str, bytes)) or (
+        not allow_any_iterable and not isinstance(archetype_mix, (list, tuple))
+    ):
         raise PriorGraphInputError(
             f"similarity: archetype_mix must be a mapping or sequence, got {type(archetype_mix).__name__}"
         )
@@ -216,13 +232,17 @@ def _normalize_mix(archetype_mix: Mapping[str, int] | Counter[str] | list[str] |
         raise PriorGraphInputError(
             f"similarity: archetype_mix exceeds the maximum item count ({_MAX_TRANSPORT_ITEMS})"
         )
+    coerced: list[str] = []
     for token in tokens:
+        if not isinstance(token, str) and allow_any_iterable:
+            token = _coerce_mix_token(token)
         if not _is_bounded_token(token, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
             raise PriorGraphInputError(
                 f"similarity: archetype_mix token must be a string of at most {_MAX_ARCHETYPE_LENGTH} "
                 f"identifier characters ([A-Za-z0-9._@:-]), got {_safe_repr(token)}"
             )
-    return Counter(tokens)
+        coerced.append(token)
+    return Counter(coerced)
 
 
 @dataclass(frozen=True)
@@ -272,7 +292,7 @@ def _score(mix: Counter[str], lo: int, hi: int, shape: GraphShape) -> float:
 
 
 def find_template(
-    archetype_mix: Mapping[str, int] | Counter[str] | list[str] | tuple[str, ...],
+    archetype_mix: Any,
     size_band: str | tuple[int, int] | int,
     shapes: list[GraphShape] | tuple[GraphShape, ...] = (),
 ) -> TemplateResult:
@@ -286,7 +306,7 @@ def find_template(
     Empty archive (or no shapes passed) -> explicit none-found result that
     names :data:`MISSING_SUBSTRATE_SURFACE` as the dependency.
     """
-    mix = _normalize_mix(archetype_mix)
+    mix = _normalize_mix(archetype_mix, allow_any_iterable=True)
     lo, hi = _band_range(size_band)
     if not shapes:
         return TemplateResult(
@@ -547,7 +567,7 @@ def record_to_shape(record: Mapping[str, Any]) -> GraphShape:
         ) from exc
     if keys != _PRIOR_RECORD_KEYS:
         raise PriorGraphRecordError(
-            f"prior-graph record fields must be exactly {sorted(_PRIOR_RECORD_KEYS)}, got {sorted(keys, key=_safe_repr)}"
+            f"prior-graph record fields must be exactly {sorted(_PRIOR_RECORD_KEYS)}, got {[_safe_repr(k) for k in sorted(keys, key=_safe_repr)]}"
         )
     source = record["source"]
     if not _is_bounded_token(source, _MAX_SOURCE_LENGTH, _SOURCE_TOKEN_RE):
@@ -748,9 +768,10 @@ class PriorGraphSimilarityRequest:
 
     def __post_init__(self) -> None:
         _check_limit(self.limit, "similarity")
-        if not isinstance(self.archetype_mix, (Mapping, Counter, list, tuple)):
-            raise PriorGraphInputError(f"similarity: archetype_mix must be a mapping or sequence, got {type(self.archetype_mix).__name__}")
-        _normalize_mix(self.archetype_mix)
+        # Snapshot the normalized Counter: the request is frozen, so a
+        # caller mutating the original list/dict afterwards must not
+        # change the mix transports later re-read from this request.
+        object.__setattr__(self, "archetype_mix", _normalize_mix(self.archetype_mix))
         try:
             _band_range(self.size_band)
         except (ValueError, TypeError, KeyError) as exc:

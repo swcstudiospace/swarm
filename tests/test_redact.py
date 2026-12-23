@@ -1590,11 +1590,13 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
             return best
 
         t_small = best_seconds(small, 3)
-        t_big = best_seconds(big, 2)
+        t_big = best_seconds(big, 3)
         # Linear scaling guard: 4x input must stay well under quadratic cost.
-        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
-        assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < max(t_small, 1e-3) * 8 + 1.0, (lead, unit, t_small, t_big)
+        # Absolute budget plus ratio bound with no large additive slack (a
+        # +1.0 slack would mask quadratic blowup when t_small is near the
+        # floor on a fast machine); equal best-of runs keep it comparable.
+        assert t_big < 5.0, (lead, unit, t_big)
+        assert t_big < max(t_small, 1e-3) * 8, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

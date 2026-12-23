@@ -1,20 +1,22 @@
 {
-  "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+  "briefHash": "103f8662bc277d43876ceae798c64176deaf8a87768bbdfa235b8260080c47d0",
   "verdict": {
-    "briefHash": "5678590b8718d889f7d03ecd039ff22e9f51dd2e6a59c15fa1487eb829dc016b",
+    "briefHash": "103f8662bc277d43876ceae798c64176deaf8a87768bbdfa235b8260080c47d0",
     "repo": "swcstudiospace/swarm",
-    "pr": 157,
-    "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+    "pr": 193,
+    "headSha": "eddb47dc35d0149e818b2c5177edcf866a243071",
     "round": 2,
     "score": {
-      "score": 1,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
-      "openMinors": 2,
+      "openMajors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 1,
-      "caps": [],
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
@@ -24,89 +26,17 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaki",
-        "body": "crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/commit failed ...{e}) which error_body() returns verbatim to HTTP callers, leaking internal detail.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task wit",
-        "body": "Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumerate tasks to harvest correlation_id/agent/capability and inject a forged task with attacker-chosen agent/capability and initial_transition=CLAIMED, bypassing scheduler claim.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge",
-        "body": "record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory state advance; concurrent transition race handling and error detail handling diverge from transition() path.",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-4",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
+        "pr": 193,
+        "headSha": "eddb47dc35d0149e818b2c5177edcf866a243071",
         "kind": "security",
         "severity": "minor",
         "provenance": "panel:security",
         "location": {
-          "path": "crates/gsd-server/src/swarm_surface.rs"
+          "path": "swarm/graph_library.py"
         },
-        "title": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capabilit",
-        "body": "Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then dispatch a new task inside a victim correlation_id with arbitrary agent/capability, P0 priority, low risk, and initial_transition=CLAIMED, bypassing scheduler ownership and claim checks. Downstream Python executor trusts .swarm/tasks.db as authoritative orchestration state, so forged row executes as trusted workflow member.\n\nChain: 1. Attacker obtains/leaks single GSD_SERVER_TOKEN. 2. Enumerate GET /swarm/tasks/{id} (bearer+shape only, no ownership check) via get_task which returns correlation_id, agent_id, capability, title, acceptance. 3. POST /swarm/dispatch reusing harvested correlation_id with attacker-chosen agent/capability pair valid per agents.json, risk_class=low, priority=P0, initial_transition=CLAIMED (PLANNED->CLAIMED is legal, skipping scheduler). 4. record_dispatch INSERTs CREATED and walks CREATED->VALIDATED->PLANNED->CLAIMED committing to shared tasks.db. 5. Downstream scheduler/executor reads tasks.db and runs injected task as member of victim correlation with forged agent privileges.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs uniform check_auth on swarm_dispatch/swarm_get_task and swarm_surface.rs get_task returning full task row plus dispatch validating only shape and agents.json binding with client-supplied correlation_id/agent/capability/risk/priority/initial_transition\" is not driver-verifiable and does not lift the ceiling",
-        "disposition": {
-          "status": "open",
-          "round": 2
-        },
-        "roundRaised": 2,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-5",
-        "repo": "swcstudiospace/swarm",
-        "pr": 157,
-        "headSha": "7d562ce257620444b646dc2fdefc5440ed631b10",
-        "kind": "security",
-        "severity": "minor",
-        "provenance": "panel:security",
-        "location": {
-          "path": "crates/gsd-server/src/lib.rs"
-        },
-        "title": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a t",
-        "body": "GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refusals count. An unauthenticated local observer can time admission windows, and a token holder can flood dispatches to exhaust the small concurrency cap (default 4, ceiling 32), causing legitimate dispatches to fail with E_CAPACITY 503.\n\nChain: 1. Attacker without token polls unauthenticated GET /health and reads swarm.dispatch=accepting plus in_flight/max_in_flight. 2. Attacker with token (or after token leak) bursts >max_in_flight POST /swarm/dispatch requests. 3. First max_in_flight occupy slots inside record_dispatch (SQLite I/O suspends admission), remainder hit E_CAPACITY and are refused. 4. Legitimate dispatcher hitting bound receives 503 E_CAPACITY and cannot dispatch until slots free; during drain health additionally reveals exact draining transition for timing.",
-        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"lib.rs health handler takes only State with no check_auth and returns swarm slice, versus swarm_dispatch capacity check rejecting with E_CAPACITY when in_flight exceeds max_in_flight\" is not driver-verifiable and does not lift the ceiling",
+        "title": "record_to_shape builds its E-CONTRACT message with f\"... got {sorted(keys, key=_safe_repr)}\": _safe_repr is only the sort key, the list itself is then repr'd unbounded in the f-string. A record keyed ",
+        "body": "record_to_shape builds its E-CONTRACT message with f\"... got {sorted(keys, key=_safe_repr)}\": _safe_repr is only the sort key, the list itself is then repr'd unbounded in the f-string. A record keyed by a huge string (e.g. megabytes, or a secret/newline-bearing string) is copied verbatim into the raised error, bypassing the bounded-_safe_repr discipline used for every other field, and a huge-int key (e.g. 10**5000) makes list repr raise a bare ValueError past sys.get_int_max_str_digits() instead of the typed PriorGraphRecordError. Callers that catch SwarmError/E-CONTRACT (the documented contract for this seam) therefore either crash unhandled or log an attacker-sized, attacker-controlled error string.\n\nChain: 1) Attacker controls a fixture/wire prior-graph record (the untrusted-transport threat model this module explicitly defends against) with a wrong field set whose extra key is a huge str/int. 2) FixturePriorGraphTransport.__init__ or PriorGraphClient._validate_shape_strict calls record_to_shape. 3) keys != _PRIOR_RECORD_KEYS branch formats sorted(keys, key=_safe_repr) with an f-string, repr-ing the raw keys unboundedly, defeating _safe_repr. 4) Huge string: error message balloons to key size (memory/log flooding, possible log-line injection if a secret/newline key is later logged). Huge int: repr raises ValueError, escaping the typed E-CONTRACT handler and crashing the caller (DoS) that reasonably only handles PriorGraphRecordError.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: the shadow artifact in this same diff records incumbentOnly flagging 'record_to_shape formats the raw sorted record-key list into its error message, bypassing the bounded _safe_repr used elsewhere' for swarm/graph_library.py\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 2
@@ -119,12 +49,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 8 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 3 confidence 0.8"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -134,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "2 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -144,12 +74,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "2 AI finding(s) after ceiling enforcement"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -253,31 +183,33 @@
         }
       ]
     },
-    "synthesisAt": 1797472395150,
-    "signature": "a171b89488ef5402f573813fa8b0affdb83427dc32756f7eb2c0004e8f76122d"
+    "synthesisAt": 1798042712999,
+    "signature": "775788c29724808c2ccf4d3f7c717d0a7649d664c3182374518a8b33eb6c6d2f"
   },
   "panelScore": {
-    "score": 1,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 2,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1,
-    "caps": [],
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 3,
+    "score": 1,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 2,
-    "openMinors": 0,
+    "openMinors": 4,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -295,26 +227,26 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (8 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "1 AI finding(s) after ceiling enforcement"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "crates/gsd-server/src/lib.rs|security|GET /health is unauthenticated and now discloses swarm dispatch state, in_flight, max_in_flight, drain_grace_s and refus",
-      "crates/gsd-server/src/swarm_surface.rs|security|Any bearer holder (single server-wide token, localhost bind, no caller identity) can read any task by task_id and then d",
-      "|correctness|Shared bearer token plus ownership-free task read plus client-authoritative dispatch fields let any token holder enumera",
-      "|correctness|crates/gsd-server/src/swarm_surface.rs transition() formats sqlx internal errors into SwarmError (task store write/read/",
-      "|correctness|record_dispatch creation walk verifies rows_affected on UPDATEs but audit inserts and success are tied to in-memory stat"
+      "swarm/graph_library.py|security|record_to_shape builds its E-CONTRACT message with f\"... got {sorted(keys, key=_safe_repr)}\": _safe_repr is only the sor"
     ],
     "incumbentOnly": [
-      "crates/gsd-server/src/swarm_surface.rs|security|In `transition()` and `get_task()` in crates/gsd-server/src/swarm_surface.rs, sqlx error Display is formatted into Swarm",
-      "crates/gsd-server/src/swarm_surface.rs|security|Ownership-free task read plus client-authoritative dispatch fields let any holder of the single server-wide bearer token"
+      "scripts/ts/orch_scorecard_v2.ts|runtime|String(err) in the catch block can itself throw if err is a non-Error object with a throwing toString/valueOf (or a host",
+      "swarm/graph_library.py|correctness|_check_similarity_request/__post_init__ reject Counter/mapping mixes correctly but, because Counter is a Mapping subclas",
+      "swarm/graph_library.py|correctness|_normalize_mix now rejects any archetype_mix that is not Mapping/list/tuple (sets, generators, other iterables) and reje",
+      "swarm/graph_library.py|security|record_to_shape embeds the raw attacker-controlled mapping keys in its E-CONTRACT error via an f-string list interpolati",
+      "swarm/graph_library.py|security|record_to_shape formats the raw sorted record-key list into its error message (`got {sorted(keys, key=_safe_repr)}`): th",
+      "tests/test_redact.py|test-quality|The new linear-time guard `t_big < max(t_small, 1e-3) * 8 + 1.0` with best-of runs can be flaky/weak: when t_small is ne"
     ]
   },
   "perLens": [
@@ -327,9 +259,9 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -341,7 +273,7 @@
     },
     {
       "lens": "security",
-      "raised": 2,
+      "raised": 1,
       "matched": 0,
       "precision": 0,
       "recall": 0
@@ -355,7 +287,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-157-7d562ce25762",
+    "runId": "ci-swcstudiospace/swarm-193-eddb47dc35d0",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

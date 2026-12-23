@@ -188,16 +188,37 @@ def test_forged_transport_score_refused():
 
 
 def test_similarity_mix_rejects_non_sequence_iterables_including_forged_requests():
-    # Sets/generators are not Mapping/list/tuple: rejected at construction,
-    # via find_template, and via a forged request bypassing __post_init__
-    # (a generator must raise typed E-INPUT, never be silently exhausted).
+    # The new request seam is strict (sets/generators rejected at
+    # construction and via a forged request bypassing __post_init__), but
+    # pre-existing find_template keeps its Counter-style contract: any
+    # iterable, with non-str keys/tokens coerced via str().
     from swarm.graph_library import find_template
 
     for mix in ({"req"}, frozenset({"req"}), (t for t in ["req"])):
         with pytest.raises(PriorGraphInputError):
             PriorGraphSimilarityRequest(mix, "s")
-        with pytest.raises(PriorGraphInputError):
-            find_template(mix, "s", [])
+        assert find_template(mix, "s", []).found is False
+    assert find_template({1: 1}, "s", []).found is False
+    assert find_template([1], "s", []).found is False
+
+
+def test_similarity_request_snapshots_mix_and_huge_record_key_bounded():
+    from collections import Counter
+
+    mix = ["req", "req"]
+    request = PriorGraphSimilarityRequest(mix, "s")
+    mix.append("code")
+    assert request.archetype_mix == Counter({"req": 2})
+    counts = {"req": 1}
+    request2 = PriorGraphSimilarityRequest(counts, "s")
+    counts["req"] = 99
+    counts["code"] = 5
+    assert request2.archetype_mix == Counter({"req": 1})
+    base = {"source": "ok", "size": 1, "archetypes": {"req": 1}, "wave_sizes": [1], "depth": 1, "outcome": {"status": "unknown"}}
+    with pytest.raises(PriorGraphRecordError) as excinfo:
+        record_to_shape({**base, 10**5000: "x"})
+    assert excinfo.value.code == ErrorCode.E_CONTRACT
+    assert len(str(excinfo.value)) < 500
     forged = object.__new__(PriorGraphSimilarityRequest)
     object.__setattr__(forged, "archetype_mix", (t for t in ["req"]))
     object.__setattr__(forged, "size_band", "s")
