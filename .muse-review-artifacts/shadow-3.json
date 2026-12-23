@@ -1,20 +1,22 @@
 {
-  "briefHash": "f909248c4aabfd1d40f20942bbf3d40162aa77d5db72746d037d744f015be60f",
+  "briefHash": "010a4b93c054a58ccfddecc0075a24d2709f6a5a78e8cd4c33215d22d4b28c17",
   "verdict": {
-    "briefHash": "f909248c4aabfd1d40f20942bbf3d40162aa77d5db72746d037d744f015be60f",
+    "briefHash": "010a4b93c054a58ccfddecc0075a24d2709f6a5a78e8cd4c33215d22d4b28c17",
     "repo": "swcstudiospace/swarm",
-    "pr": 190,
-    "headSha": "5b3db6b4fd1001072a1cfe00295025ee383b45c9",
+    "pr": 189,
+    "headSha": "d17cabc7aad337d7e5b024f6eea7012bf69ea500",
     "round": 3,
     "score": {
-      "score": 2,
+      "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 3,
-      "openMinors": 0,
+      "openMajors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
-      "caps": [],
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
       "missingStages": [
         "incumbent"
       ],
@@ -24,47 +26,17 @@
       {
         "id": "F-1",
         "repo": "swcstudiospace/swarm",
-        "pr": 190,
-        "headSha": "5b3db6b4fd1001072a1cfe00295025ee383b45c9",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "scripts/ts/orch_scorecard_v2.ts: the static top-level `import { passthrough }` is outside the try/catch, so a missing or broken passthrough module fails during module loading with a raw Bun error inst",
-        "body": "scripts/ts/orch_scorecard_v2.ts: the static top-level `import { passthrough }` is outside the try/catch, so a missing or broken passthrough module fails during module loading with a raw Bun error instead of the intended JSON E-DEP result and exit code 2.",
-        "disposition": {
-          "status": "open",
-          "round": 3
+        "pr": 189,
+        "headSha": "d17cabc7aad337d7e5b024f6eea7012bf69ea500",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
         },
-        "roundRaised": 3,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-2",
-        "repo": "swcstudiospace/swarm",
-        "pr": 190,
-        "headSha": "5b3db6b4fd1001072a1cfe00295025ee383b45c9",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "swarm/orch_status_codec.py _loads/decode_request bytes path: json.loads' default integer conversion raises ValueError above Python's 4300-digit limit before _check_and_convert_request can apply _check",
-        "body": "swarm/orch_status_codec.py _loads/decode_request bytes path: json.loads' default integer conversion raises ValueError above Python's 4300-digit limit before _check_and_convert_request can apply _check_parsed_depth, so an unknown top-level integer literal with e.g. 5000 digits is rejected as invalid JSON even though unknown fields are otherwise ignored and Rust parse_json_request consumes and discards unknown-field overflow integers of arbitrary length (the Python mapping path likewise accepts it by skipping unknown fields).",
-        "disposition": {
-          "status": "open",
-          "round": 3
-        },
-        "roundRaised": 3,
-        "rubricVersion": "v2"
-      },
-      {
-        "id": "F-3",
-        "repo": "swcstudiospace/swarm",
-        "pr": 190,
-        "headSha": "5b3db6b4fd1001072a1cfe00295025ee383b45c9",
-        "kind": "correctness",
-        "severity": "major",
-        "provenance": "panel:ember",
-        "title": "tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time: the new bound `t_big < t_small * 8 + 1.0` can pass a quadratic implementation on a fast runner (e.g. t_small=0.05s and t_big≈0.",
-        "body": "tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time: the new bound `t_big < t_small * 8 + 1.0` can pass a quadratic implementation on a fast runner (e.g. t_small=0.05s and t_big≈0.8s is a 16x increase for 4x input yet satisfies both timing assertions), weakening the stated linear-scaling regression guard.",
+        "title": "Same-incarnation rollback-and-replay: _pending_mac binds store path, parent/file inode, generation, start offset and prev_hash, but not the current latest head beyond that prev_hash. The landed-record",
+        "body": "Same-incarnation rollback-and-replay: _pending_mac binds store path, parent/file inode, generation, start offset and prev_hash, but not the current latest head beyond that prev_hash. The landed-record branch of _recover_pending_locked accepts init/external anchors lagging at exactly seq-1 and then _write_anchor_locked re-MACs all anchors to the pending head. An attacker who watched one legitimate append can therefore truncate the chain in place back to that record, restore the captured lagging anchors, and re-anchor the captured record as current, erasing every later superseding record, without any store reset or bootstrap (so generation rotation and the .gen bootstrap guard never trigger).\n\nChain: 1) Attacker with write/watch access to the store directory and the external-anchor directory (no signing key) watches a legitimate append of record N: they copy the transient MAC-valid .pending, record line N, and the .init/external anchors as they stood at seq N-1 just before the append. 2) Later history advances to seq M (e.g. an OPEN snapshot superseding an ANSWERED snapshot N, or new gates records). Attacker opens the JSONL in place and truncates it to the start offset of record N (same inode, prefix 1..N-1 bytes untouched), appends captured line N, plants the captured .pending, and replaces .init and the external anchor with the captured seq N-1 copies. 3) Next store read: file is non-empty so _locked does not bootstrap and generation is unchanged; _pending_mac recomputes identically (same store, parent, file inode, generation, start, prev_hash), records 1..N parse and actual_start matches. 4) The landed branch calls _check_recovery_target_locked with lagging_ok=(N-1, prev_hash), which accepts the restored lagging init/external anchors, then _write_anchor_locked re-MACs init/head/external to head N and clears .pending. 5) _check_anchor_locked now passes for the truncated chain; _winners/ledger_view fold resurrected record N and gate() honours it as if it were the latest decision, silently erasing records N+1..M.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent in-diff signal: plain-read _check_external_anchor_locked rejects a lagging external anchor, but _recover_pending_locked's landed branch explicitly permits init/external at (seq-1, prev_hash) and advances them via _write_anchor_locked (see test_lagging_external_anchor_with_valid_pending_is_repaired)\" is not driver-verifiable and does not lift the ceiling",
         "disposition": {
           "status": "open",
           "round": 3
@@ -77,12 +49,12 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "6 parts across 21 files"
+        "detail": "4 parts across 14 files"
       },
       {
         "stage": "ember",
-        "status": "ran",
-        "detail": "score 4 confidence 0.82"
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       },
       {
         "stage": "claude",
@@ -92,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -102,12 +74,12 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (21 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
@@ -211,31 +183,33 @@
         }
       ]
     },
-    "synthesisAt": 1798056552941,
-    "signature": "6557f65628ede4a0205128e8cf98aebefb123f29b3835e7027177b4e95bf0cf4"
+    "synthesisAt": 1798057503212,
+    "signature": "b6964b5cce84b78055a2a785b5a881f4e3ca8b6068374a89ac3bcd8b20b67928"
   },
   "panelScore": {
-    "score": 2,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 0,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
-    "caps": [],
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2.5,
+    "score": 3,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 5,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 2,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -253,7 +227,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (21 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
@@ -264,15 +238,14 @@
   "diff": {
     "agreed": [],
     "panelOnly": [
-      "|correctness|scripts/ts/orch_scorecard_v2.ts: the static top-level `import { passthrough }` is outside the try/catch, so a missing or",
-      "|correctness|swarm/orch_status_codec.py _loads/decode_request bytes path: json.loads' default integer conversion raises ValueError ab",
-      "|correctness|tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time: the new bound `t_big < t_small * 8 + 1.0` can p"
+      "swarm/hitl_ledger_store.py|security|Same-incarnation rollback-and-replay: _pending_mac binds store path, parent/file inode, generation, start offset and pre"
     ],
     "incumbentOnly": [
-      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts places 'import { passthrough }' outside the try/catch that emits fixed E-DEP/exit 2, so ",
-      "swarm/orch_status_codec.py|correctness|_check_row_values prunes by id(item) alone with no depth bound and treats any int/float as valid, relying on _check_know",
-      "swarm/orch_status_codec.py|runtime|_loads with known_only=True relies on json.loads recursion; deeply nested input (e.g. 100k '[') raises RecursionError wh",
-      "swarm/orch_status_codec.py|security|Python encode_request bounds its pre-checks by pruning shared containers per (id, depth), but json.dumps does not prune:"
+      ".muse-review-artifacts/shadow-1.json|correctness|Stale live verdict: shadow-1.json (and shadow-2.json) remain non-superseded signed verdicts bound to head f870c69c31eaae",
+      ".muse-review-artifacts/shadow-2.json|correctness|Stale live verdict: shadow-2.json remains a non-superseded signed verdict bound to head bac0090d89d524695e8ae1b93e5e306c",
+      "swarm/hitl_ledger_store.py|security|Generation rotation on bootstrap is defeated by restoring a captured .gen after bootstrap: _locked's bootstrap guard tre",
+      "tests/test_hitl_ledger_store.py|test-quality|_TestStore auto-mints credentials: _bound_migrator replaces a missing or bare-static migrator proof with a freshly minte",
+      "tests/test_ts_scripts.py|test-quality|The orch_scorecard_v2.ts exit-code bounds and thrown-object exitCode preservation are not behaviorally tested: the exist"
     ]
   },
   "perLens": [
@@ -285,9 +258,9 @@
     },
     {
       "lens": "ember",
-      "raised": 3,
+      "raised": 0,
       "matched": 0,
-      "precision": 0,
+      "precision": 1,
       "recall": 0
     },
     {
@@ -299,9 +272,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -313,7 +286,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-190-5b3db6b4fd10",
+    "runId": "ci-swcstudiospace/swarm-189-d17cabc7aad3",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

@@ -1,38 +1,54 @@
 {
-  "briefHash": "c54c15ec4cd4a36ef1a93e13fdfff46255d615d611dadb2b7f6427054cbaaaf3",
+  "briefHash": "cec6cde323df6ca380ebf7aad4f9b38b55c1b156515d99593c4dedad571aa85c",
   "verdict": {
-    "briefHash": "c54c15ec4cd4a36ef1a93e13fdfff46255d615d611dadb2b7f6427054cbaaaf3",
+    "briefHash": "cec6cde323df6ca380ebf7aad4f9b38b55c1b156515d99593c4dedad571aa85c",
     "repo": "swcstudiospace/swarm",
-    "pr": 190,
-    "headSha": "5fd740fe72aa23079b43d69f6879232083166722",
+    "pr": 193,
+    "headSha": "a0f30d45a3409eced732251566f792d9b946796e",
     "round": 12,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
+      "openMajors": 1,
       "openMinors": 0,
       "openNits": 0,
       "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "a0f30d45a3409eced732251566f792d9b946796e",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/graph_library.py record_to_shape: archetype item unpacking (for key, value in archetype_items) and dict(outcome_items) are unguarded, so a forged Mapping whose items() yields non-pairs or unhash",
+        "body": "swarm/graph_library.py record_to_shape: archetype item unpacking (for key, value in archetype_items) and dict(outcome_items) are unguarded, so a forged Mapping whose items() yields non-pairs or unhashable keys raises bare ValueError/TypeError instead of PriorGraphRecordError/E-CONTRACT, breaking the typed refusal contract for fixture/wire records reachable via FixturePriorGraphTransport non-GraphShape records.",
+        "disposition": {
+          "status": "open",
+          "round": 12
+        },
+        "roundRaised": 12,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "6 parts across 11 files"
+        "detail": "4 parts across 6 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 4 confidence 0.7"
       },
       {
         "stage": "claude",
@@ -52,7 +68,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (11 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -61,8 +77,8 @@
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,33 +177,31 @@
         }
       ]
     },
-    "synthesisAt": 1798047359432,
-    "signature": "fdc48e2dcb1a455d76d16153799861e993b6993bb95bee6b45ceac6b82e25efb"
+    "synthesisAt": 1798045241441,
+    "signature": "c563c5d9500546f9eb336220fa53e7e392601c3a3a1aef8f58b919dc060a2063"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 1,
     "openMinors": 0,
     "openNits": 0,
     "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 1.5,
+    "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 3,
-    "openMinors": 1,
+    "openMajors": 0,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 1,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,22 +219,22 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (20 file(s) scanned, engine cache)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (16 file(s) scanned, engine cache)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "|correctness|swarm/graph_library.py record_to_shape: archetype item unpacking (for key, value in archetype_items) and dict(outcome_it"
+    ],
     "incumbentOnly": [
-      "crates/gsd-route/src/orch_status_wire.rs|correctness|decode_reply_wire has a non-finite-float parity gap: parse_json_no_duplicates accepts 1e999 as a non-finite Float (as re",
-      "crates/gsd-route/src/orch_status_wire.rs|test-quality|encode_rejects_inconsistent_wall_triples always fails at its final good-case assertions: they expect the wire to contain",
-      "swarm/orch_status_codec.py|correctness|decode_request on the mapping path accepts non-JSON scalar values (bytes, sets, Decimal, datetime, custom objects, neste",
-      "tests/test_ts_scripts.py|test-quality|test_orch_scorecard_v2_source_fixed_e_dep_static always fails: it asserts 'String(err' not in src, but scripts/ts/orch_s"
+      "swarm/graph_library.py|correctness|PriorGraphClient.history passes limit=None to _checked_shapes, so _materialize uses _MAX_TRANSPORT_ITEMS (1000) not the ",
+      "swarm/graph_library.py|security|PriorGraphClient.similarity snapshots and calls _ensure_similarity_unmutated before _validated_ranked materialises respo"
     ]
   },
   "perLens": [
@@ -233,9 +247,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -261,7 +275,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-190-5fd740fe72aa",
+    "runId": "ci-swcstudiospace/swarm-193-a0f30d45a340",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
