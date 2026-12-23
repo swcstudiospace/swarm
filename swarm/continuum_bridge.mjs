@@ -209,13 +209,17 @@ function validateReceiptId(id) {
 // not yet persisted, or completing ledger rows for a snapshot ahead of
 // the ledger) so a crash between insert/publish/persist replays cleanly.
 function ledgerRows(nodeId) {
-  return sqlRows(`SELECT seq, from_state, to_state, event, evidence_ref, at, note FROM continuum_transitions WHERE node_id = ${lit(nodeId)} ORDER BY seq`).map(([seq, from_state, to_state, event, evidence_ref, at, note]) => ({ seq: Number(seq), from_state, to_state, event, evidence_ref: evidence_ref ?? '', at: at ?? '', note: note ?? '' }));
+  return sqlRows(`SELECT seq, from_state, to_state, event, evidence_ref, at, note, origin_state FROM continuum_transitions WHERE node_id = ${lit(nodeId)} ORDER BY seq`).map(([seq, from_state, to_state, event, evidence_ref, at, note, origin_state]) => ({ seq: Number(seq), from_state, to_state, event, evidence_ref: evidence_ref ?? '', at: at ?? '', note: note ?? '', origin_state: origin_state ?? '' }));
 }
 function eventFromLedgerRow(row) {
   const ev = { type: row.event, at: row.at };
   if (row.event === 'GATE') ev.question = row.note;
   else if (row.event === 'GATE_REJECT' || row.event === 'HOLD' || row.event === 'BLOCK') ev.reason = row.note;
   else if (row.event === 'LAND') ev.evidenceRef = row.evidence_ref;
+  else if (row.event === 'GATE_APPROVE' || row.event === 'RESUME' || row.event === 'REPROPOSE' || row.event === 'ACTIVATE') {
+    if (row.evidence_ref) ev.approvalRef = row.evidence_ref;
+    if (row.note) ev.note = row.note;
+  }
   else if (row.note) ev.note = row.note;
   return ev;
 }
@@ -263,7 +267,7 @@ function reconcileActor(actor, nodeId) {
   } else if (rows.length < hist.length) {
     for (let i = rows.length; i < hist.length; i++) {
       const rec = hist[i];
-      insertLedgerRow(nodeId, i + 1, rec, rec.note ?? '', (rec.event === 'LAND' || rec.event === 'GATE_APPROVE' || rec.event === 'RESUME') && String(rec.note ?? '').startsWith('ledger://receipts/') ? (rec.note ?? '') : (rec.event === 'LAND' ? (rec.note ?? '') : ''));
+      insertLedgerRow(nodeId, i + 1, rec, rec.note ?? '', rec.event === 'LAND' ? (rec.evidenceRef ?? rec.note ?? '') : (rec.approvalRef ?? ((rec.event === 'GATE_APPROVE' || rec.event === 'RESUME' || rec.event === 'REPROPOSE' || rec.event === 'ACTIVATE') && String(rec.note ?? '').startsWith('ledger://receipts/') ? (rec.note ?? '') : '')));
       publishFlow(nodeId, i + 1, rec);
     }
   }
@@ -275,8 +279,8 @@ function mirrorTransition(actor, nodeId, ev) {
   const h = actor.getSnapshot().context.history;
   if (h.length === before) return null;
   const rec = h[h.length - 1];
-  const evidenceRef = rec.event === 'LAND' ? (ev.evidenceRef ?? '')
-    : (rec.event === 'GATE_APPROVE' || rec.event === 'RESUME') ? (ev.approvalRef ?? '') : '';
+  const evidenceRef = rec.event === 'LAND' ? (ev.evidenceRef ?? rec.evidenceRef ?? '')
+    : (rec.event === 'GATE_APPROVE' || rec.event === 'RESUME' || rec.event === 'REPROPOSE' || rec.event === 'ACTIVATE') ? (ev.approvalRef ?? rec.approvalRef ?? '') : '';
   insertLedgerRow(nodeId, h.length, rec, rec.note ?? ev.note ?? '', evidenceRef);
   publishFlow(nodeId, h.length, rec);
   return rec;
@@ -304,7 +308,7 @@ function restoreActor(nodeId) {
 }
 // Guard §4.1: a LAND ref must resolve to a real continuum_receipts row.
 const sanitiseJs = (s) => [...String(s ?? '')].map((ch) => (/^[A-Za-z0-9]$/.test(ch) && ch.length === 1 && ch.charCodeAt(0) < 128 ? ch : `-${ch.codePointAt(0).toString(16).padStart(4, '0')}-`)).join('') || '-0000-';
-function resolveEvidence(ref, nodeId = '') {
+function resolveEvidence(ref, nodeId = '', ev = null) {
   if (!ref) return null;
   const m = /^ledger:\/\/receipts\/(.+)$/.exec(ref);
   if (!m) return null;
@@ -338,7 +342,16 @@ function resolveEvidence(ref, nodeId = '') {
   }
   // F-1/F-2: LAND evidence is single-use; an already-consumed receipt
   // never lands another episode.
-  if (sqlRows(`SELECT node_id FROM continuum_transitions WHERE evidence_ref = ${lit(ref)}`).length) return null;
+  const consumedEvidence = sqlRows(`SELECT node_id FROM continuum_transitions WHERE evidence_ref = ${lit(ref)}`);
+  if (consumedEvidence.length) {
+    let exempt = false;
+    if (ev && nodeId) {
+      const rows = ledgerRows(nodeId);
+      const last = rows[rows.length - 1];
+      exempt = Boolean(last && consumedEvidence.every(([n]) => n === nodeId) && rowMatchesEvent(last, ev));
+    }
+    if (!exempt) return null;
+  }
   return id;
 }
 function receiptRow(ref) {
@@ -399,10 +412,11 @@ function resolveApprovalForNode(ref, nodeId, ev) {
   const rows = ledgerRows(nodeId);
   const gating = ev?.type === 'GATE_APPROVE' ? ['GATE'] : ['BLOCK', 'HOLD', 'GATE_REJECT'];
   const gateRow = [...rows].reverse().find((r) => gating.includes(r.event));
-  if (gateRow && row.ts && gateRow.at) {
+  if (gateRow) {
+    if (!row.ts || !gateRow.at) return null;
     const rt = Date.parse(row.ts), gt = Date.parse(gateRow.at);
-    const before = (!Number.isNaN(rt) && !Number.isNaN(gt)) ? rt < gt : String(row.ts) < String(gateRow.at);
-    if (before) return null; // prior-episode approval: replay refused
+    if (Number.isNaN(rt) || Number.isNaN(gt)) return null;
+    if (rt < gt) return null; // prior-episode approval: replay refused
   }
   const consumed = sqlRows(`SELECT node_id, seq, event, note FROM continuum_transitions WHERE evidence_ref = ${lit(ref)}`);
   if (consumed.length) {
@@ -412,6 +426,41 @@ function resolveApprovalForNode(ref, nodeId, ev) {
     if (!crashReplay) return null; // single-use: already consumed
   }
   return row.id;
+}
+function heldOriginBefore(rows, idx) {
+  for (let i = idx - 1; i >= 0; i--) if (rows[i].to_state === 'held') return rows[i].origin_state ?? '';
+  return '';
+}
+function currentHeldOrigin(nodeId, rows) {
+  const last = rows[rows.length - 1];
+  if (last && last.to_state === 'held') return last.origin_state ?? '';
+  try {
+    const srows = sqlRows(`SELECT state, hold_origin FROM continuum_snapshots WHERE node_id = ${lit(nodeId)}`);
+    if (srows.length && srows[0][0] === 'held') return srows[0][1] ?? '';
+  } catch { /* ledger truth above already consulted */ }
+  return '';
+}
+function gatedBypassBlocked(nodeId, ev) {
+  const rows = ledgerRows(nodeId);
+  if (ev.type === 'REPROPOSE') {
+    const last = rows[rows.length - 1];
+    if (last && last.event === 'REPROPOSE' && last.evidence_ref) return false;
+    if (last && last.event === 'REPROPOSE') return heldOriginBefore(rows, rows.length - 1) === 'gated';
+    return currentHeldOrigin(nodeId, rows) === 'gated';
+  }
+  if (ev.type === 'ACTIVATE') {
+    const last = rows[rows.length - 1];
+    if (!last || last.event !== 'REPROPOSE' || last.evidence_ref) return false;
+    return heldOriginBefore(rows, rows.length - 1) === 'gated';
+  }
+  return false;
+}
+function gatedUnapprovedRepropose(nodeId) {
+  try {
+    const rows = ledgerRows(nodeId);
+    const last = rows[rows.length - 1];
+    return Boolean(last && last.event === 'REPROPOSE' && !last.evidence_ref && heldOriginBefore(rows, rows.length - 1) === 'gated');
+  } catch { return false; }
 }
 function assertToolToken(tool) {
   // Per-tool auth (F-4/F-5): the generic bridge token alone never
@@ -498,6 +547,7 @@ if (mode === 'ensure-schema') {
   const existing = restoreActor(nodeId);
   if (existing) {
     assertOwner(existing, owner);
+    reconcileActor(existing, nodeId);
     console.log(JSON.stringify({ node_id: nodeId, state: String(existing.getSnapshot().value), history: existing.getSnapshot().context.history.length, created: false }));
   } else {
     const actor = freshActor(nodeId, title, owner);
@@ -517,9 +567,9 @@ if (mode === 'ensure-schema') {
   if (!swarmOwnerOk(nodeId, owner)) { console.log(JSON.stringify({ refused: true, why: 'per-owner token required for swarm nodes' })); process.exit(3); }
   ensureGraph(graphOf(nodeId), title ?? nodeId, owner ?? '');
   const ev = { ...JSON.parse(readFileSync(eventFile, 'utf8')) };
-  ev.at = ev.at ?? now();
+  ev.at = now();
   // Guard §4.1 / discipline step (3): LAND resolves evidence BEFORE the actor.
-  if (ev.type === 'LAND' && !resolveEvidence(ev.evidenceRef, nodeId)) {
+  if (ev.type === 'LAND' && !resolveEvidence(ev.evidenceRef, nodeId, ev)) {
     console.log(JSON.stringify({ refused: true, why: `evidence ref does not resolve: ${ev.evidenceRef ?? '(empty)'}` }));
     process.exit(3);
   }
@@ -528,6 +578,11 @@ if (mode === 'ensure-schema') {
   if ((ev.type === 'GATE_APPROVE' || ev.type === 'RESUME')
       && !resolveApprovalForNode(ev.approvalRef, nodeId, ev)) {
     console.log(JSON.stringify({ refused: true, why: `approval ref does not resolve for ${ev.type}: ${ev.approvalRef ?? '(empty)'}` }));
+    process.exit(3);
+  }
+  if ((ev.type === 'REPROPOSE' || ev.type === 'ACTIVATE') && gatedBypassBlocked(nodeId, ev)
+      && !resolveApprovalForNode(ev.approvalRef, nodeId, ev)) {
+    console.log(JSON.stringify({ refused: true, why: `approval ref does not resolve for ${ev.type} from gated hold: ${ev.approvalRef ?? '(empty)'}` }));
     process.exit(3);
   }
   assertMachine();
@@ -552,6 +607,7 @@ if (mode === 'ensure-schema') {
     console.log(JSON.stringify({ state: String(actor.getSnapshot().value), history: actor.getSnapshot().context.history.length, record: rec }));
   }
 } else if (mode === 'receipt') {
+  assertCallerToken();
   // Read-only resolution check (F-6): does this receipt id resolve
   // under the same rules LAND evidence must pass?
   const id = process.argv[3];
@@ -568,7 +624,7 @@ if (mode === 'ensure-schema') {
   } else {
     const [state, gate_question, hold_reason, hold_origin, kernel_version, saved_at] = rows[0];
     const count = Number(sqlRows(`SELECT count() FROM continuum_transitions WHERE node_id = ${lit(nodeId)}`)[0][0]);
-    console.log(JSON.stringify({ exists: true, node_id: nodeId, state, gate_question, hold_reason, hold_origin, kernel_version, saved_at, transitions: count }));
+    console.log(JSON.stringify({ exists: true, node_id: nodeId, state, gate_question, hold_reason, hold_origin, kernel_version, saved_at, transitions: count, gated_unapproved_repropose: gatedUnapprovedRepropose(nodeId) }));
   }
 } else if (mode === 'board') {
   const prefix = process.argv[3] ?? '';

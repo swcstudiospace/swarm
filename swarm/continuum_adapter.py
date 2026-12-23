@@ -55,7 +55,7 @@ the local transition: the pending mirror is appended to
 replays it) and refusals are recorded, never mirrored.
 
 Mirroring is off unless SWARM_CONTINUUM_MIRROR=1. It needs node with the
-xstate package installed (package.json optionalDependencies), bendsql and
+vendored phase machine (no xstate dependency), bendsql and
 a python with nats-py on the host.
 
 Standard library only.
@@ -821,6 +821,20 @@ def drive_event(node_id: str, title: str, owner: str,
     if _t == "LAND" and not str(event_dict.get("evidenceRef") or "").startswith(
             "ledger://receipts/"):
         return {"refused": True, "why": "LAND refused: evidenceRef ledger receipt required"}
+    if _t == "REPROPOSE":
+        _st = node_state(node_id)
+        _origin = _st.get("hold_origin") if isinstance(_st, dict) else None
+        _gated_hold = _origin == "gated" or (
+            _st.get("exists") and _st.get("state") == "held" and _origin in ("", None))
+        if _gated_hold and not _valid_approval_marker(event_dict.get("approvalRef")):
+            return {"refused": True,
+                    "why": "REPROPOSE refused: approvalRef ledger receipt required (gated hold)"}
+    if _t == "ACTIVATE":
+        _st = node_state(node_id)
+        if isinstance(_st, dict) and _st.get("gated_unapproved_repropose") \
+                and not _valid_approval_marker(event_dict.get("approvalRef")):
+            return {"refused": True,
+                    "why": "ACTIVATE refused: approvalRef ledger receipt required (gated hold)"}
     try:
         result = _bridge_step(node_id, title or node_id, owner, event_dict)
     except Exception as exc:  # never-raise: node missing/timeout/OSError/JSON (F-6)

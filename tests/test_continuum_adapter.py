@@ -267,10 +267,8 @@ def test_mirroring_is_off_unless_enabled(monkeypatch, value):
 
 
 @pytest.mark.skipif(
-    shutil.which("node") is None
-    or subprocess.run(["node", "-e", "require.resolve('xstate')"], cwd=REPO,
-                      capture_output=True).returncode != 0,
-    reason="needs node with the optional xstate dependency installed")
+    shutil.which("node") is None,
+    reason="needs node (vendored machine, no xstate dependency)")
 def test_enabled_mirror_keeps_the_password_off_argv_and_quotes_literals(monkeypatch, tmp_path):
     argv_log = tmp_path / "argv.log"
     stubs = {"bendsql": f"printf '%s\\n' \"$*\" >> '{argv_log}'", "python": "echo seq=1"}
@@ -423,7 +421,7 @@ def test_replay_uses_canonical_store_not_queued_path(
 
 def test_resume_actions_record_note():
     machine = (Path(adapter.__file__).parent / "continuum" / "phase-state.machine.mjs").read_text()
-    assert machine.count('event.type === "RESUME" && event.note') == 2
+    assert machine.count("approvalRef: ev.approvalRef") >= 3
 
 
 def test_persist_snapshot_is_one_transaction():
@@ -443,6 +441,14 @@ def test_persist_snapshot_is_one_transaction():
     assert "CONTINUUM_BRIDGE_TOKEN not configured (fail closed)" in bridge
     # F-6: read-only receipt resolution mode for approval markers.
     assert "mode === 'receipt'" in bridge
+    assert bridge.count("assertCallerToken();") >= 5
+    assert "ev.at = now();" in bridge
+    assert "gatedBypassBlocked(nodeId, ev)" in bridge
+    assert "reconcileActor(existing, nodeId)" in bridge
+    assert "consumedEvidence.every" in bridge
+    assert "if (!row.ts || !gateRow.at) return null;" in bridge
+    machine = (Path(adapter.__file__).parent / "continuum" / "phase-state.machine.mjs").read_text()
+    assert "approvalRef: ev.approvalRef" in machine
 
 
 def test_schema_declares_uniqueness_keys():
@@ -822,6 +828,20 @@ def test_drive_event_gate_and_land_require_receipt_ref(monkeypatch):
         assert adapter.drive_event("g/n", "t", "o", ev)["refused"] is True
 
 
+def test_drive_event_repropose_and_activate_from_gated_hold_require_approval(monkeypatch):
+    monkeypatch.setenv("SWARM_CONTINUUM_MIRROR", "1")
+    monkeypatch.setattr(adapter, "node_state",
+                        lambda node: {"exists": True, "state": "held", "hold_origin": "gated"})
+    monkeypatch.setattr(adapter, "_bridge_step",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("bridge must not be reached")))
+    assert adapter.drive_event("g/n", "t", "o", {"type": "REPROPOSE"})["refused"] is True
+    monkeypatch.setattr(adapter, "node_state",
+                        lambda node: {"exists": True, "state": "proposed", "gated_unapproved_repropose": True})
+    assert adapter.drive_event("g/n", "t", "o", {"type": "ACTIVATE"})["refused"] is True
+    monkeypatch.setattr(adapter, "_bridge_step", lambda *a, **k: {"mirrored": True, "state": "active"})
+    assert adapter.drive_event("g/n", "t", "o", {"type": "ACTIVATE", "approvalRef": "ledger://receipts/r1"})["mirrored"] is True
+
+
 def test_task_receipt_historical_envelope_without_episode_binding_refused(
         monkeypatch):
     import swarm.gates as gates
@@ -911,6 +931,10 @@ def test_bridge_executed_step_refusal_receipt_binding_and_seed_token(
     bad = {**env, "CONTINUUM_BRIDGE_CALLER_TOKEN": "wrong"}
     r = subprocess.run(["node", str(bridge), "step", node_id, "t", "o",
                         str(ev_file)], capture_output=True, text=True,
+                       env=bad)
+    assert r.returncode != 0 and "not authorised" in (r.stderr + r.stdout)
+    r = subprocess.run(["node", str(bridge), "receipt", "rcpt-1",
+                        "corr-1", "9.1"], capture_output=True, text=True,
                        env=bad)
     assert r.returncode != 0 and "not authorised" in (r.stderr + r.stdout)
     # Seed with generic bridge token only: per-tool token fail-closed.
