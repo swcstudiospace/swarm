@@ -644,7 +644,7 @@ class HitlLedgerStore:
 
     def _has_local_sidecar_locked(self) -> bool:
         return (self._init_path.is_file() or self._anchor_path.is_file()
-                or self._genesis_path.is_file())
+                or self._genesis_path.is_file() or self._generation_path.is_file())
 
     def _check_external_anchor_locked(self, records: list[HitlRecord]) -> None:
         # Fail closed: once any record or local sidecar exists this store is not a
@@ -663,12 +663,9 @@ class HitlLedgerStore:
                 f"{self.path}: external anchor stale for this store at seq {raw_ext['seq']} (rollback?)")
         ext = self._read_external_anchor_locked()
         if ext is None:
-            # Empty chain with a valid MACed genesis head (bootstrap crash
-            # between head and external writes) carries no history to roll
-            # back: tolerate the missing external anchor (F-47). Non-empty
-            # chains, and empty chains without that genesis head, fail closed.
-            if not records and self._read_head_anchor_locked() == (0, _GENESIS):
-                return
+            # No genesis-head tolerance (F-9): _write_head_locked writes the
+            # external anchor before the local head, so a genesis head always
+            # implies a seq-0 external anchor exists; missing means rollback.
             if records or self._has_local_sidecar_locked():
                 raise HitlStoreCorruptError(
                     f"{self.path}: external anchor missing or stale (rollback?)")
@@ -950,12 +947,13 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(f"{gen_path}: invalid generation marker (tampered?)")
         return obj["gen"]
 
-    def _plant_generation_locked(self) -> str:
+    def _plant_generation_locked(self, *, rotate: bool = False) -> str:
         # Planted at bootstrap (and before the first append mint for legacy
-        # stores), never rewritten in place, so a marker captured in a
-        # previous incarnation at this path cannot verify after reset (F-44).
+        # stores), so a marker captured in a previous incarnation at this
+        # path cannot verify after reset (F-44). Bootstrap rotates (F-8):
+        # a surviving .gen must not legitimise a captured pending marker.
         existing = self._generation_locked()
-        if existing:
+        if existing and not rotate:
             return existing
         generation = secrets.token_hex(16)
         self._atomic_write_json_locked(
@@ -1120,7 +1118,7 @@ class HitlLedgerStore:
         # may be a transplanted record chained onto a sibling store's head.
         # A genuine crashed append left a MAC-valid pending marker instead.
         if not records and self._anchor_matches_locked([]):
-            self._check_recovery_target_locked(0, _GENESIS, allow_missing_external=True)
+            self._check_recovery_target_locked(0, _GENESIS)
             self._write_init_marker_locked(0, _GENESIS)
             self._write_head_locked(0, _GENESIS)
             return
@@ -1248,16 +1246,19 @@ class HitlLedgerStore:
 
     # -- locking / IO primitives (join_ledger pattern: flock the data file itself) --
     def _bootstrap_locked(self) -> None:
-        # Generation first (F-44): planted before any append can mint a pending.
-        self._plant_generation_locked()
-        # Head next (external before local, F-47): a crash after it still
+        # Head first (external before local, F-47): a crash after it still
         # verifies as an empty chain (the genesis marker is re-planted by the
         # first append), while genesis-only is reserved for rollback detection.
         self._write_head_locked(0, _GENESIS)
         self._write_genesis_marker_locked()
-        # Last: a crash before .init lands still verifies (empty genesis chain,
+        # A crash before .init lands still verifies (empty genesis chain,
         # no history lost); once any append lands, _write_anchor_locked plants it.
         self._write_init_marker_locked()
+        # Generation last, rotated (F-8/F-44): planted before any append can
+        # mint a pending, and last so a bootstrap crash never leaves a lone
+        # .gen that the bootstrap guard would treat as prior-incarnation
+        # evidence and brick a fresh store.
+        self._plant_generation_locked(rotate=True)
 
     def _data_file_linked_locked(self, fh: Any) -> bool:
         try:
@@ -1327,6 +1328,7 @@ class HitlLedgerStore:
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()
                     and not self._init_path.is_file()
+                    and not self._generation_path.is_file()
                 ):
                     # Raw (not current-only) read: a stale seq>0 anchor whose
                     # parent was recreated must fail closed here, not be
