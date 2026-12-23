@@ -1,0 +1,347 @@
+{
+  "briefHash": "2b9ef9d9fed0686f922bb7447eb3e2fce8411d4d44305e1a47fde9bf13c76014",
+  "verdict": {
+    "briefHash": "2b9ef9d9fed0686f922bb7447eb3e2fce8411d4d44305e1a47fde9bf13c76014",
+    "repo": "swcstudiospace/swarm",
+    "pr": 188,
+    "headSha": "3ec7c206fb33cea777be6abc3f1085ab9ae205c9",
+    "round": 11,
+    "score": {
+      "score": 2,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 2,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "3ec7c206fb33cea777be6abc3f1085ab9ae205c9",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/workbook.py validate_step_dependencies and verify_workbook only require step.id to be a non-empty string and do not reject CR/LF/control characters; render_brief interpolates step.id and accepta",
+        "body": "swarm/workbook.py validate_step_dependencies and verify_workbook only require step.id to be a non-empty string and do not reject CR/LF/control characters; render_brief interpolates step.id and acceptance raw and cycle/error messages interpolate step.id raw, so a step id (or acceptance) containing a newline can forge additional 'Step ...' lines in the rendered brief and spoof error/log lines.",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "3ec7c206fb33cea777be6abc3f1085ab9ae205c9",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/workbook.py find_dependency_prose_candidates directory branch still derives stop_at from absolute.parent and _open_pinned_directory follows symlinks at/above stop_at, so passing an enumerated di",
+        "body": "swarm/workbook.py find_dependency_prose_candidates directory branch still derives stop_at from absolute.parent and _open_pinned_directory follows symlinks at/above stop_at, so passing an enumerated directory under a planted symlink (e.g. root/linkdir/sub with linkdir->/outside, as codified by test_backfill_and_explicit_prose_refuse_deep_symlinked_dir) returns outside file lines, while the explicit-file branch and backfill_depends_on_file now refuse any symlinked prefix from the anchor; containment therefore depends on whether the caller passes a file or a directory.",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "3ec7c206fb33cea777be6abc3f1085ab9ae205c9",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "find_dependency_prose_candidates protects an explicitly passed file through a symlinked ancestor but applies a weaker boundary when the same target is passed as its containing directory, allowing out-",
+        "body": "find_dependency_prose_candidates protects an explicitly passed file through a symlinked ancestor but applies a weaker boundary when the same target is passed as its containing directory, allowing out-of-tree prose disclosure.\n\nChain: 1) Attacker plants root/linkdir -> /outside in an untrusted tree, with /outside/sub/secret.md containing a 'depends on' line. 2) Victim automation enumerates the directory path string root/linkdir/sub from the tree (e.g. from a file listing) and passes it as a directory root to find_dependency_prose_candidates; passing root/linkdir/sub/secret.md directly would be refused. 3) The directory branch checks only _any_symlinked_prefix(absolute, stop_at=absolute.parent), i.e. only the named root's own final component, and sets stop_at to its parent; _open_pinned_directory then follows linkdir above stop_at without O_NOFOLLOW or an inode anchor and pins the outside directory. 4) The dirfd-pinned components below stop_at, regular-file, st_nlink and size checks all pass inside /outside, so the outside matching line is returned and formatted by format_prose_dependency_report as an in-tree candidate, disclosing out-of-root content.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: the explicit-file branch in the same function uses the filesystem anchor as boundary, and test_backfill_and_explicit_prose_refuse_deep_symlinked_dir asserts the explicit file is refused while the directory form root/linkdir/sub is traversed (comment F-36)\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 188,
+        "headSha": "3ec7c206fb33cea777be6abc3f1085ab9ae205c9",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/workbook.py"
+        },
+        "title": "verify_workbook/validate_step_dependencies accept CR/LF in step ids and acceptance text and render_brief interpolates both raw, so a crafted workbook can forge additional Step lines in the rendered br",
+        "body": "verify_workbook/validate_step_dependencies accept CR/LF in step ids and acceptance text and render_brief interpolates both raw, so a crafted workbook can forge additional Step lines in the rendered brief that downstream consumers treat as verified plan steps.\n\nChain: 1) Attacker supplies a workbook whose step id or acceptance contains a newline followed by a forged 'Step ...' line naming attacker-chosen tools/checks and no guards; only non-empty-string and string-type checks apply, with no control-character rejection, and the genuine step itself passes guard and dependency validation. 2) render_brief interpolates step.id and step.acceptance raw into its newline-joined output, so the forged embedded newline produces a line indistinguishable in format from a genuine Step line. 3) A downstream agent or parser consuming the brief as the authoritative plan follows the forged step (or treats the real step's rendered fields as overridden by the forged line), reaching tool execution/skipped prerequisites that exist only in the injected text and were never present in the verified WorkbookStep tuple or evaluated by validate_step_dependencies.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: render_brief interpolates step.id and step.acceptance unsanitised while validate_step_dependencies checks only isinstance(str) and non-empty for ids\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "ran",
+        "detail": "score 4 confidence 0.72"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798045987018,
+    "signature": "7e171353f095416f780c634ae88fcec770c8b77e831503b7b4ff633222f9717e"
+  },
+  "panelScore": {
+    "score": 2,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 2,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 1,
+    "openMinors": 4,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (14 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/workbook.py|security|find_dependency_prose_candidates protects an explicitly passed file through a symlinked ancestor but applies a weaker bo",
+      "swarm/workbook.py|security|verify_workbook/validate_step_dependencies accept CR/LF in step ids and acceptance text and render_brief interpolates bo",
+      "|correctness|swarm/workbook.py find_dependency_prose_candidates directory branch still derives stop_at from absolute.parent and _open",
+      "|correctness|swarm/workbook.py validate_step_dependencies and verify_workbook only require step.id to be a non-empty string and do no"
+    ],
+    "incumbentOnly": [
+      "swarm/workbook.py|correctness|backfill_depends_on_file identity check before replace includes st_ctime_ns (identity tuple and the os.stat(dir_fd) re-c",
+      "swarm/workbook.py|security|Directory branch of find_dependency_prose_candidates trusts symlinked ancestors at or above the named root: stop_at is t",
+      "swarm/workbook.py|security|find_dependency_prose_candidates: for a directory argument it sets stop_at=absolute.parent and then scans files below th",
+      "swarm/workbook.py|security|verify_workbook and validate_step_dependencies accept step ids containing CR/LF (only a non-empty string is checked, no ",
+      "swarm/workbook.py|security|verify_workbook/validate_step_dependencies only check step.id is a non-empty string. IDs or acceptance containing CR/LF "
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-188-3ec7c206fb33",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

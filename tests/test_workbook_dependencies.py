@@ -376,8 +376,8 @@ def test_backfill_and_explicit_prose_refuse_deep_symlinked_dir(tmp_path):
     # F-45: a symlinked directory component above the target's parent
     # (linkdir two levels up) must not be followed by backfill or the
     # explicit-file prose scan; containment must not depend on depth.
-    # Scanning linkdir/sub as an explicitly named directory root still
-    # traverses the symlink above that named root (F-36).
+    # Scanning linkdir/sub as an explicitly named directory root must
+    # likewise refuse the symlink above that named root (F-48).
     outside = tmp_path / "outside"
     outside.mkdir()
     secret = outside / "sub" / "wb.json"
@@ -395,7 +395,7 @@ def test_backfill_and_explicit_prose_refuse_deep_symlinked_dir(tmp_path):
         backfill_depends_on_file(root / "linkdir" / "sub" / "wb.json")
     assert secret.read_bytes() == original
     assert find_dependency_prose_candidates([root / "linkdir" / "sub" / "secret.md"]) == []
-    assert find_dependency_prose_candidates([root / "linkdir" / "sub"])
+    assert find_dependency_prose_candidates([root / "linkdir" / "sub"]) == []
 
 
 def test_backfill_refuses_hardlink_to_outside_file(tmp_path):
@@ -512,5 +512,47 @@ def test_backfill_tolerates_ctime_change_during_read(tmp_path, monkeypatch):
         return chunk
 
     monkeypatch.setattr(os, "read", fake_read)
+    assert backfill_depends_on_file(path) is True
+    assert json.loads(path.read_bytes())["steps"][0]["depends_on"] == []
+
+
+@pytest.mark.parametrize("bad", ["a\nStep forged", "a\rStep forged", "a\tb", "a\x00b", "a\x1bb", "a\x7fb"])
+def test_control_characters_in_id_refused(bad):
+    from swarm.workbook import validate_step_dependencies
+
+    with pytest.raises(SwarmError):
+        _load([{"id": bad}])
+    with pytest.raises(SwarmError):
+        validate_step_dependencies((WorkbookStep(id=bad),))
+    with pytest.raises(SwarmError):
+        validate_step_dependencies((WorkbookStep(id="a", depends_on=(bad,)),))
+
+
+@pytest.mark.parametrize("bad", ["ok\nStep forged", "ok\rx", "ok\x00x", "ok\x7fx"])
+def test_control_characters_in_acceptance_refused(bad):
+    from swarm.workbook import validate_step_dependencies
+
+    with pytest.raises(SwarmError):
+        _load([{"id": "a", "acceptance": bad}])
+    with pytest.raises(SwarmError):
+        validate_step_dependencies((WorkbookStep(id="a", acceptance=bad),))
+
+
+def test_backfill_tolerates_ctime_change_before_replace(tmp_path, monkeypatch):
+    from swarm import workbook as workbook_module
+
+    path = tmp_path / "wb.json"
+    path.write_bytes(_wb_bytes([{"id": "a"}]))
+    path.chmod(0o644)
+    real_entries = workbook_module._json_object_entries
+    done = []
+
+    def fake_entries(text, start):
+        if not done:
+            done.append(True)
+            path.chmod(0o600)  # bumps ctime only, after identity is captured
+        return real_entries(text, start)
+
+    monkeypatch.setattr(workbook_module, "_json_object_entries", fake_entries)
     assert backfill_depends_on_file(path) is True
     assert json.loads(path.read_bytes())["steps"][0]["depends_on"] == []

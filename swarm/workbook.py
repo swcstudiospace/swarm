@@ -150,6 +150,10 @@ def _workbook_bytes(raw: Any) -> bytes:
     raise SwarmError(ErrorCode.E_INPUT, "workbook fetch returned non-bytes content")
 
 
+def _contains_control_characters(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
 def validate_step_dependencies(steps: Any) -> None:
     """Refuse self-dependencies, unknown dependency ids and dependency cycles.
 
@@ -165,6 +169,18 @@ def validate_step_dependencies(steps: Any) -> None:
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 "workbook step id must be a non-empty string",
+            )
+        if _contains_control_characters(step.id):
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"workbook step id {step.id!r} contains control characters",
+            )
+        if isinstance(step.acceptance, str) and _contains_control_characters(
+            step.acceptance
+        ):
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"workbook step {step.id!r} acceptance contains control characters",
             )
         if step.id in seen:
             raise SwarmError(
@@ -183,7 +199,13 @@ def validate_step_dependencies(steps: Any) -> None:
             if not isinstance(dep, str):
                 raise SwarmError(
                     ErrorCode.E_INPUT,
-                    f"workbook step {step.id} depends_on entries must be strings, got {dep!r}",
+                    f"workbook step {step.id!r} depends_on entries must be strings, got {dep!r}",
+                )
+            if _contains_control_characters(dep):
+                raise SwarmError(
+                    ErrorCode.E_INPUT,
+                    f"workbook step {step.id!r} depends_on entries must not "
+                    f"contain control characters, got {dep!r}",
                 )
     ids = seen
     for step in steps:
@@ -745,7 +767,9 @@ def backfill_depends_on_file(path: Any) -> bool:
             except OSError:
                 pass
     mode = stat.S_IMODE(info.st_mode)
-    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    # Exclude ctime (as in the read-phase check): a metadata-only change
+    # (chmod/xattr/link count) must not spuriously refuse the replace.
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
     steps = doc.get("steps") if isinstance(doc, dict) else doc
     if not isinstance(steps, list):
         raise SwarmError(
@@ -802,7 +826,7 @@ def backfill_depends_on_file(path: Any) -> bool:
         current = write_target.lstat()
         if (
             not stat.S_ISREG(current.st_mode)
-            or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns) != identity
+            or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != identity
             or (write_target != allowed_root and allowed_root not in write_target.parents)
         ):
             raise SwarmError(
@@ -860,7 +884,7 @@ def backfill_depends_on_file(path: Any) -> bool:
         current = os.stat(write_target.name, dir_fd=dir_fd, follow_symlinks=False)
         if (
             not stat.S_ISREG(current.st_mode)
-            or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns) != identity
+            or (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != identity
         ):
             raise SwarmError(
                 ErrorCode.E_INPUT,
@@ -919,11 +943,14 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
             continue
         absolute = Path(os.path.abspath(candidate))
         if candidate.is_dir():
-            # Refuse a symlinked caller-named root itself; ancestors
-            # at/above its parent are traversed as named.
-            if _any_symlinked_prefix(absolute, stop_at=absolute.parent):
+            # Refuse any symlinked component in the caller-named root's
+            # path (boundary at the anchor), matching the explicit-file
+            # case: a parent-derived boundary would follow a planted
+            # linkdir at/above the named root (e.g. root/linkdir/sub).
+            _boundary = Path(absolute.anchor)
+            if _any_symlinked_prefix(absolute, stop_at=_boundary):
                 continue
-            stop_at = absolute.parent
+            stop_at = _boundary
             walked: list[Path] = []
             for root, dirs, names in os.walk(candidate, followlinks=False):
                 root_path = Path(root)
@@ -1091,6 +1118,11 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
             raise SwarmError(
                 ErrorCode.E_INPUT, "workbook step needs a non-empty string id"
             )
+        if _contains_control_characters(raw_id):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"workbook step id {raw_id!r} must not contain control characters",
+            )
         step_id = raw_id
         raw_acceptance = s.get("acceptance", "")
         if raw_acceptance is None:
@@ -1101,6 +1133,12 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
                 f"workbook step {step_id!r} field 'acceptance' must be a string, got {raw_acceptance!r}",
             )
         acceptance = raw_acceptance if isinstance(raw_acceptance, str) else str(raw_acceptance)
+        if _contains_control_characters(acceptance):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"workbook step {step_id!r} field 'acceptance' must not "
+                "contain control characters",
+            )
         parsed_steps.append(
             WorkbookStep(
                 id=step_id,
@@ -1183,6 +1221,16 @@ def render_brief(workbook: Workbook | None, agents_manifest: Any) -> str:
     # When the manifest names no tools at all there is no policy to check against.
     lines = []
     for step in workbook.steps:
+        if not isinstance(step.id, str) or _contains_control_characters(step.id):
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"workbook step id {step.id!r} must not contain control characters",
+            )
+        if isinstance(step.acceptance, str) and _contains_control_characters(step.acceptance):
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"workbook step {step.id!r} acceptance contains control characters",
+            )
         for tool in step.tools:
             if tools_ok and tool not in tools_ok:
                 raise SwarmError(
