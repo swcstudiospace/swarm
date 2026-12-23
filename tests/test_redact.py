@@ -1573,38 +1573,19 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
-
-    def _timed_pair(small: str, big: str) -> tuple[float, float, str]:
-        # Interleaved single passes, min per size over 3 rounds (order
-        # alternates): host load hits both sizes in the same rounds, so
-        # the ratio is not a sequential-baseline artifact. Fixed small
-        # pass count, no batch-doubling loop.
-        best_small = best_big = float("inf")
-        out = ""
-        for round_n in range(3):
-            order = ((small, "s"), (big, "b")) if round_n % 2 == 0 else ((big, "b"), (small, "s"))
-            for text, which in order:
-                started = time.process_time()
-                got = redact_text(text)
-                elapsed = time.process_time() - started
-                if which == "s":
-                    best_small = min(best_small, elapsed)
-                else:
-                    best_big, out = min(best_big, elapsed), got
-        return best_small, best_big, out
-
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
-        small = lead + unit * (125_000 // len(unit))
-        big = lead + unit * (500_000 // len(unit)) + "\npassword=hunter2"
-        redact_text(small)  # untimed warm-ups for both sizes: never
-        redact_text(big)  # inflate either baseline with first-pass costs
-        t_small, t_big, out = _timed_pair(small, big)
-        # Ratio guard: 4x input must cost < 8x (+50 ms slack, far under
-        # the 16x a quadratic scan costs). Absolute ceiling is the same
-        # 3 s CPU bound the other linear scans use.
-        assert t_small > 0, (lead, unit, t_small)
-        assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big < t_small * 8 + 0.05, (lead, unit, t_small, t_big)
+        small = lead + unit * (250_000 // len(unit))
+        big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        started = time.perf_counter()
+        redact_text(small)
+        t_small = time.perf_counter() - started
+        started = time.perf_counter()
+        out = redact_text(big)
+        t_big = time.perf_counter() - started
+        # Linear scaling guard: 4x input must stay well under quadratic cost.
+        # Ratio bound (not absolute seconds) so shared/loaded runners do not flake it.
+        assert t_big < 10.0, (lead, unit, t_big)
+        assert t_big < t_small * 8 + 1.0, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

@@ -1,10 +1,10 @@
 {
-  "briefHash": "40728000998f9e27f690de32e263ed463830453af80771c8b7e8b72aa595b87d",
+  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
   "verdict": {
-    "briefHash": "40728000998f9e27f690de32e263ed463830453af80771c8b7e8b72aa595b87d",
+    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
     "repo": "swcstudiospace/swarm",
-    "pr": 199,
-    "headSha": "76e6e1a79f249d4cfe20b3dd978408c0d5a1ec9a",
+    "pr": 222,
+    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
     "round": 1,
     "score": {
       "score": 4,
@@ -27,7 +27,7 @@
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "4 parts across 7 files"
+        "detail": "11 parts across 22 files"
       },
       {
         "stage": "ember",
@@ -52,7 +52,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -161,8 +161,8 @@
         }
       ]
     },
-    "synthesisAt": 1798042530192,
-    "signature": "8597151353851b280c9dadd9f5658aea8063b31290eaaec841ed42f738dea891"
+    "synthesisAt": 1797962466999,
+    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
   },
   "panelScore": {
     "score": 4,
@@ -181,13 +181,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2.5,
+    "score": 4.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 1,
-    "openMinors": 3,
+    "openMajors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 1.5,
+    "minorDeduction": 0.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +205,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -217,10 +217,7 @@
     "agreed": [],
     "panelOnly": [],
     "incumbentOnly": [
-      "swarm/state_store.py|correctness|In derived mode, get() with corr=None and no fossil correlation (fossil_corr is None) falls through to derive_swarm_stat",
-      "swarm/state_store.py|correctness|parity_report(corr='') is treated as incomparable (fossil_corr != ''), while get(corr='') and derive_swarm_state(corr=''",
-      "swarm/state_store.py|correctness|record() treats an explicit trigger_id=None (or correlation_id=None) as 'absent' and silently substitutes the id=/corr= ",
-      "tests/test_redact.py|test-quality|The linear-scaling guard is ineffective at small scales: t_big < t_small*8 + 1.0 is dominated by the +1.0s slack when th"
+      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
     ]
   },
   "perLens": [
@@ -261,7 +258,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-199-76e6e1a79f24",
+    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
