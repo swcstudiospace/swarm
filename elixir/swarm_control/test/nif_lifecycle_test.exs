@@ -115,6 +115,9 @@ defmodule SwarmControl.NifLifecycleTest do
     rescue
       e in ErlangError -> {:raised, {:erlang_error, e.original}}
       e in UndefinedFunctionError -> {:raised, {:undefined_function, e}}
+      e -> {:raised, {:other_error, {e.__struct__, e}}}
+    catch
+      kind, reason -> {:raised, {:other_error, {kind, reason}}}
     end
   end
 
@@ -149,6 +152,13 @@ defmodule SwarmControl.NifLifecycleTest do
         assert {:error, {:version_unavailable, _}} = Boot.validate([])
         assert Boot.validate(allow_native_unavailable: true) == :ok
 
+      {:raised, {:other_error, _error}} ->
+        # Any other raise/throw/exit from Projects.version/0 (e.g. a corrupt
+        # NIF return surfacing as FunctionClauseError/badarg) must take the
+        # same typed fail-closed branch, never propagate out of this test.
+        assert {:error, {:version_unavailable, _}} = Boot.validate([])
+        assert Boot.validate(allow_native_unavailable: true) == :ok
+
       {:error, other} ->
         flunk("unexpected Projects.version() error shape (expected {:error, binary}): #{inspect(other)}")
 
@@ -173,6 +183,22 @@ defmodule SwarmControl.NifLifecycleTest do
 
     assert malformed_status.state == :degraded
     assert malformed_status.reason =~ "E-INTERNAL: unexpected native probe result: :bogus"
+  end
+
+  test "starter contract: wrong arity/shape and raising starters degrade typed, :ok is ready" do
+    # NativeLifecycle.default_start/0 is arity-0 returning {:ok, _} | {:error, _} | :ok;
+    # invoke_starter rejects every other shape instead of crashing the owner.
+    for {starter, reason} <- [
+          {fn _arg -> {:ok, true} end, "E-INTERNAL: invalid native probe"},
+          {:not_a_function, "E-INTERNAL: invalid native probe"},
+          {fn -> raise "boom" end, "boom"}
+        ] do
+      status = NativeLifecycle.status(start_owner(starter))
+      assert status.state == :degraded, inspect(starter)
+      assert status.reason =~ reason
+    end
+
+    assert NativeLifecycle.status(start_owner(fn -> :ok end)).state == :ready
   end
 
   test "absence: a not-loaded NIF probe degrades fail-closed and the owner stays alive" do

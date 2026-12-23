@@ -143,7 +143,7 @@ def _code_only(line: str, state: dict | None = None) -> str:
         ch = line[i]
         if ch == "#":
             break
-        if ch == "?" and i + 1 < n and not line[i + 1].isspace() and not (
+        if ch == "?" and i + 1 < n and not (
             i > 0 and (line[i - 1].isalnum() or line[i - 1] in "_@")
         ):
             # Char literal (?#, ?", ?a, ?\n): its character opens nothing.
@@ -160,12 +160,12 @@ def _code_only(line: str, state: dict | None = None) -> str:
             out.append(" ")
             continue
         if line.startswith('"""', i) or line.startswith("'''", i):
-            state.update(mode="string", close=line[i : i + 3])
+            state.update(mode="string", close=line[i : i + 3], heredoc=True)
             out.append('""')
             i += 3
             continue
         if ch in "\"'":
-            state.update(mode="string", close=ch)
+            state.update(mode="string", close=ch, heredoc=False)
             out.append('""')
             i += 1
             continue
@@ -211,7 +211,10 @@ def phoenix_routes() -> set[tuple[str, str]]:
         # a string, heredoc, sigil, charlist, char literal or comment must
         # never register. The quoted path itself is read back from `raw`
         # only at the offset the masked verb/scope was found at.
+        _carried = dict(literal_state) if literal_state else None
         code = _code_only(raw, literal_state)
+        if _carried and not _carried.get("heredoc"):
+            raise AssertionError(f"unterminated Elixir literal spans lines in router.ex and would swallow route/scope lines (use a heredoc or close it on its line): {raw.strip()}")
         # Fail loudly on a route/scope macro preceded by anything but
         # whitespace on its line (`;`, a `do`/`end`, `(scope ...`/`(get ...`,
         # ...): the anchored registrations below would silently
@@ -285,6 +288,8 @@ def phoenix_routes() -> set[tuple[str, str]]:
                 raise AssertionError(f"unparsed Phoenix route macro (expected a quoted path): {raw.strip()}")
         elif (unparsed := re.match(rf"\s*({'|'.join(_UNPARSED_ROUTE_MACROS)})\b", code)):
             raise AssertionError(f"unparsed Phoenix route macro {unparsed.group(1)!r} expands to many routes: {raw.strip()}")
+    if literal_state:
+        raise AssertionError(f"unterminated Elixir literal in router.ex at end of file: {literal_state.get('close')!r}")
     if pending is not None:
         raise AssertionError(f"Phoenix route verb without a quoted path: {pending}")
     if pending_scope is not None:
@@ -293,32 +298,42 @@ def phoenix_routes() -> set[tuple[str, str]]:
         raise AssertionError(f"unbalanced scope/do/end blocks in router.ex (depth={depth}, open scopes={scopes})")
     # Any other Phoenix.Router/Endpoint module would serve uninventoried
     # routes: fail loudly rather than only counting router.ex/endpoint.ex.
-    _known = {
-        (ROOT / "elixir/swarm_control/lib/swarm_control/router.ex").resolve(),
-        (ROOT / "elixir/swarm_control/lib/swarm_control/endpoint.ex").resolve(),
+    _primary = {
+        (ROOT / "elixir/swarm_control/lib/swarm_control/router.ex").resolve(): "Phoenix.Router",
+        (ROOT / "elixir/swarm_control/lib/swarm_control/endpoint.ex").resolve(): "Phoenix.Endpoint",
     }
     for extra in sorted((ROOT / "elixir/swarm_control/lib").rglob("*.ex")):
-        if extra.resolve() in _known:
-            continue
         extra_state: dict = {}
         extra_code = "\n".join(_code_only(raw, extra_state) for raw in extra.read_text().splitlines())
+        if extra_state:
+            raise AssertionError(f"unterminated Elixir literal in {extra} cannot be inventoried")
         extra_aliases = _elixir_aliases(extra_code)
+        _seen_primary = False
         for use_m in re.finditer(rf"\buse\s*\(?\s*({_MODULE})", extra_code):
             resolved = _resolve_module(use_m.group(1), extra_aliases)
             if resolved in ("Phoenix.Router", "Phoenix.Endpoint", "Plug.Router"):
+                if _primary.get(extra.resolve()) == resolved and not _seen_primary:
+                    _seen_primary = True
+                    continue
                 raise AssertionError(f"unparsed Phoenix router/endpoint module {extra} serves routes outside router.ex/endpoint.ex: {use_m.group(0).strip()!r} (resolves to {resolved!r})")
     endpoint_state: dict = {}
     endpoint_lines = ENDPOINT.read_text().splitlines()
     endpoint_code = "\n".join(_code_only(raw, endpoint_state) for raw in endpoint_lines)
+    if endpoint_state:
+        raise AssertionError("unterminated Elixir literal in endpoint.ex cannot be inventoried")
     endpoint_aliases = _elixir_aliases(endpoint_code)
     for raw, code in zip(endpoint_lines, endpoint_code.splitlines()):
         if re.search(r'\bsocket\s+""', code):
             _add_route(routes, ("WS", _canon(_extract_quoted(raw), "/api")))
-    for plug in re.finditer(rf"\bplug\s*\(?\s*(?:\{{\s*)?({_MODULE}|:\w+)", endpoint_code):
-        captured = plug.group(1)
+    for plug_m in re.finditer(r"\bplug\b", endpoint_code):
+        rest = endpoint_code[plug_m.end() :]
+        _cap = re.match(rf"\s*\(?\s*(?:\{{\s*)?\s*&?\s*({_MODULE})\s*\.\s*[a-z_]\w*\s*/\s*\d+", rest) or re.match(rf"\s*\(?\s*(?:\{{\s*)?\s*({_MODULE}|:\w+)\b", rest)
+        if not _cap:
+            raise AssertionError(f"unparsed plug form in endpoint.ex serves routes outside router.ex (variable/dynamic/capture plugs cannot be inventoried): {rest.strip()[:60]!r}")
+        captured = _cap.group(1)
         resolved_plug = captured if captured.startswith(":") else _resolve_module(captured, endpoint_aliases)
         if resolved_plug not in ("Plug.RequestId", "SwarmControl.Router"):
-            raise AssertionError(f"unparsed plug {resolved_plug!r} in endpoint.ex serves routes outside router.ex: {plug.group(0).strip()!r}")
+            raise AssertionError(f"unparsed plug {resolved_plug!r} in endpoint.ex serves routes outside router.ex: {plug_m.group(0).strip()!r} {captured!r}")
     return routes
 
 
@@ -422,8 +437,12 @@ def _cfg_parse(tokens: list[str], i: int) -> tuple[bool | None, int]:
             val, j = _cfg_parse(tokens, j)
             vals.append(val)
         j = min(j + 1, len(tokens))  # consume `)`
+        if j >= len(tokens) or tokens[j] != ")":
+            raise ValueError("unbalanced cfg expression")
         if tok == "not":
-            return (None if not vals or vals[0] is None else not vals[0]), j
+            if len(vals) != 1:
+                raise ValueError("cfg not() takes one argument")
+            return (None if vals[0] is None else not vals[0]), j
         if tok == "all":
             return (False if any(v is False for v in vals) else True if all(v is True for v in vals) else None), j
         return (True if any(v is True for v in vals) else False if all(v is False for v in vals) else None), j
@@ -512,10 +531,30 @@ def _rust_production(text: str, text_masked: str) -> tuple[str, str]:
                 if depth == 0:
                     expr_end = j
                     break
+        if expr_end is None:
+            raise AssertionError("unbalanced #[cfg(...)] in Rust source (no closing ')'); cannot tell test-only from production items")
         # Parse the original slice (same indices as masked): masked text
         # blanks string literals, which would drop cfg values entirely.
-        if expr_end is not None and _cfg_provably_false(text[m.end() : expr_end]):
+        _expr = text[m.end() : expr_end]
+        if _cfg_tokens(_expr) is None:
+            raise AssertionError(f"unparseable #[cfg({_expr.strip()})] in Rust source; cannot tell test-only from production items")
+        if _cfg_provably_false(_expr):
             starts.append(m.start())
+    for m in re.finditer(r"\bcfg_attr\s*\(", text_masked):
+        _depth, _end = 0, None
+        for j in range(m.end() - 1, len(text_masked)):
+            if text_masked[j] == "(":
+                _depth += 1
+            elif text_masked[j] == ")":
+                _depth -= 1
+                if _depth == 0:
+                    _end = j
+                    break
+        if _end is None:
+            raise AssertionError("unbalanced cfg_attr(...) in Rust source; cannot inventory macro-expanded items")
+        _ctoks = _cfg_tokens(text[m.end() : _end])
+        if _ctoks is None or "test" in _ctoks:
+            raise AssertionError(f"cfg_attr with a test/unparseable condition in Rust source hides macro-expanded code from this inventory: cfg_attr({text[m.end():_end].strip()[:80]}...)")
     starts += [m.start() for m in re.finditer(r"\bmod\s+tests\s*\{", text_masked)]
     prod, masked, spans = list(text), list(text_masked), []
     for start in sorted(starts):
@@ -525,7 +564,7 @@ def _rust_production(text: str, text_masked: str) -> tuple[str, str]:
         if semi != -1 and (brace == -1 or semi < brace):
             end = semi + 1
         elif brace == -1:
-            end = len(text)
+            raise AssertionError(f"#[cfg(test)]/mod tests item at offset {start} has no '{{' or ';' body to excise; refusing to guess its extent")
         else:
             depth, end, i = 0, len(text), brace
             while i < len(text_masked):
@@ -537,6 +576,8 @@ def _rust_production(text: str, text_masked: str) -> tuple[str, str]:
                         end = i + 1
                         break
                 i += 1
+            if depth != 0:
+                raise AssertionError(f"unbalanced braces in #[cfg(test)]/mod tests item at offset {start}; refusing to excise to end of file")
         spans.append((start, end))
         for j in range(start, end):
             if prod[j] != "\n":
@@ -565,13 +606,18 @@ def rust_routes() -> set[tuple[str, str]]:
         masked_parts.append(_rust_production(text, _rust_masked(text))[1])
     prod = "\n".join(prod_parts)
     masked = "\n".join(masked_parts)
-    if re.search(r"::\s*route\b", masked):
-        raise AssertionError("unparsed axum Router::route registration (call or method-value binding such as `let add = Router::route;`) hides routes from this inventory; use .route(...)")
+    _hidden = r"(?:route_service|nest_service|fallback_service|route|nest|fallback|merge|routes)"
+    if re.search(rf"::\s*{_hidden}\b", masked):
+        raise AssertionError("unparsed axum UFCS registration (Router::route / Router::route_service / Router::nest / Router::merge / ... call or method-value binding such as `let add = Router::route;`) hides routes from this inventory and is not segment-checked; use .route(...) in the served builder")
     if re.search(r"::\s*router\s*\(", masked):
         raise AssertionError("unparsed axum ::router(...) construction hides routes from this inventory; register them with .route(...) in a scanned crate source file")
     for macro in ("nest", "nest_service", "route_service", "fallback_service", "fallback", "merge", "routes"):
-        if re.search(rf"\.\s*{macro}\s*\(", masked):
-            raise AssertionError(f"unparsed axum .{macro}(...) registration hides routes from this inventory")
+        if re.search(rf"(?:\.\s*{macro}\b|::\s*{macro}\b)", masked):
+            raise AssertionError(f"unparsed axum .{macro}/::{macro} registration (call or method-value) hides routes from this inventory")
+    if re.search(r"\.\s*route\b(?!\s*\()", masked):
+        raise AssertionError("unparsed axum .route method-value binding (not a .route(...) call) hides routes from this inventory; use .route(...) in the served builder")
+    if re.search(r"\b(?:route_service|nest_service|fallback_service)\s*\(", masked):
+        raise AssertionError("unparsed unqualified axum route_service/nest_service/fallback_service(...) call hides routes from this inventory")
     # Tie the inventory to the value actually served: main.rs passes
     # `<fn>(...)` to axum::serve; only `.route` calls inside that fn, on a
     # chain rooted at `Router::new()` (or a var assigned from it), count.
@@ -816,3 +862,41 @@ def test_rust_production_cfg_string_values_are_not_bare_test():
     assert "/keep-feat" in prod and "/keep-leak" in prod and "/keep-any" in prod
     assert "/drop-all-test" not in prod
     assert masked.count(".route") == 3
+
+
+def test_code_only_question_char_literals_do_not_desync():
+    assert re.findall(r"\b(?:do|end)\b", _code_only('x = ?" do')) == ["do"]
+    assert re.findall(r"\b(?:do|end)\b", _code_only("x = ?' do")) == ["do"]
+    assert re.findall(r"\b(?:do|end)\b", _code_only("x = ?  do")) == ["do"]
+
+
+def test_phoenix_heredoc_spanning_scope_lines_and_unterminated_literal(monkeypatch, tmp_path):
+    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  @doc """\n  get "/evil", C, :x\n  do end\n  """\n  get "/health", C, :x\nend\n', "defmodule E do\n  plug SwarmControl.Router\nend\n")
+    assert ("GET", "/health") in phoenix_routes()
+    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  x = "unterminated\n  get "/evil", C, :x\nend\n', "defmodule E do\n  plug SwarmControl.Router\nend\n")
+    try:
+        phoenix_routes()
+    except AssertionError as e:
+        assert "unterminated" in str(e)
+    else:
+        raise AssertionError("unterminated literal spanning lines was not rejected")
+
+
+def test_endpoint_capture_plug_raises(monkeypatch, tmp_path):
+    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', "defmodule E do\n  plug &ExtraRouter.call/2\n  plug SwarmControl.Router\nend\n")
+    try:
+        phoenix_routes()
+    except AssertionError as e:
+        assert "plug" in str(e)
+    else:
+        raise AssertionError("capture plug &ExtraRouter.call/2 was not rejected")
+
+
+def test_rust_production_unbalanced_cfg_and_cfg_attr_test_raise():
+    for src in ('#[cfg(test fn a() { .route("/x", get(h)); }', '#[cfg_attr(test, path = "x.rs")] fn a() { .route("/x", get(h)); }'):
+        try:
+            _rust_production(src, _rust_masked(src))
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"unparseable/test cfg_attr was not rejected: {src}")
