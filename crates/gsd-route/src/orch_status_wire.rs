@@ -476,8 +476,8 @@ pub struct OrchStatusRequest<'a> {
     /// has no exact f64 form, so the spelling is kept alongside the value.
     pub now_wall_int: Option<i64>,
     pub event_walls: Vec<(String, Vec<f64>)>,
-    /// Per-wall int flags parallel to `event_walls` (same shape; a missing or
-    /// mismatched entry renders as a float).
+    /// Per-wall int flags parallel to `event_walls` (same shape; encode
+    /// rejects a missing or lane/length-mismatched entry as invalid JSON).
     pub event_walls_is_int: Vec<(String, Vec<bool>)>,
     /// Per-wall original ints parallel to `event_walls` (`None` for a float wall).
     pub event_walls_int: Vec<(String, Vec<Option<i64>>)>,
@@ -894,6 +894,22 @@ pub fn encode_request(request: &OrchStatusRequest<'_>) -> Result<String, SeamErr
         request.now_wall_int,
     )?);
     field_sep(&mut out, &mut first, 1);
+    // The parallel int vectors must match event_walls exactly (lanes in
+    // order, per-lane lengths): a missing/mismatched entry would silently
+    // downgrade an int wall to its float form, losing values above 2^53.
+    if request.event_walls_is_int.len() != request.event_walls.len()
+        || request.event_walls_int.len() != request.event_walls.len()
+        || request
+            .event_walls
+            .iter()
+            .zip(&request.event_walls_is_int)
+            .zip(&request.event_walls_int)
+            .any(|(((lane, walls), (flag_lane, flags)), (int_lane, ints))| {
+                lane != flag_lane || lane != int_lane || flags.len() != walls.len() || ints.len() != walls.len()
+            })
+    {
+        return Err(SeamError::new(ErrorCode::Input, "invalid JSON"));
+    }
     out.push_str("\"event_walls\": ");
     if request.event_walls.is_empty() {
         out.push_str("{}");
@@ -1698,6 +1714,28 @@ mod tests {
         typed.event_walls_is_int = vec![("T-A".to_string(), vec![true])];
         typed.event_walls_int = vec![("T-A".to_string(), vec![None])];
         assert!(encode_request(&typed).is_err());
+        // Missing or lane/length-mismatched parallel vectors must not
+        // silently downgrade an int wall above 2^53 to its float form.
+        for (flags, ints) in [
+            (Vec::new(), Vec::new()),
+            (
+                vec![("OTHER".to_string(), vec![true])],
+                vec![("OTHER".to_string(), vec![Some(9007199254740993)])],
+            ),
+            (
+                vec![("T-A".to_string(), Vec::new())],
+                vec![("T-A".to_string(), vec![Some(9007199254740993)])],
+            ),
+        ] {
+            let mut typed = base.clone();
+            typed.event_walls = vec![("T-A".to_string(), vec![9007199254740993f64])];
+            typed.event_walls_is_int = flags;
+            typed.event_walls_int = ints;
+            assert_eq!(
+                message(encode_request(&typed).err().ok_or("expected an error")?),
+                "E-INPUT: invalid JSON"
+            );
+        }
         let mut good = base;
         good.now_wall = 5.0;
         good.now_wall_is_int = true;

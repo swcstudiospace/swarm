@@ -162,15 +162,28 @@ class _NonFinite(Exception):
 
 
 def _has_non_string_key(value: Any) -> bool:
-    stack: list[Any] = [value]
+    # Depth-pruned and cycle-safe: a self-referential container is descended
+    # only to _MAX_DEPTH (and each container once), so this terminates where
+    # an unbounded walk would hang. The depth-bounded _check_finite_at phase
+    # then rejects the cyclic/too-deep row as invalid JSON in its own order.
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    seen: set[int] = set()
     while stack:
-        item = stack.pop()
+        item, depth = stack.pop()
+        if depth > _MAX_DEPTH:
+            continue
         if isinstance(item, Mapping):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
             if any(not isinstance(key, str) for key in item):
                 return True
-            stack.extend(item.values())
+            stack.extend((child, depth + 1) for child in item.values())
         elif isinstance(item, (list, tuple)):
-            stack.extend(item)
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            stack.extend((child, depth + 1) for child in item)
     return False
 
 
@@ -555,7 +568,13 @@ def encode_request(request: OrchStatusRequest) -> bytes:
         _check_i64(value)
     except (OverflowError, RecursionError, _TooDeep):
         raise _input("invalid JSON") from None
-    return json.dumps(value, indent=2, ensure_ascii=True, allow_nan=False).encode("utf-8")
+    try:
+        return json.dumps(value, indent=2, ensure_ascii=True, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        # Non-JSON row values (sets, bytes, custom objects, nested
+        # MappingProxy values) slip past the finite/i64 walks, which ignore
+        # unknown types; dumps is where they surface.
+        raise _input("invalid JSON") from None
 
 
 def encode_reply_wire(reply: ReplyWire) -> bytes:

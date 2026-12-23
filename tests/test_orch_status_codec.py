@@ -174,6 +174,49 @@ def test_nonfinite_and_overflow_are_invalid_json_on_every_path():
         assert str(excinfo.value) == "E-INPUT: invalid JSON"
 
 
+def test_encode_rejects_cyclic_rows():
+    base = decode_request(LIST_REQUEST)
+    history_base = decode_request(HISTORY_REQUEST)
+    cyclic: dict = {"task_id": "T-A"}
+    cyclic["self"] = cyclic
+    cyclic_list: dict = {"n": []}
+    cyclic_list["n"].append(cyclic_list["n"])
+    cases = [
+        OrchStatusRequest(**{**base.__dict__, "tasks": (cyclic,)}),
+        OrchStatusRequest(**{**base.__dict__, "tasks": (cyclic_list,)}),
+        OrchStatusRequest(
+            **{**base.__dict__, "verdicts": (VerdictEntry(task_id="T-A", rows=(cyclic,)),)}
+        ),
+        OrchStatusRequest(
+            **{
+                **history_base.__dict__,
+                "history": HistoryRequest(task_id="T-A", task=cyclic, transitions=()),
+            }
+        ),
+        OrchStatusRequest(
+            **{
+                **history_base.__dict__,
+                "history": HistoryRequest(task_id="T-A", task=None, transitions=(cyclic,)),
+            }
+        ),
+    ]
+    for bad in cases:
+        with pytest.raises(OrchStatusCodecError) as excinfo:
+            encode_request(bad)
+        assert str(excinfo.value) == "E-INPUT: invalid JSON"
+
+
+def test_encode_rejects_non_json_row_values():
+    from types import MappingProxyType
+
+    base = decode_request(LIST_REQUEST)
+    for value in ({1, 2}, b"bytes", object(), MappingProxyType({"a": 1})):
+        bad = OrchStatusRequest(**{**base.__dict__, "tasks": ({"n": value},)})
+        with pytest.raises(OrchStatusCodecError) as excinfo:
+            encode_request(bad)
+        assert str(excinfo.value) == "E-INPUT: invalid JSON"
+
+
 def test_encode_rejects_duplicate_event_wall_lanes():
     base = decode_request(LIST_REQUEST)
     bad = OrchStatusRequest(
