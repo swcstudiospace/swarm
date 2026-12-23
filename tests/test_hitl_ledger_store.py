@@ -38,14 +38,23 @@ def _migrator_proof(name: str) -> str:
     return migrator_token(_KEY, name)
 
 
-def _bound_proof(name: str, item_id: str, answer: str, key: str) -> str:
-    return approval_token(_KEY, name, payload={
+def _bound_proof(name: str, item_id: str, answer: str, key: str, store: str | None = None) -> str:
+    payload: dict = {
         "kind": "answer", "idempotency_key": key, "item_id": item_id,
-        "answer": answer, "approver": name})
+        "answer": answer, "approver": name}
+    if store is not None:
+        payload["store"] = store
+    return approval_token(_KEY, name, payload=payload)
 
 
-def _bound_migrator_proof(name: str, ledger) -> str:
-    return migrator_token(_KEY, name, payload=_ledger_content_digest(ledger))
+def _bound_migrator_proof(name: str, ledger, store: str | None = None) -> str:
+    payload = (_ledger_content_digest(ledger) if store is None
+               else {"store": store, "ledger_digest": _ledger_content_digest(ledger)})
+    return migrator_token(_KEY, name, payload=payload)
+
+
+def _store_id(path: Path) -> str:
+    return str(path.resolve())
 
 
 class _TestStore(HitlLedgerStore):
@@ -65,7 +74,8 @@ class _TestStore(HitlLedgerStore):
         if static is not None and approver_proof == static:
             try:
                 approver_proof = _bound_proof(approver.strip(), item_id.strip(),
-                                              answer.strip(), idempotency_key.strip())
+                                              answer.strip(), idempotency_key.strip(),
+                                              store=_store_id(self.path))
             except Exception:  # noqa: BLE001 - let the store raise its typed error
                 approver_proof = None
         return super().record_answer(item_id, answer, approver, idempotency_key,
@@ -79,7 +89,7 @@ class _TestStore(HitlLedgerStore):
             static = None
         if migrator_proof is None or (static is not None and migrator_proof == static):
             try:
-                return _bound_migrator_proof(effective, ledger)
+                return _bound_migrator_proof(effective, ledger, store=_store_id(self.path))
             except Exception:  # noqa: BLE001 - let the store raise its typed error
                 return None
         return migrator_proof
@@ -143,7 +153,8 @@ def test_record_answer_exactly_one_under_thread_hammer(tmp_path: Path):
             results.append(
                 HitlLedgerStore(path, signing_key=_KEY, authorized_approvers=_APPROVERS).record_answer(
                     "HITL-01", "answer", "approver", "shared-key",
-                    approver_proof=_bound_proof("approver", "HITL-01", "answer", "shared-key"))
+                    approver_proof=_bound_proof("approver", "HITL-01", "answer", "shared-key",
+                                                store=_store_id(path)))
             )
         except BaseException as exc:  # noqa: BLE001 - collected and asserted below
             errors.append(exc)
@@ -576,7 +587,8 @@ def test_bound_migrator_proof_alone_does_not_authorize_migrate(tmp_path: Path):
         store.migrate_ledger(default_ledger())
     assert excinfo.value.code is ErrorCode.E_POLICY
     assert store.records() == ()
-    assert store.migrate_ledger(default_ledger(), migrator_proof=_bound_migrator_proof("alice", default_ledger())) > 0
+    assert store.migrate_ledger(default_ledger(), migrator_proof=_bound_migrator_proof(
+        "alice", default_ledger(), store=_store_id(tmp_path / "hitl.jsonl"))) > 0
 
 
 def test_approver_and_migrator_tokens_are_domain_separated(tmp_path: Path):
@@ -587,7 +599,8 @@ def test_approver_and_migrator_tokens_are_domain_separated(tmp_path: Path):
         store.migrate_ledger(default_ledger(), migrator="alice", migrator_proof=_proof("alice"))
     assert excinfo.value.code is ErrorCode.E_POLICY
     assert store.migrate_ledger(default_ledger(), migrator="alice",
-                                migrator_proof=_bound_migrator_proof("alice", default_ledger())) > 0
+                                migrator_proof=_bound_migrator_proof(
+                                    "alice", default_ledger(), store=_store_id(tmp_path / "hitl.jsonl"))) > 0
     with pytest.raises(SwarmError) as excinfo:  # migrator token is not an approver credential
         store.record_answer("HITL-01", "yes", "alice", "k-dom",
                             approver_proof=_migrator_proof("alice"))
@@ -800,11 +813,13 @@ def test_empty_store_with_genesis_sidecars_and_deleted_external_fails_closed(tmp
 def test_static_and_replayed_and_expired_proofs_are_rejected(tmp_path: Path):
     plain = HitlLedgerStore(tmp_path / "hitl.jsonl", signing_key=_KEY, authorized_approvers=_APPROVERS)
     plain.migrate_ledger(default_ledger(), migrator="alice",
-                         migrator_proof=_bound_migrator_proof("alice", default_ledger()))
+                         migrator_proof=_bound_migrator_proof(
+                             "alice", default_ledger(), store=_store_id(tmp_path / "hitl.jsonl")))
     with pytest.raises(SwarmError) as excinfo:  # bare static token no longer accepted
         plain.record_answer("HITL-01", "yes", "alice", "k-static", approver_proof=_proof("alice"))
     assert excinfo.value.code is ErrorCode.E_POLICY
-    observed = _bound_proof("alice", "HITL-01", "yes", "k-obs")
+    observed = _bound_proof("alice", "HITL-01", "yes", "k-obs",
+                            store=_store_id(tmp_path / "hitl.jsonl"))
     with pytest.raises(SwarmError) as excinfo:  # replay for a different answer
         plain.record_answer("HITL-01", "no", "alice", "k-obs", approver_proof=observed)
     assert excinfo.value.code is ErrorCode.E_POLICY
@@ -813,7 +828,8 @@ def test_static_and_replayed_and_expired_proofs_are_rejected(tmp_path: Path):
     assert excinfo.value.code is ErrorCode.E_POLICY
     expired = approval_token(_KEY, "alice", payload={
         "kind": "answer", "idempotency_key": "k-exp", "item_id": "HITL-01",
-        "answer": "yes", "approver": "alice"}, expires_at=1)
+        "answer": "yes", "approver": "alice",
+        "store": _store_id(tmp_path / "hitl.jsonl")}, expires_at=1)
     with pytest.raises(SwarmError) as excinfo:
         plain.record_answer("HITL-01", "yes", "alice", "k-exp", approver_proof=expired)
     assert excinfo.value.code is ErrorCode.E_POLICY
@@ -833,11 +849,13 @@ def test_migrator_proof_is_bound_to_ledger_content(tmp_path: Path):
     assert excinfo.value.code is ErrorCode.E_POLICY
     with pytest.raises(SwarmError) as excinfo:  # bound to a different ledger's content
         plain.migrate_ledger(forged, migrator="alice",
-                             migrator_proof=_bound_migrator_proof("alice", default_ledger()))
+                             migrator_proof=_bound_migrator_proof(
+                                 "alice", default_ledger(), store=_store_id(tmp_path / "hitl.jsonl")))
     assert excinfo.value.code is ErrorCode.E_POLICY
     assert plain.records() == ()
     assert plain.migrate_ledger(forged, migrator="alice",
-                                migrator_proof=_bound_migrator_proof("alice", forged)) > 0
+                                migrator_proof=_bound_migrator_proof(
+                                    "alice", forged, store=_store_id(tmp_path / "hitl.jsonl"))) > 0
 
 
 def test_external_anchor_failure_rolls_back_append(tmp_path: Path, monkeypatch):
@@ -976,3 +994,49 @@ def test_torn_pending_transplanted_sibling_record_not_legitimised(tmp_path: Path
     with pytest.raises(HitlStoreCorruptError):
         victim.records()
     assert all(p.read_bytes() == b for p, b in anchors_before.items())
+
+
+def test_stale_external_anchor_blocks_bootstrap_after_parent_recreated(tmp_path: Path):
+    store = _store(tmp_path)
+    store.migrate_ledger(default_ledger())
+    store.record_answer("HITL-01", "yes", "alice", "k-stale", approver_proof=_proof("alice"))
+    ext_path = store._external_anchor_path
+    obj = json.loads(ext_path.read_text(encoding="utf-8"))
+    assert obj["seq"] > 0
+    # Simulate a recreated parent directory: MAC-valid anchor, now-stale parent identity.
+    obj["parent_ino"] += 1
+    payload = {k: obj[k] for k in ("store", "parent_dev", "parent_ino", "seq", "head")}
+    obj["mac"] = store._external_mac(payload)
+    ext_path.write_text(json.dumps(obj, sort_keys=True) + "\n", encoding="utf-8")
+    for p in tmp_path.glob("hitl.jsonl*"):
+        p.unlink()
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+    assert json.loads(ext_path.read_text(encoding="utf-8"))["seq"] == obj["seq"]  # not overwritten
+
+
+def test_proofs_are_bound_to_store_identity(tmp_path: Path):
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    a_dir.mkdir(), b_dir.mkdir()
+    a_path, b_path = a_dir / "hitl.jsonl", b_dir / "hitl.jsonl"
+    store_a = HitlLedgerStore(a_path, signing_key=_KEY, authorized_approvers=_APPROVERS)
+    store_b = HitlLedgerStore(b_path, signing_key=_KEY, authorized_approvers=_APPROVERS)
+    ledger = default_ledger()
+    # Migrator proof issued for store A must not migrate store B (same ledger, same key).
+    proof_a = _bound_migrator_proof("alice", ledger, store=_store_id(a_path))
+    with pytest.raises(SwarmError) as excinfo:
+        store_b.migrate_ledger(ledger, migrator="alice", migrator_proof=proof_a)
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    assert store_b.records() == ()
+    assert store_a.migrate_ledger(ledger, migrator="alice", migrator_proof=proof_a) > 0
+    assert store_b.migrate_ledger(ledger, migrator="alice",
+                                  migrator_proof=_bound_migrator_proof(
+                                      "alice", ledger, store=_store_id(b_path))) > 0
+    # Answer proof issued for store A must not answer on store B (same payload, same key).
+    answer_proof_a = _bound_proof("alice", "HITL-01", "yes", "k-xstore", store=_store_id(a_path))
+    with pytest.raises(SwarmError) as excinfo:
+        store_b.record_answer("HITL-01", "yes", "alice", "k-xstore", approver_proof=answer_proof_a)
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    assert store_b.get_answer("HITL-01") is None
+    store_a.record_answer("HITL-01", "yes", "alice", "k-xstore", approver_proof=answer_proof_a)
+    assert store_a.get_answer("HITL-01") is not None

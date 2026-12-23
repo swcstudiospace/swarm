@@ -31,8 +31,10 @@ answer-only/empty store cannot pre-approve a future item) and an approver from t
 configured allowlist (constructor ``authorized_approvers`` or ``SWARM_HITL_APPROVERS``)
 who proves identity with a credential: ``approver_proof`` must be a payload-bound,
 expiring ``approval_token(signing_key, approver, payload=...)`` over the exact
-``{kind, idempotency_key, item_id, answer, approver}`` being recorded (an HMAC only a
-holder of the signing key — or of a proof issued by one for that payload — can produce).
+``{kind, idempotency_key, item_id, answer, approver, store}`` being recorded, where
+``store`` is this store's resolved path (an HMAC only a holder of the signing key
+— or of a proof issued by one for that payload and store — can produce), so a proof
+issued for one store cannot be replayed against another store sharing the key.
 A bare static ``approval_token(signing_key, approver)`` is never accepted: observing one
 legitimate proof cannot be replayed for a different item, answer, or ledger, and an
 expired proof is rejected. Knowing an allowlisted name alone never authorizes a write,
@@ -56,7 +58,8 @@ key (exactly one answer per item); item/gates records must carry the content-der
 
 Migration is authenticated like answering: ``migrate_ledger``/``migrate_from_json`` require a
 ``migrator`` (alias ``approver``) in the same allowlist plus a valid per-call, payload-bound
-expiring ``migrator_proof`` over the exact ledger content being migrated (a constructor-bound
+expiring ``migrator_proof`` over ``{store, ledger_digest}`` for the exact ledger content being
+migrated and this store's resolved path (a constructor-bound
 ``migrator_proof`` is never accepted as a credential, and neither is a bare static token), else
 ``E-POLICY`` and no append. Item/gates records persist that ``migrator`` identity and its
 attestation, and a migrated ANSWERED snapshot reports it as the decision approver.
@@ -565,10 +568,13 @@ class HitlLedgerStore:
         st = os.stat(self.path.parent)
         return (st.st_dev, st.st_ino)
 
+    def _store_identity(self) -> str:
+        return str(self.path.resolve())
+
     def _external_mac(self, payload: dict[str, Any]) -> str:
         return _record_hash({"purpose": "hitl-external-anchor", **payload}, self._key())
 
-    def _read_external_anchor_locked(self) -> dict[str, Any] | None:
+    def _read_external_anchor_raw_locked(self) -> dict[str, Any] | None:
         anchor = self._external_anchor_path
         if not anchor.is_file():
             return None
@@ -594,14 +600,21 @@ class HitlLedgerStore:
             raise HitlStoreCorruptError(f"{anchor}: invalid external anchor (tampered?)") from exc
         if not hmac.compare_digest(mac, expected_mac):
             raise HitlStoreCorruptError(f"{anchor}: invalid external anchor (tampered?)")
-        if obj["store"] != str(self.path.resolve()):
-            return None
+        return obj
+
+    def _external_anchor_is_current(self, obj: dict[str, Any]) -> bool:
+        if obj["store"] != self._store_identity():
+            return False
         try:
             current_parent = self._parent_identity()
         except OSError:
-            return None
-        if (obj["parent_dev"], obj["parent_ino"]) != current_parent:
-            return None  # stale anchor from a previous incarnation of this path
+            return False
+        return (obj["parent_dev"], obj["parent_ino"]) == current_parent
+
+    def _read_external_anchor_locked(self) -> dict[str, Any] | None:
+        obj = self._read_external_anchor_raw_locked()
+        if obj is None or not self._external_anchor_is_current(obj):
+            return None  # missing, or stale (other store / parent recreated)
         return obj
 
     def _has_local_sidecar_locked(self) -> bool:
@@ -668,11 +681,15 @@ class HitlLedgerStore:
         # Never legitimise a rollback on a recovery path: if the external anchor
         # or the monotonic .init marker already records a later/different head,
         # restoring to (seq, head) and re-MACing anchors would erase that record.
-        ext = self._read_external_anchor_locked()
+        raw_ext = self._read_external_anchor_raw_locked()
+        ext = raw_ext if (raw_ext is not None and self._external_anchor_is_current(raw_ext)) else None
         if ext is None and self._has_local_sidecar_locked():
             raise HitlStoreCorruptError(
                 f"{self.path}: external anchor missing or stale (rollback?)")
-        if ext is not None and (ext["seq"] > seq or (ext["seq"] == seq and ext["head"] != head)):
+        # A stale anchor for this store (parent recreated) is still evidence:
+        # never let recovery to an earlier target overwrite past it.
+        evidence = raw_ext if (raw_ext is not None and raw_ext["store"] == self._store_identity()) else ext
+        if evidence is not None and (evidence["seq"] > seq or (evidence["seq"] == seq and evidence["head"] != head)):
             raise HitlStoreCorruptError(
                 f"{self.path}: external anchor ahead of recovery target (rollback?)")
         init = self._read_init_locked()
@@ -1125,7 +1142,10 @@ class HitlLedgerStore:
                     and not self._pending_path.is_file()
                     and not self._init_path.is_file()
                 ):
-                    ext = self._read_external_anchor_locked()
+                    # Raw (not current-only) read: a stale seq>0 anchor whose
+                    # parent was recreated must fail closed here, not be
+                    # overwritten by bootstrapping a fresh genesis store.
+                    ext = self._read_external_anchor_raw_locked()
                     if ext is not None and not (ext["seq"] == 0 and ext["head"] == _GENESIS):
                         raise HitlStoreCorruptError(
                             f"{self.path}: store erased but external anchor records seq "
@@ -1316,7 +1336,8 @@ class HitlLedgerStore:
                 f"approver {approver!r} is not in the configured authorized-approver allowlist")
         att_payload = {"kind": "answer", "idempotency_key": idempotency_key,
                        "item_id": item_id, "answer": answer, "approver": approver}
-        if not _verify_bound_proof(approver_proof, self._key(), approver, _APPROVER_PURPOSE, att_payload):
+        proof_payload = {**att_payload, "store": self._store_identity()}
+        if not _verify_bound_proof(approver_proof, self._key(), approver, _APPROVER_PURPOSE, proof_payload):
             raise HitlStoreError(ErrorCode.E_POLICY,
                 f"approver {approver!r} must present a valid payload-bound approval_token proof")
         with self._locked(exclusive=True) as fh:
@@ -1381,7 +1402,8 @@ class HitlLedgerStore:
             ledger_digest = _ledger_content_digest(ledger)
         except (AttributeError, TypeError, UnicodeEncodeError, ValueError) as exc:
             raise _input(f"invalid ledger for migration, nothing appended: {exc}") from exc
-        if not _verify_bound_proof(migrator_proof, self._key(), effective, _MIGRATOR_PURPOSE, ledger_digest):
+        if not _verify_bound_proof(migrator_proof, self._key(), effective, _MIGRATOR_PURPOSE,
+                                   {"store": self._store_identity(), "ledger_digest": ledger_digest}):
             raise HitlStoreError(ErrorCode.E_POLICY,
                 "migrate_ledger requires a valid payload-bound migrator proof for this ledger content")
         try:
