@@ -508,6 +508,24 @@ def test_similarity_scores_are_float_and_json_serializable():
     json.dumps([hit.score for hit in via_client.ranked])
 
 
+def test_find_template_score_is_plain_float():
+    import json
+
+    from swarm.graph_library import find_template
+
+    result = find_template({"req": 1}, "s", [_shape("ok", ["req.spec"])])
+    assert type(result.score) is float
+    json.dumps(result.score)
+    good = GraphShape(source="good", size=1, archetypes=(("req", 1),), wave_sizes=(1,), depth=1,
+                      outcome={"passed": 10**5000, "failed": 1})
+    bad = GraphShape(source="bad", size=1, archetypes=(("req", 1),), wave_sizes=(1,), depth=1,
+                     outcome={"passed": True, "failed": float("inf")})
+    huge = find_template({"req": 10**5000}, "s", [bad, good])
+    assert huge.shape is not None and huge.shape.source == "good"
+    assert type(huge.score) is float
+    json.dumps(huge.score)
+
+
 def test_fixture_uses_first_validated_mix_for_stateful_mapping():
     from collections.abc import Mapping
 

@@ -183,15 +183,6 @@ def read_archive(root: str | Path) -> list[GraphShape]:
     return shapes
 
 
-def _coerce_mix_token(token: Any) -> str:
-    try:
-        return str(token)
-    except Exception as exc:
-        raise PriorGraphInputError(
-            f"similarity: archetype_mix token must be a string: {type(exc).__name__}"
-        ) from exc
-
-
 def _normalize_mix(archetype_mix: Any, *, allow_any_iterable: bool = False) -> Counter[str]:
     # Bounded and validated: an attacker-controlled mix is never iterated
     # beyond _MAX_TRANSPORT_ITEMS items (len() is not trusted -- islice is
@@ -225,16 +216,6 @@ def _normalize_mix(archetype_mix: Any, *, allow_any_iterable: bool = False) -> C
                 key, value = item
             except (TypeError, ValueError) as exc:
                 raise PriorGraphInputError("similarity: archetype_mix must be a mapping of archetype counts") from exc
-            if not isinstance(key, str) and allow_any_iterable:
-                key = _coerce_mix_token(key)
-            if allow_any_iterable:
-                try:
-                    mix[key] += int(value)
-                except Exception as exc:
-                    raise PriorGraphInputError(
-                        f"similarity: archetype_mix count for {_safe_repr(key)} must be an integer count, got {_safe_repr(value)}"
-                    ) from exc
-                continue
             if not _is_bounded_token(key, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
                 raise PriorGraphInputError(
                     f"similarity: archetype_mix key must be a string of at most {_MAX_ARCHETYPE_LENGTH} "
@@ -251,9 +232,7 @@ def _normalize_mix(archetype_mix: Any, *, allow_any_iterable: bool = False) -> C
                     f"similarity: archetype_mix count for {_safe_repr(key)} must be at most {_MAX_COUNT}"
                 )
         return mix
-    if isinstance(archetype_mix, (str, bytes)) or (
-        not allow_any_iterable and not isinstance(archetype_mix, (list, tuple))
-    ):
+    if isinstance(archetype_mix, (str, bytes)) or not isinstance(archetype_mix, (list, tuple)):
         raise PriorGraphInputError(
             f"similarity: archetype_mix must be a mapping or sequence, got {type(archetype_mix).__name__}"
         )
@@ -269,9 +248,7 @@ def _normalize_mix(archetype_mix: Any, *, allow_any_iterable: bool = False) -> C
         )
     coerced: list[str] = []
     for token in tokens:
-        if not isinstance(token, str) and allow_any_iterable:
-            token = _coerce_mix_token(token)
-        if not allow_any_iterable and not _is_bounded_token(token, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
+        if not _is_bounded_token(token, _MAX_ARCHETYPE_LENGTH, _ARCHETYPE_TOKEN_RE):
             raise PriorGraphInputError(
                 f"similarity: archetype_mix token must be a string of at most {_MAX_ARCHETYPE_LENGTH} "
                 f"identifier characters ([A-Za-z0-9._@:-]), got {_safe_repr(token)}"
@@ -286,8 +263,28 @@ class TemplateResult:
 
     found: bool
     shape: GraphShape | None = None
-    score: float | Fraction | None = None
+    score: float | None = None
     detail: Mapping[str, object] = field(default_factory=dict)
+
+
+def _exact_counter(value: object) -> Fraction:
+    """Exact Fraction for a counter, else 0 (bool/non-finite/non-numeric ignored)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return Fraction(0)
+    if isinstance(value, float) and not math.isfinite(value):
+        return Fraction(0)
+    try:
+        return Fraction(value)
+    except (OverflowError, ValueError, ZeroDivisionError):
+        return Fraction(0)
+
+
+def _float_score(score: Fraction) -> float:
+    """Float form of an exact score; overflow saturates to +/-inf, never raises."""
+    try:
+        return float(score)
+    except OverflowError:
+        return math.inf if score > 0 else -math.inf
 
 
 def _outcome_bonus(shape: GraphShape) -> Fraction:
@@ -300,13 +297,8 @@ def _outcome_bonus(shape: GraphShape) -> Fraction:
     outcome = shape.outcome
     if not isinstance(outcome, Mapping) or outcome.get("status") == "unknown":
         return Fraction(0)
-    try:
-        passed_raw: object = outcome.get("passed", 0) or 0
-        failed_raw: object = outcome.get("failed", 0) or 0
-        passed = Fraction(passed_raw) if isinstance(passed_raw, (int, float)) else Fraction(0)
-        failed = Fraction(failed_raw) if isinstance(failed_raw, (int, float)) else Fraction(0)
-    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
-        return Fraction(0)
+    passed = _exact_counter(outcome.get("passed", 0) or 0)
+    failed = _exact_counter(outcome.get("failed", 0) or 0)
     total = passed + failed
     if total <= 0:
         return Fraction(0)
@@ -354,20 +346,20 @@ def find_template(
             },
         )
     best: GraphShape | None = None
-    best_score = float("inf")
+    best_score: Fraction | None = None
     best_key: tuple[Any, ...] | None = None
     for shape in shapes:
         score = _score(mix, lo, hi, shape)
         key = _shape_sort_key(shape)
-        if score < best_score or (
+        if best_score is None or score < best_score or (
             score == best_score and best_key is not None and key < best_key
         ):
             best, best_score, best_key = shape, score, key
-    assert best is not None  # shapes non-empty
+    assert best is not None and best_score is not None  # shapes non-empty
     return TemplateResult(
         found=True,
         shape=best,
-        score=best_score,
+        score=_float_score(best_score),
         detail={"size_band": band_of(best.size), "requested_band": (lo, hi)},
     )
 
@@ -1025,7 +1017,7 @@ class FixturePriorGraphTransport:
             key=lambda item: (item[0], item[1]),
         )
         ranked = [
-            PriorGraphSimilarity(shape=s, score=float(score)) for score, _key, s in scored
+            PriorGraphSimilarity(shape=s, score=_float_score(score)) for score, _key, s in scored
         ]
         if limit is not None:
             ranked = ranked[:limit]
@@ -1091,7 +1083,7 @@ class PriorGraphClient:
                     f"similarity: hit score {_safe_repr(hit.score)} does not match recomputed score {_safe_repr(expected)} for source {_safe_repr(validated_shape.source)}"
                 )
             exact_keys.append((expected, _shape_sort_key(validated_shape)))
-            ranked.append(PriorGraphSimilarity(shape=validated_shape, score=float(expected)))
+            ranked.append(PriorGraphSimilarity(shape=validated_shape, score=_float_score(expected)))
         if exact_keys != sorted(exact_keys):
             raise PriorGraphRecordError(
                 "similarity: transport returned ranked hits not ordered by (score, shape)"
