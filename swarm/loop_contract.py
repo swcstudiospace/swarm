@@ -54,6 +54,11 @@ from typing import Any, Callable, cast
 
 from .errors import ErrorCode, SwarmError
 
+try:  # POSIX flock for the wait-kind key-file handoff (F-17)
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
+
 __all__ = [
     "CONTRACT_NAME", "CONTRACT_VERSION", "REGISTRY_PATH", "TABLE_IDS",
     "TABLE_VERSIONS", "GUARD_CATALOGUE", "GUARD_PREDICATES", "EDGE_GUARDS",
@@ -640,6 +645,8 @@ def dropped_events() -> int:
 
 
 _APPLIED_KEYS: set[str] = set()
+_APPLIED_RING: deque[str] = deque()
+_APPLIED_MAX = 512  # bounded like _RING (F-13): oldest keys evicted, never process-lifetime
 _APPLY_LOCK = threading.Lock()
 _METRICS: dict[str, int] = {"applied": 0, "duplicates": 0, "orphans": 0, "correlated": 0}
 
@@ -657,6 +664,9 @@ def _record_applied(ev: dict[str, Any]) -> bool:
             _METRICS["duplicates"] += 1
             return False
         _APPLIED_KEYS.add(key)
+        _APPLIED_RING.append(key)
+        while len(_APPLIED_RING) > _APPLIED_MAX:
+            _APPLIED_KEYS.discard(_APPLIED_RING.popleft())
         _METRICS["applied"] += 1
         if ev.get("graph_id"):
             _METRICS["correlated"] += 1
@@ -698,7 +708,7 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
                            guards: tuple[str, ...] | list[str] = (),
                            registry: dict[str, Any] | None = None,
                            ledger_key: str | None = None,
-                           gate_ref: str | None = None,
+                           gate_ref: Any = None,
                            evidence: Any = None,
                            wait_kind: str | None = None,
                            attempt: Any = None, episode: Any = None) -> dict[str, Any]:
@@ -706,9 +716,12 @@ def build_transition_event(*, table: str, entity_kind: str, entity_id: str,
     (creation, not a transition — the fsm.py convention). The event
     pins the table's ``(version, digest)`` from the registry so a
     consumer can tell exactly which table the transition was legal
-    under. ``gate_ref`` names the waiving gate for edges guarded by
+    under. ``gate_ref`` for edges guarded by
     ``workbook.waived-requires-gate-ref`` (enforced in
-    :func:`validate_event`); it is carried only when supplied."""
+    :func:`validate_event`) is a gate attestation envelope mapping
+    ``{"gate": str, "verdict": "waive", "envelope": {...signed...}}``
+    as returned by ``_mint_gate_attestation`` — a bare gate-name string
+    attests nothing; it is carried only when supplied."""
     entry = table_entry(table, registry)
     ev: dict[str, Any] = {
         "contract": CONTRACT_NAME,
@@ -767,6 +780,14 @@ def _register_wait_kind_key(key: bytes) -> None:
                              "wait-kind key custody conflict: a different key is already registered in this process")
 
 
+def _close_lock_fd(fd: int | None) -> None:
+    if fd is not None:
+        try:
+            os.close(fd)  # closing releases the flock (F-17 lifecycle)
+        except OSError:
+            pass
+
+
 def _load_wait_kind_key() -> bytes:
     global _WAIT_KIND_KEY
     if _WAIT_KIND_KEY is not None:
@@ -792,12 +813,26 @@ def _load_wait_kind_key() -> bytes:
             key_file = Path(os.environ["SWARM_WAIT_KIND_KEY_FILE"]) if os.environ.get("SWARM_WAIT_KIND_KEY_FILE") else swarm_dir() / "wait-kind.key"
             key_file.parent.mkdir(parents=True, exist_ok=True)
             for _ in range(50):
+                # F-17: hold an exclusive flock on <key>.lock from before
+                # the O_EXCL create through the write (and across the
+                # read/recovery check in the FileExistsError branch), so
+                # an empty file seen under the lock can only be a crashed
+                # creator — never a live one between create and write.
+                _lock_fd = None
+                if fcntl is not None:
+                    try:
+                        _lock_fd = os.open(f"{key_file}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+                        fcntl.flock(_lock_fd, fcntl.LOCK_EX)
+                    except OSError:
+                        _close_lock_fd(_lock_fd)
+                        _lock_fd = None
                 try:
                     fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 except FileExistsError:
                     _kst = key_file.stat()
                     if (not stat.S_ISREG(_kst.st_mode) or (_kst.st_mode & 0o077)
                             or (hasattr(os, "geteuid") and _kst.st_uid != os.geteuid())):
+                        _close_lock_fd(_lock_fd)
                         raise SwarmError(ErrorCode.E_CONTRACT,
                                          "wait-kind key file has insecure ownership/permissions; refusing to trust it")
                     try:
@@ -813,24 +848,32 @@ def _load_wait_kind_key() -> bytes:
                         pin = (os.environ.get("SWARM_WAIT_KIND_KEY_FINGERPRINT") or "").strip().lower()
                         actual = hashlib.sha256(key).hexdigest()
                         if pin and not hmac.compare_digest(actual, pin):
+                            _close_lock_fd(_lock_fd)
                             raise SwarmError(ErrorCode.E_CONTRACT,
                                              "pre-existing wait-kind key file does not match "
                                              "SWARM_WAIT_KIND_KEY_FINGERPRINT (sha256 of key); "
                                              "refusing to trust it")
                         _WAIT_KIND_KEY = key
+                        _close_lock_fd(_lock_fd)
                         return key
-                    if _ >= 10 and _kst.st_size == 0:
-                        # F-5: a creator that crashed between O_EXCL create
-                        # and write left an empty key file; after a grace
-                        # period for a live creator, unlink-and-recreate
-                        # it instead of bricking every later process.
+                    if _ >= 10 and _kst.st_size == 0 and _lock_fd is not None:
+                        # F-17: we hold the key lock, so no live creator is
+                        # between O_EXCL-create and write; an empty file
+                        # (same inode as first stat) is a crashed creator.
+                        # Unlink-and-recreate under the lock instead of
+                        # bricking every later process. Without flock
+                        # there is no safe handoff: never unlink.
                         try:
-                            if key_file.stat().st_size == 0:
+                            _now_st = key_file.stat()
+                            if (_now_st.st_dev, _now_st.st_ino) == (_kst.st_dev, _kst.st_ino) \
+                                    and _now_st.st_size == 0:
                                 key_file.unlink()
+                                _close_lock_fd(_lock_fd)
                                 continue
                         except OSError:
                             pass
                     time.sleep(0.02)
+                    _close_lock_fd(_lock_fd)
                     continue
                 try:
                     key = secrets.token_bytes(32)
@@ -847,11 +890,13 @@ def _load_wait_kind_key() -> bytes:
                         key_file.unlink()
                     except OSError:
                         pass
+                    _close_lock_fd(_lock_fd)
                     raise SwarmError(ErrorCode.E_CONTRACT,
                                      f"cannot create wait-kind key file {key_file}: {exc}") from exc
                 else:
                     os.close(fd)
                 _WAIT_KIND_KEY = key
+                _close_lock_fd(_lock_fd)
                 return key
             raise SwarmError(ErrorCode.E_CONTRACT,
                              f"wait-kind key file {key_file} stayed empty/invalid; refusing ephemeral per-process wait-kind key fallback")
@@ -932,6 +977,27 @@ def _require_mint_authority() -> None:
                          "SWARM_ATTESTATION_MINT_TOKEN does not match the configured signing key")
 
 
+def _envelope_is_dev_signed(env: Any) -> bool:
+    """True iff ``env``'s HMAC sig validates under the known public dev
+    key (F-9): such envelopes are forgeable offline by anyone and must
+    never satisfy evidence/gate guards, even when verify_envelope
+    (with the dev opt-in) would accept them."""
+    if not isinstance(env, dict):
+        return False
+    sig = env.get("sig")
+    if not isinstance(sig, str) or not sig.startswith("hmac:"):
+        return False
+    try:
+        from . import envelope
+        given = envelope._b64(sig[5:])
+        if given is None:
+            return False
+        expected = hmac.new(b"dev-insecure-key", envelope._canonical(env), hashlib.sha256).digest()
+        return hmac.compare_digest(expected, given)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _bounded_file_digest(path: Any) -> str | None:
     """Streaming sha256 of a regular file, bounded: non-regular files
     (/dev/zero, fifos, devices) and files over MAX_EVIDENCE_BYTES are
@@ -984,8 +1050,8 @@ def _mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None
     attempt = _norm_attempt(attempt)
     from . import envelope
 
-    if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
-        raise SwarmError(ErrorCode.E_POLICY, "evidence attestation mint requires a configured signing key (owner capability)")
+    if envelope.signing_config_error() is not None or not envelope.real_key_configured():
+        raise SwarmError(ErrorCode.E_POLICY, "evidence attestation mint requires a real configured signing key (owner capability); the public dev key never mints")
 
     if verifier_digest:
         if not _digest64(verifier_digest):
@@ -1053,7 +1119,7 @@ def evidence_attested(evidence: Any, entity_id: Any = None, *,
         try:
             from . import envelope
 
-            if not envelope.verify_envelope(env):
+            if not envelope.verify_envelope(env) or _envelope_is_dev_signed(env):
                 return False
         except Exception:  # noqa: BLE001
             return False
@@ -1082,8 +1148,8 @@ def _mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
         raise SwarmError(ErrorCode.E_INPUT, f"gate attestation names unknown gate/verdict {gate!r}/{verdict!r}")
     from . import envelope
 
-    if envelope.signing_config_error() is not None or not (envelope.real_key_configured() or envelope.insecure_dev_key()):
-        raise SwarmError(ErrorCode.E_POLICY, "gate attestation mint requires a configured signing key (owner capability)")
+    if envelope.signing_config_error() is not None or not envelope.real_key_configured():
+        raise SwarmError(ErrorCode.E_POLICY, "gate attestation mint requires a real configured signing key (owner capability); the public dev key never mints")
 
     payload: dict[str, Any] = {"gate": gate, "verdict": verdict}
     _dwb, _dstep = _entity_gate_binding(entity_id)
@@ -1186,7 +1252,7 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
     try:
         from . import envelope
 
-        if not envelope.verify_envelope(env):
+        if not envelope.verify_envelope(env) or _envelope_is_dev_signed(env):
             return False
     except Exception:  # noqa: BLE001 - a broken verifier attests nothing
         return False
@@ -1217,14 +1283,15 @@ def _wait_attested(ev: dict[str, Any], required: str) -> bool:
     att = proof.get("attempt", 0)
     if isinstance(att, bool) or not isinstance(att, int) or att < 0:
         return False
-    # An event carrying an attempt must match the proof's attempt.
+    # The event itself must carry attempt + episode and bind to the
+    # proof (F-15): a wait-kind edge event built without them accepts
+    # a harvested proof from any earlier episode/attempt, so absence
+    # attests nothing on the emit/validate path.
     ev_att = ev.get("attempt")
-    if ev_att is not None and ev_att != att:
+    if ev_att is None or ev_att != att:
         return False
-    # Bind to the current episode carried in the event (when present):
-    # a proof minted for an earlier waiting episode must not replay.
     ev_ep = ev.get("episode")
-    if ev_ep is not None and ev_ep != episode:
+    if ev_ep is None or ev_ep != episode:
         return False
     try:
         expected = _wait_kind_digest(entity.get("id"), ev.get("event"), required,
@@ -1380,7 +1447,7 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
                     graph_id: str | None = None, correlation_id: str | None = None,
                     phase_id: str | None = None,
                     guards: tuple[str, ...] | list[str] = (),
-                    gate_ref: str | None = None,
+                    gate_ref: Any = None,
                     evidence: Any = None,
                     wait_kind: str | None = None,
                     attempt: Any = None, episode: Any = None,

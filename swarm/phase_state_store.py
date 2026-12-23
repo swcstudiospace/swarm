@@ -525,7 +525,11 @@ class PhaseStateStore:
                         "raw put cannot plant/change holds; holds are owned "
                         "by transition_phase/apply_verdict", field="holds")
             return
-        if mapped is not None and _existing_stage == mapped:
+        if mapped is not None and _existing_stage == mapped \
+                and _existing_verdict not in (PhaseVerdict.UNVERIFIED, PhaseVerdict.NOT_RUN):
+            # F-11: pre-verdict rows (not_run@undiscussed,
+            # unverified@verification) are not verdict-parked — stage
+            # moves on them take the legal-edge path below.
             raise SwarmError(
                 ErrorCode.E_POLICY,
                 "stage of a verdict-parked row is bound to its verdict; "
@@ -826,15 +830,40 @@ class PhaseStateStore:
                 from . import loop_contract
 
                 last_ev: dict[str, Any] | None = None
+                _dead: list[str] = []
                 for entry_id, payload in entries:
-                    try:
-                        ev = loop_contract.emit_transition(**payload)
-                    except SwarmError:
-                        # Post-commit flush (F-6): the phase row is already
-                        # persisted and this entry stays pending for
-                        # redelivery; a guarded-payload/validation raise
-                        # must not surface as if the write failed.
-                        return last_ev
+                    ev = None
+                    _err: SwarmError | None = None
+                    for _try in range(3):  # F-16: bounded retries per entry
+                        try:
+                            ev = loop_contract.emit_transition(**payload)
+                            _err = None
+                            break
+                        except SwarmError as exc:
+                            _err = exc
+                    if _err is not None:
+                        # F-16: poison-pill quarantine — a permanently
+                        # failing entry is removed by pending id (later
+                        # entries still emit below), and the failure is
+                        # surfaced after the loop instead of blocking
+                        # this phase's events forever.
+                        _dead.append(str(_err))
+                        conn = self._conn()
+                        try:
+                            with _tx(conn):
+                                _cur, current = self._read_conn(conn, phase_id)
+                                remaining = self._parse_pending_entries(current)
+                                for _i, (_pid, _p) in enumerate(remaining):
+                                    if _pid is not None and _pid == entry_id:
+                                        del remaining[_i]
+                                        break
+                                conn.execute(
+                                    "UPDATE phase_state SET pending_emit_json=?"
+                                    " WHERE phase_id=?",
+                                    (self._dump_pending(remaining), phase_id))
+                        finally:
+                            conn.close()
+                        continue
                     if ev is None:
                         return last_ev
                     last_ev = ev
@@ -859,6 +888,12 @@ class PhaseStateStore:
                                 (self._dump_pending(remaining), phase_id))
                     finally:
                         conn.close()
+                if _dead:
+                    raise SwarmError(
+                        ErrorCode.E_CONTRACT,
+                        f"dead-lettered {len(_dead)} pending phase transition(s) "
+                        f"after bounded retries: {_dead[0]}",
+                        field="pending_emit")
                 return last_ev
         finally:
             if lock is not None:
@@ -944,7 +979,8 @@ class PhaseStateStore:
                     # the undiscussed default (``current`` above), and
                     # the legal-table/hold-exit checks apply from it.
                     from_state = _canonical_stage(current["stage"])
-                    if (from_state, target) not in LEGAL_TRANSITIONS:
+                    if existing is not None and not _from_transition \
+                            and (from_state, target) not in LEGAL_TRANSITIONS:
                         raise SwarmError(ErrorCode.E_CONTRACT,
                                          f"illegal transition {from_state} -> {target}", field="to_stage")
                     if from_state in ("blocked_hold", "conflict_hold") and not ruling_ref:

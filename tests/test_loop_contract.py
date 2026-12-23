@@ -130,7 +130,8 @@ def test_envelope_walk_every_transition_of_every_table():
                                "input_received": "input"}.get(row["event"]),
                     evidence=_wait_ev("walk", row["event"],
                                       {"deps_satisfied": "dependency",
-                                       "input_received": "input"}.get(row["event"])))
+                                       "input_received": "input"}.get(row["event"])),
+                    episode=1, attempt=0)
                 loop_contract.validate_event(ev, doc)
                 walked += 1
     assert walked > 100  # the four tables together carry well over 100 edges

@@ -76,10 +76,17 @@ def build_swarm_state(*, corr: str | None = None, root: str | Path | None = None
     # correlation's projection (legacy get() would then return it and
     # derived get() would treat it as no-scope). Return the view only.
     if corr is None or corr == "":
+        # F-10: same shape store.update returns (incl. error_partial /
+        # error_agg derivations), without persisting it to the fossil.
         data = {**extra, "version": "1.0", "correlation_id": corr,
                 "swarm_state": state,
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "progress": progress}
+        if state in ("FAILED", "ERROR") and extra.get("per_id_partial"):
+            data["error_partial"] = {"subagent_id": extra.get("subagent_id"),
+                                     "agg": extra.get("error_agg")}
+        if extra.get("error_agg"):
+            data["error_agg"] = extra["error_agg"]
     else:
         try:
             data = store.update(state, corr=corr, progress=progress, extra=extra)
@@ -99,6 +106,10 @@ def write_claude_state(data: dict[str, Any], *, root: str | Path | None = None) 
     cdir = claude_state_dir(Path(swarm_dir(root, create=True)).parent / ".claude")
     cdir.mkdir(parents=True, exist_ok=True)
     p = cdir / "swarm-state.json"
+    if "correlation_id" in data and not data["correlation_id"]:
+        # F-10: a no-scope view-only dict must never be persisted to the
+        # single fossil (direct build_swarm_state callers included).
+        return p
     write_text_atomic(p, json.dumps(data, indent=2) + "\n")
     return p
 
