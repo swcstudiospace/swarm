@@ -1586,9 +1586,19 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         for _ in range(4):
             redact_text(small)
         t_pieces = time.perf_counter() - started
-        started = time.perf_counter()
-        out = redact_text(big)
-        t_big = time.perf_counter() - started
+        # Take the minimum of several big runs (stopping as soon as one is
+        # within the limit): a single perf_counter sample can exceed 2x the
+        # 4-run pieces aggregate on scheduling/cache noise alone under host
+        # load, which false-failed correct linear scans (F-12). A quadratic
+        # scan is ~4x on every run, so the minimum still catches it.
+        t_big = float("inf")
+        out = ""
+        for _ in range(4):
+            started = time.perf_counter()
+            out = redact_text(big)
+            t_big = min(t_big, time.perf_counter() - started)
+            if t_big < t_pieces * 2:
+                break
         assert t_big < 3.0, (lead, unit, t_big)
         assert t_big < t_pieces * 2, (lead, unit, t_pieces, t_big)
         assert "hunter2" not in out, (lead, unit)

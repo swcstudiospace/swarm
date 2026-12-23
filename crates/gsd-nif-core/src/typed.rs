@@ -356,6 +356,10 @@ mod tests {
             // repeated key was already seen before the trailing comma.
             (r#"{"a":1,"a":2,}"#, "invalid json"),
             (r#"{"a":1,}"#, "invalid json"),
+            // Nested object / array trailing commas are likewise malformed (F-11).
+            (r#"{"a":{"b":1,"b":2,}}"#, "invalid json"),
+            (r#"{"a":{"b":1,}}"#, "invalid json"),
+            (r#"{"a":[1,]}"#, "invalid json"),
         ];
         for (input, needle) in cases {
             let err = VersionPayload::decode(input).expect_err("decode must reject");

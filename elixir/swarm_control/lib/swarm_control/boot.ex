@@ -75,27 +75,23 @@ defmodule SwarmControl.Boot do
   @doc """
   Decodes a native version handshake payload into the typed `version_payload` schema:
   `api` equals `swarm.nif.v1` and `crate` is a non-empty binary. String and atom keys are
-  both accepted, but the payload must have exactly those two keys (matching the Rust
-  `VersionPayload::decode` schema); extra, duplicate, or missing keys are a
+  both accepted. Extra keys are ignored, as `validate_version/1` has always accepted a
+  fuller handshake map carrying additional fields (forward compatibility); a missing
+  `api`/`crate`, or the same field present in both string and atom form, is a
   `:version_mismatch`.
   """
   @spec decode_version(term()) :: {:ok, version_payload()} | {:error, :version_mismatch}
   def decode_version(payload) when is_map(payload) do
-    normalized_keys =
-      Enum.map(Map.keys(payload), fn
-        "api" -> :api
-        :api -> :api
-        "crate" -> :crate
-        :crate -> :crate
-        _other -> :unknown
-      end)
+    keys = Map.keys(payload)
+    api_count = Enum.count(keys, &(&1 in ["api", :api]))
+    crate_count = Enum.count(keys, &(&1 in ["crate", :crate]))
 
     # Exactly one `api` and one `crate` key (string or atom form for each);
-    # any unknown key (collapsing to :unknown), duplicate normalized key, or
-    # missing key changes the sorted list or its length and is rejected here,
-    # before any value lookup — so the fetch below never has to choose between
-    # a string-keyed and an atom-keyed duplicate.
-    if map_size(payload) == 2 and Enum.sort(normalized_keys) == [:api, :crate] do
+    # additional keys are ignored, but a missing field or a field present in
+    # both forms is rejected here, before any value lookup — so the fetch
+    # below never has to choose between a string-keyed and an atom-keyed
+    # duplicate.
+    if api_count == 1 and crate_count == 1 do
       with {:ok, api} <- fetch_single(payload, "api", :api),
            {:ok, crate} <- fetch_single(payload, "crate", :crate) do
         if api == @api_version and is_binary(crate) and String.trim(crate) != "" do

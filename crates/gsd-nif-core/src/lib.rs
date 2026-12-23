@@ -275,7 +275,14 @@ fn duplicate_json_key(input: &str) -> Option<String> {
                         self.i += 1;
                         self.value()?;
                         match self.peek() {
-                            Some(b',') => { self.i += 1; }
+                            // A comma must be followed by another member: looping
+                            // back to parse a key (a '"' string) is what rejects a
+                            // trailing comma as malformed instead of treating the
+                            // '}' as the initial empty-object end above.
+                            Some(b',') => {
+                                self.i += 1;
+                                if self.peek() != Some(b'"') { return Err(ScanError::Malformed); }
+                            }
                             Some(b'}') => { self.i += 1; return Ok(()); }
                             _ => return Err(ScanError::Malformed),
                         }

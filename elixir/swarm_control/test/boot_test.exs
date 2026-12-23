@@ -38,7 +38,6 @@ defmodule SwarmControl.BootTest do
       %{"api" => "swarm.nif.v1", "crate" => ""},
       %{"api" => "swarm.nif.v1", "crate" => "   "},
       %{"crate" => "1.0.0"},
-      %{"api" => "swarm.nif.v1", "crate" => "1", "extra" => true},
       "not a map"
     ]
 
@@ -54,8 +53,15 @@ defmodule SwarmControl.BootTest do
   test "decode_version/1 returns the typed handshake schema" do
     assert Boot.decode_version(@valid_version) == {:ok, %{api: "swarm.nif.v1", crate: "0.1.0"}}
     assert Boot.decode_version(%{api: "swarm.nif.v1", crate: "9.9.9"}) == {:ok, %{api: "swarm.nif.v1", crate: "9.9.9"}}
+    # Extra keys are ignored, as validate_version/1 historically accepted a
+    # fuller handshake map carrying additional fields (F-13).
+    assert Boot.decode_version(%{"api" => "swarm.nif.v1", "crate" => "1", "extra" => true}) == {:ok, %{api: "swarm.nif.v1", crate: "1"}}
+    assert Boot.decode_version(%{api: "swarm.nif.v1", crate: "1", extra: true}) == {:ok, %{api: "swarm.nif.v1", crate: "1"}}
+    assert Boot.decode_version(%{"api" => "swarm.nif.v1", "crate" => "1", "extra" => 1, "other" => 2}) == {:ok, %{api: "swarm.nif.v1", crate: "1"}}
+    assert Boot.validate_version(%{"api" => "swarm.nif.v1", "crate" => "1", "extra" => true}) == :ok
+    assert Boot.validate(port: 4041, token: "t", version_payload: %{"api" => "swarm.nif.v1", "crate" => "1", "extra" => true}) == :ok
 
-    for bad <- [nil, %{}, %{"api" => "v0", "crate" => "1"}, %{"api" => "swarm.nif.v1", "crate" => "  "}, %{"api" => "swarm.nif.v1", "crate" => "1", "extra" => true}, %{api: "swarm.nif.v1", crate: "1", extra: true}, %{"api" => "swarm.nif.v1", api: "swarm.nif.v1", "crate" => "1"}, %{"api" => "swarm.nif.v1", api: "evil", "crate" => "1"}, %{"api" => "swarm.nif.v1", "crate" => "1", "extra" => 1, "other" => 2}, "not a map"] do
+    for bad <- [nil, %{}, %{"api" => "v0", "crate" => "1"}, %{"api" => "swarm.nif.v1", "crate" => "  "}, %{"api" => "swarm.nif.v1", api: "swarm.nif.v1", "crate" => "1"}, %{"api" => "swarm.nif.v1", api: "evil", "crate" => "1"}, "not a map"] do
       assert Boot.decode_version(bad) == {:error, :version_mismatch}
       assert Boot.validate_version(bad) == {:error, :version_mismatch}
     end
