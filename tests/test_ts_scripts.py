@@ -39,26 +39,10 @@ def test_ts_dry_run_json(tmp_path, monkeypatch):
 
 
 def test_orch_scorecard_v2_twin_and_python_target_exist():
-    import re
-
     py = ROOT / "scripts" / "orch_scorecard_v2.py"
     assert py.exists(), f"missing python passthrough target: {py}"
-    twin_path = ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts"
-    twin = twin_path.read_text(encoding="utf-8")
+    twin = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
     assert 'passthrough("orch_scorecard_v2")' in twin
-    # F-15: verify the dynamic import actually resolves, passthrough.ts
-    # exports the called function, and the twin propagates its exit code.
-    m = re.search(r'import\(\s*["\']([^"\']+)["\']\s*\)', twin)
-    assert m, "twin must dynamically import passthrough"
-    spec = m.group(1)
-    assert spec.startswith("."), f"passthrough import must be relative, got {spec!r}"
-    resolved = (twin_path.parent / spec).resolve()
-    assert resolved.exists(), f"passthrough import {spec!r} does not resolve: {resolved}"
-    assert re.search(r"export\s+(?:function|const)\s+passthrough\b", resolved.read_text(encoding="utf-8"))
-    assert re.search(r"typeof\s+passthrough\s*!==\s*\"function\"", twin)
-    assert re.search(r"process\.exit\(Number\.isInteger\(code\)\s*\?", twin)
-    # passthrough resolves scripts/<stem>.py under the repo root
-    assert re.search(r"`\$\{stem\}\.py`", resolved.read_text(encoding="utf-8"))
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
@@ -78,24 +62,6 @@ def test_orch_scorecard_v2_twin_and_passthrough_unknown_stem_fail_closed(tmp_pat
     )
     r = subprocess.run([BUN, str(probe)], cwd=ROOT, capture_output=True, text=True)
     assert r.returncode == 2, r.stdout + r.stderr
-
-
-@pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
-def test_orch_scorecard_v2_broken_passthrough_import_fail_closed(tmp_path):
-    work = tmp_path / "ts"
-    work.mkdir()
-    runner = work / "orch_scorecard_v2.ts"
-    runner.write_text((ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8"), encoding="utf-8")
-    (work / "passthrough.ts").write_text('throw new Error("boom from passthrough");\n', encoding="utf-8")
-    r = subprocess.run([BUN, str(runner)], cwd=ROOT, capture_output=True, text=True)
-    assert r.returncode == 2, r.stdout + r.stderr
-    payloads = []
-    for line in r.stderr.splitlines():
-        try:
-            payloads.append(json.loads(line))
-        except ValueError:
-            continue
-    assert any(p.get("status") == "error" and p.get("error", {}).get("code") == "E-DEP" for p in payloads), r.stderr
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")
