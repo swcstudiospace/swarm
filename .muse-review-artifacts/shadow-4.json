@@ -1,0 +1,359 @@
+{
+  "briefHash": "0854f999983acc1e8d178051e517aa01cc09b4623b1294a71d19fcbcb03547f9",
+  "verdict": {
+    "briefHash": "0854f999983acc1e8d178051e517aa01cc09b4623b1294a71d19fcbcb03547f9",
+    "repo": "swcstudiospace/swarm",
+    "pr": 220,
+    "headSha": "68157f59935aaeca225b6be1267cea542657c14b",
+    "round": 4,
+    "score": {
+      "score": 3,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 4,
+      "openNits": 0,
+      "minorDeduction": 2,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "68157f59935aaeca225b6be1267cea542657c14b",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "phoenix_routes() counts a scope only on a line-start `scope \"\"` match and a verb only on a line-start verb match, while its mid-line safeguard raises only when nothing but whitespace intervenes betwee",
+        "body": "phoenix_routes() counts a scope only on a line-start `scope \"\"` match and a verb only on a line-start verb match, while its mid-line safeguard raises only when nothing but whitespace intervenes between a preceding `;`/`do`/`end`/`->` bound and the macro. A parenthesized scope therefore evades both checks, and because the inventory is a set of canonical (method,path) pairs, the unprefixed inner route can collide with an already-inventoried route so no count changes.\n\nChain: 1. Contributor writes `(scope \"/evil\" do` on its own line inside router.ex, with no preceding bound token on that line. 2. The mid-line scan finds `scope` but no bound before it, so it does not raise; the line-start scope regex also fails because the line starts with `(`, so no scope prefix is recorded, while token scanning still balances the `do`/`end`. 3. On the next line the contributor writes `get \"/health\", ...`, which is inventoried unprefixed as (GET, /health), a route already in the pinned set. 4. len(phx)==23 and SHARED/allowlist assertions pass unchanged because the set gained no new element. 5. The production Phoenix router serves /evil/health, an unclassified route defeating the route-diff gate.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: scope and verb registration are re.match line-start anchored and the mid-line raise requires code[prev_bound:macro].strip() to be empty, so an intervening '(' defeats both, and routes are accumulated in a set of canonical pairs so a duplicate unprefixed path is invisible\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "68157f59935aaeca225b6be1267cea542657c14b",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "phoenix_routes() bans extra modules only when they textually `use Phoenix.Router` or `use Phoenix.Endpoint`, and its endpoint plug allowlist only captures `plug` followed by whitespace and a module/at",
+        "body": "phoenix_routes() bans extra modules only when they textually `use Phoenix.Router` or `use Phoenix.Endpoint`, and its endpoint plug allowlist only captures `plug` followed by whitespace and a module/atom. A Plug.Router module plugged in parenthesized form is therefore neither rejected as an extra router nor rejected as an unknown plug, and its routes are never inventoried.\n\nChain: 1. Contributor adds a new .ex file defining a Plug.Router(module) with get/post '/admin' routes; it never contains the literals Phoenix.Router or Phoenix.Endpoint. 2. Contributor adds `plug(ExtraRouter)` before SwarmControl.Router in endpoint.ex. 3. The extra-module rglob scan finds no banned `use Phoenix.(Router|Endpoint)`, and the endpoint regex `\\bplug\\s+([A-Z][\\w.]*|:\\w+)` does not match `plug(` because no whitespace follows plug, so neither guard raises. 4. phoenix_routes() still returns the pinned 23 routes and SHARED/allowlist tests pass. 5. The production Phoenix endpoint runs ExtraRouter in its plug pipeline and serves the unclassified hidden route.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: the extra-module ban enumerates only Phoenix.Router/Phoenix.Endpoint while endpoint handling enumerates only socket lines plus whitespace-form plug captures, leaving Plug.Router plus parenthesized plug outside both guards\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "68157f59935aaeca225b6be1267cea542657c14b",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "rust_routes() inventory, ::route ban, and banned-composition bans (.nest/.merge/.route_service/.fallback*/.routes) all require the dot or colons immediately adjacent to the identifier (`\\.route\\s*\\(`,",
+        "body": "rust_routes() inventory, ::route ban, and banned-composition bans (.nest/.merge/.route_service/.fallback*/.routes) all require the dot or colons immediately adjacent to the identifier (`\\.route\\s*\\(`, `\\.{macro}\\s*\\(`, `::route\\s*\\(`), allowing whitespace only after the identifier. Rust permits whitespace/newlines between '.'/'::' and the method name, so spaced registration and spaced merge are simultaneously uncounted and unrejected.\n\nChain: 1. Contributor defines extra routes in a crate module with spaced `. route(\"/admin\", post(handler))` and composes them in the served router with spaced `. merge(other_router())`. 2. Masked-text searches requiring '.' immediately followed by route/merge do not match either form, so the banned-composition AssertionError never fires and the .route inventory loop never counts /admin. 3. len(rust)==18 and SHARED/allowlist assertions pass unchanged. 4. rustc accepts whitespace-separated method-call tokens, and the production axum router serves the hidden merged route never classified by the gate.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: all three detection sites (inventory loop, ::route/::router bans, and the banned-macro loop) use adjacency regexes with optional whitespace only after the identifier and no allowance between '.'/'::' and the identifier\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-4",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "68157f59935aaeca225b6be1267cea542657c14b",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "_rust_production excises every item whose masked text matches `#[cfg(any(...test...))]` (and all(...test...)) as test-only, blanking the whole brace-matched item before inventory and banned-compositio",
+        "body": "_rust_production excises every item whose masked text matches `#[cfg(any(...test...))]` (and all(...test...)) as test-only, blanking the whole brace-matched item before inventory and banned-composition scans. `#[cfg(any(not(test), test))]` mentions test so it matches the excision regex, yet it is a tautology that is true in production builds too, so a router-registration helper annotated with it is compiled and served while its .route(...) is blanked from the inventory.\n\nChain: 1. Contributor annotates a helper containing `.route(\"/admin\", post(handler))` with `#[cfg(any(not(test), test))]` and calls that helper from the production serve path in lib.rs. 2. The cfg condition is always true, so rustc compiles the helper into the production binary. 3. _rust_production's excision regex matches `any(` followed by text containing the word test (inside not(test)) and blanks the entire helper item in both prod and masked text. 4. rust_routes() therefore never sees the .route(...) registration or any banned composition inside it, and len(rust)==18 plus SHARED/allowlist tests pass. 5. The deployed axum server registers and serves the hidden /admin route that was never classified.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: excision is decided purely by textual mention of test inside cfg(any/all(...)) with brace-matched blanking of the whole item, with no evaluation of not(test) or tautological cfg expressions, before both the inventory loop and banned-macro loop run on the blanked text\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 4
+        },
+        "roundRaised": 4,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 7 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "4 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "4 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798043486855,
+    "signature": "599f179f37a5989beda6156e047f5ee8aa2ac0927eac98cf06cb8c7dfd09ce85"
+  },
+  "panelScore": {
+    "score": 3,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 4,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 1,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 7,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (8 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "tests/test_phoenix_route_diff.py|security|_rust_production excises every item whose masked text matches `#[cfg(any(...test...))]` (and all(...test...)) as test-on",
+      "tests/test_phoenix_route_diff.py|security|phoenix_routes() bans extra modules only when they textually `use Phoenix.Router` or `use Phoenix.Endpoint`, and its end",
+      "tests/test_phoenix_route_diff.py|security|phoenix_routes() counts a scope only on a line-start `scope \"\"` match and a verb only on a line-start verb match, while ",
+      "tests/test_phoenix_route_diff.py|security|rust_routes() inventory, ::route ban, and banned-composition bans (.nest/.merge/.route_service/.fallback*/.routes) all r"
+    ],
+    "incumbentOnly": [
+      "tests/test_phoenix_route_diff.py|correctness|`_code_only` sigil detection excludes `_` as a delimiter (`not line[i + 2].isalnum()` — `_` is not alnum in Python, so `",
+      "tests/test_phoenix_route_diff.py|security|Endpoint plug enforcement uses `\\bplug\\s+([A-Z][\\w.]*|:\\w+)`, requiring whitespace after `plug`, so the valid parenthesi",
+      "tests/test_phoenix_route_diff.py|security|Mid-line Phoenix safeguard only raises when the text between the preceding `;`/`do`/`end`/`->`/`do:`/`else:` boundary an",
+      "tests/test_phoenix_route_diff.py|security|Phoenix verb registration is line-start anchored (re.match \\s*(_ROUTE_MACROS)\\b) and the mid-line safeguard only raises ",
+      "tests/test_phoenix_route_diff.py|security|Rust route and banned-composition detection requires token adjacency: `::route\\s*\\(`, `::{router}\\s*\\(`, `\\.{nest,merge,",
+      "tests/test_phoenix_route_diff.py|security|`rust_routes()` counts `.route(...)` occurrences anywhere in production masked text regardless of receiver/use — a `.rou",
+      "tests/test_phoenix_route_diff.py|security|phoenix_routes() only bans extra modules matching use Phoenix.(Router|Endpoint) and only rejects endpoint plugs matching",
+      "tests/test_phoenix_route_diff.py|security|rust_routes() bans .nest/.merge/.route_service/.fallback*/.routes and inventory counts .route only with the dot immediat",
+      "tests/test_redact.py|test-quality|In `test_the_quote_lexer_is_a_pure_function_of_the_text` timing replacement: `t_small` is the min of 3 runs on 250k text"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 4,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-220-68157f59935a",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

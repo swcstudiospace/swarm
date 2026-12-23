@@ -42,6 +42,10 @@ _UNPARSED_ROUTE_MACROS = ("resources", "forward", "match")
 
 
 _SIGIL_PAIRED = {"(": ")", "[": "]", "{": "}", "<": ">"}
+# Legal Elixir sigil delimiters only (paired brackets plus / | " ' _ #): any
+# other `~<letter><punct>` in code (e.g. `~x,...`, `a ~b c`) is not a sigil
+# and must not mask following do/end/verb tokens.
+_SIGIL_DELIMS = set(_SIGIL_PAIRED) | set("/|\"'_#")
 
 
 def _code_only(line: str, state: dict | None = None) -> str:
@@ -122,10 +126,9 @@ def _code_only(line: str, state: dict | None = None) -> str:
         if (
             ch == "~"
             and i + 2 < n
-            and line[i + 1].isascii()
-            and line[i + 1].isalpha()
-            and not line[i + 2].isalnum()
-            and not line[i + 2].isspace()
+            and line[i + 1] in "cCrRsSwW"
+            and line[i + 2] in _SIGIL_DELIMS
+            and not (i > 0 and (line[i - 1].isalnum() or line[i - 1] in "_@"))
         ):
             delim = line[i + 2]
             if delim in _SIGIL_PAIRED:
@@ -169,7 +172,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
         _bounds = [m.end() for m in re.finditer(r";|\bdo\s*:|\belse\s*:|->|\b(?:do|end)\b", code)]
         for _m in re.finditer(rf"\b(scope|{_ROUTE_MACROS}|{'|'.join(_UNPARSED_ROUTE_MACROS)})\b", code):
             _prev = [b for b in _bounds if b <= _m.start()]
-            if _prev and not code[_prev[-1] : _m.start()].strip():
+            if _prev:
                 raise AssertionError(f"unparsed mid-line Phoenix route/scope macro (put it on its own line so it can be inventoried): {raw.strip()}")
         tokens = [
             t.group(1)
@@ -246,14 +249,14 @@ def phoenix_routes() -> set[tuple[str, str]]:
             continue
         extra_state: dict = {}
         for raw in extra.read_text().splitlines():
-            if re.search(r"\buse\s+Phoenix\.(Router|Endpoint)\b", _code_only(raw, extra_state)):
+            if re.search(r"\buse\s+(?:Phoenix\s*\.\s*(?:Router|Endpoint)|Plug\s*\.\s*Router)\b", _code_only(raw, extra_state)):
                 raise AssertionError(f"unparsed Phoenix router/endpoint module {extra} serves routes outside router.ex/endpoint.ex: {raw.strip()}")
     endpoint_state: dict = {}
     for raw in ENDPOINT.read_text().splitlines():
         code = _code_only(raw, endpoint_state)
         if re.search(r'\bsocket\s+""', code):
             routes.add(("WS", _canon(_extract_quoted(raw))))
-        for plug in re.finditer(r"\bplug\s+([A-Z][\w.]*|:\w+)", code):
+        for plug in re.finditer(r"\bplug\s*\(?\s*([A-Z][\w.]*|:\w+)", code):
             if plug.group(1) not in ("Plug.RequestId", "SwarmControl.Router"):
                 raise AssertionError(f"unparsed plug {plug.group(1)!r} in endpoint.ex serves routes outside router.ex: {raw.strip()}")
     return routes
@@ -403,15 +406,46 @@ def rust_routes() -> set[tuple[str, str]]:
         masked_parts.append(_rust_production(text, _rust_masked(text))[1])
     prod = "\n".join(prod_parts)
     masked = "\n".join(masked_parts)
-    if re.search(r"::route\s*\(", masked):
+    if re.search(r"::\s*route\s*\(", masked):
         raise AssertionError("unparsed axum Router::route(...) registration hides routes from this inventory; use .route(...)")
-    if re.search(r"::router\s*\(", masked):
+    if re.search(r"::\s*router\s*\(", masked):
         raise AssertionError("unparsed axum ::router(...) construction hides routes from this inventory; register them with .route(...) in a scanned crate source file")
     for macro in ("nest", "nest_service", "route_service", "fallback_service", "fallback", "merge", "routes"):
-        if re.search(rf"\.{macro}\s*\(", masked):
+        if re.search(rf"\.\s*{macro}\s*\(", masked):
             raise AssertionError(f"unparsed axum .{macro}(...) registration hides routes from this inventory")
+    # Tie the inventory to the value actually served: main.rs passes
+    # `<fn>(...)` to axum::serve; only `.route` calls inside that fn, on a
+    # chain rooted at `Router::new()` (or a var assigned from it), count.
+    # Any other production `.route` (decoy/unrelated receiver) or an
+    # iterator/`extend` build inside the served fn fails loudly instead.
+    _main_idx = next((i for i, p in enumerate(files) if p.name == "main.rs"), None)
+    _serve = re.search(r"axum\s*::\s*serve\s*\(", masked_parts[_main_idx]) if _main_idx is not None else None
+    _served = re.search(r"\b([A-Za-z_]\w*)\s*\(", masked_parts[_main_idx][_serve.end() :]) if _serve else None
+    if not _served:
+        raise AssertionError("Rust route inventory: could not find the builder passed to axum::serve in main.rs")
+    _fn = re.search(rf"\bfn\s+{re.escape(_served.group(1))}\s*\(", masked)
+    _brace = masked.find("{", _fn.end()) if _fn else -1
+    if _brace < 0:
+        raise AssertionError(f"Rust route inventory: served builder {_served.group(1)!r} has no body to inventory")
+    _depth, _body_end = 0, len(masked)
+    for _i in range(_brace, len(masked)):
+        _depth += (masked[_i] == "{") - (masked[_i] == "}")
+        if _depth == 0:
+            _body_end = _i + 1
+            break
+    _body = masked[_brace:_body_end]
+    if re.search(r"\.\s*(extend|collect|into_iter)\s*\(", _body):
+        raise AssertionError(f"Rust route inventory: served builder {_served.group(1)!r} builds routes via extend/collect/into_iter, which this inventory cannot tie to literal .route(...) calls")
+    _roots = re.findall(r"([A-Za-z_]\w*)\s*=\s*(?:[A-Za-z_]\w*\s*::\s*)*Router\s*::\s*new\s*\(\s*\)", _body)
+    if not _roots:
+        raise AssertionError(f"Rust route inventory: served builder {_served.group(1)!r} never roots a Router::new() chain to inventory")
     routes: set[tuple[str, str]] = set()
-    for m in re.finditer(r"\.route\s*\(", masked):
+    for m in re.finditer(r"\.\s*route\s*\(", masked):
+        if not (_brace <= m.start() < _body_end):
+            raise AssertionError("Rust .route(...) outside the builder passed to axum::serve is not inventoried (decoy/unserved route); register it in the served builder chain")
+        _seg = masked[max(masked.rfind(";", _brace, m.start()), masked.rfind("{", _brace, m.start()), masked.rfind("}", _brace, m.start())) + 1 : m.start()]
+        if not (re.search(r"Router\s*::\s*new\s*\(", _seg) or any(re.search(rf"\b{re.escape(v)}\b", _seg) for v in _roots)):
+            raise AssertionError(f"Rust .route(...) not chained from Router::new()/served variable in {_served.group(1)!r} cannot be inventoried as a served route: {_seg.strip()[-80:]!r}")
         args = _balanced_args(prod, m.end() - 1)
         masked_args = masked[m.end() - 1 + 1 : m.end() - 1 + 1 + len(args)]
         path = re.match(r'\s*(?:[bc]?"((?:\\.|[^"\\])*)"|(?:br|cr|r)(#+)"(.*?)\"\2|(?:br|cr|r)"([^"]*)")\s*,', args, re.S)
