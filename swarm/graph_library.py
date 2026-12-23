@@ -426,7 +426,9 @@ def _deferred_message(operation: str) -> str:
     return (
         f"Substrate prior-graph {operation} is deferred (DECISION-D04/D10, "
         "UNKNOWN-02: external Substrate repo not in workspace): fall back to "
-        "the local archive via read_archive/find_template, or inject "
+        "the local archive via read_archive through the strict bounded seam "
+        "(FixturePriorGraphTransport/PriorGraphClient, with a validated "
+        "PriorGraphSimilarityRequest for similarity), or inject "
         "FixturePriorGraphTransport for tests"
     )
 

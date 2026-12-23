@@ -93,6 +93,11 @@ def test_deferred_transport_raises_typed_e_dep():
         assert excinfo.value.code == ErrorCode.E_DEP
         assert "DECISION-D04/D10" in str(excinfo.value)
         assert "UNKNOWN-02" in str(excinfo.value)
+        # Guidance must funnel untrusted input through the strict bounded
+        # seam (typed E-INPUT), never the unbounded legacy path.
+        assert "find_template" not in str(excinfo.value)
+        assert "PriorGraphSimilarityRequest" in str(excinfo.value)
+        assert "FixturePriorGraphTransport" in str(excinfo.value)
 
 
 def test_malformed_fixture_records_refused_loudly():
