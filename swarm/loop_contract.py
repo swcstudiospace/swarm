@@ -938,6 +938,8 @@ def _mint_wait_kind_proof(entity_id: Any, event: Any, wait_kind: Any, *,
     waiting *episode*, attempt, issue time and a nonce, so a proof
     harvested from runlog/recent_events cannot replay into a later
     waiting episode. Verifier-side freshness is in :func:`_wait_attested`."""
+    if os.environ.get("SWARM_SIGNING_KEY"):
+        _require_mint_authority()
     iat = time.time() if issued_at is None else float(issued_at)
     n = nonce or secrets.token_hex(16)
     ep = episode
@@ -1400,6 +1402,17 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
          if r["from"] == frm and r["to"] == to and r["event"] == effective_event),
         None,
     )
+    if effective_event is None and kind == "event-transitions":
+        _amb_guards = {r["guard"] for r in _normalised_edges(entry)
+                       if r["from"] == frm and r["to"] == to and r["guard"]}
+        if _amb_guards:
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"loop transition {frm!r} -> {to!r} in {ev['table']} has multiple "
+                f"events and a guarded edge; an explicit event is required "
+                f"(guard {sorted(_amb_guards)[0]!r})",
+                table=str(ev["table"]), guard=sorted(_amb_guards)[0],
+            )
     if edge_guard == "workbook.evidence-required":
         # Direct content check, not evaluate_guard(state=to): the guard's
         # state shortcut must never pass a guarded edge (e.g. ->evidence-
@@ -1490,15 +1503,19 @@ def emit_transition(*, table: str, entity_kind: str, entity_id: str,
         _dropped += 1
         raise SwarmError(ErrorCode.E_CONTRACT,
                          f"loop transition validation failed unexpectedly: {exc}", table=table) from exc
-    _RING.append(ev)
-    _record_applied(ev)
     try:
         if _sink is None:
             _default_sink(ev, root=root, state_dir=state_dir)
         else:
             _sink(ev)
-    except Exception:  # noqa: BLE001 - fail-open by contract
+    except Exception as exc:  # noqa: BLE001
         _dropped += 1
+        if guards or table in ("swarm.lifecycle", "swarm.workbook"):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"loop transition sink failed for {table}: {exc}", table=table) from exc
+        return None
+    _RING.append(ev)
+    _record_applied(ev)
     return ev
 
 

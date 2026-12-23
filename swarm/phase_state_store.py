@@ -153,7 +153,7 @@ _PAYLOAD_FIELDS = frozenset({"holds", "awaiting", "debt"})
 #: (F4): parking there manufactures a terminal verdict row with only
 #: format-level guard checks; the legal predecessor edge must be taken
 #: through apply_verdict/transition_phase instead.
-_FRESH_PUT_REST_STAGES = frozenset(_STAGE_TO_VERDICT)
+_FRESH_PUT_REST_STAGES = frozenset(_STAGE_TO_VERDICT) | {"verification", "executing"}
 _FRESH_PUT_REST_VERDICTS = _REST_VERDICTS
 
 #: Stages that park a row mid-hold (intermediate, not verdict-as-state):
@@ -842,27 +842,11 @@ class PhaseStateStore:
                         except SwarmError as exc:
                             _err = exc
                     if _err is not None:
-                        # F-16: poison-pill quarantine — a permanently
-                        # failing entry is removed by pending id (later
-                        # entries still emit below), and the failure is
-                        # surfaced after the loop instead of blocking
-                        # this phase's events forever.
+                        # Keep the entry pending: the row already committed,
+                        # so dead-lettering/raising would lose the audit
+                        # event while the state change stands. The entry
+                        # stays for redelivery; later entries still emit.
                         _dead.append(str(_err))
-                        conn = self._conn()
-                        try:
-                            with _tx(conn):
-                                _cur, current = self._read_conn(conn, phase_id)
-                                remaining = self._parse_pending_entries(current)
-                                for _i, (_pid, _p) in enumerate(remaining):
-                                    if _pid is not None and _pid == entry_id:
-                                        del remaining[_i]
-                                        break
-                                conn.execute(
-                                    "UPDATE phase_state SET pending_emit_json=?"
-                                    " WHERE phase_id=?",
-                                    (self._dump_pending(remaining), phase_id))
-                        finally:
-                            conn.close()
                         continue
                     if ev is None:
                         return last_ev
@@ -888,12 +872,6 @@ class PhaseStateStore:
                                 (self._dump_pending(remaining), phase_id))
                     finally:
                         conn.close()
-                if _dead:
-                    raise SwarmError(
-                        ErrorCode.E_CONTRACT,
-                        f"dead-lettered {len(_dead)} pending phase transition(s) "
-                        f"after bounded retries: {_dead[0]}",
-                        field="pending_emit")
                 return last_ev
         finally:
             if lock is not None:
@@ -979,8 +957,8 @@ class PhaseStateStore:
                     # the undiscussed default (``current`` above), and
                     # the legal-table/hold-exit checks apply from it.
                     from_state = _canonical_stage(current["stage"])
-                    if existing is not None and not _from_transition \
-                            and (from_state, target) not in LEGAL_TRANSITIONS:
+                    if (from_state, target) not in LEGAL_TRANSITIONS \
+                            and not (existing is None and from_state == target):
                         raise SwarmError(ErrorCode.E_CONTRACT,
                                          f"illegal transition {from_state} -> {target}", field="to_stage")
                     if from_state in ("blocked_hold", "conflict_hold") and not ruling_ref:
@@ -1071,6 +1049,15 @@ class PhaseStateStore:
         value = _resolved.value if _resolved is not None else current["verdict"]
         candidate = dict(current)
         candidate.update(fields)
+        # Mirror apply_verdict fresh-write stripping: unsupplied verdict
+        # payload never inherits the stored row, so redelivery binds
+        # identically (stored empty-but-required payloads fail guards).
+        if "debt" not in fields:
+            candidate["debt"] = []
+        if "awaiting" not in fields:
+            candidate["awaiting"] = None
+        if "holds" not in fields:
+            candidate["holds"] = []
         if evidence_digest is not None:
             ev = dict(candidate.get("evidence") or {})
             ev["verifier_digest"] = evidence_digest

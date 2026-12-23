@@ -38,11 +38,32 @@ def test_ts_dry_run_json(tmp_path, monkeypatch):
         assert "agent" in data and "script" in data
 
 
-def test_orch_scorecard_v2_twin_and_python_target_exist():
+def test_orch_scorecard_v2_twin_and_python_target_exist(tmp_path):
     py = ROOT / "scripts" / "orch_scorecard_v2.py"
     assert py.exists(), f"missing python passthrough target: {py}"
     twin = (ROOT / "scripts" / "ts" / "orch_scorecard_v2.ts").read_text(encoding="utf-8")
     assert 'passthrough("orch_scorecard_v2")' in twin
+    # Bun-less verification (F-28): the stem the twin passes must resolve
+    # (by passthrough.ts's own ROOT/scripts/<stem>.py rule, relative to
+    # passthrough.ts) to the python target, passthrough must forward
+    # argv and return the child's exit status, and the target itself
+    # must answer --dry-run --json successfully.
+    marker = 'passthrough("'
+    stem = twin[twin.index(marker) + len(marker):].split('"', 1)[0]
+    assert stem == "orch_scorecard_v2"
+    passthrough_src = (ROOT / "scripts" / "ts" / "passthrough.ts").read_text(encoding="utf-8")
+    assert 'spawnSync("python3", [py, ...argv]' in passthrough_src
+    assert "return r.status ?? 2" in passthrough_src
+    resolved = ROOT / "scripts" / f"{stem}.py"
+    assert resolved == py and resolved.exists()
+    assert not (ROOT / "scripts" / "no_such_stem_xyz.py").exists()
+    python3 = shutil.which("python3") or "python3"
+    r = subprocess.run(
+        [python3, str(resolved), "--dry-run", "--json"], cwd=ROOT, capture_output=True, text=True,
+        env={**os.environ, "SWARM_DIR": str(tmp_path / ".swarm")},
+    )
+    assert r.returncode == 0, f"rc={r.returncode}\n{r.stderr[-800:]}\n{r.stdout[-400:]}"
+    assert json.loads(r.stdout)["status"] == "ok"
 
 
 @pytest.mark.skipif(not HAS_BUN, reason="bun not installed")

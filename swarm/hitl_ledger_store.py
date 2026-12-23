@@ -579,6 +579,26 @@ class HitlLedgerStore:
     def _check_anchor_locked(self, records: list[HitlRecord]) -> None:
         genesis_present = self._check_genesis_marker_locked()
         anchor = self._anchor_path
+        # Monotonic high-water (F-22): highest MACed seq ever anchored.
+        # Restoring an old .head verbatim + truncated JSONL leaves seq
+        # below this mark and is rejected even though that anchor is
+        # itself MAC-valid. Missing mark (pre-upgrade stores) reads 0.
+        _hw_seq = 0
+        _hw_path = Path(f"{anchor}.highwater")
+        if _hw_path.is_file():
+            try:
+                _hw_obj = json.loads(_hw_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HitlStoreCorruptError(f"{_hw_path}: unreadable high-water anchor ({exc})") from exc
+            _hw_mac = _hw_obj.get("mac") if isinstance(_hw_obj, dict) else None
+            if (
+                not isinstance(_hw_obj, dict) or set(_hw_obj) != {"seq", "head", "mac"}
+                or type(_hw_obj.get("seq")) is not int or _hw_obj.get("seq", -1) < 0
+                or not _is_hex_digest(_hw_obj.get("head")) or not _is_hex_digest(_hw_mac)
+                or not hmac.compare_digest(_hw_mac, self._head_mac(_hw_obj["seq"], _hw_obj["head"]))
+            ):
+                raise HitlStoreCorruptError(f"{_hw_path}: invalid high-water anchor (tampered?)")
+            _hw_seq = _hw_obj["seq"]
         if records and not genesis_present:
             raise HitlStoreCorruptError(f"{self.path}: genesis marker missing for a non-empty "
                 "chain (deleted genesis sidecar; truncation/rollback?)")
@@ -594,6 +614,7 @@ class HitlLedgerStore:
             if (
                 not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}
                 or obj.get("seq") != len(records) or obj.get("head") != records[-1].hash
+                or _hw_seq > len(records)
                 or not _is_hex_digest(mac) or not hmac.compare_digest(mac, expected_mac)
             ):
                 raise HitlStoreCorruptError(f"{self.path}: chain desynchronised from head anchor (truncation or rewrite?)")
@@ -606,7 +627,7 @@ class HitlLedgerStore:
             expected_mac = self._head_mac(0, _GENESIS)
             if (
                 not isinstance(obj, dict) or set(obj) != {"seq", "head", "mac"}
-                or type(obj.get("seq")) is not int or obj.get("seq") != 0
+                or type(obj.get("seq")) is not int or obj.get("seq") != 0 or _hw_seq > 0
                 or obj.get("head") != _GENESIS
                 or not _is_hex_digest(mac) or not hmac.compare_digest(mac, expected_mac)
             ):
@@ -649,6 +670,19 @@ class HitlLedgerStore:
     def _write_head_locked(self, seq: int, head: str) -> None:
         self._atomic_write_json_locked(
             self._anchor_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
+        # Raise (never lower) the monotonic high-water mark (F-22).
+        _hw_path = Path(f"{self._anchor_path}.highwater")
+        _cur = -1
+        if _hw_path.is_file():
+            try:
+                _o = json.loads(_hw_path.read_text(encoding="utf-8"))
+                if isinstance(_o, dict) and type(_o.get("seq")) is int:
+                    _cur = _o["seq"]
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                _cur = -1
+        if seq > _cur:
+            self._atomic_write_json_locked(
+                _hw_path, {"seq": seq, "head": head, "mac": self._head_mac(seq, head)})
 
     def _write_anchor_locked(self, record: HitlRecord) -> None:
         self._write_genesis_marker_locked()
@@ -701,9 +735,14 @@ class HitlLedgerStore:
             and ("anchor_seq" not in obj or (type(obj.get("anchor_seq")) is int and obj["anchor_seq"] >= 0))
             and ("anchor_head" not in obj or _is_hex_digest(obj.get("anchor_head")))
         )
-        _anchor_seq = obj.get("anchor_seq", obj["seq"] - 1) if isinstance(obj, dict) else 0
-        _anchor_head = obj.get("anchor_head", obj.get("prev_hash")) if isinstance(obj, dict) else ""
-        if not valid_shape or not _is_hex_digest(mac) or not hmac.compare_digest(
+        _seq = obj.get("seq") if isinstance(obj, dict) else None
+        _anchor_seq = obj.get("anchor_seq") if isinstance(obj, dict) and type(obj.get("anchor_seq")) is int \
+            else (_seq - 1 if type(_seq) is int else 0)
+        _anchor_head = obj.get("anchor_head") if isinstance(obj, dict) and _is_hex_digest(obj.get("anchor_head")) \
+            else (obj.get("prev_hash") if isinstance(obj, dict) else "")
+        if not valid_shape or not _is_hex_digest(mac):
+            raise HitlStoreCorruptError(f"{pending}: invalid pending marker (tampered?)")
+        if not hmac.compare_digest(
                 mac, self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"],
                                        _anchor_seq, _anchor_head)):
             raise HitlStoreCorruptError(f"{pending}: invalid pending marker (tampered?)")
