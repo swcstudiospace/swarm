@@ -1574,8 +1574,8 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
-        small = lead + unit * (250_000 // len(unit))
-        big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        small = lead + unit * (500_000 // len(unit))
+        big = lead + unit * (2_000_000 // len(unit)) + "\npassword=hunter2"
         redact_text(small)  # untimed warm-up: never inflate the t_small baseline
         t_small = float("inf")
         for _ in range(3):  # best-of-3: single-shot times are jitter-dominated
@@ -1594,7 +1594,7 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
         # flaky), while staying far below the seconds a quadratic 1 MB scan
         # costs and below the 10 s ceiling.
         assert t_big < 10.0, (lead, unit, t_big)
-        assert t_big < max(t_small * 8, 0.25), (lead, unit, t_small, t_big)
+        assert t_big < t_small * 8 + 0.05, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

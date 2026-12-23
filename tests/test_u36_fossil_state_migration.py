@@ -261,9 +261,11 @@ def test_get_mismatched_corr_never_leaks_fossil(monkeypatch: pytest.MonkeyPatch,
     assert got["swarm_state"] == "EMPTY"
     assert got["progress"]["total"] == 0
     assert "updated_at" not in got
-    # corr='' is unscoped/global (legacy falsy semantics), not an empty scope.
-    assert SwarmStateStore(root=root).get(corr="")["swarm_state"] == "IN_PROGRESS"
-    assert SwarmStateStore(root=root).get(corr="")["progress"] == {"done": 1, "total": 2, "active": 1}
+    # corr='' is no-scope (fail closed), never global over all correlations.
+    got_empty = SwarmStateStore(root=root).get(corr="")
+    assert got_empty["swarm_state"] == "EMPTY"
+    assert got_empty["correlation_id"] is None
+    assert got_empty["progress"] == {"done": 0, "total": 0, "active": 0}
 
 
 def test_record_unknown_kwarg_raises_and_does_not_record(tmp_path: Path) -> None:
@@ -318,14 +320,17 @@ def test_record_validation_precedes_warn_under_warnings_as_errors(tmp_path: Path
     assert triggers.seen_trigger("tid-y") is False
 
 
-def test_empty_corr_is_global_not_empty(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_empty_corr_is_no_scope_not_global(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from swarm.state_store import derive_swarm_state
 
     root = _fixture_root(tmp_path)
     out = derive_swarm_state(root, corr="")
-    assert out["swarm_state"] == "IN_PROGRESS"
-    assert out["progress"] == {"done": 1, "total": 2, "active": 1}
-    assert build_swarm_state(corr="", root=root)["progress"]["total"] == 2
+    assert out["swarm_state"] == "EMPTY"
+    assert out["correlation_id"] is None
+    assert out["progress"] == {"done": 0, "total": 0, "active": 0}
+    built = build_swarm_state(corr="", root=root)
+    assert built["progress"]["total"] == 0
+    assert built["correlation_id"] is None
 
 
 def test_derived_empty_does_not_mask_as_completed_fossil(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -411,18 +416,24 @@ def test_parity_report_empty_corr_is_incomparable_global_vs_scoped_fossil(
     assert report["ok"] is False
     assert report["diff"] == {}
     got = SwarmStateStore(root=root).get(corr="")
-    assert got["swarm_state"] == "IN_PROGRESS"
-    assert got["correlation_id"] == ""
-    assert got["progress"] == {"done": 1, "total": 2, "active": 1}
+    assert got["swarm_state"] == "EMPTY"
+    assert got["correlation_id"] is None
+    assert got["progress"] == {"done": 0, "total": 0, "active": 0}
     assert "updated_at" not in got
+    # A fossil itself written under corr='' is no-scope/incomparable too.
+    data = json.loads(SwarmStateStore(root=root).claude_path.read_text())
+    data["correlation_id"] = ""
+    SwarmStateStore(root=root).claude_path.write_text(json.dumps(data))
+    assert parity_report(root, corr="")["comparable"] is False
+    assert parity_report(root)["comparable"] is False
+    assert SwarmStateStore(root=root).get()["swarm_state"] == "EMPTY"
 
 
-def test_derive_keeps_rows_without_correlation_key_but_drops_explicit_mismatch(
+def test_derive_strictly_excludes_keyless_null_and_mismatched_rows(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # F-5: TaskStore.list already filters by correlation_id; a list impl
-    # returning rows without the key must not silently degrade to EMPTY,
-    # while an explicitly different correlation is still excluded.
+    # Strict equality when corr is truthy: keyless/NULL-correlation rows
+    # belong to no correlation and must not count toward corr.
     from swarm.state_store import derive_swarm_state
 
     class _Keyless:
@@ -437,8 +448,8 @@ def test_derive_keeps_rows_without_correlation_key_but_drops_explicit_mismatch(
 
     monkeypatch.setattr("swarm.taskstore.TaskStore", _Keyless)
     out = derive_swarm_state(tmp_path, corr=CORR)
-    assert out["swarm_state"] == "COMPLETED"
-    assert out["progress"] == {"done": 1, "total": 1, "active": 0}
+    assert out["swarm_state"] == "EMPTY"
+    assert out["progress"] == {"done": 0, "total": 0, "active": 0}
 
     class _Mismatched(_Keyless):
         def list(self, correlation_id=None, state=None):

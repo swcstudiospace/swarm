@@ -1,0 +1,297 @@
+{
+  "briefHash": "709bcd6c662bd1556e562fa1caec9f2cba87d4fbfbed1d99d27634dcf86304a0",
+  "verdict": {
+    "briefHash": "709bcd6c662bd1556e562fa1caec9f2cba87d4fbfbed1d99d27634dcf86304a0",
+    "repo": "swcstudiospace/swarm",
+    "pr": 199,
+    "headSha": "e1c4395563a5af0000b76711bcb309e8e2e13d2f",
+    "round": 3,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 1,
+      "openNits": 0,
+      "minorDeduction": 0.5,
+      "caps": [
+        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+      ],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 199,
+        "headSha": "e1c4395563a5af0000b76711bcb309e8e2e13d2f",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/state_store.py"
+        },
+        "title": "Empty-string correlation is treated as a supplied scope by SwarmStateStore.get() and parity_report() but as global/unscoped by derive_swarm_state() (falsy corr calls ts.list() over all correlations), ",
+        "body": "Empty-string correlation is treated as a supplied scope by SwarmStateStore.get() and parity_report() but as global/unscoped by derive_swarm_state() (falsy corr calls ts.list() over all correlations), and build_swarm_state(corr='') persists that global aggregate into the single fossil. A caller propagating a missing correlation as '' therefore bypasses the derived-mode protection that makes get(corr=None) with no fossil correlation EMPTY rather than global, discloses aggregate state across unrelated correlations, and can poison the fossil so later corr=None reads become global too.\n\nChain: 1. Missing/unset correlation from task or trigger metadata is propagated as '' instead of None. 2. In derived mode get(corr='') takes the corr-is-not-None mismatched-fossil branch and calls derive_swarm_state(corr=''); build_swarm_state(corr='') calls the same derivation. 3. derive_swarm_state treats falsy corr as unscoped and returns ts.list() over every correlation in the shared Task Store. 4. If unrelated correlations are predominantly DONE, the result is COMPLETED with global progress instead of EMPTY for no scope. 5. build_swarm_state persists that result (correlation_id='') to the single global fossil swarm-state.json. 6. Later get(corr=None) reads fossil_corr='' (not None), scopes derivation to '' and again aggregates globally, defeating the no-correlation EMPTY protection; downstream code gating on swarm_state/progress can proceed as if the intended scope were complete while unrelated-correlation counts/states are disclosed.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: tests codify corr='' as global in derive_swarm_state/build_swarm_state (test_empty_corr_is_global_not_empty) while parity_report explicitly treats corr='' as a mismatched/incomparable scope against a real fossil correlation, showing the falsy-string path bypasses the invariant enforced for corr=None.\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 7 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "1 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798042908850,
+    "signature": "d1a335c654e51d7f83c537cf43baed8d95e4cbfe223f2f3d0d5e1a684d4ee8de"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 1,
+    "openNits": 0,
+    "minorDeduction": 0.5,
+    "caps": [
+      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
+    ],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 1,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 2,
+    "openMinors": 7,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (8 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/state_store.py|security|Empty-string correlation is treated as a supplied scope by SwarmStateStore.get() and parity_report() but as global/unsco"
+    ],
+    "incumbentOnly": [
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts: passthrough('orch_scorecard_v2') result is coerced via Number.isInteger(code) ? code : ",
+      "swarm/state_store.py|correctness|TriggerStore.record: explicit trigger_id=None handling is now TypeError, but correlation_id=None passed via corr=None al",
+      "swarm/state_store.py|correctness|derive_swarm_state keeps rows lacking 'correlation_id' key (t.get(...) in (None, corr)) when corr is truthy. If TaskStor",
+      "swarm/state_store.py|correctness|derive_swarm_state returns correlation_id=corr verbatim, so corr='' yields {'correlation_id': ''} while build_swarm_stat",
+      "swarm/state_store.py|correctness|parity_report(corr='') is marked incomparable when fossil_corr != '' (correct per comment) but derive_swarm_state(corr='",
+      "swarm/state_store.py|security|Empty-string correlation is treated as a global scope while None with no fossil is treated as no scope: derive_swarm_sta",
+      "swarm/state_store.py|security|SwarmStateStore.get derived-mode mismatched-corr path: when corr is not None and fossil_corr != corr it returns bare der",
+      "swarm/state_store.py|security|TriggerStore.record rejects a missing/None trigger_id but delegates '' as a valid id, and seen_trigger check-sets that s",
+      "tests/test_redact.py|test-quality|test_redact linear guard: assert t_big < max(t_small*8, 0.25) with t_small measured on 250k and t_big on 1M. The 0.25s f"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 1,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-199-e1c4395563a5",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
