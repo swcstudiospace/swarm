@@ -450,9 +450,30 @@ def test_raw_put_cannot_exit_hold_without_ruling_or_run_while_held(store):
     assert ei.value.code is ErrorCode.E_POLICY
     assert ei.value.details.get("field") == "ruling_ref"
     assert store.get_phase_state("9")["stage"] == "blocked_hold"
-    got = store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "gaps_found",
-                                 "correlation_id": "c1", "evidence": {"ruling_ref": "ruling-1"}})
-    assert got["stage"] == "verification"
+    # F29: an invented ruling does not make a raw hold-exit legal either.
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "gaps_found",
+                               "correlation_id": "c1", "evidence": {"ruling_ref": "invented"}})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert ei.value.details.get("field") == "ruling_ref"
+    assert store.get_phase_state("9")["stage"] == "blocked_hold"
+    # Legitimate exit goes through the owner writer (audited emit).
+    store.transition_phase("9", "verification", correlation_id="c1", ruling_ref="ruling-1")
+    assert store.get_phase_state("9")["evidence"]["ruling_ref"] == "ruling-1"
+    # F30: the stored ruling on this pre-verdict row (stage != mapped
+    # gaps_found) cannot be erased by a same-stage or stage-change put.
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "gaps_found",
+                               "correlation_id": "c1", "evidence": {},
+                               "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert ei.value.details.get("field") == "ruling_ref"
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "executing", "verdict": "gaps_found",
+                               "correlation_id": "c1", "evidence": {},
+                               "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert store.get_phase_state("9")["evidence"]["ruling_ref"] == "ruling-1"
     store.put_phase_state({"phase_id": "10", "stage": "planned", "verdict": "not_run",
                            "correlation_id": "seed",
                            "holds": [{"kind": "held", "reason": "wait"}]})

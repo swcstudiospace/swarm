@@ -351,10 +351,16 @@ class PhaseStateStore:
                 # same-stage raw put on a pre-verdict row, where it would
                 # be inherited into a later verdict row.
                 _planted_ruling = _new_ev.get("ruling_ref")
-                if _planted_ruling and _planted_ruling != _stored_ev.get("ruling_ref"):
+                if _planted_ruling != _stored_ev.get("ruling_ref") \
+                        and (_planted_ruling or _stored_ev.get("ruling_ref")):
+                    # F29/F30: neither plant/change nor erase a stored
+                    # ruling on a pre-verdict row (e.g. verification with
+                    # a REST verdict after a legitimate hold exit, where
+                    # the verdict-parked block below does not apply) —
+                    # a later apply_verdict would inherit the remainder.
                     raise SwarmError(
                         ErrorCode.E_POLICY,
-                        "raw put cannot plant evidence.ruling_ref; "
+                        "raw put cannot plant/change/erase evidence.ruling_ref; "
                         "ruling evidence is owned by apply_verdict/"
                         "transition_phase",
                         field="ruling_ref")
@@ -489,11 +495,15 @@ class PhaseStateStore:
         # planting one on any other stage change would let invented
         # ruling provenance be inherited into a later verdict row.
         _planted_ruling2 = _new_ev2.get("ruling_ref")
-        if _existing_stage not in _HOLD_STAGES and _planted_ruling2 \
-                and _planted_ruling2 != (existing.get("evidence") or {}).get("ruling_ref"):
+        _stored_ruling2 = (existing.get("evidence") or {}).get("ruling_ref")
+        if _planted_ruling2 != _stored_ruling2 \
+                and (_planted_ruling2 or _stored_ruling2):
+            # F29/F30: no hold-exit exemption — a raw put may neither
+            # invent a ruling to leave a hold nor erase a stored one on
+            # a stage change; ruling provenance is owner-written only.
             raise SwarmError(
                 ErrorCode.E_POLICY,
-                "raw put cannot plant evidence.ruling_ref; "
+                "raw put cannot plant/change/erase evidence.ruling_ref; "
                 "ruling evidence is owned by apply_verdict/transition_phase",
                 field="ruling_ref")
         # F1/F11: a legal-table edge out of a hold still needs a ruling, and
@@ -503,13 +513,16 @@ class PhaseStateStore:
         # keeping the verdict unchanged.
         _ruling = None
         if _existing_stage in _HOLD_STAGES:
-            _ruling = _new_ev2.get("ruling_ref")
-            if not _ruling:
-                raise SwarmError(
-                    ErrorCode.E_POLICY,
-                    "leaving hold via raw put requires evidence.ruling_ref; "
-                    "use transition_phase/apply_verdict with ruling_ref",
-                    field="ruling_ref")
+            # F29: a raw put never exits a hold — it queues no
+            # pending_emit for the stage move, so even keeping a stored
+            # ruling would launder the exit past the hold-exit guard
+            # into a later apply_verdict. Exit only via the owner
+            # writers, which emit phase.hold-exit-requires-ruling.
+            raise SwarmError(
+                ErrorCode.E_POLICY,
+                "leaving hold via raw put is not permitted; "
+                "use transition_phase/apply_verdict with ruling_ref",
+                field="ruling_ref")
         # F11 (stage-change): holds may only be dropped when leaving a
         # hold stage with a ruling (checked above); otherwise dropping a
         # hold here would hide it from every later check.
