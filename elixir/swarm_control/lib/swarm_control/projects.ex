@@ -175,8 +175,11 @@ defmodule SwarmControl.Projects do
               error
           end
 
-        other ->
-          other
+        {:ok, _other} ->
+          {:error, "E-CONTRACT: malformed telemetry snapshot in native reply"}
+
+        {:error, message} ->
+          {:error, message}
       end
     end)
   end
@@ -217,7 +220,9 @@ defmodule SwarmControl.Projects do
   def retry_after_ms(_message), do: 0
 
   # F-13: every sample must carry the native JSON keys with numeric counters
-  # and a numeric bucket list; anything else is a contract violation.
+  # and a numeric bucket list; anything else is a contract violation. Buckets
+  # must match the native contract exactly: the 10 counts of
+  # HISTOGRAM_BUCKETS_NS (telemetry.rs), each a non-negative integer.
   defp validate_samples(samples) do
     valid? =
       Enum.all?(samples, fn sample ->
@@ -225,8 +230,8 @@ defmodule SwarmControl.Projects do
           is_integer(sample["count"]) and sample["count"] >= 0 and
           is_integer(sample["sum_ns"]) and sample["sum_ns"] >= 0 and
           is_integer(sample["max_ns"]) and sample["max_ns"] >= 0 and
-          is_list(sample["buckets"]) and
-          Enum.all?(sample["buckets"], &is_integer/1)
+          is_list(sample["buckets"]) and length(sample["buckets"]) == 10 and
+          Enum.all?(sample["buckets"], &(is_integer(&1) and &1 >= 0))
       end)
 
     if valid?,

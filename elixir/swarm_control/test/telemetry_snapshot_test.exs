@@ -51,6 +51,8 @@ defmodule SwarmControl.TelemetrySnapshotTest do
       assert is_binary(sample["scheduler"])
       assert is_integer(sample["count"]) and is_integer(sample["sum_ns"]) and is_integer(sample["max_ns"])
       assert is_list(sample["buckets"]) and length(sample["buckets"]) == 10
+      assert Enum.all?(sample["buckets"], &(is_integer(&1) and &1 >= 0))
+      assert sample["count"] >= 0 and sample["sum_ns"] >= 0 and sample["max_ns"] >= 0
       assert Enum.sum(sample["buckets"]) == sample["count"]
     end
 
