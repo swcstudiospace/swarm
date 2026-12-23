@@ -77,46 +77,51 @@ defmodule SwarmControl.Boot do
   `api` equals `swarm.nif.v1` and `crate` is a non-empty binary. String and atom keys are
   both accepted. Extra keys are ignored, as `validate_version/1` has always accepted a
   fuller handshake map carrying additional fields (forward compatibility); a missing
-  `api`/`crate`, or the same field present in both string and atom form, is a
-  `:version_mismatch`.
+  `api`/`crate` is a `:version_mismatch`, as is the same field present in both string
+  and atom form with a truthy value in each (ambiguous). A string-keyed `nil`/`false`
+  (the only falsy values, and what the historical
+  `Map.get(payload, "api") || Map.get(payload, :api)` fallback skipped) does not block
+  the atom-keyed value (F-17).
   """
   @spec decode_version(term()) :: {:ok, version_payload()} | {:error, :version_mismatch}
   def decode_version(payload) when is_map(payload) do
-    keys = Map.keys(payload)
-    api_count = Enum.count(keys, &(&1 in ["api", :api]))
-    crate_count = Enum.count(keys, &(&1 in ["crate", :crate]))
-
-    # Exactly one `api` and one `crate` key (string or atom form for each);
-    # additional keys are ignored, but a missing field or a field present in
-    # both forms is rejected here, before any value lookup — so the fetch
-    # below never has to choose between a string-keyed and an atom-keyed
-    # duplicate.
-    if api_count == 1 and crate_count == 1 do
-      with {:ok, api} <- fetch_single(payload, "api", :api),
-           {:ok, crate} <- fetch_single(payload, "crate", :crate) do
-        if api == @api_version and is_binary(crate) and String.trim(crate) != "" do
-          {:ok, %{api: api, crate: crate}}
-        else
-          {:error, :version_mismatch}
-        end
+    with {:ok, api} <- fetch_single(payload, "api", :api),
+         {:ok, crate} <- fetch_single(payload, "crate", :crate) do
+      if api == @api_version and is_binary(crate) and String.trim(crate) != "" do
+        {:ok, %{api: api, crate: crate}}
       else
-        :error -> {:error, :version_mismatch}
+        {:error, :version_mismatch}
       end
     else
-      {:error, :version_mismatch}
+      :error -> {:error, :version_mismatch}
     end
   end
 
-  # Fetches the sole string- or atom-keyed value for `name`; if both forms are
-  # present the payload is ambiguous and fails closed (defense in depth — the
-  # exact-keys check above already rejects that shape).
+  # Fetches the string- or atom-keyed value for `name`. Both forms holding a
+  # truthy value is ambiguous and fails closed; a `nil`/`false` string-keyed
+  # value falls back to the atom-keyed one, as the historical
+  # `Map.get(payload, "api") || Map.get(payload, :api)` lookup did (F-17).
   defp fetch_single(payload, string_key, atom_key) do
     case {Map.fetch(payload, string_key), Map.fetch(payload, atom_key)} do
-      {{:ok, value}, :error} -> {:ok, value}
-      {:error, {:ok, value}} -> {:ok, value}
-      _other -> :error
+      {{:ok, value}, :error} ->
+        {:ok, value}
+
+      {:error, {:ok, value}} ->
+        {:ok, value}
+
+      {{:ok, string_value}, {:ok, atom_value}} ->
+        cond do
+          truthy?(string_value) and truthy?(atom_value) -> :error
+          truthy?(string_value) -> {:ok, string_value}
+          true -> {:ok, atom_value}
+        end
+
+      _other ->
+        :error
     end
   end
+
+  defp truthy?(value), do: value not in [nil, false]
 
   def decode_version(_payload), do: {:error, :version_mismatch}
 

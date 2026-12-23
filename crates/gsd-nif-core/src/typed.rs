@@ -115,7 +115,9 @@ impl std::error::Error for NifError {}
 /// Bounded, escaped echo of an attacker-controlled value for error messages: control
 /// characters are escaped and the total output (including the truncation marker) is
 /// capped at 64 bytes of the *escaped* form, so escapes such as `\n` or `\u{...}`
-/// cannot expand past the cap.
+/// cannot expand past the cap. Line/paragraph separators (U+2028/U+2029, U+0085),
+/// which `escape_debug` leaves raw but line-based log parsers split on, are escaped
+/// explicitly so the echoed value cannot inject a forged log line.
 pub(crate) fn echo_for_error(value: &str) -> String {
     const MAX_ECHO_BYTES: usize = 64;
     const MARKER: &str = "...(truncated)";
@@ -125,7 +127,12 @@ pub(crate) fn echo_for_error(value: &str) -> String {
     let mut total = 0usize;
     let mut truncated = false;
     for c in value.chars() {
-        let escaped: String = c.escape_debug().collect();
+        let escaped: String = match c {
+            '\u{2028}' => "\\u{2028}".to_string(),
+            '\u{2029}' => "\\u{2029}".to_string(),
+            '\u{85}' => "\\u{85}".to_string(),
+            _ => c.escape_debug().collect(),
+        };
         total += escaped.len();
         if total > MAX_ECHO_BYTES {
             truncated = true;
@@ -428,7 +435,19 @@ mod tests {
 
         // Escaped-length cap: 64 newlines escape to 128 bytes, so the echo
         // (before the marker) must stay within the 64-byte total bound.
-        for evil in ["\n".repeat(64), "\u{1}".repeat(64)] {
+        // U+2028/U+2029/U+0085 are line breaks for downstream log parsers but
+        // `escape_debug` leaves them raw (log injection, F-16): they must be
+        // escaped too, without breaking the byte cap.
+        for sep in ["\u{2028}", "\u{2029}", "\u{85}"] {
+            let evil = format!("a{sep}EVIL");
+            let wire = serde_json::json!({"api": evil, "crate": "1"}).to_string();
+            let err = VersionPayload::decode(&wire).expect_err("bad api must reject");
+            let msg = err.to_string();
+            assert!(!msg.contains(sep), "line separator must be escaped: {msg:?}");
+            assert!(msg.contains("\\u{"), "escaped separator expected: {msg:?}");
+            assert!(msg.len() <= 100, "echo must stay bounded: {msg:?}");
+        }
+        for evil in ["\n".repeat(64), "\u{1}".repeat(64), "\u{2028}".repeat(64), "\u{2029}".repeat(64)] {
             let wire = serde_json::json!({"api": evil, "crate": "1"}).to_string();
             let err = VersionPayload::decode(&wire).expect_err("bad api must reject");
             let echo = err
