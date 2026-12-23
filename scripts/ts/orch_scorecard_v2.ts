@@ -1,24 +1,73 @@
 import { passthrough } from "./passthrough.ts";
 
+function describe(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message || err.name;
+  }
+  if (typeof err === "string") {
+    return err;
+  }
+  if (err !== null && typeof err === "object") {
+    const e = err as Record<string, unknown>;
+    if (typeof e.message === "string" && e.message) {
+      return e.message;
+    }
+    if (typeof e.code === "string" && e.code) {
+      return e.code;
+    }
+    try {
+      const s = JSON.stringify(err);
+      if (s && s !== "{}" && s !== "[]") {
+        return s;
+      }
+    } catch {
+      // Circular/unserialisable: fall through to a non-lossy placeholder.
+    }
+    try {
+      const keys = Object.keys(err);
+      if (keys.length > 0) {
+        return `error object with keys: ${keys.join(",")}`;
+      }
+    } catch {
+      // fall through
+    }
+    const ctor = (err as { constructor?: { name?: string } }).constructor?.name;
+    return ctor ? `${ctor} (details unavailable)` : "unknown error";
+  }
+  return String(err);
+}
+
+function thrownExitCode(err: unknown): number | undefined {
+  if (err === null || typeof err !== "object") {
+    return undefined;
+  }
+  const e = err as Record<string, unknown>;
+  for (const key of ["status", "exitCode", "exit_code"]) {
+    const v = e[key];
+    if (Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 255) {
+      return v as number;
+    }
+  }
+  return undefined;
+}
+
 try {
   if (typeof passthrough !== "function") {
     throw new Error("passthrough unavailable");
   }
-  const code = passthrough("orch_scorecard_v2");
-  process.exit(Number.isInteger(code) ? code : 2);
-} catch (err) {
-  let message: string;
-  if (err instanceof Error) {
-    message = err.message || err.name;
-  } else if (err !== null && typeof err === "object") {
-    try {
-      message = JSON.stringify(err) ?? String(err);
-    } catch {
-      message = String(err);
-    }
+  const code = passthrough("orch_scorecard_v2") as unknown;
+  if (code === undefined || code === null) {
+    process.exit(0);
+  } else if (Number.isInteger(code)) {
+    process.exit(code as number);
   } else {
-    message = String(err);
+    throw new Error(`passthrough returned non-integer exit code: ${String(code)}`);
   }
-  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message } }));
+} catch (err) {
+  const thrown = thrownExitCode(err);
+  if (thrown !== undefined) {
+    process.exit(thrown);
+  }
+  console.error(JSON.stringify({ status: "error", error: { code: "E-DEP", message: describe(err) } }));
   process.exit(2);
 }

@@ -331,7 +331,9 @@ def _check_attestation(
 
 
 def _content_digest(payload: Any) -> str:
-    return hashlib.sha256(_canonical(payload)).hexdigest()[:16]
+    # Full 256-bit digest: migrator proofs and migrate: idempotency keys bind
+    # exact content, so a 64-bit truncation (birthday ~2^32) must not suffice.
+    return hashlib.sha256(_canonical(payload)).hexdigest()
 
 
 def _parse(
@@ -645,7 +647,7 @@ class HitlLedgerStore:
         raw_ext = self._read_external_anchor_raw_locked()
         if (
             raw_ext is not None and raw_ext["store"] == self._store_identity()
-            and raw_ext["seq"] > 0 and not self._external_anchor_is_current(raw_ext)
+            and not self._external_anchor_is_current(raw_ext)
         ):
             raise HitlStoreCorruptError(
                 f"{self.path}: external anchor stale for this store at seq {raw_ext['seq']} (rollback?)")
@@ -677,7 +679,11 @@ class HitlLedgerStore:
         self._atomic_write_json_locked(target, payload)
 
     def _init_mac(self, seq: int = 0, head: str = _GENESIS) -> str:
-        return _record_hash({"purpose": "hitl-init", "seq": seq, "head": head}, self._key())
+        # Store-bound (like _pending_mac/_external_mac): an anchor captured
+        # from a sibling store sharing the key must not verify here.
+        return _record_hash(
+            {"purpose": "hitl-init", "store": self._store_identity(), "seq": seq, "head": head},
+            self._key())
 
     def _read_init_locked(self) -> dict[str, Any] | None:
         init = self._init_path
@@ -705,7 +711,10 @@ class HitlLedgerStore:
         # restoring to (seq, head) and re-MACing anchors would erase that record.
         raw_ext = self._read_external_anchor_raw_locked()
         ext = raw_ext if (raw_ext is not None and self._external_anchor_is_current(raw_ext)) else None
-        if ext is None and self._has_local_sidecar_locked():
+        if ext is None and (
+            self._has_local_sidecar_locked()
+            or (raw_ext is not None and raw_ext["store"] == self._store_identity())
+        ):
             raise HitlStoreCorruptError(
                 f"{self.path}: external anchor missing or stale (rollback?)")
         # A stale anchor for this store (parent recreated) is still evidence:
@@ -724,10 +733,17 @@ class HitlLedgerStore:
         # Domain-separated from the seq-0 head anchor MAC (same fields, different
         # purpose) so the .genesis contents cannot be copied into .head to make a
         # truncated-to-empty chain verify as a fresh store.
-        return _record_hash({"purpose": "genesis", "seq": 0, "head": _GENESIS}, self._key())
+        return _record_hash(
+            {"purpose": "genesis", "store": self._store_identity(), "seq": 0, "head": _GENESIS},
+            self._key())
 
     def _head_mac(self, seq: int, head: str) -> str:
-        return _record_hash({"seq": seq, "head": head}, self._key())
+        # Store-bound with its own purpose: sibling anchors must not verify
+        # cross-store under a shared signing key, nor be copied between the
+        # .head/.init/.genesis files of one store.
+        return _record_hash(
+            {"purpose": "hitl-head", "store": self._store_identity(), "seq": seq, "head": head},
+            self._key())
 
     def _key(self) -> bytes:
         raw = self._explicit_key
@@ -747,9 +763,10 @@ class HitlLedgerStore:
             raise HitlStoreError(ErrorCode.E_DEP, "fail-closed: HITL ledger signing key missing, too "
                 f"short (<{_MIN_KEY_LEN} bytes), or a known weak/public value "
                 "(pass signing_key or set SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY to a strong secret)")
-        # Return the stripped key that was actually checked, so the same secret
-        # with/without surrounding whitespace is not silently two keys (F-26).
-        return stripped
+        # Return the exact lowered key that was checked against the weak sets,
+        # so the checked identity and the used signing identity are identical
+        # for case/whitespace variants (F-26/F-32).
+        return lowered
 
     def _authorized_approvers(self) -> frozenset[str]:
         if self._explicit_approvers is not None:
@@ -1175,7 +1192,10 @@ class HitlLedgerStore:
                     # parent was recreated must fail closed here, not be
                     # overwritten by bootstrapping a fresh genesis store.
                     ext = self._read_external_anchor_raw_locked()
-                    if ext is not None and not (ext["seq"] == 0 and ext["head"] == _GENESIS):
+                    if ext is not None and (
+                        ext["store"] == self._store_identity()
+                        or not (ext["seq"] == 0 and ext["head"] == _GENESIS)
+                    ):
                         raise HitlStoreCorruptError(
                             f"{self.path}: store erased but external anchor records seq "
                             f"{ext['seq']} (rollback?)")

@@ -1,0 +1,314 @@
+{
+  "briefHash": "a8ec0fa69364bcae7a042b99f1309c3135a60502127f06644445010484bfc063",
+  "verdict": {
+    "briefHash": "a8ec0fa69364bcae7a042b99f1309c3135a60502127f06644445010484bfc063",
+    "repo": "swcstudiospace/swarm",
+    "pr": 189,
+    "headSha": "b2196a678af2e1c1ef26acdbdb3db9470c50c96c",
+    "round": 6,
+    "score": {
+      "score": 4,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 2,
+      "openNits": 0,
+      "minorDeduction": 1,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "b2196a678af2e1c1ef26acdbdb3db9470c50c96c",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "Replay of a captured MAC-valid .pending marker legitimises a record from a previous incarnation of the store at the same resolved path: pending/record/attestation MACs bind only the path string, key, ",
+        "body": "Replay of a captured MAC-valid .pending marker legitimises a record from a previous incarnation of the store at the same resolved path: pending/record/attestation MACs bind only the path string, key, seq and hashes, with no incarnation or generation identity, and pending recovery accepts merely lagging init/external anchors, so a resurrected ANSWERED decision is re-anchored as if appended through the new incarnation's API.\n\nChain: 1) In a previous incarnation at path P under the same env signing key, an ANSWERED record N is appended; an attacker with store-directory write/watch access (no signing key) archives the transient .pending file during the append (it exists from before the record fsync until after anchor advance) plus the record line. 2) The store is later reset and recreated at the same resolved path P with the same key but fresh external-anchor state, and the same deterministic migration re-creates the identical prefix records 1..N-1 (identical key, content and store path give identical hashes/attestations); the new init/external anchors lag at N-1. 3) Attacker appends the archived record-N line to the new JSONL and plants the archived .pending. 4) Next locked read enters _recover_pending_locked: the pending MAC verifies because _pending_mac binds only (store path, seq, head, prev_hash, start), all unchanged across incarnations, and the landed-record branch matches on seq/head/prev_hash. 5) _check_recovery_target_locked passes because the new external/init anchors are only lagging at N-1, never ahead or divergent. 6) _write_anchor_locked advances .init/.head/external to the resurrected head and clears the marker; ledger_view() folds the ANSWERED record, gate() passes, and first-winner semantics silently return the resurrected decision to the legitimate approver.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: the landed-record branch of _recover_pending_locked never checks obj[start] against the record's actual offset in the current file, and _head_mac/_init_mac/_pending_mac contain no parent dev+inode or incarnation term unlike _external_mac's parent binding\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 189,
+        "headSha": "b2196a678af2e1c1ef26acdbdb3db9470c50c96c",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "The migrator proof authorises a ledger through a 64-bit truncated digest: _ledger_content_digest returns _content_digest(...)[:16], and that truncated value is the sole ledger-content term in the payl",
+        "body": "The migrator proof authorises a ledger through a 64-bit truncated digest: _ledger_content_digest returns _content_digest(...)[:16], and that truncated value is the sole ledger-content term in the payload-bound migrator proof, so a proof issued for one ledger can be replayed within its TTL to migrate a different, forged ledger whose digest collides at 64 bits, after which the store itself mints valid attestations for the forged records.\n\nChain: 1) Attacker precomputes, offline and before any proof exists, a colliding pair of ledgers (benign L1 and forged L2 with an ANSWERED item) sharing the same _ledger_content_digest via birthday search over a variable item field (~2^32 canonical hashes for a 64-bit truncated SHA-256). 2) Attacker gets L1 approved through the normal migrator workflow, obtaining a payload-bound migrator proof over {store, ledger_digest} with a 1-hour TTL. 3) Within the TTL the attacker calls migrate_ledger(L2, migrator=<allowlisted name>, migrator_proof=<observed proof>) on the same store; _verify_bound_proof recomputes L2's truncated digest, it equals L1's, and verification passes. 4) migrate_ledger appends L2 item/gates records with store-computed attestations under the shared key, so read-time verification also passes. 5) ledger_view() folds the forged ANSWERED snapshot and gate() passes during the window before any legitimate re-migration supersedes it.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the same diff: after _verify_bound_proof passes, migrate_ledger computes each record attestation itself via _attestation(self._key(), effective, ...) with no further migrator credential, so the replayed proof alone yields fully valid forged records; _content_digest truncates every digest to hexdigest()[:16]\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 6
+        },
+        "roundRaised": 6,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "2 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798044716195,
+    "signature": "349b35ed373e948755d17bd3cd9544c7771d64c7f1a5497fa9ba244885ff2bba"
+  },
+  "panelScore": {
+    "score": 4,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 3,
+    "openMinors": 5,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (10 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/hitl_ledger_store.py|security|Replay of a captured MAC-valid .pending marker legitimises a record from a previous incarnation of the store at the same",
+      "swarm/hitl_ledger_store.py|security|The migrator proof authorises a ledger through a 64-bit truncated digest: _ledger_content_digest returns _content_digest"
+    ],
+    "incumbentOnly": [
+      ".muse-review-artifacts/shadow-1.json|correctness|.muse-review-artifacts/shadow-1.json replaces a signed verdict bound to headSha 70a16dc.../pr164 with a bare {superseded",
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts unconditionally process.exit(2) on any exception from passthrough(), including legitimat",
+      "swarm/hitl_ledger_store.py|correctness|swarm/hitl_ledger_store.py _key() rejects weakened keys after strip/lower but returns `stripped` while checks also compa",
+      "swarm/hitl_ledger_store.py|security|Pending-append recovery legitimises a record transplanted from a prior incarnation of the store at the same resolved pat",
+      "swarm/hitl_ledger_store.py|security|_content_digest truncates SHA-256 to 16 hex chars (64 bits) and _ledger_content_digest uses it for the migrator proof pa",
+      "swarm/hitl_ledger_store.py|security|_head_mac and _init_mac are HMAC({seq,head}) with no store identity, unlike _pending_mac/_external_mac and the store-bou",
+      "swarm/hitl_ledger_store.py|security|_read_external_anchor_locked returns None for a stale (parent-recreated or other-store) anchor and _check_recovery_targe",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time now asserts t_big < t_small*6+0.25 in addition to <3.0s. t_small meas"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 2,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-189-b2196a678af2",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

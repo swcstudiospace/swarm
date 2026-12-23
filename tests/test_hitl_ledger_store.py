@@ -394,7 +394,11 @@ def test_unauthorized_migrator_rejected_and_appends_nothing(tmp_path: Path):
 def test_weak_signing_keys_rejected(tmp_path: Path):
     for key in ("test", "secret", "dev-insecure-key", "short", " " * 16, "\t\n" + " " * 16,
                 "test-signing-key-0123456789abcdef", "test-signing-key-anything-else-123456",
-                "runtime-signing-key-9f27c1a8b4d64e01", "runtime-signing-key-anything-else-123456"):
+                "runtime-signing-key-9f27c1a8b4d64e01", "runtime-signing-key-anything-else-123456",
+                "TEST-SIGNING-KEY-0123456789ABCDEF", "  TeSt-SiGnInG-KeY-0123456789abcdef  ",
+                "DEV-INSECURE-KEY-anything-else-123", "RUNTIME-SIGNING-KEY-9F27C1A8B4D64E01",
+                hashlib.sha256(b"hitl-ledger-test-ephemeral-key").hexdigest().upper(),
+                "  HITL-LEDGER-TEST-EPHEMERAL-KEY  "):
         store = HitlLedgerStore(tmp_path / "weakh.jsonl", signing_key=key, authorized_approvers=_APPROVERS)
         with pytest.raises(SwarmError) as excinfo:
             store.records()
@@ -436,7 +440,7 @@ def _append_crafted(tmp_path: Path, payload: dict) -> HitlLedgerStore:
     path = tmp_path / "hitl.jsonl"
     with path.open("a", encoding="utf-8") as fh:
         fh.write(_canon(obj).decode() + "\n")
-    mac = _hmac.new(_KEY.encode(), _canon({"seq": obj["seq"], "head": obj["hash"]}), hashlib.sha256).hexdigest()
+    mac = store._head_mac(obj["seq"], obj["hash"])
     (tmp_path / "hitl.jsonl.head").write_text(
         json.dumps({"seq": obj["seq"], "head": obj["hash"], "mac": mac}, sort_keys=True) + "\n", encoding="utf-8")
     return store
@@ -460,7 +464,7 @@ def test_crafted_mac_valid_records_rejected_on_read(tmp_path: Path):
     _store(sub).migrate_ledger(default_ledger())
     item = {"id": "HITL-99", "phase": "PH-7", "header": "h", "question": "q", "why": "w",
             "options": [], "default": "", "blocking": "false", "status": 123, "answer": None}
-    digest = hashlib.sha256(_canon(item)).hexdigest()[:16]
+    digest = hashlib.sha256(_canon(item)).hexdigest()
     crafted = _append_crafted(sub, {"kind": "item", "idempotency_key": f"migrate:item:HITL-99:{digest}",
                                     "item_id": "HITL-99", "item": item})
     with pytest.raises(HitlStoreCorruptError):
@@ -1048,6 +1052,48 @@ def test_whitespace_padded_key_is_same_key_as_unpadded(tmp_path: Path):
     assert padded._key() == _KEY.encode()
     plain = HitlLedgerStore(path, signing_key=_KEY, authorized_approvers=_APPROVERS)
     assert plain._key() == padded._key()
+
+
+def test_mixed_case_key_is_normalized_to_checked_lowered_key(tmp_path: Path):
+    path = tmp_path / "hitl.jsonl"
+    mixed = "AbC9dEf0123456789AbC9dEf0123456789"
+    store = HitlLedgerStore(path, signing_key=f"  {mixed}  ", authorized_approvers=_APPROVERS)
+    assert store._key() == mixed.lower().encode()
+    assert store._key() == HitlLedgerStore(
+        path, signing_key=mixed.lower(), authorized_approvers=_APPROVERS)._key()
+
+
+def test_content_digest_is_full_sha256(tmp_path: Path):
+    from swarm.hitl_ledger_store import _content_digest
+    assert len(_content_digest({"a": 1})) == 64
+    assert len(_ledger_content_digest(default_ledger())) == 64
+
+
+def test_head_and_init_macs_are_store_bound(tmp_path: Path):
+    a_dir, b_dir = tmp_path / "ha", tmp_path / "hb"
+    a_dir.mkdir(), b_dir.mkdir()
+    store_a, store_b = _store(a_dir), _store(b_dir)
+    head = "0" * 64
+    assert store_a._head_mac(0, head) != store_b._head_mac(0, head)
+    assert store_a._init_mac(0, head) != store_b._init_mac(0, head)
+    assert store_a._head_mac(0, head) != store_a._init_mac(0, head)
+
+
+def test_seq0_stale_external_anchor_blocks_bootstrap(tmp_path: Path):
+    store = _store(tmp_path)
+    store.records()  # bootstrap: external anchor at seq 0
+    ext_path = store._external_anchor_path
+    obj = json.loads(ext_path.read_text(encoding="utf-8"))
+    assert obj["seq"] == 0
+    obj["parent_ino"] += 1
+    payload = {k: obj[k] for k in ("store", "parent_dev", "parent_ino", "seq", "head")}
+    obj["mac"] = store._external_mac(payload)
+    ext_path.write_text(json.dumps(obj, sort_keys=True) + "\n", encoding="utf-8")
+    for p in tmp_path.glob("hitl.jsonl*"):
+        p.unlink()
+    with pytest.raises(HitlStoreCorruptError):
+        store.records()
+    assert json.loads(ext_path.read_text(encoding="utf-8"))["seq"] == 0  # not overwritten
 
 
 def test_full_file_transplant_from_sibling_store_rejected(tmp_path: Path):
