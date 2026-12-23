@@ -101,8 +101,13 @@ def list_tasks(
         # Bounded scan: a progress-handler deadline aborts COUNT/LIST on a
         # large store instead of unbounded sort work per request.
         deadline = time.monotonic() + _SCAN_BUDGET_S
-        store.conn.set_progress_handler(
-            lambda: 1 if time.monotonic() > deadline else 0, 1000)
+        aborted = []
+        def _progress() -> int:
+            if time.monotonic() > deadline:
+                aborted.append(True)
+                return 1
+            return 0
+        store.conn.set_progress_handler(_progress, 1000)
         begun = False
         try:
             store.conn.execute("BEGIN")
@@ -112,6 +117,8 @@ def list_tasks(
         except OverflowError as exc:
             raise SwarmError(ErrorCode.E_INPUT, "invalid integer parameter") from exc
         except sqlite3.OperationalError as exc:
+            if aborted or time.monotonic() > deadline:
+                raise SwarmError(ErrorCode.E_TIMEOUT, "task store scan budget exceeded") from exc
             raise SwarmError(ErrorCode.E_DEP, "task store unavailable") from exc
         except sqlite3.Error as exc:
             raise SwarmError(ErrorCode.E_DEP, "task store unavailable") from exc
@@ -149,16 +156,20 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     # instead of being consumed by argparse as new options.
     out: list[str] = []
     i = 0
+    after_terminator = False
     while i < len(argv):
         tok = argv[i]
+        if after_terminator:
+            out.append(tok); i += 1; continue
+        if tok == "--":
+            after_terminator = True; out.append(tok); i += 1; continue
         if tok in _VALUE_OPTS:
-            if i + 1 >= len(argv):
+            if i + 1 >= len(argv) or argv[i + 1] in _VALUE_OPTS or argv[i + 1] == "--":
                 raise SwarmError(ErrorCode.E_INPUT, f"{tok} requires a value")
             out.append(f"{tok}={argv[i + 1]}")
             i += 2
         else:
-            out.append(tok)
-            i += 1
+            out.append(tok); i += 1
     return out
 
 

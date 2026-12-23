@@ -449,7 +449,7 @@ defmodule SwarmControl.ProjectController do
   """
   @spec get_result(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def get_result(conn, _params) do
-    SwarmControl.PollingHits.hit()
+    record_polling_hit()
     conn = put_resp_header(conn, "deprecation", "true")
     project = path_param(conn, "project")
     thread_id = path_param(conn, "thread")
@@ -495,7 +495,24 @@ defmodule SwarmControl.ProjectController do
   """
   @spec polling_hits(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def polling_hits(conn, _params) do
-    json(conn, SwarmControl.PollingHits.snapshot())
+    json(conn, polling_hits_snapshot())
+  end
+
+  # PollingHits is optional at runtime: an absent/raising counter must never
+  # 500 the deprecated endpoint (F-8).
+  defp record_polling_hit do
+    if Code.ensure_loaded?(SwarmControl.PollingHits) and function_exported?(SwarmControl.PollingHits, :hit, 0) do
+      try do SwarmControl.PollingHits.hit() rescue _ -> :ok catch _, _ -> :ok end
+    end
+    :ok
+  end
+
+  defp polling_hits_snapshot do
+    if Code.ensure_loaded?(SwarmControl.PollingHits) and function_exported?(SwarmControl.PollingHits, :snapshot, 0) do
+      try do SwarmControl.PollingHits.snapshot() rescue _ -> %{"hits" => 0} catch _, _ -> %{"hits" => 0} end
+    else
+      %{"hits" => 0, "route" => "get_result"}
+    end
   end
 
   @spec circuit_status(Plug.Conn.t(), map()) :: Plug.Conn.t()
