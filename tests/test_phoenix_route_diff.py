@@ -430,23 +430,66 @@ def _cfg_parse(tokens: list[str], i: int) -> tuple[bool | None, int]:
     if tok == "(":
         val, j = _cfg_parse(tokens, i + 1)
         return val, min(j + 1, len(tokens)) if j < len(tokens) and tokens[j] == ")" else j
+    if tok in (")", ",", "="):
+        raise ValueError(f"malformed cfg token {tok!r}")
+    if tok.startswith('"'):
+        # A quoted value is one opaque token, never the bare `test` atom:
+        # `feature="test"` (or `"x test"`) must not leak a bare `test`.
+        return None, i + 1
     j = i + 1
     if j < len(tokens) and tokens[j] == "=":
         j += 1
-        if j < len(tokens) and tokens[j] not in "(),":
-            j += 1
+        if j >= len(tokens) or tokens[j] in ("(", ")", ",", "="):
+            raise ValueError("cfg key without a value")
+        j += 1  # exactly one value token: an identifier or one string literal
     return (False if tok == "test" else None), j
+
+
+def _cfg_tokens(expr: str) -> list[str] | None:
+    # Tokenize a cfg expression from the *original* text: string literals
+    # stay single quoted tokens (never bare identifiers), comments are
+    # skipped, and any other character makes the expression unparseable.
+    tokens: list[str] = []
+    i = 0
+    while i < len(expr):
+        if expr[i].isspace():
+            i += 1
+            continue
+        end = _rust_token_end(expr, i)
+        if end is not None:
+            if expr[i] == '"':
+                tokens.append(expr[i:end])
+            elif not expr.startswith(("//", "/*"), i):
+                return None  # char/raw literal in a cfg: unparseable
+            i = end
+            continue
+        if expr[i] in "(),=":
+            tokens.append(expr[i])
+            i += 1
+            continue
+        m = re.match(r"[A-Za-z_]\w*", expr[i:])
+        if not m:
+            return None
+        tokens.append(m.group(0))
+        i += m.end()
+    return tokens
 
 
 def _cfg_provably_false(expr: str) -> bool:
     # True only when the cfg expression is false under test=False
     # regardless of unknown atoms: `any(not(test), test)` (always true)
     # and `any(test, unix)` (production on unix) stay, `all(test, unix)`
-    # excises. Unparseable expressions stay (fail closed: inventoried).
-    tokens = re.findall(r"[A-Za-z_]\w*|[(),=]", expr)
+    # excises. Unknown atoms (unix, feature="x", ...) stay None, so
+    # `any(test, feature="x")` stays (fail closed: inventoried).
+    # Unparseable expressions stay (fail closed: inventoried).
+    tokens = _cfg_tokens(expr)
+    if tokens is None:
+        return False
     try:
-        val, _ = _cfg_parse(tokens, 0)
-    except (IndexError, RecursionError):
+        val, consumed = _cfg_parse(tokens, 0)
+    except (IndexError, RecursionError, ValueError):
+        return False
+    if consumed != len(tokens):
         return False
     return val is False
 
@@ -469,7 +512,9 @@ def _rust_production(text: str, text_masked: str) -> tuple[str, str]:
                 if depth == 0:
                     expr_end = j
                     break
-        if expr_end is not None and _cfg_provably_false(text_masked[m.end() : expr_end]):
+        # Parse the original slice (same indices as masked): masked text
+        # blanks string literals, which would drop cfg values entirely.
+        if expr_end is not None and _cfg_provably_false(text[m.end() : expr_end]):
             starts.append(m.start())
     starts += [m.start() for m in re.finditer(r"\bmod\s+tests\s*\{", text_masked)]
     prod, masked, spans = list(text), list(text_masked), []
@@ -754,4 +799,20 @@ def test_rust_production_keeps_cfg_true_when_not_test():
     prod, masked = _rust_production(src, _rust_masked(src))
     assert "/admin" in prod and "/keep" in prod and "/keep2" in prod
     assert "/drop" not in prod
+    assert masked.count(".route") == 3
+
+
+def test_rust_production_cfg_string_values_are_not_bare_test():
+    # F-47: a quoted cfg value is one opaque token, never the bare `test`
+    # atom, so it cannot leak a False that excises production code;
+    # unknown features stay (fail closed), while all(test, ...) still
+    # excises regardless of the feature value.
+    assert _cfg_provably_false('feature = "test"') is False
+    assert _cfg_provably_false('all(feature = "x test", unix)') is False
+    assert _cfg_provably_false('any(not(feature = "test"), test)') is False
+    assert _cfg_provably_false('all(test, feature = "x")') is True
+    src = '#[cfg(feature = "test")] fn a() { .route("/keep-feat", get(h)); }\n#[cfg(all(feature = "x test", unix))] fn b() { .route("/keep-leak", get(h)); }\n#[cfg(any(test, feature = "x"))] fn c() { .route("/keep-any", get(h)); }\n#[cfg(all(test, feature = "x"))] fn d() { .route("/drop-all-test", get(h)); }'
+    prod, masked = _rust_production(src, _rust_masked(src))
+    assert "/keep-feat" in prod and "/keep-leak" in prod and "/keep-any" in prod
+    assert "/drop-all-test" not in prod
     assert masked.count(".route") == 3
