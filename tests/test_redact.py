@@ -1572,34 +1572,21 @@ def test_the_quote_lexer_is_a_pure_function_of_the_text():
 
 @pytest.mark.parametrize("unit", ["'", '"', "\\'", '\\"', "a'", "-p'", '-p"', "it's ", "x' ", "$'", "'\\'", "\"'", "mysql -p'a' ", "echo \"it's\"; "])
 def test_quote_noise_floods_are_scanned_in_linear_time(unit):
-    import statistics
     import time
 
-    def median_per_call(text, blocks, reps):
-        # Each block scans ~1M chars (reps x text), so block time is far
-        # above timer/scheduling noise; the median of 5 blocks ignores a
-        # lone scheduling spike (best-of-2 did not) without the minima
-        # masking steady growth at small sizes. Per-call time = block/reps.
-        samples, out = [], None
-        for _ in range(blocks):
-            started = time.perf_counter()
-            for _ in range(reps):
-                out = redact_text(text)
-            samples.append((time.perf_counter() - started) / reps)
-        return statistics.median(samples), out
-
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
-        small = lead + unit * (250_000 // len(unit)) + "\npassword=hunter2"
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        redact_text(small)  # untimed warmup before measuring
-        # Scaling check on amplified medians, not a single-shot wall-clock
-        # cap: 4x the input must not cost 16x the time (quadratic), and a
-        # generous absolute ceiling still catches a blow-up (quadratic
-        # takes minutes) without flaking on a loaded runner.
-        t_small, _ = median_per_call(small, 5, 4)
-        t_big, out = median_per_call(big, 5, 1)
-        assert t_big / max(t_small, 1e-9) < 9, (lead, unit, t_small, t_big)
-        assert t_big < 30.0, (lead, unit, t_big)
+        out = redact_text(big)  # untimed warmup before measuring
+        # No timing ratio: t_small near the timer floor makes big/small
+        # scheduling noise, and a 30s ceiling is too loose for a moderate
+        # quadratic regression at 1MB. A best-of-3 absolute ceiling (a
+        # quadratic scan of 1MB takes minutes) is not ratio-dominated.
+        best = float("inf")
+        for _ in range(3):
+            started = time.perf_counter()
+            out = redact_text(big)
+            best = min(best, time.perf_counter() - started)
+        assert best < 5.0, (lead, unit, best)
         assert "hunter2" not in out, (lead, unit)
 
 

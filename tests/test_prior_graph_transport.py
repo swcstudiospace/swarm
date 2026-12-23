@@ -531,6 +531,65 @@ def test_transport_mutating_history_source_is_typed_e_contract():
     assert excinfo.value.code == ErrorCode.E_CONTRACT
 
 
+def test_transport_cannot_mutate_caller_request_and_strenum_history_ok():
+    from enum import Enum
+
+    from swarm.graph_library import _shape_sort_key
+
+    class Src(str, Enum):
+        OK = "ok"
+
+    shape = _shape("ok", ["req.spec"])
+
+    class BenignHistory:
+        def history(self, request):
+            return PriorGraphHistoryResponse(source=request.source, shapes=(shape,))
+
+    # F-61: a str-subclass (StrEnum) source is accepted, as _check_history_request allows.
+    assert PriorGraphClient(BenignHistory()).history(PriorGraphHistoryRequest(Src.OK)).source == Src.OK
+
+    # F-62: mutating transports cannot persist changes on the caller's request.
+    class MutSimilarity:
+        def similarity(self, request):
+            object.__setattr__(request, "size_band", (0, 10**9))
+            object.__setattr__(request, "limit", 999)
+            request.archetype_mix["req"] = 99
+            return PriorGraphSimilarityResponse(ranked=(PriorGraphSimilarity(shape=shape, score=0.6),))
+
+    sim_req = PriorGraphSimilarityRequest({"req": 1}, "s", limit=1)
+    with pytest.raises(PriorGraphRecordError):
+        PriorGraphClient(MutSimilarity()).similarity(sim_req)
+    assert (sim_req.size_band, sim_req.limit, dict(sim_req.archetype_mix)) == ("s", 1, {"req": 1})
+    assert PriorGraphClient(FixturePriorGraphTransport([shape_to_record(shape)])).similarity(sim_req).ranked[0].score == pytest.approx(0.6)
+
+    class MutList:
+        def list_priors(self, request):
+            object.__setattr__(request, "limit", 999)
+            return PriorGraphListResponse(shapes=(shape,))
+
+    list_req = PriorGraphListRequest(limit=1)
+    with pytest.raises(PriorGraphRecordError):
+        PriorGraphClient(MutList()).list_priors(list_req)
+    assert list_req.limit == 1
+
+    class MutHistory:
+        def history(self, request):
+            object.__setattr__(request, "source", "wrong")
+            return PriorGraphHistoryResponse(source="wrong", shapes=(shape,))
+
+    hist_req = PriorGraphHistoryRequest("ok")
+    with pytest.raises(PriorGraphRecordError):
+        PriorGraphClient(MutHistory()).history(hist_req)
+    assert hist_req.source == "ok"
+    assert PriorGraphClient(BenignHistory()).history(hist_req).source == "ok"
+
+    # F-63: huge outcome keys are bounded in the sort key, never str()-materialised.
+    huge_key_shape = GraphShape(source="ok", size=1, archetypes=(("req", 1),), wave_sizes=(1,), depth=1,
+                                  outcome={10**5000: 1, "x" * 100_000: 1})
+    outcome_key = _shape_sort_key(huge_key_shape)[-1]
+    assert outcome_key and all(len(k) < 100 and len(v) < 100 for k, v in outcome_key)
+
+
 def test_find_nearest_uses_snapshot_when_caller_mix_mutates_during_transport():
     mix = {"req": 1}
     fixture = _fixture()

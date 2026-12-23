@@ -18,6 +18,7 @@ similarity shapes against the existing :class:`GraphShape`; only a
 
 from __future__ import annotations
 
+import copy
 import itertools
 import json
 import math
@@ -797,7 +798,16 @@ def _shape_sort_key(shape: GraphShape) -> tuple[Any, ...]:
     # malformed-but-tolerated here: sort it as empty, matching _outcome_bonus.
     if isinstance(outcome, Mapping):
         try:
-            outcome_key = tuple(sorted((str(k), _safe_repr(v)) for k, v in outcome.items()))
+            # Bounded keys as well as values: _safe_repr never materialises
+            # a huge str(k) (10**5000, a 1MB string, a hostile __str__).
+            # islice caps a forged items() iterator; a non-pair/unorderable
+            # entry still sorts as empty, matching _outcome_bonus tolerance
+            # on the legacy find_template path.
+            items = tuple(itertools.islice(outcome.items(), _MAX_TRANSPORT_ITEMS + 1))
+            if len(items) > _MAX_TRANSPORT_ITEMS:
+                outcome_key = ()
+            else:
+                outcome_key = tuple(sorted((_safe_repr(k), _safe_repr(v)) for k, v in items))
         except Exception:
             outcome_key = ()
     else:
@@ -1212,12 +1222,30 @@ class PriorGraphClient:
             )
         return tuple(ranked)
 
+    @staticmethod
+    def _transport_clone(request: Any) -> Any:
+        # The transport is untrusted: hand it a copy, never the caller's
+        # live object, so object.__setattr__ mutations cannot persist on
+        # the caller's request and take effect on a later retry/fallback.
+        return copy.copy(request)
+
+    @staticmethod
+    def _similarity_clone(
+        request: PriorGraphSimilarityRequest,
+        snapshot: tuple[Counter[str], tuple[int, int], int | None],
+    ) -> PriorGraphSimilarityRequest:
+        cloned = copy.copy(request)
+        object.__setattr__(cloned, "archetype_mix", Counter(snapshot[0]))
+        object.__setattr__(cloned, "_validated_mix", tuple(sorted(snapshot[0].items())))
+        return cloned
+
     def list_priors(self, request: PriorGraphListRequest) -> PriorGraphListResponse:
         _check_list_request(request)
         limit = request.limit
-        response = self.transport.list_priors(request)
+        cloned = self._transport_clone(request)
+        response = self.transport.list_priors(cloned)
         try:
-            mutated = type(request.limit) is not type(limit) or request.limit != limit
+            mutated = type(cloned.limit) is not type(limit) or cloned.limit != limit
         except Exception as exc:
             raise PriorGraphRecordError("list_priors: transport mutated the request") from exc
         if mutated:
@@ -1229,9 +1257,10 @@ class PriorGraphClient:
     def history(self, request: PriorGraphHistoryRequest) -> PriorGraphHistoryResponse:
         _check_history_request(request)
         requested_source = request.source
-        response = self.transport.history(request)
+        cloned = self._transport_clone(request)
+        response = self.transport.history(cloned)
         try:
-            mutated = type(request.source) is not str or request.source != requested_source
+            mutated = type(cloned.source) is not type(requested_source) or cloned.source != requested_source
         except Exception as exc:
             raise PriorGraphRecordError("history: transport mutated the request") from exc
         if mutated:
@@ -1256,8 +1285,9 @@ class PriorGraphClient:
 
     def similarity(self, request: PriorGraphSimilarityRequest) -> PriorGraphSimilarityResponse:
         snapshot = _snapshot_similarity_checked(request)
-        response = self.transport.similarity(request)
-        _ensure_similarity_unmutated(request, snapshot)
+        cloned = self._similarity_clone(request, snapshot)
+        response = self.transport.similarity(cloned)
+        _ensure_similarity_unmutated(cloned, snapshot)
         ranked = self._validated_ranked(response, snapshot[0], snapshot[1], snapshot[2])
         return PriorGraphSimilarityResponse(ranked=ranked)
 
@@ -1273,8 +1303,9 @@ class PriorGraphClient:
         """
         request = PriorGraphSimilarityRequest(archetype_mix, size_band)
         snapshot = _snapshot_similarity_checked(request)
-        response = self.transport.similarity(request)
-        _ensure_similarity_unmutated(request, snapshot)
+        cloned = self._similarity_clone(request, snapshot)
+        response = self.transport.similarity(cloned)
+        _ensure_similarity_unmutated(cloned, snapshot)
         ranked = self._validated_ranked(response, snapshot[0], snapshot[1])
         if not ranked:
             return TemplateResult(
