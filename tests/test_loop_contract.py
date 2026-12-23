@@ -8,6 +8,9 @@ hosted evaluation), it plugs into this same walk.
 """
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 import pytest
 
 from swarm import fsm_map, loop_contract
@@ -15,6 +18,17 @@ from swarm.errors import SwarmError
 from swarm.phase_state_store import PhaseStateStore
 from swarm.taskstore import TaskStore
 from swarm.workbook import validate_workbook_steps
+
+
+def _attested(entity_id="walk"):
+    p = Path(__file__)
+    return loop_contract._mint_evidence_attestation(entity_id, p, step_id=entity_id, attempt=0)
+
+
+def _wait_ev(entity_id, event, kind):
+    if not kind:
+        return None
+    return loop_contract._mint_wait_kind_proof(entity_id, event, kind, episode=1, attempt=0)
 
 
 @pytest.fixture(autouse=True)
@@ -87,6 +101,8 @@ def test_envelope_walk_every_transition_of_every_table():
     walked = 0
     for table_id, entry in doc["tables"].items():
         for state in entry["states"]:
+            if table_id == "swarm.workbook" and state in ("check-passed", "evidence-attached", "waived-by-gate"):
+                continue  # guarded creations require evidence/a prior step; covered by guard-seam tests
             ev = loop_contract.build_transition_event(
                 table=table_id, entity_kind="probe", entity_id="walk", frm=None, to=state)
             loop_contract.validate_event(ev, doc)
@@ -94,7 +110,9 @@ def test_envelope_walk_every_transition_of_every_table():
             pairs = [(frm, to) for frm, tos in entry["transitions"].items() for to in tos]
             for frm, to in pairs:
                 ev = loop_contract.build_transition_event(
-                    table=table_id, entity_kind="probe", entity_id="walk", frm=frm, to=to)
+                    table=table_id, entity_kind="probe", entity_id="walk", frm=frm, to=to,
+                    evidence=_attested(), attempt=0,
+                    gate_ref=loop_contract._mint_gate_attestation("quality", "waive", "walk", from_state=frm, attempt=0) if to == "waived-by-gate" else None)
                 loop_contract.validate_event(ev, doc)
                 walked += 1
         elif entry["kind"] == "state-pairs":
@@ -107,7 +125,12 @@ def test_envelope_walk_every_transition_of_every_table():
             for row in entry["transitions"]:
                 ev = loop_contract.build_transition_event(
                     table=table_id, entity_kind="probe", entity_id="walk",
-                    frm=row["from"], to=row["to"], event=row["event"])
+                    frm=row["from"], to=row["to"], event=row["event"],
+                    wait_kind={"deps_satisfied": "dependency",
+                               "input_received": "input"}.get(row["event"]),
+                    evidence=_wait_ev("walk", row["event"],
+                                      {"deps_satisfied": "dependency",
+                                       "input_received": "input"}.get(row["event"])))
                 loop_contract.validate_event(ev, doc)
                 walked += 1
     assert walked > 100  # the four tables together carry well over 100 edges
