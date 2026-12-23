@@ -307,6 +307,20 @@ def phoenix_routes() -> set[tuple[str, str]]:
     _router_code_all = "\n".join(router_code_lines)
     if re.search(r"\b(?:import|require)\s+", _router_code_all):
         raise AssertionError("unparsed import/require of a macro helper in router.ex hides routes from this inventory; register routes with textual Phoenix verb macros in router.ex")
+    # F-1: compile-time hooks expand to uninventoried routes without any
+    # macro name appearing in router.ex: `use Helper` invokes Helper's
+    # __using__/1 (which may quote Phoenix.Router.get("/admin", ...)) and
+    # `@before_compile Helper` invokes its __before_compile__/1. The
+    # defmacro-name scan below only fires when the macro name such as
+    # __using__ appears verbatim in router.ex, so reject every non-
+    # Phoenix.Router `use` and every compile-hook attribute outright.
+    _router_aliases_early = _elixir_aliases(_router_code_all)
+    for _ruse_m in re.finditer(rf"\buse\s*\(?\s*({_MODULE})", _router_code_all):
+        _resolved_ruse = _resolve_module(_ruse_m.group(1), _router_aliases_early)
+        if _resolved_ruse != "Phoenix.Router":
+            raise AssertionError(f"unparsed contributor-defined macro via `use {_ruse_m.group(1)}` in router.ex hides routes from this inventory (resolves to {_resolved_ruse!r}); use only Phoenix.Router in router.ex")
+    if re.search(r"@\s*(?:before_compile|after_compile|on_definition)\b", _router_code_all):
+        raise AssertionError("unparsed compile-time hook (@before_compile/@after_compile/@on_definition) in router.ex hides routes from this inventory; register routes with textual Phoenix verb macros in router.ex")
     # F-76: endpoint.ex macro invocations are scanned too: a defmacro
     # helper invoked there can expand to an uninventoried plug/socket
     # with no plug/socket token in the endpoint text.
@@ -370,7 +384,7 @@ def phoenix_routes() -> set[tuple[str, str]]:
         _seen_primary = False
         for use_m in re.finditer(rf"\buse\s*\(?\s*({_MODULE})", extra_code):
             resolved = _resolve_module(use_m.group(1), extra_aliases)
-            if resolved in ("Phoenix.Router", "Phoenix.Endpoint", "Plug.Router"):
+            if resolved in ("Phoenix.Router", "Phoenix.Endpoint", "Plug.Router", "Phoenix.Socket", "Phoenix.Channel"):
                 if _primary.get(extra.resolve()) == resolved and not _seen_primary:
                     _seen_primary = True
                     continue
@@ -703,6 +717,16 @@ def rust_routes() -> set[tuple[str, str]]:
         raise AssertionError("unparsed include!/include_str!/include_bytes! in Rust source hides routes from this inventory; register routes with .route(...) in a scanned crate source file")
     if (ROOT / "crates/gsd-server/build.rs").exists() or list((ROOT / "crates/gsd-server").rglob("*.inc")):
         raise AssertionError("unparsed build.rs/.inc generated code in crates/gsd-server hides routes from this inventory; register routes with .route(...) in a scanned crate source file")
+    # F-2: #[path = "../extra.rs"] mod extra; loads a .rs file outside
+    # src/**/*.rs (e.g. at the crate root) that this inventory never
+    # masks/scans, yet `extra::add(r)` in the served builder registers
+    # routes with no .route( token in scanned text. Ban the attribute
+    # (incl. cfg_attr spellings) and any stray crate-root .rs file.
+    if re.search(r"#\s*\[[^\]]*\bpath\s*=", masked, re.S):
+        raise AssertionError("unparsed #[path = ...] module declaration in Rust source hides routes from this inventory (the pointed-to .rs file is outside crates/gsd-server/src/**/*.rs); declare modules inside src/ and register routes with .route(...) in a scanned crate source file")
+    _stray_rs = [p for p in (ROOT / "crates/gsd-server").glob("*.rs") if p.name != "build.rs"]
+    if _stray_rs:
+        raise AssertionError(f"unparsed Rust source file(s) at the crates/gsd-server root outside src/**/*.rs hide routes from this inventory: {_stray_rs!r}; register routes with .route(...) in a scanned crate source file")
     _hidden = r"(?:route_service|nest_service|fallback_service|route|nest|fallback|merge|routes)"
     # F-68: raw-identifier and aliased-Router spellings of registrations.
     if re.search(rf"\br#\s*{_hidden}\b", masked):

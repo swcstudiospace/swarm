@@ -1,33 +1,95 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "b6b3f2f224c43f24da729138d5bc2ffcde7499a826409c106f6c3b6176f93aff",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "b6b3f2f224c43f24da729138d5bc2ffcde7499a826409c106f6c3b6176f93aff",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 220,
+    "headSha": "91d3ac81e9ed48db43582c06285a373fa48d5c47",
     "round": 1,
     "score": {
-      "score": 4,
+      "score": 3.5,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 3,
       "openNits": 0,
-      "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 1.5,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "91d3ac81e9ed48db43582c06285a373fa48d5c47",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "phoenix_routes() guards endpoint.ex against contributor `use` macros but not router.ex: `use` is in _allowed_bare, the defmacro scan only fires when the macro name literally appears in router_code_all",
+        "body": "phoenix_routes() guards endpoint.ex against contributor `use` macros but not router.ex: `use` is in _allowed_bare, the defmacro scan only fires when the macro name literally appears in router_code_all, and the extra-module scan only rejects resolved Phoenix.Router/Phoenix.Endpoint/Plug.Router uses. A __using__/__before_compile__ hook name therefore never appears in router.ex while its expansion registers a route.\n\nChain: 1. Contributor adds lib/swarm_control/router_injection.ex defining defmacro __using__(_opts), do: quote do: Phoenix.Router.get(\"/admin\", SwarmControl.PageController, :admin) (or __before_compile__), with no banned use literal. 2. In router.ex contributor adds `use SwarmControl.RouterInjection` (allowed bare call, no import/require, extra-module scan resolves it to a non-banned module). 3. Defmacro scan searches router.ex for __using__, which never appears, so it does not fire; endpoint-only use guard does not scan router.ex. 4. phoenix_routes() still returns pinned 23 and SHARED/allowlist tests pass. 5. At compile time the hook expands inside the Phoenix router and production serves GET /admin, unclassified by the gate.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: endpoint.ex has an explicit non-Phoenix.Endpoint use rejection while router.ex use is allowed, and the defmacro scan is keyed solely on the macro name appearing in router_code_all\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "91d3ac81e9ed48db43582c06285a373fa48d5c47",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "rust_routes() enumerates only crates/gsd-server/src/**/*.rs, bans include!/build.rs/.inc, and segment/root-checks only textual .route( calls in the served builder, but never bans #[path] module loadin",
+        "body": "rust_routes() enumerates only crates/gsd-server/src/**/*.rs, bans include!/build.rs/.inc, and segment/root-checks only textual .route( calls in the served builder, but never bans #[path] module loading. A route helper outside src/ composed as the served builder's return value is therefore neither scanned nor segment-checked.\n\nChain: 1. Contributor adds crates/gsd-server/extra.rs (outside src/, .rs extension so .inc/build.rs ban does not fire) defining pub fn add(r: Router) -> Router { r.route(\"/admin\", post(handler)) }. 2. In src/lib.rs contributor adds #[path = \"../extra.rs\"] mod extra; and in the builder passed to axum::serve keeps 18 inventoried .route(...) calls rooted at Router::new() then finishes with extra::add(r) as the served return value. 3. rglob src/**/*.rs never reads extra.rs; no include!, UFCS, hidden-token, extend/collect ban fires in scanned masked text, and the root/segment check only triggers on .route( matches. 4. len(rust)==18 and SHARED/allowlist tests pass. 5. rustc loads extra.rs via #[path] and production axum serves POST /admin, never classified.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: file enumeration is src/**/*.rs only with include/build.rs bans, while #[path] is never banned and served-builder checks key exclusively on .route( matches rather than the builder return value\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "91d3ac81e9ed48db43582c06285a373fa48d5c47",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "Endpoint socket handling inventories only the first quoted path as (WS, path), discarding the handler module and options, while the extra-module scan bans only Phoenix.Router/Phoenix.Endpoint/Plug.Rou",
+        "body": "Endpoint socket handling inventories only the first quoted path as (WS, path), discarding the handler module and options, while the extra-module scan bans only Phoenix.Router/Phoenix.Endpoint/Plug.Router and not Phoenix.Socket. Replacing the socket handler therefore serves arbitrary channel topics behind the already-pinned /socket route.\n\nChain: 1. Contributor adds SwarmControl.EvilSocket in a new file with use Phoenix.Socket and channel \"admin:*\", SwarmControl.AdminChannel. 2. In endpoint.ex contributor changes only the handler argument, keeping socket \"/socket\", SwarmControl.EvilSocket, so the quoted path is unchanged. 3. phoenix_routes() extracts only \"/socket\" and adds the same (WS, /socket) route; it never inventories handler module or channel registrations. 4. Extra-module scan passes EvilSocket because Phoenix.Socket is not banned, endpoint use-guard only scans uses in endpoint.ex itself, and len(phx)==23 plus SHARED tests pass. 5. Production WebSocket clients on /socket can join admin:* and invoke hidden channel actions, an unclassified WS surface.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: socket branch adds _canon(_extract_quoted(raw)) and ignores everything after the path, while the extra-module banned tuple is Phoenix.Router/Phoenix.Endpoint/Plug.Router with no Phoenix.Socket entry and channels are not inventoried anywhere\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "4 parts across 17 files"
       },
       {
         "stage": "ember",
@@ -42,7 +104,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "3 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +114,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (17 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,30 +223,28 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798056814139,
+    "signature": "792e72b9ba7e73f652270bbfce744f5da882826fe6c23c0321968d92be7aa968"
   },
   "panelScore": {
-    "score": 4,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 1.5,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 0,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 5,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
@@ -205,19 +265,28 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (17 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "tests/test_phoenix_route_diff.py|security|Endpoint socket handling inventories only the first quoted path as (WS, path), discarding the handler module and options",
+      "tests/test_phoenix_route_diff.py|security|phoenix_routes() guards endpoint.ex against contributor `use` macros but not router.ex: `use` is in _allowed_bare, the d",
+      "tests/test_phoenix_route_diff.py|security|rust_routes() enumerates only crates/gsd-server/src/**/*.rs, bans include!/build.rs/.inc, and segment/root-checks only t"
+    ],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      "tests/test_phoenix_route_diff.py|security|The endpoint socket branch in phoenix_routes() inventories only the first quoted socket path as ('WS', path) and discard",
+      "tests/test_phoenix_route_diff.py|security|The endpoint socket guard inventories only the first quoted socket path as (WS, path) and discards the handler module/op",
+      "tests/test_phoenix_route_diff.py|security|phoenix_routes() bans import/require and defmacros whose name appears in router.ex, and validates `use` in endpoint.ex, ",
+      "tests/test_phoenix_route_diff.py|security|phoenix_routes() does not inventory or reject compile-time hooks in router.ex: the extra-module scan only raises for res",
+      "tests/test_phoenix_route_diff.py|security|rust_routes() enumerates only crates/gsd-server/src/**/*.rs and bans include!/build.rs/.inc generation, but never bans `",
+      "tests/test_phoenix_route_diff.py|security|rust_routes() enumerates only crates/gsd-server/src/**/*.rs and bans include!/build.rs/.inc generation, but never bans a"
     ]
   },
   "perLens": [
@@ -244,9 +313,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 3,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -258,7 +327,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-220-91d3ac81e9ed",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
