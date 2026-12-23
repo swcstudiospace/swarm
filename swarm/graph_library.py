@@ -894,14 +894,22 @@ def _check_limit(limit: int | None, operation: str) -> None:
 def _check_list_request(request: Any) -> PriorGraphListRequest:
     if not isinstance(request, PriorGraphListRequest):
         raise PriorGraphInputError(f"list_priors: request must be PriorGraphListRequest, got {type(request).__name__}")
-    _check_limit(request.limit, "list_priors")
+    try:
+        limit = request.limit
+    except AttributeError as exc:
+        raise PriorGraphInputError("list_priors: request is missing limit") from exc
+    _check_limit(limit, "list_priors")
     return request
 
 
 def _check_history_request(request: Any) -> PriorGraphHistoryRequest:
     if not isinstance(request, PriorGraphHistoryRequest):
         raise PriorGraphInputError(f"history: request must be PriorGraphHistoryRequest, got {type(request).__name__}")
-    if not isinstance(request.source, str) or not request.source.strip():
+    try:
+        source = request.source
+    except AttributeError as exc:
+        raise PriorGraphInputError("history: request is missing source") from exc
+    if not isinstance(source, str) or not source.strip():
         raise PriorGraphInputError("history: source must be a non-empty string")
     return request
 
@@ -976,17 +984,22 @@ def _snapshot_similarity_checked(request: Any) -> tuple[Counter[str], tuple[int,
     """
     if not isinstance(request, PriorGraphSimilarityRequest):
         raise PriorGraphInputError(f"similarity: request must be PriorGraphSimilarityRequest, got {type(request).__name__}")
-    _check_limit(request.limit, "similarity")
     try:
-        band = _strict_band_range(request.size_band)
+        limit = request.limit
+        size_band = request.size_band
+    except AttributeError as exc:
+        raise PriorGraphInputError("similarity: request is missing a required field") from exc
+    _check_limit(limit, "similarity")
+    try:
+        band = _strict_band_range(size_band)
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
-        raise PriorGraphInputError(f"similarity: invalid size_band {_safe_repr(request.size_band)}: {exc}") from exc
+        raise PriorGraphInputError(f"similarity: invalid size_band {_safe_repr(size_band)}: {exc}") from exc
     stored = _validated_stored_mix(request)
     if stored is not None:
         plain = _plain_mutable_mix(request)
         if plain is not None and plain != stored:
             raise PriorGraphInputError("similarity: archetype_mix was mutated after construction")
-        return Counter(stored), band, request.limit
+        return Counter(stored), band, limit
     archetype_mix = getattr(request, "archetype_mix", None)
     if not isinstance(archetype_mix, (Mapping, Counter, list, tuple)):
         raise PriorGraphInputError(f"similarity: archetype_mix must be a mapping or sequence, got {type(archetype_mix).__name__}")
@@ -996,7 +1009,7 @@ def _snapshot_similarity_checked(request: Any) -> tuple[Counter[str], tuple[int,
         object.__setattr__(request, "archetype_mix", Counter(normalized))
     except Exception:
         pass
-    return Counter(normalized), band, request.limit
+    return Counter(normalized), band, limit
 
 
 def _check_similarity_request(request: Any) -> PriorGraphSimilarityRequest:
@@ -1034,11 +1047,12 @@ def _ensure_similarity_unmutated(
             mutated = stored != mix or (plain is not None and plain != mix)
         else:
             mutated = _normalize_mix(request.archetype_mix) != mix
+        current_limit = request.limit
     except Exception as exc:
         raise PriorGraphRecordError(
             f"similarity: transport mutated the request: {type(exc).__name__}"
         ) from exc
-    if mutated or current_band != band or request.limit != limit:
+    if mutated or current_band != band or current_limit != limit:
         raise PriorGraphRecordError("similarity: transport mutated the request")
 
 
@@ -1201,8 +1215,13 @@ class PriorGraphClient:
         for hit in _materialize(getattr(response, "ranked", None), "similarity", "ranked", _effective_cap(limit)):
             if not isinstance(hit, PriorGraphSimilarity):
                 raise PriorGraphRecordError("similarity: transport returned a malformed ranked hit")
-            validated_shape = _validate_shape_strict(hit.shape, "similarity")
-            hit_score = _bounded_hit_fraction(hit.score)
+            try:
+                raw_shape = hit.shape
+                raw_score = hit.score
+            except AttributeError as exc:
+                raise PriorGraphRecordError("similarity: transport returned a malformed ranked hit") from exc
+            validated_shape = _validate_shape_strict(raw_shape, "similarity")
+            hit_score = _bounded_hit_fraction(raw_score)
             expected = _score(mix, lo, hi, validated_shape)
             # Accept only the exact score or its exact float rounding
             # (FixturePriorGraphTransport returns _float_score(expected)):
@@ -1212,7 +1231,7 @@ class PriorGraphClient:
                 math.isfinite(expected_float) and hit_score == Fraction(expected_float)
             ):
                 raise PriorGraphRecordError(
-                    f"similarity: hit score {_safe_repr(hit.score)} does not match recomputed score {_safe_repr(expected)} for source {_safe_repr(validated_shape.source)}"
+                    f"similarity: hit score {_safe_repr(raw_score)} does not match recomputed score {_safe_repr(expected)} for source {_safe_repr(validated_shape.source)}"
                 )
             exact_keys.append((expected, _shape_sort_key(validated_shape)))
             ranked.append(PriorGraphSimilarity(shape=validated_shape, score=_float_score(expected)))

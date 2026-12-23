@@ -1,19 +1,19 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "17b9faf9f2a27cb82e37a2c442ed25d67b85856950a34059fd57a8e1a4c26e20",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "17b9faf9f2a27cb82e37a2c442ed25d67b85856950a34059fd57a8e1a4c26e20",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 193,
+    "headSha": "87b6f063e4398e32462c4a821a82b191240c6772",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 1,
       "openNits": 0,
-      "minorDeduction": 0,
+      "minorDeduction": 0.5,
       "caps": [
         "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
       ],
@@ -22,12 +22,34 @@
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 193,
+        "headSha": "87b6f063e4398e32462c4a821a82b191240c6772",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/graph_library.py"
+        },
+        "title": "PriorGraphClient.similarity hands the untrusted transport a clone and relies on _ensure_similarity_unmutated to convert any post-transport request mutation into typed PriorGraphRecordError/E-CONTRACT.",
+        "body": "PriorGraphClient.similarity hands the untrusted transport a clone and relies on _ensure_similarity_unmutated to convert any post-transport request mutation into typed PriorGraphRecordError/E-CONTRACT. That conversion is incomplete for the limit field: the snapshot/mix/band checks run inside a try/except that re-raises typed errors, but the final `request.limit != limit` comparison sits outside the try. A transport that leaves mix and band untouched (so all guarded checks pass) and sets only cloned.limit to an object whose __ne__/__eq__ raises (or deletes the attribute) makes that unwrapped comparison raise a bare RuntimeError/AttributeError instead of PriorGraphRecordError, crashing callers that reasonably handle only the documented SwarmError contract — the exact typed-refusal bypass the mutation checks exist to prevent.\n\nChain: 1. Caller builds a valid PriorGraphSimilarityRequest; PriorGraphClient.similarity snapshots (mix, band, limit) from it and hands the transport a clone via _similarity_clone. 2. Malicious/broken transport leaves archetype_mix/_validated_mix and size_band unchanged, sets only object.__setattr__(cloned, 'limit', EvilEq()) where EvilEq.__ne__/__eq__ raises RuntimeError (deleting limit has the same effect), and returns a well-formed response. 3. _ensure_similarity_unmutated's guarded try block passes: stored snapshot equals the snapshot mix, the plain mutable mix matches, and _strict_band_range(cloned.size_band) equals the snapshot band. 4. Execution reaches the unwrapped final line `if mutated or current_band != band or request.limit != limit:`; evaluating request.limit != limit invokes the attacker's comparison and raises bare RuntimeError/AttributeError outside the except block. 5. The bare exception escapes PriorGraphClient.similarity instead of the typed PriorGraphRecordError/E-CONTRACT that transport-mutation handling advertises (and that plain-int mutations correctly produce), so a SwarmError-only caller crashes unhandled (DoS/500-path bypass) from a fully validated request.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal: PriorGraphClient.list_priors and .history wrap their identical post-transport cloned.limit/cloned.source type-and-equality checks in try/except converting any exception to PriorGraphRecordError, while _ensure_similarity_unmutated leaves its final request.limit comparison outside its try block\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "4 parts across 20 files"
       },
       {
         "stage": "ember",
@@ -42,7 +64,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "1 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +74,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (20 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,17 +183,17 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798057252699,
+    "signature": "458d3817ea24df97ac567840c15323c63d22d66d9fcea30fc9d8ec263f0796a7"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 1,
     "openNits": 0,
-    "minorDeduction": 0,
+    "minorDeduction": 0.5,
     "caps": [
       "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
     ],
@@ -181,13 +203,13 @@
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 3.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 1,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 0.5,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,7 +227,7 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (20 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
@@ -215,9 +237,13 @@
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/graph_library.py|security|PriorGraphClient.similarity hands the untrusted transport a clone and relies on _ensure_similarity_unmutated to convert "
+    ],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      "swarm/graph_library.py|correctness|Forged requests missing dataclass fields escape typed input validation: _check_list_request, _check_history_request and ",
+      "swarm/graph_library.py|correctness|_validated_ranked accesses hit.shape and hit.score directly after the isinstance check. A forged PriorGraphSimilarity in",
+      "swarm/graph_library.py|security|_ensure_similarity_unmutated reads request.limit in its final check outside the try block. A transport that deletes limi"
     ]
   },
   "perLens": [
@@ -244,9 +270,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 1,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -258,7 +284,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-193-87b6f063e439",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

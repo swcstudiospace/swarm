@@ -829,3 +829,43 @@ def test_long_source_and_archetype_errors_bounded():
             record_to_shape(mutated)
         assert excinfo.value.code == ErrorCode.E_CONTRACT
         assert len(str(excinfo.value)) < 500
+
+
+def test_forged_requests_missing_fields_raise_typed_input_error():
+    forged_list = object.__new__(PriorGraphListRequest)
+    forged_history = object.__new__(PriorGraphHistoryRequest)
+    forged_similarity = object.__new__(PriorGraphSimilarityRequest)
+    object.__setattr__(forged_similarity, "archetype_mix", {"req": 1})
+    object.__setattr__(forged_similarity, "size_band", "s")
+    forged_no_band = object.__new__(PriorGraphSimilarityRequest)
+    object.__setattr__(forged_no_band, "archetype_mix", {"req": 1})
+    object.__setattr__(forged_no_band, "limit", None)
+    for call in (
+        lambda: _fixture().list_priors(forged_list),
+        lambda: _fixture().history(forged_history),
+        lambda: _fixture().similarity(forged_similarity),
+        lambda: _fixture().similarity(forged_no_band),
+        lambda: PriorGraphClient(_fixture()).similarity(forged_similarity),
+    ):
+        with pytest.raises(PriorGraphInputError) as excinfo:
+            call()
+        assert excinfo.value.code == ErrorCode.E_INPUT
+
+
+def test_transport_deleting_limit_and_forged_hit_raise_record_error():
+    class DelLimit:
+        def similarity(self, request):
+            object.__delattr__(request, "limit")
+            return PriorGraphSimilarityResponse(())
+
+    with pytest.raises(PriorGraphRecordError) as excinfo:
+        PriorGraphClient(DelLimit()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s"))
+    assert excinfo.value.code == ErrorCode.E_CONTRACT
+
+    class ForgedHit:
+        def similarity(self, request):
+            return PriorGraphSimilarityResponse((object.__new__(PriorGraphSimilarity),))
+
+    with pytest.raises(PriorGraphRecordError) as excinfo:
+        PriorGraphClient(ForgedHit()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s"))
+    assert excinfo.value.code == ErrorCode.E_CONTRACT
