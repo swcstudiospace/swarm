@@ -48,6 +48,7 @@ import threading
 import time
 import datetime as _dt
 import json
+import logging
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, cast
@@ -58,6 +59,9 @@ __all__ = [
     "CONTRACT_NAME", "CONTRACT_VERSION", "REGISTRY_PATH", "TABLE_IDS",
     "TABLE_VERSIONS", "GUARD_CATALOGUE", "GUARD_PREDICATES", "EDGE_GUARDS",
     "extract_tables", "build_registry", "load_registry", "table_entry",
+    "REGISTRY_TRANSPORT_ENV", "RegistryTransport", "FileTransport",
+    "DeferredTransport", "RegistryTransportDeferredError",
+    "resolve_replay_table", "resolve_replay_for_record",
     "build_transition_event", "validate_event", "emit_transition", "evaluate_guard",
     "resolve_guard", "evaluate_edge_guard", "simulate_walk",
     "set_sink", "recent_events", "dropped_events",
@@ -437,10 +441,48 @@ def build_registry(mapping: dict[str, Any] | None = None) -> dict[str, Any]:
     return doc
 
 
-def load_registry() -> dict[str, Any]:
-    """Load the registry document on disk. Raises SwarmError(E_INPUT)
-    when it is missing or malformed — the registry is load-bearing for
-    fsm_map, so absence fails loudly here, never silently."""
+#: Env var selecting the registry transport (``file`` default, ``deferred``).
+REGISTRY_TRANSPORT_ENV = "SWARM_LOOP_CONTRACT_TRANSPORT"
+
+
+class RegistryTransportDeferredError(SwarmError):
+    """The hosted registry transport is deferred (D1/D10); no live call was made."""
+
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__(ErrorCode.E_DEP, message or (
+            "loop-contract registry transport deferred (D1/D10): the hosted "
+            "Substrate registry is not available yet; use the file transport "
+            "fallback (set SWARM_LOOP_CONTRACT_TRANSPORT=file)"))
+
+
+class RegistryTransport:
+    """Registry transport seam (D1): fetch a registry document by (name, version)."""
+
+    def fetch(self, name: str, version: str) -> dict[str, Any]:
+        raise RegistryTransportDeferredError(
+            "loop-contract registry transport deferred (D1/D10): base transport "
+            "fetches nothing; use the file transport fallback")
+
+
+class FileTransport(RegistryTransport):
+    """In-repo file registry transport (the default)."""
+
+    def fetch(self, name: str, version: str) -> dict[str, Any]:
+        if (name, version) != (CONTRACT_NAME, CONTRACT_VERSION):
+            raise SwarmError(ErrorCode.E_INPUT,
+                             f"unknown loop-contract registry {(name, version)!r}; "
+                             f"known: {(CONTRACT_NAME, CONTRACT_VERSION)!r}")
+        return _load_file_registry()
+
+
+class DeferredTransport(RegistryTransport):
+    """Hosted-registry transport, deferred until the Substrate program lands it (D1/D10)."""
+
+    def fetch(self, name: str, version: str) -> dict[str, Any]:
+        raise RegistryTransportDeferredError()
+
+
+def _load_file_registry() -> dict[str, Any]:
     try:
         doc = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -448,6 +490,79 @@ def load_registry() -> dict[str, Any]:
     if not isinstance(doc, dict) or doc.get("contract") != CONTRACT_NAME:
         raise SwarmError(ErrorCode.E_INPUT, f"loop contract registry {REGISTRY_PATH} is not a {CONTRACT_NAME} document")
     return doc
+
+
+def load_registry(name: str | None = None, version: str | None = None,
+                  transport: RegistryTransport | None = None) -> dict[str, Any]:
+    """Load the registry document. Raises SwarmError(E_INPUT) when it is
+    missing or malformed — the registry is load-bearing for fsm_map, so
+    absence fails loudly here, never silently.
+
+    Compatibility shim: ``name``/``version`` pin the requested registry
+    (only the current pair is known) and ``transport`` selects the fetch
+    seam explicitly; without one, ``REGISTRY_TRANSPORT_ENV`` selects
+    ``file`` (default) or ``deferred`` (E-DEP). An explicitly supplied
+    transport's document is digest- and drift-checked before use."""
+    name = CONTRACT_NAME if name is None else name
+    version = CONTRACT_VERSION if version is None else version
+    if (name, version) != (CONTRACT_NAME, CONTRACT_VERSION):
+        raise SwarmError(ErrorCode.E_INPUT,
+                         f"unknown loop-contract registry {(name, version)!r}; "
+                         f"known: {(CONTRACT_NAME, CONTRACT_VERSION)!r}")
+    explicit = transport is not None
+    if transport is None:
+        env = (os.environ.get(REGISTRY_TRANSPORT_ENV) or "").strip().lower()
+        if env in ("", "file"):
+            transport = FileTransport()
+        elif env == "deferred":
+            transport = DeferredTransport()
+        else:
+            raise SwarmError(ErrorCode.E_INPUT,
+                             f"unknown loop-contract registry transport {env!r} "
+                             f"(via {REGISTRY_TRANSPORT_ENV}); known: 'file', 'deferred'")
+    doc = transport.fetch(name, version)
+    if not isinstance(doc, dict) or doc.get("contract") != name:
+        raise SwarmError(ErrorCode.E_INPUT,
+                         f"loop-contract registry fetched via {type(transport).__name__} "
+                         f"is not a {name} document")
+    if explicit:
+        expected_digest = _digest({k: v for k, v in doc.items() if k != "digest"})
+        if doc.get("digest") != expected_digest:
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             f"loop-contract registry digest mismatch: fetched digest "
+                             f"{doc.get('digest')!r} != computed {expected_digest!r}", table=None)
+        validate_registry(doc)
+    return doc
+
+
+def resolve_replay_table(table_id: str, version: str | None = None,
+                         registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve the table entry to replay a historical event under.
+
+    A stamped ``version`` must match the registry's current version for
+    the table (unknown versions fail loud with E-CONTRACT); legacy
+    unstamped rows (``version=None``) resolve to the current version
+    with the inference logged, never silent."""
+    entry = table_entry(table_id, registry)
+    if version is None:
+        logging.getLogger(__name__).warning(
+            "inferring current table_version %r for unstamped %s replay record",
+            entry["version"], table_id)
+        return {"table": table_id, "version": entry["version"], "entry": entry, "inferred": True}
+    if version != entry["version"]:
+        raise SwarmError(ErrorCode.E_CONTRACT,
+                         f"unknown table_version {version!r} for {table_id}; "
+                         f"registry names {entry['version']!r}",
+                         table=table_id)
+    return {"table": table_id, "version": entry["version"], "entry": entry, "inferred": False}
+
+
+def resolve_replay_for_record(table_id: str, record: dict[str, Any],
+                              registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve replay for one stored record carrying an optional stamp."""
+    state = record.get("to_state") or record.get("state") or record.get("to")
+    resolved = resolve_replay_table(table_id, record.get("table_version"), registry)
+    return {**resolved, "state": state}
 
 
 def table_entry(table_id: str, registry: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1267,7 +1382,20 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     # tables normalise the event to None, so a spoofed event there
     # cannot bypass the guard either.
     if kind == "event-transitions" and ev.get("event") is None:
-        _matching = {r["event"] for r in transitions if r["from"] == frm and r["to"] == to}
+        _matching_rows = [r for r in _normalised_edges(entry)
+                          if r["from"] == frm and r["to"] == to]
+        _matching = {r["event"] for r in _matching_rows}
+        _guarded = sorted({r["guard"] for r in _matching_rows if r.get("guard")})
+        if len(_matching) > 1 or _guarded:
+            # An omitted event must not dodge a guarded edge (or pick
+            # ambiguously among several events): refuse instead of
+            # falling through with no guard enforced.
+            raise SwarmError(
+                ErrorCode.E_CONTRACT,
+                f"loop transition {frm!r} -> {to!r} in {ev['table']} requires an explicit "
+                f"event (matching events={sorted(e for e in _matching if e)!r}, "
+                f"guards={_guarded!r}); eventless validation refused",
+                table=str(ev["table"]), guard=_guarded[0] if _guarded else None)
         effective_event = _matching.pop() if len(_matching) == 1 else None
     else:
         effective_event = ev.get("event") if kind == "event-transitions" else None

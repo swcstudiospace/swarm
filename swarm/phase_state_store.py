@@ -827,7 +827,10 @@ class PhaseStateStore:
 
                 last_ev: dict[str, Any] | None = None
                 for entry_id, payload in entries:
-                    ev = loop_contract.emit_transition(**payload)
+                    try:
+                        ev = loop_contract.emit_transition(**payload)
+                    except Exception:  # noqa: BLE001 - post-commit audit is fail-open (drop already counted); entry stays pending, write already succeeded
+                        return last_ev
                     if ev is None:
                         return last_ev
                     last_ev = ev

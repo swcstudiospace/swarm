@@ -128,12 +128,15 @@ class SyncQueue:
             return
         from . import loop_contract  # lazy, as in taskstore
 
-        loop_contract.emit_transition(
-            table="swarm.sync-queue", entity_kind=entity_kind, entity_id=entity_id,
-            frm=frm, to=to, correlation_id=correlation_id,
-            guards=("fsm.fail-closed",) if frm is not None else (),
-            state_dir=self.path.parent,
-        )
+        try:
+            loop_contract.emit_transition(
+                table="swarm.sync-queue", entity_kind=entity_kind, entity_id=entity_id,
+                frm=frm, to=to, correlation_id=correlation_id,
+                guards=("fsm.fail-closed",) if frm is not None else (),
+                state_dir=self.path.parent,
+            )
+        except Exception:  # noqa: BLE001 - post-commit audit is fail-open; emit_transition already counted the drop
+            return
 
     def _emit_dead_lettered(self, intent_id: str, frm: str, correlation_id: str | None) -> None:
         """The dead-letter pair: outbox row → dead_lettered + the new

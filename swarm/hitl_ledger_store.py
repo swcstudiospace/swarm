@@ -692,6 +692,32 @@ class HitlLedgerStore:
         if not valid_shape or not _is_hex_digest(mac) or not hmac.compare_digest(
                 mac, self._pending_mac(obj["seq"], obj["head"], obj["prev_hash"], obj["start"])):
             raise HitlStoreCorruptError(f"{pending}: invalid pending marker (tampered?)")
+        # Bind recovery to the stored head anchor: it must be exactly the
+        # pending predecessor (seq-1, prev_hash) or the pending record
+        # itself (crash after the anchor write, before pending was
+        # cleared). An anchor beyond the predecessor proves the chain
+        # advanced past this append, so re-anchoring the captured pending
+        # record would silently erase later records (tail truncation).
+        if not self._anchor_path.is_file():
+            raise HitlStoreCorruptError(
+                f"{self.path}: head anchor missing during pending recovery (truncation or rewrite?)")
+        try:
+            _anchor_obj = json.loads(self._anchor_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HitlStoreCorruptError(f"{self._anchor_path}: unreadable head anchor ({exc})") from exc
+        if (
+            not isinstance(_anchor_obj, dict) or set(_anchor_obj) != {"seq", "head", "mac"}
+            or type(_anchor_obj.get("seq")) is not int or _anchor_obj["seq"] < 0
+            or not _is_hex_digest(_anchor_obj.get("head")) or not _is_hex_digest(_anchor_obj.get("mac"))
+            or not hmac.compare_digest(_anchor_obj["mac"], self._head_mac(_anchor_obj["seq"], _anchor_obj["head"]))
+        ):
+            raise HitlStoreCorruptError(f"{self._anchor_path}: invalid head anchor during pending recovery")
+        if (_anchor_obj["seq"], _anchor_obj["head"]) not in {
+                (obj["seq"] - 1, obj["prev_hash"]), (obj["seq"], obj["head"])}:
+            raise HitlStoreCorruptError(
+                f"{self.path}: head anchor ({_anchor_obj['seq']}, {_anchor_obj['head']!r}) is beyond "
+                f"the pending predecessor ({obj['seq'] - 1}, {obj['prev_hash']!r}); "
+                "refusing pending recovery (truncation or rewrite?)")
         fh.seek(0)
         data = fh.read()
         # start must be an exact record boundary (0 or just past a newline)

@@ -350,13 +350,16 @@ class TrackerSync:
             previous = previous_records.get(ext)
             if previous is not None and previous.state is record.state:
                 continue
-            loop_contract.emit_transition(
-                table="swarm.tracker-sync", entity_kind="tracker-sync", entity_id=ext,
-                frm=previous.state.value if previous is not None else None,
-                to=record.state.value,
-                guards=("fsm.fail-closed",) if previous is not None else (),
-                state_dir=self._state_path.parent,
-            )
+            try:
+                loop_contract.emit_transition(
+                    table="swarm.tracker-sync", entity_kind="tracker-sync", entity_id=ext,
+                    frm=previous.state.value if previous is not None else None,
+                    to=record.state.value,
+                    guards=("fsm.fail-closed",) if previous is not None else (),
+                    state_dir=self._state_path.parent,
+                )
+            except Exception:  # noqa: BLE001 - post-commit audit is fail-open (drop already counted); continue remaining records
+                continue
 
     def _save(self) -> None:
         self._state_path.parent.mkdir(parents=True, exist_ok=True)

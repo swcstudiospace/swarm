@@ -1,33 +1,74 @@
 {
-  "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+  "briefHash": "783766acb56cfe5603ee60b42940a04cb5a7cc400d806b02d9145a9a282ecd63",
   "verdict": {
-    "briefHash": "560d9725c8f85b21aacf1a00f14379e66bca2d59b0f20219370f27a14086cf18",
+    "briefHash": "783766acb56cfe5603ee60b42940a04cb5a7cc400d806b02d9145a9a282ecd63",
     "repo": "swcstudiospace/swarm",
-    "pr": 222,
-    "headSha": "fc31d7c64e754cef90ffdbcca487332b3927951a",
+    "pr": 218,
+    "headSha": "388e181be3d319fec66b13ddc3318c2e23812cfc",
     "round": 1,
     "score": {
       "score": 4,
       "rubricVersion": "v2",
       "openBlockers": 0,
       "openMajors": 0,
-      "openMinors": 0,
+      "openMinors": 2,
       "openNits": 0,
-      "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "minorDeduction": 1,
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 218,
+        "headSha": "388e181be3d319fec66b13ddc3318c2e23812cfc",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/loop_contract.py"
+        },
+        "title": "validate_event's eventless-edge resolution defeats the lifecycle wait-kind guard: when an event-transitions envelope omits `event`, effective_event is set only if exactly one event matches (from,to); ",
+        "body": "validate_event's eventless-edge resolution defeats the lifecycle wait-kind guard: when an event-transitions envelope omits `event`, effective_event is set only if exactly one event matches (from,to); WAITING->RUNNING matches several resolution events (deps_satisfied, input_received, bus_resolved, etc.), so effective_event becomes None, no normalised edge matches, edge_guard is None, and neither the wait_kind check nor _wait_attested runs. The legality check compounds this by treating event=None as a wildcard for any (from,to) pair.\n\nChain: 1) Attacker crafts or emits a swarm.lifecycle envelope with frm=waiting, to=running, event omitted (None), and no valid wait_kind proof in evidence. 2) build_transition_event/emit_transition carries it through validate_event. 3) The legality check passes because ev.event is None satisfies any matching transition row. 4) effective_event resolution finds >1 matching events for waiting->running, yields None, and the edge_guard lookup for event=None finds nothing, so the lifecycle.wait-kind branch is skipped entirely. 5) validate_event returns success and emit_transition appends the envelope to the ring/sink as a validated transition. 6) A downstream consumer or replay trusting validated F1 envelopes accepts a WAITING->RUNNING resume with no proof the required wait kind (dependency/input/bus/etc.) was ever satisfied, bypassing the guard the telemetry owner path mints episode-bound proofs for.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in same diff: the legality check explicitly accepts ev.get('event') is None for any (from,to) row, and _wait_attested/telemetry only mint proofs keyed to a concrete event, while the >1-match branch silently degrades effective_event to None instead of failing closed\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 218,
+        "headSha": "388e181be3d319fec66b13ddc3318c2e23812cfc",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/hitl_ledger_store.py"
+        },
+        "title": "HitlLedgerStore pending recovery re-anchors a truncated chain without consulting the current head: _pending_mac binds only (seq, head, prev_hash, start) — no store path, inode, generation, or current-",
+        "body": "HitlLedgerStore pending recovery re-anchors a truncated chain without consulting the current head: _pending_mac binds only (seq, head, prev_hash, start) — no store path, inode, generation, or current-head seq — and _recover_pending_locked (run first in _read_locked, before _check_anchor_locked) rewrites all anchors to the pending record via _write_anchor_locked on the landed branch, without ever checking the existing .head seq/hash. A captured transient .pending plus its record line can therefore resurrect a superseded record as current head in the same store incarnation.\n\nChain: 1) Attacker with watch/write access to the store directory (no signing key) inotify-watches the .pending sidecar and captures a MAC-valid .pending, record line N, and its start offset during a legitimate append of record N (the marker is only cleared after the anchor write). 2) History later advances to seq M (e.g. an OPEN snapshot superseding ANSWERED record N, or newer gates records). 3) Attacker truncates the JSONL in place to record N's start (prefix 1..N-1 untouched), appends the captured line N, and plants the captured .pending. 4) Next locked read calls _recover_pending_locked first: the pending MAC recomputes identically, records 1..N parse and chain-verify (legitimate signed line), the landed branch calls _write_anchor_locked(records[-1]) re-MACing .head (and replanting .genesis if missing) to seq N, and clears .pending — never comparing against the pre-existing head at seq M. 5) _check_anchor_locked now passes for the truncated chain. 6) ledger_view/_winners/gate honour resurrected record N as the latest decision, silently erasing records N+1..M with no store reset or bootstrap ever triggering.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"second independent signal in same diff: plain-read _check_anchor_locked rejects any chain desynchronised from .head, but _read_locked runs _recover_pending_locked before that check and the landed branch unconditionally rewrites the anchor to the pending head without reading the current .head seq\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 1
+        },
+        "roundRaised": 1,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "11 parts across 22 files"
+        "detail": "4 parts across 33 files"
       },
       {
         "stage": "ember",
@@ -42,7 +83,7 @@
       {
         "stage": "security",
         "status": "ran",
-        "detail": "0 trio findings"
+        "detail": "2 trio findings"
       },
       {
         "stage": "sca",
@@ -52,17 +93,17 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (33 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
         "status": "ran",
-        "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+        "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,30 +202,28 @@
         }
       ]
     },
-    "synthesisAt": 1797962466999,
-    "signature": "c0d12da85ec71c931eab2190ec8cfd169b92f4804cbe1a3e22940371e9903d90"
+    "synthesisAt": 1798068316089,
+    "signature": "75aa08be91ab0cef4b3b11ccce9dab8c52ca2b0228ebb7548e03ab8111e57526"
   },
   "panelScore": {
     "score": 4,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 0,
-    "openMinors": 0,
+    "openMinors": 2,
     "openNits": 0,
-    "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "minorDeduction": 1,
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 4.5,
+    "score": 0,
     "rubricVersion": "v2",
-    "openBlockers": 0,
-    "openMajors": 0,
+    "openBlockers": 1,
+    "openMajors": 7,
     "openMinors": 1,
     "openNits": 0,
     "minorDeduction": 0.5,
@@ -205,19 +244,30 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 0 match(es) on added lines (10 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (30 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "swarm/hitl_ledger_store.py|security|HitlLedgerStore pending recovery re-anchors a truncated chain without consulting the current head: _pending_mac binds on",
+      "swarm/loop_contract.py|security|validate_event's eventless-edge resolution defeats the lifecycle wait-kind guard: when an event-transitions envelope omi"
+    ],
     "incumbentOnly": [
-      "tests/test_ts_scripts.py|test-quality|New test is skipped entirely when bun is absent (@pytest.mark.skipif(not HAS_BUN)) even though its twin-text assertion n"
+      ".muse-review-artifacts/shadow-12.json|correctness|Added as a live non-superseded verdict bound to PR 193 head a0f30d45a3409eced732251566f792d9b946796e, not this PR head, ",
+      ".muse-review-artifacts/shadow-13.json|correctness|Added as a live non-superseded verdict bound to PR 193 head 25d343e74d2002657a042801a442e7c88eda5c1b, not this PR head, ",
+      ".muse-review-artifacts/shadow-14.json|correctness|Added as a live non-superseded verdict bound to PR 193 head 73b2011981f543235ef6b5c1183ed2ec8b39cce0, not this PR head, ",
+      ".muse-review-artifacts/shadow-3.json|correctness|Added as a live non-superseded verdict bound to PR 189 head d17cabc7aad337d7e5b024f6eea7012bf69ea500, not this PR head, ",
+      "swarm/hitl_ledger_store.py|security|_recover_pending_locked validates the pending MAC and parsed prefix, then _write_anchor_locked overwrites the head ancho",
+      "swarm/loop_contract.py|correctness|Public API removed without a compatibility shim: REGISTRY_TRANSPORT_ENV, RegistryTransport, FileTransport, DeferredTrans",
+      "swarm/loop_contract.py|security|Chainable attestation forgery in the default/no-signing-key configuration: _require_mint_authority() only binds SWARM_AT",
+      "swarm/loop_contract.py|security|When ev.event is None for an event-transitions table, effective_event becomes None unless exactly one (from,to) edge mat",
+      "swarm/sync_queue.py|runtime|loop_contract.emit_transition now re-raises SwarmError from validate_event unconditionally and raises on build failure f"
     ]
   },
   "perLens": [
@@ -244,9 +294,9 @@
     },
     {
       "lens": "security",
-      "raised": 0,
+      "raised": 2,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -258,7 +308,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-222-fc31d7c64e75",
+    "runId": "ci-swcstudiospace/swarm-218-388e181be3d3",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }
