@@ -494,3 +494,62 @@ def test_mutated_counter_after_construction_rejected():
     object.__setattr__(forged, "limit", None)
     with pytest.raises(PriorGraphRecordError):
         PriorGraphClient(MutInPlace()).similarity(forged)
+
+
+def test_similarity_scores_are_float_and_json_serializable():
+    import json
+
+    direct = _fixture().similarity(PriorGraphSimilarityRequest({"req": 2, "design": 1, "code": 3}, "m"))
+    via_client = PriorGraphClient(_fixture()).similarity(
+        PriorGraphSimilarityRequest({"req": 2, "design": 1, "code": 3}, "m")
+    )
+    for hit in direct.ranked + via_client.ranked:
+        assert type(hit.score) is float
+    json.dumps([hit.score for hit in via_client.ranked])
+
+
+def test_fixture_uses_first_validated_mix_for_stateful_mapping():
+    from collections.abc import Mapping
+
+    class StatefulMix(Mapping):
+        def __init__(self):
+            self.calls = 0
+            self._data = {"req": 1}
+
+        def __getitem__(self, key):
+            return self._data[key]
+
+        def __iter__(self):
+            return iter(self._data)
+
+        def __len__(self):
+            return len(self._data)
+
+        def items(self):
+            self.calls += 1
+            data = {"req": 1} if self.calls == 1 else {"req": 99}
+            return iter(data.items())
+
+    shape = _shape("ok", ["req.spec"])  # 0.6 for {"req": 1}/"s", 98.6 for {"req": 99}
+    forged = object.__new__(PriorGraphSimilarityRequest)
+    object.__setattr__(forged, "archetype_mix", StatefulMix())
+    object.__setattr__(forged, "size_band", "s")
+    object.__setattr__(forged, "limit", None)
+    ranked = FixturePriorGraphTransport([shape]).similarity(forged).ranked
+    assert ranked[0].score == pytest.approx(0.6)
+    assert type(ranked[0].score) is float
+
+
+def test_transport_band_representation_mutation_rejected():
+    shape = _shape("ok", ["req.spec"])
+
+    class MutatingBand:
+        def similarity(self, request):
+            object.__setattr__(request, "size_band", (4.0, 6.0))
+            return PriorGraphSimilarityResponse(
+                ranked=(PriorGraphSimilarity(shape=shape, score=0.6),)
+            )
+
+    with pytest.raises(PriorGraphRecordError) as excinfo:
+        PriorGraphClient(MutatingBand()).similarity(PriorGraphSimilarityRequest({"req": 1}, "s"))
+    assert excinfo.value.code == ErrorCode.E_CONTRACT

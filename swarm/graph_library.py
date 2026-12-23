@@ -875,7 +875,15 @@ def _stored_mix(request: Any) -> Counter[str] | None:
     return None
 
 
-def _check_similarity_request(request: Any) -> PriorGraphSimilarityRequest:
+def _snapshot_similarity_checked(request: Any) -> tuple[Counter[str], tuple[int, int], int | None]:
+    """Validate a similarity request once and return its scoring snapshot.
+
+    The mix is taken from that single normalization (or the immutable
+    stored snapshot when present), never re-derived from the mutable
+    archetype_mix afterwards: a hostile Mapping whose items() change on
+    a second iteration, or a concurrent in-place Counter mutation, must
+    not substitute a different mix between check and scoring.
+    """
     if not isinstance(request, PriorGraphSimilarityRequest):
         raise PriorGraphInputError(f"similarity: request must be PriorGraphSimilarityRequest, got {type(request).__name__}")
     _check_limit(request.limit, "similarity")
@@ -883,14 +891,16 @@ def _check_similarity_request(request: Any) -> PriorGraphSimilarityRequest:
         raise PriorGraphInputError(f"similarity: archetype_mix must be a mapping or sequence, got {type(request.archetype_mix).__name__}")
     normalized = _normalize_mix(request.archetype_mix)
     try:
-        _strict_band_range(request.size_band)
+        band = _strict_band_range(request.size_band)
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise PriorGraphInputError(f"similarity: invalid size_band {_safe_repr(request.size_band)}: {exc}") from exc
     stored = _stored_mix(request)
     if stored is not None:
         if normalized != stored:
             raise PriorGraphInputError("similarity: archetype_mix was mutated after construction")
+        mix = stored
     else:
+        mix = Counter(normalized)
         # Forged request (no __post_init__ snapshot): freeze the mix just
         # validated so a later re-read/mutation cannot substitute another.
         try:
@@ -898,6 +908,11 @@ def _check_similarity_request(request: Any) -> PriorGraphSimilarityRequest:
             object.__setattr__(request, "archetype_mix", Counter(normalized))
         except Exception:
             pass
+    return mix, band, request.limit
+
+
+def _check_similarity_request(request: Any) -> PriorGraphSimilarityRequest:
+    _snapshot_similarity_checked(request)
     return request
 
 
@@ -923,12 +938,18 @@ def _ensure_similarity_unmutated(
     mix, band, limit = snapshot
     try:
         current_mix = _normalize_mix(request.archetype_mix)
-        current_band = _band_range(request.size_band)
+        current_band = _strict_band_range(request.size_band)
     except Exception as exc:
         raise PriorGraphRecordError(
             f"similarity: transport mutated the request: {type(exc).__name__}"
         ) from exc
-    if current_mix != mix or current_band != band or request.limit != limit:
+    stored = _stored_mix(request)
+    if (
+        current_mix != mix
+        or current_band != band
+        or request.limit != limit
+        or (stored is not None and stored != mix)
+    ):
         raise PriorGraphRecordError("similarity: transport mutated the request")
 
 
@@ -996,15 +1017,18 @@ class FixturePriorGraphTransport:
         )
 
     def similarity(self, request: PriorGraphSimilarityRequest) -> PriorGraphSimilarityResponse:
-        _check_similarity_request(request)
-        mix = _normalize_mix(request.archetype_mix)
-        lo, hi = _band_range(request.size_band)
-        ranked = sorted(
-            (PriorGraphSimilarity(shape=s, score=_score(mix, lo, hi, s)) for s in self._shapes),
-            key=lambda hit: (hit.score, _shape_sort_key(hit.shape)),
+        # Score only from the snapshot taken by the single validated
+        # normalization; never re-read the mutable request fields.
+        mix, (lo, hi), limit = _snapshot_similarity_checked(request)
+        scored = sorted(
+            ((_score(mix, lo, hi, s), _shape_sort_key(s), s) for s in self._shapes),
+            key=lambda item: (item[0], item[1]),
         )
-        if request.limit is not None:
-            ranked = ranked[: request.limit]
+        ranked = [
+            PriorGraphSimilarity(shape=s, score=float(score)) for score, _key, s in scored
+        ]
+        if limit is not None:
+            ranked = ranked[:limit]
         return PriorGraphSimilarityResponse(ranked=tuple(ranked))
 
 
@@ -1034,12 +1058,13 @@ class PriorGraphClient:
     ) -> tuple[PriorGraphSimilarity, ...]:
         try:
             mix = _normalize_mix(archetype_mix)
-            lo, hi = _band_range(size_band)
+            lo, hi = _strict_band_range(size_band)
         except Exception as exc:
             raise PriorGraphRecordError(
                 f"similarity: transport mutated the request: {type(exc).__name__}"
             ) from exc
         ranked: list[PriorGraphSimilarity] = []
+        exact_keys: list[tuple[Fraction, tuple[Any, ...]]] = []
         for hit in _materialize(getattr(response, "ranked", None), "similarity", "ranked", _effective_cap(limit)):
             if not isinstance(hit, PriorGraphSimilarity):
                 raise PriorGraphRecordError("similarity: transport returned a malformed ranked hit")
@@ -1065,9 +1090,9 @@ class PriorGraphClient:
                 raise PriorGraphRecordError(
                     f"similarity: hit score {_safe_repr(hit.score)} does not match recomputed score {_safe_repr(expected)} for source {_safe_repr(validated_shape.source)}"
                 )
-            ranked.append(PriorGraphSimilarity(shape=validated_shape, score=expected))
-        keys = [(hit.score, _shape_sort_key(hit.shape)) for hit in ranked]
-        if keys != sorted(keys):
+            exact_keys.append((expected, _shape_sort_key(validated_shape)))
+            ranked.append(PriorGraphSimilarity(shape=validated_shape, score=float(expected)))
+        if exact_keys != sorted(exact_keys):
             raise PriorGraphRecordError(
                 "similarity: transport returned ranked hits not ordered by (score, shape)"
             )
@@ -1099,16 +1124,10 @@ class PriorGraphClient:
         return PriorGraphHistoryResponse(source=source, shapes=shapes)
 
     def similarity(self, request: PriorGraphSimilarityRequest) -> PriorGraphSimilarityResponse:
-        _check_similarity_request(request)
-        snapshot = _snapshot_similarity(request)
+        snapshot = _snapshot_similarity_checked(request)
         response = self.transport.similarity(request)
         _ensure_similarity_unmutated(request, snapshot)
         ranked = self._validated_ranked(response, snapshot[0], snapshot[1], snapshot[2])
-        keys = [(hit.score, _shape_sort_key(hit.shape)) for hit in ranked]
-        if keys != sorted(keys):
-            raise PriorGraphRecordError(
-                "similarity: transport returned ranked hits not ordered by (score, shape)"
-            )
         return PriorGraphSimilarityResponse(ranked=ranked)
 
     def find_nearest(
@@ -1122,8 +1141,7 @@ class PriorGraphClient:
         MISSING_SUBSTRATE_SURFACE). Deferred transport -> typed E-DEP.
         """
         request = PriorGraphSimilarityRequest(archetype_mix, size_band)
-        _check_similarity_request(request)
-        snapshot = _snapshot_similarity(request)
+        snapshot = _snapshot_similarity_checked(request)
         response = self.transport.similarity(request)
         _ensure_similarity_unmutated(request, snapshot)
         ranked = self._validated_ranked(response, snapshot[0], snapshot[1])
@@ -1136,7 +1154,9 @@ class PriorGraphClient:
                     "hint": "prior-graph transport holds no shapes; no Substrate list surface to fall back to",
                 },
             )
-        best = min(ranked, key=lambda hit: (hit.score, _shape_sort_key(hit.shape)))
+        # _validated_ranked already ordered by exact Fraction score;
+        # ranked[0] preserves ordering beyond float precision.
+        best = ranked[0]
         lo, hi = snapshot[1]
         return TemplateResult(
             found=True,
