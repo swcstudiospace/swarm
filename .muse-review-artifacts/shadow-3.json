@@ -1,38 +1,88 @@
 {
-  "briefHash": "81e9e42a6e9910f8a858827ef4259f7ed19e68ac73ee95e7455a1a3da59caffa",
+  "briefHash": "f909248c4aabfd1d40f20942bbf3d40162aa77d5db72746d037d744f015be60f",
   "verdict": {
-    "briefHash": "81e9e42a6e9910f8a858827ef4259f7ed19e68ac73ee95e7455a1a3da59caffa",
+    "briefHash": "f909248c4aabfd1d40f20942bbf3d40162aa77d5db72746d037d744f015be60f",
     "repo": "swcstudiospace/swarm",
     "pr": 190,
-    "headSha": "a25bfa59f2787b6d597c6f7c225026ee827a025f",
+    "headSha": "5b3db6b4fd1001072a1cfe00295025ee383b45c9",
     "round": 3,
     "score": {
-      "score": 4,
+      "score": 2,
       "rubricVersion": "v2",
       "openBlockers": 0,
-      "openMajors": 0,
+      "openMajors": 3,
       "openMinors": 0,
       "openNits": 0,
       "minorDeduction": 0,
-      "caps": [
-        "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-      ],
+      "caps": [],
       "missingStages": [
         "incumbent"
       ],
       "stagesComplete": false
     },
-    "findings": [],
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 190,
+        "headSha": "5b3db6b4fd1001072a1cfe00295025ee383b45c9",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "scripts/ts/orch_scorecard_v2.ts: the static top-level `import { passthrough }` is outside the try/catch, so a missing or broken passthrough module fails during module loading with a raw Bun error inst",
+        "body": "scripts/ts/orch_scorecard_v2.ts: the static top-level `import { passthrough }` is outside the try/catch, so a missing or broken passthrough module fails during module loading with a raw Bun error instead of the intended JSON E-DEP result and exit code 2.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 190,
+        "headSha": "5b3db6b4fd1001072a1cfe00295025ee383b45c9",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "swarm/orch_status_codec.py _loads/decode_request bytes path: json.loads' default integer conversion raises ValueError above Python's 4300-digit limit before _check_and_convert_request can apply _check",
+        "body": "swarm/orch_status_codec.py _loads/decode_request bytes path: json.loads' default integer conversion raises ValueError above Python's 4300-digit limit before _check_and_convert_request can apply _check_parsed_depth, so an unknown top-level integer literal with e.g. 5000 digits is rejected as invalid JSON even though unknown fields are otherwise ignored and Rust parse_json_request consumes and discards unknown-field overflow integers of arbitrary length (the Python mapping path likewise accepts it by skipping unknown fields).",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 190,
+        "headSha": "5b3db6b4fd1001072a1cfe00295025ee383b45c9",
+        "kind": "correctness",
+        "severity": "major",
+        "provenance": "panel:ember",
+        "title": "tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time: the new bound `t_big < t_small * 8 + 1.0` can pass a quadratic implementation on a fast runner (e.g. t_small=0.05s and t_big≈0.",
+        "body": "tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time: the new bound `t_big < t_small * 8 + 1.0` can pass a quadratic implementation on a fast runner (e.g. t_small=0.05s and t_big≈0.8s is a 16x increase for 4x input yet satisfies both timing assertions), weakening the stated linear-scaling regression guard.",
+        "disposition": {
+          "status": "open",
+          "round": 3
+        },
+        "roundRaised": 3,
+        "rubricVersion": "v2"
+      }
+    ],
     "stageRuns": [
       {
         "stage": "kb-context",
         "status": "ran",
-        "detail": "6 parts across 11 files"
+        "detail": "6 parts across 21 files"
       },
       {
         "stage": "ember",
-        "status": "failed",
-        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+        "status": "ran",
+        "detail": "score 4 confidence 0.82"
       },
       {
         "stage": "claude",
@@ -52,7 +102,7 @@
       {
         "stage": "opengrep",
         "status": "ran",
-        "detail": "0 finding(s) from 9 match(es) on added lines (11 file(s) scanned, engine cache)"
+        "detail": "0 finding(s) from 9 match(es) on added lines (21 file(s) scanned, engine cache)"
       },
       {
         "stage": "ai-security",
@@ -61,8 +111,8 @@
       },
       {
         "stage": "adversary",
-        "status": "ran",
-        "detail": "0 refutation runs"
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
       }
     ],
     "panelComplete": false,
@@ -161,33 +211,31 @@
         }
       ]
     },
-    "synthesisAt": 1798044196982,
-    "signature": "35d310b51222157209103682a31a43ba0b5b2feeb7419287145dddf2cf07f76c"
+    "synthesisAt": 1798056552941,
+    "signature": "6557f65628ede4a0205128e8cf98aebefb123f29b3835e7027177b4e95bf0cf4"
   },
   "panelScore": {
-    "score": 4,
+    "score": 2,
     "rubricVersion": "v2",
     "openBlockers": 0,
-    "openMajors": 0,
+    "openMajors": 3,
     "openMinors": 0,
     "openNits": 0,
     "minorDeduction": 0,
-    "caps": [
-      "required stage(s) did not run (incumbent): capped at 4/5 until run or owner-waived"
-    ],
+    "caps": [],
     "missingStages": [
       "incumbent"
     ],
     "stagesComplete": false
   },
   "incumbentScore": {
-    "score": 2,
+    "score": 2.5,
     "rubricVersion": "v2",
     "openBlockers": 0,
     "openMajors": 1,
-    "openMinors": 7,
+    "openMinors": 3,
     "openNits": 0,
-    "minorDeduction": 2,
+    "minorDeduction": 1.5,
     "caps": [],
     "missingStages": [],
     "stagesComplete": true
@@ -205,26 +253,26 @@
     {
       "stage": "opengrep",
       "status": "ran",
-      "detail": "0 finding(s) from 9 match(es) on added lines (11 file(s) scanned, engine pinned-download)"
+      "detail": "0 finding(s) from 9 match(es) on added lines (21 file(s) scanned, engine pinned-download)"
     },
     {
       "stage": "ai-security",
       "status": "ran",
-      "detail": "0 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      "detail": "1 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
     }
   ],
   "diff": {
     "agreed": [],
-    "panelOnly": [],
+    "panelOnly": [
+      "|correctness|scripts/ts/orch_scorecard_v2.ts: the static top-level `import { passthrough }` is outside the try/catch, so a missing or",
+      "|correctness|swarm/orch_status_codec.py _loads/decode_request bytes path: json.loads' default integer conversion raises ValueError ab",
+      "|correctness|tests/test_redact.py test_quote_noise_floods_are_scanned_in_linear_time: the new bound `t_big < t_small * 8 + 1.0` can p"
+    ],
     "incumbentOnly": [
-      "crates/gsd-route/src/lib.rs|correctness|parse_json_no_duplicates rejects duplicate keys at parse time by returning None from Parser::object, which parse_json_ch",
-      "crates/gsd-route/src/orch_status_wire.rs|correctness|Rust wall_text_int: when was_int is true but int_value is None and wall is finite integral within i64 range it casts wal",
-      "crates/gsd-route/src/orch_status_wire.rs|correctness|encode_request renders verdict rows and task rows via write_value but never validates that tasks/verdicts rows themselve",
-      "crates/gsd-route/src/orch_status_wire.rs|runtime|has_duplicate_keys uses an explicit stack extending with all children without a depth bound. reject_duplicate_keys is ca",
-      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts catches all errors and exits 2 with E-DEP, but String(err) on a non-Error thrown value t",
-      "swarm/orch_status_codec.py|correctness|Python _list_of requires isinstance(value, list) but decode_request accepts mappings where verdicts rows/tasks may be tu",
-      "swarm/orch_status_codec.py|correctness|Python _request_value validates mode/opposite fields and duplicate verdicts/lanes, but encode_request then calls _check_",
-      "tests/test_redact.py|test-quality|tests/test_redact.py weakens the linear-time guard: the old assert t<3.0s on 1MB input is replaced with t_big < t_small*"
+      "scripts/ts/orch_scorecard_v2.ts|correctness|scripts/ts/orch_scorecard_v2.ts places 'import { passthrough }' outside the try/catch that emits fixed E-DEP/exit 2, so ",
+      "swarm/orch_status_codec.py|correctness|_check_row_values prunes by id(item) alone with no depth bound and treats any int/float as valid, relying on _check_know",
+      "swarm/orch_status_codec.py|runtime|_loads with known_only=True relies on json.loads recursion; deeply nested input (e.g. 100k '[') raises RecursionError wh",
+      "swarm/orch_status_codec.py|security|Python encode_request bounds its pre-checks by pruning shared containers per (id, depth), but json.dumps does not prune:"
     ]
   },
   "perLens": [
@@ -237,9 +285,9 @@
     },
     {
       "lens": "ember",
-      "raised": 0,
+      "raised": 3,
       "matched": 0,
-      "precision": 1,
+      "precision": 0,
       "recall": 0
     },
     {
@@ -265,7 +313,7 @@
     }
   ],
   "spend": {
-    "runId": "ci-swcstudiospace/swarm-190-a25bfa59f278",
+    "runId": "ci-swcstudiospace/swarm-190-5b3db6b4fd10",
     "phase": "panel-shadow",
     "estimatedTokens": 96500
   }

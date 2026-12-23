@@ -192,16 +192,69 @@ def _check_parsed_depth(value: Any, depth: int) -> None:
 
 
 def _convert_parsed(value: Any) -> Any:
-    """Materialise raw objects as dicts, first occurrence winning (as obj_get)."""
-    if isinstance(value, _RawObject):
-        obj: dict[str, Any] = {}
-        for key, child in value:
-            if key not in obj:
-                obj[key] = _convert_parsed(child)
-        return obj
-    if isinstance(value, list):
-        return [_convert_parsed(child) for child in value]
-    return value
+    """Materialise raw objects as dicts, first occurrence winning (as obj_get).
+
+    Iterative post-order walk bounded by ``_MAX_DEPTH`` (counting every node,
+    as ``_check_parsed_strict`` does), so conversion never recurses over the
+    parsed tree regardless of which check ran before it.
+    """
+    converted: dict[int, Any] = {}
+    stack: list[tuple[Any, int, bool]] = [(value, 0, False)]
+    while stack:
+        item, depth, expanded = stack.pop()
+        if depth > _MAX_DEPTH:
+            raise _TooDeep()
+        if isinstance(item, _RawObject):
+            if expanded:
+                obj: dict[str, Any] = {}
+                for key, child in item:
+                    if key not in obj:
+                        obj[key] = converted.get(id(child), child)
+                converted[id(item)] = obj
+            else:
+                stack.append((item, depth, True))
+                seen_keys: set[str] = set()
+                for key, child in item:
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        stack.append((child, depth + 1, False))
+        elif isinstance(item, list):
+            if expanded:
+                converted[id(item)] = [converted.get(id(child), child) for child in item]
+            else:
+                stack.append((item, depth, True))
+                stack.extend((child, depth + 1, False) for child in item)
+    return converted.get(id(value), value)
+
+
+def _check_text_depth(text: str) -> None:
+    """Reject container nesting past the guest bound before ``json.loads``.
+
+    Counts ``{``/``[`` outside strings iteratively, so the parser never sees
+    input deep enough for its own recursion to run unbounded (the Rust parser
+    faults at the same bound mid-parse). A container at bracket depth
+    ``_MAX_DEPTH + 1`` sits at node depth ``_MAX_DEPTH``; anything deeper is
+    past the bound for every node it contains.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "{[":
+            depth += 1
+            if depth > _MAX_DEPTH + 1:
+                raise _TooDeep()
+        elif char in "}]" and depth > 0:
+            depth -= 1
 
 
 def _check_and_convert_request(value: Any) -> Any:
@@ -411,6 +464,7 @@ def _loads(
         return obj
 
     try:
+        _check_text_depth(text)
         value = json.loads(
             text, parse_constant=_reject_constant, object_pairs_hook=_object_pairs
         )
@@ -444,34 +498,64 @@ def _list_of(fields: Mapping[str, Any], key: str, name: str | None = None) -> li
     return list(value)
 
 
-def _check_row_values(row: Mapping[str, Any]) -> None:
-    stack: list[Any] = list(row.values())
-    seen: set[int] = set()
+def _check_row_values(row: Mapping[str, Any], depth: int = 0) -> None:
+    """Self-contained row walk: depth bound, i64/finiteness, string keys.
+
+    Prunes per (container, depth) like ``_check_i64`` so a shared DAG is
+    checked once per level while a cycle revisits at ever-greater depths
+    and hits ``_MAX_DEPTH`` instead of being silently pruned by identity.
+    """
+    stack: list[tuple[Any, int]] = [(row, depth)]
+    seen: set[tuple[int, int]] = set()
     while stack:
-        item = stack.pop()
-        if item is None or isinstance(item, (str, bool, int, float)):
+        item, item_depth = stack.pop()
+        if item_depth > _MAX_DEPTH:
+            raise _input("invalid JSON")
+        if _is_int(item):
+            if not (_I64_MIN <= item <= _I64_MAX):
+                raise _input("invalid JSON")
+            continue
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                raise _input("invalid JSON")
+            continue
+        if item is None or isinstance(item, (str, bool)):
             continue
         if isinstance(item, dict):
-            if id(item) in seen:
+            marker = (id(item), item_depth)
+            if marker in seen:
                 continue
-            seen.add(id(item))
-            stack.extend(item.values())
+            seen.add(marker)
+            try:
+                if any(not isinstance(key, str) for key in item):
+                    raise _input("invalid JSON")
+                children = list(item.values())
+            except OrchStatusCodecError:
+                raise
+            except Exception:
+                raise _input("invalid JSON") from None
+            stack.extend((child, item_depth + 1) for child in children)
         elif isinstance(item, (list, tuple)):
-            if id(item) in seen:
+            marker = (id(item), item_depth)
+            if marker in seen:
                 continue
-            seen.add(id(item))
-            stack.extend(item)
+            seen.add(marker)
+            try:
+                children = list(item)
+            except Exception:
+                raise _input("invalid JSON") from None
+            stack.extend((child, item_depth + 1) for child in children)
         else:
             raise _input("invalid JSON")
 
 
-def _rows_of(items: Any, name: str) -> tuple[dict[str, Any], ...]:
+def _rows_of(items: Any, name: str, depth: int = 0) -> tuple[dict[str, Any], ...]:
     rows: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, Mapping) or any(not isinstance(k, str) for k in item):
             raise _bad_field(name)
         row = item if isinstance(item, dict) else dict(item)
-        _check_row_values(row)
+        _check_row_values(row, depth)
         rows.append(row)
     return tuple(rows)
 
@@ -551,7 +635,7 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
         if not isinstance(entry, Mapping):
             raise _bad_field("verdicts")
         task_id = _str_of(entry, "task_id")
-        rows = _rows_of(_list_of(entry, "rows"), "verdicts rows")
+        rows = _rows_of(_list_of(entry, "rows"), "verdicts rows", 4)
         if task_id in seen:
             raise _input("request field verdicts has a duplicate task entry")
         seen.add(task_id)
@@ -561,7 +645,7 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
         mode: OrchStatusMode = "list"
         if fields.get("history") is not None:
             raise _bad_field("history")
-        tasks = _rows_of(_list_of(fields, "tasks"), "tasks")
+        tasks = _rows_of(_list_of(fields, "tasks"), "tasks", 2)
         history: HistoryRequest | None = None
     elif mode_text == "history":
         mode = "history"
@@ -580,12 +664,13 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
             task: dict[str, Any] | None = None
         elif isinstance(task_value, Mapping) and all(isinstance(k, str) for k in task_value):
             task = task_value if isinstance(task_value, dict) else dict(task_value)
-            _check_row_values(task)
+            _check_row_values(task, 2)
         else:
             raise _bad_field("history.task")
         transitions = _rows_of(
             _list_of(history_value, "transitions", "history.transitions"),
             "history.transitions",
+            3,
         )
         history = HistoryRequest(task_id=task_id, task=task, transitions=transitions)
     else:
