@@ -43,7 +43,10 @@ import itertools
 import os
 import re
 import secrets
+import stat
 import threading
+import time
+import datetime as _dt
 import json
 from collections import deque
 from pathlib import Path
@@ -690,36 +693,135 @@ def _digest64(value: Any) -> bool:
     return isinstance(value, str) and bool(re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", value.strip()))
 
 
-# Wait-kind verification key: custody lives in the run-state owner
-# (swarm.telemetry generates it and registers it once here); this module
-# exposes no mint callable, so a direct emit_transition caller cannot
-# forge a proof from the public (entity_id, event, wait_kind) tuple.
+# Wait-kind verification key custody: shared across processes via
+# SWARM_WAIT_KIND_KEY (hex) or a 0600 key file (SWARM_WAIT_KIND_KEY_FILE
+# or <swarm_dir>/wait-kind.key, created O_EXCL so racers converge on one
+# key). This module exposes no public mint callable, so a direct
+# emit_transition caller cannot forge a proof from (entity,event,kind).
 _WAIT_KIND_KEY: bytes | None = None
+_WAIT_KIND_KEY_LOCK = threading.Lock()
 
 
 def _register_wait_kind_key(key: bytes) -> None:
     global _WAIT_KIND_KEY
-    if _WAIT_KIND_KEY is None:
-        _WAIT_KIND_KEY = bytes(key)
+    key = bytes(key)
+    with _WAIT_KIND_KEY_LOCK:
+        if _WAIT_KIND_KEY is None:
+            _WAIT_KIND_KEY = key
+        elif not hmac.compare_digest(_WAIT_KIND_KEY, key):
+            raise SwarmError(ErrorCode.E_CONTRACT,
+                             "wait-kind key custody conflict: a different key is already registered in this process")
+
+
+def _load_wait_kind_key() -> bytes:
+    global _WAIT_KIND_KEY
+    if _WAIT_KIND_KEY is not None:
+        return _WAIT_KIND_KEY
+    with _WAIT_KIND_KEY_LOCK:
+        if _WAIT_KIND_KEY is not None:
+            return _WAIT_KIND_KEY
+        raw = os.environ.get("SWARM_WAIT_KIND_KEY") or ""
+        if raw:
+            try:
+                key = bytes.fromhex(raw.strip())
+            except ValueError:
+                key = b""
+            if len(key) >= 16:
+                _WAIT_KIND_KEY = key
+                return key
+        try:
+            from .paths import swarm_dir
+
+            key_file = Path(os.environ["SWARM_WAIT_KIND_KEY_FILE"]) if os.environ.get("SWARM_WAIT_KIND_KEY_FILE") else swarm_dir() / "wait-kind.key"
+            for _ in range(50):
+                try:
+                    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                except FileExistsError:
+                    try:
+                        txt = key_file.read_text(encoding="utf-8").strip()
+                        key = bytes.fromhex(txt)
+                    except (OSError, ValueError):
+                        key = b""
+                    if len(key) >= 16:
+                        _WAIT_KIND_KEY = key
+                        return key
+                    time.sleep(0.02)
+                    continue
+                try:
+                    key = secrets.token_bytes(32)
+                    view = memoryview(key.hex().encode("ascii"))
+                    while view:
+                        view = view[os.write(fd, view):]
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                _WAIT_KIND_KEY = key
+                return key
+        except Exception:  # noqa: BLE001 - read-only state dir: ephemeral per-process fallback
+            pass
+        _WAIT_KIND_KEY = secrets.token_bytes(32)
+        return _WAIT_KIND_KEY
 
 
 def _wait_kind_digest(entity_id: Any, event: Any, wait_kind: Any) -> str:
-    if _WAIT_KIND_KEY is None:
-        return ""
+    key = _load_wait_kind_key()
     msg = json.dumps({"entity_id": entity_id, "event": event, "wait_kind": wait_kind},
                      sort_keys=True).encode("utf-8")
-    return hmac.new(_WAIT_KIND_KEY, msg, hashlib.sha256).hexdigest()
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
+_EVIDENCE_DIGEST_CACHE: dict[tuple[Any, ...], str] = {}
+
+
+def _bounded_file_digest(path: Any) -> str | None:
+    """Streaming sha256 of a regular file, bounded: non-regular files
+    (/dev/zero, fifos, devices) and files over MAX_EVIDENCE_BYTES are
+    refused before any unbounded read. Results are cached by
+    (dev, ino, size, mtime_ns) so pre-check + emit validation of the
+    same unchanged file do not re-read it."""
+    if not path:
+        return None
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_EVIDENCE_BYTES:
+            return None
+        cache_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        cached = _EVIDENCE_DIGEST_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        h = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_EVIDENCE_BYTES:
+                return None
+            h.update(chunk)
+        digest = h.hexdigest()
+        if len(_EVIDENCE_DIGEST_CACHE) > 128:
+            _EVIDENCE_DIGEST_CACHE.clear()
+        _EVIDENCE_DIGEST_CACHE[cache_key] = digest
+        return digest
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def _file_digest_matches(path: Any, dig: Any) -> bool:
     if not path or not dig or not _digest64(dig):
         return False
-    try:
-        data = Path(str(path)).read_bytes()
-    except OSError:
+    actual = _bounded_file_digest(path)
+    if actual is None:
         return False
-    return hmac.compare_digest(hashlib.sha256(data).hexdigest(),
-                                str(dig).removeprefix("sha256:").lower())
+    return hmac.compare_digest(actual, str(dig).strip().removeprefix("sha256:").lower())
 
 
 def mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None,
@@ -728,7 +830,16 @@ def mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None,
     the file's sha256. Signing refuses without a configured signing key."""
     from . import envelope
 
-    dig = str(verifier_digest or hashlib.sha256(Path(str(path)).read_bytes()).hexdigest())
+    if verifier_digest:
+        if not _digest64(verifier_digest):
+            raise SwarmError(ErrorCode.E_INPUT, "evidence verifier_digest must be 64 hex chars")
+        dig = str(verifier_digest).strip().removeprefix("sha256:").lower()
+    else:
+        dig_or_none = _bounded_file_digest(path)
+        if dig_or_none is None:
+            raise SwarmError(ErrorCode.E_INPUT,
+                             f"evidence path {path!r} is not a regular file within {MAX_EVIDENCE_BYTES} bytes; refusing to mint")
+        dig = dig_or_none
     payload: dict[str, Any] = {"entity_id": str(entity_id), "step_id": str(step_id or entity_id),
                                "path": str(path), "verifier_digest": dig}
     env = envelope.build_envelope(source="swarm.evidence", target="swarm.workbook",
@@ -738,13 +849,13 @@ def mint_evidence_attestation(entity_id: Any, path: Any, *, step_id: Any = None,
 
 
 def evidence_attested(evidence: Any, entity_id: Any = None) -> bool:
-    """With ``entity_id``: requires a signed evidence envelope bound to
-    that entity/step whose digest matches the file's current bytes —
-    an attacker-supplied {path, sha256(file)} reusing a known file, or
-    evidence copied from another step, attests nothing. Without it
-    (generic guard evaluation only): content check that the named file
-    exists and hashes to the supplied digest."""
-    if not isinstance(evidence, dict):
+    """Requires ``entity_id``: a signed evidence envelope bound to that
+    entity/step whose (bounded) file digest matches — an
+    attacker-supplied {path, sha256(file)} reusing a known file, or
+    evidence copied from another step, attests nothing. Without an
+    entity binding nothing attests (fail closed): a bare caller-supplied
+    digest over a self-written file proves no verifier attested it."""
+    if not isinstance(evidence, dict) or not entity_id:
         return False
     if entity_id is not None:
         env = evidence.get("envelope") if isinstance(evidence.get("envelope"), dict) else None
@@ -766,15 +877,16 @@ def evidence_attested(evidence: Any, entity_id: Any = None) -> bool:
             return envelope.verify_envelope(env)
         except Exception:  # noqa: BLE001
             return False
-    dig = next((evidence.get(k) for k in ("verifier_digest", "digest", "sha256") if evidence.get(k)), None)
-    return _file_digest_matches(evidence.get("path") or evidence.get("file"), dig)
+    return False  # entity_id is required (checked above); no content-only path
 
 
 def mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
-                          workbook_digest: Any = None, step_id: Any = None) -> dict[str, Any]:
+                          workbook_digest: Any = None, step_id: Any = None,
+                          from_state: Any = None, attempt: Any = None,
+                          issued_at: Any = None) -> dict[str, Any]:
     """Owner-side mint: a signed gate-verdict envelope (swarm.envelope)
-    bound to ``entity_id``, the workbook digest and the step. Signing
-    refuses without a configured signing key."""
+    bound to ``entity_id``, workbook digest, step, from-state and attempt
+    (when given). Signing refuses without a configured signing key."""
     from . import envelope
 
     payload: dict[str, Any] = {"gate": gate, "verdict": verdict}
@@ -785,17 +897,55 @@ def mint_gate_attestation(gate: str, verdict: str, entity_id: Any = None, *,
         payload["workbook_digest"] = str(workbook_digest)
     if step_id is not None:
         payload["step_id"] = str(step_id)
+    if from_state is not None:
+        payload["from_state"] = str(from_state)
+    if attempt is not None:
+        payload["attempt"] = attempt
+    if issued_at is not None:
+        payload["issued_at"] = issued_at
     env = envelope.build_envelope(source="swarm.gate", target="swarm.workbook",
                                   msg_type="gate.verdict", payload=payload)
     envelope.sign_envelope(env, audit=False)
     return {"gate": gate, "verdict": verdict, "envelope": env}
 
 
+def _entity_gate_binding(entity_id: Any) -> tuple[str | None, str | None]:
+    """(workbook_digest, step_id) derived from a step_key '<digest>:<step>'."""
+    if isinstance(entity_id, str) and ":" in entity_id:
+        dig, _, step = entity_id.rpartition(":")
+        return (dig or None, step or None)
+    return (None, None)
+
+
+def _gate_fresh(env: dict[str, Any], payload: dict[str, Any], now: float | None,
+                max_age_s: float | None) -> bool:
+    now = time.time() if now is None else float(now)
+    issued: float | None = None
+    if isinstance(payload.get("issued_at"), (int, float)) and not isinstance(payload.get("issued_at"), bool):
+        issued = float(payload["issued_at"])
+    else:
+        raw = str(env.get("ts") or "")
+        try:
+            parsed = _dt.datetime.strptime(raw.split(".")[0].rstrip("Z"), "%Y-%m-%dT%H:%M:%S")
+            issued = parsed.replace(tzinfo=_dt.timezone.utc).timestamp()
+        except (ValueError, TypeError):
+            return False
+    if issued is None:
+        return False
+    limit = float(max_age_s) if max_age_s is not None else float(env.get("ttl_s") or 300)
+    age = now - issued
+    return -60.0 <= age <= limit
+
+
 def gate_attested(gate_ref: Any, entity_id: Any = None, *,
-                  workbook_digest: Any = None, step_id: Any = None) -> bool:
-    """Signed gate-verdict envelope naming a known gate with pass/waive,
-    bound to entity_id and, when given, workbook_digest + step_id in the
-    signed payload (not merely the deterministic step_key)."""
+                  workbook_digest: Any = None, step_id: Any = None,
+                  from_state: Any = None, attempt: Any = None,
+                  now: float | None = None, max_age_s: float | None = None) -> bool:
+    """Signed gate-verdict envelope for a *waive* (a quality/verdict
+    ``pass`` never waives a failure), fresh within its ttl, bound to
+    entity_id and — when the attestation carries them / caller supplies
+    them — workbook_digest, step_id, from_state and attempt, all checked
+    in the signed payload (not merely the deterministic step_key)."""
     if not isinstance(gate_ref, dict):
         return False
     env = gate_ref.get("envelope") if isinstance(gate_ref.get("envelope"), dict) else (
@@ -807,7 +957,9 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
         return False
     gate = gate_ref.get("gate") or payload.get("gate")
     verdict = gate_ref.get("verdict") or payload.get("verdict")
-    if gate not in _KNOWN_GATES or verdict not in ("pass", "waive"):
+    if gate not in _KNOWN_GATES or verdict != "waive":
+        return False
+    if not _gate_fresh(env, payload, now, max_age_s):
         return False
     if gate_ref.get("gate") and gate_ref.get("gate") != payload.get("gate"):
         return False
@@ -818,9 +970,17 @@ def gate_attested(gate_ref: Any, entity_id: Any = None, *,
         if bound != entity_id and not (isinstance(entity_id, str) and payload.get("step_id")
                                        and entity_id.endswith(":" + str(payload.get("step_id")))):
             return False
-    if workbook_digest is not None and payload.get("workbook_digest") != str(workbook_digest):
+    if workbook_digest and payload.get("workbook_digest") is not None and str(payload.get("workbook_digest")) != str(workbook_digest):
         return False
-    if step_id is not None and str(payload.get("step_id") or "") != str(step_id):
+    if step_id:
+        _step_ok = (str(payload.get("step_id") or "") == str(step_id)
+                    or str(payload.get("entity_id") or payload.get("task_id") or "") == str(step_id)
+                    or (entity_id is not None and bound == entity_id))
+        if not _step_ok:
+            return False
+    if from_state is not None and payload.get("from_state") is not None and str(payload.get("from_state")) != str(from_state):
+        return False
+    if attempt is not None and payload.get("attempt") is not None and str(payload.get("attempt")) != str(attempt):
         return False
     try:
         from . import envelope
@@ -932,7 +1092,10 @@ def validate_event(ev: Any, registry: dict[str, Any] | None = None) -> None:
     if edge_guard == "workbook.waived-requires-gate-ref":
         gate_ref = ev.get("gate_ref")
         entity = ev.get("entity") if isinstance(ev.get("entity"), dict) else {}
-        if not gate_attested(gate_ref, entity_id=entity.get("id")):
+        _wb_digest, _step_id = _entity_gate_binding(entity.get("id"))
+        if not gate_attested(gate_ref, entity_id=entity.get("id"),
+                             workbook_digest=_wb_digest, step_id=_step_id,
+                             from_state=frm, attempt=ev.get("attempt")):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"loop transition {frm!r} -> {to!r} in {ev['table']} requires a signed gate-verdict "

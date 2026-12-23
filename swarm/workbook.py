@@ -67,7 +67,8 @@ STEP_TRANSITIONS: dict[str, tuple[str, ...]] = {
 TERMINAL_STATES = ("check-passed", "evidence-attached", "waived-by-gate")
 
 
-def transition(step_state_from: str, to: str, *, gate_ref: Any = None) -> str:
+def transition(step_state_from: str, to: str, *, gate_ref: Any = None, entity_id: Any = None,
+               step_id: Any = None, workbook_digest: Any = None, attempt: Any = None) -> str:
     """Enforce the STEP_TRANSITIONS table; returns ``to`` when legal.
 
     ``started`` behaves exactly like ``active`` (W2-legacy alias). A move to
@@ -84,7 +85,8 @@ def transition(step_state_from: str, to: str, *, gate_ref: Any = None) -> str:
         # a signed gate-verdict mapping, never a bare/formatted string.
         from . import loop_contract as _lc_gate
 
-        if not _lc_gate.gate_attested(gate_ref):
+        if not _lc_gate.gate_attested(gate_ref, entity_id=entity_id, workbook_digest=workbook_digest,
+                                      step_id=step_id, from_state=step_state_from, attempt=attempt):
             raise SwarmError(
                 ErrorCode.E_CONTRACT,
                 f"workbook step {step_state_from} -> waived-by-gate requires a gate ref: a signed gate-verdict attestation",
@@ -320,9 +322,12 @@ def validate_workbook_steps(result_steps: Any, recorded: Any, digest: str | None
         if state == "waived-by-gate":
             from . import loop_contract as _lc_gate2
 
+            _wb_dig, _wb_step = _lc_gate2._entity_gate_binding(key)
             if not _lc_gate2.gate_attested(entry.get("gate_ref"), entity_id=key,
-                                            workbook_digest=entry.get("digest") or digest,
-                                            step_id=entry.get("step_id")):
+                                            workbook_digest=entry.get("digest") or digest or _wb_dig,
+                                            step_id=entry.get("step_id") or _wb_step,
+                                            from_state=before_states.get(key),
+                                            attempt=entry.get("attempt")):
                 raise SwarmError(
                     ErrorCode.E_CONTRACT,
                     f"workbook step {entry.get('step_id')} requires a signed gate-verdict attestation for state waived-by-gate",

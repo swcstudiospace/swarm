@@ -30,7 +30,7 @@ from swarm import workbook
 from swarm.errors import ErrorCode, SwarmError
 
 
-def _attested(entity_id=None) -> dict:
+def _attested(entity_id="s1") -> dict:
     p = Path(__file__)
     if entity_id is None:
         return {"path": str(p), "verifier_digest": hashlib.sha256(p.read_bytes()).hexdigest()}
@@ -50,7 +50,7 @@ def _both_layers(name: str, ctx: dict) -> dict:
 # --- spec'd guards: agree/refuse identically across layers --------------------
 
 def test_workbook_evidence_required_agree_and_refuse_identically():
-    agree = _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": _attested()})
+    agree = _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": _attested(), "entity_id": "s1"})
     assert _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": {"verifier_digest": "ab" * 32}})["verdict"] == "fail"
     assert _both_layers("workbook.evidence-required", {"state": "check-passed", "evidence": "run.log"})["verdict"] == "fail"
     assert agree["verdict"] == "pass"
@@ -172,6 +172,7 @@ def test_real_validate_refuses_evidence_and_wait_kind_guards():
     with pytest.raises(SwarmError) as excinfo:
         loop_contract.validate_event(no_kind)
     assert excinfo.value.details.get("guard") == "lifecycle.wait-kind"
+    # F-36/F-37/F-38/F-39 regressions (see test below for the focused pins)
     wrong_kind = loop_contract.build_transition_event(
         table="swarm.lifecycle", entity_kind="run", entity_id="r1",
         frm="waiting", to="queued", event="deps_satisfied", wait_kind="input")
@@ -194,7 +195,7 @@ def test_real_validate_refuses_evidence_and_wait_kind_guards():
 def test_greedy_walk_truncated_at_cap_and_skipped_blocked_edges():
     # F-10: cap exhaustion at a non-terminal state is "truncated", not
     # terminal/incomplete; rerouted-around blocked edges are recorded.
-    capped = loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": _attested()}, max_steps=1)
+    capped = loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": _attested(), "entity_id": "s1"}, max_steps=1)
     assert capped["status"] == "truncated"
     rerouted = loop_contract.simulate_walk("swarm.workbook", "active", {})
     assert rerouted["status"] == "blocked"
@@ -396,7 +397,7 @@ def test_greedy_walk_reroutes_around_blocked_first_successor(monkeypatch):
 
 
 def test_greedy_walk_allows_revisiting_states():
-    result = loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": _attested()})
+    result = loop_contract.simulate_walk("swarm.workbook", "active", {"evidence": _attested(), "entity_id": "s1"})
     assert result["status"] == "terminal"
     assert result["path"].count("active") >= 2
     assert len(result["guards"]) == len(result["path"]) - 1
@@ -417,6 +418,42 @@ def test_validate_event_rejects_stripped_edge_guards_and_fabricated_gate():
         frm="active", to="waived-by-gate", gate_ref="gate-1")
     with pytest.raises(SwarmError):
         loop_contract.validate_event(fabricated)
+
+
+def test_f36_f39_bounded_evidence_waive_only_and_shared_wait_key(tmp_path, monkeypatch):
+    import time as _time
+
+    # F-36: /dev/zero (non-regular) and oversize files never attesting/minting.
+    junk = {"path": "/dev/zero", "verifier_digest": "ab" * 32}
+    assert loop_contract.evidence_attested(junk, entity_id="s1") is False
+    with pytest.raises(SwarmError):
+        loop_contract.mint_evidence_attestation("s1", "/dev/zero")
+    # F-37: no entity binding -> nothing attests, even a correct self-digest.
+    p = Path(__file__)
+    unsigned = {"path": str(p), "verifier_digest": hashlib.sha256(p.read_bytes()).hexdigest()}
+    assert loop_contract.evidence_attested(unsigned) is False
+    assert loop_contract.evaluate_guard("workbook.evidence-required",
+                                         {"state": "check-passed", "evidence": unsigned})["verdict"] == "fail"
+    # F-38: a 'pass' verdict never waives; bound attempt/from replay refused; stale refused.
+    _pass = loop_contract.mint_gate_attestation("quality", "pass", "s1")
+    assert loop_contract.gate_attested(_pass, entity_id="s1") is False
+    bound = loop_contract.mint_gate_attestation("quality", "waive", "s1", from_state="check-failed", attempt=1)
+    assert loop_contract.gate_attested(bound, entity_id="s1", from_state="check-failed", attempt=1) is True
+    assert loop_contract.gate_attested(bound, entity_id="s1", from_state="check-failed", attempt=2) is False
+    stale = loop_contract.mint_gate_attestation("quality", "waive", "s1", issued_at=_time.time() - 10_000)
+    assert loop_contract.gate_attested(stale, entity_id="s1") is False
+    # F-39: env-shared key verifies after in-process reset; conflicting registration is loud.
+    monkeypatch.setenv("SWARM_WAIT_KIND_KEY", "cd" * 32)
+    orig = loop_contract._WAIT_KIND_KEY
+    try:
+        loop_contract._WAIT_KIND_KEY = None
+        d1 = loop_contract._wait_kind_digest("r1", "deps_satisfied", "dependency")
+        loop_contract._WAIT_KIND_KEY = None
+        assert loop_contract._wait_kind_digest("r1", "deps_satisfied", "dependency") == d1
+        with pytest.raises(SwarmError):
+            loop_contract._register_wait_kind_key(b"x" * 32)
+    finally:
+        loop_contract._WAIT_KIND_KEY = orig
 
 
 def test_validate_registry_rejects_non_dict_guards():

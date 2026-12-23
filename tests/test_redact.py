@@ -1576,14 +1576,17 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     import time
 
     def _per_run(text):
-        # Repeat until the measurement window is >=100ms so timer resolution
-        # and first-run warm-up cannot make t_small ~0; median (not min) of
-        # per-run averages over 5 windows is the robust central estimate.
+        # Repeat until each window is >=250ms so timer resolution/warm-up
+        # cannot make the small-size time ~0; median of per-run averages
+        # over 5 windows is the robust central estimate. Sizes differ 8x:
+        # linear ~8x time, quadratic ~64x, at large absolute times on any
+        # machine — the ratio threshold below (20x, near sqrt(8*64))
+        # separates them without hiding behind a small denominator.
         _timed(text)  # warm-up, discarded
         avgs = []
         for _ in range(5):
             reps, elapsed = 0, 0.0
-            while elapsed < 0.1:
+            while elapsed < 0.25:
                 t0 = time.perf_counter()
                 _timed(text)
                 elapsed += time.perf_counter() - t0
@@ -1593,14 +1596,12 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
 
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
-        big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
+        big = lead + unit * (2_000_000 // len(unit)) + "\npassword=hunter2"
         t_small = _per_run(small)
         t_big = _per_run(big)
         out = redact_text(big)
-        assert t_big < 10.0, (lead, unit, t_big)
-        # 4x input: linear ~4x, quadratic ~16x; *8 separates them on medians
-        # measured over >=100ms windows (no ~0 denominator, no min-of-3 bias).
-        assert t_small > 0 and t_big < t_small * 8, (lead, unit, t_small, t_big)
+        assert t_small >= 0.02, (lead, unit, t_small)  # absolute floor: ratio is meaningless near timer noise
+        assert t_big < t_small * 20, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 

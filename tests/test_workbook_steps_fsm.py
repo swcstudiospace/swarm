@@ -155,6 +155,17 @@ def test_validate_old_states_unchanged():
     assert "workbook step s1" in str(excinfo.value)
 
 
+def test_transition_entity_bound_gate_ref():
+    # F-38/F-40: transition honours entity binding when supplied.
+    mine = loop_contract.mint_gate_attestation("quality", "waive", "ent-1")
+    assert transition("check-failed", "waived-by-gate", gate_ref=mine, entity_id="ent-1") == "waived-by-gate"
+    with pytest.raises(SwarmError):
+        transition("check-failed", "waived-by-gate", gate_ref=mine, entity_id="ent-2")
+    _pass = loop_contract.mint_gate_attestation("quality", "pass", "ent-1")
+    with pytest.raises(SwarmError):
+        transition("check-failed", "waived-by-gate", gate_ref=_pass, entity_id="ent-1")
+
+
 def test_validate_accepts_new_states():
     merged = validate_workbook_steps(
         [

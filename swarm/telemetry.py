@@ -57,19 +57,12 @@ _WAIT_KIND_KEY: bytes | None = None
 
 
 def _mint_wait_kind_proof(entity_id, event, wait_kind) -> str:
-    """Run-state owner mint (sole custody of the wait-kind key)."""
-    global _WAIT_KIND_KEY
-    import hashlib as _hl
-    import hmac as _hm
+    """Run-state owner mint: delegates to loop_contract's shared
+    (env/file-persisted) wait-kind key custody so proofs verify across
+    processes, workers and restarts sharing the same state dir."""
+    from . import loop_contract as _lc
 
-    if _WAIT_KIND_KEY is None:
-        _WAIT_KIND_KEY = os.urandom(32)
-        from . import loop_contract as _lc
-
-        _lc._register_wait_kind_key(_WAIT_KIND_KEY)
-    msg = json.dumps({"entity_id": entity_id, "event": event, "wait_kind": wait_kind},
-                     sort_keys=True).encode("utf-8")
-    return _hm.new(_WAIT_KIND_KEY, msg, _hl.sha256).hexdigest()
+    return _lc._wait_kind_digest(entity_id, event, wait_kind)
 
 LIVE_SCHEMA = "swarm.live.v1"
 LIVE_FILE = "live.json"
