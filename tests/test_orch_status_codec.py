@@ -552,3 +552,85 @@ def test_scalar_at_depth_129_is_invalid_json():
     with pytest.raises(OrchStatusCodecError) as excinfo:
         decode_request({**LIST_REQUEST, "unknown": nested(128)})
     assert str(excinfo.value) == "E-INPUT: invalid JSON"
+
+
+def test_encode_rejects_malformed_containers_as_bad_fields():
+    list_base = decode_request(LIST_REQUEST)
+    history_base = decode_request(HISTORY_REQUEST)
+    cases = [
+        ({"tasks": None}, "tasks"),
+        ({"tasks": 123}, "tasks"),
+        ({"verdicts": None}, "verdicts"),
+        ({"verdicts": ({"task_id": "T-A", "rows": ()},)}, "verdicts"),
+        ({"verdicts": (VerdictEntry(task_id="T-A", rows=None),)}, "verdicts rows"),
+        ({"now_wall": "soon"}, "now_wall"),
+        ({"now_wall": None}, "now_wall"),
+        ({"now_wall": True}, "now_wall"),
+        ({"event_walls": None}, "event_walls"),
+        ({"event_walls": {"T-A": (1.0,)}}, "event_walls"),
+        ({"event_walls": (("T-A", ("x",)),)}, "event_walls"),
+        ({"event_walls": (("T-A",),)}, "event_walls"),
+        ({"event_walls": ((123, (1.0,)),)}, "event_walls"),
+    ]
+    for change, name in cases:
+        bad = OrchStatusRequest(**{**list_base.__dict__, **change})
+        with pytest.raises(OrchStatusCodecError) as excinfo:
+            encode_request(bad)
+        assert str(excinfo.value) == f"E-INPUT: request field {name} is missing or has the wrong type"
+    history_cases = [
+        ({"task_id": "T-A", "task": None, "transitions": ()}, "history"),
+        (
+            HistoryRequest(task_id="T-A", task=None, transitions=None),
+            "history.transitions",
+        ),
+        (HistoryRequest(task_id="T-A", task="x", transitions=()), "history.task"),
+    ]
+    for history, name in history_cases:
+        bad = OrchStatusRequest(**{**history_base.__dict__, "history": history})
+        with pytest.raises(OrchStatusCodecError) as excinfo:
+            encode_request(bad)
+        assert str(excinfo.value) == f"E-INPUT: request field {name} is missing or has the wrong type"
+
+
+def test_encode_validation_order_and_nonfinite_message_match_rust():
+    list_base = decode_request(LIST_REQUEST)
+    # Row object-ness (Rust encode phase 1) beats the list-mode history
+    # opposite-field check, and verdict rows beat duplicate verdict ids.
+    bad = OrchStatusRequest(
+        **{
+            **list_base.__dict__,
+            "tasks": (1,),
+            "history": HistoryRequest(task_id="T-A", task=None, transitions=()),
+        }
+    )
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_request(bad)
+    assert str(excinfo.value) == "E-INPUT: request field tasks is missing or has the wrong type"
+    bad = OrchStatusRequest(
+        **{
+            **list_base.__dict__,
+            "verdicts": (
+                VerdictEntry(task_id="T-A", rows=()),
+                VerdictEntry(task_id="T-A", rows=(1,)),
+            ),
+        }
+    )
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_request(bad)
+    assert str(excinfo.value) == "E-INPUT: request field verdicts rows is missing or has the wrong type"
+    # A non-finite float inside a row (or a wall) is the guest's distinct
+    # non-finite message on encode, after the duplicate-lane check.
+    bad = OrchStatusRequest(**{**list_base.__dict__, "tasks": ({"n": float("inf")},)})
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_request(bad)
+    assert str(excinfo.value) == "E-INPUT: request contains a non-finite number"
+    bad = OrchStatusRequest(**{**list_base.__dict__, "now_wall": float("nan")})
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_request(bad)
+    assert str(excinfo.value) == "E-INPUT: request contains a non-finite number"
+    bad = OrchStatusRequest(
+        **{**list_base.__dict__, "event_walls": (("T-A", (float("inf"),)), ("T-A", (1.0,)))}
+    )
+    with pytest.raises(OrchStatusCodecError) as excinfo:
+        encode_request(bad)
+    assert str(excinfo.value) == "E-INPUT: invalid JSON"

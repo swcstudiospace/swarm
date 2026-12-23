@@ -87,10 +87,11 @@ fn list_of_named<'a>(
 
 fn has_duplicate_keys(value: &Json) -> bool {
     // Full iterative traversal at any depth: a programmatically built value
-    // carrying duplicate keys below MAX_JSON_DEPTH is the same invalid JSON
+    // carrying duplicate keys at any depth is the same invalid JSON
     // the wire parser refuses, so decode must not prune deep branches.
-    // Deep duplicate-free rows still decode here; encode_request rejects
-    // them by depth via ensure_finite_at.
+    // ``decode_request`` additionally rejects deep or non-finite values
+    // via ``reject_deep_or_nonfinite``; ``orch_status_reply`` sees only
+    // parser-bounded values on the wire path.
     let mut stack: Vec<&Json> = vec![value];
     while let Some(item) = stack.pop() {
         match item {
@@ -108,6 +109,29 @@ fn has_duplicate_keys(value: &Json) -> bool {
         }
     }
     false
+}
+
+/// Mirrors Python ``_check_i64`` on the decode path: every node deeper than
+/// [`MAX_JSON_DEPTH`] and every non-finite float, anywhere in the value, is
+/// ``invalid JSON``, so a programmatic value Python's ``decode_request``
+/// refuses upfront is refused here instead of failing later at encode time.
+fn reject_deep_or_nonfinite(value: &Json) -> Result<(), SeamError> {
+    let invalid = || SeamError::new(ErrorCode::Input, "invalid JSON");
+    let mut stack: Vec<(&Json, usize)> = vec![(value, 0)];
+    while let Some((item, depth)) = stack.pop() {
+        if depth > MAX_JSON_DEPTH {
+            return Err(invalid());
+        }
+        match item {
+            Json::Float(number) if !number.is_finite() => return Err(invalid()),
+            Json::Arr(items) => stack.extend(items.iter().map(|item| (item, depth + 1))),
+            Json::Obj(fields) => {
+                stack.extend(fields.iter().map(|(_, item)| (item, depth + 1)))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn reject_duplicate_keys_at(value: &Json, _depth: usize) -> Result<(), SeamError> {
@@ -467,6 +491,7 @@ pub struct OrchStatusRequest<'a> {
 /// engine; this is the structural typed form of the schema.
 pub fn decode_request(request: &Json) -> Result<OrchStatusRequest<'_>, SeamError> {
     reject_duplicate_keys(request)?;
+    reject_deep_or_nonfinite(request)?;
     let fields = object_of(request, "request")?;
     let mode = str_of(fields, "mode")?;
     let agent = str_of(fields, "agent")?;
@@ -1436,10 +1461,9 @@ mod tests {
         }
         let row = Json::Obj(cols(&[("n", deep)]));
         let req4 = request("list", vec![row], Vec::new(), Json::Null);
-        let typed4 = decode_request(&req4).map_err(message)?;
         assert_eq!(
-            encode_request(&typed4).err().map(|e| e.code()),
-            Some(ErrorCode::Input)
+            message(decode_request(&req4).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
         );
         Ok(())
     }
@@ -1585,8 +1609,15 @@ mod tests {
             deep = Json::Arr(vec![deep]);
         }
         let row = Json::Obj(cols(&[("n", deep)]));
-        let deep_req = request("list", vec![row], Vec::new(), Json::Null);
-        let deep_typed = decode_request(&deep_req).map_err(message)?;
+        let deep_req = request("list", vec![row.clone()], Vec::new(), Json::Null);
+        assert_eq!(
+            message(decode_request(&deep_req).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
+        );
+        let deep_rows: &'static [Json] = Box::leak(vec![row].into_boxed_slice());
+        let mut deep_typed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
+            .map_err(message)?;
+        deep_typed.tasks = deep_rows;
         assert_eq!(
             message(encode_request(&deep_typed).err().ok_or("expected an error")?),
             "E-INPUT: invalid JSON"
@@ -1696,6 +1727,38 @@ mod tests {
         assert_eq!(
             message(orch_status_reply(&req).err().ok_or("expected an error")?),
             "E-INPUT: invalid JSON"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_rejects_nonfinite_and_encode_order_matches_python() -> TestResult {
+        let row = Json::Obj(cols(&[("n", Json::Float(f64::INFINITY))]));
+        let req = request("list", vec![row], Vec::new(), Json::Null);
+        assert_eq!(
+            message(decode_request(&req).err().ok_or("expected an error")?),
+            "E-INPUT: invalid JSON"
+        );
+        let bad_rows: &'static [Json] = Box::leak(vec![Json::Int(1)].into_boxed_slice());
+        let mut typed = decode_request(&request("list", Vec::new(), Vec::new(), Json::Null))
+            .map_err(message)?;
+        typed.tasks = bad_rows;
+        typed.history = Some(HistoryRequest {
+            task_id: "T-A",
+            task: None,
+            transitions: &[],
+        });
+        assert_eq!(
+            message(encode_request(&typed).err().ok_or("expected an error")?),
+            "E-INPUT: request field tasks is missing or has the wrong type"
+        );
+        let inf_rows: &'static [Json] =
+            Box::leak(vec![Json::Obj(cols(&[("n", Json::Float(f64::NAN))]))].into_boxed_slice());
+        typed.tasks = inf_rows;
+        typed.history = None;
+        assert_eq!(
+            message(encode_request(&typed).err().ok_or("expected an error")?),
+            "E-INPUT: request contains a non-finite number"
         );
         Ok(())
     }

@@ -157,6 +157,49 @@ def _check_i64(value: Any) -> Any:
     return value
 
 
+class _NonFinite(Exception):
+    """A float with no JSON spelling (NaN/Infinity) in an encode row or wall."""
+
+
+def _has_non_string_key(value: Any) -> bool:
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, Mapping):
+            if any(not isinstance(key, str) for key in item):
+                return True
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return False
+
+
+def _check_finite_at(value: Any, depth: int) -> None:
+    """Encode-phase check mirroring Rust ``ensure_finite_at`` at a wire depth.
+
+    Depth and oversize/non-string-key faults raise as ``invalid JSON`` faults;
+    a non-finite float raises ``_NonFinite`` so encode can report the guest's
+    distinct non-finite message instead.
+    """
+    stack: list[tuple[Any, int]] = [(value, depth)]
+    while stack:
+        item, item_depth = stack.pop()
+        if item_depth > _MAX_DEPTH:
+            raise _TooDeep()
+        if _is_int(item):
+            if not (_I64_MIN <= item <= _I64_MAX):
+                raise OverflowError(item)
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise _NonFinite()
+        elif isinstance(item, Mapping):
+            if any(not isinstance(key, str) for key in item):
+                raise OverflowError("non-string key")
+            stack.extend((child, item_depth + 1) for child in item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend((child, item_depth + 1) for child in item)
+
+
 def _loads(data: bytes | str, *, code: str, utf8_message: str, json_message: str) -> Any:
     if isinstance(data, (bytes, bytearray)):
         try:
@@ -347,6 +390,15 @@ def decode_request(data: bytes | str | Mapping[str, Any]) -> OrchStatusRequest:
 
 
 def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
+    # Validation mirrors Rust ``encode_request`` phase for phase: row
+    # object-ness (and the Python analogue of duplicate keys, a non-string
+    # key anywhere in a row) for tasks, verdict rows and history, then
+    # duplicate verdict task ids, then the mode/opposite-field checks, then
+    # duplicate event-wall lanes, then finite checks at the Rust wire
+    # depths. The typed Rust fields need no scalar checks; the Python
+    # scalar/container type checks stand where the guest's field reads do.
+    if not isinstance(request, OrchStatusRequest):
+        raise _bad_field("request")
     if not isinstance(request.mode, str):
         raise _bad_field("mode")
     if not isinstance(request.agent, str):
@@ -362,62 +414,114 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
     if not _is_int(request.events):
         raise _bad_field("events")
     if not _is_number(request.now_wall):
-        raise ValueError("now_wall must be a number")
-    seen_task_ids: set[str] = set()
-    for entry in request.verdicts:
-        if not isinstance(entry.task_id, str):
-            raise _bad_field("task_id")
-        if entry.task_id in seen_task_ids:
-            raise _input("request field verdicts has a duplicate task entry")
-        seen_task_ids.add(entry.task_id)
-    if request.mode == "list":
-        if request.history is not None:
-            raise _bad_field("history")
-    elif request.mode == "history":
-        if request.tasks:
-            raise _bad_field("tasks")
-        if request.history is None:
-            raise _bad_field("history")
-    else:
-        raise _input('request field mode must be "list" or "history"')
-    seen_lanes: set[str] = set()
-    for lane, walls in request.event_walls:
-        if lane in seen_lanes:
-            raise _input("invalid JSON")
-        seen_lanes.add(lane)
-        if not all(_is_number(wall) for wall in walls):
-            raise ValueError("event_walls entries must be numbers")
+        raise _bad_field("now_wall")
+
     def _rows(rows: Any, name: str) -> tuple[dict[str, Any], ...]:
-        # Rust encode rejects a non-object row with bad-field; non-string keys
-        # inside a row are caught by _check_i64 in encode_request as invalid
-        # JSON (json.dumps would otherwise silently coerce them).
+        if not isinstance(rows, (list, tuple)):
+            raise _bad_field(name)
         out: list[dict[str, Any]] = []
         for row in rows:
             if not isinstance(row, Mapping):
                 raise _bad_field(name)
+            if _has_non_string_key(row):
+                raise _input("invalid JSON")
             out.append(row if isinstance(row, dict) else dict(row))
         return tuple(out)
 
     tasks_value = _rows(request.tasks, "tasks")
-    verdicts_value = [
-        {"task_id": entry.task_id, "rows": _rows(entry.rows, "verdicts rows")}
-        for entry in request.verdicts
-    ]
-    if request.history is None:
-        history_value: Any = None
-    else:
+    if not isinstance(request.verdicts, (list, tuple)):
+        raise _bad_field("verdicts")
+    verdicts_validated: list[tuple[str, tuple[dict[str, Any], ...]]] = []
+    for entry in request.verdicts:
+        if not isinstance(entry, VerdictEntry):
+            raise _bad_field("verdicts")
+        if not isinstance(entry.task_id, str):
+            raise _bad_field("task_id")
+        verdicts_validated.append((entry.task_id, _rows(entry.rows, "verdicts rows")))
+    history_value: Any = None
+    history_task: dict[str, Any] | None = None
+    transitions_value: tuple[dict[str, Any], ...] = ()
+    if request.history is not None:
+        if not isinstance(request.history, HistoryRequest):
+            raise _bad_field("history")
         if not isinstance(request.history.task_id, str):
             raise _bad_field("history.task_id")
         task_row = request.history.task
         if task_row is not None:
             if not isinstance(task_row, Mapping):
                 raise _bad_field("history.task")
+            if _has_non_string_key(task_row):
+                raise _input("invalid JSON")
             task_row = task_row if isinstance(task_row, dict) else dict(task_row)
+        history_task = task_row
+        transitions_value = _rows(request.history.transitions, "history.transitions")
         history_value = {
             "task_id": request.history.task_id,
             "task": task_row,
-            "transitions": _rows(request.history.transitions, "history.transitions"),
+            "transitions": transitions_value,
         }
+    seen_task_ids: set[str] = set()
+    for task_id, _rows_value in verdicts_validated:
+        if task_id in seen_task_ids:
+            raise _input("request field verdicts has a duplicate task entry")
+        seen_task_ids.add(task_id)
+    if request.mode == "list":
+        if request.history is not None:
+            raise _bad_field("history")
+    elif request.mode == "history":
+        if tasks_value:
+            raise _bad_field("tasks")
+        if request.history is None:
+            raise _bad_field("history")
+    else:
+        raise _input('request field mode must be "list" or "history"')
+    if not isinstance(request.event_walls, (list, tuple)):
+        raise _bad_field("event_walls")
+    event_walls_validated: list[tuple[str, tuple[int | float, ...]]] = []
+    for item in request.event_walls:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise _bad_field("event_walls")
+        lane, walls = item[0], item[1]
+        if (
+            not isinstance(lane, str)
+            or not isinstance(walls, (list, tuple))
+            or not all(_is_number(wall) for wall in walls)
+        ):
+            raise _bad_field("event_walls")
+        event_walls_validated.append((lane, tuple(walls)))
+    seen_lanes: set[str] = set()
+    for lane, _walls in event_walls_validated:
+        if lane in seen_lanes:
+            raise _input("invalid JSON")
+        seen_lanes.add(lane)
+
+    def _nonfinite() -> OrchStatusCodecError:
+        return _input("request contains a non-finite number")
+
+    if isinstance(request.now_wall, float) and not math.isfinite(request.now_wall):
+        raise _nonfinite()
+    for _lane, walls in event_walls_validated:
+        if any(isinstance(wall, float) and not math.isfinite(wall) for wall in walls):
+            raise _nonfinite()
+
+    def _finite_at(value: Any, depth: int) -> None:
+        try:
+            _check_finite_at(value, depth)
+        except _NonFinite:
+            raise _nonfinite() from None
+        except (OverflowError, RecursionError, _TooDeep):
+            raise _input("invalid JSON") from None
+
+    for row in tasks_value:
+        _finite_at(row, 2)
+    for _task_id, rows_value in verdicts_validated:
+        for row in rows_value:
+            _finite_at(row, 4)
+    if history_task is not None:
+        for value in history_task.values():
+            _finite_at(value, 3)
+    for row in transitions_value:
+        _finite_at(row, 3)
     return {
         "mode": request.mode,
         "agent": request.agent,
@@ -427,20 +531,24 @@ def _request_value(request: OrchStatusRequest) -> dict[str, Any]:
         "swarm_dir": request.swarm_dir,
         "events": request.events,
         "tasks": tasks_value,
-        "verdicts": verdicts_value,
+        "verdicts": [
+            {"task_id": task_id, "rows": rows_value}
+            for task_id, rows_value in verdicts_validated
+        ],
         "history": history_value,
         "now_wall": request.now_wall,
-        "event_walls": {lane: list(walls) for lane, walls in request.event_walls},
+        "event_walls": {lane: list(walls) for lane, walls in event_walls_validated},
     }
 
 
 def encode_request(request: OrchStatusRequest) -> bytes:
     """Render a typed request exactly as the host builder does (canonical key order).
 
-    Raises ``ValueError`` on a non-finite float (``allow_nan=False``): NaN/Infinity have
-    no JSON spelling the guest parser accepts, so they must not reach the wire. An
-    integer outside the i64 range anywhere in the request likewise fails before dumping,
-    since the guest parser rejects it as invalid JSON.
+    Raises :class:`OrchStatusCodecError` in the guest's ``encode_request`` order:
+    a non-finite float is ``request contains a non-finite number`` (NaN/Infinity
+    have no JSON spelling the guest parser accepts), while an integer outside
+    the i64 range, a non-string mapping key or excessive depth anywhere is
+    ``invalid JSON``.
     """
     value = _request_value(request)
     try:
