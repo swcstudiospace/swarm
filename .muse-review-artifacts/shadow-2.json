@@ -1,7 +1,8 @@
 {
-  "status": "removed-incomplete-artifact",
-  "shard": "shadow-2",
   "superseded": true,
-  "preservedProvenance": {"briefHash": "73836160be91a29b18e95cad2b75e4bf54bd03a5903924a84bd11e79cf674682", "headSha": "f1b11680eb080149f2102d310ad1c95a042290f4", "round": 2, "pr": 209},
-  "note": "F-36: tombstoned like shadow-3..14. This shard was a full signed verdict (score 0, panelComplete=false, gateEligible=false, stagesComplete=false) bound to stale head f1b11680 rather than current head. Consumers enumerating *.json must not ingest it as current evidence; preserved provenance above only. No verdict is claimed here."
+  "reason": "Stale shadow review artifact for an earlier head (headSha/signature no longer describe the current head); regenerate a verdict bound to the current head instead of consuming these scores (F-37).",
+  "repo": "swcstudiospace/swarm",
+  "pr": 189,
+  "headSha": "d17cabc7aad337d7e5b024f6eea7012bf69ea500",
+  "supersededHeadSha": "bac0090d89d524695e8ae1b93e5e306c1ee241f1"
 }
