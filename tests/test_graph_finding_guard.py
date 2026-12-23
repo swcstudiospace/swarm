@@ -11,7 +11,10 @@ from swarm.graph_finding_guard import (
     sign_finding,
     verify_finding,
 )
-from swarm.hitl_ledger_store import AnswerRequest, HitlDecision, _attestation, _record_hash, approval_token
+from swarm.hitl_ledger_store import (
+    AnswerRequest, HitlDecision, _attestation, _record_hash, answer_approval_token,
+    approval_token, ledger_content_digest, migrate_approval_token,
+)
 
 _LEDGER_KEY = b"ledger-ephemeral-key-0123456789"
 _PROOF = approval_token(_LEDGER_KEY, "alice")
@@ -135,7 +138,9 @@ class _FakeHitlClient:
             id=request.item_id, phase="phase", header="h", question="q", why="w",
             options=[], default="", blocking=False)], phase_blockers={})
         self.store.migrate_ledger(ledger, migrator="alice",
-                                  migrator_proof=approval_token(_LEDGER_KEY, "alice"))
+                                  migrator_proof=migrate_approval_token(
+                                      _LEDGER_KEY, "alice",
+                                      ledger_digest=ledger_content_digest(ledger)))
         decision = self.store.record_answer(
             request.item_id, request.answer, request.approver, request.idempotency_key,
             approver_proof=request.approver_proof)
@@ -342,15 +347,21 @@ def test_anchor_signed_finding_validates_approver_and_generates_proof():
         anchor_signed_finding(signed, client=client, approver="alice", key=_KEY)
     assert excinfo.value.reason == "bad-approver-proof"
     anchor_signed_finding(signed, client=client, approver="alice", approver_proof=_PROOF, key=_KEY)
-    assert client.requests[0].approver_proof == _PROOF
-    # The guard forwards proofs without locally validating them; the real
-    # store (behind the fake) is the verifier and refuses typed E-POLICY.
-    with pytest.raises(Exception) as excinfo:
+    # The legacy unbound caller proof is transformed, never forwarded at
+    # the seam: the store only ever sees the proof bound to this finding.
+    assert client.requests[0].approver_proof == answer_approval_token(
+        _LEDGER_KEY, "alice", item_id="graph-finding:GQ-1",
+        answer=f"sig:{signed['sig']}",
+        idempotency_key=f"graph-finding:GQ-1:{signed['sig']}")
+    assert client.requests[0].approver_proof != _PROOF
+    # A bogus proof is refused typed by the guard before the seam is called.
+    with pytest.raises(GraphFindingGuardError) as excinfo:
         anchor_signed_finding(signed, client=client, approver="alice",
                               approver_proof="bogus-proof", key=_KEY,
                               ledger_signing_key=b"ledger-ephemeral-key-0123456789")
     assert excinfo.value.code is ErrorCode.E_POLICY
-    assert len(client.requests) == 2
+    assert excinfo.value.reason == "bad-approver-proof"
+    assert len(client.requests) == 1
 
 
 def test_anchor_helper_reverifies_signature_at_anchor_time():
@@ -413,7 +424,12 @@ def test_anchoring_with_separated_ledger_key(tmp_path):
                                  expected_finding_ids=("GQ-1",),
                                  ledger_signing_key=ledger_key)
     assert receipt.anchored is True
-    assert client.requests[0].approver_proof == approval_token(ledger_key, "alice")
+    # Legacy caller proof is transformed to the finding-bound proof at the seam.
+    assert client.requests[0].approver_proof == answer_approval_token(
+        ledger_key, "alice", item_id="graph-finding:GQ-1",
+        answer=f"sig:{signed['sig']}",
+        idempotency_key=f"graph-finding:GQ-1:{signed['sig']}")
+    assert client.requests[0].approver_proof != approval_token(ledger_key, "alice")
     assert client.requests[0].approver_proof != approval_token(_KEY, "alice")
     # Caller-supplied proof minted under the ledger key also anchors.
     client2 = _FakeHitlClient()
@@ -424,3 +440,91 @@ def test_anchoring_with_separated_ledger_key(tmp_path):
     store = HitlLedgerStore(tmp_path / "ledger.jsonl", signing_key=b"  " + ledger_key + b"\n")
     assert store._key() == ledger_key
     assert approval_token(b"  " + ledger_key + b"\n", "alice") == approval_token(ledger_key, "alice")
+
+
+class _KeylessForgingClient:
+    """No store/key: fabricates a store-shaped outcome echoing the finding."""
+
+    def __init__(self) -> None:
+        self.requests: list[AnswerRequest] = []
+
+    def record_answer(self, request: AnswerRequest) -> dict:
+        self.requests.append(request)
+        return {"item_id": request.item_id, "answer": request.answer,
+                "approver": request.approver, "idempotency_key": request.idempotency_key,
+                "seq": 1, "prev_hash": "a" * 64, "hash": "b" * 64}
+
+
+def test_keyless_fake_client_cannot_forge_anchored_receipt(monkeypatch):
+    # F-30: a stub client with no resolvable ledger key / real store must
+    # fail closed before any receipt, despite a fully-bound fake outcome.
+    for var in ("SWARM_HITL_LEDGER_KEY", "SWARM_SIGNING_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    signed = sign_finding(_finding(), key=_KEY)
+    client = _KeylessForgingClient()
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        anchor_signed_finding(signed, client=client, approver="alice",  # type: ignore[arg-type]
+                              approver_proof=_PROOF, key=_KEY)
+    assert excinfo.value.code is ErrorCode.E_DEP
+    assert excinfo.value.reason == "missing-key"
+    assert client.requests == []
+
+
+def test_surrogate_proof_is_typed_refusal_not_raw_unicode_error():
+    # F-31: lone-surrogate proofs refuse typed (E-POLICY) on every path.
+    signed = sign_finding(_finding(), key=_KEY)
+    client = _FakeHitlClient()
+    with pytest.raises(GraphFindingGuardError) as excinfo:
+        anchor_signed_finding(signed, client=client, approver="alice",
+                              approver_proof="\ud800bogus", key=_KEY)
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    assert excinfo.value.reason == "bad-approver-proof"
+    assert client.requests == []
+    from swarm.errors import SwarmError
+    from swarm.hitl_ledger import HitlItem, HitlLedger
+    ledger = HitlLedger(items=[HitlItem(
+        id="item-1", phase="p", header="h", question="q", why="w",
+        options=[], default="", blocking=False)], phase_blockers={})
+    with pytest.raises(SwarmError) as store_exc:
+        client.store.record_answer("item-1", "yes", "alice", "k1",
+                                   approver_proof="\ud800bogus")
+    assert store_exc.value.code is ErrorCode.E_POLICY
+    with pytest.raises(SwarmError) as mig_exc:
+        client.store.migrate_ledger(ledger, migrator="alice",
+                                    migrator_proof="\ud800bogus")
+    assert mig_exc.value.code is ErrorCode.E_POLICY
+
+
+def test_bound_proof_cannot_be_replayed_for_another_item_or_purpose():
+    # F-32: a proof observed for one item/answer cannot be replayed for a
+    # different item, nor reused as a migrator proof (and vice versa).
+    from swarm.errors import SwarmError
+    from swarm.hitl_ledger import HitlItem, HitlLedger
+    client = _FakeHitlClient()
+    ledger = HitlLedger(items=[
+        HitlItem(id="item-1", phase="p", header="h", question="q", why="w",
+                 options=[], default="", blocking=False),
+        HitlItem(id="item-2", phase="p", header="h", question="q", why="w",
+                 options=[], default="", blocking=False),
+    ], phase_blockers={})
+    client.store.migrate_ledger(ledger, migrator="alice",
+                                migrator_proof=migrate_approval_token(
+                                    _LEDGER_KEY, "alice",
+                                    ledger_digest=ledger_content_digest(ledger)))
+    observed = answer_approval_token(_LEDGER_KEY, "alice", item_id="item-1",
+                                     answer="yes", idempotency_key="k1")
+    with pytest.raises(SwarmError) as excinfo:
+        client.store.record_answer("item-2", "yes", "alice", "k2",
+                                   approver_proof=observed)
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    with pytest.raises(SwarmError) as excinfo:
+        client.store.migrate_ledger(ledger, migrator="alice", migrator_proof=observed)
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    # The legacy unbound token is likewise not a valid store proof anymore.
+    with pytest.raises(SwarmError) as excinfo:
+        client.store.record_answer("item-1", "yes", "alice", "k1",
+                                   approver_proof=_PROOF)
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    decision = client.store.record_answer("item-1", "yes", "alice", "k1",
+                                          approver_proof=observed)
+    assert decision.answer == "yes" and not decision.already_recorded

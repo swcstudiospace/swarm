@@ -79,7 +79,10 @@ from .hitl_ledger import HitlItem, HitlLedger, HitlOption, _as_dict, load_ledger
 
 __all__ = [
     "AnswerRequest",
+    "answer_approval_token",
     "approval_token",
+    "ledger_content_digest",
+    "migrate_approval_token",
     "DeferredSubstrateTransport",
     "HitlDecision",
     "HitlLedgerClient",
@@ -200,14 +203,49 @@ def _record_hash(payload: dict[str, Any], key: bytes) -> str:
     return hmac.new(key, _canonical(payload), hashlib.sha256).hexdigest()
 
 
-def approval_token(signing_key: str | bytes, approver: str) -> str:
+def approval_token(signing_key: str | bytes, approver: str, *, purpose: str = "hitl-approval-token",
+                   item_id: str | None = None, answer: str | None = None,
+                   idempotency_key: str | None = None, payload_digest: str | None = None) -> str:
     """Credential an authorized approver/migrator presents with each write.
 
     Derived by HMAC from the store signing key, so only a holder of that key (or of a
     token issued by one) can produce it; knowing the approver's name is not enough.
+    The unbound form (approver + purpose only) is legacy minting input for the
+    graph-finding guard's transform; verifiers in this store require the bound
+    forms below, so an observed token cannot be replayed for another item,
+    answer, idempotency key, ledger, or purpose.
     """
     key = signing_key.encode("utf-8") if isinstance(signing_key, str) else signing_key
-    return _record_hash({"approver": approver.strip(), "purpose": "hitl-approval-token"}, key.strip())
+    payload: dict[str, Any] = {"approver": approver.strip(), "purpose": purpose}
+    if item_id is not None:
+        payload["item_id"] = item_id.strip()
+    if answer is not None:
+        payload["answer"] = answer.strip()
+    if idempotency_key is not None:
+        payload["idempotency_key"] = idempotency_key.strip()
+    if payload_digest is not None:
+        payload["payload_digest"] = payload_digest.strip()
+    return _record_hash(payload, key.strip())
+
+
+def answer_approval_token(signing_key: str | bytes, approver: str, *, item_id: str,
+                          answer: str, idempotency_key: str) -> str:
+    """Single-use approval proof bound to one item/answer/idempotency key."""
+    return approval_token(signing_key, approver, purpose="hitl-answer-token",
+                            item_id=item_id, answer=answer, idempotency_key=idempotency_key)
+
+
+def migrate_approval_token(signing_key: str | bytes, migrator: str, *, ledger_digest: str) -> str:
+    """Single-purpose migration proof bound to one exact ledger's content digest."""
+    return approval_token(signing_key, migrator, purpose="hitl-migrate-token",
+                            payload_digest=ledger_digest)
+
+
+def ledger_content_digest(ledger: HitlLedger) -> str:
+    """Digest of the exact snapshots + gate map a migration proof binds to."""
+    snapshot = {"items": [_as_dict(item) for item in ledger.items],
+                "phase_blockers": {p: list(v) for p, v in ledger.phase_blockers.items()}}
+    return _content_digest(snapshot)
 
 
 def _attestation(key: bytes, actor: str, payload: dict[str, Any]) -> str:
@@ -220,7 +258,7 @@ def _proof_matches(provided: str | None, expected: str) -> bool:
         return False
     try:
         return hmac.compare_digest(provided.strip().encode("utf-8"), expected.encode("utf-8"))
-    except TypeError:
+    except (TypeError, AttributeError, UnicodeEncodeError):
         return False
 
 
@@ -639,10 +677,22 @@ class HitlLedgerStore:
                     or (not records and obj["prev_hash"] != _GENESIS)):
                 raise HitlStoreCorruptError(
                     f"{self.path}: pending prefix does not match the bound predecessor chain")
-            fh.truncate(obj["start"])
-            fh.seek(obj["start"])
-            fh.flush()
-            os.fsync(fh.fileno())
+            # Re-establish the verified prefix anchor before the destructive
+            # truncation: if this write fails the file bytes and pending
+            # marker are untouched, so recovery retries on the next read.
+            if records:
+                self._write_anchor_locked(records[-1])
+            else:
+                self._write_head_locked(0, _GENESIS)
+            try:
+                fh.truncate(obj["start"])
+                fh.seek(obj["start"])
+                fh.flush()
+                os.fsync(fh.fileno())
+            except OSError as exc:
+                raise HitlStoreError(ErrorCode.E_DEP,
+                    f"{self.path}: could not truncate torn append ({exc}); "
+                    "prefix anchor restored and pending marker retained for recovery") from exc
         if len(records) == obj["seq"] and records[-1].hash == obj["head"] \
                 and records[-1].prev_hash == obj["prev_hash"]:
             self._write_anchor_locked(records[-1])
@@ -687,13 +737,15 @@ class HitlLedgerStore:
                 # Bootstrap only a genuinely new, still-empty ledger with no sidecars;
                 # a missing JSONL with surviving sidecars is a rollback, not fresh.
                 fh.seek(0, 2)
-                # Bootstrap any still-empty ledger with no sidecars, whether
-                # the empty file was just created by open("a+b") or pre-existed
-                # (touch/external tool): with no anchor/genesis/pending there
-                # is no chain to roll back. Surviving sidecars still block
-                # bootstrap, so a deleted/truncated file stays E-CONTRACT.
+                # Bootstrap only a file this open("a+b") just created: a
+                # pre-existing empty file with no sidecars may be a ledger
+                # truncated to empty with its sidecars deleted, so it must
+                # fall through to _check_anchor_locked's E-CONTRACT rollback
+                # refusal instead of being silently re-bootstrapped as fresh.
+                # Surviving sidecars likewise block bootstrap.
                 if (
                     fh.tell() == 0
+                    and not existed
                     and not self._anchor_path.is_file()
                     and not self._genesis_path.is_file()
                     and not self._pending_path.is_file()
@@ -865,9 +917,20 @@ class HitlLedgerStore:
         if approver not in self._authorized_approvers():
             raise HitlStoreError(ErrorCode.E_POLICY,
                 f"approver {approver!r} is not in the configured authorized-approver allowlist")
-        if not _proof_matches(approver_proof, approval_token(self._key(), approver)):
+        if approver_proof is not None:
+            try:
+                approver_proof.encode("utf-8")  # type: ignore[attr-defined]
+            except UnicodeEncodeError as exc:
+                raise HitlStoreError(ErrorCode.E_POLICY,
+                    "approver proof cannot be encoded as UTF-8") from exc
+            except AttributeError:
+                pass  # non-string proofs fail the bound _proof_matches below
+        if not _proof_matches(approver_proof, answer_approval_token(
+                self._key(), approver, item_id=item_id, answer=answer,
+                idempotency_key=idempotency_key)):
             raise HitlStoreError(ErrorCode.E_POLICY,
-                f"approver {approver!r} must present a valid approval_token proof")
+                f"approver {approver!r} must present a valid approval proof bound to "
+                "this item, answer, and idempotency key")
         with self._locked(exclusive=True) as fh:
             records = self._read_locked(fh)
             for record in records:
@@ -934,9 +997,17 @@ class HitlLedgerStore:
             raise HitlStoreError(ErrorCode.E_POLICY,
                 f"migrate_ledger requires an authorized migrator identity (got {effective!r})")
         proof = migrator_proof if migrator_proof is not None else self._explicit_migrator_proof
-        if not _proof_matches(proof, approval_token(self._key(), effective)):
+        try:
+            expected_proof = migrate_approval_token(
+                self._key(), effective, ledger_digest=ledger_content_digest(ledger))
+        except UnicodeEncodeError as exc:
             raise HitlStoreError(ErrorCode.E_POLICY,
-                "migrate_ledger requires a valid migrator proof (approval_token for the migrator)")
+                "migrator identity/proof cannot be encoded as UTF-8") from exc
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise _input(f"ledger cannot be bound for migration, nothing appended: {exc}") from exc
+        if not _proof_matches(proof, expected_proof):
+            raise HitlStoreError(ErrorCode.E_POLICY,
+                "migrate_ledger requires a valid migrator proof bound to this exact ledger")
         try:
             ids = [item.id for item in ledger.items]
             invalid_ids = any(not isinstance(i, str) or not i.strip() or i != i.strip() for i in ids) \

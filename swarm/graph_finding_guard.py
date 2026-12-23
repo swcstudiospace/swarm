@@ -330,39 +330,40 @@ def _record_anchors_finding(
     if attestation is not _MISSING and not _is_hex64(attestation):
         return False
     item_id_expected = f"graph-finding:{fid}"
-    if ledger_key is not None:
-        try:
-            from .hitl_ledger_store import _attestation, _record_hash
-            att_payload = {"kind": "answer", "idempotency_key": idempotency_key,
-                           "item_id": item_id_expected, "answer": f"sig:{sig}",
-                           "approver": approver.strip()}
-            expected_att = _attestation(ledger_key, approver.strip(), att_payload)
-            if attestation is not _MISSING and not hmac.compare_digest(str(attestation), expected_att):
-                return False
-            body = {"seq": seq, "prev_hash": prev_hash, **att_payload, "attestation": expected_att}
-            if not hmac.compare_digest(str(rec_hash), _record_hash(body, ledger_key)):
-                return False
-        except Exception:
+    # Hash/attestation recomputation is mandatory: without a resolvable
+    # ledger key a supplied client can fabricate seq/hex fields that echo
+    # this finding and pass as anchored with nothing persisted.
+    if ledger_key is None:
+        return False
+    try:
+        from .hitl_ledger_store import _attestation, _record_hash
+        att_payload = {"kind": "answer", "idempotency_key": idempotency_key,
+                       "item_id": item_id_expected, "answer": f"sig:{sig}",
+                       "approver": approver.strip()}
+        expected_att = _attestation(ledger_key, approver.strip(), att_payload)
+        if attestation is not _MISSING and not hmac.compare_digest(str(attestation), expected_att):
             return False
-    # Persistence proof must come from the real store, not a cooperating
-    # stub: a client bound to a store requires that store to be a
-    # HitlLedgerStore (whose own reads verify chain/head anchors) and its
-    # persisted winner to match exactly. A transport client (no store
-    # binding, or a transport that bypasses the local store) is the
-    # verifier seam itself; its outcome is judged by the checks above.
+        body = {"seq": seq, "prev_hash": prev_hash, **att_payload, "attestation": expected_att}
+        if not hmac.compare_digest(str(rec_hash), _record_hash(body, ledger_key)):
+            return False
+    except Exception:
+        return False
+    # Persistence proof must come from the real local store, not a
+    # cooperating stub: the client must be bound to a HitlLedgerStore
+    # (whose own reads verify chain/head anchors), with no transport
+    # bypassing it, and its persisted winner must match exactly. A
+    # keyless/store-less/transport client proves nothing locally.
     store = getattr(client, "store", None) if client is not None else None
     transport = getattr(client, "transport", None) if client is not None else None
-    get_answer = None
-    if store is not None and transport is None:
-        from .hitl_ledger_store import HitlLedgerStore
-        if not isinstance(store, HitlLedgerStore):
-            return False
-        get_answer = store.get_answer
-    if callable(get_answer):
-        try:
-            persisted = get_answer(item_id_expected)
-        except Exception:
-            return False
+    if store is None or transport is not None:
+        return False
+    from .hitl_ledger_store import HitlLedgerStore
+    if not isinstance(store, HitlLedgerStore):
+        return False
+    try:
+        persisted = store.get_answer(item_id_expected)
+    except Exception:
+        return False
         if persisted is None:
             return False
         def pfield(name: str) -> Any:
@@ -404,14 +405,22 @@ def _ledger_key_bytes(client: Any, explicit: str | bytes | None) -> bytes | None
                 f"fail-closed: ledger signing key from {src} missing, too short, or weak/public",
                 reason="weak-key" if stripped else "missing-key")
         return stripped
-    # Only an explicitly supplied key is resolved here, and only to
-    # recompute the record hash in _record_anchors_finding. The guard
-    # never reads the bound store's private key or the environment: the
-    # store/transport seam is the approver-proof verifier, so a store
-    # whose key resolution fails fails at the seam itself, and a
-    # transport client is judged uniformly (proof forwarded unchecked).
     if explicit is not None:
         return _strict(explicit, "explicit ledger_signing_key")
+    store = getattr(client, "store", None) if client is not None else None
+    key_fn = getattr(store, "_key", None) if store is not None else None
+    if callable(key_fn):
+        try:
+            return _strict(key_fn(), "client store signing key")
+        except GraphFindingGuardError:
+            raise
+        except Exception as exc:
+            raise GraphFindingGuardError(ErrorCode.E_DEP,
+                "fail-closed: ledger signing key from client store is unresolvable",
+                reason="missing-key") from exc
+    env = os.environ.get("SWARM_HITL_LEDGER_KEY") or os.environ.get("SWARM_SIGNING_KEY") or ""
+    if env.strip():
+        return _strict(env, "environment ledger key")
     return None
 
 
@@ -430,7 +439,7 @@ def _anchor_verified_finding(
     proof must match the generated token, so anchoring with an empty
     approver or no/invalid proof is refused before the seam is called.
     """
-    from .hitl_ledger_store import AnswerRequest, approval_token
+    from .hitl_ledger_store import AnswerRequest, _proof_matches, answer_approval_token, approval_token
 
     fid = _require_id(signed_finding)
     if not isinstance(approver, str) or not approver.strip():
@@ -448,13 +457,12 @@ def _anchor_verified_finding(
     # dedicated graph-finding key — no cross-purpose reuse, so separated
     # keys anchor against a real store.
     ledger_key = _ledger_key_bytes(client, ledger_signing_key)
-    # Never mint or locally validate an approver credential here: the
-    # caller must present a proof issued by the approver, and the real
-    # verifier is the store/transport seam (HitlLedgerStore checks
-    # approval_token(ledger_key, approver)). This guard is not an
-    # authentication boundary and must not act as a token-checking oracle
-    # against a key resolved from the client's store or the environment;
-    # it only forwards the presented proof to the seam unchanged.
+    if ledger_key is None:
+        raise GraphFindingGuardError(ErrorCode.E_DEP,
+            f"graph finding {fid!r}: fail-closed: no ledger signing key resolvable "
+            "(explicit ledger_signing_key, bound store key, or "
+            "SWARM_HITL_LEDGER_KEY/SWARM_SIGNING_KEY); anchoring cannot be proven",
+            finding_id=fid, reason="missing-key")
     if not isinstance(approver_proof, str) or not approver_proof.strip():
         raise GraphFindingGuardError(
             ErrorCode.E_POLICY,
@@ -462,12 +470,36 @@ def _anchor_verified_finding(
             finding_id=fid, reason="bad-approver-proof")
     proof = approver_proof.strip()
     sig = signed_finding["sig"]
+    idem_key = _anchor_idempotency_key(fid, sig)
+    try:
+        proof.encode("utf-8")
+        approver.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise GraphFindingGuardError(ErrorCode.E_POLICY,
+            f"graph finding {fid!r}: approver proof cannot be encoded as UTF-8",
+            finding_id=fid, reason="bad-approver-proof") from exc
+    # Forward only a proof bound to this finding (item/answer/idempotency
+    # key). A legacy unbound approver token presented by the caller is
+    # verified against the resolved ledger key and transformed into that
+    # bound proof here, never forwarded at the seam: an observer of the
+    # seam request cannot replay it for another item or as a migrator
+    # proof. The store independently re-verifies the bound proof.
+    bound_proof = answer_approval_token(ledger_key, approver.strip(),
+        item_id=f"graph-finding:{fid}", answer=f"sig:{sig}", idempotency_key=idem_key)
+    if _proof_matches(proof, bound_proof):
+        forwarded_proof = proof
+    elif _proof_matches(proof, approval_token(ledger_key, approver.strip())):
+        forwarded_proof = bound_proof
+    else:
+        raise GraphFindingGuardError(ErrorCode.E_POLICY,
+            f"graph finding {fid!r}: approver proof does not match this approver/finding",
+            finding_id=fid, reason="bad-approver-proof")
     outcome = client.record_answer(AnswerRequest(
         item_id=f"graph-finding:{fid}",
         answer=f"sig:{sig}",
         approver=approver,
-        approver_proof=proof,
-        idempotency_key=_anchor_idempotency_key(fid, sig),
+        approver_proof=forwarded_proof,
+        idempotency_key=idem_key,
     ))
     if not _record_anchors_finding(outcome, fid=fid, sig=sig, approver=approver,
             idempotency_key=_anchor_idempotency_key(fid, sig),

@@ -9,6 +9,10 @@ target/
 # PyO3 extension copied into the tree by an editable or in-place build (maturin develop, pip install -e .)
 swarm/_native*.so
 
+# Generated review state: never commit verdicts/signatures (F-34; untrack
+# any already-committed .muse-review-artifacts/ files when committing).
+.muse-review-artifacts/
+
 # Root runtime ledger and local lockfiles: live/keep-local state, never commit (docs/design/PR-SLICING.md)
 /events.jsonl
 /rust/Cargo.lock

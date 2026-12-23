@@ -1576,18 +1576,16 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        started = time.perf_counter()
-        redact_text(small)
-        t_small = time.perf_counter() - started
-        started = time.perf_counter()
+        # Min-of-N timings (warm-up + best-of) so timer jitter and a
+        # near-zero t_small on a fast machine cannot flake or license a
+        # blow-up; the ratio uses a floor like the comment-scan scaling
+        # test below, alongside the stable absolute ceiling.
+        _best_seconds(small, 1)  # warm up before measuring
+        t_small = _best_seconds(small, 3)
+        t_big = _best_seconds(big, 2)
         out = redact_text(big)
-        t_big = time.perf_counter() - started
-        # Linear scaling guard: 4x input must stay well under quadratic cost.
-        # Restore the absolute ceiling and use min-of-3 timings so a tiny
-        # t_small (timer resolution/fast machine) cannot license a blow-up:
-        # t_big is bounded both absolutely and relative to a stable floor.
         assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big < max(t_small * 8, t_small + 0.25) + 0.25, (lead, unit, t_small, t_big)
+        assert t_big / max(t_small, 1e-3) < 9, (lead, unit, t_small, t_big)
         assert "hunter2" not in out, (lead, unit)
 
 
