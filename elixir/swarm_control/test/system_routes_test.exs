@@ -137,4 +137,81 @@ defmodule SwarmControl.SystemRoutesTest do
       File.rm(path)
     end
   end
+
+  test "POST /api/hitl/queue/:item_id/answer records through the ledger client" do
+    stamp = System.unique_integer([:positive])
+    path = Path.join(System.tmp_dir!(), "hitl_answer_#{stamp}.json")
+    store = Path.join(System.tmp_dir!(), "hitl_answer_#{stamp}.jsonl")
+
+    payload = %{
+      "version" => 1,
+      "items" => [
+        %{
+          "id" => "HITL-01",
+          "phase" => "PH-7",
+          "header" => "Gate",
+          "question" => "Proceed?",
+          "default" => "yes",
+          "blocking" => true,
+          "status" => "OPEN"
+        }
+      ],
+      "phase_blockers" => %{"PH-7" => ["HITL-01"]}
+    }
+
+    File.write!(path, Jason.encode!(payload))
+    # __DIR__ is elixir/swarm_control/test; the swarm (python) root is three up.
+    Application.put_env(:swarm_control, :hitl_ledger_path, path)
+    Application.put_env(:swarm_control, :hitl_ledger_store_path, store)
+    Application.put_env(:swarm_control, :swarm_root, Path.expand("../../..", __DIR__))
+    System.put_env("SWARM_HITL_LEDGER_KEY", "test-signing-key-0123456789abcdef")
+    System.put_env("SWARM_HITL_APPROVERS", "alice")
+
+    try do
+      answered =
+        post_json(authed_conn(), "/api/hitl/queue/HITL-01/answer", %{
+          "answer" => "yes",
+          "approver" => "alice"
+        })
+
+      body = json_response(answered, 200)
+      assert body["item_id"] == "HITL-01"
+      assert body["idempotency_key"] == "queue-answer:HITL-01"
+      assert body["already_recorded"] == false
+      assert is_integer(body["seq"])
+
+      queue = json_response(get(authed_conn(), "/api/hitl/queue"), 200)
+      assert queue["open_blocking"] == 0
+
+      duplicate =
+        post_json(authed_conn(), "/api/hitl/queue/HITL-01/answer", %{
+          "answer" => "yes",
+          "approver" => "alice"
+        })
+
+      dup = json_response(duplicate, 200)
+      assert dup["already_recorded"] == true
+      assert dup["seq"] == body["seq"]
+
+      refused =
+        post_json(authed_conn(), "/api/hitl/queue/HITL-01/answer", %{
+          "answer" => "yes",
+          "approver" => "mallory"
+        })
+
+      assert json_response(refused, 403)["error"] =~ "E-POLICY"
+      assert File.read!(store <> ".refusals.jsonl") =~ "mallory"
+    after
+      Application.put_env(:swarm_control, :hitl_ledger_path, nil)
+      Application.put_env(:swarm_control, :hitl_ledger_store_path, nil)
+      Application.put_env(:swarm_control, :swarm_root, nil)
+      System.delete_env("SWARM_HITL_LEDGER_KEY")
+      System.delete_env("SWARM_HITL_APPROVERS")
+      File.rm(path)
+      File.rm(store)
+      File.rm(store <> ".head")
+      File.rm(store <> ".genesis")
+      File.rm(store <> ".refusals.jsonl")
+    end
+  end
 end

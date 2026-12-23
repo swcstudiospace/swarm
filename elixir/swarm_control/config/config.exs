@@ -12,6 +12,9 @@ port =
 # The endpoint secret is read at boot from SWARM_PHOENIX_SECRET_KEY_BASE in
 # config/runtime.exs; it is never committed.
 config :swarm_control, SwarmControl.Endpoint,
+  # PubSub backing the loop.transition channel (U11); started in
+  # SwarmControl.Application.
+  pubsub_server: SwarmControl.PubSub,
   adapter: Bandit.PhoenixAdapter,
   http: [ip: {127, 0, 0, 1}, port: port],
   server: true

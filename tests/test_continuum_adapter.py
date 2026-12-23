@@ -14,6 +14,7 @@ import pytest
 
 from swarm import continuum_adapter as adapter
 from swarm.gates import make_verdict
+from swarm.phase_state_store import PhaseStateStore
 from swarm.scheduler_ports import (
     HOLD_TRANSITIONS,
     LEGAL_TRANSITIONS,
@@ -374,3 +375,19 @@ def test_flush_keeps_a_nodes_order_and_what_is_queued_meanwhile(monkeypatch, tmp
     assert tried == [("T1", "CLAIMED"), ("T2", "CLAIMED")]
     queued = [json.loads(line)["after"] for line in (tmp_path / "continuum-outbox.jsonl").read_text().splitlines()]
     assert [(row["task_id"], row["state"]) for row in queued] == [("T1", "CLAIMED"), ("T1", "IN_REVIEW"), ("T3", "CLAIMED")]
+
+
+def test_phase_writes_of_both_kinds_are_mirrored_once(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(adapter, "mirror_phase_transition", lambda store, before, after, **kw: seen.append(
+        (before["stage"], after["stage"], kw.get("evidence_digest"))))
+    store = PhaseStateStore(tmp_path / "phase.db")
+    store.transition_phase("9.1", "discussing", correlation_id="c1")
+    for stage in ("discussed", "planning", "planned", "executing", "verification"):
+        store.transition_phase("9.1", stage, correlation_id="c1")
+    digest = "a" * 64
+    store.apply_verdict("9.1", "passed", correlation_id="c1", evidence_digest=digest)
+    store.apply_verdict("9.1", "passed", correlation_id="c1", evidence_digest=digest)  # redelivery
+    assert seen[0][:2] == ("undiscussed", "discussing")
+    assert seen[-1] == ("verification", "passed", digest)
+    assert [s[1] for s in seen].count("passed") == 1

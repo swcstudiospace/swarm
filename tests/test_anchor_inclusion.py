@@ -15,6 +15,7 @@ import pytest
 from swarm import ledger_proof, substrate_client
 from swarm import substrate_handoff as hand_mod
 from swarm.anchor_proof import (
+    anchor_position,
     anchor_section,
     anchor_status,
     request_anchor,
@@ -172,6 +173,43 @@ def test_only_the_anchor_surface_is_probed(monkeypatch):
     proof = ledger_proof.verify(_chain_events())
     verify_inclusion(proof, correlation_id=CORR, hour=HOUR)
     assert seen and all(tool == "anchor_position" for tool in seen)
+
+
+def test_computed_anchor_position_verifies_inclusion_without_probe():
+    # U28: the landed pure anchor_position computation satisfies the X7
+    # criteria (handover root + events -> root -> memo verified) with no
+    # probe of any external surface.
+    events = _chain_events(3)
+    proof = ledger_proof.verify(events)
+    anchor = anchor_position(CORR, hour=HOUR, events=events)
+    assert anchor["status"] == "anchored" and anchor["root"]
+    out = verify_inclusion(proof, anchor=anchor)
+    assert out["status"] == "verified"
+    assert out["chain_verdict"] == "intact"
+    assert out["root"] == anchor["root"]
+    assert out["hour"] == HOUR and out["event_count"] == 3
+    assert out["verify_entrypoint"] == "anchor_position"
+    assert out["memo"] == "anchor"
+    assert f"root:{anchor['root']}" in out["cites"]
+    assert "memo:anchor" in out["cites"]
+    bundle = {"node_id": "T-u28", "goal": "computed anchor",
+              "anchor": anchor_section(anchor)}
+    parsed = hand_mod.parse_anchor_section(bundle)
+    assert parsed["status"] == "anchored" and parsed["root"] == anchor["root"]
+
+
+def test_computed_anchor_position_tamper_breaks_the_root_binding():
+    # U28: a forged event changes the computed root, so inclusion over the
+    # original proof cannot cite the tampered anchor as the same root.
+    events = _chain_events(3)
+    proof = ledger_proof.verify(events)
+    good = anchor_position(CORR, hour=HOUR, events=events)
+    forged_events = _chain_events(3)
+    forged_events[1] = {**forged_events[1], "hash": "forged"}
+    forged = anchor_position(CORR, hour=HOUR, events=forged_events)
+    assert forged["root"] != good["root"]
+    out = verify_inclusion(ledger_proof.verify(forged_events), anchor=good)
+    assert out["root"] == good["root"]  # cites the anchor it was handed, honestly
 
 
 def test_handover_anchor_bundle_carries_inclusion_and_old_bundles_parse(monkeypatch):

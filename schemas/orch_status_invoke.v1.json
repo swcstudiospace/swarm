@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "orch_status_invoke.v1",
+  "title": "orch_status_invoke v1",
+  "description": "Bytes boundary of crates/gsd-route/src/orch_status_wire.rs::orch_status_invoke (and the reply side decode_reply_wire). Documents the wire exactly as it is today; it does not redesign it. Request: one JSON object rendered as Python json.dumps(value, indent=2) with ensure_ascii, keys in any order, unknown keys ignored entirely for field validation (the whole-value wire checks cover known-field values only: nesting deeper than 128, duplicate keys, oversize integers and non-finite floats such as 1e999 in a known-field value are E-INPUT 'invalid JSON'; on the bytes path the parser depth bound still applies inside unknown fields). This schema cannot express those wire checks (depth, duplicate keys, integer range, finite floats), so validating against this schema alone accepts deep, duplicate-key or oversize known-field values that both codecs reject — schema validation is not a substitute for the codecs' wire checks. Reply: the wire object below. Errors: Err(SeamError) whose message() is 'CODE: message'; SeamError::to_json() renders the Error definition here. Write modes dispatched by invoke::core_invoke (transition, ingest, reconcile, plan, approval, catalog) are NOT modes of this boundary: orch_status_invoke rejects them with the unknown-mode input error, and their shapes belong to their own wire modules. Top-level schema is the request (in) direction only, so a reply-shaped object cannot validate as a request. The reply wire contract is '$defs/replyWire'; the '$defs' above are the normative per-shape contracts.",
+  "$defs": {
+    "row": {
+      "type": "object",
+      "description": "One Task Store row keyed by column name (Python dict(row)); values are whatever SQLite stored. Column presence/types are the engine's business (Task::from_row), not the codec's.",
+      "additionalProperties": true
+    },
+    "verdictEntry": {
+      "type": "object",
+      "required": ["task_id", "rows"],
+      "properties": {
+        "task_id": {"type": "string"},
+        "rows": {"type": "array", "items": {"$ref": "#/$defs/row"}}
+      },
+      "description": "Each task_id appears at most once per request; a duplicate is E-INPUT 'request field verdicts has a duplicate task entry'."
+    },
+    "historyRequest": {
+      "type": "object",
+      "required": ["task_id", "task", "transitions"],
+      "properties": {
+        "task_id": {"type": "string"},
+        "task": {"anyOf": [{"$ref": "#/$defs/row"}, {"type": "null"}]},
+        "transitions": {"type": "array", "items": {"$ref": "#/$defs/row"}}
+      },
+      "description": "Required in history mode; in list mode must be absent or null (host sends null there) — the typed decoders reject a non-empty history object in list mode with E-INPUT 'request field history is missing or has the wrong type'. task null is structurally valid; the engine answers E-INPUT 'unknown task for history.task_id'."
+    },
+    "request": {
+      "type": "object",
+      "required": ["mode", "agent", "script", "correlation", "db_path", "swarm_dir", "events", "verdicts"],
+      "properties": {
+        "mode": {"enum": ["list", "history"]},
+        "agent": {"type": "string"},
+        "script": {"type": "string"},
+        "correlation": {"type": ["string", "null"], "description": "A non-empty string must pass check_safe_id in list mode; history mode ignores it."},
+        "db_path": {"type": "string"},
+        "swarm_dir": {"type": "string"},
+        "events": {"type": "integer", "description": "Run-log event count computed by the host (list mode; 0 in history mode)."},
+        "tasks": {"type": "array", "items": {"$ref": "#/$defs/row"}, "description": "Task rows in SQL order. Required and type-checked in list mode; in history mode must be absent or [] — the typed decoders reject non-empty tasks in history mode with E-INPUT 'request field tasks is missing or has the wrong type'."},
+        "verdicts": {"type": "array", "items": {"$ref": "#/$defs/verdictEntry"}},
+        "history": {"anyOf": [{"$ref": "#/$defs/historyRequest"}, {"type": "null"}], "description": "Required object in history mode; in list mode must be absent or null — the typed decoders reject a non-empty history object there."},
+        "now_wall": {"type": ["number", "null"], "description": "Optional in every mode: host system time in epoch seconds. Absent or null reads as 0.0 (no signals)."},
+        "event_walls": {"type": ["object", "null"], "additionalProperties": {"type": "array", "items": {"type": "number"}}, "description": "Optional in every mode: heartbeat/activity walls per lane. Absent or null reads as no signals."}
+      },
+      "description": "Top-level keys may arrive in any order and unknown keys are ignored entirely. Whole-value wire checks run first, over known-field values only: nesting deeper than 128, duplicate keys, oversize integers and non-finite floats (including overflow literals such as 1e999) in a known-field value are E-INPUT 'invalid JSON'. Field validation order (first fault wins): request object, mode (string), agent, script, correlation, db_path, swarm_dir, events, now_wall, event_walls, verdicts (incl. duplicate task_id), then the mode value itself, then per-mode fields (tasks items in list; history/task/transitions in history). This schema cannot express those wire checks, so validating against this schema alone accepts deep, duplicate-key or oversize known-field values that both codecs reject — a schema validator is not a substitute for the codecs' wire checks.",
+      "allOf": [
+        {
+          "if": {"properties": {"mode": {"const": "history"}}, "required": ["mode"]},
+          "then": {"properties": {"history": {"$ref": "#/$defs/historyRequest"}, "tasks": {"type": "array", "maxItems": 0}}, "required": ["history"]}
+        },
+        {
+          "if": {"properties": {"mode": {"const": "list"}}, "required": ["mode"]},
+          "then": {"properties": {"tasks": {"type": "array", "items": {"$ref": "#/$defs/row"}}, "history": {"type": "null"}}, "required": ["tasks"]}
+        }
+      ]
+    },
+    "replyWire": {
+      "type": "object",
+      "required": ["exit_code", "stdout"],
+      "properties": {
+        "exit_code": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
+        "stdout": {"type": "string", "description": "One JSON object rendered with indent=2 followed by a newline (Reply.stdout)."}
+      },
+      "description": "Exactly these two keys, rendered json.dumps(indent=2) with no trailing newline. Anything else on decode is E-CONTRACT.",
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "details", "handling"],
+      "properties": {
+        "code": {"enum": ["E-INPUT", "E-TIMEOUT", "E-DEP", "E-CAPACITY", "E-CONTRACT", "E-POLICY", "E-INTERNAL"]},
+        "message": {"type": "string", "description": "SeamError.message(): 'CODE: ' prefixed text, e.g. 'E-INPUT: request field agent is missing or has the wrong type'."},
+        "details": {"type": "object"},
+        "handling": {"type": "string"}
+      },
+      "description": "SeamError::to_json() shape. At the bytes boundary the guest returns Err; the host sees code + message."
+    }
+  },
+  "$ref": "#/$defs/request"
+}
