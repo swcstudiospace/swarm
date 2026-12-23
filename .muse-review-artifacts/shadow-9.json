@@ -1,0 +1,338 @@
+{
+  "briefHash": "25fff013b7a9592885ebd797b39966a885f6c4fe689a5588a346f91139086400",
+  "verdict": {
+    "briefHash": "25fff013b7a9592885ebd797b39966a885f6c4fe689a5588a346f91139086400",
+    "repo": "swcstudiospace/swarm",
+    "pr": 201,
+    "headSha": "73dd3b4bc86282de04d437a45c47187c067a30c6",
+    "round": 9,
+    "score": {
+      "score": 3.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 3,
+      "openNits": 0,
+      "minorDeduction": 1.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "73dd3b4bc86282de04d437a45c47187c067a30c6",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/foreign_dispatch.py"
+        },
+        "title": "Unauthenticated Sybil pre-auth buckets defeat throttling and permanently pollute the bucket table: the dummy-verification pipeline runs full payload work for any claimed pair, buckets are keyed by una",
+        "body": "Unauthenticated Sybil pre-auth buckets defeat throttling and permanently pollute the bucket table: the dummy-verification pipeline runs full payload work for any claimed pair, buckets are keyed by unauthenticated claimed (source, operation), refill at 4/s per bucket, and never expire, so invented identities multiply the sustainable max-cost work rate and, once MAX_PREAUTH_BUCKETS=1024 is filled with junk pairs, a legitimate pair seen for the first time collapses onto the single shared unknown bucket the attacker can keep drained.\n\nChain: 1. Attacker without any secret invents up to 1024 distinct well-formed (source, operation) pairs and sends max-bound payloads for each; _consume_preauth_token creates a fresh 16-token bucket per claimed pair and the unknown-pair path runs _run_dummy_verification (bounds scan, freeze, canonicalisation, HMAC) per token. 2. Aggregate sustainable work is ~1024 buckets x 4 tokens/s of max-cost dummy verification after the initial bursts, saturating host CPU/GIL despite per-pair throttling, because the bucket key is attacker-claimed rather than authenticated caller identity. 3. The table is capped at 1024 and entries are never evicted, so the junk buckets permanently occupy it; any legitimate pair not yet seen collapses onto _SHARED_UNKNOWN_PREAUTH_KEY. 4. Attacker sustains >4/s bad attempts through that shared bucket, keeping it empty, so first-use legitimate envelopes for a new pair are refused before verification indefinitely.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: _consume_preauth_token allocates [PREAUTH_BURST_TOKENS, last_refill] for any unseen key up to MAX_PREAUTH_BUCKETS with PREAUTH_REFILL_PER_S refill and no eviction, while the receive() unknown-pair path calls _run_dummy_verification full bounds/freeze/canonical/HMAC work before refusing\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "73dd3b4bc86282de04d437a45c47187c067a30c6",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/foreign_dispatch.py"
+        },
+        "title": "One captured validly signed envelope whose payload hangs the capability permanently bricks the shared receiver for all sources: two-argument capabilities never receive the cancel event, admission expl",
+        "body": "One captured validly signed envelope whose payload hangs the capability permanently bricks the shared receiver for all sources: two-argument capabilities never receive the cancel event, admission explicitly never overwrites a live detached worker regardless of abandon_grace_s/max_abandoned_workers, and the signature is retained, so a single sniffed envelope converts a bounded timeout into indefinite cross-source E-CAPACITY denial without knowledge of any secret, with the zombie free to commit its side effect late after the caller was told E-TIMEOUT.\n\nChain: 1. Attacker passively captures one legitimate signed envelope (source, operation, hanging payload, deadline, signature) from transit or logs; no secret needed. 2. Attacker submits it before or instead of the original; it passes envelope, policy, deadline and HMAC, and its signature is consumed into the replay store at admission. 3. The capability hangs past deadline; receive() sets a cancel event that two-argument capabilities never received (and others may ignore), marks the worker detached, and raises E-TIMEOUT discarding the result. 4. Admission refuses every later dispatch while _active_worker.is_alive() or not detached, explicitly never abandon-overwriting a live worker, so abandon_grace_s and _abandoned_workers no longer bound the outage. 5. All sources receive E-CAPACITY until the zombie exits on its own, potentially never, while the zombie may still complete lane.attach/checkpoint.pair-style side effects after the timeout.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: _run passes cancel only when _accepts_cancel_argument binds a third argument, the admission block raises E-CAPACITY for a live active worker with the comment 'Never abandon-overwrite a live (incl. timed-out) worker' despite abandon_grace_s/_max_abandoned_workers parameters, and the receive docstring states a capability that never exits blocks further dispatches fail-closed\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 201,
+        "headSha": "73dd3b4bc86282de04d437a45c47187c067a30c6",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "swarm/foreign_dispatch.py"
+        },
+        "title": "A captured validly signed envelope (even expired or already replayed) burns the victim pair's pre-auth token bucket forever, because the token is refunded only on actual admission after deadline/horiz",
+        "body": "A captured validly signed envelope (even expired or already replayed) burns the victim pair's pre-auth token bucket forever, because the token is refunded only on actual admission after deadline/horizon/replay/capacity checks; replaying it at just over the refill rate keeps that pair's bucket empty so legitimate validly signed envelopes for the same pair are refused pre-verification indefinitely, reaching only that pair's availability from material anyone can capture.\n\nChain: 1. Attacker captures any validly signed envelope for a target (source, operation) pair, including an expired or already-seen maximum-size one; the captured envelope itself reveals the pair key. 2. Attacker loops it: each submission claims the pair key, consumes one pre-auth token, pays bounds/freeze/canonical/HMAC work, and passes compare_digest, but then fails deadline, horizon, replay or capacity before admission. 3. Because _refund_preauth_token is called only inside admission after worker start, none of these HMAC-valid refusals refund the token; sustaining slightly more than PREAUTH_REFILL_PER_S (4/s) submissions keeps the per-pair bucket at zero. 4. A legitimate validly signed envelope for the same pair now fails _consume_preauth_token and is refused with the generic auth error before freeze/HMAC, never reaching the admission-side refund, so the pair is denied indefinitely at trivial attacker cost.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in the diff: receive() consumes the token before _deadline_epoch/_check_payload_bounds/_freeze_json_like/HMAC, the comment states 'No refund here: the token is refunded only on actual admission (below)', and the deadline/horizon checks and the seen-signature admission check all raise before the _refund_preauth_token(pair_key) call inside the worker lock\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 9
+        },
+        "roundRaised": 9,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 6 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (6 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798045205657,
+    "signature": "e1969a43ad72a1d78a30c0ab76a6fcb5e2eac4c9c0f51c30ace7d69d5ede7616"
+  },
+  "panelScore": {
+    "score": 3.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 3,
+    "openMinors": 7,
+    "openNits": 0,
+    "minorDeduction": 2,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (13 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "5 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "swarm/foreign_dispatch.py|security|A captured validly signed envelope (even expired or already replayed) burns the victim pair's pre-auth token bucket fore",
+      "swarm/foreign_dispatch.py|security|One captured validly signed envelope whose payload hangs the capability permanently bricks the shared receiver for all s",
+      "swarm/foreign_dispatch.py|security|Unauthenticated Sybil pre-auth buckets defeat throttling and permanently pollute the bucket table: the dummy-verificatio"
+    ],
+    "incumbentOnly": [
+      "swarm/foreign_dispatch.py|correctness|A timed-out still-live worker is never abandoned after admission checks (admission refuses while alive and not detached,",
+      "swarm/foreign_dispatch.py|correctness|Pre-auth token bucket is per claimed (source,operation) pair, not per caller, and the dummy-verification path for unknow",
+      "swarm/foreign_dispatch.py|security|A single captured validly signed envelope whose payload hangs the capability permanently bricks the shared receiver for ",
+      "swarm/foreign_dispatch.py|security|Idempotency protection only applies to explicit 4-arg capabilities; 2- and 3-arg capabilities receive no stable key. Com",
+      "swarm/foreign_dispatch.py|security|Pre-auth throttling is keyed by the unauthenticated claimed (source, operation) pair: _consume_preauth_token creates a f",
+      "swarm/foreign_dispatch.py|security|Replay protection relies on the caller-supplied shared replay_store mapping accessed under a process-global lock only; a",
+      "swarm/foreign_dispatch.py|security|The replay store is global across all sources, entries are retained until their (horizon-far) deadlines and never evicte",
+      "swarm/foreign_dispatch.py|security|The required replay_store is documented as a shared/persisted deployment mapping (to survive restarts/replicas), but the",
+      "swarm/foreign_dispatch.py|security|Timeout-discarded execution cannot be safely retried for capabilities with fewer than four parameters: they receive no i",
+      "tests/test_redact.py|test-quality|test_quote_noise_floods_are_scanned_in_linear_time still compares t_big < t_small*8+0.05 using best-of-3 timings; on a n"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-201-73dd3b4bc862",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}

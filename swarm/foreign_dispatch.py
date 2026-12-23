@@ -39,6 +39,7 @@ import inspect
 import json
 import math
 import os
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Collection, MutableMapping
@@ -348,35 +349,41 @@ MAX_RECEIVE_IDENTITY_CHARS = 256
 #: many seconds beyond the receiver's clock is refused.
 MAX_DEADLINE_HORIZON_S = float(MAX_TTL_S)
 
-#: Retained for constructor compatibility. A timed-out worker is
-#: NEVER abandoned/overwritten while still alive (see ``receive``):
-#: admitting a new dispatch concurrently with the zombie could race
-#: its side effects, so this cap no longer admits anything.
+#: Cap on still-live timed-out workers that may be abandoned (slot
+#: overwritten) once ``abandon_grace_s`` has elapsed since detachment
+#: (see ``receive``). Beyond the cap, admission is refused fail-closed
+#: until an abandoned worker exits.
 MAX_ABANDONED_WORKERS = 1
 
-#: Pre-authentication work budget, PER claimed (source, operation)
-#: pair: the bounds scan + freeze + canonicalise + HMAC needed to
-#: verify a signature is the expensive part of ``receive`` and runs
-#: before authentication succeeds, so unauthenticated callers could
-#: otherwise force it per call at maximum payload size. Attempts burn
-#: a token from that pair's own small burst bucket (refilled over
-#: time); only a dispatch that is actually ADMITTED refunds its
-#: token, so bursts of bad-signature, expired, replayed, or
-#: capacity-refused envelopes degrade to cheap generic refusals
-#: instead of saturating the host CPU. Per-pair buckets isolate
-#: pairs: flooding one guessed pair cannot starve valid envelopes
-#: for other pairs. Unknown/malformed pairs run the same dummy
-#: verification work under their own claimed-pair bucket (see
-#: ``receive``), so pair validity is not revealed by skipping work.
+#: Pre-authentication work budget, PER CALLER when the transport
+#: supplies a ``caller`` identity to ``receive``: the bounds scan +
+#: freeze + canonicalise + HMAC needed to verify a signature is the
+#: expensive part of ``receive`` and runs before authentication
+#: succeeds. Bucketing by the *claimed* (source, operation) pair is
+#: NOT used for known pairs: an unauthenticated peer can claim any
+#: known pair with a bad signature and drain that pair's bucket, and
+#: the cheap-refusal degradation would then refuse valid envelopes
+#: for the targeted pair (starvation within the pair). Instead,
+#: with no caller identity the known-pair verification always runs
+#: (its work is bounded per call) and its result is never refused
+#: for bucket exhaustion; with a caller identity the bucket is keyed
+#: by that caller (transport-authenticated peer), so one caller's
+#: flood cannot starve a different caller, and a caller's own
+#: bucket refills over time. Unknown/malformed envelopes run the
+#: same dummy verification work under the caller bucket (or one
+#: shared bucket when no caller is supplied), so pair validity is
+#: not revealed by skipping work. Only an actually ADMITTED dispatch
+#: refunds a caller-bucket token.
 PREAUTH_BURST_TOKENS = 16
 PREAUTH_REFILL_PER_S = 4.0
-#: Cap on distinct per-pair pre-auth buckets; pairs beyond the cap
+#: Cap on distinct caller pre-auth buckets; callers beyond the cap
 #: collapse onto one shared bucket so rotating invented identities
 #: cannot grow the table without bound.
 MAX_PREAUTH_BUCKETS = 1024
 _DUMMY_SECRET = b"\x00" * 32
 _MALFORMED_PREAUTH_KEY = ("", "")
 _SHARED_UNKNOWN_PREAUTH_KEY = ("", "unknown")
+_GLOBAL_PREAUTH_KEY = ("caller", "shared")
 
 #: Serialises replay-store check/prune/insert across ALL receiver
 #: instances sharing a store in this process. A per-instance lock
@@ -841,6 +848,143 @@ def _validate_receive_envelope(envelope: Any) -> tuple[str, str, Mapping[str, An
     return source.strip(), operation.strip(), payload, envelope["deadline"], signature
 
 
+class DurableReplayStore:
+    """Shared/persisted replay store backed by a SQLite file.
+
+    Every mutation commits immediately, and :meth:`claim` performs
+    the seen-check + insert in one ``BEGIN IMMEDIATE`` transaction,
+    so single-use holds across processes, replicas sharing the file,
+    and restarts (a new store object on the same path sees prior
+    signatures) — unlike a process-local ``dict`` guarded only by an
+    in-process lock. ``ForeignReceiver`` requires this class (or any
+    mapping providing an atomic ``claim``) unless the deployment
+    explicitly opts into an ephemeral mapping. Implements the
+    ``MutableMapping`` surface the receiver uses (``in``, ``len``,
+    ``items``, ``pop``, item assignment).
+    """
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self._path = str(path)
+        parent = os.path.dirname(os.path.abspath(self._path))
+        os.makedirs(parent, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self._path, check_same_thread=False, timeout=30.0)
+        self._conn.isolation_level = None
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS foreign_replay "
+                    "(signature TEXT PRIMARY KEY, deadline REAL NOT NULL)")
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def claim(self, signature: str, deadline: float, max_entries: int | None = None) -> bool:
+        """Atomically insert ``signature``; False if already present.
+
+        Raises ``SwarmError(E-CAPACITY)`` when ``max_entries`` live
+        entries are already retained (never evicts a live entry)."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT 1 FROM foreign_replay WHERE signature = ?", (signature,)).fetchone()
+                if row is not None:
+                    self._conn.execute("COMMIT")
+                    return False
+                if max_entries is not None:
+                    count = self._conn.execute("SELECT COUNT(*) FROM foreign_replay").fetchone()[0]
+                    if count >= max_entries:
+                        self._conn.execute("ROLLBACK")
+                        raise SwarmError(ErrorCode.E_CAPACITY,
+                                         "ForeignReceiver: replay store capacity exhausted")
+                self._conn.execute(
+                    "INSERT INTO foreign_replay (signature, deadline) VALUES (?, ?)",
+                    (signature, float(deadline)))
+                self._conn.execute("COMMIT")
+                return True
+            except SwarmError:
+                raise
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def prune(self, now: float) -> float:
+        """Delete expired entries; return earliest retained deadline."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute("DELETE FROM foreign_replay WHERE deadline < ?", (float(now),))
+                row = self._conn.execute("SELECT MIN(deadline) FROM foreign_replay").fetchone()
+                self._conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+        return float(row[0]) if row and row[0] is not None else math.inf
+
+    def __contains__(self, signature: object) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM foreign_replay WHERE signature = ?", (str(signature),)).fetchone() is not None
+
+    def __getitem__(self, signature: str) -> float:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT deadline FROM foreign_replay WHERE signature = ?", (signature,)).fetchone()
+        if row is None:
+            raise KeyError(signature)
+        return float(row[0])
+
+    def __setitem__(self, signature: str, deadline: float) -> None:
+        self.claim(signature, float(deadline))
+
+    def __delitem__(self, signature: str) -> None:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM foreign_replay WHERE signature = ?", (signature,))
+        if cur.rowcount == 0:
+            raise KeyError(signature)
+
+    def pop(self, signature: str, default: Any = None) -> Any:
+        try:
+            value = self[signature]
+        except KeyError:
+            return default
+        del self[signature]
+        return value
+
+    def __iter__(self):
+        with self._lock:
+            rows = self._conn.execute("SELECT signature FROM foreign_replay").fetchall()
+        return iter([r[0] for r in rows])
+
+    def __len__(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) FROM foreign_replay").fetchone()[0])
+
+    def items(self):
+        with self._lock:
+            rows = self._conn.execute("SELECT signature, deadline FROM foreign_replay").fetchall()
+        return list(rows)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> DurableReplayStore:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+
 class ForeignReceiver:
     """Receive foreign-dispatch envelopes and dispatch to an injected capability.
 
@@ -869,6 +1013,7 @@ class ForeignReceiver:
         replay_store: Any = None,
         max_abandoned_workers: int = MAX_ABANDONED_WORKERS,
         max_replay_entries: int | None = None,
+        allow_ephemeral_replay_store: bool = False,
     ) -> None:
         if not isinstance(allowed, Mapping):
             raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: allowed must map source to operations")
@@ -922,15 +1067,24 @@ class ForeignReceiver:
             raise SwarmError(ErrorCode.E_INPUT,
                              "ForeignReceiver: secrets must cover exactly the allowlisted sources "
                              f"(allowlisted={sorted(frozen)}, secret_for={sorted(frozen_secrets)})")
-        if replay_store is None or not isinstance(replay_store, MutableMapping):
-            # Single-use protection must survive restarts/replicas: a
-            # per-instance default would let a captured envelope replay
-            # against a fresh receiver with the same secrets. Like the
-            # per-source secrets above, the store is REQUIRED and the
-            # deployment injects one shared/persisted mapping.
+        if not isinstance(allow_ephemeral_replay_store, bool):
+            raise SwarmError(ErrorCode.E_INPUT, "ForeignReceiver: allow_ephemeral_replay_store must be a bool")
+        _durable = isinstance(replay_store, DurableReplayStore) or callable(getattr(replay_store, "claim", None))
+        if replay_store is None or (not _durable and not isinstance(replay_store, MutableMapping)):
             raise SwarmError(ErrorCode.E_INPUT,
-                             "ForeignReceiver: a replay_store mapping is required "
-                             "(single-use replay protection must be shared/persisted by the deployment)")
+                             "ForeignReceiver: a replay_store is required "
+                             "(single-use replay protection must be shared/persisted by the deployment; "
+                             "use DurableReplayStore or a mapping with an atomic claim)")
+        if not _durable and not allow_ephemeral_replay_store:
+            # A plain in-process mapping is guarded only by a process-local
+            # lock: a restart/replica with a fresh mapping would re-accept a
+            # captured envelope. Persistence/shared atomicity is therefore
+            # enforced here — durable store required unless the deployment
+            # explicitly opts into ephemeral (single-process/test) storage.
+            raise SwarmError(ErrorCode.E_INPUT,
+                             "ForeignReceiver: replay_store must be a DurableReplayStore (or provide atomic claim) "
+                             "so replay protection survives restarts/replicas; pass "
+                             "allow_ephemeral_replay_store=True only for single-process/ephemeral use")
         self._allowed = frozen
         self._capability = capability
         self._secrets = frozen_secrets
@@ -941,7 +1095,11 @@ class ForeignReceiver:
         self._active_worker: threading.Thread | None = None
         self._active_detached = False
         self._active_detached_at: float | None = None
+        self._active_detached_monotonic: float | None = None
         self._abandoned_workers: set[threading.Thread] = set()
+        # Logical idempotency keys of timed-out dispatches whose result was
+        # discarded while the worker may still commit: key -> expiry (receiver clock).
+        self._timed_out_keys: dict[str, float] = {}
         self._max_abandoned_workers = max_abandoned_workers
         self._abandon_grace_s = float(abandon_grace_s)
         self._worker_lock = threading.Lock()
@@ -1025,27 +1183,26 @@ class ForeignReceiver:
             raise SwarmError(ErrorCode.E_INTERNAL, f"ForeignReceiver: clock returned a non-finite reading: {now!r}")
         return now
 
-    def receive(self, envelope: Any) -> dict[str, Any]:
+    def receive(self, envelope: Any, *, caller: str | None = None) -> dict[str, Any]:
         """Validate → authenticate → policy → deadline → dispatch (pinned order).
 
-        Refusals are typed and pre-dispatch (the capability is untouched):
-        malformed envelope ``E-CONTRACT``, missing/invalid signature or
-        non-allowlisted source/operation ``E-POLICY``, expired or
-        beyond-horizon deadline ``E-TIMEOUT``. The capability runs on a
-        daemon worker thread bounded by the deadline: on timeout the
-        cancellation event handed to a three-parameter capability is set
-        and ``E-TIMEOUT`` is raised promptly (a Python thread cannot be
-        force-killed, so an uncooperative capability may keep running).
-        A timed-out worker is NEVER overwritten while still alive:
-        further ``receive`` calls are refused ``E-CAPACITY`` until it
-        exits, so the next dispatch can never run concurrently with a
-        zombie that may still commit side effects (``abandon_grace_s``
-        / ``max_abandoned_workers`` are retained for compatibility and
-        no longer admit past a live worker). A capability that never
-        exits therefore blocks further dispatches fail-closed.
-        ``BaseException`` faults from the capability are
-        captured and propagated/mapped on the caller thread, never
-        silently converted to a completed result.
+        ``caller`` is an optional transport-authenticated peer identity
+        used only to key the pre-auth bucket per caller (see the
+        PREAUTH constants); the claimed (source, operation) pair never
+        keys a bucket that can starve a valid envelope for that pair.
+        Refusals are typed and pre-dispatch (the capability is untouched).
+        The capability runs on a daemon worker bounded by the deadline:
+        on timeout cancel is set and ``E-TIMEOUT`` is raised promptly.
+        A timed-out still-live worker blocks admission only until
+        ``abandon_grace_s`` after detachment; then it is moved to the
+        abandoned set (capped by ``max_abandoned_workers``) and its slot
+        overwritten, so a permanently hanging capability cannot brick
+        the receiver. For capabilities that cannot receive an
+        idempotency key (<4 args), a fresh-deadline retry of the same
+        logical dispatch after a discarded timeout is refused
+        ``E-CAPACITY`` until the retained key expires (see
+        ``_timed_out_keys``); 4-arg capabilities dedup via the key.
+        ``BaseException`` faults are propagated/mapped on the caller thread.
         """
         # Every pre-authentication failure (malformed shape, unknown source,
         # non-allowlisted pair, deadline/bounds/freeze/canonical errors, bad
@@ -1055,15 +1212,19 @@ class ForeignReceiver:
         # or rules from error type/code/message, and known pairs are not
         # distinguishable by skipping that work.
         _refusal = "foreign dispatch refused: envelope is not authenticated"
+        # Per-caller bucket key (never the claimed pair): transport caller
+        # identity is hashed/bounded; absent caller -> shared bucket for
+        # dummy work, and known-pair verification is never bucket-gated.
+        _caller_key: tuple[str, str] | None = None
+        if isinstance(caller, str) and caller.strip():
+            _caller_key = ("caller", hashlib.sha256(caller.strip().encode("utf-8", "surrogatepass")).hexdigest()[:32])
+        _dummy_key = _caller_key or _SHARED_UNKNOWN_PREAUTH_KEY
+        _token_charged = False
+        _bucket_key: tuple[str, str] = _caller_key or _GLOBAL_PREAUTH_KEY
         try:
             source, operation, raw_payload, raw_deadline, signature = _validate_receive_envelope(envelope)
         except ForeignEnvelopeError:
-            # Malformed shape: run the SAME dummy bounds/freeze/
-            # canonical/HMAC pipeline (best-effort fields) under a
-            # shared malformed-pair bucket, so malformed refusals are
-            # not timing-distinguishable from a known pair with a
-            # token. Bucket exhausted -> bounded dummy HMAC only.
-            if self._consume_preauth_token(_MALFORMED_PREAUTH_KEY):
+            if self._consume_preauth_token(_caller_key or _MALFORMED_PREAUTH_KEY):
                 d_source, d_operation, d_payload, d_deadline, d_signature = _best_effort_fields(envelope)
                 self._run_dummy_verification(_DUMMY_SECRET, d_source, d_operation,
                                              d_payload, d_deadline, d_signature)
@@ -1073,22 +1234,24 @@ class ForeignReceiver:
             raise ForeignAuthError(_refusal) from None
         secret = self._secrets.get(source)
         known_pair = secret is not None and operation in self._allowed.get(source, frozenset())
-        pair_key = (source, operation)
         if not known_pair:
-            # Unknown/non-allowlisted pair: run the same dummy
-            # verification pipeline under that claimed pair's own
-            # bucket, so elapsed time does not reveal pair validity.
-            if self._consume_preauth_token(pair_key):
+            if self._consume_preauth_token(_dummy_key):
                 self._run_dummy_verification(_DUMMY_SECRET, source, operation,
                                              raw_payload, raw_deadline, signature)
             else:
                 dummy = hmac.new(_DUMMY_SECRET, b"foreign-dispatch-refusal", hashlib.sha256).digest()
                 hmac.compare_digest(dummy, dummy)
             raise ForeignAuthError(_refusal)
-        if not self._consume_preauth_token(pair_key):
-            dummy = hmac.new(secret, b"foreign-dispatch-refusal", hashlib.sha256).digest()
-            hmac.compare_digest(dummy, dummy)
-            raise ForeignAuthError(_refusal)
+        if _caller_key is not None:
+            # Per-caller only: this caller's flood degrades its own calls;
+            # a different (valid) caller is unaffected. No caller -> always
+            # verify (bounded work), so a bad-signature flood claiming this
+            # pair cannot starve valid envelopes for the pair.
+            if not self._consume_preauth_token(_caller_key):
+                dummy = hmac.new(secret, b"foreign-dispatch-refusal", hashlib.sha256).digest()
+                hmac.compare_digest(dummy, dummy)
+                raise ForeignAuthError(_refusal)
+            _token_charged = True
         try:
             deadline = _deadline_epoch(raw_deadline)
             _check_payload_bounds(raw_payload)
@@ -1193,25 +1356,50 @@ class ForeignReceiver:
                 raise SwarmError(ErrorCode.E_CAPACITY,
                                  "ForeignReceiver: replay store capacity exhausted; "
                                  "refusing a concurrent dispatch that could race it")
+            # F-79: <4-arg capabilities cannot dedup a discarded-timeout
+            # retry themselves, so refuse the same logical dispatch here.
+            _logical_key = _idempotency_key_for(source, operation, payload)
+            if not self._accepts_idempotency:
+                for _k in [k for k, exp in self._timed_out_keys.items() if exp < now]:
+                    del self._timed_out_keys[_k]
+                if _logical_key in self._timed_out_keys:
+                    raise SwarmError(ErrorCode.E_CAPACITY,
+                                     "ForeignReceiver: identical dispatch already timed out with a discarded "
+                                     "result; refusing a fresh-deadline retry that could duplicate its side effects")
             active = self._active_worker
             if active is not None and (active.is_alive() or not self._active_detached):
-                # Never abandon-overwrite a live (incl. timed-out) worker:
-                # concurrent admission would race the zombie's side
-                # effects. Refuse until it exits (fail-closed).
-                raise SwarmError(ErrorCode.E_CAPACITY,
-                                 "ForeignReceiver: a previous capability is still running; "
-                                 "refusing a concurrent dispatch that could race it")
-            # Consume the signature atomically at admission (seen-check
-            # already done above, before any abandon mutation). Retained
-            # until its deadline on EVERY path (success, error, timeout,
-            # BaseException): popped only on worker-start failure below
-            # (capability never ran). Blocks verbatim replay.
-            self._seen_signatures[signature] = float(deadline)
+                _abandon = False
+                if active.is_alive() and self._active_detached:
+                    _det_mono = self._active_detached_monotonic
+                    _elapsed = (time.monotonic() - _det_mono) if _det_mono is not None else (
+                        now - self._active_detached_at if self._active_detached_at is not None else 0.0)
+                    if _elapsed >= self._abandon_grace_s:
+                        self._abandoned_workers = {t for t in self._abandoned_workers if t.is_alive()}
+                        if len(self._abandoned_workers) < self._max_abandoned_workers:
+                            self._abandoned_workers.add(active)
+                            _abandon = True
+                if not _abandon:
+                    raise SwarmError(ErrorCode.E_CAPACITY,
+                                     "ForeignReceiver: a previous capability is still running; "
+                                     "refusing a concurrent dispatch that could race it")
+            # Consume signature atomically at admission: durable stores use
+            # atomic claim (cross-process), mappings use setitem under lock.
+            _claim = getattr(self._seen_signatures, "claim", None)
+            if callable(_claim):
+                try:
+                    _claimed = _claim(signature, float(deadline), self._max_replay_entries)
+                except TypeError:
+                    _claimed = _claim(signature, float(deadline))
+                if not _claimed:
+                    raise ForeignAuthError(_refusal)
+            else:
+                self._seen_signatures[signature] = float(deadline)
             if float(deadline) < self._replay_next_prune_at:
                 self._replay_next_prune_at = float(deadline)
             self._active_worker = worker
             self._active_detached = False
             self._active_detached_at = None
+            self._active_detached_monotonic = None
             try:
                 worker.start()
             except RuntimeError as exc:
@@ -1221,7 +1409,8 @@ class ForeignReceiver:
                     self._active_detached = False
                     self._active_detached_at = None
                 raise SwarmError(ErrorCode.E_INTERNAL, f"ForeignReceiver: could not start capability worker: {exc}") from exc
-            self._refund_preauth_token(pair_key)
+            if _token_charged:
+                self._refund_preauth_token(_bucket_key)
         try:
             remaining = deadline - now
             slice_s = min(max(remaining, 0.001), 0.05)
@@ -1275,15 +1464,18 @@ class ForeignReceiver:
                 raise ForeignTimeoutError(
                     f"foreign dispatch deadline expired for ({source!r}, {operation!r}): "
                     f"capability returned after deadline {deadline!r} (now {finished!r}); result discarded")
-        except BaseException:
-            # finally-style cleanup: a clock failure in the join loop or the
-            # fallback above must not brick admission. Detach a still-live
-            # worker (abandonable after grace / overwritable once dead);
-            # clear a dead one. Signature retained (capability may have run).
+        except BaseException as _exc:
+            # finally-style cleanup: detach/record a discarded-result worker.
             with self._worker_lock:
+                if not self._accepts_idempotency and (isinstance(_exc, ForeignTimeoutError) or worker.is_alive()):
+                    try:
+                        self._timed_out_keys[_idempotency_key_for(source, operation, payload)] = float(deadline) + self._max_deadline_s
+                    except Exception:  # noqa: BLE001
+                        pass
                 if self._active_worker is worker:
                     if worker.is_alive():
                         self._active_detached = True
+                        self._active_detached_monotonic = time.monotonic()
                         if self._active_detached_at is None:
                             try:
                                 self._active_detached_at = self._now()
