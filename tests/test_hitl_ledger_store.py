@@ -37,12 +37,12 @@ def _proof(name: str) -> str:
     # Bare static value for _TestStore translation / raw-store rejection tests
     # only; the public approval_token no longer mints bare tokens (F-49).
     return _record_hash({"approver": name.strip(), "purpose": _APPROVER_PURPOSE},
-                        _KEY.strip().lower().encode())
+                        _KEY.strip().encode())
 
 
 def _migrator_proof(name: str) -> str:
     return _record_hash({"approver": name.strip(), "purpose": _MIGRATOR_PURPOSE},
-                        _KEY.strip().lower().encode())
+                        _KEY.strip().encode())
 
 
 def _bound_proof(name: str, item_id: str, answer: str, key: str, store: str | None = None) -> str:
@@ -889,7 +889,7 @@ def test_pending_marker_from_missing_generation_incarnation_is_not_legitimised(t
          "seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash, "start": start,
          "parent_dev": parent_dev, "parent_ino": parent_ino,
          "file_dev": fst.st_dev, "file_ino": fst.st_ino, "gen": ""},
-        _KEY.strip().lower().encode())
+        _KEY.strip().encode())
     (tmp_path / "hitl.jsonl.pending").write_text(
         json.dumps({"seq": ans.seq, "head": ans.hash, "prev_hash": ans.prev_hash,
                     "start": start, "mac": coerced}, sort_keys=True) + "\n", encoding="utf-8")
@@ -1140,11 +1140,13 @@ def test_whitespace_padded_key_is_same_key_as_unpadded(tmp_path: Path):
 
 
 def test_mixed_case_key_is_normalized_to_checked_lowered_key(tmp_path: Path):
+    # F-17: only stripping is normalised; case is preserved, so keys differing
+    # only by case are distinct secrets and raw-key issuers keep verifying.
     path = tmp_path / "hitl.jsonl"
     mixed = "AbC9dEf0123456789AbC9dEf0123456789"
     store = HitlLedgerStore(path, signing_key=f"  {mixed}  ", authorized_approvers=_APPROVERS)
-    assert store._key() == mixed.lower().encode()
-    assert store._key() == HitlLedgerStore(
+    assert store._key() == mixed.encode()
+    assert store._key() != HitlLedgerStore(
         path, signing_key=mixed.lower(), authorized_approvers=_APPROVERS)._key()
 
 
@@ -1304,3 +1306,30 @@ def test_genesis_head_without_external_anchor_fails_closed_f9(tmp_path: Path):
     store._external_anchor_path.unlink()
     with pytest.raises(HitlStoreCorruptError):
         store.records()
+
+
+def test_raw_store_rejects_unbound_proofs_and_cross_store_replay(tmp_path: Path):
+    # F-16/F-22: raw store (no _TestStore translation) must reject store-less
+    # bound payloads and proofs captured on another store, even though the
+    # _TestStore-based tests above would pass via auto-translation.
+    from swarm.hitl_ledger_store import answer_approval_token, migrate_approval_token
+    path = tmp_path / "hitl.jsonl"
+    raw = HitlLedgerStore(path, signing_key=_KEY, authorized_approvers=_APPROVERS)
+    ledger = default_ledger()
+    with pytest.raises(SwarmError) as excinfo:  # store-less migrator proof
+        raw.migrate_ledger(ledger, migrator="alice",
+                           migrator_proof=migrate_approval_token(
+                               _KEY, "alice", ledger_digest=_ledger_content_digest(ledger)))
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    raw.migrate_ledger(ledger, migrator="alice", migrator_proof=_bound_migrator_proof(
+        "alice", ledger, store=_store_id(path)))
+    with pytest.raises(SwarmError) as excinfo:  # store-less answer proof
+        raw.record_answer("HITL-01", "yes", "alice", "k-unbound", approver_proof=answer_approval_token(
+            _KEY, "alice", item_id="HITL-01", answer="yes", idempotency_key="k-unbound"))
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    other = tmp_path / "other.jsonl"
+    with pytest.raises(SwarmError) as excinfo:  # bound to a different store
+        raw.record_answer("HITL-01", "yes", "alice", "k-xstore2", approver_proof=_bound_proof(
+            "alice", "HITL-01", "yes", "k-xstore2", store=_store_id(other)))
+    assert excinfo.value.code is ErrorCode.E_POLICY
+    assert raw.get_answer("HITL-01") is None

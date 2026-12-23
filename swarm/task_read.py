@@ -124,10 +124,10 @@ def list_tasks(
             raise SwarmError(ErrorCode.E_DEP, "task store unavailable") from exc
         finally:
             store.conn.set_progress_handler(None, 0)
-            if begun:
+            if begun or store.conn.in_transaction:
                 try:
                     store.conn.execute("ROLLBACK")
-                except sqlite3.Error:
+                except Exception:
                     pass  # no transaction / already rolled back: never mask the outcome
     return {"tasks": rows, "total": total, "limit": lim, "offset": off}
 
@@ -164,7 +164,13 @@ def _normalize_argv(argv: list[str]) -> list[str]:
         if tok == "--":
             after_terminator = True; out.append(tok); i += 1; continue
         if tok in _VALUE_OPTS:
-            if i + 1 >= len(argv) or argv[i + 1] in _VALUE_OPTS or argv[i + 1] == "--":
+            nxt = argv[i + 1] if i + 1 < len(argv) else None
+            # Missing value when the next token is another option (known or
+            # option-like), "--", or absent; only plain values and negative
+            # numbers ("--5") are merged as values. Never swallow a following
+            # --task-id/--store (or any --opt) pair as this option's value.
+            if (nxt is None or nxt in _VALUE_OPTS or nxt == "--" or nxt in ("-h", "--help")
+                    or (nxt.startswith("--") and not re.fullmatch(r"--[0-9][0-9-]*", nxt))):
                 raise SwarmError(ErrorCode.E_INPUT, f"{tok} requires a value")
             out.append(f"{tok}={argv[i + 1]}")
             i += 2

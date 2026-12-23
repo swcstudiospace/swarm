@@ -449,24 +449,22 @@ defmodule SwarmControl.ProjectController do
   """
   @spec get_result(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def get_result(conn, _params) do
-    record_polling_hit()
-    conn = put_resp_header(conn, "deprecation", "true")
     project = path_param(conn, "project")
     thread_id = path_param(conn, "thread")
     msg_id = path_param(conn, "msg_id")
 
     case Projects.poll(project, thread_id, msg_id) do
       {:ok, %{"status" => "pending"}} ->
-        conn |> put_status(:accepted) |> json(%{"pending" => true})
+        mark_polling(conn) |> put_status(:accepted) |> json(%{"pending" => true})
 
       {:ok, %{"status" => "ok", "payload" => payload}} ->
-        json(conn, %{"payload" => payload})
+        conn |> mark_polling() |> json(%{"payload" => payload})
 
       {:ok, %{"status" => "failed", "error" => error}} ->
-        json(conn, %{"failed" => error})
+        conn |> mark_polling() |> json(%{"failed" => error})
 
       {:ok, %{"status" => "cancelled"}} ->
-        json(conn, %{"cancelled" => true})
+        conn |> mark_polling() |> json(%{"cancelled" => true})
 
       {:ok, %{"status" => "unknown"}} ->
         conn |> put_status(:not_found) |> json(%{"error" => "unknown ticket"})
@@ -500,6 +498,13 @@ defmodule SwarmControl.ProjectController do
 
   # PollingHits is optional at runtime: an absent/raising counter must never
   # 500 the deprecated endpoint (F-8).
+  # F-19: only a validated, known-ticket poll counts as a polling hit and
+  # carries the deprecation signal; malformed/unknown/error polls do not.
+  defp mark_polling(conn) do
+    record_polling_hit()
+    put_resp_header(conn, "deprecation", "true")
+  end
+
   defp record_polling_hit do
     if Code.ensure_loaded?(SwarmControl.PollingHits) and function_exported?(SwarmControl.PollingHits, :hit, 0) do
       try do SwarmControl.PollingHits.hit() rescue _ -> :ok catch _, _ -> :ok end
