@@ -13,8 +13,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -335,6 +335,21 @@ def _json_array_element_spans(text: str, start: int) -> list[tuple[int, int]]:
 _WORKBOOK_BACKFILL_MAX_BYTES = 16 * 1024 * 1024
 
 
+def _any_symlinked_prefix(path: Path) -> bool:
+    """True if any component of ``path`` (lexically absolute) is a symlink.
+
+    Checked on the unresolved path: resolving first would collapse a
+    symlinked directory component into its target and hide the escape.
+    """
+    absolute = Path(os.path.abspath(path))
+    prefix = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        prefix = prefix / part
+        if prefix.is_symlink():
+            return True
+    return False
+
+
 def backfill_depends_on_file(path: Any) -> bool:
     """Add ``"depends_on": []`` to every step lacking the key; return True if changed.
 
@@ -358,9 +373,17 @@ def backfill_depends_on_file(path: Any) -> bool:
     # symlink to its real target, so that target must stay inside the tree
     # the caller named (the directory containing ``path``) and be a regular
     # file, checked again immediately before the replace.
+    # Keep the allowed root lexical (unresolved): resolving it would
+    # collapse a symlinked directory component (e.g. linkdir -> /outside)
+    # into its target, making the resolved file look contained.
+    if _any_symlinked_prefix(Path(os.path.abspath(target)).parent):
+        raise SwarmError(
+            ErrorCode.E_INPUT,
+            f"cannot backfill workbook {target}: path traverses a symlinked directory",
+        )
     try:
         write_target = target.resolve()
-        allowed_root = target.absolute().parent.resolve()
+        allowed_root = Path(os.path.abspath(target)).parent
     except (OSError, RuntimeError) as exc:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
@@ -493,18 +516,55 @@ def backfill_depends_on_file(path: Any) -> bool:
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
         ) from exc
     tmp_name: str | None = None
+    dir_fd = -1
     try:
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(write_target.parent), prefix=write_target.name + ".", suffix=".tmp"
+        # Anchor the replace to an opened parent dirfd: renameat via dirfds
+        # pins the directory inode, so swapping a path component for a
+        # symlink after the identity check cannot redirect the replace
+        # outside it, and rename never follows a swapped final symlink.
+        dir_fd = os.open(
+            write_target.parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
         )
-        with os.fdopen(fd, "wb") as handle:
+        tmp_fd = -1
+        for _attempt in range(100):
+            tmp_name = f"{write_target.name}.{secrets.token_hex(8)}.tmp"
+            try:
+                tmp_fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+                break
+            except FileExistsError:
+                continue
+        if tmp_fd == -1:
+            raise OSError("could not create temporary file for backfill")
+        with os.fdopen(tmp_fd, "wb") as handle:
+            tmp_fd = -1
             handle.write(new_text.encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
-        if mode is not None:
-            os.chmod(tmp_name, mode)
-        os.replace(tmp_name, write_target)
+            if mode is not None:
+                os.fchmod(handle.fileno(), mode)
+        current = os.stat(write_target.name, dir_fd=dir_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(current.st_mode)
+            or (current.st_dev, current.st_ino) != identity
+        ):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"cannot backfill workbook {target}: changed before replace",
+            )
+        os.rename(tmp_name, write_target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         tmp_name = None
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+    except SwarmError:
+        raise
     except OSError as exc:
         raise SwarmError(
             ErrorCode.E_INPUT, f"cannot backfill workbook {target}: {exc}"
@@ -512,7 +572,12 @@ def backfill_depends_on_file(path: Any) -> bool:
     finally:
         if tmp_name is not None:
             try:
-                os.unlink(tmp_name)
+                os.unlink(tmp_name, dir_fd=dir_fd if dir_fd != -1 else None)
+            except (OSError, TypeError):
+                pass
+        if dir_fd != -1:
+            try:
+                os.close(dir_fd)
             except OSError:
                 pass
     return True
@@ -538,7 +603,7 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
     files: list[Path] = []
     for raw in paths:
         candidate = Path(raw)
-        if candidate.is_symlink():
+        if candidate.is_symlink() or _any_symlinked_prefix(candidate):
             continue
         if candidate.is_dir():
             walked: list[Path] = []
@@ -567,7 +632,7 @@ def find_dependency_prose_candidates(paths: Any) -> list[dict[str, Any]]:
         # plus the fstat check close the swap-after-check window so a FIFO,
         # device, or swapped-in symlink is skipped instead of blocking.
         try:
-            if source.is_symlink():
+            if source.is_symlink() or _any_symlinked_prefix(source):
                 continue
             if not stat.S_ISREG(source.lstat().st_mode):
                 continue
@@ -675,11 +740,12 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
         value = step.get(field_name, [])
         if value is None:
             return ()
-        if isinstance(value, str):
-            return (value,)
-        if isinstance(value, (list, tuple)):
-            return tuple(str(item) for item in value)
-        return (str(value),)
+        if not isinstance(value, (list, tuple)):
+            raise SwarmError(
+                ErrorCode.E_INPUT,
+                f"workbook step {step.get('id')!r} field {field_name!r} must be a list of strings",
+            )
+        return tuple(str(item) for item in value)
 
     parsed_steps: list[WorkbookStep] = []
     for s in steps_raw:
@@ -687,7 +753,8 @@ def verify_workbook(ref: Any, fetch: Callable[[WorkbookRef], Any] | None = None)
             raise SwarmError(
                 ErrorCode.E_INPUT, "workbook step needs a non-empty string id"
             )
-        step_id = str(s.get("id") or "")
+        raw_id = s.get("id")
+        step_id = "" if raw_id is None else str(raw_id)
         if not step_id:
             raise SwarmError(
                 ErrorCode.E_INPUT, "workbook step needs a non-empty string id"

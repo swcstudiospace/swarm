@@ -326,6 +326,45 @@ def test_backfill_refuses_deep_nesting_and_scan_rejects_mismatched(tmp_path):
         _json_scan_value("{]", 0)
 
 
+def test_backfill_refuses_symlinked_directory_component(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "wb.json"
+    original = _wb_bytes([{"id": "a"}])
+    secret.write_bytes(original)
+    named = tmp_path / "named"
+    named.mkdir()
+    try:
+        (named / "linkdir").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(SwarmError):
+        backfill_depends_on_file(named / "linkdir" / "wb.json")
+    assert secret.read_bytes() == original
+
+
+def test_prose_scan_skips_explicit_path_through_symlinked_dir(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("x depends on y\n")
+    root = tmp_path / "root"
+    root.mkdir()
+    try:
+        (root / "linkdir").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    assert find_dependency_prose_candidates([root / "linkdir" / "secret.md"]) == []
+
+
+def test_id_zero_loads_and_scalar_legacy_fields_fail_loud():
+    wb = _load([{"id": 0}])
+    assert wb.steps[0].id == "0"
+    for field_name in ("tools", "skills", "checks"):
+        for bad in ("tool-name", 123, {"a": 1}):
+            with pytest.raises(SwarmError):
+                _load([{"id": "a", field_name: bad}])
+
+
 def test_prose_scan_skips_oversized_explicit_file(tmp_path, monkeypatch):
     from swarm import workbook as workbook_module
 
