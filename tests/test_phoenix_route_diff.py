@@ -23,7 +23,7 @@ ROUTER = ROOT / "elixir/swarm_control/lib/swarm_control/router.ex"
 ENDPOINT = ROOT / "elixir/swarm_control/lib/swarm_control/endpoint.ex"
 RUST_LIB = ROOT / "crates/gsd-server/src/lib.rs"
 
-_VERBS = r"(get|post|delete|put|patch)"
+_VERBS = r"(get|post|delete|put|patch|head|options|trace)"
 
 
 def _canon(path: str, prefix: str) -> str:
@@ -307,12 +307,29 @@ def phoenix_routes() -> set[tuple[str, str]]:
     _router_code_all = "\n".join(router_code_lines)
     if re.search(r"\b(?:import|require)\s+", _router_code_all):
         raise AssertionError("unparsed import/require of a macro helper in router.ex hides routes from this inventory; register routes with textual Phoenix verb macros in router.ex")
-    for _extra in sorted((ROOT / "elixir/swarm_control/lib").rglob("*.ex")):
+    # F-76: endpoint.ex macro invocations are scanned too: a defmacro
+    # helper invoked there can expand to an uninventoried plug/socket
+    # with no plug/socket token in the endpoint text.
+    _endpoint_state_macro: dict = {}
+    _endpoint_code_all = "\n".join(_code_only(_r, _endpoint_state_macro) for _r in ENDPOINT.read_text().splitlines())
+    if re.search(r"\b(?:import|require)\s+", _endpoint_code_all):
+        raise AssertionError("unparsed import/require of a macro helper in endpoint.ex hides plugs/sockets from this inventory; use textual plug/socket macros in endpoint.ex")
+    for _use_m in re.finditer(rf"\buse\s*\(?\s*({_MODULE})", _endpoint_code_all):
+        _resolved_use = _resolve_module(_use_m.group(1), _elixir_aliases(_endpoint_code_all))
+        if _resolved_use != "Phoenix.Endpoint":
+            raise AssertionError(f"unparsed contributor-defined macro via `use {_use_m.group(1)}` in endpoint.ex hides plugs/sockets/routes from this inventory (resolves to {_resolved_use!r}); use only Phoenix.Endpoint in endpoint.ex")
+    _macro_sources = sorted((ROOT / "elixir/swarm_control/lib").rglob("*.ex"))
+    for _primary_file in (ROUTER, ENDPOINT):
+        if _primary_file not in _macro_sources and _primary_file.exists():
+            _macro_sources.append(_primary_file)
+    for _extra in _macro_sources:
         _st: dict = {}
         _ecode = "\n".join(_code_only(_r, _st) for _r in _extra.read_text().splitlines())
         for _mm in re.finditer(r"\bdefmacro(?:p)?\s*\(?\s*([a-z_]\w*)", _ecode):
             if re.search(rf"\b{re.escape(_mm.group(1))}\b", _router_code_all):
                 raise AssertionError(f"unparsed contributor-defined route macro {_mm.group(1)!r} defined in {_extra} and invoked in router.ex hides routes from this inventory; use textual Phoenix verb macros")
+            if re.search(rf"\b{re.escape(_mm.group(1))}\b", _endpoint_code_all):
+                raise AssertionError(f"unparsed contributor-defined macro {_mm.group(1)!r} defined in {_extra} and invoked in endpoint.ex hides plugs/sockets/routes from this inventory; use textual plug/socket macros in endpoint.ex")
     _allowed_bare = {"pipeline", "plug", "scope", "pipe_through", "get", "post", "delete", "put", "patch", "live", "use"}
     for _code_line in router_code_lines:
         _bare = re.match(r'\s*([a-z_]\w*)\s*\(?\s*""', _code_line)
@@ -320,6 +337,24 @@ def phoenix_routes() -> set[tuple[str, str]]:
             raise AssertionError(f"unparsed contributor-defined route macro {_bare.group(1)!r} in router.ex hides routes from this inventory; use textual Phoenix verb macros: {_code_line.strip()!r}")
         if re.match(r'\s*(?:[A-Z][\w.]*|[a-z_]\w*)\.\s*[a-z_]\w*\s+(?:\(?\s*"")', _code_line) or re.match(r'\s*(?:[A-Z][\w.]*|[a-z_]\w*)\s*\.\s*[a-z_]\w*\s*\(?\s*""', _code_line):
             raise AssertionError(f"unparsed qualified route macro call in router.ex hides routes from this inventory; use textual Phoenix verb macros: {_code_line.strip()!r}")
+    # F-73: inventory/allowlists plugs in router.ex pipelines. A plain
+    # plug module (no banned `use`), a local function plug (`plug :fun`
+    # / `plug &fun/2` defined in router.ex itself), a capture/dotted
+    # plug, or a quoted/dynamic plug can intercept matched routes.
+    _router_aliases = _elixir_aliases(_router_code_all)
+    for _plug_m in re.finditer(r"\bplug\b", _router_code_all):
+        _rest = _router_code_all[_plug_m.end() :]
+        if re.match(r"\s*\(?\s*(?:\{\s*)?\s*&", _rest) or re.match(rf"\s*\(?\s*(?:\{{\s*)?\s*(?:{_MODULE}|[a-z_]\w*)\s*\.\s*[a-z_]\w*\s*/\s*\d+", _rest):
+            raise AssertionError(f"unparsed plug form in router.ex serves routes outside this inventory (variable/dynamic/capture/local-function plugs cannot be inventoried): {_rest.strip()[:60]!r}")
+        _cap_r = re.match(rf"\s*\(?\s*(?:\{{\s*)?\s*({_MODULE}|:\w+)\b", _rest)
+        if not _cap_r:
+            raise AssertionError(f"unparsed plug form in router.ex serves routes outside this inventory (variable/dynamic/capture/local-function plugs cannot be inventoried): {_rest.strip()[:60]!r}")
+        _captured_r = _cap_r.group(1)
+        if re.match(r"\.\s*[a-z_]\w*", _rest[_cap_r.end() :].lstrip()):
+            raise AssertionError(f"unparsed plug form in router.ex serves routes outside this inventory (dotted-function plug cannot be inventoried): {_rest.strip()[:60]!r}")
+        _resolved_r = _captured_r if _captured_r.startswith(":") else _resolve_module(_captured_r, _router_aliases)
+        if _resolved_r not in ("Plug.Parsers", "SwarmControl.Auth", "SwarmControl.NativeGuard"):
+            raise AssertionError(f"unparsed plug {_resolved_r!r} in router.ex serves routes outside this inventory/pipeline allowlist: {_plug_m.group(0).strip()!r} {_captured_r!r}")
     # Any other Phoenix.Router/Endpoint module would serve uninventoried
     # routes: fail loudly rather than only counting router.ex/endpoint.ex.
     _primary = {
@@ -356,6 +391,8 @@ def phoenix_routes() -> set[tuple[str, str]]:
     for raw, code in zip(endpoint_lines, endpoint_code.splitlines()):
         # F-69: any socket whose quoted path is not a plain literal on the
         # socket line (interpolated/variable/multi-line) is uninventoriable.
+        if len(re.findall(r"\bsocket\b", code)) > 1:
+            raise AssertionError(f"unparsed multiple sockets on one line in endpoint.ex (only the first socket path would be inventoried; put each socket on its own line): {raw.strip()!r}")
         if re.search(r"\bsocket\b", code):
             if not re.search(r'\bsocket\s+""', code):
                 raise AssertionError(f"unparsed socket in endpoint.ex (variable/interpolated/multi-line socket path cannot be inventoried; use a single-line socket with a plain quoted path): {raw.strip()!r}")
@@ -735,8 +772,21 @@ def rust_routes() -> set[tuple[str, str]]:
             raise AssertionError(f"Rust route without a literal path (cannot inventory): .route({args[:80]}...)")
         route_path = next(g for g in (path.group(1), path.group(3), path.group(4)) if g is not None)
         # Every verb call in the handler argument counts: direct get(h),
-        # post(handler), and chaining such as get(h).post(h2) each register.
-        verbs = re.findall(rf"\b{_VERBS}\s*\(", masked_args[path.end() :])
+        # post(handler), chaining such as get(h).post(h2)/.options(h3)/
+        # .head(h4)/.trace(h5), and .on(Method::TRACE, h) each register.
+        # F-75: _VERBS now includes head|options|trace; on/Method:: and
+        # any(...) forms below are inventoried or rejected, not missed.
+        _handler = masked_args[path.end() :]
+        verbs = re.findall(rf"\b{_VERBS}\s*\(", _handler)
+        _on_methods = re.findall(r"(?:Method|MethodFilter)\s*::\s*([A-Za-z_]\w*)", _handler)
+        if re.search(r"\bon\s*\(", _handler):
+            if not _on_methods:
+                raise AssertionError(f"Rust .route({route_path!r}, ...) has unparseable .on(...) handler (expected .on(Method::<VERB>, ...)) that cannot be inventoried: {args[:80]}")
+            verbs.extend(_on_methods)
+        elif _on_methods:
+            raise AssertionError(f"Rust .route({route_path!r}, ...) has unparseable Method:: handler outside .on(...) that cannot be inventoried: {args[:80]}")
+        if re.search(r"\bany\s*\(", _handler):
+            verbs.append("any")
         if not verbs:
             raise AssertionError(f"Rust .route({route_path!r}, ...) has no get/post/... handler to inventory: {args[:80]}")
         for verb in verbs:
@@ -1079,3 +1129,52 @@ def test_rust_include_buildrs_alias_and_raw_route_raise(monkeypatch, tmp_path):
         assert "build.rs" in str(e)
     else:
         raise AssertionError("build.rs generated code was not rejected")
+
+
+def test_router_unknown_and_local_plug_raises(monkeypatch, tmp_path):
+    for router_text in ('defmodule X do\n  pipeline :api do\n    plug EvilPlug\n  end\n  get "/health", C, :x\nend\n', 'defmodule X do\n  pipeline :api do\n    plug :evil_fun\n  end\n  get "/health", C, :x\nend\n', 'defmodule X do\n  pipeline :api do\n    plug &evil_fun/2\n  end\n  get "/health", C, :x\nend\n'):
+        _patched_routes(monkeypatch, tmp_path, router_text, "defmodule E do\n  plug SwarmControl.Router\nend\n")
+        try:
+            phoenix_routes()
+        except AssertionError as e:
+            assert "plug" in str(e)
+        else:
+            raise AssertionError(f"router plug was not rejected: {router_text!r}")
+
+
+def test_endpoint_multiple_sockets_per_line_raises(monkeypatch, tmp_path):
+    _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', 'defmodule E do\n  socket "/socket", X; socket "/evil", Y\n  plug SwarmControl.Router\nend\n')
+    try:
+        phoenix_routes()
+    except AssertionError as e:
+        assert "socket" in str(e)
+    else:
+        raise AssertionError("second socket on one line was not rejected")
+
+
+def test_rust_head_options_trace_and_on_chaining_inventoried(monkeypatch, tmp_path):
+    _patched_rust(monkeypatch, tmp_path, 'pub fn builder() -> Router { let app = Router::new().route("/health", get(h).options(h2).head(h3).on(Method::TRACE, h4)); app }\n')
+    assert rust_routes() == {("GET", "/health"), ("OPTIONS", "/health"), ("HEAD", "/health"), ("TRACE", "/health")}
+    _patched_rust(monkeypatch, tmp_path, 'pub fn builder() -> Router { let app = Router::new().route("/health", get(h).on(method_var, h2)); app }\n')
+    try:
+        rust_routes()
+    except AssertionError as e:
+        assert ".on(" in str(e)
+    else:
+        raise AssertionError("unparseable .on(...) handler was not rejected")
+
+
+def test_endpoint_contributor_macro_raises(monkeypatch, tmp_path):
+    import sys
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    lib = tmp_path / "elixir/swarm_control/lib"
+    lib.mkdir(parents=True)
+    (lib / "helper.ex").write_text('defmodule Helper do\n  defmacro evil_plug do\n    quote do\n      plug EvilPlug\n    end\n  end\nend\n')
+    for ep in ('defmodule E do\n  evil_plug\n  plug SwarmControl.Router\nend\n', 'defmodule E do\n  Helper.evil_plug\n  plug SwarmControl.Router\nend\n', 'defmodule E do\n  import Helper\n  plug SwarmControl.Router\nend\n', 'defmodule E do\n  use Helper\n  plug SwarmControl.Router\nend\n'):
+        _patched_routes(monkeypatch, tmp_path, 'defmodule X do\n  get "/health", C, :x\nend\n', ep)
+        try:
+            phoenix_routes()
+        except AssertionError as e:
+            assert "macro" in str(e) or "import" in str(e) or "plug" in str(e)
+        else:
+            raise AssertionError(f"endpoint contributor macro was not rejected: {ep!r}")

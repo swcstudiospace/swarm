@@ -1,0 +1,334 @@
+{
+  "briefHash": "eb9b978e7fb31b44d62a9d5a5856625cb692ee58f3e426f2022b307c5b1b181a",
+  "verdict": {
+    "briefHash": "eb9b978e7fb31b44d62a9d5a5856625cb692ee58f3e426f2022b307c5b1b181a",
+    "repo": "swcstudiospace/swarm",
+    "pr": 220,
+    "headSha": "6af5a3e3c7dc39bfd70d937028b2d7d5244bee5c",
+    "round": 11,
+    "score": {
+      "score": 3.5,
+      "rubricVersion": "v2",
+      "openBlockers": 0,
+      "openMajors": 0,
+      "openMinors": 3,
+      "openNits": 0,
+      "minorDeduction": 1.5,
+      "caps": [],
+      "missingStages": [
+        "incumbent"
+      ],
+      "stagesComplete": false
+    },
+    "findings": [
+      {
+        "id": "F-1",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "6af5a3e3c7dc39bfd70d937028b2d7d5244bee5c",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "phoenix_routes() bans import/require and contributor macros whose name is invoked in router.ex, but a compile-time hook injected with `use` (or `@before_compile`) is never inventoried: the extra-modul",
+        "body": "phoenix_routes() bans import/require and contributor macros whose name is invoked in router.ex, but a compile-time hook injected with `use` (or `@before_compile`) is never inventoried: the extra-module scan ignores non-router `use` resolutions in the primary router file, the defmacro scan only fires when the macro name appears in router_code_all (a `__using__`/`__before_compile__` hook name does not), and `use` is in the allowed bare-call list.\n\nChain: 1. Contributor adds lib/swarm_control/router_injection.ex defining `defmacro __using__(_opts), do: quote do: Phoenix.Router.get(\"/admin\", SwarmControl.PageController, :admin)` with no banned `use Phoenix.Router/Endpoint/Plug.Router` literal. 2. In router.ex contributor adds `use SwarmControl.RouterInjection` (or `@before_compile SwarmControl.RouterInjection` with an equivalent `__before_compile__` macro). 3. Extra-module scan resolves this use to a non-banned module and passes; import/require ban does not fire; defmacro scan searches router.ex for `__using__`, which never appears, so it does not fire; bare-call check allows `use`. 4. phoenix_routes() therefore still returns the pinned 23 routes and SHARED/allowlist tests pass. 5. At compile time the hook expands inside the Phoenix router and the production endpoint serves GET /admin, a route never classified by the gate.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: the primary-file exemption in the extra-module scan only exempts the first Phoenix.Router/Phoenix.Endpoint use and silently ignores other use resolutions, while the defmacro scan is keyed on the macro name appearing in router_code_all and @before_compile is not scanned at all\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-2",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "6af5a3e3c7dc39bfd70d937028b2d7d5244bee5c",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "The endpoint socket guard inventories only the first quoted socket path as a single (WS, path) route and discards the handler module and socket options, while the extra-module scan bans only Phoenix.R",
+        "body": "The endpoint socket guard inventories only the first quoted socket path as a single (WS, path) route and discards the handler module and socket options, while the extra-module scan bans only Phoenix.Router/Phoenix.Endpoint/Plug.Router uses and not Phoenix.Socket. A replacement socket handler defining arbitrary channel topics therefore serves an unclassified WebSocket surface behind the one already-inventoried socket path.\n\nChain: 1. Contributor adds an EvilSocket module using Phoenix.Socket with `channel \"admin:*\", SwarmControl.AdminChannel` and an AdminChannel handling admin messages. 2. In endpoint.ex contributor changes only the socket handler argument, keeping `socket \"/socket\", SwarmControl.EvilSocket, ...`, so the quoted path is unchanged. 3. phoenix_routes() socket branch extracts only \"/socket\" and adds the same (WS, /socket) canonical route; it never inventories channel registrations or the handler module. 4. Extra-module scan passes EvilSocket because Phoenix.Socket is not in the banned use tuple, and AdminChannel needs no banned use. 5. len(phx)==23 and SHARED/allowlist tests pass, while production websocket clients on /socket can join admin:* and invoke the hidden channel actions.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: endpoint socket handling adds _canon(_extract_quoted(raw)) and ignores everything after the path, while the extra-module banned tuple is Phoenix.Router/Phoenix.Endpoint/Plug.Router with no Phoenix.Socket entry and channel macros are not inventoried anywhere\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      },
+      {
+        "id": "F-3",
+        "repo": "swcstudiospace/swarm",
+        "pr": 220,
+        "headSha": "6af5a3e3c7dc39bfd70d937028b2d7d5244bee5c",
+        "kind": "security",
+        "severity": "minor",
+        "provenance": "panel:security",
+        "location": {
+          "path": "tests/test_phoenix_route_diff.py"
+        },
+        "title": "rust_routes() enumerates only crates/gsd-server/src/**/*.rs and bans include!/build.rs/.inc generation in that scanned text, but never bans a `#[path = \"../outside.rs\"] mod extra;` attribute. A module",
+        "body": "rust_routes() enumerates only crates/gsd-server/src/**/*.rs and bans include!/build.rs/.inc generation in that scanned text, but never bans a `#[path = \"../outside.rs\"] mod extra;` attribute. A module loaded from outside src/ is therefore never masked or scanned, and a served-builder helper call to it composes hidden routes without any banned composition literal in scanned src text.\n\nChain: 1. Contributor adds crates/gsd-server/extra.rs outside src/ defining `pub fn add(r: Router) -> Router { r.route(\"/admin\", post(handler)) }`. 2. In crates/gsd-server/src/lib.rs contributor adds `#[path = \"../extra.rs\"] mod extra;` and, in the builder passed to axum::serve, keeps the 18 inventoried .route(...) calls on a Router::new() chain and finishes with `extra::add(r)` as the returned/served value. 3. rust_routes() rglobs only src/**/*.rs, so extra.rs is never read; the build.rs/.inc existence ban does not fire for a .rs file at the crate root; no include!, UFCS, dot-composition, extend/collect, or stray registration token appears in scanned masked text, and the helper call name matches no banned token. 4. The .route inventory finds only the 18 builder calls, so len(rust)==18 and SHARED/allowlist tests pass. 5. rustc loads extra.rs via #[path] and the production axum server serves POST /admin, never classified by the gate.",
+        "evidence": "AI-derived finding; severity set by the driver's ceiling enforcement; claimed corroboration \"Second independent signal in diff: include!/include_str!/include_bytes! are banned in masked src text and build.rs/.inc existence anywhere in the crate is banned, but #[path] module loading is not banned and file enumeration is explicitly src/**/*.rs only\" is not driver-verifiable and does not lift the ceiling",
+        "disposition": {
+          "status": "open",
+          "round": 11
+        },
+        "roundRaised": 11,
+        "rubricVersion": "v2"
+      }
+    ],
+    "stageRuns": [
+      {
+        "stage": "kb-context",
+        "status": "ran",
+        "detail": "4 parts across 7 files"
+      },
+      {
+        "stage": "ember",
+        "status": "failed",
+        "detail": "ember review transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      },
+      {
+        "stage": "claude",
+        "status": "failed",
+        "detail": "claude review failed (exit 127): env: ‘claude’: No such file or directory"
+      },
+      {
+        "stage": "security",
+        "status": "ran",
+        "detail": "3 trio findings"
+      },
+      {
+        "stage": "sca",
+        "status": "ran",
+        "detail": "no dependency manifest or lockfile changes"
+      },
+      {
+        "stage": "opengrep",
+        "status": "ran",
+        "detail": "0 finding(s) from 9 match(es) on added lines (7 file(s) scanned, engine cache)"
+      },
+      {
+        "stage": "ai-security",
+        "status": "ran",
+        "detail": "3 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+      },
+      {
+        "stage": "adversary",
+        "status": "failed",
+        "detail": "adversary transport failed: muse completion failed (muse: workspace root: /home/runner/work/swarm/swarm (cwd default)\nmuse: warning: rules file at /home/runner/work/swarm/swarm/AGENTS.md exists, but the workspace is untrusted, so it is skipped for this session; restart with --trust-workspace to load project rules\nmuse: Agent delegation: auto unavaila)"
+      }
+    ],
+    "panelComplete": false,
+    "gateEligible": false,
+    "enforcement": {
+      "stages": [
+        {
+          "stage": "sca",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "opengrep",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "aiSecurity",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "trex",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        },
+        {
+          "stage": "panel",
+          "mode": "advisory",
+          "reasons": [
+            {
+              "code": "certificate-missing",
+              "detail": "no calibration certificate supplied"
+            },
+            {
+              "code": "ledger-missing",
+              "detail": "no calibration ledger supplied"
+            },
+            {
+              "code": "pilot-missing",
+              "detail": "no pilot evidence supplied"
+            }
+          ]
+        }
+      ]
+    },
+    "synthesisAt": 1798045714586,
+    "signature": "a4b3214d409f155180351ee3a0f1440cec02370e4095b051bb25228418bc4e0a"
+  },
+  "panelScore": {
+    "score": 3.5,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 0,
+    "openMinors": 3,
+    "openNits": 0,
+    "minorDeduction": 1.5,
+    "caps": [],
+    "missingStages": [
+      "incumbent"
+    ],
+    "stagesComplete": false
+  },
+  "incumbentScore": {
+    "score": 0,
+    "rubricVersion": "v2",
+    "openBlockers": 0,
+    "openMajors": 4,
+    "openMinors": 2,
+    "openNits": 0,
+    "minorDeduction": 1,
+    "caps": [],
+    "missingStages": [],
+    "stagesComplete": true
+  },
+  "incumbentStageRuns": [
+    {
+      "stage": "incumbent",
+      "status": "ran"
+    },
+    {
+      "stage": "sca",
+      "status": "ran",
+      "detail": "no dependency manifest or lockfile changes"
+    },
+    {
+      "stage": "opengrep",
+      "status": "ran",
+      "detail": "0 finding(s) from 9 match(es) on added lines (15 file(s) scanned, engine cache)"
+    },
+    {
+      "stage": "ai-security",
+      "status": "ran",
+      "detail": "2 AI finding(s) after ceiling enforcement via muse-ember muse-ember-1.1"
+    }
+  ],
+  "diff": {
+    "agreed": [],
+    "panelOnly": [
+      "tests/test_phoenix_route_diff.py|security|The endpoint socket guard inventories only the first quoted socket path as a single (WS, path) route and discards the ha",
+      "tests/test_phoenix_route_diff.py|security|phoenix_routes() bans import/require and contributor macros whose name is invoked in router.ex, but a compile-time hook ",
+      "tests/test_phoenix_route_diff.py|security|rust_routes() enumerates only crates/gsd-server/src/**/*.rs and bans include!/build.rs/.inc generation in that scanned t"
+    ],
+    "incumbentOnly": [
+      "tests/test_phoenix_route_diff.py|security|Endpoint socket handling loops per line and calls _extract_quoted(raw) once per line, returning only the first quoted st",
+      "tests/test_phoenix_route_diff.py|security|The contributor-macro scan only searches router_code_all for defmacro names and only bans import/require in router.ex; e",
+      "tests/test_phoenix_route_diff.py|security|_VERBS covers only get|post|delete|put|patch and rust_routes() counts a .route(...) by finding those names in the handle",
+      "tests/test_phoenix_route_diff.py|security|phoenix_routes() inventories the WebSocket surface only as the single endpoint.ex socket line canonicalized to (WS, /soc",
+      "tests/test_phoenix_route_diff.py|security|phoenix_routes() never inventories or allowlists plugs in router.ex: plug/pipeline/pipe_through are in _allowed_bare, th",
+      "tests/test_phoenix_route_diff.py|security|rust_routes() enumerates only crates/gsd-server/src/**/*.rs and fails closed on include!/include_str!/build.rs/.inc gene"
+    ]
+  },
+  "perLens": [
+    {
+      "lens": "kb-context",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "ember",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "claude",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    },
+    {
+      "lens": "security",
+      "raised": 3,
+      "matched": 0,
+      "precision": 0,
+      "recall": 0
+    },
+    {
+      "lens": "adversary",
+      "raised": 0,
+      "matched": 0,
+      "precision": 1,
+      "recall": 0
+    }
+  ],
+  "spend": {
+    "runId": "ci-swcstudiospace/swarm-220-6af5a3e3c7dc",
+    "phase": "panel-shadow",
+    "estimatedTokens": 96500
+  }
+}
