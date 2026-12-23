@@ -1586,29 +1586,28 @@ def test_quote_noise_floods_are_scanned_in_linear_time(unit):
             samples.append(time.perf_counter() - started)
         return statistics.median(samples)
 
+    # Measured per-call overhead (empty input), used as the ratio
+    # guard's floor instead of an arbitrary constant: at sub-ms
+    # scales the floor is this overhead, never a bound large enough
+    # to mask a fast quadratic run.
+    t_overhead = _median("", 3)
     for lead in ("", "DB_PASSWORD=", "mysql -p", "Cookie: ", "curl -u me:"):
         small = lead + unit * (250_000 // len(unit))
         big = lead + unit * (1_000_000 // len(unit)) + "\npassword=hunter2"
-        _median(small, 1)  # warm up before measuring
+        _median(small, 1)  # warm up both sizes before measuring
+        redact_text(big)
+        # Symmetric repeated medians: neither side is a single best
+        # sample, so a loaded-runner spike in the small baseline (or a
+        # fluke-fast big run) cannot mask a quadratic (16x) run, and a
+        # fluke-fast small cannot flake a linear (4x) one.
         t_small = _median(small, 3)
-        # Two big runs only (not four): the first timed run also yields
-        # `out`; taking the best big time keeps a loaded-runner spike
-        # from flaking a linear scan, while the median small baseline
-        # above keeps the denominator from shrinking to a fluke.
-        samples = []
-        out = None
-        for _ in range(2):
-            started = time.perf_counter()
-            out = redact_text(big)
-            samples.append(time.perf_counter() - started)
-        t_big = min(samples)
+        t_big = _median(big, 3)
+        out = redact_text(big)
         # Linear scaling guard: 4x input must stay well under quadratic
-        # (16x) cost. Pure 8x ratio with no floor/slack (a floored
-        # minimum bound masked a fast quadratic run and, when the
-        # small baseline under-measured, flaked a linear one); the
-        # absolute ceiling stays at the sibling scans' 3.0s.
+        # (16x) cost; the floor is 8x the measured empty-input
+        # overhead; the absolute ceiling stays at the sibling 3.0s.
         assert t_big < 3.0, (lead, unit, t_big)
-        assert t_big < t_small * 8, (lead, unit, t_small, t_big)
+        assert t_big < max(t_small * 8, t_overhead * 8), (lead, unit, t_small, t_big, t_overhead)
         assert "hunter2" not in out, (lead, unit)
 
 

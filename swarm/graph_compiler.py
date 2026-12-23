@@ -69,7 +69,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -152,19 +152,22 @@ def _node_deps(node: Mapping[str, Any]) -> list[str]:
 
 
 def _materialise_tasks(nodes: Any, *, allow_lazy: bool = False) -> list[dict[str, Any]]:
-    """One shape gate for both paths: a non-str/bytes sequence of mappings.
+    """One shape gate for both paths: a list/tuple of mappings.
 
-    The document path requires a sequence (as before); the native path
-    (``allow_lazy``) also accepts any other iterable — generators,
-    iterators, sets — materialising it once, preserving the pre-existing
-    pass-through contract with ``validate_graph`` for lazy callers.
-    Strings/bytes and non-mapping items refuse with ``graph-bad-shape``
-    before ``validate_graph`` (and before ``_node_kinds``/``_phase_graph``
-    can silently skip an item).
+    The document path requires a list/tuple (as before); the native path
+    (``allow_lazy``) also accepts a one-shot iterator/generator,
+    materialising it once, preserving the pre-existing pass-through
+    contract with ``validate_graph`` for lazy callers. Everything else
+    — str/bytes/bytearray/memoryview, a Mapping (which would otherwise
+    iterate its keys), sets/frozensets and arbitrary iterables, and
+    other Sequences such as ``range`` — refuses type-named with
+    ``graph-bad-shape`` before ``validate_graph`` (and before
+    ``_node_kinds``/``_phase_graph`` can silently skip an item), so the
+    native and document paths share one contract.
     """
-    if isinstance(nodes, (str, bytes)) or not (
-        isinstance(nodes, Sequence) or (allow_lazy and isinstance(nodes, Iterable))
-    ):
+    if isinstance(nodes, Mapping) or isinstance(nodes, (str, bytes, bytearray, memoryview)):
+        raise _bad_shape(f"graph tasks must be a list, got {type(nodes).__name__}")
+    if not isinstance(nodes, (list, tuple)) and not (allow_lazy and isinstance(nodes, Iterator)):
         raise _bad_shape(f"graph tasks must be a list, got {type(nodes).__name__}")
     out: list[dict[str, Any]] = []
     for node in nodes:
@@ -235,24 +238,32 @@ def _digest(
     from ``_native_view``, which already coerces with ``str()``; phase
     ids from ``_phase_graph`` over schedule_waves output, likewise
     ``str()``-coerced by graph_intake's ``_tid``), so coerced int ids
-    cannot miss. A view id with no emitted phase falls back to the
-    kindless phase values instead of refusing: the digest stays
-    computable (as it was under v1) and the emitted-phases section
-    below still binds exactly what was emitted. On the compile path
-    this is unreachable anyway — ``validate_graph`` refuses duplicate
-    coerced ids and ``_phase_graph`` emits one phase per scheduled id.
+    cannot miss. A view id with no emitted phase, or a duplicate phase
+    id, REFUSES with ``graph-bad-shape`` instead of falling back to
+    kindless values or binding only the first copy: ``_digest`` is
+    called directly in tests and by any future verifier, and a silent
+    fallback would let tampering that removes a step's phase still
+    yield a computable digest misrepresenting the node as kindless.
+    On the compile path this is unreachable — ``validate_graph``
+    refuses duplicate coerced ids and ``_phase_graph`` emits one phase
+    per scheduled id.
     """
     phases_by_id: dict[str, dict[str, Any]] = {}
     for phase in phases:
-        phases_by_id.setdefault(str(phase["id"]), phase)
+        pid = str(phase["id"])
+        if pid in phases_by_id:
+            raise _bad_shape(f"duplicate phase id: {pid}")
+        phases_by_id[pid] = phase
     nodes: list[dict[str, Any]] = []
     for task in view:
         phase = phases_by_id.get(str(task["id"]))
+        if phase is None:
+            raise _bad_shape(f"view node {task['id']!r} has no phase")
         nodes.append({
             "id": str(task["id"]),
             "depends_on": sorted(str(d) for d in task["depends_on"]),
-            "kind": phase["kind"] if phase else None,
-            "phase_kind": phase["phase_kind"] if phase else _KINDLESS_PHASE_KIND,
+            "kind": phase["kind"],
+            "phase_kind": phase["phase_kind"],
         })
     body = {
         "graph_id": graph_id,
@@ -283,13 +294,18 @@ def _node_kinds(tasks: list[dict[str, Any]]) -> dict[str, str | None]:
     :data:`NODE_KIND_TO_PHASE_KIND` (including non-string/blank values)
     refuses with ``graph-unknown-node-kind`` — never a silent drop.
     Non-mapping tasks refuse with ``graph-bad-shape`` (never skipped).
-    Ids resolve like ``_node_id`` (``id`` / ``node_id`` / ``step_id``),
-    falling back to the legacy ``str(task.get("id"))`` key for idless
-    native tasks (the oracle view/wave keying, preserved for parity).
-    The kind is also registered under that legacy wave key: wave ids
-    come from graph_intake's ``_tid`` (``str(task.get("id"))``), so a
-    native ``node_id``/``step_id`` task schedules as ``"None"`` and
-    ``_phase_graph`` must still find its kind there.
+    Kinds are keyed ONLY by the scheduled wave id
+    ``str(task.get("id"))`` (graph_intake's ``_tid``, the oracle
+    view/wave keying preserved for parity) — the one key
+    ``_phase_graph`` looks up, since it emits phases from those ids.
+    The resolved ``id``/``node_id``/``step_id`` is kept only for the
+    unknown-kind error message, never as a second dict key: aliasing
+    both keys let two ``node_id``-only tasks (both scheduled as
+    ``"None"``) collide on the wave key and overwrite each other's
+    kind order-dependently. A duplicate wave id here therefore
+    refuses with ``graph-bad-shape`` instead of silently keeping the
+    last kind (on the compile path ``validate_graph`` already refuses
+    it as ``graph-duplicate-id``).
     """
     kinds: dict[str, str | None] = {}
     for task in tasks:
@@ -311,7 +327,8 @@ def _node_kinds(tasks: list[dict[str, Any]]) -> dict[str, str | None]:
                 f"mapped Ultrathink node-kind (mapped: {mapped}; name a mapped "
                 f"kind or drop 'kind' — no phase was guessed)",
             )
-        kinds[node_id] = kind
+        if wave_id in kinds:
+            raise _bad_shape(f"duplicate scheduled id: {wave_id} (node {node_id})")
         kinds[wave_id] = kind
     return kinds
 

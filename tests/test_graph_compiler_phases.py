@@ -63,6 +63,17 @@ def test_native_node_id_and_step_id_kinds_resolve():
     with pytest.raises(SwarmError) as ei:
         compile_graph([{"node_id": "a", "kind": "explore"}])
     assert "graph-unknown-node-kind" in str(ei.value) and "a" in str(ei.value)
+    # Mixed node_id/id tasks keep their own kinds (wave-id keying only).
+    mixed = compile_graph([{"node_id": "a", "kind": "critique"}, {"id": "b"}])
+    assert [(p["id"], p["kind"]) for p in mixed["phases"]] == [("None", "critique"), ("b", None)]
+    # Two node_id-only tasks collide on scheduled id "None": refused
+    # loudly (duplicate-id on the compile path, bad-shape in _node_kinds),
+    # never order-dependently overwritten onto one kind.
+    with pytest.raises(SwarmError):
+        compile_graph([{"node_id": "a", "kind": "critique"}, {"node_id": "b"}])
+    from swarm.graph_compiler import _node_kinds
+    with pytest.raises(SwarmError, match="graph-bad-shape"):
+        _node_kinds([{"node_id": "a", "kind": "critique"}, {"node_id": "b"}])
 
 
 def test_unknown_kind_refused_loudly():
@@ -154,9 +165,12 @@ def test_digest_binds_phases_graph_id_origin_and_coerced_ids():
     good = _digest(view, base["phases"], base["waves"], origin="ultrathink")
     tampered = [dict(base["phases"][0], verdict="passed", allowed_verdicts=["passed"])]
     assert good != _digest(view, tampered, base["waves"], origin="ultrathink")
-    # No phase for a view id (or int/str id divergence) must not refuse:
-    # _digest stays computable, exactly as under v1.
-    assert _digest(view, [], base["waves"], origin="ultrathink")
+    # A missing or duplicate phase REFUSES (no kindless fallback, no
+    # first-copy binding): direct _digest callers get a loud refusal.
+    with pytest.raises(SwarmError, match="graph-bad-shape"):
+        _digest(view, [], base["waves"], origin="ultrathink")
+    with pytest.raises(SwarmError, match="graph-bad-shape"):
+        _digest(view, base["phases"] + base["phases"], base["waves"], origin="ultrathink")
     assert _digest([{"id": 1, "depends_on": []}], base["phases"], base["waves"],
                    origin="ultrathink") == good
     # Identical str() keying everywhere: 1 and "1" are the same node, so
@@ -208,6 +222,13 @@ def test_native_lazy_iterables_accepted_document_path_unchanged():
     assert compile_graph(iter([{"id": "a"}]))["nodes"] == ["a"]
     with pytest.raises(SwarmError):
         compile_graph({"nodes": (t for t in [{"id": "a"}])})
+    # Sets, other Sequences and Mappings refuse type-named on both paths
+    # (not per-item shape errors); generators stay native-only above.
+    for bad in ({"a"}, frozenset({"a"}), bytearray(b"a"), range(1), memoryview(b"a")):
+        with pytest.raises(SwarmError, match=r"graph tasks must be a list, got"):
+            compile_graph(bad)
+    with pytest.raises(SwarmError, match=r"graph tasks must be a list, got dict"):
+        compile_graph({"nodes": {"a": {"id": "a"}}})
 
 
 @pytest.mark.parametrize(
