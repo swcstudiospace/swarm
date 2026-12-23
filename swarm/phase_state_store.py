@@ -374,6 +374,28 @@ class PhaseStateStore:
                 f"raw put cannot move stage {existing['stage']} -> {stage} "
                 "(illegal transition); use transition_phase",
                 field="stage")
+        # F1: a legal-table edge out of a hold still needs a ruling, and
+        # a held phase is never runnable — the same guards
+        # apply_verdict/transition_phase enforce, checked here so a raw
+        # put cannot exit a hold (or enter executing while held) by
+        # keeping the verdict unchanged.
+        if existing["stage"] in ("blocked_hold", "conflict_hold"):
+            ruling = ((state or {}).get("evidence") or {}).get("ruling_ref")
+            if not ruling:
+                raise SwarmError(
+                    ErrorCode.E_POLICY,
+                    "leaving hold via raw put requires evidence.ruling_ref; "
+                    "use transition_phase/apply_verdict with ruling_ref",
+                    field="ruling_ref")
+        if stage == "executing":
+            kinds = {h.get("kind") for h in (existing.get("holds") or []) if isinstance(h, dict)}
+            kinds |= {h.get("kind") for h in ((state or {}).get("holds") or []) if isinstance(h, dict)}
+            if kinds & {"held", "blocked_hold", "conflict_hold"}:
+                raise SwarmError(
+                    ErrorCode.E_POLICY,
+                    "held phase is never runnable; raw put cannot move "
+                    "stage to 'executing' while a hold is present",
+                    field="holds")
 
     def put_phase_state(self, state: dict[str, Any], *,
                         _verdict_owner: object = None) -> dict[str, Any]:
@@ -420,11 +442,32 @@ class PhaseStateStore:
         return self.get_phase_state(phase_id)
 
     _flush_locks: dict[tuple[str, str], threading.Lock] = {}
+    _flush_lock_refs: dict[tuple[str, str], int] = {}
     _flush_locks_guard: threading.Lock = threading.Lock()
 
+    @staticmethod
+    def _parse_pending(pending: str | None) -> list[dict[str, Any]]:
+        """Decode an outbox payload: a legacy single object, or the
+        queued list written when a new transition lands while an earlier
+        event is still unflushed (F2)."""
+        if not pending:
+            return []
+        parsed = json.loads(pending)
+        return list(parsed) if isinstance(parsed, list) else [parsed]
+
+    @staticmethod
+    def _merge_pending(existing: str | None, new_payload: str) -> str:
+        """Queue ``new_payload`` behind any still-unflushed event instead
+        of overwriting it (F2)."""
+        if not existing:
+            return new_payload
+        queued = PhaseStateStore._parse_pending(existing)
+        queued.append(json.loads(new_payload))
+        return json.dumps(queued)
+
     def _flush_pending(self, phase_id: str) -> dict[str, Any] | None:
-        """Emit the outbox event, clear only on successful emit; a failed
-        emit stays pending for redelivery.
+        """Emit the outbox event(s) in order, clearing each only on
+        successful emit; a failed emit stays pending for redelivery.
 
         The emit runs OUTSIDE any BEGIN IMMEDIATE transaction, so a sink
         writing the same DB/path never blocks on our held write lock.
@@ -432,36 +475,56 @@ class PhaseStateStore:
         re-read after the winner clears, so concurrent in-process
         flushers emit once. Exactly-once across processes/the external
         sink is not claimed: a crash between emit and clear redelivers
-        (at-least-once); the clear is a compare-and-swap on the exact
-        payload in its own short transaction."""
+        (at-least-once); each clear removes one emitted payload from the
+        stored queue in its own short transaction, preserving payloads
+        queued meanwhile. The per-(db, phase) lock entry is refcounted
+        and evicted when the last flusher releases it (F3), so flushed
+        phases do not leak lock entries for the life of the process."""
         key = (str(Path(self.path).resolve()), phase_id)
         with type(self)._flush_locks_guard:
             lock = type(self)._flush_locks.setdefault(key, threading.Lock())
-        with lock:
-            conn = self._conn()
-            try:
-                with _tx(conn):
-                    _state, pending = self._read_conn(conn, phase_id)
-            finally:
-                conn.close()
-            if not pending:
-                return None
-            payload = json.loads(pending)
-            from . import loop_contract
+            type(self)._flush_lock_refs[key] = type(self)._flush_lock_refs.get(key, 0) + 1
+        try:
+            with lock:
+                conn = self._conn()
+                try:
+                    with _tx(conn):
+                        _state, pending = self._read_conn(conn, phase_id)
+                finally:
+                    conn.close()
+                if not pending:
+                    return None
+                from . import loop_contract
 
-            ev = loop_contract.emit_transition(**payload)
-            if ev is None:
-                return None
-            conn = self._conn()
-            try:
-                with _tx(conn):
-                    conn.execute(
-                        "UPDATE phase_state SET pending_emit_json=NULL"
-                        " WHERE phase_id=? AND pending_emit_json=?",
-                        (phase_id, pending))
-            finally:
-                conn.close()
-            return ev
+                last_ev: dict[str, Any] | None = None
+                for payload in self._parse_pending(pending):
+                    ev = loop_contract.emit_transition(**payload)
+                    if ev is None:
+                        return last_ev
+                    last_ev = ev
+                    conn = self._conn()
+                    try:
+                        with _tx(conn):
+                            _cur, current = self._read_conn(conn, phase_id)
+                            remaining = self._parse_pending(current)
+                            if payload in remaining:
+                                remaining.remove(payload)
+                            conn.execute(
+                                "UPDATE phase_state SET pending_emit_json=?"
+                                " WHERE phase_id=?",
+                                (json.dumps(remaining) if remaining else None, phase_id))
+                    finally:
+                        conn.close()
+                return last_ev
+        finally:
+            with type(self)._flush_locks_guard:
+                refs = type(self)._flush_lock_refs.get(key, 0) - 1
+                if refs > 0:
+                    type(self)._flush_lock_refs[key] = refs
+                else:
+                    type(self)._flush_lock_refs.pop(key, None)
+                    if type(self)._flush_locks.get(key) is lock:
+                        type(self)._flush_locks.pop(key, None)
 
     def _pending_payload(self, phase_id: str, frm: str, to: str,
                          correlation_id: str, guards: list[str]) -> str:
@@ -553,8 +616,8 @@ class PhaseStateStore:
                         guards.append("phase.hold-exit-requires-ruling")
                     if target == "passed":
                         guards.append("phase.evidence-digest-required")
-                    self._insert_conn(conn, nxt, self._pending_payload(
-                        phase_id, from_state, target, correlation_id, guards))
+                    self._insert_conn(conn, nxt, self._merge_pending(pending, self._pending_payload(
+                        phase_id, from_state, target, correlation_id, guards)))
                     outcome = nxt
         finally:
             conn.close()
@@ -650,7 +713,7 @@ class PhaseStateStore:
         conn = self._conn()
         try:
             with _tx(conn):
-                existing, _pending = self._read_conn(conn, phase_id)
+                existing, pending = self._read_conn(conn, phase_id)
                 current = existing if existing is not None else self._default_state(phase_id)
                 from_state = current["stage"]
                 if (from_state, to_stage) not in LEGAL_TRANSITIONS:
@@ -684,8 +747,8 @@ class PhaseStateStore:
                     guards.append("phase.hold-exit-requires-ruling")
                 if to_stage == "passed":
                     guards.append("phase.evidence-digest-required")
-                self._insert_conn(conn, nxt, self._pending_payload(
-                    phase_id, from_state, to_stage, correlation_id, guards))
+                self._insert_conn(conn, nxt, self._merge_pending(pending, self._pending_payload(
+                    phase_id, from_state, to_stage, correlation_id, guards)))
         finally:
             conn.close()
         self._flush_pending(phase_id)

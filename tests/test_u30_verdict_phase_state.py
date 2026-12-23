@@ -438,3 +438,60 @@ def test_fresh_gaps_verdict_and_passed_row_provenance_fence(store):
             store.put_phase_state(state)
         assert ei.value.code is ErrorCode.E_POLICY
     assert store.get_phase_state("10")["correlation_id"] == "c1"
+
+
+def test_raw_put_cannot_exit_hold_without_ruling_or_run_while_held(store):
+    store.put_phase_state({"phase_id": "9", "stage": "blocked_hold", "verdict": "gaps_found",
+                           "correlation_id": "seed",
+                           "holds": [{"kind": "blocked_hold", "reason": "B2"}]})
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "gaps_found",
+                               "correlation_id": "c1"})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert ei.value.details.get("field") == "ruling_ref"
+    assert store.get_phase_state("9")["stage"] == "blocked_hold"
+    got = store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "gaps_found",
+                                 "correlation_id": "c1", "evidence": {"ruling_ref": "ruling-1"}})
+    assert got["stage"] == "verification"
+    store.put_phase_state({"phase_id": "10", "stage": "planned", "verdict": "not_run",
+                           "correlation_id": "seed",
+                           "holds": [{"kind": "held", "reason": "wait"}]})
+    with pytest.raises(SwarmError) as ei:
+        store.put_phase_state({"phase_id": "10", "stage": "executing", "verdict": "not_run",
+                               "correlation_id": "c1",
+                               "holds": [{"kind": "held", "reason": "wait"}]})
+    assert ei.value.code is ErrorCode.E_POLICY
+    assert store.get_phase_state("10")["stage"] == "planned"
+
+
+def test_new_transition_preserves_unflushed_pending_event(store, monkeypatch):
+    from swarm import loop_contract
+
+    store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    real_emit = loop_contract.emit_transition
+    emitted, calls = [], 0
+
+    def flaky(**kw):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("sink down")
+        ev = real_emit(**kw)
+        emitted.append(kw)
+        return ev
+
+    monkeypatch.setattr(loop_contract, "emit_transition", flaky)
+    with pytest.raises(RuntimeError):
+        store.apply_verdict("9", PhaseVerdict.GAPS_FOUND, correlation_id="c1")
+    store.transition_phase("9", "verification", correlation_id="c2")
+    assert [e["to"] for e in emitted] == ["gaps_found", "verification"]
+
+
+def test_flush_lock_entry_is_evicted(store):
+    store.put_phase_state({"phase_id": "9", "stage": "verification", "verdict": "unverified",
+                           "correlation_id": "seed"})
+    store.apply_verdict("9", PhaseVerdict.GAPS_FOUND, correlation_id="c1")
+    key = (str(store.path.resolve()), "9")
+    assert key not in PhaseStateStore._flush_locks
+    assert key not in PhaseStateStore._flush_lock_refs
